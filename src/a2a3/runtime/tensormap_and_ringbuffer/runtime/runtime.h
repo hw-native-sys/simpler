@@ -175,10 +175,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     void *gm_sm_ptr_;  // GM pointer to shared memory (device)
 
-    // Prebuilt-arena fast path (trb only). Set by the host before rtMemcpy'ing
-    // Runtime to device; AICPU reads them in the boot path to skip
-    // runtime_create_from_sm and reuse the pooled, prebuilt arena buffer
-    // (already populated by runtime_init_data_from_layout + wire on host).
+    // Arena address and context offset for this prepared execution.
     void *prebuilt_arena_base_;
     size_t prebuilt_runtime_offset_;
 
@@ -292,12 +289,7 @@ public:
     uint32_t get_entry_tensor_count() const;
     uint32_t get_entry_scalar_count() const;
 
-    // Prebuilt-arena fast path (trb only). Set by host's
-    // bind_callable_to_runtime_impl; consumed by AICPU at boot to attach a
-    // DeviceArena to `prebuilt_arena_base_` and pick up the RuntimeContext at
-    // `prebuilt_arena_base_ + prebuilt_runtime_offset_`. Both stay zero on
-    // first construction (Runtime() ctor zeros them) so a non-prebuilt boot
-    // path can still detect "no prebuilt image set" via nullptr.
+    // The initial image encodes all internal pointers for this base.
     void set_prebuilt_arena(void *arena_base, size_t runtime_off);
     void *get_prebuilt_arena_base() const;
     size_t get_prebuilt_runtime_offset() const;

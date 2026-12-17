@@ -126,7 +126,7 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
  * The three pooled regions above are one instance each, so a successor's AICPU
  * op must not begin before its predecessor's has returned: that op resets the
  * arena, orchestrates and dispatches until every task completes, retires the
- * cores, and destroys the runtime context, all across its own span.
+ * cores, and releases this invocation's bindings.
  *
  * The predecessor's AICPU stream waits for its own AICore completion before
  * recording the whole-operator boundary. The successor's AICPU stream waits
@@ -644,17 +644,7 @@ static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &size
     return 0;
 }
 
-// Build the image in host storage, embedding device addresses without
-// dereferencing them.
-//
-// We pre-compute every byte the AICPU's runtime arena would otherwise have to
-// write at boot: layout offsets, sub-structure init data, and pointers back to
-// the SM / GM heap. AICPU boot then becomes attach + wire (cheap pointer fixup)
-// + sm_handle->init (SM reset) + a handful of device-only field fixups.
-//
-// The layout is stashed inside the image (rt->prebuilt_layout) so the AICPU can
-// recover every arena-internal offset. The runtime passes the device base
-// separately so the AICPU can locate the image.
+// Build the complete image for this allocation, including replayable internal links.
 static bool build_runtime_image(
     const ArenaSizingConfig &sizing, const ArenaStaticSizes &sizes, const StaticArenaPtrs &ptrs,
     DeviceArena *host_arena, RuntimeArenaLayout *out_layout
@@ -666,15 +656,14 @@ static bool build_runtime_image(
         return false;
     }
 
-    RuntimeContext *rt = runtime_init_data_from_layout(
-        *host_arena, layout, MODE_EXECUTE, ptrs.gm_sm, sizes.sm_size, ptrs.gm_heap, sizing.heap_sizes
-    );
-    if (rt == nullptr) {
-        LOG_ERROR("runtime_init_data_from_layout failed");
+    // This address view only computes byte offsets. Device access requires
+    // the aligned allocation checked at entry.
+    DeviceArena target;
+    target.attach(ptrs.runtime_arena_dev, alignof(std::byte));
+    if (!runtime_init_instance(*host_arena, target, layout, MODE_EXECUTE, ptrs.gm_sm, ptrs.gm_heap)) {
+        LOG_ERROR("runtime_init_instance failed");
         return false;
     }
-    runtime_wire_arena_pointers(*host_arena, layout, rt);
-    rt->prebuilt_layout = layout;
 
     *out_layout = layout;
     return true;

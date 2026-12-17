@@ -901,10 +901,10 @@ still excludes all previous device users of the arena.
 
 At AICPU entry, the orchestrator clears and publishes readiness before changing
 mutable state. If the prior invocation did not leave a ready arena, it rebuilds
-mutable runtime state from the independent recipe on the device before wiring
-pointers and resetting the shared-memory rings. The recipe and user heap are not
-changed by reconstruction. The completion gate publishes readiness only after
-successful runtime retirement and destruction. A failed or interrupted
+the instance, including its internal pointers, from the independent recipe on
+the device. Both paths reset the shared-memory rings and execution state.
+Reconstruction preserves the recipe and user heap. The completion gate publishes
+readiness only after successful retirement and unbinding. A failed or interrupted
 invocation therefore cannot authorize a later fast reset merely by completing its
 physical fence. Host errors continue to revoke cached initialization for future
 preparations; an already submitted successor checks device readiness at entry.

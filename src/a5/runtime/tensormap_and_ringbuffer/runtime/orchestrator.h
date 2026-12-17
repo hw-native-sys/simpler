@@ -173,15 +173,9 @@ struct OrchestratorState {
         const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap,
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
     );
-    bool reset_for_reuse(
-        const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap,
-        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
-    );
+    void reset_for_reuse(const OrchestratorLayout &layout);
 
-    // Phase 3b: write the arena-internal pointer fields (scope_tasks,
-    // scope_begins, rings[].fanin_pool.base, tensor_map.{buckets,entry_pool,
-    // free_entry_list,task_entry_heads}, scheduler reference).
-    // Idempotent — host runs once on the image, AICPU runs once after attach.
+    // Encode the final instance's addresses in the image under construction.
     void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArena &arena, SchedulerState *scheduler);
 
     // Forget pointers; arena owns the backing buffers.

@@ -95,6 +95,16 @@ Prepared runs retain only their selected, committed regions. Heap, shared
 memory and runtime image have independent owners even when their bank number
 is the same; retaining one does not force replacement of the others.
 
+The host builds each TMR instance image for the selected arena, shared memory
+and heap addresses. Publishing that image, including replay at the same
+address, installs its internal pointers. Each invocation resets queue cursors,
+epochs, locks and completion state, then binds device operations and core
+counts. Retirement releases the invocation bindings. On A2/A3, an interrupted
+invocation leaves the instance unready and the next device user reconstructs
+it from the independent bootstrap recipe. The storage owner releases the
+backing once the last execution and graph references retire. The arena objects
+require no device-side destructor.
+
 Resource class and delivery carrier are separate. Kernel-mode Runtime control
 descriptors travel in RTS-owned AICPU launch arguments, with packet-relative offsets
 and lengths; their worker reports and teardown gates remain in separately owned

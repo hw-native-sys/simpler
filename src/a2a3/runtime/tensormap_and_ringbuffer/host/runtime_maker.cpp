@@ -124,7 +124,7 @@ extern "C" int peer_cancel_supported_impl(void) { return 1; }
  * The three pooled regions above are one instance each, so a successor's AICPU
  * op must not begin before its predecessor's has returned: that op resets the
  * arena, orchestrates and dispatches until every task completes, retires the
- * cores, and destroys the runtime context, all across its own span.
+ * cores, and releases this invocation's bindings.
  *
  * Only a predecessor with a whole-operator boundary can be joined. Its AICPU
  * stream waits for its own AICore completion after the AICPU payload and
@@ -673,42 +673,32 @@ static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &size
     return 0;
 }
 
-// Build the image in host storage, embedding device addresses without
-// dereferencing them.
-//
-// We pre-compute every byte the AICPU's runtime arena would otherwise have to
-// write at boot: layout offsets, sub-structure init data, and pointers back to
-// the SM / GM heap. AICPU boot then becomes attach + wire (cheap pointer fixup)
-// + sm_handle->init (SM reset) + a handful of device-only field fixups.
-//
-// The layout is stashed inside the image (rt->prebuilt_layout) so the AICPU can
-// recover every arena-internal offset. The runtime passes the device base
-// separately so the AICPU can locate the image.
+// Build the complete image for this allocation, including replayable internal links.
 static bool build_runtime_image(
     const ArenaSizingConfig &sizing, const ArenaStaticSizes &sizes, const StaticArenaPtrs &ptrs,
     DeviceArena *host_arena, RuntimeArenaLayout *out_layout
 ) {
     RuntimeArenaLayout layout =
         runtime_reserve_layout(*host_arena, sizing.task_window_sizes, sizing.heap_sizes, sizing.dep_pool_capacities);
-    if (!build_prepared_run_layout(layout.sizing, layout.prepared) || layout.prepared.sm_bytes != sizes.sm_size ||
-        layout.prepared.heap_bytes != sizes.total_heap) {
-        LOG_ERROR("Invalid prebuilt runtime layout");
-        return false;
-    }
     if (host_arena->commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
         LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
         return false;
     }
 
-    RuntimeContext *rt = runtime_init_data_from_layout(
-        *host_arena, layout, MODE_EXECUTE, ptrs.gm_sm, sizes.sm_size, ptrs.gm_heap, sizing.heap_sizes
-    );
+    // This address view only computes byte offsets. Device access requires
+    // the aligned allocation checked at entry.
+    DeviceArena target;
+    target.attach(ptrs.runtime_arena_dev, alignof(std::byte));
+    auto *rt = runtime_init_instance(*host_arena, target, layout, MODE_EXECUTE, ptrs.gm_sm, ptrs.gm_heap);
     if (rt == nullptr) {
-        LOG_ERROR("runtime_init_data_from_layout failed");
+        LOG_ERROR("runtime_init_instance failed");
         return false;
     }
-    runtime_wire_arena_pointers(*host_arena, layout, rt);
-    rt->prebuilt_layout = layout;
+    layout.prepared = rt->prebuilt_layout.prepared;
+    if (layout.prepared.sm_bytes != sizes.sm_size || layout.prepared.heap_bytes != sizes.total_heap) {
+        LOG_ERROR("Invalid prebuilt runtime layout");
+        return false;
+    }
     auto *bootstrap = runtime_arena_bootstrap(host_arena->base(), layout.offsets.off_runtime);
     ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(ptrs.gm_heap), 1};
 

@@ -88,7 +88,7 @@ struct FakeHostApi {
     size_t retained_size = 0;
     std::unordered_set<void *> live_mallocs;
     std::vector<uint8_t> gm_heap;
-    std::vector<uint8_t> gm_sm;
+    std::shared_ptr<DeviceArena> gm_sm;
     std::vector<uint8_t> runtime_arena;
     bool compatibility_key_valid = false;
     uint64_t compatibility_hash = 0;
@@ -222,7 +222,12 @@ int fake_setup_static_arena(
     ++g_fake->setup_static_arena_count;
     if (g_fake->arena_status != 0) return g_fake->arena_status;
     g_fake->gm_heap.assign(gm_heap_size, 0);
-    g_fake->gm_sm.assign(gm_sm_size, 0);
+    // Error publication accesses SharedMemoryHeader directly, including its aligned atomics.
+    g_fake->gm_sm = std::make_shared<DeviceArena>();
+    g_fake->gm_sm->reserve(gm_sm_size, alignof(SharedMemoryHeader));
+    void *sm = g_fake->gm_sm->commit();
+    if (sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    std::memset(sm, 0, gm_sm_size);
     g_fake->runtime_arena.assign(runtime_arena_size, 0);
     return 0;
 }
@@ -231,7 +236,7 @@ void *fake_acquire_pooled_gm_heap(void * /*runner_ctx*/, uint32_t /*pipeline_slo
     return g_fake->gm_heap.empty() ? nullptr : g_fake->gm_heap.data();
 }
 void *fake_acquire_pooled_gm_sm(void * /*runner_ctx*/, uint32_t /*arena_bank*/) {
-    return g_fake->gm_sm.empty() ? nullptr : g_fake->gm_sm.data();
+    return g_fake->gm_sm ? g_fake->gm_sm->base() : nullptr;
 }
 void *fake_acquire_pooled_runtime_arena(void * /*runner_ctx*/, uint32_t /*arena_bank*/) {
     return g_fake->runtime_arena.empty() ? nullptr : g_fake->runtime_arena.data();
@@ -1302,7 +1307,7 @@ TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySide
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), fake_.gm_heap.size());
-    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm.size());
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm->total_size());
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena.size());
     ASSERT_EQ(finish_run(runtime, 0), 0);
 }
@@ -1502,6 +1507,41 @@ TEST_F(TrbRuntimeTempBufferTest, ManagedResourceStatusesSurviveBothAdapterBridge
         EXPECT_EQ(bind_runtime(runtime, api_, host_args, signature, 1), status);
         EXPECT_EQ(fake_.copy_to_count, 0);
     }
+}
+
+TEST_F(TrbRuntimeTempBufferTest, PublishedInstanceAlreadyNamesItsDeviceStorage) {
+    fake_.cache_recording = true;
+    Runtime runtime;
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    const auto *base = fake_.runtime_arena.data();
+    const auto offset = fake_.cached_runtime_off;
+    ASSERT_LE(offset + sizeof(RuntimeContext), fake_.runtime_arena.size());
+    auto image = std::make_unique<RuntimeContext>();
+    std::memcpy(image.get(), base + offset, sizeof(RuntimeContext));
+    const auto &offsets = image->prebuilt_layout.offsets;
+    EXPECT_EQ(image->sm_handle, static_cast<const void *>(base + offsets.off_sm_handle));
+    EXPECT_EQ(image->aicore_mailbox, static_cast<const void *>(base + offsets.off_mailbox));
+    EXPECT_EQ(
+        image->orchestrator.scheduler, static_cast<const void *>(base + offset + offsetof(RuntimeContext, scheduler))
+    );
+    EXPECT_EQ(
+        image->scheduler.ready_queues[0].slots, static_cast<const void *>(base + offsets.sched.off_ready_queue_slots[0])
+    );
+    EXPECT_EQ(
+        image->orchestrator.tensor_map.buckets, static_cast<const void *>(base + offsets.orch.tensor_map.off_buckets)
+    );
+    for (int ring = 0; ring < CHIP_MAX_RING_DEPTH; ++ring) {
+        EXPECT_EQ(
+            image->orchestrator.rings[ring].fanin_pool.base,
+            static_cast<const void *>(base + offsets.orch.off_fanin_pool[ring])
+        );
+        EXPECT_EQ(
+            image->scheduler.ring_sched_states[ring].dep_pool.base,
+            static_cast<const void *>(base + offsets.sched.off_dep_pool_entries[ring])
+        );
+    }
+    EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdAndWarmEmptyRuns) {

@@ -76,11 +76,8 @@ protected:
         sm = sm_arena.region_ptr(off);
         heap.resize(layout.prepared.heap_bytes);
         ASSERT_NE(arena.commit(), nullptr);
-        rt = runtime_init_data_from_layout(
-            arena, layout, MODE_SIMULATE, sm, layout.prepared.sm_bytes, heap.data(), key.heap_sizes
-        );
+        rt = runtime_init_instance(arena, arena, layout, MODE_SIMULATE, sm, heap.data());
         ASSERT_NE(rt, nullptr);
-        runtime_wire_arena_pointers(arena, layout, rt);
         ASSERT_TRUE(rt->sm_handle->init_per_ring(sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes));
     }
 
@@ -121,7 +118,7 @@ protected:
         EXPECT_EQ(header->sched_stall_core.load(), -1);
     }
 
-    void check_restart(bool prepared, uint32_t epoch) {
+    void check_restart(uint32_t epoch) {
         auto &orch = rt->orchestrator;
         orch.fatal = true;
         orch.inline_completed_tasks = 42;
@@ -144,9 +141,7 @@ protected:
             orch.tensor_map.last_cleanup[r] = 7;
         }
         std::fill_n(orch.tensor_map.bucket_epochs, orch.tensor_map.num_buckets, 17U);
-        const bool ok =
-            prepared ? runtime_reset_for_reuse_prepared(layout, rt) : runtime_reset_for_reuse(arena, layout, rt);
-        ASSERT_TRUE(ok);
+        ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
         EXPECT_FALSE(orch.fatal);
         EXPECT_EQ(orch.inline_completed_tasks, 0);
         EXPECT_EQ(orch.submit_seq, 0U);
@@ -212,27 +207,17 @@ TEST_F(PreparedRuntime, RejectsInvalidCapacityBeforeWritingHeader) {
     EXPECT_FALSE(rt->sm_handle->init_prepared(
         nullptr, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
     ));
-    EXPECT_FALSE(runtime_reset_for_reuse_prepared(layout, nullptr));
+    EXPECT_FALSE(runtime_reset_for_reuse(nullptr, sm));
 }
 
-TEST_F(PreparedRuntime, GenericAndPreparedRestartNormalEpoch) {
-    check_restart(false, 5);
-    check_restart(true, 5);
-}
+TEST_F(PreparedRuntime, InstanceRestartNormalEpoch) { check_restart(5); }
 
-TEST_F(PreparedRuntime, GenericAndPreparedRestartWrappedEpoch) {
-    check_restart(false, UINT32_MAX);
-    check_restart(true, UINT32_MAX);
-}
-TEST_F(PreparedRuntime, DestroyRewirePreservesAllocatorResourcesAcrossRuns) {
+TEST_F(PreparedRuntime, InstanceRestartWrappedEpoch) { check_restart(UINT32_MAX); }
+
+TEST_F(PreparedRuntime, ResidentInstanceRestartsAllocatorAtSameAddresses) {
     for (int invocation = 0; invocation < 3; ++invocation) {
-        runtime_destroy(rt, arena);
-        EXPECT_EQ(rt->orchestrator.tensor_map.buckets, nullptr);
-        runtime_wire_arena_pointers(arena, layout, rt);
-        ASSERT_TRUE(rt->sm_handle->init_prepared(
-            sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
-        ));
-        ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+        ASSERT_EQ(rt->orchestrator.tensor_map.buckets, arena.region_ptr(layout.offsets.orch.tensor_map.off_buckets));
+        ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
         uint64_t heap_offset = 0;
         for (int ring = 0; ring < CHIP_MAX_RING_DEPTH; ++ring) {
             auto &allocator = rt->orchestrator.rings[ring].task_allocator;
@@ -270,18 +255,19 @@ TEST_F(PreparedRuntime, InterruptedArenaRebuildUsesIndependentRecipeAndPreserves
     EXPECT_EQ(rt->scheduler.ring_sched_states[0].last_task_alive, 0);
     EXPECT_EQ(rt->orchestrator.fanin_seen_current_epoch, 1u);
     EXPECT_EQ(bootstrap->ready, 0u);
-    runtime_wire_arena_pointers(arena, layout, rt);
-    ASSERT_TRUE(rt->sm_handle->init_prepared(
-        sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
-    ));
-    ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+    ASSERT_EQ(rt->sm_handle, arena.region_ptr(layout.offsets.off_sm_handle));
+    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
+    EXPECT_EQ(rt->scheduler.ready_queues[0].slots, arena.region_ptr(layout.offsets.sched.off_ready_queue_slots[0]));
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
     EXPECT_TRUE(std::all_of(heap.begin(), heap.end(), [](char value) {
         return value == char{0x5a};
     }));
-    runtime_destroy(rt, arena);
     bootstrap->complete(true);
     EXPECT_TRUE(bootstrap->begin());
     EXPECT_EQ(bootstrap->ready, 0u);
+    ASSERT_EQ(rt->sm_handle, arena.region_ptr(layout.offsets.off_sm_handle));
+    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
+    EXPECT_EQ(rt->scheduler.ready_queues[0].slots, arena.region_ptr(layout.offsets.sched.off_ready_queue_slots[0]));
 }
 
 TEST_F(PreparedRuntime, ResetOrInitPreparedRestoresHeaderOnReuseAndFallback) {
@@ -458,11 +444,8 @@ TEST_F(PreparedRuntime, ResetPreparedFastRejectsBaseSizeAndGeometryMismatches) {
     ));
 }
 
-TEST_F(PreparedRuntime, ResetReuseSkipsUntouchedRingsWhileResettingTouchedAndDestroyedRings) {
-    ASSERT_TRUE(rt->sm_handle->init_prepared(
-        sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
-    ));
-    ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+TEST_F(PreparedRuntime, ResetReuseSkipsUntouchedRingsWhileResettingTouchedRings) {
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
 
     // Touched ring 0 mutates allocator, fanin_pool, and scheduler dep_pool state.
     auto &alloc0 = rt->orchestrator.rings[0].task_allocator;
@@ -477,10 +460,7 @@ TEST_F(PreparedRuntime, ResetReuseSkipsUntouchedRingsWhileResettingTouchedAndDes
     rt->scheduler.ring_sched_states[2].dep_pool.base[0].slot_state =
         reinterpret_cast<ChipTaskSlotState *>(uintptr_t{0x5678});
 
-    ASSERT_TRUE(rt->sm_handle->reset_prepared_fast(
-        sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
-    ));
-    ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
 
     EXPECT_EQ(rt->orchestrator.rings[0].task_allocator.task_head(), 0);
     EXPECT_EQ(rt->orchestrator.rings[0].fanin_pool.top, 1);
@@ -493,16 +473,11 @@ TEST_F(PreparedRuntime, ResetReuseSkipsUntouchedRingsWhileResettingTouchedAndDes
         reinterpret_cast<ChipTaskSlotState *>(uintptr_t{0x5678})
     );
 
-    // Destroy + re-wire resets ring_sched_states[].ring = nullptr while keeping clean
-    // dep_pool untouched on ring 2, and still re-binds ring and resets touched ring 0.
+    // A detached ring must rebind without clearing its clean dependency pool.
+    rt->scheduler.ring_sched_states[2].ring = nullptr;
     rt->orchestrator.rings[0].fanin_pool.base[0].clear();
     rt->scheduler.ring_sched_states[0].dep_pool.top = 2;
-    runtime_destroy(rt, arena);
-    runtime_wire_arena_pointers(arena, layout, rt);
-    ASSERT_TRUE(rt->sm_handle->reset_prepared_fast(
-        sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
-    ));
-    ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
     EXPECT_EQ(rt->scheduler.ring_sched_states[0].ring, sm_layout::ring_header_addr(sm, 0));
     EXPECT_EQ(rt->scheduler.ring_sched_states[0].dep_pool.top, 1);
     EXPECT_EQ(rt->scheduler.ring_sched_states[2].ring, sm_layout::ring_header_addr(sm, 2));

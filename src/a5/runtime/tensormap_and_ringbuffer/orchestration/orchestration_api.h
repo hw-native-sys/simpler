@@ -91,7 +91,7 @@ typedef struct RuntimeOps {
     TaskOutputTensors (*alloc_tensors)(RuntimeContext *rt, const CoreTaskArgs &args);
     TaskOutputTensors (*submit_dummy_task)(RuntimeContext *rt, const CoreTaskArgs &args);
 
-    // This-run core geometry from runtime_finalize_after_wire: MIX clusters
+    // This-run core geometry from runtime_bind_execution: MIX clusters
     // (one AIC each) and standalone AIV cores.
     int32_t (*available_cluster_count)(RuntimeContext *rt);
     int32_t (*available_aiv_count)(RuntimeContext *rt);

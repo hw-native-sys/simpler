@@ -262,10 +262,8 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
 
     std::memset(runtime_arena.base(), 0xA5, runtime_arena.total_size());
     std::vector<char> gm(static_cast<size_t>(total_heap));
-    RuntimeContext *rt =
-        runtime_init_data_from_layout(runtime_arena, layout, MODE_EXECUTE, sm, sm_size, gm.data(), heaps);
+    RuntimeContext *rt = runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
     ASSERT_NE(rt, nullptr);
-    runtime_wire_arena_pointers(runtime_arena, layout, rt);
 
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->tail.load(), 0);
@@ -285,16 +283,13 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     rt->aicore_mailbox->head.store(7);
     rt->aicore_mailbox->tail.store(7);
     rt->aicore_mailbox->entries[0].seq.store(7);
-    runtime_destroy(rt, runtime_arena);
-    rt = runtime_init_data_from_layout(runtime_arena, layout, MODE_EXECUTE, sm, sm_size, gm.data(), heaps);
+    rt = runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
     ASSERT_EQ(rt, original);
-    runtime_wire_arena_pointers(runtime_arena, layout, rt);
     EXPECT_EQ(rt->total_cycles, 0);
     EXPECT_EQ(rt->gm_heap_size, total_heap);
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->tail.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->entries[0].seq.load(), 0);
-    runtime_destroy(rt, runtime_arena);
 }
 
 TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
@@ -308,7 +303,7 @@ TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
 
     char sm = 0;
     char gm = 0;
-    EXPECT_EQ(runtime_init_data_from_layout(runtime_arena, layout, MODE_EXECUTE, &sm, 0, &gm, heaps), nullptr);
+    EXPECT_EQ(runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
 
     OrchestratorState orch{};
     EXPECT_FALSE(orch.init_data_from_layout(layout.offsets.orch, runtime_arena, &sm, &gm, heaps, ws));
