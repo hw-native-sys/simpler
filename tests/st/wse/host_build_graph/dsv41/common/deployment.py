@@ -9,6 +9,9 @@
 
 """Source reticle geometry and native model validation shared by DSv4.1 operators."""
 
+from collections.abc import Mapping, Set
+
+from .host_binding import core_words, pack_cores
 from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
 
 __all__ = [
@@ -27,12 +30,13 @@ __all__ = [
     "EXPERT_DOWN",
     "require_die",
     "core_lists",
+    "place_blocks",
     "pack_core_list",
     "CORE_LIST_WORDS",
     "balanced_expert_placement",
 ]
 
-CORE_LIST_WORDS = 2
+CORE_LIST_WORDS = core_words(ROWS * COLUMNS)
 
 SOURCE_REVISION = "7ac79f42060231d9b320d50587ae83337497b235"
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
@@ -59,13 +63,24 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
     return memories
 
 
+def _ordered_values(values):
+    if isinstance(values, (Mapping, Set, str, bytes)):
+        raise ValueError("placement requires ordered rows of Core IDs")
+    try:
+        return tuple(values)
+    except TypeError as exc:
+        raise ValueError("placement requires iterable rows of Core IDs") from exc
+
+
 def core_lists(placement, counts, *, first_core=0):
     """Validate per-Device rows indexed by local logical Block."""
     counts = (counts,) * RETICLES if isinstance(counts, int) else tuple(counts)
+    if len(counts) != RETICLES or any(type(n) is not int or not 0 <= n <= ROWS * COLUMNS for n in counts):
+        raise ValueError("expected one Block count in [0, 30] per Device")
     rows = (
         tuple(tuple(range(first_core, first_core + count)) for count in counts)
         if placement is None
-        else tuple(tuple(row) for row in placement)
+        else tuple(_ordered_values(row) for row in _ordered_values(placement))
     )
     if len(rows) != RETICLES:
         raise ValueError("placement requires one Core list per Device")
@@ -77,15 +92,23 @@ def core_lists(placement, counts, *, first_core=0):
     return rows
 
 
+def place_blocks(defaults, placement):
+    """Keep each logical rank on its child, applying rows in local submission order."""
+    defaults = tuple(defaults)
+    local = [[] for _ in range(RETICLES)]
+    for child, core in defaults:
+        local[child].append(core)
+    rows = core_lists(local if placement is None else placement, tuple(map(len, local)))
+    by_child = tuple(map(iter, rows))
+    return tuple((child, next(by_child[child])) for child, _ in defaults)
+
+
 def pack_core_list(row):
     """Match CoreList in core_placement.h: twelve 5-bit Core IDs per scalar."""
-    words = [0] * CORE_LIST_WORDS
-    for block, core in enumerate(row):
-        words[block // 12] |= core << (5 * (block % 12))
-    return words
+    return pack_cores(row, capacity=ROWS * COLUMNS, core_limit=ROWS * COLUMNS)
 
 
-def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False):
+def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False, placement=None):
     """Map source ranks to balanced Core owners, keeping four expert roots apart.
 
     This Host binding has no source mathematical counterpart. Source rank order
@@ -121,4 +144,5 @@ def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False):
         # Child indices always refer to the original selected Device list.
         actual_child = devices.index(physical[child])
         result.append((actual_child, core, physical[child]))
-    return tuple(result)
+    slots = place_blocks(((child, core) for child, core, _ in result), placement)
+    return tuple((child, core, devices[child]) for child, core in slots)

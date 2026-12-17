@@ -23,8 +23,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     check_registration,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
+from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
+from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
 from . import application
 
@@ -33,7 +36,7 @@ def _read(worker, address, nbytes):
     buffer = worker.create_buffer(nbytes)
     try:
         worker.copy_from(buffer, address)
-        return bytes(buffer.shm.buf)
+        return bytes(buffer.host_view())
     finally:
         worker.release_buffer(buffer)
 
@@ -74,7 +77,10 @@ def _outputs(deployment):
     return result
 
 
-def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_case(
+    case, work, *, platform="wsesim", chip_level=0, placement=None, expected_rows=None, device_ids=(0, 1, 2, 3)
+):
+    assert (placement is None) == (expected_rows is None)
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -93,7 +99,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
         shared = [D.IN, D.INOUT, D.INOUT]
         check_registration(
             compiled.chip,
-            chip_args=[D.INOUT] * 20 + shared + [D.SCALAR] * 11,
+            chip_args=[D.INOUT] * 20 + shared + [D.SCALAR] * (9 + CORE_LIST_WORDS),
             core_args=[D.INOUT] + shared + [D.SCALAR] * 7,
         )
         entry = compiled.register(worker)
@@ -106,6 +112,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             deployment = program.prepare(
                 worker,
                 inputs,
+                placement=placement,
                 build_dir=work / "transfer-build",
                 pto_isa_root=None,
                 device_ids=device_ids,
@@ -113,13 +120,28 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
+            plans = deployment.metadata["batch_storage"]
+            assert len(plans) == len(inputs["batches"])
+            assert len({id(plan.binding) for plan in plans}) == len(plans)
             for batch in range(len(inputs["batches"])):
                 deployment.launch_batch(entry, batch, config=config).wait(timeout=600)
+                if expected_rows is not None:
+                    check_arenas(
+                        deployment,
+                        expected_rows,
+                        inputs.get("members", range(80)),
+                        offset=16 * 1024**2 + batch * L.ARENA,
+                    )
                 suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
                 result.update({name + suffix: value for name, value in _outputs(deployment).items()})
-            check_compressor(
-                work / "capture", entry, device_ids, inputs["members"], batches=len(inputs["batches"]), collect=True
+            if expected_rows is not None:
+                check_launches(config, entry, expected_rows, [20] * (4 * len(plans)), group_devices=device_ids)
+            expected_placement = (
+                [(child, core) for child, row in enumerate(expected_rows) for core in row]
+                if expected_rows is not None
+                else [(owner % 4, owner // 4) for owner in inputs.get("members", range(80))]
             )
+            check_compressor(work / "capture", entry, device_ids, expected_placement, batches=len(plans), collect=True)
             # Every source-declared collected copy is exact against its first replica.
             for name, value in result.items():
                 if name.startswith(("latent_out", "q_gather")):

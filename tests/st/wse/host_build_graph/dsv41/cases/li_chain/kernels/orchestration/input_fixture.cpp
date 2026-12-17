@@ -8,21 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_placement.h"
 #include <vector>
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 21}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = 21 + dsv41::CoreListWords};
+}
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     constexpr unsigned count = 20;
+    const dsv41::CoreList cores(args, 1);
     const unsigned child = args.scalar<unsigned>(0);
     std::vector<CoreTaskArgs> blocks(count);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned core = 0; core < count; ++core) {
-        blocks[core].add_inout(args.tensor(core).ref());
-        blocks[core].add_scalar(4 * core + child);
-        launch.placement.emplace_back(core);
-        launch.block_args.push_back(&blocks[core]);
+    for (unsigned block = 0; block < count; ++block) {
+        blocks[block].add_inout(args.tensor(block).ref());
+        blocks[block].add_scalar(4 * block + child);
+        launch.placement.emplace_back(cores.core_at(block));
+        launch.block_args.push_back(&blocks[block]);
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);

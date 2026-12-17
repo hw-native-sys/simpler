@@ -47,7 +47,7 @@ def _check_attention_sources(front, attention):
                 )
 
 
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -77,6 +77,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             worker,
             inputs,
             built=built,
+            stage_placements=stage_placements,
             build_dir=work / "build",
             config=config,
             pto_isa_root=None,
@@ -86,6 +87,11 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         checks = golden.check(actual, expected)
         stages = binding.stages
         _check_attention_sources(stages["front"], stages["swa"])
+        for name, rows in (stage_placements or {}).items():
+            stage = stages[name]
+            slots = [(e.child, e.core) for e in stage.arenas] if name in ("gate", "ffn") else stage.placement
+            for child, row in enumerate(rows):
+                assert tuple(core for c, core in slots if c == child) == row
         functional = {}
         for name in ("gate", "ffn"):
             roots = [stages[name].arenas[r] for r in (0, 30, 60, 90)]

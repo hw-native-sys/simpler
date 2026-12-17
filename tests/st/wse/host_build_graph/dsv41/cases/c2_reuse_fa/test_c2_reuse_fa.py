@@ -41,13 +41,17 @@ def read(worker, address, shape, dtype):
     host = worker.create_buffer(count)
     try:
         worker.copy_from(host, address)
-        return np.frombuffer(host.shm.buf, dtype=dtype).copy().reshape(shape)
+        return np.frombuffer(host.host_view(), dtype=dtype).copy().reshape(shape)
     finally:
         worker.release_buffer(host)
 
 
-@pytest.mark.parametrize("case", application.cases)
-def test_c2_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+@pytest.mark.parametrize(
+    "case, remap",
+    [pytest.param(name, False, id=name) for name in application.cases]
+    + [pytest.param("fixed_batch", True, id="remapped")],
+)
+def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -69,6 +73,9 @@ def test_c2_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
             pytest.fail("invalid C2 inputs reached a device write")
 
         def run(inputs):
+            if remap:
+                owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
+                inputs = dict(inputs, scope_owners=owners)
             if case == "full_640":
                 # Source each header on the next Device and rotate each Device's Core map independently.
                 owners = tuple(
@@ -134,8 +141,9 @@ def test_c2_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
                             slots = 128 * inputs["table"][ids // 128] + ids % 128
                             rows = read(worker, fields["records"].address, (len(ids), 320), "u1")
                             np.testing.assert_array_equal(rows, inputs["pool"][slots])
-                addresses = deployment.output_addresses
-                bits = np.stack([read(worker, addresses[key], (32, 512), "<u2") for key in sorted(addresses)])
+                bits = np.stack(
+                    [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
+                )
                 actual = (bits.astype("<u4") << 16).view("<f4")
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)

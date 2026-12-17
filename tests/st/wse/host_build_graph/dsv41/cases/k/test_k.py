@@ -59,3 +59,15 @@ def test_k_public_binding(request, source_mode, tmp_path, st_device_ids):
         source_mode=source_mode,
         device_ids=st_device_ids,
     )
+
+
+def test_k_remapped(request, tmp_path, st_device_ids):
+    run_case(
+        "pipeline",
+        tmp_path,
+        profile=os.environ["DSV41_PROFILE"],
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        source_mode="latent",
+        placement=((17, 3, 25, 8, 1, 29, 12, 6), (), (), ()),
+    )

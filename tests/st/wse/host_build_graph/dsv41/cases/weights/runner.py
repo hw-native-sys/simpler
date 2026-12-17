@@ -18,6 +18,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
@@ -28,7 +29,7 @@ def _read(worker, address, nbytes):
     buffer = worker.create_buffer(nbytes)
     try:
         worker.copy_from(buffer, address)
-        return bytes(buffer.shm.buf)
+        return bytes(buffer.host_view())
     finally:
         worker.release_buffer(buffer)
 
@@ -77,7 +78,7 @@ def _check_reduction(worker, deployment):
         assert _read(worker, source, 128) == result[128 * row : 128 * (row + 1)]
 
 
-def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -100,6 +101,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             deployment = program.prepare(
                 worker,
                 inputs,
+                placement=placement,
                 build_dir=work / "transfer-build",
                 pto_isa_root=None,
                 device_ids=device_ids,
@@ -107,7 +109,12 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            deployment.launch(entry, config=config).wait(timeout=600)
+            completion = deployment.launch(entry, config=config)
+            completion.wait(timeout=600)
+            if placement is not None:
+                check_arenas(deployment, placement, range(80))
+                check_endpoint(worker, deployment.weight, device_ids, 1, placement[1][9])
+                check_launches(config, entry, placement, [20] * 3, group_devices=device_ids)
             _check_reduction(worker, deployment)
             return _outputs(deployment)
 

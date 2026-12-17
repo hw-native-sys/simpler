@@ -13,6 +13,7 @@ import os
 
 import pytest
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import remapped_rows
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.application import cases
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import run_case
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -34,4 +35,16 @@ def test_lm_head(request, case, tmp_path, st_device_ids):
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         device_ids=st_device_ids,
+    )
+
+
+def test_lm_head_placement_remapped(request, tmp_path, st_device_ids):
+    rows = remapped_rows(30)
+    run_case(
+        "full_vocabulary",
+        tmp_path,
+        profile=os.environ["DSV41_PROFILE"],
+        device_ids=st_device_ids,
+        placement=rows,
+        chip_level=requested_chip_level(request, default=2),
     )

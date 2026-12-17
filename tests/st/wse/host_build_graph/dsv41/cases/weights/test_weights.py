@@ -11,6 +11,7 @@
 
 import pytest
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import remapped_rows
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from .application import cases
@@ -34,5 +35,25 @@ def test_resident_hc_norm_live_completion(request, tmp_path, st_device_ids):
     run_resident(
         tmp_path / "resident_hc_norm_live_completion",
         chip_level=requested_chip_level(request),
+        device_ids=st_device_ids,
+    )
+
+
+def test_weights_placement_remapped(request, tmp_path, st_device_ids):
+    rows = remapped_rows(20)
+    run_case(
+        "projection_pipeline",
+        tmp_path,
+        device_ids=st_device_ids,
+        placement=rows,
+        chip_level=requested_chip_level(request, default=2),
+    )
+
+
+def test_weights_resident_remapped(request, tmp_path, st_device_ids):
+    run_resident(
+        tmp_path,
+        placement=remapped_rows(20),
+        chip_level=requested_chip_level(request, default=2),
         device_ids=st_device_ids,
     )

@@ -16,6 +16,8 @@ import numpy as np
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
+
 from ...common.exchange.native import upload
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
@@ -24,14 +26,18 @@ from ..common.native_validation import read
 from . import application, golden
 
 
-def check_owners(binding, device_ids, owners):
+def check_owners(binding, device_ids, owners, placement=None):
     for rank, arena in enumerate(binding.arenas):
         child, core = owners[rank] % 4, owners[rank] // 4
+        if placement is not None:
+            core = placement[child][rank // 4]
+            for endpoint in (arena, binding.residual[rank], binding.outputs["y"][rank]):
+                check_endpoint(binding.worker, endpoint, device_ids, child, core)
         assert (arena.child, arena.device_id, arena.core) == (child, device_ids[child], core)
         assert binding.outputs["y"][rank].address.base == arena.address.base + (L.ARENA if binding.all_masked else L.Y)
 
 
-def run_case(case, work, *, chip_level=0, device_ids):
+def run_case(case, work, *, chip_level=0, device_ids, placement=None):
     work = Path(work)
     owners = tuple(range(1, 120)) + (0,) if case == "remapped" else tuple(range(120))
     worker = Worker(
@@ -54,14 +60,18 @@ def run_case(case, work, *, chip_level=0, device_ids):
             if case == "remapped":
                 with np.testing.assert_raises_regex(ValueError, "requires an explicit owners"):
                     application.deploy(worker, inputs, case=case, device_ids=device_ids)
-            binding = application.deploy(worker, inputs, case=case, owners=owners, device_ids=device_ids)
+            binding = application.deploy(
+                worker, inputs, case=case, owners=owners, placement=placement, device_ids=device_ids
+            )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
             completion = binding.launch(entry, config=config)
             if completion is not None:
                 completion.wait(timeout=600)
-            check_owners(binding, device_ids, owners)
+            check_owners(binding, device_ids, owners, placement)
+            if placement is not None:
+                check_launches(config, entry, placement, [1, 20, 20, 20])
             outputs = {}
             for name, endpoints in binding.outputs.items():
                 dtype = "bf16" if name in ("kv", "y", "low_amplitude_y") else "u1"
@@ -69,7 +79,23 @@ def run_case(case, work, *, chip_level=0, device_ids):
                 outputs[name] = np.stack([read(worker, e, dtype, (rows, -1)) for e in endpoints])
                 names[id(outputs[name])] = name
             if case == "fixed_batch":
-                _check_layer_lookup(worker, inputs, owners, device_ids, entry, work, outputs["y"], evidence, chip_level)
+                lookup_inputs = inputs
+                if placement is not None:
+                    lookup_inputs = dict(inputs, x=dict(endpoints=binding.residual, completion=completion))
+                    with np.testing.assert_raises_regex(ValueError, "Resident residual"):
+                        program.deploy(worker, lookup_inputs, owners=owners, device_ids=device_ids)
+                _check_layer_lookup(
+                    worker,
+                    lookup_inputs,
+                    owners,
+                    device_ids,
+                    entry,
+                    work,
+                    outputs["y"],
+                    evidence,
+                    chip_level,
+                    placement,
+                )
             if case == "all_masked":
                 check_passthrough(worker, device_ids, binding, completion, entry, work, chip_level)
             return outputs
@@ -137,15 +163,18 @@ def verify_handoff(worker, binding, inputs):
     return {"bypass": False}
 
 
-def _check_layer_lookup(worker, inputs, owners, device_ids, entry, work, reference, evidence, chip_level):
+def _check_layer_lookup(worker, inputs, owners, device_ids, entry, work, reference, evidence, chip_level, placement):
     quiet = program.deploy(
         worker,
         inputs,
         owners=owners,
         device_ids=device_ids,
         lookup_outputs=False,
+        placement=placement,
         arena_offset=8 * 1024**2,
     )
+    if placement is not None:
+        assert quiet.residual is inputs["x"]["endpoints"]
     assert tuple(quiet.outputs) == ("y",) and quiet.write_lookup is False
     config = CallConfig()
     config.enable_chip_swimlane = chip_level

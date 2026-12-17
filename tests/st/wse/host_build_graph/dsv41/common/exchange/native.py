@@ -31,7 +31,7 @@ from ..tensor_transfer import reject_source_destination_overlaps
 def upload(worker, address, payload):
     host = worker.create_buffer(len(payload))
     try:
-        host.shm.buf[:] = payload
+        host.host_view()[:] = payload
         worker.copy_to(address, host)
     finally:
         worker.release_buffer(host)

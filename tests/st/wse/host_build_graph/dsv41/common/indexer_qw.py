@@ -17,7 +17,7 @@ from simpler.task_interface import CallConfig, TaskHandle
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
-from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, require_die
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k_program
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.latent_binding import validate_latent_source
@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deplo
     GUARD,
     NATIVE_FIELDS,
     pack_initial_states,
+    placement_of,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import (
     validate_source as validate_qr,
@@ -229,7 +230,7 @@ def _k_fields(inputs):
     return result
 
 
-def _preflight(memories, devices, owners, q_inputs, weight_members, k_inputs, offsets, live):
+def _preflight(memories, devices, owners, q_inputs, weight_members, k_inputs, offsets, live, q_cores, k_cores):
     writes = []
     ledger = []
 
@@ -253,8 +254,9 @@ def _preflight(memories, devices, owners, q_inputs, weight_members, k_inputs, of
 
     fields = _q_fields(q_inputs, owners)
     extent = fields[-1][1] + fields[-1][2]
-    for owner, physical in enumerate(q_inputs["scope_owners"]):
-        child, core = divmod(physical, 30) if owners == CORES else (physical % 4, physical // 4)
+    for owner, slot in enumerate(q_inputs["scope_owners"]):
+        child, block = placement_of(slot, owners)
+        core = q_cores[child][block]
         append("q", owner, child, core, (("arena_and_layout", 0, extent),))
         for name, relative, size in fields:
             ledger.append(
@@ -274,7 +276,7 @@ def _preflight(memories, devices, owners, q_inputs, weight_members, k_inputs, of
     if k_inputs is not None:
         members = tuple(k_inputs.get("k_members", range(8)))
         for rank, fields in _k_fields(k_inputs).items():
-            append("k", members[rank], 0, rank, fields)
+            append("k", members[rank], 0, k_cores[0][rank], fields)
     host_binding.validate(memories, devices, live=live, writes=writes)
     for left, (left_name, left_endpoint) in enumerate(writes):
         for right_name, right_endpoint in writes[left + 1 :]:
@@ -443,7 +445,7 @@ class Binding:
         )
 
 
-def prepare(  # noqa: PLR0912
+def prepare(  # noqa: PLR0912, PLR0913
     worker,
     inputs,
     *,
@@ -453,6 +455,8 @@ def prepare(  # noqa: PLR0912
     device_ids=(0, 1, 2, 3),
     resident_cores=None,
     scope_owners=None,
+    q_placement=None,
+    k_placement=None,
     build_dir=None,
     pto_isa_root=None,
 ):
@@ -535,9 +539,17 @@ def prepare(  # noqa: PLR0912
         raise ValueError("weight member outside LI resident scope")
     if any(sum(owner % 4 == child for owner in members) != 20 for child in range(4)):
         raise ValueError("source weights membership requires twenty owners on each Device")
-    frames = _preflight(memories, devices, owners, q_inputs, members, k_inputs, offsets, live)
+    q_cores = core_lists(q_placement, owners // 4)
+    k_cores = core_lists(k_placement, (8 if with_k else 0, 0, 0, 0))
+    frames = _preflight(memories, devices, owners, q_inputs, members, k_inputs, offsets, live, q_cores, k_cores)
     q_binding = q_program.prepare(
-        worker, q_inputs, memories=memories, device_ids=devices, global_offset=global_offset, arena_offset=offsets["q"]
+        worker,
+        q_inputs,
+        placement=q_cores,
+        memories=memories,
+        device_ids=devices,
+        global_offset=global_offset,
+        arena_offset=offsets["q"],
     )
     weight_binding = weights_program.prepare(
         worker,
@@ -565,6 +577,7 @@ def prepare(  # noqa: PLR0912
             global_offset=cursor,
             workspace_offset=offsets["k"],
             live_endpoints=protected,
+            placement=k_cores,
         )
         cursor = k_binding.next_global_offset
     query_endpoints = tuple(
@@ -648,7 +661,7 @@ def prepare_scan(
     live = [("weight", source), *projection.source_endpoints]
     writes = []
     for owner, (token, stripe) in enumerate(_owners(groups)):
-        child, core = divmod(projection.owners[owner], 30)
+        child, core, _ = projection.q_binding.placement[owner]
         record = projection.q["records"][owner]
         if (record.child, record.core, record.device_id) != (child, core, device_ids[child]):
             raise ValueError("scan Q must be local to its placed scan owner")

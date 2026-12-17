@@ -41,7 +41,7 @@ def read(worker, address, shape, dtype):
     host = worker.create_buffer(count)
     try:
         worker.copy_from(host, address)
-        return np.frombuffer(host.shm.buf, dtype=dtype).copy().reshape(shape)
+        return np.frombuffer(host.host_view(), dtype=dtype).copy().reshape(shape)
     finally:
         worker.release_buffer(host)
 
@@ -89,8 +89,9 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                addresses = deployment.output_addresses
-                bits = np.stack([read(worker, addresses[key], (32, 512), "<u2") for key in sorted(addresses)])
+                bits = np.stack(
+                    [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
+                )
                 actual = (bits.astype("<u4") << 16).view("<f4")
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)

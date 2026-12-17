@@ -22,6 +22,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
 from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback import golden as cache_golden
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_main_cache, cache_slots
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import layout as L
@@ -31,7 +32,20 @@ from . import golden
 from .runner import _outputs, _read, compare
 
 
-def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
+def _check_resident_placement(deployment, placement, members, sources):
+    check_arenas(deployment, placement, members)
+    for batch, plan in enumerate(deployment.metadata["batch_transfers"]):
+        for rank, _, destination, _ in plan.receivers:
+            child, core = deployment.placement[rank]
+            check_endpoint(deployment.worker, destination, deployment.device_ids, child, core)
+            assert destination.address == deployment.addresses[rank] + (L.FOLLOWING if batch else L.X)
+            assert (
+                sources[batch]["shards"][rank]["endpoint"]
+                is deployment.metadata["batch_bindings"][batch]["shards"][rank]["endpoint"]
+            )
+
+
+def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
     if case not in ("norm", "norm_following", "norm_following_main_cache"):
         raise ValueError("unknown original resident compressor mode")
     work = Path(work)
@@ -115,6 +129,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 worker,
                 inputs,
                 arena_offset=source.address.base - window.base,
+                placement=placement,
                 members=members,
                 build_dir=work / "build-transfer",
                 pto_isa_root=pin,
@@ -137,7 +152,13 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         )
         sources[-1].update(live_source)
         deployment = program.prepare(
-            worker, inputs, members=members, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
+            worker,
+            inputs,
+            placement=placement,
+            members=members,
+            build_dir=work / "build-transfer",
+            pto_isa_root=pin,
+            device_ids=device_ids,
         )
         cache_checks = []
         expected = golden.reference(logical)
@@ -180,6 +201,9 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 axis=1,
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
+        if placement is not None:
+            _check_resident_placement(deployment, placement, members, sources)
+            check_launches(config, entry, placement, [20] * (2 * (3 * count + 1)), group_devices=device_ids)
         sync = {"status": "not requested"}
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
             trace = generate_group_trace(work / "capture")

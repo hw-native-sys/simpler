@@ -20,7 +20,7 @@ import numpy as np
 from simpler.task_interface import CallConfig
 
 from .....common import host_binding
-from .....common.deployment import EXPERT_UP, require_die
+from .....common.deployment import EXPERT_UP, FA_GROUPS, core_lists, require_die
 from .....common.host_binding import resident_dependencies
 from .....common.tensor_transfer import Endpoint
 from .....operators.engram import program as engram
@@ -69,6 +69,7 @@ class Binding:
     runs: list = field(default_factory=list)
     outputs: dict = field(default_factory=dict)
     capture_prefix: str = ""
+    stage_placements: dict = field(default_factory=dict)
     stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
 
     def offset(self, name, default=None):
@@ -250,6 +251,7 @@ def _prepare(binding, module, name, inputs):
         inputs,
         device_ids=binding.device_ids,
         arena_offset=binding.offset(name),
+        placement=binding.stage_placements.get(name),
         global_offset=binding.next_global_offset,
         build_dir=binding.build_dir / name,
         pto_isa_root=binding.pto_isa_root,
@@ -288,6 +290,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         binding.worker,
         dict(weights=inputs["gate"][0], bias=inputs["gate"][1], external_mx=inputs["ep_mx"], options=opts),
         sram_offset=binding.offset("gate"),
+        placement=binding.stage_placements.get("gate"),
         global_offset=binding.next_global_offset,
         device_ids=binding.device_ids,
         resident=dict(xffn=mixed["xffn"]["endpoints"]),
@@ -310,6 +313,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
             keep_down_shards=publish_layer_output,
         ),
         sram_offset=binding.offset("ffn"),
+        placement=binding.stage_placements.get("ffn"),
         global_offset=binding.next_global_offset,
         device_ids=binding.device_ids,
         resident=routed.resident_outputs(),
@@ -364,6 +368,23 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     return binding.outputs
 
 
+def validate_stage_placements(stage_placements):
+    """Normalize per-child output layouts before any operator writes SRAM."""
+    counts = {"wo_input": 30, "wo_projection": 20, "hc_ffn": 20, "gate": 30, "ffn": 30}
+    rows = {}
+    if stage_placements is None:
+        return rows
+    if not isinstance(stage_placements, dict):
+        raise ValueError("stage_placements must be a dictionary")
+    for name, placement in stage_placements.items():
+        if name not in counts:
+            raise ValueError(f"unsupported output stage placement: {name}")
+        if placement is None:
+            raise ValueError(f"{name} requires explicit placement rows")
+        rows[name] = core_lists(placement, counts[name])
+    return rows
+
+
 def create_binding(
     worker,
     *,
@@ -374,12 +395,14 @@ def create_binding(
     config=None,
     pto_isa_root=None,
     stage_offsets=None,
+    stage_placements=None,
 ):
     """Build host metadata. The first operator validates device windows after its resident inputs complete."""
     config = config or CallConfig()
     offsets = dict(OFFSETS, **({} if stage_offsets is None else stage_offsets))
     if any(type(value) is not int or value < 0 or value % 512 for value in offsets.values()):
         raise ValueError("stage bases must be nonnegative 512-byte SRAM offsets")
+    rows = validate_stage_placements(stage_placements)
     return Binding(
         worker,
         tuple(device_ids),
@@ -390,6 +413,7 @@ def create_binding(
         global_offset,
         capture_prefix=config.output_prefix,
         stage_offsets=offsets,
+        stage_placements=rows,
     )
 
 
@@ -404,6 +428,7 @@ def deploy(
     config=None,
     pto_isa_root=None,
     stage_offsets=None,
+    stage_placements=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     if inputs.get("publish_layer_output", False) and "combine" not in built:
@@ -417,6 +442,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets,
+        stage_placements=stage_placements,
     )
     cache = input_window(binding, inputs, attention_frames=_swa_frames)
     slots, sink = inputs["sliding"]
@@ -424,7 +450,7 @@ def deploy(
     for token in range(8):
         for half in range(2):
             for lane in range(5):
-                owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
+                owner = FA_GROUPS[2 * token + half][lane]
                 linked[token, half, lane] = dict(
                     query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
                 )
@@ -441,14 +467,6 @@ def deploy(
     binding.complete(
         worker.submit(lambda orch, _args, _config: attention.launch(orch, handle, config)), registrations=(handle,)
     )
-    attention_outputs = []
-    for token in range(8):
-        for half in range(2):
-            child = token // 2
-            core = 3 * (token % 2) + half
-            attention_outputs.append(
-                Endpoint(attention.output_addresses[token, half], 32768, child, core, device_ids[child])
-            )
-    output_ffn(binding, dict(inputs, front=cache, attention=tuple(attention_outputs)))
+    output_ffn(binding, dict(inputs, front=cache, attention=attention.output_endpoints))
     binding.outputs["window"] = tuple(cache.outputs["window"][owner] for owner in sorted(cache.outputs["window"]))
     return binding

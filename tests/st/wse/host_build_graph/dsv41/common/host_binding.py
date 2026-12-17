@@ -20,12 +20,12 @@ def core_words(count):
     return (count + CORES_PER_WORD - 1) // CORES_PER_WORD
 
 
-def pack_cores(cores, *, capacity=CORE_CAPACITY, distinct=True):
+def pack_cores(cores, *, capacity=CORE_CAPACITY, distinct=True, core_limit=CORE_CAPACITY):
     """Encode physical IDs in submission order. The runtime checks device availability."""
     words = [0] * core_words(capacity)
     seen = set()
     for index, core in enumerate(cores):
-        if index >= capacity or type(core) is not int or not 0 <= core < CORE_CAPACITY:
+        if index >= capacity or type(core) is not int or not 0 <= core < min(core_limit, CORE_CAPACITY):
             raise ValueError("physical Core list exceeds the wire format")
         if distinct and core in seen:
             raise ValueError("expected distinct physical cores")

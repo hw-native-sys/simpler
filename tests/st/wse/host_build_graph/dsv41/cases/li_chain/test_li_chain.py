@@ -76,3 +76,14 @@ def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
             check_projection(path / "capture", st_device_ids, with_k=True, li=True)
             application.example("li_chain", lambda _: runner._read_outputs(worker, binding, None), runner.compare)
         registration.retire(completion)
+
+
+def test_li_chain_remapped(request, tmp_path, st_device_ids):
+    run_case(
+        "li_chain_bound",
+        tmp_path,
+        profile=os.environ["DSV41_PROFILE"],
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        remap=True,
+    )

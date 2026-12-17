@@ -45,7 +45,7 @@ def read(worker, endpoint, *, bf16=False, shape=None):
     host = worker.create_buffer(endpoint.nbytes)
     try:
         worker.copy_from(host, endpoint.address)
-        value = np.frombuffer(host.shm.buf, dtype="<u2" if bf16 else "<i4").copy()
+        value = np.frombuffer(host.host_view(), dtype="<u2" if bf16 else "<i4").copy()
     finally:
         worker.release_buffer(host)
     if bf16:
@@ -53,7 +53,9 @@ def read(worker, endpoint, *, bf16=False, shape=None):
     return value.reshape(shape) if shape else value
 
 
-def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile, *, chip_level, bound_cache=False):
+def _run_whole_operator(
+    case, tmp_path, st_platform, st_device_ids, native_profile, *, chip_level, bound_cache=False, remap=False
+):
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
@@ -75,6 +77,10 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 memory.get_base_addr(coreid=30)
 
         def run(inputs):
+            owners = range(120)
+            if remap:
+                owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
+                inputs = dict(inputs, scope_owners=owners)
             bound_inputs = inputs
             global_offset = 0
             if bound_cache:
@@ -140,7 +146,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 assert len(selections) == 80
                 for (token, half, lane), endpoint in selections.items():
                     owner = LI_GROUPS[token][5 * half + lane]
-                    assert (endpoint.child, endpoint.core) == divmod(owner, 30)
+                    assert (endpoint.child, endpoint.core) == divmod(owners[owner], 30)
                     np.testing.assert_array_equal(
                         read(worker, endpoint), views["selected_positions"][LI_GROUPS[token][0]]
                     )
@@ -194,4 +200,16 @@ def test_c1_retrieval_bound_cache(request, tmp_path, st_platform, st_device_ids,
         native_profile,
         chip_level=requested_chip_level(request),
         bound_cache=True,
+    )
+
+
+def test_c1_retrieval_remapped(request, tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator(
+        "fixed_batch",
+        tmp_path,
+        st_platform,
+        st_device_ids,
+        native_profile,
+        chip_level=requested_chip_level(request),
+        remap=True,
     )

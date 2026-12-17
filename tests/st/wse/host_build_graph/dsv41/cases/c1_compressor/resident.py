@@ -114,7 +114,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 )
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_compressor(work / "capture", entry, device_ids, members, batches=2 * count, collect=False)
+        check_compressor(work / "capture", entry, device_ids, deployment.placement, batches=2 * count, collect=False)
         # Original non-collect batches reuse one projection arena after consumption.
         assert len(deployment.metadata["batch_bindings"]) == count
         for batch, source_binding in enumerate(sources):

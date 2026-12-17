@@ -8,24 +8,22 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 9};
+    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 6 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), entry = args.scalar<unsigned>(1), slot = args.scalar<unsigned>(2),
                    capacity = args.scalar<unsigned>(3), barriers = args.scalar<unsigned>(4);
     if (!count || count > 30) __builtin_trap();
     const auto device = rt_wse_device_id();
-    auto core_at = [&](unsigned i) {
-        return unsigned((args.scalar<uint64_t>(5 + i / 12) >> (5 * (i % 12))) & 31);
-    };
+    const dsv41::CoreList cores(args, 5);
     if (barriers)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned i = 0; i < count; ++i)
-                members.push_back({device, core_at(i), pe});
+                members.push_back({device, cores.core_at(i), pe});
             rt_define_wse_group(pe, members);
         }
     CoreTaskArgs blocks[30];
@@ -38,7 +36,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[i].add_input(args.tensor(3 * i + 2).ref());
         blocks[i].add_input(args.tensor(3 * count).ref());
         blocks[i].add_scalar(entry, device, slot, capacity);
-        launch.placement.emplace_back(core_at(i));
+        launch.placement.emplace_back(cores.core_at(i));
         launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;

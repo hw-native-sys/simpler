@@ -15,6 +15,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 
 
 def build_fixture(build_dir, *, pto_isa_root=None):
@@ -33,7 +34,7 @@ def build_fixture(build_dir, *, pto_isa_root=None):
         ),
     )
     return ChipCallable.build(
-        signature=[D.INOUT] * 20 + [D.SCALAR],
+        signature=[D.INOUT] * 20 + [D.SCALAR] * (1 + CORE_LIST_WORDS),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration(

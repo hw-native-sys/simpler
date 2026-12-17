@@ -35,3 +35,14 @@ def test_q(request, case, tmp_path, st_device_ids):
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
+
+
+def test_q_remapped(request, tmp_path, st_device_ids):
+    run_case(
+        "routes_default",
+        tmp_path,
+        profile=os.environ["DSV41_PROFILE"],
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        remap=True,
+    )

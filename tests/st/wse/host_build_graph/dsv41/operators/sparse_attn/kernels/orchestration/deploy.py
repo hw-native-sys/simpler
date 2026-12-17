@@ -75,7 +75,7 @@ def upload(worker, address, data):
 class Deployment:
     task_args_by_device: list
     outputs: dict
-    output_addresses: dict
+    output_endpoints: tuple
     workspaces: dict
     device_ids: tuple
 
@@ -162,7 +162,8 @@ def bind_chained(  # noqa: PLR0912
                     if source is not None:
                         live.append((f"{name}{key}", source))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    tasks, outputs, addresses = [], {}, {}
+    tasks, outputs = [], {}
+    endpoints = []
     for child in range(4):
         task = TaskArgs()
         for token in range(2 * child, 2 * child + 2):
@@ -198,12 +199,13 @@ def bind_chained(  # noqa: PLR0912
                         task.add_tensor(native.get(name, dummy), direction)
                     if lane == 0:
                         address = workspace + OUTPUT
-                        addresses[token, half] = address
+                        _, core = placement(token, half, lane, device_ids, physical)
+                        endpoints.append(Endpoint(address, 32768, child, core, device_ids[child]))
                         outputs[token, half] = address.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
         for word in pack_core_list(cores[child]):
             task.add_scalar(word)
         tasks.append(task)
-    return Deployment(tasks, outputs, addresses, dict(workspaces), device_ids)
+    return Deployment(tasks, outputs, tuple(endpoints), dict(workspaces), device_ids)
 
 
 def _cache_positions(cache, table, ids):

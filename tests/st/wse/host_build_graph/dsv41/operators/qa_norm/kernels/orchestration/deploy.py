@@ -139,7 +139,7 @@ def bind_qa_norm(
     host_size = ARENA_BYTES - write_offset
     host = worker.create_buffer(host_size)
     try:
-        host.shm.buf[:] = bytes(host_size)
+        host.host_view()[:] = bytes(host_size)
         if qa_bytes is not None:
             host.shm.buf[qa_offset : qa_offset + qa_size] = qa_bytes
         gamma_start = gamma_offset - write_offset

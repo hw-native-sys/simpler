@@ -11,7 +11,7 @@
 #include "../core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * 6 + 4};
+    return {.expected_arg_count = 20 * 6 + 2 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const dsv41::CoreList cores(args, 2);

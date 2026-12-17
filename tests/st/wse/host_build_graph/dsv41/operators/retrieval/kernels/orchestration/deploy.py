@@ -57,7 +57,7 @@ def upload(worker, address, data):
     payload = data if isinstance(data, bytes) else np.ascontiguousarray(data).tobytes()
     host = worker.create_buffer(len(payload))
     try:
-        host.shm.buf[:] = payload
+        host.host_view()[:] = payload
         worker.copy_to(address, host)
     finally:
         worker.release_buffer(host)

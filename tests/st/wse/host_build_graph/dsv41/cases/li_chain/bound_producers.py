@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
-from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pack_core_list, require_die
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration
 class Binding:
     qa: object
     fixture: tuple
+    cores: tuple
     qr_source: dict
     weight_source: dict
     k_source: dict
@@ -45,21 +46,25 @@ class Binding:
             for arena in arenas:
                 task.add_tensor(arena, TensorArgType.INOUT)
             task.add_scalar(child)
+            for word in pack_core_list(self.cores[child]):
+                task.add_scalar(word)
             task.add_dep(*qr)
             tasks.append(task)
         fixture = orch.submit_next_level_group(fixture_handle, tasks, config, workers=list(range(4)))
         return dict(qr_dependencies=(*qr, fixture), weight_dependencies=(fixture,), k_dependencies=(fixture,))
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0):
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None):
     devices = tuple(device_ids)
     memories = require_die(worker, devices)
     fixture_offset = offset + 0x10000
     writes, uploads, frames = [], [], []
     norm, norm_input = {}, {}
     latent = latent_input = None
+    cores = core_lists(placement, 20)
     for owner in range(80):
-        child, core = owner % 4, owner // 4
+        child = owner % 4
+        core = cores[child][owner // 4]
         base = memories[child].get_base_addr(coreid=core)
         writes.append((f"qa[{owner}]", Endpoint(base + offset, ARENA_BYTES, child, core, devices[child])))
         norm_input[owner] = Endpoint(base + fixture_offset, 1024, child, core, devices[child])
@@ -84,6 +89,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0):
         dict(qa=np.full((8, 1280), 0x3F80, "<u2"), gamma=inputs["q_inputs"]["qr"][0]),
         device_ids=devices,
         workspace_offset=offset,
+        cores=cores,
     )
     for address, payload in uploads:
         upload(worker, address, payload)
@@ -140,4 +146,4 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0):
         bound_normalized_x=tuple(norm.values()),
         bound_latent_output=(latent,),
     )
-    return Binding(qa, fixture, qr_source, weight_source, k_source, outputs, tuple(frames))
+    return Binding(qa, fixture, cores, qr_source, weight_source, k_source, outputs, tuple(frames))

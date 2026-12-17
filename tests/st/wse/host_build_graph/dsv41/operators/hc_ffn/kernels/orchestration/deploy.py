@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import require_die
+from .....common.deployment import pack_core_list, place_blocks, require_die
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
 from .....common.host_binding import resident_dependencies
@@ -64,7 +64,8 @@ class Deployment:
             args.add_scalar(phase)
             for rank in ranks:
                 args.add_scalar(rank)
-                args.add_scalar(self.placement[rank][1])
+            for word in pack_core_list(self.placement[rank][1] for rank in ranks):
+                args.add_scalar(word)
             for dep in dependencies:
                 args.add_dep(dep)
             arguments.append(args)
@@ -115,6 +116,7 @@ def prepare(
     inputs,
     *,
     device_ids=DEVICE_IDS,
+    placement=None,
     owners=None,
     arena_offset=0,
     global_offset=0,
@@ -126,7 +128,7 @@ def prepare(
     owners = tuple(range(80)) if owners is None else tuple(owners)
     if len(owners) != 80 or len(set(owners)) != 80 or any(owner not in range(120) for owner in owners):
         raise ValueError("Expected 80 distinct physical owners within the 120-Core die")
-    placement = tuple((owner % 4, owner // 4) for owner in owners)
+    placement = place_blocks(((owner % 4, owner // 4) for owner in owners), placement)
     if any(sum(child == device for child, _ in placement) != 20 for device in range(4)):
         raise ValueError("HC FFN requires 20 owners on each Device")
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
