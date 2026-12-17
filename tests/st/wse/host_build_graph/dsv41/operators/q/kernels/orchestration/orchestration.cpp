@@ -8,23 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 2 * a.scalar<unsigned>(0) + 3};
+    return {.expected_arg_count = 2 * a.scalar<unsigned>(0) + 3 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
+    const dsv41::CoreList cores(a, 3);
     const unsigned count = a.scalar<unsigned>(0), stage = a.scalar<unsigned>(1);
-    if (!count || count > 32) __builtin_trap();
+    if (!count || count > 30) __builtin_trap();
     std::vector<CoreTaskArgs> blocks(count);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned core = 0; core < count; ++core) {
-        blocks[core].add_inout(a.tensor(2 * core).ref());
-        blocks[core].add_input(a.tensor(2 * core + 1).ref());
-        blocks[core].add_scalar(stage);
-        launch.placement.emplace_back(core);
-        launch.block_args.push_back(&blocks[core]);
+    for (unsigned block = 0; block < count; ++block) {
+        blocks[block].add_inout(a.tensor(2 * block).ref());
+        blocks[block].add_input(a.tensor(2 * block + 1).ref());
+        blocks[block].add_scalar(stage);
+        launch.placement.emplace_back(cores.core_at(block));
+        launch.block_args.push_back(&blocks[block]);
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);

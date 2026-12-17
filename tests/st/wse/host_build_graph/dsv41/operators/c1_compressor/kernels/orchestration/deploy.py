@@ -10,13 +10,14 @@
 """Native source allocations, bindings and explicit completion dependencies."""
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.c1_cache import cache_slots
-from .....common.deployment import require_die
+from .....common.deployment import pack_core_list, place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16, resident_dependencies
 from . import layout as L
@@ -25,7 +26,7 @@ from . import layout as L
 def _upload(worker, address, payload):
     buffer = worker.create_buffer(len(payload))
     try:
-        buffer.shm.buf[:] = payload
+        buffer.host_view()[:] = payload
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)
@@ -85,15 +86,17 @@ def _preflight_resident(worker, batches, memories, placement, devices, arena_off
     host_binding.validate(memories, devices, live=live, writes=writes)
 
 
-def _native(worker, images, members, devices, global_offset, arena_offset, *, batches, arena_offsets):
-    memories = require_die(worker, devices)
+def _layout(members, placement):
     if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
         raise ValueError("requires eighty distinct source logical owners")
-    placement = [(owner % 4, owner // 4) for owner in members]
-    ranks = [[r for r, p in enumerate(placement) if p[0] == child] for child in range(4)]
+    placement = place_blocks(((owner % 4, owner // 4) for owner in members), placement)
+    ranks = tuple(tuple(r for r, p in enumerate(placement) if p[0] == child) for child in range(4))
     if any(len(r) != 20 for r in ranks):
         raise ValueError("source placement requires twenty participants per Device")
-    _preflight_resident(worker, batches, memories, placement, devices, arena_offsets)
+    return placement, ranks
+
+
+def _native(worker, images, memories, placement, devices, global_offset, arena_offset):
     addresses = [memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement]
     sources = [
         tensor_transfer.Endpoint(address, L.ARENA, child, core, devices[child])
@@ -114,15 +117,22 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, ba
                     raise ValueError("compressor input exceeds the private data region")
                 _upload(worker, address + offset, payload)
     transport = binding.transport
-    return memories, placement, ranks, addresses, transport, binding
+    return addresses, transport, binding
+
+
+class _BatchStorage(NamedTuple):
+    addresses: list
+    transport: list
+    binding: object
+    auxiliary: tuple
 
 
 @dataclass
 class Deployment:
     worker: object
     device_ids: tuple
-    placement: list
-    ranks: list
+    placement: tuple
+    ranks: tuple
     addresses: list
     transport: list
     binding: object
@@ -137,7 +147,7 @@ class Deployment:
         # Collected batches have disjoint output arenas on the same Cores.
         # Bind the entire span starting at the single copy of W and gamma.
         storage = self.metadata.get("batch_storage")
-        bases = storage[0][2] if storage else self.addresses
+        bases = storage[0].addresses if storage else self.addresses
         extent = L.ARENA * (len(storage) if storage else 1)
         bindings = []
         for child, ranks in enumerate(self.ranks):
@@ -149,7 +159,7 @@ class Deployment:
             args.add_tensor(self.auxiliary[child], TensorArgType.INOUT)
             for value in (child, phase, *options):
                 args.add_scalar(int(value))
-            for value in _packed([self.placement[r][1] for r in ranks], 5, 12, 2) + _packed(ranks, 7, 9, 3):
+            for value in pack_core_list(self.placement[r][1] for r in ranks) + _packed(ranks, 7, 9, 3):
                 args.add_scalar(value)
             for dep in dependencies:
                 args.add_dep(dep)
@@ -158,7 +168,9 @@ class Deployment:
 
     def output_bindings(self, batch=None):
         addresses = (
-            self.addresses if batch is None or not self.options["collect"] else self.metadata["batch_storage"][batch][2]
+            self.addresses
+            if batch is None or not self.options["collect"]
+            else self.metadata["batch_storage"][batch].addresses
         )
         return {
             name: [(addresses[rank] + offset, nbytes) for rank, offset, nbytes in views]
@@ -194,7 +206,7 @@ class Deployment:
     def _resident(self, memories, *, build_dir, pto_isa_root):
         cursor = (
             max(
-                (storage[4].next_global_offset for storage in self.metadata.get("batch_storage", ())),
+                (storage.binding.next_global_offset for storage in self.metadata.get("batch_storage", ())),
                 default=self.binding.next_global_offset,
             )
             + 64
@@ -202,7 +214,7 @@ class Deployment:
         for batch, binding in enumerate(self.metadata["batch_bindings"]):
             if not binding["shards"]:
                 continue
-            addresses = self.metadata["batch_storage"][batch][2] if self.options["collect"] else self.addresses
+            addresses = self.metadata["batch_storage"][batch].addresses if self.options["collect"] else self.addresses
             offset = L.X
             targets = [
                 tensor_transfer.Endpoint(address + offset, 1024, child, core, self.device_ids[child])
@@ -233,9 +245,7 @@ class Deployment:
         for consumer in consumers:
             consumer.wait()
         if self.options["collect"]:
-            self.placement, self.ranks, self.addresses, self.transport, self.binding, self.auxiliary = self.metadata[
-                "batch_storage"
-            ][batch]
+            self.addresses, self.transport, self.binding, self.auxiliary = self.metadata["batch_storage"][batch]
         binding = self.metadata["batch_bindings"][batch]
         if binding["completion"] is not None:
             binding["completion"].wait()
@@ -279,6 +289,7 @@ def prepare(
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
+    placement=None,
     global_offset=8 * 1024 * 1024,
     arena_offset=16 * 1024 * 1024,
     build_dir=None,
@@ -308,6 +319,10 @@ def prepare(
     arena_offsets = (
         tuple(arena_offset + batch * L.ARENA for batch in range(len(batches))) if collect else (arena_offset,)
     )
+    devices = tuple(device_ids)
+    memories = require_die(worker, devices)
+    placement, ranks = _layout(members, placement)
+    _preflight_resident(worker, batch_bindings, memories, placement, devices, arena_offsets)
     images = [{} for _ in range(80)]
     weight = np.asarray(inputs["wk"]).reshape(512, 5120)
     for rank, image in enumerate(images):
@@ -335,16 +350,7 @@ def prepare(
                 ],
                 "<u8",
             ).tobytes()
-    memories, placement, ranks, addresses, transport, binding = _native(
-        worker,
-        images,
-        members,
-        tuple(device_ids),
-        global_offset,
-        arena_offset,
-        batches=batch_bindings,
-        arena_offsets=arena_offsets,
-    )
+    addresses, transport, binding = _native(worker, images, memories, placement, devices, global_offset, arena_offset)
     outputs = (
         {
             "latent": [(r, L.PARTIAL + r * 2048, 2048) for r in range(8)],
@@ -356,7 +362,7 @@ def prepare(
     )
     result = Deployment(
         worker,
-        tuple(device_ids),
+        devices,
         placement,
         ranks,
         addresses,
@@ -383,18 +389,11 @@ def prepare(
             raise ValueError("main pool belongs to a different Worker")
         result.auxiliary = tuple(pool["home_tensors"][child] for child in range(4))
     if collect:
-        plans = [(placement, ranks, addresses, transport, binding, result.auxiliary)]
+        plans = [_BatchStorage(addresses, transport, binding, result.auxiliary)]
         cursor = binding.next_global_offset + 64
         for batch in range(1, len(batches)):
-            _, batch_placement, batch_ranks, batch_addresses, batch_transport, batch_binding = _native(
-                worker,
-                None,
-                members,
-                tuple(device_ids),
-                cursor,
-                arena_offsets[batch],
-                batches=batch_bindings,
-                arena_offsets=arena_offsets,
+            batch_addresses, batch_transport, batch_binding = _native(
+                worker, None, memories, placement, devices, cursor, arena_offsets[batch]
             )
             auxiliary = tuple(
                 (m.get_base_addr(memory="global") + batch_binding.next_global_offset).tensor(
@@ -402,7 +401,7 @@ def prepare(
                 )
                 for m in memories
             )
-            plans.append((batch_placement, batch_ranks, batch_addresses, batch_transport, batch_binding, auxiliary))
+            plans.append(_BatchStorage(batch_addresses, batch_transport, batch_binding, auxiliary))
             cursor = batch_binding.next_global_offset + 64
         result.metadata["batch_storage"] = tuple(plans)
     result.metadata["batch_bindings"] = batch_bindings

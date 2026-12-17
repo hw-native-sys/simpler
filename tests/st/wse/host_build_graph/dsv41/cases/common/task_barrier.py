@@ -66,10 +66,10 @@ def _stage(path, expected, *, terminal=False):
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
-def check_compressor(path, entry, devices, members, *, batches, collect):
+def check_compressor(path, entry, devices, placement, *, batches, collect):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return
-    expected = {(devices[r % 4], r // 4, pe) for r in members for pe in range(4)}
+    expected = {(devices[child], core, pe) for child, core in placement for pe in range(4)}
     groups = _groups(path, entry=entry)
     runs = defaultdict(list)
     # The L3 ring allocates monotonic slots within each run. Execution order

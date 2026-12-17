@@ -29,7 +29,7 @@ def _read(worker, address, nbytes):
     host = worker.create_buffer(nbytes)
     try:
         worker.copy_from(host, address)
-        return bytes(host.shm.buf)
+        return bytes(host.host_view())
     finally:
         worker.release_buffer(host)
 

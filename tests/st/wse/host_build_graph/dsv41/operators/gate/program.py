@@ -18,6 +18,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import tensor_transfer
+from ...common.deployment import CORE_LIST_WORDS
 from ...common.exchange import native
 from .kernels.orchestration.deploy import prepare
 
@@ -49,7 +50,7 @@ class Program:
             count: worker.register(
                 ChipCallable.build(
                     signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT)]
-                    + [D.SCALAR] * 8,
+                    + [D.SCALAR] * (5 + CORE_LIST_WORDS),
                     func_name="aicpu_orchestration_entry",
                     config_name="aicpu_orchestration_config",
                     binary=self.orchestration,

@@ -15,7 +15,6 @@ from .....common.deployment import LI_GROUPS
 from .....common.deployment import require_die as require_native_die
 from .....common.indexer_qw import linked_inputs, make_qw_inputs, require_index_cache_basis, scan_inputs
 from .....common.sparse_attn.fetch import fetch_attention
-from .....common.tensor_transfer import Endpoint
 from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode, bind_scan, plan_scan
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
@@ -57,6 +56,7 @@ def deploy(  # noqa: PLR0912
     device_ids=(0, 1, 2, 3),
     global_offset=160 * MIB,
     config=None,
+    stage_placements=None,
     pto_isa_root=None,
     stage_offsets=None,
 ):
@@ -88,6 +88,7 @@ def deploy(  # noqa: PLR0912
         global_offset = max(global_offset, high_watermark)
     binding = create_binding(
         worker,
+        stage_placements=stage_placements,
         built=built,
         build_dir=build_dir,
         device_ids=device_ids,
@@ -166,17 +167,7 @@ def deploy(  # noqa: PLR0912
         dict(
             inputs,
             front=cache,
-            attention=tuple(
-                Endpoint(
-                    attention.output_addresses[token, half],
-                    32768,
-                    token // 2,
-                    3 * (token % 2) + half,
-                    device_ids[token // 2],
-                )
-                for token in range(8)
-                for half in range(2)
-            ),
+            attention=attention.output_endpoints,
         ),
     )
     binding.outputs["selected_positions"] = scan.outputs["selected_positions"]

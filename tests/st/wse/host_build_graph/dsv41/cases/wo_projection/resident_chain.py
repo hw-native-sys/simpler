@@ -115,9 +115,16 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                 config.output_prefix = str(work / f"capture-{repetition}-{name}")
                 configs[name] = config
             original = _finite_inputs(repetition)
+
+            def placement(count, shift):
+                if repetition == 0:
+                    return None
+                return tuple(tuple((7 * i + shift + child) % 30 for i in range(count)) for child in range(4))
+
             first = input_program.prepare(
                 worker,
                 original,
+                placement=placement(30, 1),
                 arena_offset=ARENAS["wo_input"],
                 global_offset=0,
                 build_dir=work / "communication-build",
@@ -135,6 +142,7 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
             second = wo_program.prepare(
                 worker,
                 dict(weights, codes=resident["codes"], scales=resident["scales"]),
+                placement=placement(20, 5),
                 arena_offset=ARENAS["wo_projection"],
                 global_offset=first.next_global_offset,
                 build_dir=work / "communication-build",
@@ -158,6 +166,7 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
             third = hc_program.prepare(
                 worker,
                 dict(hc_fixture, attention=attention_binding),
+                placement=placement(20, 11),
                 arena_offset=ARENAS["hc_ffn"],
                 global_offset=second.next_global_offset,
                 build_dir=work / "communication-build",

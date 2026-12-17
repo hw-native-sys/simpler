@@ -150,7 +150,16 @@ def verify_resident(binding, inputs):
 
 
 def run_with_worker(
-    worker, case, work, *, chip_level=0, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)
+    worker,
+    case,
+    work,
+    *,
+    chip_level=0,
+    stage_placements=None,
+    built=None,
+    config=None,
+    pto_isa_root=None,
+    device_ids=(0, 1, 2, 3),
 ):
     """Execute one original case using the caller's exclusive four-Device Worker."""
     work = Path(work)
@@ -168,6 +177,7 @@ def run_with_worker(
         worker,
         inputs,
         built=built,
+        stage_placements=stage_placements,
         build_dir=work / "build",
         config=config,
         pto_isa_root=pto_isa_root,

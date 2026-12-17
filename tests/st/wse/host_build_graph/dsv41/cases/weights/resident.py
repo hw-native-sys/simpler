@@ -20,6 +20,7 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
@@ -125,7 +126,17 @@ def _check_consumer(worker, deployment, source_payloads, expected):
 
 
 def _generation(
-    worker, hc_handle, entry, work, generation, members, previous_addresses, *, chip_level, device_ids=(0, 1, 2, 3)
+    worker,
+    hc_handle,
+    entry,
+    work,
+    generation,
+    members,
+    previous_addresses,
+    *,
+    chip_level,
+    rows,
+    device_ids=(0, 1, 2, 3),
 ):
     operands = fixture(41080 + generation)
     binding = hc_program.deploy(
@@ -170,6 +181,7 @@ def _generation(
         worker,
         inputs,
         arena_offset=16 * 1024 * 1024,
+        placement=rows,
         global_offset=8 * 1024 * 1024,
         build_dir=work / "transfer-build",
         pto_isa_root=None,
@@ -178,6 +190,13 @@ def _generation(
 
     # Successful Host readback after prepare requires producer fence cleanup.
     assert _read_source(worker, endpoints)[0] == payloads
+    if rows is not None:
+        check_arenas(deployment, rows, members)
+        for owner, _, destination, _ in deployment.transfers.receivers:
+            rank = members.index(owner)
+            child, core = deployment.placement[rank]
+            check_endpoint(worker, destination, device_ids, child, core)
+            assert destination.address == deployment.addresses[rank] + L.XP
     placement = _placement(binding, deployment)
     assert deployment.outputs["weights"] == [(37, L.RESULT, 512)]
     addresses = [address.base for address in deployment.addresses]
@@ -185,6 +204,8 @@ def _generation(
         assert addresses == previous_addresses
     completion = deployment.launch(entry, config=consumer_config)
     completion.wait(timeout=600)
+    if rows is not None:
+        check_launches(consumer_config, entry, rows, [20] * 3, group_devices=device_ids)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
     return (
@@ -226,7 +247,7 @@ def _generation(
     )
 
 
-def run_resident(work, *, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 3)):
+def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -264,6 +285,7 @@ def run_resident(work, *, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 
                 members,
                 addresses,
                 chip_level=chip_level,
+                rows=placement,
                 device_ids=device_ids,
             )
             records.append(record)

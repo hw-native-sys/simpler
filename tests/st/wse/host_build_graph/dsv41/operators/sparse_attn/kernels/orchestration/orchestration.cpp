@@ -13,7 +13,7 @@
 #include <vector>
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * sparse_attn_layout::FIELDS + 2};
+    return {.expected_arg_count = 20 * sparse_attn_layout::FIELDS + dsv41::CoreListWords};
 }
 static void launch_attention(const ChipTaskArgs &args, unsigned entry) {
     using namespace sparse_attn_layout;

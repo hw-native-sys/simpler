@@ -74,12 +74,13 @@ def _check_k_layout(binding, k_inputs):
         planned = pipeline_field_sizes(k_inputs, member=member, owner=k.owner, rows=k.rows)
         rows = grouped[member]
         assert [row["field"] for row in rows] == [name for name, _size in planned]
-        window = binding.worker.device_memory(worker_id=0).get_base_addr(coreid=rank)
+        child, core, device = k.placement[member]
+        window = binding.worker.device_memory(worker_id=child).get_base_addr(coreid=core)
         for row, (name, size) in zip(rows, planned, strict=True):
             endpoint = k.fields[rank, name]
             assert row["bytes"] == size == endpoint.nbytes
             assert endpoint.address.base - window.base == row["offset"]
-            assert (endpoint.child, endpoint.core, endpoint.device_id) == (0, rank, k.device_ids[0])
+            assert (endpoint.child, endpoint.core, endpoint.device_id) == (child, core, device)
             assert (row["device_id"], row["core"]) == (endpoint.device_id, endpoint.core)
         saw_owner = saw_owner or member == k.owner
         saw_other = saw_other or member != k.owner
@@ -95,6 +96,7 @@ def run_case(
     repetitions=2,
     pto_isa_root=None,
     k_postprocess="single_pe_sram",
+    remap=False,
     device_ids=(0, 1, 2, 3),
 ):
     if repetitions < 2:
@@ -130,7 +132,10 @@ def run_case(
                 producer_handles = None
                 deployed = dict(inputs)
                 if case == "li_chain_bound":
-                    producer = bound_producers.prepare(worker, inputs, device_ids=device_ids)
+                    fixture_rows = tuple(tuple((i + 3) % 20 for i in range(20)) for _ in range(4))
+                    producer = bound_producers.prepare(
+                        worker, inputs, device_ids=device_ids, placement=fixture_rows if remap else None
+                    )
                     q = dict(inputs["q_inputs"])
                     q["sources"] = q["sources"].copy()
                     size = q["plan"].exchanges()[0].source_bytes
@@ -146,15 +151,23 @@ def run_case(
                         k_inputs=dict(inputs["k_inputs"], x=np.full_like(inputs["k_inputs"]["x"], 0x3F80)),
                     )
                     producer_handles = producer.register(worker, qa_programs, fixture_callable)
+                q_rows = tuple(tuple((19 - i + child) % 20 for i in range(20)) for child in range(4))
+                k_rows = ((7, 1, 5, 0, 2, 4, 6, 3), (), (), ())
                 binding = deploy(
                     worker,
                     deployed,
                     built=built,
                     resident_cores=80,
+                    q_placement=q_rows if remap else None,
+                    k_placement=k_rows if remap else None,
                     build_dir=work / "input-transfers",
                     pto_isa_root=pto_isa_root,
                     device_ids=device_ids,
                 )
+                if remap:
+                    assert tuple(loc[1] for loc in binding.k_binding.placement.values()) == k_rows[0]
+                    for rank, (child, core, _) in enumerate(binding.q_binding.placement):
+                        assert core == q_rows[child][rank // 4]
                 _check_k_layout(binding, deployed["k_inputs"])
                 registration = binding.register(built, build_dir=work / "k-transfers", pto_isa_root=pto_isa_root)
                 config = CallConfig()

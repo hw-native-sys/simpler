@@ -217,7 +217,7 @@ def deploy_hc_qa(
         arena = arenas[rank]
         host = worker.create_buffer(ARENA_BYTES)
         try:
-            host.shm.buf[:] = bytes(ARENA_BYTES)
+            host.host_view()[:] = bytes(ARENA_BYTES)
             parts = {
                 "x": None
                 if "x" in sources or inputs.get("x") is None

@@ -43,7 +43,7 @@ def _collect(worker, binding):
         host = worker.create_buffer(binding["nbytes"])
         try:
             worker.copy_from(host, binding["addresses"][binding["owners"][0]])
-            raw = bytes(host.shm.buf)
+            raw = bytes(host.host_view())
         finally:
             worker.release_buffer(host)
         return np.frombuffer(raw, "u1").copy().reshape((1, *binding["shape"]))

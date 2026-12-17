@@ -296,17 +296,7 @@ def _attention(binding, inputs, front, scan, main, memories):
         registrations=(handle,),
     )
     binding.stages["attention"] = attention
-    return tuple(
-        tensor_transfer.Endpoint(
-            attention.output_addresses[t, h],
-            32768,
-            t // 2,
-            3 * (t % 2) + h,
-            binding.device_ids[t // 2],
-        )
-        for t in range(8)
-        for h in range(2)
-    )
+    return attention.output_endpoints
 
 
 def deploy(
@@ -318,6 +308,7 @@ def deploy(
     device_ids=(0, 1, 2, 3),
     global_offset=160 * MIB,
     config=None,
+    stage_placements=None,
     pto_isa_root=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
@@ -328,6 +319,7 @@ def deploy(
         indexer_qw.require_index_cache_basis(opts.get("index_history_basis"), opts)
     binding = create_binding(
         worker,
+        stage_placements=stage_placements,
         stage_offsets=OFFSETS,
         built=built,
         build_dir=build_dir,

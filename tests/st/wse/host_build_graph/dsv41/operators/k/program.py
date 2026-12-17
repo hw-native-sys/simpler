@@ -16,6 +16,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import index_key_arguments, prepare
 
 
@@ -96,7 +97,7 @@ def SIGNATURE(count):
         D.IN if i in ((0, 1, 2, 3, 4, 10) if count == 1 else (0, 1, 3, 4, 5, 6, 10)) else D.INOUT
         for _ in range(count)
         for i in range(11)
-    ] + [D.SCALAR] * 7
+    ] + [D.SCALAR] * (7 + CORE_LIST_WORDS)
 
 
 __all__ = ["prepare", "build", "index_key_arguments"]

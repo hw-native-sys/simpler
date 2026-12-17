@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import require_die
+from .....common.deployment import pack_core_list, place_blocks, require_die
 from .....common.exchange.native import upload
 from .....common.host_binding import resident_dependencies
 from .....common.peer_binding import prepare_peers as bind_peers
@@ -66,7 +66,7 @@ class Deployment:
             args.add_tensor(self.transport[child], TensorArgType.INOUT)
             args.add_scalar(phase)
             args.add_scalar(child)
-            for word in host_binding.pack_cores(self.placement[rank][1] for rank in ranks):
+            for word in pack_core_list(self.placement[rank][1] for rank in ranks):
                 args.add_scalar(word)
             for dep in dependencies:
                 args.add_dep(dep)
@@ -119,6 +119,7 @@ def prepare(  # noqa: PLR0912
     inputs,
     *,
     device_ids=DEVICE_IDS,
+    placement=None,
     arena_offset=0,
     global_offset=0,
     build_dir=None,
@@ -126,7 +127,7 @@ def prepare(  # noqa: PLR0912
 ):  # noqa: PLR0912
     dependencies = list(resident_dependencies(inputs))
     memories = require_die(worker, device_ids)
-    placement = tuple((r % 4, r // 4) for r in range(80))
+    placement = place_blocks(((r % 4, r // 4) for r in range(80)), placement)
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
     edges = []
 

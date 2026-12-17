@@ -17,6 +17,7 @@ from simpler.task_interface import TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pack_core_list
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16, invocation_args, resident_dependencies
@@ -50,6 +51,7 @@ class Binding:
     peers: object
     pipeline: bool
     members: tuple
+    cores: tuple
     owner: int
     device_ids: tuple
     next_global_offset: int
@@ -64,7 +66,7 @@ class Binding:
 
     @property
     def placement(self):
-        return {member: (0, rank, self.device_ids[0]) for rank, member in enumerate(self.members)}
+        return {member: (0, self.cores[rank], self.device_ids[0]) for rank, member in enumerate(self.members)}
 
     @property
     def outputs(self):
@@ -153,7 +155,8 @@ def index_key_arguments(projection, ht, *, rows, quant_mode=2):
 
 def _latent_delivery(worker, memories, devices, fields, members, count, sources, global_offset, kernel_id, *, sharded):
     """Keep every member of the source gather, with split-K ranks colocated for SUM."""
-    free = iter((child, core) for core in range(30) for child in range(4) if child or core >= 8)
+    occupied = {fields[rank, "x"].core for rank in range(len(members))}
+    free = iter((child, core) for core in range(30) for child in range(4) if child or core not in occupied)
     regions = []
     for owner, endpoint in sources:
         base = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
@@ -195,6 +198,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
     global_offset=0x60000000,
     workspace_offset=0x10000,
     live_endpoints=(),
+    placement=None,
 ):
     devices = tuple(device_ids)
     pipeline = "wk" in inputs
@@ -210,6 +214,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         or owner not in members
     ):
         raise ValueError("K requires eight ordered distinct logical members and one member owner")
+    cores = core_lists(placement, (len(members), 0, 0, 0))[0]
     external = inputs.get("input_bindings")
     latent = inputs.get("latent_source")
     shards = inputs.get("latent_k64")
@@ -296,8 +301,8 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
             return endpoint
         offset = cursor[rank]
         cursor[rank] += (size + 63) // 64 * 64
-        address = memories[0].get_base_addr(coreid=rank) + offset
-        endpoint = Endpoint(address, size, 0, rank, devices[0])
+        address = memories[0].get_base_addr(coreid=cores[rank]) + offset
+        endpoint = Endpoint(address, size, 0, cores[rank], devices[0])
         validate_endpoint(endpoint)
         for source in protected:
             if (source.child, source.core) == (endpoint.child, endpoint.core) and max(
@@ -430,6 +435,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         members.index(owner),
         inputs.get("kernel_id", 4) if pipeline else 0,
         int(cache is not None),
+        *pack_core_list(cores),
     ):
         args.add_scalar(scalar)
     return Binding(
@@ -438,6 +444,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         peers,
         pipeline,
         members,
+        cores,
         owner,
         devices,
         global_offset,

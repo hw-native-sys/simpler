@@ -26,3 +26,18 @@ pytestmark = [
 @pytest.mark.parametrize("case", cases)
 def test_whole_layer(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+
+
+def test_remapped_output_stages(request, tmp_path, st_device_ids):
+    counts = {"wo_input": 30, "wo_projection": 20, "hc_ffn": 20, "gate": 30, "ffn": 30}
+    rows = {
+        name: tuple(tuple((7 * block + 5 * stage + child) % 30 for block in range(count)) for child in range(4))
+        for stage, (name, count) in enumerate(counts.items(), start=1)
+    }
+    run_case(
+        "l0_swa",
+        tmp_path / "remapped",
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        stage_placements=rows,
+    )

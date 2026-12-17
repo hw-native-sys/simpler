@@ -30,10 +30,13 @@ def compare(actual, expected, *, exact):
     np.testing.assert_array_equal(actual, expected)
 
 
-def deploy(worker, inputs, built, work, device_ids, chip_level):
+def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
     memories = require_die(worker, device_ids)
     operands = indexer_qw.make_qw_inputs(inputs, 120)
-    projection = indexer_qw.prepare(worker, operands, built=built, device_ids=device_ids, build_dir=work / "input")
+    rows = tuple(tuple((29 - 7 * i + child) % 30 for i in range(30)) for child in range(4)) if remap else None
+    projection = indexer_qw.prepare(
+        worker, operands, built=built, device_ids=device_ids, build_dir=work / "input", q_placement=rows
+    )
     scan, plan = indexer_qw.prepare_scan(
         worker, projection, memories, device_ids=device_ids, global_offset=projection.next_global_offset
     )
@@ -62,7 +65,10 @@ def deploy(worker, inputs, built, work, device_ids, chip_level):
         )
         outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
     assert len(projection.q_binding.gathers) == 2
-    assert all((e.device_id, e.core) == (device_ids[owner // 30], owner % 30) for owner, e in enumerate(queries))
+    for owner, endpoint in enumerate(queries):
+        child, block = divmod(owner, 30)
+        assert (endpoint.device_id, endpoint.core) == (device_ids[child], rows[child][block] if remap else block)
+        assert weights[owner].core == endpoint.core
     ledger = dict(
         frames=projection.frames,
         fields=track_transfers(
@@ -80,7 +86,7 @@ def deploy(worker, inputs, built, work, device_ids, chip_level):
     return outputs
 
 
-def run_case(case, work, *, chip_level=0, device_ids):
+def run_case(case, work, *, chip_level=0, device_ids, remap=False):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     built = indexer_build.add_qw(build_dir=work / "build")
@@ -93,4 +99,6 @@ def run_case(case, work, *, chip_level=0, device_ids):
         num_sub_workers=0,
     ) as worker:
         worker.init()
-        application.example(case, lambda inputs: deploy(worker, inputs, built, work, device_ids, chip_level), compare)
+        application.example(
+            case, lambda inputs: deploy(worker, inputs, built, work, device_ids, chip_level, remap), compare
+        )

@@ -9,21 +9,22 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "orchestration_api.h"
+#include "core_map.h"
 
 namespace dsv41 {
-inline constexpr unsigned CoreListWords = 2;
+inline constexpr unsigned CoreListWords = core_words(30);
 
 // Twelve 5-bit physical Core IDs per word, in logical Block order.
 struct CoreList {
     uint64_t words[CoreListWords];
 
     CoreList(const ChipTaskArgs &args, unsigned scalar_base) :
-        words{args.scalar<uint64_t>(scalar_base), args.scalar<uint64_t>(scalar_base + 1)} {}
-
-    unsigned core_at(unsigned block) const {
-        return static_cast<unsigned>((words[block / 12] >> (5 * (block % 12))) & 31);
+        words{} {
+        for (unsigned i = 0; i < CoreListWords; ++i)
+            words[i] = args.scalar<uint64_t>(scalar_base + i);
     }
+
+    unsigned core_at(unsigned block) const { return unpack_core(words[block / CoresPerWord], block); }
 
     uint32_t mask(unsigned count) const {
         uint32_t result = 0;

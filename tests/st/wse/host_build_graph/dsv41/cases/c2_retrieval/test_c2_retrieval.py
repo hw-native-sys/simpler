@@ -46,7 +46,7 @@ def read(worker, endpoint, *, bf16=False, shape=None):
     host = worker.create_buffer(endpoint.nbytes)
     try:
         worker.copy_from(host, endpoint.address)
-        value = np.frombuffer(host.shm.buf, dtype="<u2" if bf16 else "<i4").copy()
+        value = np.frombuffer(host.host_view(), dtype="<u2" if bf16 else "<i4").copy()
     finally:
         worker.release_buffer(host)
     if bf16:

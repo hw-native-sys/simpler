@@ -15,6 +15,7 @@ import numpy as np
 from simpler.task_interface import TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
+from tests.st.wse.host_build_graph.dsv41.common.deployment import pack_core_list, place_blocks
 from tests.st.wse.host_build_graph.dsv41.common.exchange import (
     native as exchange,
 )
@@ -44,7 +45,7 @@ class Binding:
         return (orch.submit_next_level_group(handles[30], arguments, config, workers=list(range(4))),)
 
 
-def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x70000000):
+def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x70000000, placement=None):
     devices = tuple(device_ids)
     memories = tuple(memories or (worker.device_memory(worker_id=child) for child in range(4)))
     if len(devices) != 4 or len(set(devices)) != 4:
@@ -56,7 +57,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         raise ValueError("expected BF16 [vocab,hidden] weight")
     if np.asarray(inputs["x"]).shape != (8, HIDDEN):
         raise ValueError("expected X[8,5120]")
-    placement = tuple((r % 4, r // 4, devices[r % 4]) for r in range(CORES))
+    slots = place_blocks(((r % 4, r // 4) for r in range(CORES)), placement)
+    placement = tuple((child, core, devices[child]) for child, core in slots)
     live, writes = [], []
     for rank, width in enumerate(widths):
         child, core, _ = placement[rank]
@@ -148,7 +150,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             args.add_tensor(peers.endpoints[child], TensorArgType.INPUT)
         args.add_scalar(30)
         args.add_scalar(child)
-        for word in host_binding.pack_cores(placement[rank][1] for rank in ranks):
+        for word in pack_core_list(placement[rank][1] for rank in ranks):
             args.add_scalar(word)
         arguments.append(args)
     return Binding(

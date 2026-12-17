@@ -15,6 +15,8 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import CORE_LIST_WORDS
+
 HERE = Path(__file__).parent
 
 
@@ -35,7 +37,7 @@ def build_program(work_dir, *, pto_isa_root=None, chained=True):
         build_dir=str(work_dir),
     )
     return ChipCallable.build(
-        signature=([D.INOUT] + [D.IN] * 10) * 20 + [D.SCALAR] * 2,
+        signature=([D.INOUT] + [D.IN] * 10) * 20 + [D.SCALAR] * CORE_LIST_WORDS,
         func_name="aicpu_orchestration_entry" if chained else "standalone_attention",
         config_name="aicpu_orchestration_config",
         binary=orch,

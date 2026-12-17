@@ -52,7 +52,7 @@ def read(worker, address, shape, dtype):
     host = worker.create_buffer(count)
     try:
         worker.copy_from(host, address)
-        return np.frombuffer(host.shm.buf, dtype=dtype).copy().reshape(shape)
+        return np.frombuffer(host.host_view(), dtype=dtype).copy().reshape(shape)
     finally:
         worker.release_buffer(host)
 
@@ -114,8 +114,12 @@ def split_scan_inputs(inputs, *, shift_pages):
     )
 
 
-@pytest.mark.parametrize("case", application.cases)
-def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+@pytest.mark.parametrize(
+    "case, remap",
+    [pytest.param(name, False, id=name) for name in application.cases]
+    + [pytest.param("fixed_batch", True, id="remapped")],
+)
+def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     if case == "score_rounding_top512":
         check_cann_bf16_fma_midpoints()
         check_c1_reindex_cutoff_matches_qsli_bf16_fma()
@@ -144,7 +148,7 @@ def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, nati
         def run(inputs):
             inputs = split_scan_inputs(inputs, shift_pages=case == "history_128k")
             split = inputs["read_only_cache"]
-            if case == "fixed_batch":
+            if case == "fixed_batch" and not remap:
                 with monkeypatch.context() as guard:
                     guard.setattr(worker, "copy_to", reject_write)
                     for bad in (
@@ -158,7 +162,10 @@ def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, nati
 
             per_device = ROWS * COLUMNS
             owners = range(CORES)
-            if case == "history_513":
+            if remap:
+                owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
+                inputs = dict(inputs, scope_owners=owners)
+            elif case == "history_513":
                 owners = tuple(
                     child * per_device + core for child in range(RETICLES) for core in reversed(range(per_device))
                 )
@@ -185,9 +192,8 @@ def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, nati
 
                 worker.submit(launch).wait(timeout=1800)
                 attention = {}
-                for i, group in enumerate(FA_GROUPS):
-                    token, half = divmod(i, 2)
-                    bits = read(worker, fetch.output_addresses[token, half], (32, 512), "<u2")
+                for group, endpoint in zip(FA_GROUPS, fetch.output_endpoints, strict=True):
+                    bits = read(worker, endpoint.address, (32, 512), "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
                 views["selected_positions"] = {
@@ -209,7 +215,7 @@ def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, nati
                         for owner, value in fields.items():
                             np.testing.assert_array_equal(value, previous[name][owner])
                 previous = views.copy()
-            if case == "fixed_batch":
+            if case == "fixed_batch" and not remap:
                 # A resident page may not overlap the Scan metadata, even before the first task starts.
                 pages = {key: fields["pages"] for key, fields in fetch.endpoints.items()}
                 arena = (

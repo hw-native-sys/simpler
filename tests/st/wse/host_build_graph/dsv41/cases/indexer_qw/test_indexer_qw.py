@@ -32,3 +32,7 @@ def test_indexer_qw(request, case, tmp_path, st_device_ids):
         chip_level=requested_chip_level(request),
         device_ids=st_device_ids,
     )
+
+
+def test_indexer_qw_remapped(request, tmp_path, st_device_ids):
+    run_case("fixed_batch", tmp_path, device_ids=st_device_ids, chip_level=requested_chip_level(request), remap=True)

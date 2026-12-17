@@ -35,8 +35,11 @@ def sparse_attn_profile(dsv41_profile):
     return dsv41_profile
 
 
-@pytest.mark.parametrize("case", cases)
-def test_sparse_attn(request, case, tmp_path, st_platform, st_device_ids, sparse_attn_profile):
+@pytest.mark.parametrize(
+    "case, remap",
+    [pytest.param(name, False, id=name) for name in cases] + [pytest.param("hybrid640", True, id="remapped")],
+)
+def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids, sparse_attn_profile):
     assert st_platform == "wsesim"
     assert sparse_attn_profile["hardware"]["core_count"] == 30
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
@@ -55,7 +58,13 @@ def test_sparse_attn(request, case, tmp_path, st_platform, st_device_ids, sparse
                 memory.get_base_addr(coreid=30)
 
         def run(inputs):
+            if remap:
+                owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
+                inputs = dict(inputs, scope_owners=owners)
             deployment = prepare_standalone(worker, inputs, device_ids=device_ids)
+            if remap:
+                for endpoint, group in zip(deployment.output_endpoints, FA_GROUPS, strict=True):
+                    assert (endpoint.child, endpoint.core) == divmod(owners[group[0]], 30)
             config = CallConfig()
             config.enable_chip_swimlane = requested_chip_level(request)
             config.output_prefix = str(tmp_path / "run")
@@ -65,15 +74,16 @@ def test_sparse_attn(request, case, tmp_path, st_platform, st_device_ids, sparse
 
             worker.submit(launch).wait(timeout=600)
             output = []
-            for token in range(8):
-                for half in range(2):
-                    staging = worker.create_buffer(32 * 512 * 2)
-                    try:
-                        worker.copy_from(staging, deployment.output_addresses[token, half])
-                        bits = np.frombuffer(staging.shm.buf, dtype="<u2").copy()
-                        output.append((bits.astype("<u4") << 16).view("<f4").reshape(32, 512))
-                    finally:
-                        worker.release_buffer(staging)
+            assert len(deployment.output_endpoints) == len(FA_GROUPS)
+            for endpoint in deployment.output_endpoints:
+                assert endpoint.nbytes == 32 * 512 * 2
+                staging = worker.create_buffer(endpoint.nbytes)
+                try:
+                    worker.copy_from(staging, endpoint.address)
+                    bits = np.frombuffer(staging.host_view(), dtype="<u2").copy()
+                    output.append((bits.astype("<u4") << 16).view("<f4").reshape(32, 512))
+                finally:
+                    worker.release_buffer(staging)
             actual = np.stack(output)
             (tmp_path / "result.json").write_text(
                 json.dumps(dict(case=case, shape=list(actual.shape), active_cores_per_device=20))
