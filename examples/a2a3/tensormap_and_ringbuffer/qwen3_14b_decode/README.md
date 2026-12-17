@@ -178,7 +178,7 @@ reference at `RTOL=5e-2 / ATOL=1e-1`.
 
 ## Memory and round behavior
 
-All 20 entry tensors are allocated once with `Worker.malloc`. In
+All 20 entry tensors are allocated once through `worker.device_memory()`. In
 `--skip-golden` benchmark mode, the 19 inputs are generated and uploaded one at
 a time, so the host never retains the complete 38 GiB fixture. The flag still
 uploads valid model weights, KV cache, and paging metadata; it skips only the
@@ -189,6 +189,11 @@ Correctness mode materializes the host fixture once, uploads that same fixture,
 computes the torch golden in place, then reads back `out`, `k_cache`, and
 `v_cache` one at a time after the last round. The freshly allocated `out` buffer
 is not uploaded because the final `copy_out` task overwrites every element.
+
+Per-PR runs the manual Qwen wrappers for both runtimes in
+`st-model-onboard-a2a3` with golden verification enabled, alongside both
+DeepSeek smokes. Daily retains these cases in its full onboard sweep through
+`--manual include` without a separate model job.
 
 ## Historical cost
 

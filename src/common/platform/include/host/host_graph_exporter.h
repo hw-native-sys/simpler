@@ -116,7 +116,7 @@ public:
      * otherwise be replaced by a diagnostic's.
      */
     using TakeFn = int (*)(HostGraphExport *);
-    bool seal(uint64_t run_epoch, const std::string &output_dir, TakeFn take) noexcept;
+    bool seal(const std::string &output_dir, TakeFn take) noexcept;
 
     /**
      * Wait for every publication already under way, then report.
@@ -161,7 +161,7 @@ public:
 private:
     struct Slot {
         bool occupied{false};
-        uint64_t run_epoch{0};
+        uint64_t capture_id{0};
         size_t charged{0};
     };
 
@@ -170,7 +170,7 @@ private:
     void ensure_writer_started();
     bool publish(const HostGraphExport &graph) noexcept;
     /** Record a verdict and its detail under `mu_`. Allocates nothing. */
-    void note_locked(runs::Verdict verdict, uint64_t run_epoch, const char *detail);
+    void note_locked(runs::Verdict verdict, uint64_t capture_id, const char *detail);
     bool idle_locked() const;
 
     bool retain_across_runs_{false};
@@ -184,6 +184,7 @@ private:
     bool writer_busy_{false};
     /** Seals between lease acquisition and release, inline writes included. */
     uint32_t leases_{0};
+    uint64_t next_capture_id_{1};
     /** The subset of `leases_` currently writing on their own thread. */
     uint32_t inline_writes_{0};
     bool admission_closed_{false};

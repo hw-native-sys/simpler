@@ -33,6 +33,10 @@ runs:
         esac
         echo "build_target=build_package_$PLATFORM" >> "$GITHUB_OUTPUT"
 
+    - name: Prepare A2/A3 RDMA build dependencies
+      if: inputs.platform == 'a2a3'
+      uses: ./.github/actions/setup-a2a3-rdma
+
     - name: Install isolated framework dependencies and runtime
       shell: bash
       env:

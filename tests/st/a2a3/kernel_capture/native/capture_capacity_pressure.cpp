@@ -65,8 +65,7 @@ int main(int argc, char **argv) {
             require(accepted_models >= 3, "at-least-three-live-models");
             require(launches.core > 0 && launches.cpu > 0, "launch-observer-reached");
             require(fixture.accepted == 0 && launch_counts() == launches, "refusal-before-kernel-submission");
-            check(simpler_abort_run_plan_ctx(fixture.context, 0, fixture.epoch), "abort-only-refused-plan");
-            const auto after = fixture.report("cumulative-refusal-aborted");
+            const auto after = fixture.report("cumulative-refusal");
             require(
                 after.reserved_bytes <= before.reserved_bytes && after.live_blocked == before.live_blocked,
                 "refusal-budget-balanced"
@@ -91,8 +90,8 @@ int main(int argc, char **argv) {
         fixture.replay(fixture.models[i], static_cast<int>(i + 1));
     fixture.release(fixture.models[0]);
     fixture.report("one-occupied-model-released");
-    // The refused target keeps the same addresses, shape and runtime config;
-    // prepare assigns only a new native call identity after aborting the old plan.
+    // Retry the same addresses, shape and configuration after the failed
+    // preparation rolled back its own resources.
     auto &retry = fixture.models[accepted_models];
     check(fixture.prepare(retry, request_bytes), "same-pressure-readmitted");
     fixture.unchanged(retry);

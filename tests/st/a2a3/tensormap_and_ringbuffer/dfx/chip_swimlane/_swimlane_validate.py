@@ -30,6 +30,7 @@ from pathlib import Path
 
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
 from simpler_setup.tools._runtime_dispatch import normalize_task_id_int
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 _REQUIRED_TASK_FIELDS = (
@@ -66,7 +67,7 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
     safe_label = _sanitize_for_filename(case_label)
     matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= since]
     assert matches, f"no output dir for {safe_label!r} created this run — swimlane capture failed?"
-    out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+    out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
     perf = out_dir / "chip_swimlane_records.json"
     assert perf.exists(), f"chip_swimlane_records.json missing under {out_dir} — swimlane capture failed?"
     raw = json.loads(perf.read_text())
@@ -78,23 +79,20 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
     data = read_perf_data(perf)
     level = data.get("chip_swimlane_level")
     assert level in (1, 2, 3, 4), f"unexpected chip_swimlane_level: {level}"
-    # Identity reaches the artifact, not just the device buffer: every row carries
-    # the epoch the join keys on. One capture is one run, so exactly one epoch,
-    # and never 0 — that would mean the stamp never happened.
+    collection = raw["metadata"]["collection"]
+    end = collection["execution_end"]
+    assert "run_epoch" not in collection and end["sequence"] > 0, collection
+    assert 0 < end["start_cycle"] < end["end_cycle"] and end["published_buffers"] > 0, end
+    assert (end["status"], end["dropped_records"]) == (0, 0), end
     aicore_rows = raw["aicore_tasks"]
-    assert all(len(row) == 7 for row in aicore_rows), "an aicore_tasks row is not seven columns (missing run_epoch)"
-    aicore_epochs = {row[6] for row in aicore_rows}
-    assert len(aicore_epochs) == 1, f"a single capture produced more than one AICore epoch: {sorted(aicore_epochs)}"
-    assert 0 not in aicore_epochs, "aicore_tasks rows carry epoch 0, so the run identity was never stamped"
+    assert aicore_rows and all(len(row) == 6 for row in aicore_rows)
+    assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in aicore_rows), end
     if level >= 2:
         assert data.get("scheduler_task_producer") == "aicpu"
         assert raw["scheduler_tasks"]["producer"] == "aicpu"
-        task_epochs = {row[4] for row in raw["scheduler_tasks"]["records"]}
-        # Both streams describe the same run, so a disagreement means one of the
-        # two producers is stamping from a different source.
-        assert task_epochs == aicore_epochs, (
-            f"scheduler_tasks epochs {sorted(task_epochs)} disagree with aicore_tasks {sorted(aicore_epochs)}"
-        )
+        scheduler_rows = raw["scheduler_tasks"]["records"]
+        assert scheduler_rows and all(len(row) == 4 for row in scheduler_rows)
+        assert all(end["start_cycle"] <= row[2] <= row[3] <= end["end_cycle"] for row in scheduler_rows), end
     tasks = data.get("tasks")
     assert isinstance(tasks, list), "tasks field missing or not a list"
     assert len(tasks) > 0, f"perf records empty under {perf}"
@@ -179,7 +177,7 @@ def verify_sched_overhead_differential(stdout: str, perf: dict, artifact_dir: Pa
         stdout: captured ``sched_overhead_analysis`` stdout.
         perf: parsed ``chip_swimlane_records.json`` dict — passed in by the caller
             so we don't re-read multi-MB profiling artifacts here.
-        artifact_dir: per-case output directory. ``deps.json`` is looked up
+        artifact_dir: Device execution directory. ``deps.json`` is looked up
             beside the perf JSON; absent → fanout / fanin half is skipped.
 
     The per-task dedup branch is exercised on mixed AIC+AIV workloads where

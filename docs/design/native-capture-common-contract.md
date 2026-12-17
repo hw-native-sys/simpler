@@ -5,16 +5,21 @@
 
 ## Execution scope
 
-Kernel eager submission and capture recording use the same native preparation,
-launch and ownership path. Capture records the publication, stream dependencies
+Kernel has no eager/capture execution-mode selection. Ordinary submission and
+framework graph recording use the same native preparation and launch path.
+Capture records the publication, stream dependencies
 and actual device launches; RTS model execution performs the recorded work.
 Replay does not call Host orchestration again. Preparing and recording a model
 require no preliminary eager execution of the user's computation.
 
-Program is eager-only. Simpler's Program layer manages its device environment
+Program has no eager/capture mode selection. Simpler's Program layer manages its device environment
 and necessary input/output allocation and transfers. Kernel borrows the caller's device context, stream and
 tensor storage; retaining an address does not transfer ownership of those objects.
 There is no separate capture executor or prepared-call cache.
+
+The framework adapter attaches the common submission token to its graph's
+lifetime. Simpler's native model-notice helper validates that attachment and
+reports model destruction; it does not select another execution engine.
 
 The native interfaces are declared in
 [`runtime_c_api.h`](../../src/common/worker/runtime_c_api.h).
@@ -57,6 +62,23 @@ The destroy callback itself only records the notification. When a live run still
 slot backing, prepare initializes the replacement worker reports once on a
 private stream. Replay preserves the worker reports written by the device.
 
+For eligible A5 HBG images, the preparing thread enqueues one immutable
+metadata snapshot from pinned memory on the private registration stream.
+It waits on that stream before returning the run. The stream never joins
+capture, so this upload needs no helper thread or capture mode change.
+This works before capture, during capture and in eager execution. Only
+Simpler-owned metadata is read. Preparation needs no caller stream or event
+that would cross the capture boundary. Submission queues the same ordered
+device copies on the caller stream before the fork in all three cases.
+It neither queries capture status to select a packet nor waits for the upload.
+
+Even a failed upload can enqueue DMA. Prepare returns the original error
+without publishing a run. Before either buffer can be reused or freed, the
+next preparation or checked cleanup must drain the same private stream.
+If the drain fails, both allocations stay protected for another attempt.
+Context abandonment skips both frees.
+See [HBG resource reset](native-hbg-resource-reset.md) for image eligibility.
+
 Native callers can prepare before entering capture. Each node has its own
 original run handle and storage address through finalization.
 
@@ -95,12 +117,12 @@ checked cleanup on its actual execution streams.
 
 Diagnostic-enabled models and eager runs sharing a collector pool execute in
 one caller-ordered domain. Stop all producers using that pool before finalizing
-any one of its runs. Each run closes its own window. Aggregate sample and
-publication semantics are specified in the
+any one of its runs. Each run closes its own window. Sampling and publication
+semantics are specified in the
 [ScopeStats capture contract](../dfx/scope-stats.md#native-tmr-capturereplay-collection),
-the [PMU capture contract](../dfx/pmu-profiling.md#native-a3-capturereplay),
-the [ArgsDump capture contract](../dfx/args-dump.md#35-native-a3-capturereplay-collection)
-and the [Swimlane capture contract](../dfx/chip-swimlane-profiling.md#recorded-kernel-model-windows).
+the [PMU capture contract](../dfx/pmu-profiling.md#native-capture-and-replay),
+the [ArgsDump capture contract](../dfx/args-dump.md#35-native-kernel-capturereplay-collection)
+and the [Swimlane capture contract](../dfx/chip-swimlane-profiling.md#device-execution-and-recorded-kernel-models).
 
 ## Completion and errors
 
@@ -124,9 +146,9 @@ absent without replacing the original signed code and provenance.
 Program execution preserves its structured error record. For Kernel eager and
 capture alike, enabling any diagnostic in the call's `CallConfig` requests the
 private native result and retained replay history; with all diagnostics off,
-execution has no private record. The existing run epoch still identifies the
-packet and Core reports, independently of the optional result address. Required
-terminal handoff and actual signed RTS errors remain mandatory. No missing
+execution has no private record. The AICPU entry binds the optional result
+to the actual callback group. Terminal handoff and signed RTS errors remain
+mandatory. No missing
 private record establishes functional success or physical completion.
 
 Requested retained fault evidence does not decide whether a later independent invocation
@@ -148,22 +170,49 @@ reconstruction and lifetime checks. Bounded capture-refusal, partial-submission
 and timeout cases do not establish arbitrary device-fault recovery or kernel-stop
 guarantees.
 
-ScopeStats alone is supported for native A3 TMR capture, under the serialized
-producer contract above. Its separate consumer checks actual replay-produced
-samples and a subsequent ordinary eager run; DFX-off capture tests and ordinary
-ScopeStats tests do not establish that combination. Recorded windows export
-aggregate raw boundary samples, not exact per-replay totals or paired scopes.
-HBG has no ScopeStats device producer. PMU alone uses the real A3 AICPU
-task-completion producer on TMR and HBG; its aggregate raw rows carry frozen
-event columns and explicit unknown cumulative device accounting. Neither PMU
-rows nor fixed task IDs identify individual replays. ArgsDump alone samples
-actual task input/output boundaries on A3 TMR/HBG, retaining each occurrence
-and its payload independently. Its recorded manifest explicitly leaves
-aggregate device totals unknown; task IDs do not define replay boundaries.
-Swimlane alone preserves repeated raw device intervals on A3 TMR/HBG.
-Its Host preparation context uses a separate clock and does not describe replay
-Host activity. Fixed IDs do not define replay boundaries or dependency joins.
-Other capture diagnostic families and combinations remain unsupported.
+Native Kernel capture supports Chip Swimlane, Args Dump and PMU on A5 and
+A2/A3. A2/A3 TMR also supports Scope Stats. These features may be enabled
+together where their Device producers are available. Hardware Core Swimlane
+and Device DepGen remain Program features. HBG can emit the Host DepGen graph
+while preparing the callable, including for a captured model.
+
+AICPU assigns an execution sequence when the Device actually enters an eager
+execution or replay. Each enabled Device collector publishes payload through
+its existing ready queue. The final AICPU callback publishes one shared END
+containing the recording key, execution sequence, Device cycles and each
+feature's independent result.
+
+The Host service uses a dedicated reader for the END queue. During Kernel
+capture this thread polls with its own CANN capture mode set to relaxed. The
+caller retains its original mode. The reader copies each END into one of eight
+slots before acknowledging the Device queue entry. Each enabled feature processes its ENDs in execution
+order. Payloads and ENDs can arrive in either order. A feature publishes when
+all of its expected buffers have been delivered or retired, including the case
+of zero buffers. It releases the execution's storage after publication. Other
+features can continue collecting and publishing during a slow write.
+
+The last feature to finish an END frees its Host slot. If all eight slots are
+busy the reader leaves the next END in GM. Once the eight-entry Device queue
+also fills, Device entry waits for credit up to the existing backpressure
+timeout. Missing receipts after 30 seconds fail the transport. A write failure
+is reported by diagnostic flush and leaves subsequent executions eligible to
+publish.
+
+The caller can synchronize its stream and call `simpler_flush_diagnostics_ctx`
+while the model is still live. Flush waits for publication through the observed
+Device queue tail within the supplied timeout. It does not synchronize the
+stream. After last use, `simpler_finalize_run` fences outstanding work, waits
+for this recording's publications and releases its collectors. A timeout
+leaves the registration available for retry. Program continues to settle its
+single END at its execution fence.
+
+A recorded model carries a stable recording key and its Device service
+addresses. Replay assigns a fresh execution sequence on Device without running
+Host orchestration. Output tools can join Device artifacts by execution
+sequence within the runner and match Chip Swimlane Device cycles to CANN
+profiling. Host preparation artifacts describe the single Host capture and
+use their own clock. A captured model that never executes produces no Device
+execution files.
 
 A3 qualification does not qualify A5 or framework graph integration. Native CPU
 tests and SIM behavior do not establish RTS model support. Permanent missing

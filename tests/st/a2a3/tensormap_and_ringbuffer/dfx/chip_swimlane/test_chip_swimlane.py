@@ -31,6 +31,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import build_output_prefix
+from simpler_setup.tools.dfx_output import execution_directories
 
 from ._swimlane_validate import validate_perf_artifact
 
@@ -71,22 +72,11 @@ class TestChipSwimlane(SceneTestCase):
         ],
     }
 
-    # The host's drain/collector thread count follows aicpu_thread_num, so the
-    # low-thread cases exercise a shard layout the 4-thread default never
-    # reaches. The task-count assertions below are exact, so a record lost to a
-    # mis-sharded buffer fails the run rather than degrading it silently.
     CASES = [
         {
             "name": "default",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
-            "params": {},
-        },
-        {
-            "name": "aicpu_threads_2",
-            "platforms": ["a2a3sim", "a2a3"],
-            "manual": True,
-            "config": {"aicpu_thread_num": 2},
             "params": {},
         },
     ]
@@ -120,15 +110,17 @@ class TestDeviceOrchestrationClockCapture(TestChipSwimlane):
     """Clock captures and disabled runs alternate on the same worker."""
 
     _swimlane_level = 4
-    _clock_capture_paths: tuple[Path, ...] = ()
+    _clock_captures: tuple[tuple[Path, set[Path]], ...] = ()
 
     def test_run(self, st_platform, st_worker, request):
         for level in (4, 0, 4, 0):
             self._swimlane_level = level
-            self._clock_capture_paths = ()
+            self._clock_captures = ()
             SceneTestCase.test_run(self, st_platform, st_worker, request)
             # Artifact checks cover every case even when golden comparison is disabled.
-            for path in self._clock_capture_paths:
+            for prefix, previous in self._clock_captures:
+                [current] = set(execution_directories(prefix)) - previous
+                path = current / "chip_swimlane_records.json"
                 assert path.is_file(), f"missing device orchestration capture: {path}"
                 records = json.loads(path.read_text())
                 assert any(records.get("aicpu_orchestrator_phases", [])), "AICPU orchestration records missing"
@@ -140,10 +132,8 @@ class TestDeviceOrchestrationClockCapture(TestChipSwimlane):
         if not config.output_prefix:
             config.output_prefix = str(build_output_prefix(f"{type(self).__name__}_{time.monotonic_ns()}"))
         if self._swimlane_level:
-            path = Path(config.output_prefix) / "chip_swimlane_records.json"
-            # CLI-generated prefixes can repeat for the same case within one second.
-            path.unlink(missing_ok=True)
-            self._clock_capture_paths += (path,)
+            prefix = Path(config.output_prefix)
+            self._clock_captures += ((prefix, set(execution_directories(prefix))),)
         return config
 
 

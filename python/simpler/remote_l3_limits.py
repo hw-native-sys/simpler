@@ -8,6 +8,69 @@
 # -----------------------------------------------------------------------------------------------------------
 """SLR3 frame limits shared by extension-free launcher code."""
 
+import os
+from pathlib import Path
+
 FRAME_HEADER_BYTES = 40
 MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
 MAX_FRAME_BYTES = FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES
+
+
+def _memory_cgroups() -> list[tuple[Path, str, str]]:
+    """Resolve memory-controller paths from the current process to the mount root."""
+    root = Path("/sys/fs/cgroup")
+    controllers = {
+        "": (root, "memory.max", "memory.current"),
+        "memory": (root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    }
+    try:
+        memberships = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return list(controllers.values())
+
+    paths = []
+    for line in memberships:
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, names, member = fields
+        if names and "memory" not in names.split(","):
+            continue
+        mount, limit, usage = controllers["memory" if names else ""]
+        relative = Path(member.lstrip("/"))
+        if ".." in relative.parts:
+            relative = Path()
+        for group in (relative, *relative.parents):
+            paths.append((mount / group, limit, usage))
+    return paths or list(controllers.values())
+
+
+def _available_host_bytes() -> int:
+    try:
+        available = next(
+            int(line.split()[1]) * 1024
+            for line in Path("/proc/meminfo").read_text().splitlines()
+            if line.startswith("MemAvailable:")
+        )
+    except (OSError, StopIteration):
+        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    for root, limit, usage in _memory_cgroups():
+        try:
+            remaining = int((root / limit).read_text()) - int((root / usage).read_text())
+        except (OSError, ValueError):
+            continue
+        available = min(available, max(0, remaining))
+    return available
+
+
+def mpi_staging_limit(ranks: int, pending_bytes: int, *, executor: bool = False) -> int:
+    """Bound per-route staging by Host storage and the aggregate MPI receipt budget."""
+    available = _available_host_bytes()
+    if executor:
+        shm = os.statvfs("/dev/shm")
+        available = min(available, shm.f_bavail * shm.f_frsize)
+    # One maximum frame per slot. Each successor also needs an outstanding receipt.
+    slots = available // (ranks * MAX_FRAME_BYTES)
+    receipts = pending_bytes // (ranks * (FRAME_HEADER_BYTES + 1))
+    # The active task needs no staging slot. Keep serial dispatch available on small hosts.
+    return max(1, min(slots, receipts + 1))

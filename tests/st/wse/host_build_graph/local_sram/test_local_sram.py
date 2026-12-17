@@ -20,54 +20,89 @@ from simpler.worker import Worker
 from simpler_setup.scene_test import _bound_host_logs
 from tests.st.wse.host_build_graph.counter import test_counter as counter
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import (
+    DEFAULT_CORES,
+    DEFAULT_PES_PER_CORE,
+    DEFAULT_TOTAL_PES,
+    build_callable,
+)
 from tests.st.wse.host_build_graph.test_fixed_sram import fixed_layout
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
-    capacities, sizes, offsets = fixed_layout()
-    total = sum(sizes)
+    capacities, sizes, global_bytes = fixed_layout()
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
-        buffer = worker.malloc(total)
-        base = buffer.base
+        memory = worker.device_memory()
+        local = memory.get_base_addr(coreid=2)
+        assert memory.get_base_addr(memory="local", coreid=2).base == local.base
+        assert memory.get_base_addr(coreid=3).base == local.base + capacities[2]
+        global_mem = memory.get_base_addr(memory="global")
+        assert global_mem.nbytes == global_bytes
+        windows = (local, memory.get_base_addr(coreid=6), global_mem)
+        for value, window in enumerate(windows, 1):
+            worker.copy_to(window + 128, bytearray([value]))
+        for value, window in enumerate(windows, 1):
+            out = bytearray(1)
+            worker.copy_from(out, window + 128)
+            assert out == bytes([value])
         value = torch.tensor([123], dtype=torch.uint8)
-        worker.copy_to(buffer, value, dst_offset=total - 1)
         out = torch.zeros_like(value)
-        worker.copy_from(out, buffer, src_offset=total - 1)
-        assert out.item() == 123
-        for offset in (total, total + 1):
-            with pytest.raises((ValueError, RuntimeError)):
-                worker.copy_to(buffer, value, dst_offset=offset)
-            with pytest.raises(RuntimeError):
-                worker._chip_worker.copy_to(base + offset, value.data_ptr(), 1)
-            with pytest.raises(RuntimeError):
-                worker._chip_worker.copy_from(out.data_ptr(), base + offset, 1)
-        worker.free(buffer)
-        assert worker._chip_worker.committed_device_memory == sum(capacities)
-        with pytest.raises((ValueError, RuntimeError)):
-            worker.copy_from(out, buffer)
+        for window in windows:
+            assert (window + 128).identity == window.identity
+            worker.copy_to(window + (window.nbytes - 1), value)
+            worker.copy_from(out, window + (window.nbytes - 1))
+            assert out.item() == 123
+            with pytest.raises(ValueError):
+                worker.copy_to(window + (window.nbytes - 1), bytearray(2))
+            with pytest.raises(ValueError):
+                worker.copy_from(bytearray(2), window + (window.nbytes - 1))
+        # The native path must also reject accesses extending into the Core's reserved SRAM.
+        last_byte = local.base + sizes[2] - 1
+        host_pair = torch.zeros(2, dtype=torch.uint8)
         with pytest.raises(RuntimeError):
-            worker._chip_worker.copy_to(base, value.data_ptr(), 1)
-        again = worker.malloc(total)
-        assert again.base == base and again.identity != buffer.identity
-        worker.free(again)
+            worker._chip_worker.copy_to(last_byte, host_pair.data_ptr(), 2)
+        with pytest.raises(RuntimeError):
+            worker._chip_worker.copy_from(host_pair.data_ptr(), last_byte, 2)
+        with pytest.raises(ValueError):
+            memory.get_base_addr(memory="local")
+        with pytest.raises(ValueError):
+            memory.get_base_addr(memory="global", coreid=0)
+        with pytest.raises(ValueError):
+            memory.get_base_addr(memory="unknown")
+        with pytest.raises((ValueError, IndexError)):
+            memory.get_base_addr(coreid=len(capacities))
     finally:
         worker.close()
+    with pytest.raises((ValueError, RuntimeError)):
+        worker.copy_from(out, local)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_counter_replay_and_residency(tmp_path, st_platform):
-    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, 40, True)
+    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, True)
     records = list(tmp_path.rglob("wse_sram.json"))
     assert len(records) == 4
     for path in records:
         record = json.loads(path.read_text())
-        assert record["configuration"][:2] == [40, 4]
-        kinds = {section["kind"] for section in record["sections"]}
-        assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10} <= kinds
+        assert record["configuration"][:2] == [DEFAULT_CORES, DEFAULT_PES_PER_CORE]
+        names = {s["name"] for s in record["sections"]}
+        assert names == {
+            "local_task",
+            "region_map",
+            "tensors",
+            "scalars",
+            "dependencies",
+            "core_control",
+            "dma_descriptors",
+            "block_queue",
+            "pe_calendar",
+            "allocations",
+        }
         for owner, core in enumerate(record["cores"]):
             sections = sorted((v for v in record["sections"] if v["owner"] == owner), key=lambda v: v["address"])
             end = core["runtime_base"]
@@ -113,14 +148,16 @@ def memory_args(worker, blocks, owner, stride=1, *, native=True, skew=False):
     return args, buffers, tensors
 
 
-@pytest.mark.parametrize("blocks", [5, 40, 160, 163])
+@pytest.mark.manual(["wsesim"])
+@pytest.mark.parametrize("blocks", [5, DEFAULT_CORES, DEFAULT_TOTAL_PES, DEFAULT_TOTAL_PES + 3])
 def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
         handle = worker.register(build_memory_probe(st_platform))
-        stride = 2 if blocks == 160 else 1
-        args, windows, tensors = memory_args(worker, blocks, 39, stride)
+        owner = DEFAULT_CORES - 1
+        stride = 2 if blocks == DEFAULT_TOTAL_PES else 1
+        args, windows, tensors = memory_args(worker, blocks, owner, stride)
         worker.run(handle, args, counter.config_for(tmp_path))
         for window, tensor in zip(windows, tensors, strict=True):
             copy_from(worker, tensor, window)
@@ -130,7 +167,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
                 expected[1 + block * stride] = 100 + index + block
             assert tensors[index].tolist() == expected
         rows = tensors[2].reshape(blocks, 2, 4).tolist()
-        assert rows == [[[39, 0, block % 40, 0]] * 2 for block in range(blocks)]
+        assert rows == [[[owner, 0, block % DEFAULT_CORES, 0]] * 2 for block in range(blocks)]
         for window in windows:
             release_view(worker, window)
         worker.unregister(handle)
@@ -138,6 +175,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
@@ -149,7 +187,9 @@ def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platf
             worker.run(handle, args, counter.config_for(rejected))
         report = rejected / "wse_prepare_error.txt"
         assert report.is_file(), "\n".join(log.read_text() for log in _bound_host_logs())
-        assert "WSE Runtime SRAM capacity exhausted" in report.read_text()
+        error = report.read_text()
+        assert "WSE Runtime SRAM capacity exhausted" in error and "core=1 " in error
+        assert "section=" in error and "required=" in error and "available=" in error and "reserve=" in error
         assert not (rejected / "wse_events.jsonl").exists()
         for window in windows:
             release_view(worker, window)

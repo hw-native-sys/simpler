@@ -243,14 +243,11 @@ class TestDepGenHostBuildGraphEdgeSources(SceneTestCase):
         ],
     }
 
-    # One scheduler owns every core, so the captured graph exercises the
-    # predicate and explicit-dependency hooks without cross-shard merging.
     CASES = [
         {
             "name": "gate_open",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
     ]

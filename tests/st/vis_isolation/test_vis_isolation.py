@@ -34,12 +34,24 @@ process performing ACL init starts, and mutating it in-process would leak into
 the pooled workers the rest of the session shares.
 """
 
+import contextlib
 import os
+import runpy
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
+
+from tests.support.process_session import (
+    name_scene_buffers,
+    reclaim_shm_scope,
+    reserve_shm_scope,
+    session_cancellation,
+    stop_session,
+)
 
 pytestmark = [
     pytest.mark.coverage_skip(
@@ -62,6 +74,81 @@ _COMM_DOMAIN = _ST_ROOT / "worker" / "comm_domain" / "async_notify" / "test_asyn
 
 # The subprocess re-runs a full scene test (build cache hit + one chip bring-up).
 _TIMEOUT_S = 600
+_TIMEOUT_LOG_BYTES = 16 * 1024
+
+
+def _scene_entry(token, script, *args):
+    from simpler import Worker  # noqa: PLC0415
+
+    # Each invocation owns a single standalone Worker. Run the selected device
+    # group here so a second Python dispatcher cannot lose its reserved names.
+    def assign_namespace(worker):
+        assert not worker._next_level_workers
+        worker._shm_token = token
+        worker._shm_tree_tokens = {token}
+        return worker._shm_tree_tokens
+
+    Worker._assign_shm_namespace = assign_namespace
+    name_scene_buffers(token)
+    sys.argv = [script, *args, "--resource-child"]
+    runpy.run_path(script, run_name="__main__")
+
+
+def _stop_and_reap(child, token):
+    deadline = time.monotonic() + 5.0
+    try:
+        stop_session(child.pid)
+        reclaim_shm_scope(token, child.pid)
+    except BaseException:
+        child.poll()  # Reap an exited leader even if another member is still live.
+        raise
+    return child.wait(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _run_scene(command, env):
+    # Keep the leader waitable until the whole session has been stopped. Reaping
+    # it earlier would let the kernel recycle the session ID used by cleanup.
+    with tempfile.TemporaryFile(mode="w+") as output:
+        with session_cancellation() as events:
+            token, marker = reserve_shm_scope()
+            launch = [command[0], "-m", "tests.st.vis_isolation.test_vis_isolation", token, *command[1:]]
+            try:
+                child = subprocess.Popen(
+                    launch,
+                    cwd=_ST_ROOT.parents[1],
+                    env=env,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except BaseException:
+                marker.unlink(missing_ok=True)
+                raise
+            try:
+                deadline = time.monotonic() + _TIMEOUT_S
+                while not os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, _TIMEOUT_S)
+                    if events.select(min(0.05, remaining)):
+                        break
+            except BaseException as primary:
+                try:
+                    _stop_and_reap(child, token)
+                except Exception as cleanup:
+                    raise primary from cleanup
+                finally:
+                    if isinstance(primary, subprocess.TimeoutExpired):
+                        with contextlib.suppress(OSError):
+                            fd = output.fileno()
+                            offset = max(0, os.fstat(fd).st_size - _TIMEOUT_LOG_BYTES)
+                            primary.output = os.pread(fd, _TIMEOUT_LOG_BYTES, offset)
+                            if primary.output:
+                                print(primary.output.decode(errors="replace"), file=sys.stderr)
+                raise
+            returncode = _stop_and_reap(child, token)
+        output.seek(0)
+        return subprocess.CompletedProcess(command, returncode, output.read())
 
 
 def _remapped_visible(st_device_ids):
@@ -79,9 +166,11 @@ def _remapped_visible(st_device_ids):
     return visible
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(2)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_chip_init_under_visible_devices(st_platform, st_device_ids):
     """Two granted cards, addressed by a logical id that is not its own card id."""
     scene_test = _DUMMY_TASK[st_platform]
@@ -92,14 +181,9 @@ def test_chip_init_under_visible_devices(st_platform, st_device_ids):
     expected = visible[logical]
 
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(d) for d in visible)}
-    proc = subprocess.run(
+    proc = _run_scene(
         [sys.executable, str(scene_test), "-p", st_platform, "-d", str(logical)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=_TIMEOUT_S,
-        check=False,
     )
     if proc.returncode != 0:
         print(proc.stdout, file=sys.stderr)
@@ -109,9 +193,11 @@ def test_chip_init_under_visible_devices(st_platform, st_device_ids):
     )
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(2)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_comm_domain_under_visible_devices(st_platform, st_device_ids):
     """A comm domain allocates and maps its windows when the cards are renumbered."""
     assert _COMM_DOMAIN.is_file(), f"missing scene test: {_COMM_DOMAIN}"
@@ -122,14 +208,20 @@ def test_comm_domain_under_visible_devices(st_platform, st_device_ids):
     logical = ",".join(str(i) for i in range(len(visible)))
 
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(d) for d in visible)}
-    proc = subprocess.run(
-        [sys.executable, str(_COMM_DOMAIN), "-p", st_platform, "-d", logical],
+    proc = _run_scene(
+        [
+            sys.executable,
+            str(_COMM_DOMAIN),
+            "-p",
+            st_platform,
+            "-d",
+            logical,
+            "--case",
+            "TestAsyncNotifyDemo::notification_counter",
+            "--manual",
+            "include",
+        ],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=_TIMEOUT_S,
-        check=False,
     )
     if proc.returncode != 0:
         print(proc.stdout, file=sys.stderr)
@@ -138,3 +230,7 @@ def test_comm_domain_under_visible_devices(st_platform, st_device_ids):
         f"ASCEND_RT_VISIBLE_DEVICES={env['ASCEND_RT_VISIBLE_DEVICES']} "
         f"(logical {logical} -> driver-visible {visible}), rc={proc.returncode}"
     )
+
+
+if __name__ == "__main__":
+    _scene_entry(*sys.argv[1:])

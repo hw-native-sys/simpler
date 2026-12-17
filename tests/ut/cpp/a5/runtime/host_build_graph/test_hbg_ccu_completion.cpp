@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <new>
 #include "async_condition_writer.h"
-#include "platform_comm/ccu/ccu_completion.h"
+#include "comm/ccu/ccu_completion.h"
 #include "runtime.h"
 namespace {
 TEST(HbgCcuCompletion, OrdinaryRuntimeDoesNotInheritWorkspaceFromReusedStorage) {

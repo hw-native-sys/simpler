@@ -17,17 +17,19 @@ require the matching source checkout and its pytest configuration.
 - **[sched_overhead_analysis](#sched_overhead_analysis)** — scheduler overhead / Tail OH breakdown
 - **[critical_path](#critical_path)** — chip swimlane critical-path compute/stall analysis
 - **[strace_timing](#strace_timing)** — per-stage `chip.run` breakdown (host + AICPU phases) from `[STRACE]` log markers → TPOT table, per-round table (`--rounds-table`), nested tree (`--tree`), or Perfetto JSON
+- **[host_trace](#host_trace)** — Host logs and collector sidecars → process/thread HostTrace with chip envelopes and explicit step/run dependency links
 - **[hbg_bind_phases](#hbg_bind_phases)** — `host_build_graph` `bind`-stage segments from the `chip.run.bind.*` spans → per-segment min/median/max plus the control-plane total
 - **[phase_time_split](#phase_time_split)** — the same segment spans split into on-CPU and off-CPU per segment, from per-thread CPU clocks, with cold and warm binds reported separately
 - **[dump_viewer](#dump_viewer)** — inspect / export args dumps (see [docs/args-dump.md](../../docs/dfx/args-dump.md) for full workflow)
 - **[deps_viewer](#deps_viewer)** — `deps.json` (dep_gen) → text or pan/zoom HTML dependency graph
 - **[wait_reduction_sim](#wait_reduction_sim)** — `deps.json` (dep_gen) → bounded-bitmap WAIT reduction coverage vs the full-DAG upper bound, per BL
 
-For CLIs that allow an omitted input, auto-detection paths
-(`outputs/*/chip_swimlane_records.json`, `outputs/*/args_dump/`) are resolved
-relative to the **current working directory** — run these from the directory
-that holds your `outputs/`. Each test case writes into its own
-`outputs/<case>_<ts>/` directory; those tools auto-pick the latest by mtime.
+Run tools with automatic input discovery from the directory containing
+`outputs/`. To select a particular Ascend replay, use its
+[execution directory](../../docs/dfx/README.md#ascend-output-layout).
+Examples below use `$PREFIX` for a call prefix such as
+`outputs/TestPA_basic_20260416_151301` and `$EXECUTION` for a directory
+such as `$PREFIX/recording_0/execution_1`.
 
 ---
 
@@ -104,12 +106,16 @@ NPU devices.
 
 ## critical_path
 
-Post-processing analysis over an chip-swimlane run. Given a run directory, it
-recursively discovers every directory containing all three required artifacts:
+The tool scans a run directory recursively. It analyzes each Chip Swimlane
+execution with all three required artifacts.
 
-- `chip_swimlane_records.json` (or legacy `l2_perf_records.json`)
-- `deps.json`
-- `name_map*.json` (the newest matching sibling is used when several exist)
+- `chip_swimlane_records.json` in the execution directory
+- `deps.json` in the execution directory (TMR) or the call prefix (HBG)
+- `name_map*.json` at the call prefix (the newest match is used)
+
+For a shared L2 prefix with multiple recordings, the tool skips executions
+that would require guessing which Host files to use. L3 executions need a
+matching dispatch identity to use the Rank's Host files.
 
 When a sibling `merged_swimlane*.json` is present, the newest matching file is
 used as the source for two additional Perfetto-compatible traces:
@@ -131,22 +137,14 @@ PyPTO directories such as `build_output/<case>/dfx_outputs/`, including nested
 rank/device layouts. Each discovered artifact directory is analyzed separately,
 and its `critical_path_report.md` is written beside
 `chip_swimlane_records.json`. Pointing the command at a whole run therefore
-creates one local report per rank/device rather than one combined report at the
-scan root.
+creates a separate report for each qualifying execution.
 
-Within each rank/device, seven-column task records are grouped by `run_epoch`.
-The same task ID in two runs is two executions: each run gets its own report
-section, block counts, makespan and paths. The time between runs is not counted
-as task compute. Both Perfetto files retain the full source trace and highlight
-each run's path using `(run_epoch, task_id)`, so a missing bar cannot be supplied
-by another run's execution of the same task.
-
-Historical five-/six-column task records have no run identity and are analyzed
-as one run, with unstamped traces. Mixing identified and historical rows is
-rejected because the historical rows cannot be assigned to a run. Seven-column
-records require a nonnegative integer epoch; zero is an identity, not an absent
-field. An identified capture also requires matching epochs on Worker View bars
-in its merged trace.
+Each Chip Swimlane file covers one Device execution. Its
+`metadata.collection.execution_end.sequence` identifies that execution within
+the DFX service. AICore task rows have six columns. A5 HBG Calendar appends the
+block index and block count. Worker View uses `(execution_sequence, task_id)`
+to select each bar, so another execution of the same task cannot fill a gap
+in the highlighted path.
 
 For each run, the tool builds a happens-before DAG from the dependency graph
 oriented by observed timestamps, then computes two critical paths:
@@ -184,7 +182,7 @@ Convert performance profiling JSON files into Chrome Trace Event format for visu
 
 ### Overview
 
-Converts simpler profiling data (`chip_swimlane_records_*.json`) into the format used by the Perfetto trace viewer (<https://ui.perfetto.dev/>) and prints a per-function task-execution summary. With `--overhead` (needs `deps.json`) it also adds an **Overhead Analysis** counter group under the AICPU Scheduler track — 8 lines (`oh_{aic,aiv}_{idle,ready,overhead}` + `oh_all_overhead` / `oh_has_overhead`) you can overlay on the task bars. See [docs/dfx/sched-overhead-model.md](../../docs/dfx/sched-overhead-model.md) for the model.
+Converts simpler profiling data (`chip_swimlane_records.json`) into the format used by the Perfetto trace viewer (<https://ui.perfetto.dev/>) and prints a per-function task-execution summary. With `--overhead` (needs `deps.json`) it also adds an **Overhead Analysis** counter group under the AICPU Scheduler track — 8 lines (`oh_{aic,aiv}_{idle,ready,overhead}` + `oh_all_overhead` / `oh_has_overhead`) you can overlay on the task bars. See [docs/dfx/sched-overhead-model.md](../../docs/dfx/sched-overhead-model.md) for the model.
 
 ### Basic Usage
 
@@ -192,29 +190,31 @@ Converts simpler profiling data (`chip_swimlane_records_*.json`) into the format
 # Auto-detect the latest profiling file under ./outputs/
 python -m simpler_setup.tools.swimlane_converter
 
-# Specify an input file
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json
+# Select an execution under the call prefix
+PREFIX=outputs/TestPA_basic_20260416_151301
+EXECUTION="$PREFIX/recording_0/execution_1"
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json"
 
-# A unique sibling name_map*.json is loaded automatically.
-# Override it explicitly when needed:
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json \
-    --func-names outputs/<case>_<ts>/name_map_<case>.json
+# With one L2 recording the converter loads a unique name map automatically.
+# Select the mapping explicitly when multiple recordings share the prefix.
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json" \
+    --func-names "$PREFIX/name_map_TestPA_basic.json"
 
 # Specify an output file
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -o custom_output.json
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json" -o custom_output.json
 
 # Load function name mapping from kernel_config.py
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json \
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json" \
     -k examples/host_build_graph/paged_attention/kernels/kernel_config.py
 
 # Verbose mode (for debugging)
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -v
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json" -v
 
-# Reuse a deps.json captured in an earlier dep_gen run (different output dir)
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json \
-    --deps-json outputs/<case>_<earlier_ts>/deps.json
+# Reuse the Host graph from an earlier HBG capture
+python -m simpler_setup.tools.swimlane_converter "$EXECUTION/chip_swimlane_records.json" \
+    --deps-json "$EARLIER_PREFIX/deps.json"
 
-# Merge one same-host L3 dispatch laid out as rankN/d0/chip_swimlane_records.json
+# Merge one same-host L3 dispatch laid out as rankN/d0/recording_N/execution_M/chip_swimlane_records.json
 python -m simpler_setup.tools.swimlane_converter build_output/<case>/dfx_outputs \
     --dispatch d0 -o build_output/<case>/dfx_outputs/l3_swimlane.json
 
@@ -225,7 +225,7 @@ python -m simpler_setup.tools.swimlane_converter build_output/<case>/dfx_outputs
 
 For level-3/4 `host_build_graph` captures containing Host records or Host capture
 metadata, single-file conversion attempts containment when matching Host logs are
-available beside the capture (or supplied with `--host-log`). Level 4 enables
+available at the call prefix (or supplied with `--host-log`). Level 4 enables
 Host records automatically; level 3 can include them through
 `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` with an output prefix. Levels 1-2 and
 Device-only single-file captures, including TMR captures, skip this step.
@@ -233,20 +233,31 @@ This runs inside `swimlane_converter.py`; no additional command is needed. It sa
 `metadata.clock_alignment` in the source JSON, so subsequent conversion and IDE
 readers that consume this field can use that one file without logs. Device-only
 single-file conversion does not compute containment or rewrite its source.
-Missing or unusable logs skip
-alignment; a valid saved mapping is reused. Raw timestamps are preserved.
-The saved object contains only `status`, `device_anchor_cycles`, `host_anchor_ns`,
-`host_anchor_min_ns`, and `host_anchor_max_ns`. Frequency comes from the capture
-metadata and uncertainty is the upper bound minus the lower bound. Unavailable
-alignment contains `status` and `reason`. Saved mappings assume unchanged raw
-capture data; full placement diagnostics stay in traces calculated from logs.
+For a Program execution, `metadata.collection.host_invocation` names the
+matching STRACE `chip.run` by `pid` and `inv`. Both must match a unique root,
+even when its Host span overlaps the following call. The Device execution
+sequence and Host invocation ID are independent. If the invocation is missing
+or inconsistent, single-file conversion keeps the relative Device timeline.
+A Kernel recording has no replay-local Host invocation. Its Device intervals
+and any Host preparation have separate timelines. Replays share the source
+`recording_N/host_preparation.json` when present. The recorded-window
+converter accepts JSON or compressed JSON output and rejects `--deps-json`
+and `--overhead`.
+
+The saved mapping contains `status`, `device_anchor_cycles`, `host_anchor_ns`,
+`host_anchor_min_ns`, `host_anchor_max_ns` and the selected `host_identity`.
+The latter includes the process and invocation, plus dispatch fields when
+present. Frequency comes from the capture metadata and uncertainty is the
+upper bound minus the lower bound. Unavailable alignment contains `status`
+and `reason`. A saved mapping is reusable without logs if the source data
+and invocation are unchanged. Raw timestamps are preserved.
 The first output run binds cumulative process logs to a stable transient
 process-session spool under `${TMPDIR:-/tmp}/simpler-host-logs-<root-pid>-<uuid>/`, not to a
 capture directory. After successful execution and validation of a mixed HBG capture with Host
 recording armed and finished and an output prefix, native finalize flushes the
 executing process's
 accepted Host-log records and atomically exports that invocation's original timing
-spans as `host_clock_alignment.<pid>.log` beside the capture before publishing
+spans as `host_clock_alignment.<pid>.log` at the call prefix before publishing
 completion. Direct L2 and forked ChipWorker executions share this path, so ST,
 PyPTO, pypto-lib, and models using these execution paths need no SceneTest log
 preparation. The exporter starts at the file position recorded before the invocation,
@@ -309,15 +320,16 @@ that process ran more than once. A capture with no sidecar falls back to the
 window fit for both questions, and refuses outright when the log holds more
 invocations than that search can score.
 
-Every Rank loads its own sibling `deps.json` and unique `name_map*.json`, so the
-single-file override options are intentionally rejected in directory mode.
+The converter matches `metadata.collection.dispatch` in the execution file
+to `dispatch_identity.json` at the Rank prefix. It skips ambiguous matches.
+For a single execution without dispatch identity, pass its records file directly.
 
 L3 SceneTest runs create `rank<chip-worker>/d<local-capture>/` automatically and
 invoke this directory mode after the case. Each new capture also contains
 `dispatch_identity.json`. Members of one `submit_next_level_group` are paired by
 their common `(run_id, task_slot)` even if their local `dN` suffixes differ; the
-trace metadata records `dispatch_pairing: parent_dispatch_identity`. Old
-captures and individually submitted per-Rank tasks fall back to symmetric `dN`
+trace metadata records `dispatch_pairing: parent_dispatch_identity`. Individually
+submitted per-Rank tasks use symmetric `dN`
 pairing and record `dispatch_pairing: local_capture_index`. A `dN` selector whose
 sidecars identify different parent groups is rejected instead of producing a
 plausible but incorrectly paired trace. This layout is scoped to one same-host
@@ -328,13 +340,16 @@ L3 Worker; NETWORK1/L4 needs an additional node namespace.
 > workflow is **two runs**: a one-time `--enable-dep-gen` capture per
 > topology to produce `deps.json`, then any number of
 > `--enable-chip-swimlane` runs that consume it. If no `deps.json` is found
-> alongside the perf JSON (and `--deps-json` isn't passed), the trace
+> in the execution directory or at the call prefix (and `--deps-json` is absent), the trace
 > still renders but has no arrows; the converter prints a warning.
 
-When neither `--func-names` nor `--kernel-config` is specified, the converter
-loads a unique `name_map*.json` next to the input file. If that directory
-contains multiple matching files, it prints a warning and uses default function
-labels until one is selected explicitly with `--func-names`.
+For Program traces the converter uses a Device graph from the selected
+execution first. With one L2 recording it also checks the call prefix for
+the Host graph and name map. When several recordings share that prefix,
+select the matching files with `--deps-json` and `--func-names` in
+single-file mode. L3 uses the dispatch identity to select the execution.
+Automatic name lookup requires a single matching `name_map*.json`. When
+several maps match, the converter warns and uses default function labels.
 
 ### SPMD dependency visualization
 
@@ -353,21 +368,20 @@ same Perfetto color.
 
 | Option | Short | Description |
 | ------ | ----- | ----------- |
-| `input` | | Input JSON file (chip_swimlane_records_*.json), **or** a `dfx_outputs` directory containing `rank*/dN/` for directory mode. If omitted, the latest file in outputs/ is used |
+| `input` | | Input JSON file (chip_swimlane_records.json), **or** a `dfx_outputs` directory containing `rank*/dN/` for directory mode. If omitted, the latest file in outputs/ is used |
 | `--output` | `-o` | Output JSON file (default: `merged_swimlane.json` beside a file input, `l3_swimlane.json` inside a directory input) |
-| `--dispatch` | | Directory mode only: local capture directory to merge across Ranks, e.g. `d0`. A directory holding both a `chip_swimlane_records.json` and a retained `swimlane-*/` artifact offers two separate units, which are never merged — name one with `d0:fixed` or `d0:retained`. Mutually exclusive with `--dispatch-id` |
-| `--dispatch-id` | | Directory mode only: parent dispatch identity to merge, formatted `RUN_ID:TASK_SLOT`, optionally suffixed `:fixed` or `:retained`. Resolves each Rank's own `dN` through `dispatch_identity.json`. Mutually exclusive with `--dispatch` |
-| `--host-log` | | Host `[STRACE]` log holding the `chip.run.runner_run` windows (repeatable). Single-file mode prefers sibling `host_clock_alignment.*.log`, falling back to `host.*.log`; directory mode reads linked derived logs, then legacy logs. An explicit argument selects the input and recalculates single-file alignment; only SceneTest's automatic flow publishes L3 derived logs |
+| `--dispatch` | | Directory mode only: local capture directory to merge across Ranks, e.g. `d0`. Mutually exclusive with `--dispatch-id` |
+| `--dispatch-id` | | Directory mode only: parent dispatch identity to merge, formatted `RUN_ID:TASK_SLOT`. Resolves each Rank's own `dN` through `dispatch_identity.json`. Mutually exclusive with `--dispatch` |
+| `--host-log` | | Host `[STRACE]` log holding the `chip.run.runner_run` windows (repeatable). Single-file mode prefers `host_clock_alignment.*.log` at the call prefix, falling back to `host.*.log`; directory mode reads linked derived logs, then legacy logs. An explicit argument selects the input and recalculates single-file alignment; only SceneTest's automatic flow publishes L3 derived logs |
 | `--rank-pid` | | Directory mode: pin one Rank's capture to the Host invocation that ran it, `RANK=PID` or `RANK=PID:INV` (repeatable). Only needed when the captures carry no `dispatch_identity.json` and Ranks running the same shape cannot be told apart by their device windows |
 | `--kernel-config` | `-k` | Path to kernel_config.py, used for function name mapping. Rejected in directory mode |
 | `--func-names` | | Path to name_map*.json (SceneTest format) for function name mapping. Rejected in directory mode |
-| `--deps-json` | | Path to a dep_gen `deps.json` (defaults to sibling of input). Without one, no dependency arrows are drawn. Rejected in directory mode |
+| `--deps-json` | | Path to a dep_gen `deps.json` (defaults to the execution directory, then the call prefix). Without one, no dependency arrows are drawn. Rejected in directory mode |
 | `--overhead` | | Add the 8-line Overhead Analysis counter group (needs `deps.json`). See [sched-overhead-model](../../docs/dfx/sched-overhead-model.md). |
 | `--verbose` | `-v` | Enable verbose output |
 
-Directory mode auto-loads each Rank's own sibling `name_map*.json` and
-`deps.json`, which is why the three global override options above are rejected
-there rather than silently applied to every Rank.
+Directory mode loads each Rank's `name_map*.json` from its call prefix and
+checks the execution directory before the call prefix for `deps.json`.
 
 ### Outputs
 
@@ -418,7 +432,7 @@ model: [docs/dfx/sched-overhead-model.md](../../docs/dfx/sched-overhead-model.md
 `sched_overhead_analysis` needs **two artifacts, captured in SEPARATE runs**
 (co-running the flags perturbs timing — `dep_gen` adds per-submit overhead):
 
-1. **Perf profiling data** (`chip_swimlane_records_*.json`, level >= 2) from a
+1. **Perf profiling data** (`chip_swimlane_records.json`, level >= 2) from a
    `--enable-chip-swimlane` run — per-task dispatch/start/end/finish. Level >= 3
    also supplies `scheduler_records` for the phase breakdown.
 2. **`deps.json`** (the task DAG) from a separate `--enable-dep-gen` run. It
@@ -432,10 +446,10 @@ model: [docs/dfx/sched-overhead-model.md](../../docs/dfx/sched-overhead-model.md
 pytest <case> --platform a2a3 --device N --enable-dep-gen        # -> deps.json
 pytest <case> --platform a2a3 --device N --enable-chip-swimlane    # -> chip_swimlane_records.json (clean timing)
 
-# Analyze:
+# Use separate execution directories for the two TMR captures.
 python -m simpler_setup.tools.sched_overhead_analysis \
-    --chip-swimlane-records-json outputs/<swimlane case>/chip_swimlane_records.json \
-    --deps-json outputs/<dep_gen case>/deps.json
+    --chip-swimlane-records-json "$TIMING_EXECUTION/chip_swimlane_records.json" \
+    --deps-json "$DEP_EXECUTION/deps.json"
 ```
 
 > `deps.json` is topology-invariant — capture it once per graph and reuse it for
@@ -446,8 +460,8 @@ python -m simpler_setup.tools.sched_overhead_analysis \
 
 | Option | Description |
 | ------ | ----------- |
-| `--chip-swimlane-records-json` | Path to the chip_swimlane_records_*.json file (level >= 2). If omitted, the latest under outputs/ is auto-selected. |
-| `--deps-json` | Path to deps.json from a `--enable-dep-gen` run. **Required.** Falls back to a `deps.json` sibling of the perf JSON if present. |
+| `--chip-swimlane-records-json` | Path to the chip_swimlane_records.json file (level >= 2). If omitted, the latest under outputs/ is auto-selected. |
+| `--deps-json` | Path to deps.json from a `--enable-dep-gen` run. **Required.** Checks the execution directory first, then the call prefix. |
 
 ### Outputs
 
@@ -534,6 +548,23 @@ The swimlane is the only view that renders `ext.` spans: every table and
 
 ---
 
+## host_trace
+
+Export one chip's Host logs as a process-organized Perfetto JSON:
+
+```bash
+python -m simpler_setup.tools.host_trace server.log host_logs/ \
+    --runtime host_build_graph --run-id 718 --run-id 719 -o HostTrace.json
+```
+
+Use `--host-phase-records` for orchestration and recorder detail,
+`--supply-records` for Serving intervals, and `--step-run-records` for submission
+identity labels and cross-layer links. These options accept repeated JSONL paths.
+`--buffer-detail omit` selects the compact pipeline view. See the
+[HostTrace workflow and collector contracts](../../docs/dfx/host-trace.md#process-organized-hosttrace).
+
+---
+
 ## hbg_bind_phases
 
 Per-segment statistics for `host_build_graph`'s **`bind` stage** from the
@@ -551,8 +582,8 @@ python -m simpler_setup.tools.hbg.bind_phases outputs/<case>_<ts>/    # a direct
 
 **A bind is one `(pid, inv)`.** A span carries both, so grouping needs no rank
 count, no round count and no inference from emission order — concurrent ranks
-writing one stream separate by pid, and each bind by the run epoch its
-`chip.run.bind` allocated. `--keep-first` keeps the cold binds; by default the
+writing one stream separate by pid, and each bind uses its enclosing
+`chip.run` invocation ID. `--keep-first` keeps the cold binds. By default the
 earliest bind of each pid is dropped as warm-up, which is exactly one per rank.
 A run whose every bind is a rank's warm-up is refused rather than reported, since
 the one number it could print is the cold one.
@@ -648,39 +679,40 @@ this is the structural view.
 # Auto-pick the newest deps.json under ./outputs/ -> deps_viewer.txt
 python -m simpler_setup.tools.deps_viewer
 
-# Specific path -> deps_viewer.txt next to deps.json
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json
+# Use "$PREFIX/deps.json" for HBG. TMR writes the graph per execution.
+DEPS="$EXECUTION/deps.json"
+python -m simpler_setup.tools.deps_viewer "$DEPS"
 
 # Explicit text output path
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json -o graph.txt
+python -m simpler_setup.tools.deps_viewer "$DEPS" -o graph.txt
 
 # HTML output
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --format html -o graph.html
 
 # HTML output with per-task tensor details and arg-port routing
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --format html --show-tensor-info -o graph.html
 
 # Force-directed HTML layout for large graphs (>~1000 nodes)
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --format html --engine sfdp
 
 # Override task labels with a func_id -> name mapping
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
-    --func-names outputs/<case>_<ts>/name_map_TestPA_basic.json
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
+    --func-names "$PREFIX/name_map_TestPA_basic.json"
 
 # Transitive reduction: select non-redundant edges, print what was removed
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --edge-mode reduced
 
 # Redundant-only: select the transitively-implied edges reduced would drop
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --edge-mode omitted
 
 # Dataflow-verified view: preserve OUTPUT_EXISTING reuse boundaries and require
 # direct TensorMap dataflow around every byte of an omitted INOUT
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
     --edge-mode omitted_dataflow
 ```
 
@@ -768,7 +800,7 @@ this section only documents CLI invocation.
 ### Basic Usage
 
 ```bash
-# List all args (auto-picks latest outputs/*/args_dump dir)
+# List all args (discovers the latest dump under outputs/)
 python -m simpler_setup.tools.dump_viewer
 
 # Filter by task/stage/role
@@ -778,7 +810,7 @@ python -m simpler_setup.tools.dump_viewer --task 0x0000000200000a00 --stage befo
 python -m simpler_setup.tools.dump_viewer --task 0x0000000200000a00 --stage before --role input --export
 
 # Export a specific arg by index (always exports)
-python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump/ --index 42
+python -m simpler_setup.tools.dump_viewer "$EXECUTION/args_dump/" --index 42
 ```
 
 ---
@@ -832,7 +864,7 @@ marks affected demote-vs-drop classifications as uncertain.
 pytest examples/a5/tensormap_and_ringbuffer/qwen3_14b_decode --platform a5 --enable-dep-gen
 
 # Compare BL=64/128/256 (default) against the upper bound
-python -m simpler_setup.tools.wait_reduction_sim outputs/<case>_<ts>/deps.json
+python -m simpler_setup.tools.wait_reduction_sim "$EXECUTION/deps.json"
 
 # Machine-readable output, e.g. to diff two captures
 python -m simpler_setup.tools.wait_reduction_sim deps_a.json deps_b.json --json report.json
@@ -861,7 +893,7 @@ for the BL=64/128/256 comparison and why BL=64 is the shipped choice.
 
 ### Input File Format
 
-The analysis tools share the same input format - the `chip_swimlane_records_*.json` files generated by the simpler runtime:
+The analysis tools share the same input format - the `chip_swimlane_records.json` files generated by the simpler runtime:
 
 ```json
 {
@@ -980,16 +1012,17 @@ The tools extract the `func_id` to `name` mapping from the `KERNELS` list.
 pytest tests/st/... --enable-chip-swimlane --enable-dep-gen
 
 # 2. Perfetto timeline (automatic via SceneTest)
-# -> outputs/<case>_<ts>/merged_swimlane.json
+# -> $EXECUTION/merged_swimlane.json
 #    open at https://ui.perfetto.dev/
 
-# 3. Structural dependency graph (manual, default text output)
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json
-# -> outputs/<case>_<ts>/deps_viewer.txt
+# 3. Structural dependency graph for TMR. For HBG, use "$PREFIX/deps.json".
+DEPS="$EXECUTION/deps.json"
+python -m simpler_setup.tools.deps_viewer "$DEPS"
+# -> $EXECUTION/deps_viewer.txt
 
 # 4. Same graph as HTML
-python -m simpler_setup.tools.deps_viewer outputs/<case>_<ts>/deps.json \
-    --format html -o outputs/<case>_<ts>/deps_viewer.html
+python -m simpler_setup.tools.deps_viewer "$DEPS" \
+    --format html -o "$EXECUTION/deps_viewer.html"
 
 ```
 
@@ -1000,7 +1033,7 @@ For batch-run hardware regression, see the dev-only script
 
 ## Troubleshooting
 
-### Error: cannot find chip_swimlane_records_*.json file
+### Error: cannot find chip_swimlane_records.json file
 
 - Make sure the test was run with the `--enable-chip-swimlane` flag
 - Check that the outputs/ directory exists and contains profiling data
@@ -1018,10 +1051,10 @@ For batch-run hardware regression, see the dev-only script
 
 ### Error: Perf JSON missing required fields for scheduler overhead analysis
 
-- This error means the input `chip_swimlane_records_*.json` lacks fields required by the deep-dive analysis (typically `dispatch_time_us` / `finish_time_us`)
+- This error means the input `chip_swimlane_records.json` lacks fields required by the deep-dive analysis (typically `dispatch_time_us` / `finish_time_us`)
 - The basic conversion in `swimlane_converter` can still succeed, but the deep-dive will be skipped or fail
 - Remediation:
-  1. Re-run with `--enable-chip-swimlane` to produce a new `outputs/*/chip_swimlane_records.json`
+  1. Re-run with `--enable-chip-swimlane` to produce a new `outputs/*/recording_*/execution_*/chip_swimlane_records.json`
   2. Re-run `swimlane_converter` or `sched_overhead_analysis`
   3. Verify that each task in the JSON contains `dispatch_time_us` and `finish_time_us`
 
@@ -1038,8 +1071,8 @@ For batch-run hardware regression, see the dev-only script
 
 | File | Tool | Purpose | Format |
 | ---- | ---- | ------- | ------ |
-| `chip_swimlane_records_*.json` | Runtime | Raw timing profiling data | JSON |
-| `merged_swimlane_*.json` | swimlane_converter | Perfetto visualization | Chrome Trace Event JSON |
+| `chip_swimlane_records.json` | Runtime | Raw timing profiling data | JSON |
+| `merged_swimlane.json` | swimlane_converter | Perfetto visualization | Chrome Trace Event JSON |
 | `deps.json` | Runtime (dep_gen replay) | Structural task dependency graph + per-edge tensor info | JSON |
 | `deps_viewer.txt` | deps_viewer | Grep-friendly dependency graph view | Plain text |
 | `deps_viewer.html` | deps_viewer | Pan/zoom dependency graph viewer | HTML (self-contained) |

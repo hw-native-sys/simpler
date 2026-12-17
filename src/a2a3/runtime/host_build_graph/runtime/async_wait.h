@@ -14,15 +14,18 @@
 #include <atomic>
 #include <cstdint>
 
-#include "backend/sdma/sdma_completion_scheduler.h"
 #include "aicore_completion_mailbox.h"
 #include "aicore_completion_mailbox_types.h"
+#include "aicpu/cache_maintenance.h"
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/backends/counter/completion.h"
+#include "platform_comm/async/dispatch.h"
+#include "platform_comm/async/io.h"
 
 struct SchedulerState;
-struct CompletionStats;
 
 inline constexpr int32_t MAX_ASYNC_WAITS = 64;
 
@@ -34,16 +37,6 @@ inline constexpr int32_t MAX_ASYNC_WAITS = 64;
 inline uintptr_t mailbox_cache_line(const volatile void *addr) {
     return reinterpret_cast<uintptr_t>(addr) & ~(uintptr_t(CHIP_ALIGN_SIZE) - 1u);
 }
-
-struct CompletionCondition;
-
-using CompletionPollFn = CompletionPollResult (*)(const CompletionCondition &);
-using CompletionRetireFn = void (*)(CompletionCondition &);
-
-struct CompletionBackendOps {
-    CompletionPollFn poll;
-    CompletionRetireFn retire;
-};
 
 struct CompletionCondition {
     AsyncEngine engine{ASYNC_ENGINE_SDMA};
@@ -59,56 +52,43 @@ struct CompletionCondition {
     void retire();
 };
 
-// Per-completion-type ops. SDMA_EVENT_RECORD detail lives in
-// backend/sdma/sdma_completion_scheduler.h; the op wrappers below are thin
-// glue mapping CompletionCondition.addr into the backend's raw-addr helpers.
-inline CompletionPollResult counter_poll_op(const CompletionCondition &cond) {
-    if (cond.counter_addr == nullptr) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-    return {
-        *cond.counter_addr >= cond.expected_value ? CompletionPollState::READY : CompletionPollState::PENDING,
-        SIMPLER_ERROR_NONE
-    };
-}
-
-inline void counter_retire_op(CompletionCondition & /*cond*/) {}
-
-inline CompletionPollResult sdma_event_record_poll_op(const CompletionCondition &cond) {
-    return poll_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline void sdma_event_record_retire_op(CompletionCondition &cond) {
-    retire_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline const CompletionBackendOps *completion_backend_ops_for(int completion_type) {
-    static const CompletionBackendOps kOps[] = {
-        {counter_poll_op, counter_retire_op},                      // COMPLETION_TYPE_COUNTER = 0
-        {sdma_event_record_poll_op, sdma_event_record_retire_op},  // COMPLETION_TYPE_SDMA_EVENT_RECORD = 1
-    };
-    constexpr int kOpsCount = static_cast<int>(sizeof(kOps) / sizeof(kOps[0]));
-    if (completion_type < 0 || completion_type >= kOpsCount) return nullptr;
-    return &kOps[completion_type];
-}
+using HbgBackends =
+    simpler::comm::async::BackendList<simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend>;
 
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops == nullptr || ops->poll == nullptr) {
+    if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
-    return ops->poll(*this);
+    // On a2a3, an SDMA post-done record in GM is outside AICPU's data cache.
+    // Its cache line is invalidated before the poll load.
+    if (completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD && addr != 0) {
+        volatile uint64_t *record = reinterpret_cast<volatile uint64_t *>(static_cast<uintptr_t>(addr));
+        cache_invalidate_range(reinterpret_cast<const void *>(mailbox_cache_line(record)), CHIP_ALIGN_SIZE);
+    }
+    simpler::comm::async::HostAtomicIo io;
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::NoPollEnv env;
+    return simpler::comm::async::poll_in(HbgBackends{}, token, io, env);
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops != nullptr && ops->retire != nullptr) {
-        ops->retire(*this);
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::NoPollEnv env;
+    simpler::comm::async::retire_in(HbgBackends{}, token, env);
     retired = true;
 }
 
@@ -186,9 +166,7 @@ struct AsyncWaitList {
         int32_t inline_completed{0};
         int32_t inline_resolved{0};
         int32_t error_code{SIMPLER_ERROR_NONE};
-#if SIMPLER_SCHED_PROFILING
-        int32_t thread_idx{0};
-#endif
+        int32_t thread_idx;
 
         bool can_inline_complete() const { return sched != nullptr; }
     };
@@ -302,11 +280,6 @@ struct AsyncWaitList {
     }
 
     template <bool Profiling>
-    AsyncPollResult poll_and_complete(
-        AICoreCompletionMailbox *aicore_mailbox, SchedulerState *sched
-#if SIMPLER_SCHED_PROFILING
-        ,
-        int thread_idx
-#endif
-    );
+    AsyncPollResult
+    poll_and_complete(AICoreCompletionMailbox *aicore_mailbox, SchedulerState *sched, int32_t thread_idx);
 };

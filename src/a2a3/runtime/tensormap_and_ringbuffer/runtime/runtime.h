@@ -77,7 +77,7 @@
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. Shutdown: AICPU writes the exit signal to DATA_MAIN_BASE; AICore exits
+ * 7. A2/A3 shutdown follows EXIT -> GM exit_ack -> close and readback -> GM release -> return
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.
@@ -92,8 +92,8 @@
  *
  * Field Access Patterns:
  * - aicpu_ready: Reserved legacy field; the current handshake does not use it
- * - aicore_done: Written by AICore, read by AICPU (final report; physical_core_id
- *   and core_type are published alongside it in the same write)
+ * - aicore_done: AICore publishes this marker after physical_core_id and core_type.
+ *   AICPU clears it after acknowledged retirement.
  * - task: Written by AICPU before window-open, read by AICore after window-open
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
  * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
@@ -104,7 +104,7 @@ struct Handshake {
     volatile uint64_t task;         // DispatchPayload* published before register window-open
     volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
     volatile uint32_t physical_core_id;  // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;      // Commit marker for a native program run's report; 0 = unstamped
+    volatile uint32_t exit_ack;          // Cleared before READY and set once after quiescence.
 } __attribute__((aligned(64)));
 
 // The AICore owns this line's writeback: it flushes the whole line with
@@ -116,39 +116,13 @@ static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 // The payload offsets are the device-side wire contract: AICore writes them and
 // the AICPU sweeps read them back, so a field that moved would mis-decode
-// silently. `report_epoch` occupies padding the struct already had.
+// silently.
 static_assert(offsetof(Handshake, aicpu_ready) == 0);
 static_assert(offsetof(Handshake, aicore_done) == 4);
 static_assert(offsetof(Handshake, task) == 8);
 static_assert(offsetof(Handshake, core_type) == 16);
 static_assert(offsetof(Handshake, physical_core_id) == 20);
-static_assert(offsetof(Handshake, report_epoch) == 24);
-
-/**
- * Whether `handshake` carries a report this run may act on.
- *
- * `expected_epoch` is the run's own identity, which the host supplies in
- * `KernelArgs::run_result_epoch` and the AICPU reads back through
- * `get_platform_run_result_epoch()`. A native program run passes a non-zero
- * value and is answered only by a report stamped with exactly that number, so a
- * marker left by an earlier run is rejected rather than mistaken for this one's.
- *
- * A kernel/persistent launch passes 0 and keeps the original predicate: its
- * producer writes no stamp, and its per-run reset is what makes `aicore_done`
- * meaningful. Accepting the epoch here does not order the payload reads that
- * follow — the caller's existing `rmb()` does that.
- */
-inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
-    if (handshake->aicore_done == 0) return false;
-    return expected_epoch == 0 || handshake->report_epoch == expected_epoch;
-}
-
-/** The retirement owner invalidates only after this core's final writeback
- * and exit ACK. It must publish the stores before a serialized successor. */
-inline void aicore_invalidate_retired_report(Handshake *handshake) {
-    handshake->aicore_done = 0;
-    handshake->aicpu_ready = 0;
-}
+static_assert(offsetof(Handshake, exit_ack) == 24);
 
 // =============================================================================
 // Device launch descriptor
@@ -168,7 +142,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     // Execution parameters for AICPU scheduling.
     //
-    // aicpu_thread_num is the *total* AICPU thread count launched on this run
+    // aicpu_thread_num counts active participants after the affinity gate
     // (= orch + schedulers). AicpuExecutor splits this into one orchestrator
     // thread (highest idx, runs aicpu_orchestration_entry) and the remaining
     // aicpu_thread_num-1 scheduler threads that dispatch tasks to AICore.
@@ -212,15 +186,10 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // `orch_so_table_[active_callable_id_]`.
     int32_t active_callable_id_;
 
-    // How this run's entry arguments reached the device, and how many of each
-    // the sender put there. Ahead of the storage they describe, so the shortest
-    // publication still carries them: on the launch route that publication ends
-    // at `orch_args_storage_` and the values arrive as launch arguments
-    // instead.
-    //
-    // Duplicated in the launch header, where the AICPU compares the two. That
-    // comparison finds a run whose two sides disagree; it says nothing about
-    // whether values carrying the same counts are this run's.
+    // Entry counts and carrier. In onboard execution the compact ChipTensor
+    // and scalar tail follows the launch-owned control prefix; simulation
+    // consumes its resident entry storage. These counts have a single wire
+    // carrier, the descriptor.
     uint32_t entry_tensor_count_;
     uint32_t entry_scalar_count_;
     uint32_t entry_args_source_;  // EntryArgsSource
@@ -230,15 +199,11 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     uint32_t pmu_event_type;   // PmuEventType; zero while PMU is disabled.
     uint32_t dump_args_level;  // DumpArgsLevel; zero while argument dumping is disabled.
 
-    uint64_t shared_state_addr;  // Borrowed address of RuntimeSharedState.
+    uint64_t shared_state_addr;     // Borrowed address of RuntimeSharedState.
+    uint64_t callable_generation_;  // Registration residency of the active callable.
 
-    // Entry args, adopted on the host. Last of the uploaded fields, because it
-    // is the only one whose useful length is a property of the run: a
-    // steady-state publication stops after `tensor_count_` of its
-    // CHIP_MAX_TENSOR_ARGS slots (`runtime_device_copy_size`), and every field
-    // above it is therefore inside every publication regardless of that count.
-    // Slots past the count keep whatever an earlier run of this allocation
-    // wrote; the consumers are count-bounded and must stay so.
+    // Host bind/snapshot and simulation storage. Onboard RTS carries the
+    // control prefix above and the compact tensor/scalar tail, not this array.
     simpler::tmr::EntryArgsStorage orch_args_storage_;
 };
 
@@ -286,6 +251,7 @@ public:
 
     int get_worker_count() const { return dev.worker_count; }
     void set_worker_count(int n) { dev.worker_count = n; }
+    bool has_recorded_graphs() const { return false; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
@@ -326,17 +292,6 @@ public:
     uint32_t get_entry_tensor_count() const;
     uint32_t get_entry_scalar_count() const;
 
-    /**
-     * Adopt entry values from raw launch-argument bytes.
-     *
-     * `payload` is the launch package's entry region, read as bytes: its base
-     * alignment belongs to whoever allocated the launch arguments, so nothing
-     * types it until it has landed in the 64-byte-aligned storage above.
-     * Rejects counts outside capacity or disagreeing with the descriptor's own,
-     * and writes nothing when it rejects.
-     */
-    bool adopt_entry_args_from_launch(const void *payload, uint32_t tensor_count, uint32_t scalar_count);
-
     // Prebuilt-arena fast path (trb only). Set by host's
     // bind_callable_to_runtime_impl; consumed by AICPU at boot to attach a
     // DeviceArena to `prebuilt_arena_base_` and pick up the RuntimeContext at
@@ -351,7 +306,7 @@ public:
     // [0, MAX_REGISTERED_CALLABLE_IDS); the AICPU dispatches the orch SO via
     // orch_so_table_[callable_id]. The SO itself is delivered to the AICPU at
     // register time (RegisterCallableArgs), not through Runtime.
-    void set_active_callable_id(int32_t callable_id);
+    void set_active_callable_id(int32_t callable_id, uint64_t content_hash = 0);
     int32_t get_active_callable_id() const;
 
     /**
@@ -474,10 +429,6 @@ static_assert(
     "stays cache-line aligned"
 );
 static_assert(
-    offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) <= LAUNCH_ROUTE_PREFIX_CACHE_BYTES,
-    "the launch route's published prefix must fit the fixed per-allocation host copy a slot keeps of it"
-);
-static_assert(
     offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) % 64 == 0,
     "orch_args_storage_ must start on a cache line: the steady-state length is its offset plus a whole "
     "number of 64-byte-aligned Tensor slots, and both halves have to stay line-aligned"
@@ -488,46 +439,21 @@ static_assert(
         sizeof(DeviceRuntimeLaunchDesc),
     "entry storage must end the descriptor"
 );
-// Descriptor upload length; TMR bounds entry storage by the current tensor count.
+// Host snapshot length; TMR bounds entry storage by the current tensor count.
 size_t runtime_device_copy_size(const Runtime &rt);
 
 // Fully initialized descriptor bytes. Shared worker state has a separate publication.
 size_t runtime_device_initialized_prefix_size(const Runtime &rt);
 size_t runtime_device_extent_size(const Runtime &rt);
 
-// Bytes carried in a Kernel invocation launch package.
+// Bytes of the common RTS launch control prefix.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// This run's entry-argument routing facts, captured from `rt` while it is still
-// this run's. Defined per-runtime, and `supported` is false on a runtime with no
-// launch route, which is what keeps the shared host launch path runtime-agnostic.
+// Runtime-specific entry storage offsets and actual counts, captured at prepare.
+// HBG has no TMR entry storage and uses its own graph/image tail.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
 // Always 0: a Graph is a host_build_graph concept, so no run of this runtime
-// carries a Definition section. Present so the shared host launch path needs no
+// carries a Graph section. Present so the shared host launch path needs no
 // runtime-specific branch.
 uint32_t runtime_graph_section_bytes(const Runtime &rt);
-/**
- * Whether a launch header may be adopted, decided before any payload address is
- * formed from it.
- *
- * Every rejection is its own verdict so a caller can say which check failed,
- * and the order is the contract: an undefined source is refused before it is
- * compared, the comparison before the offset, the offset before the counts, and
- * the counts — both against capacity and against the descriptor's own — before
- * anything derives an address. `Descriptor` means this run's values are already
- * in place and there is nothing to adopt.
- */
-enum class LaunchEntryArgsVerdict : int32_t {
-    Descriptor,
-    Adopt,
-    UndefinedSource,
-    SourceMismatch,
-    UnexpectedOffset,
-    CountsPastCapacity,
-    CountsMismatch,
-};
-
-LaunchEntryArgsVerdict classify_launch_entry_args(
-    const Runtime &rt, uint32_t source, uint32_t offset, uint32_t tensor_count, uint32_t scalar_count
-);

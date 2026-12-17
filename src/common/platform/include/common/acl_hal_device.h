@@ -38,7 +38,8 @@ namespace pto {
  *     ids; the version where the interpretation changed is unknown (issue #2884).
  *     A5 consumes logical ids. The A2/A3 communication-window, region VMM and
  *     A5 communication-window paths rely on MapMem's automatic read/write grant
- *     to the allocating/importing device and do not call MemSetAccess.
+ *     to the allocating/importing device. Direct Host access to an imported
+ *     counter uses a separate HOST grant with location.id = 0.
  *     `aclrtPhysicalMemProp::location.id` stays logical.
  *
  * `ASCEND_RT_VISIBLE_DEVICES` renumbers the logical space to `0..N-1` while the

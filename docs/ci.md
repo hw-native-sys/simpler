@@ -6,43 +6,71 @@ The CI pipeline maps test categories (st, ut-py, ut-cpp) × hardware tiers to Gi
 
 Design principles:
 
-1. **Merge by runner, not by language** — Python and applicable C++ unit tests share setup cost and run as steps within a single job per runner tier. A runner with no platform-specific C++ tests does not carry an empty CTest step; currently `ut-a5` is Python-only.
+1. **Share setup by runner** — Python and C++ UT share the appropriate CPU or SDK-enabled host. SDK-only checks run outside the device allocation.
 2. **Runner matches hardware tier** — no-hardware PR jobs run on `[self-hosted, cpu]`, with Ubuntu/macOS coverage in Daily; platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
-3. **`--platform` is the only filter** — pytest uses `--platform` + the `requires_hardware` marker; ctest uses label `-LE` exclusion. No `-m st`, no `-m "not requires_hardware"`.
+3. **Select architecture and execution requirements independently** — CPU and SDK UT use `--ut-arches`. Device UT use `requires_hardware` with the matching `--platform`. CTest targets carry both architecture and execution labels.
 4. **sim = no hardware** — `a2a3sim`/`a5sim`/`wsesim` PR jobs run on the self-hosted CPU pool alongside unit tests.
-5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. **UT jobs are still not gated by platform** — unit tests cover shared contracts and the cost of a falsely-skipped regression outweighs the savings. They *are* gated by test category: a diff confined to `tests/st/` or `examples/` cannot break a unit test, and one confined to `tests/ut/` cannot break a scene test, because the two suites execute disjoint trees (`pytest examples tests/st` vs `pytest tests/ut` plus the C++ ctest) and no unit test reads `examples/` or `tests/st/`. Shared test infrastructure — the root `conftest.py`, `pyproject.toml`, `simpler_setup/`, `tests/lint/` — belongs to neither category and runs both.
+5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT unless A5 hardware UT builds fixtures from those paths. Changes confined to `tests/ut/` or `tools/` skip scene tests, except that the shared MPI setup inputs
+   `tools/ci/direct-mpi-requirements.txt` and `tools/ci/verify_direct_mpi.py` select both suites. Changes to shared infrastructure such as the root `conftest.py`, `pyproject.toml`, `simpler_setup/` or `tests/lint/` select both suites.
 6. **Non-code PRs automatically run pre-commit and docs, and nothing else** — `detect-changes` sets `non_code_only` when *no* changed file falls outside the `NON_CODE` set. Skipping the UT jobs is riskless there because nothing in that set can change what the code does, and each member already has its own gate: markdownlint inside `pre-commit` reads the markdown, `docs.yml` (unconditional on every PR) builds the site with `--strict`, and `pre-commit` itself is ungated so a `.pre-commit-config.yaml` change is fully exercised by it.
 
-A5 hardware validation for ordinary PRs is requested by a maintainer or admin with `/run-a5`.
+The A5 UT runner starts when `ut_sdk_a5` or `ut_hardware_a5` is true.
+A change to an A5 CPU-only UT selects the common and A5 CPU suites. A5 framework and onboard scene tests
+run when both `a5_changed` and `st_affected` are true. Affected PRs run the
+DFX smokes on A5 simulation. Daily also runs the DFX smokes on A5 hardware.
 A5 simulation, CPU tests and profiling remain automatic under their existing
 change gates. Daily retains its A5 jobs. A2/A3 multi-machine Network1 validation
-runs only in Daily, including manually dispatched Daily runs.
+runs in Daily and on demand with `/run a3-network1`.
+
+A5 hardware UT builds its test kernels, fixtures and native probes on the host.
+Before requesting devices, it reloads every required callable from disk. A missing or
+invalid cache entry fails preparation and skips the hardware step.
+The host runs the execution-contract and PMU metadata probes with the CANN SDK driver stub.
+Probe failures fail the job. Hardware UT still runs when its fixtures built successfully.
+One four-card allocation runs the remaining resource-scheduled cases and then the single-card
+cases with four pytest workers. Daily calls the same `ut-a5` job with only `include_cann_examples` enabled.
+It builds the examples on the host and runs their smoke scripts on four cards.
+
+A5 UT allows 60 minutes overall, including setup and device-queue waits. Each
+task client waits up to 60 minutes for queueing and execution together; actual
+device execution remains capped at 30 minutes per task.
+
+Two Python hardware UTs run only as manual diagnostics on A5:
+
+- `test_two_rank_comm_lifecycle` can time out during barrier stream synchronization
+  ([#3232](https://github.com/hw-native-sys/simpler/issues/3232)).
+- `test_two_rank_allocate_release_round_trip` can fail on the first domain
+  allocation with [peer MapMem error 507899](https://github.com/hw-native-sys/simpler/actions/runs/49453246809/job/152232897988)
+  in both HBG and TMR.
+
+Use `--manual only` or `--manual include` to select these tests on A5.
+A2/A3 retains automatic coverage.
 
 ## Full Job Matrix
 
-The complete test-type × hardware-tier matrix across automatic CI, the A5 comment workflow and Daily. A5 hardware jobs in this table use `/run-a5` for ordinary PR validation.
+The matrix covers automatic PR CI, on-demand PR commands and Daily.
 
 | Category | CPU (no hardware) | a2a3 runner | a5 runner |
 | -------- | ----------------- | ----------- | --------- |
-| **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py) |
-| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily only), `st-deepseek-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5` |
+| **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py + SDK cpp) |
+| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily or `/run a3-network1`), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5`, `st-model-onboard-a5` |
 
 ## GitHub Actions Jobs
 
-`ci.yml`, `ci-a5-comment.yml` and `daily.yml` are thin topology callers: they own
+`ci.yml` and `daily.yml` define
 triggers, `needs:`, gate `if:` expressions, runner/setup inputs, and matrix
 shape. The executable job bodies live in reusable workflows:
 `_detect-changes.yml`, `_pre-commit.yml`, `_ut-no-hardware.yml`,
 `_packaging.yml`, `_profiling-flags-smoke.yml`, `_st-sim-a2a3.yml`,
 `_st-sim-a5.yml`, `_st-sim-wse.yml`, `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml`,
 `_st-npu-a2a3.yml`, `_st-npu-a5.yml`, `_st-network1.yml`,
-`_st-deepseek-a2a3.yml`, and `_st-framework.yml`. The simulation,
+`_st-model-a2a3.yml`, `_st-model-a5.yml`, and `_st-framework.yml`. The simulation,
 ordinary onboard, and NPU unit-test bodies are split by architecture so each
 job renders only its own steps. The framework environment shares `_st-framework.yml`;
 callers supply matching `platform` and `runs_on` inputs. Shared step scaffolding
 that is safe to run after checkout lives in composite actions under `.github/actions/`
-(`apt-install`, `cache-ccache`, `cache-pip`, `run-onboard-dfx-smokes`,
-`setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
+(`apt-install`, `cache-ccache`, `cache-pip`, `check-hcomm`, `run-onboard-dfx-smokes`,
+`setup-a2a3-rdma`, `setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
 `upload-diagnostics`, and the three `network1-*` actions).
 Optional onboard, Network1, and framework diagnostic uploads use the local
 `upload-diagnostics` composite action. Its definition is fetched from the
@@ -88,6 +116,18 @@ PPA workload, decides whether the job can continue. An install from cached
 indexes that fails receives one bounded system-refresh retry. The acquire
 timeouts remain a per-connection safeguard, not a wall-clock guarantee.
 
+Before an A2/A3 onboard build, `setup-a2a3-rdma` runs
+[`prepare_a2a3_rdma.sh`](../tools/ci/prepare_a2a3_rdma.sh). This temporary CI
+preparation fetches the revision pinned in [`hcomm.pin`](../hcomm.pin) from
+[HCOMM on GitHub](https://github.com/hicann/hcomm) into `build/ci-rdma/hcomm`,
+verifies and logs the commit, and sets `PTO_HCCP_INCLUDE_DIR` to its HCCP header
+directory. Provision the libibverbs development headers (for example,
+`libibverbs-dev` on Ubuntu) on each A2/A3 runner, including both Network1 hosts.
+CMake finds `infiniband/verbs.h` in the system include paths or in a directory
+supplied through `CMAKE_INCLUDE_PATH`. Execution uses the installed CANN
+libraries. Remove this source-fetch preparation when the supported CANN
+packages provide the required public HCCP headers.
+
 ```text
 PullRequest
   ├── pre-commit             (self-hosted CPU)
@@ -98,32 +138,36 @@ PullRequest
   ├── st-sim-a2a3            (self-hosted CPU)          — a2a3_changed && st_affected
   ├── st-sim-a5              (self-hosted CPU)          — a5_changed && st_affected
   ├── st-sim-wse             (self-hosted CPU)          — wse_changed && st_affected
-  ├── ut-a2a3                (a2a3 self-hosted)      — Python + C++ UT, a2a3 hardware [needs ut_affected]
+  ├── ut-a2a3                (a2a3 self-hosted)       — ut_sdk_a2a3 or ut_hardware_a2a3
+  ├── ut-a5                  (a5 self-hosted)         — ut_sdk_a5 or ut_hardware_a5
   ├── st-onboard-a2a3        (a2a3 self-hosted)      — a2a3_changed && st_affected
+  ├── st-onboard-a5          (a5 self-hosted)        — a5_changed && st_affected
   ├── st-framework-a2a3 (a2a3 self-hosted)     — a2a3_changed && st_affected
-  └── st-deepseek-onboard-a2a3    (a2a3 self-hosted)      — a2a3_changed && st_affected
+  ├── st-framework-a5   (a5 self-hosted)       — a5_changed && st_affected
+  ├── st-model-onboard-a2a3       (a2a3 self-hosted)      — a2a3_changed && st_affected
+  └── st-model-onboard-a5         (a5 self-hosted)        — a5_changed && st_affected
 
-Admin PR comment /run-a5
-  └── gate-and-resolve       (ubuntu-24.04)          — open PR to this repo main; pinned merge
-      ├── ut-a5             (a5 self-hosted)        — Python UT and CANN examples
-      ├── st-onboard-a5     (a5 self-hosted)        — onboard ST and DFX smokes
-      └── st-framework-a5 (a5 self-hosted)     — framework eager ST
+Maintainer/admin PR comment /run a3-network1
+  └── CI Command → CI A3 Network1 → st-network1-onboard-a2a3 (two machines)
+
+      CI Command Status / CI Command Progress (hosted)        — aggregate and suite visibility
 ```
 
 | Job | Runner | What it runs |
 | --- | ------ | ------------ |
-| `ut` | self-hosted CPU, Python ≥3.10 | `pytest tests/ut` + `ctest -LE requires_hardware` |
+| `ut` | self-hosted CPU, Python ≥3.10 | Common no-hardware cases plus Python and C++ cases for `ut_arches`. |
 | `st-sim-a2a3` | self-hosted CPU | `pytest examples tests/st --platform a2a3sim` |
 | `st-sim-a5` | self-hosted CPU | `pytest examples tests/st --platform a5sim` |
 | [`st-sim-wse`](../src/wse/docs/README.md#build-and-test) | self-hosted CPU | `pytest examples tests/st --platform wsesim` |
-| `ut-a2a3` | a2a3 self-hosted | Hardware Python UT: `device_count` cases use resource scheduling, RuntimeBuilder integration runs before the xdist fanout, and remaining cases use one worker per allocated device. Then `ctest -L "^requires_hardware(_a2a3)?$" --resource-spec-file ...` and CANN example smokes. |
-| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks, then adaptive-parallel DFX feature smokes |
-| `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 1 -p no:xdist` in one exclusive task, then verify plan/JUnit |
-| `ut-a5` | a5 self-hosted | Hardware Python UT: `device_count` cases use resource scheduling, RuntimeBuilder integration runs before the xdist fanout, and remaining cases use one worker per allocated device. Then CANN example smokes. |
-| `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
-| `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 1 -p no:xdist` in one exclusive task, then verify plan/JUnit |
-| `st-network1-onboard-a2a3` (Daily only) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
-| `st-deepseek-onboard-a2a3` | a2a3 self-hosted | `pytest <the two deepseek_v4_flash_decode dirs> --platform a2a3 --manual only --device ...`, both 2-device cases concurrently, in parallel with `st-onboard-a2a3` |
+| `ut-a2a3` | a2a3 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
+| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks; the RDMA demo is excluded. Daily adds the onboard DFX smokes. |
+| `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
+| `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT runs on four allocated cards. |
+| `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and one URMA GET smoke but excluding the RDMA demo. Daily adds the other active URMA tests and onboard DFX smokes. |
+| `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
+| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
+| `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
+| `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
 ### Job phase contract
 
@@ -178,11 +222,12 @@ CPU jobs:
 
 NPU jobs:
 
-| Step `name:` | st-onboard-a2a3 | st-onboard-a5 | ut-a2a3 | ut-a5 | `st-framework-<platform>` | `st-network1-onboard-<platform>` | st-deepseek-onboard-a2a3 |
-| ------------ | --------------- | ------------- | ------- | ----- | ------------------------- | -------------------------------- | ------------------------ |
+| Step `name:` | st-onboard-a2a3 | st-onboard-a5 | ut-a2a3 | ut-a5 | `st-framework-<platform>` | `st-network1-onboard-<platform>` | `st-model-onboard-<platform>` |
+| ------------ | --------------- | ------------- | ------- | ----- | ------------------------- | -------------------------------- | ----------------------------- |
 | `Checkout target` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `Validate manual mode` | ✓ | ✓ | — | — | ✓ | — | — |
 | `Set up environment` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `Build framework artifacts` | — | — | — | — | ✓ | — | — |
 | `Checkout diagnostic upload action` | ✓ | ✓ | — | — | ✓ | ✓ | — |
 | `Upload logs` | ✓ | ✓ | — | — | ✓ | ✓ | — |
 
@@ -191,28 +236,29 @@ consumes. The two templates line up where it matters: `Checkout target` is
 always first, `Set up environment` is the one step that installs the project
 itself, and everything the environment needs (compiler, apt packages) is
 installed before it. Only dependencies the run payload itself needs —
-GoogleTest, ccache, MPI in `_ut-no-hardware.yml` — follow it. CPU jobs have
+GoogleTest and ccache — follow it. CPU jobs have
 no post-run phase because their artifacts are reproducible on any developer
-box. Only a hardware run that did not pass uploads its logs: every such step is
+box. Hardware jobs upload diagnostic logs on failure or cancellation: every such step is
 named `Upload logs`, and its `if:` requires `failure() || cancelled()` so a
 green run leaves no artifact behind, plus `steps.diagnostics.outcome` because
 the helper checkout is best-effort. Each job keeps one such step: a job with
 several outputs — the default run root, the A2/A3 HBG capture, the A5
 args-dump manifests and payloads — lists every path in that one upload.
+The A5 model job also retains its functional receipt, logs and JUnit output after a successful run.
 
 The run phase is the job's own content, but its step names are not. Each one
 starts with `Compile` (AICore kernel sources), `Build` (anything cmake builds),
 `Run` or `Verify`, and says what it acts on; a job pinned to one platform ends
 every such name with that platform in parentheses. Scene-test and unit-test
 jobs of the same platform therefore read alike — `Compile scene-test kernels
-(a2a3)` / `Run pytest scene tests (a2a3)` against `Build C++ unit tests (a2a3)`
-/ `Run unit tests (a2a3)`. A step that invokes pytest says so in its name.
+(a2a3)` / `Run pytest scene tests (a2a3)` against `Build hardware C++ unit tests (a2a3)`
+/ `Run hardware unit tests (a2a3)`. A step that invokes pytest says so in its name.
 
-Exactly one step per job runs its suite. The scene suites are `Run pytest scene
-tests (<platform>)`; a job whose suite name is the point says so instead (`Run
-framework scene tests`, `Run network1 pytest scene tests`, `Run DeepSeek pytest
-smokes (a2a3)`), and a job whose suite is the unit-test runner is `Run unit
-tests (<platform>)` or `Run Python unit tests (sim)`.
+The scene-test jobs report their suite in a named step such as
+`Run pytest scene tests (<platform>)`. The A2/A3 and A5 UT jobs report SDK
+pytest, SDK CTest and device UT in separate steps. A2/A3 also runs CANN example
+smokes in its UT job. After setup succeeds, a failed SDK test leaves the selected
+device suites enabled. Each failed step contributes to the job result.
 
 Two orderings are load-bearing rather than cosmetic: `Validate manual mode`
 runs before anything is installed, so a typo costs seconds instead of a
@@ -226,13 +272,27 @@ result.
 | `_profiling-flags-smoke.yml` | CPU-pool only: no hosted variant, so no Python setup and no compiler install; `Verify provisioned toolchain` checks the image unconditionally before `Set up environment`. |
 | `_packaging.yml` | The apt compiler install sits between `Set up C++ compiler` and `Set up environment`: the matrix installs the project, which needs the compiler, so the venv must come after it. It has no `Verify provisioned toolchain` because its venv installs cmake and ninja itself, so the pool image carries no toolchain contract to check. |
 | `_st-framework.yml`, `_st-network1.yml` | Same preparation skeleton; the run phase is a job-specific protocol — one exclusive `task-submit` for framework, stage → run → teardown across two machines for network1. |
-| `_st-deepseek-a2a3.yml` | Takes no `manual_mode` input (its run is `--manual only` by construction), so it has no `Validate manual mode` step; and its suite is a standalone model test, which the feature-coverage policy does not cover, so it has neither `--environment-receipts` nor a `Verify ... environment coverage` step. No post-run phase: it retains no artifact. |
+| `_st-model-a2a3.yml` | Takes no `manual_mode` input (its run is `--manual only` by construction), so it has no `Validate manual mode` step; and its suite consists of standalone model tests, which the feature-coverage policy does not cover, so it has neither `--environment-receipts` nor a `Verify ... environment coverage` step. Qwen computes its torch golden and compares `out`, `k_cache`, and `v_cache`; only the DeepSeek wrappers pass `skip_golden=True`. The task explicitly receives `OMP_NUM_THREADS=16` and `MKL_NUM_THREADS=16` for torch input generation, golden computation and comparison. Kernel compilation stays outside the task with 32 workers for Qwen and 64 for DeepSeek. No post-run phase: it retains no artifact. |
+| `_st-model-a5.yml` | The job builds the checked-in EP2 K5 HBG sources and verifies native reuse before allocating devices. It retains functional test receipts and logs for seven days. |
 | `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml` | No post-run phase: they emit no retained artifacts. |
+
+### A5 full-model runner
+
+The A5 model job runs on A5-relevant ST changes in Per-PR and in Daily.
+It builds the checked-in K5 C++ and VPTO LLVM IR with CANN or restores the
+callable from cache. A fresh process verifies reuse before TaskQueue
+reserves the two devices declared by the EP2 case from one UB group. Both jobs
+check one seeded synthetic K5 dispatch with DFX disabled and upload their
+receipt, logs and JUnit. Daily additionally compares the token, state and RoPE
+outputs with a CPU reference. The same pytest entry supports multi-round
+timing, dependency graphs and chip swimlanes for Calendar tuning.
+
+[DeepSeek V4.1 A5 HBG case](../tests/st/a5/host_build_graph/deepseek_v41_full_model/README.md)
 
 ### Multi-machine network1 jobs
 
-`st-network1-onboard-a2a3` runs only in `daily.yml`, on its schedule or through
-`workflow_dispatch`, and is the only job spanning two machines. The runner it
+`st-network1-onboard-a2a3` runs in Daily and on PRs through
+`/run a3-network1`. The runner it
 lands on becomes the L4 parent and drives its peer entirely over ssh; the peer
 runs no workflow code at all. Everything that identifies either machine —
 addresses, the device split, ports, the staging root, proxies — comes from a
@@ -253,6 +313,14 @@ Its body splits by what is per-run and what is per-pytest session:
 | `network1-stage` | once | rsync this run's tree onto the peer and build it there |
 | `network1-run-pytest` | once | submit the peer daemon and local pytest through `task-submit`, then collect logs |
 | `network1-teardown` | once, `if: always()` | remove the peer tree after both tasks end and logs are copied |
+
+A2/A3 Network1 builds prepare the RDMA headers on both machines before acquiring
+devices. The parent invokes the shared preparation script after applying any
+nonempty Network1 proxy settings; empty settings preserve the runner's existing
+proxy environment. Both hosts source their own `build/ci-rdma/env.sh` before
+`pip install`, and the parent also exports the include path through `GITHUB_ENV`.
+Both hosts independently fetch and verify the same pinned HCOMM commit. The
+peer does not inherit `GITHUB_ENV`, and checkout synchronization excludes `build/`.
 
 Staging and the peer-side build are the job's whole cost, and every network1 test
 runs against that same tree and venv, so they happen once. The pytest command
@@ -293,63 +361,177 @@ Writing an example — the files, the entry module, the `run(...)` entry point,
 the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered in
 [`examples/workers/README.md`](../examples/workers/README.md).
 
+### HCOMM header compatibility
+
+[`hcomm-watch.yml`](../.github/workflows/hcomm-watch.yml) checks HCOMM on
+upstream `main` every Sunday at 19:23 UTC. Ordinary builds use `hcomm.pin`.
+The watch resolves the upstream default branch once, then compares the path
+and Git tree of the directory containing `hccp.h` with the pinned version.
+A missing or ambiguous header layout fails discovery.
+
+The weekly run validates changed headers unless the open tracking issue
+already records a pass for this pin, directory path and tree. Changes outside
+that directory preserve the tested SHA and run link. Failed checks remain
+eligible for retry. After upgrading CANN, run
+`gh workflow run hcomm-watch.yml --ref main` to force full validation even
+when the headers match or the last run passed.
+
+Set `HCOMM_ROCE_RUNNER` to a self-hosted runner label with a RoCE-enabled A3
+pair and `task-submit` if the default `a2a3` pool cannot guarantee both.
+The same runner tests the pin first, then a distinct upstream SHA in a clean
+checkout. Each check verifies both host libraries (TMR and HBG) and their
+HCCP include paths. Compilation, disk-cache readback and reference data
+generation precede the two-device TMR `put_get_256b` run.
+
+Only the reporting job can write issues. It reuses **CI: HCOMM header watch**
+for failures and pending upgrades, recording the revisions, comparison and
+validation result when headers, pin or status change. A matching tree closes
+a pending upgrade. A skipped device check cannot clear a failed build or
+RDMA run. The next change or failure reopens the same issue.
+
+Maintainers decide when the candidate fits the deployed CANN version.
+Submit the `hcomm.pin` change from a personal fork, request `/run a3-network1`
+and confirm both hosts built with the candidate SHA before merging.
+
 ### Daily full scene-test sweep
 
-[`daily.yml`](../.github/workflows/daily.yml) runs the full regular + manual
-scene-test corpus with `--manual include` once per day and supports manual
-re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
+An external scheduler dispatches [`daily.yml`](../.github/workflows/daily.yml)
+on `main` at 00:00 Beijing time (16:00 UTC). The workflow uses only
+`workflow_dispatch`. If the scheduler misses a run, check the Actions history
+before starting it manually with `gh workflow run daily.yml --ref main`.
+A new run cancels any active Daily run on the same ref.
+
+Daily runs the regular and manual scene-test corpus within each job's
+scope with `--manual include`. It also runs packaging and no-hardware
 unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
-onboard runs on the A2/A3 and A5 self-hosted pools. The
-same DFX smoke steps used by Per-PR run once in each Daily platform job, and
-the A2/A3 `network1` corpus runs exclusively in Daily through the existing two-machine workflow. The
-main Per-PR scene-test steps keep the default `--manual exclude`, so moving an
+onboard runs on the A2/A3 and A5 self-hosted pools. Daily runs both simulation
+and onboard DFX smokes. The A2/A3 `network1` corpus uses the same two-machine
+workflow as `/run a3-network1`. The main Per-PR scene-test steps keep the
+default `--manual exclude`, so moving an
 ordinary case to Daily does not require a second workflow exclusion list.
+
+A3 and A5 onboard builds compile their RDMA providers by default. Their RDMA
+demos are excluded from both kernel precompilation and execution in the default
+Per-PR and Daily scene-test sweeps.
+
+The A2/A3 Qwen and DeepSeek cases retain their `manual` markers. Per-PR runs
+them in `st-model-onboard-a2a3`, with Qwen golden verification enabled and
+DeepSeek retaining its completion-only smoke checks. The main Per-PR sweep
+excludes them through `--manual exclude`. Daily keeps them in its full
+`--manual include` onboard sweep and does not call a separate model job.
+Kernel precompilation runs before `task-submit`; the model drivers still
+validate and load their compile cache inside the task and may compile again
+on a cache miss. Qwen input generation, torch golden computation, output
+readback and comparison also remain inside that allocation. Moving those CPU
+stages out requires a separate data handoff between preparation, device run
+and verification.
+
 WSE runs its dependency-capture smoke; its legacy PMU, chip-swimlane,
 args-dump and scope-stats collectors are unsupported.
-The dedicated A2/A3 and A5 dep-gen, chip-swimlane, PMU, args-dump, and scope-stats steps
-instead use
-`include` for the normal Per-PR and Daily modes because they own the full
-corpus under their target paths; a `manual_mode` of `only` remains `only` in
-those steps. Marking a case under one of those paths manual therefore removes
-its duplicate main-step execution without removing its dedicated Per-PR
-coverage. Scope-stats needs its own step for a reason the others do not:
-`_validate_scope_stats_artifact` returns early unless `--enable-scope-stats` is
-supplied. Its Sim cases run in that dedicated step, which asserts the
-`scope_stats.jsonl` artifact.
+On affected PRs and in Daily, the A2/A3 and A5 simulation DFX steps include
+manual cases under their target paths. The dep-gen, chip-swimlane, PMU,
+TMR args-dump and scope-stats simulation steps honor an explicit
+`manual_mode` of `only`. The scope-stats step passes `--enable-scope-stats`
+so the test validates the `scope_stats.jsonl` artifact.
+Daily runs the dedicated A2/A3 and A5 onboard DFX smokes with `--manual include`.
 
 Use `"manual": True` on an individual `SceneTestCase.CASES` entry and
 `@pytest.mark.manual` on a standalone pytest test. The reusable scene-test
 workflows accept `manual_mode`; Per-PR callers use its `exclude` default and the
 Daily caller passes `include`.
 
+On A5 hardware, Per-PR keeps one URMA smoke test,
+`TestUrmaDeferredCompletionDemo` (`peer_fetch`). Each rank reads 64 KiB
+from its peer and checks the data and the dependent consumer's output.
+Keep other URMA scene tests, including new cases, in Daily until the
+stalls tracked in [#3085](https://github.com/hw-native-sys/simpler/issues/3085)
+are resolved. Set `"manual": ["a5"]` on each scene case so pytest and
+the standalone runner select the same cases. Use `@pytest.mark.manual(["a5"])`
+for standalone pytest functions. Pass `--manual include` to both the
+precompiler and pytest to reproduce Daily selection locally.
+
+Use `--manual only` to select manual cases, optionally with `--case`
+for a specific scene case. The HBG recovery script
+`tests/st/a5/host_build_graph/urma_recovery/test_urma_host_drain.py`
+calls pytest directly. Its default selection is empty. Pass
+`--platform a5 --manual only` or `--platform a5 --manual include` to
+select both `wait` and `poll`. Add `--collect-only` to inspect the selection
+without running on devices.
+
 The Sim host-build-graph invalid-input test keeps every distinct owner, output,
 dependency, and block-count error path in Per-PR, with two wide-count boundaries.
 Daily adds the remaining wide-count values.
 For Sim, the Per-PR sweep keeps onephase Sum and Max Allreduce and the
 bidirectional-ring non-Sum rejection check. Daily adds onephase Min/Prod,
-twophase and ring non-Sum, and the ibing rejection check; their onboard
-executions remain in Per-PR. Storage readiness, local domain tensors, and SPSC
+twophase and ring non-Sum, and the ibing rejection check.
+A2/A3 onboard Per-PR runs two-rank onephase Sum and the bidirectional-ring
+Max rejection check. A5 onboard Per-PR runs two-rank onephase Sum.
+Daily on both platforms runs the full two-rank matrix, including onephase
+Max/Min/Prod and ibing Max rejection. A2/A3 Daily also runs the four-rank
+cases, including the ibing rank-count rejection.
+Storage readiness, local domain tensors, and SPSC
 fault checks also remain in the Sim Per-PR sweep. A2/A3 Sim's L3 child-memory
 and expert-dispatch examples and deferred-notify case run in Daily; A2/A3
 onboard and A5 Sim retain their Per-PR executions.
-For A5 Sim, predicated multi-block refusal retains one gate value in Per-PR;
-Daily and A5 onboard exercise both values.
-The A5 resident-failure PR-sized sweep retains the slot-1 shape for each timeout
-mode; Daily also exercises the all-lane shape.
-The A5 onboard `/run-a5` sweep uses the bounded PR-sized selection;
-Daily covers the remaining mask and failed-lane combinations.
-The two-rank onboard non-Sum Allreduce variants remain in Per-PR: each class
-takes only a few seconds, and its algorithm path is distinct.
+In `spmd_predicated`, A5 Sim exercises multi-block refusal with gate 0 on
+affected PRs. Daily checks both gate values on A5 Sim and hardware.
+The A5 onboard Per-PR sweep covers multi-block refusal in `mix_predicated_dispatch`.
+A5 onboard PRs retain the slot-1 shape for each timeout mode, both block
+counts for bounded failures, all three failed-lane positions for the
+nonreturning watchdog, and both lane capacities for two-wave ticket claims.
+Daily covers the full mask and failed-lane matrix.
+The A5 HBG and TMR early-enqueue suites run in Daily. To run either directory
+locally on A5 hardware, pass `--manual include` to pytest.
+The A2/A3 onboard Per-PR main sweep keeps small paged-attention and batch-attention
+cases, basic compute and SPMD, two-run early enqueue, result dependencies,
+outstanding-close and lifetime checks, prepared-callable and stream-reuse contracts.
+Daily adds the benchmark BGEMM, large attention and unroll shapes, ringbuffer and
+sync-start stress, concurrent-prepare stress, longer early-enqueue sequences and
+their diagnostic variants. Softmax preparation keeps four boundary shapes in Per-PR.
+Daily runs the full matrix.
+The existing TMR TPUSH/TPOP attention and 4D unroll cases retain their
+Per-PR selection, as does the dependency-chain test. The dependency-chain main
+sweep checks compute results; exported-edge validation requires `--enable-dep-gen`.
+Timing and strace markers, joined-launch attribution, diagnostic export and
+collector checks also run in Daily on A2/A3 onboard. L3 callable isolation keeps
+same-callable reuse and alternating callables in Per-PR; Daily adds the single,
+two-callable, short redispatch and fresh-worker sequences. The dual-domain
+overlap, domain rank-map, FFN tensor-parallel and expert-dispatch/combine examples
+also run in Daily on A2/A3 onboard.
 
-A sweep's budget follows what it selects, so `manual_mode` is not the only
-input a Daily caller sets. `_st-npu-a5.yml` takes `session_timeout_seconds`
-(default 1200, sizing the Per-PR sweep) and derives the `task-submit`
-execution and queue limits from it; the Daily caller raises it, because
-`include` selects a corpus the default never sized. `job_timeout_minutes` has
-to stay above the queue limit that implies. A sweep that outgrows its budget
-does not fail on the case at fault: the session timeout fires on whatever was
-still running and reports that one, so read the `HUNG` group rather than the
-assertion.
+For A2/A3 native Kernel tests, Per-PR keeps every existing functional capture,
+replay and recovery scenario, including retained-heap refusal. Capture PMU,
+swimlane and args-dump combinations run in Daily.
+Validation keeps successful execution and error 105 on AIC and AIV,
+caller-stream success and error 106 in eager and capture modes, and error 106 for each complex
+dispatch mode. Other error-code combinations run in Daily. Runtime-fatal coverage
+keeps explicit-fatal and tensor-wait-timeout cases in Per-PR.
+The failed-run diagnostic-export check runs in Daily on A2/A3 onboard.
+
+Collective algorithms, non-Sum operations and rejection variants retain their
+existing Per-PR coverage. A5 and simulation selections retain their existing scope.
+All of these deferrals use platform-scoped `manual` declarations; the Daily
+`include` selection retains the complete corpus. Qwen and the dedicated DeepSeek
+job keep their existing selection and compilation. Daily enables dependency capture,
+chip swimlane, PMU and args dump in the dedicated onboard DFX smokes. SDMA and SDMA fault-recovery steps
+also retain their existing coverage.
+
+The A2/A3 and A5 Daily scene and framework jobs and the A5 Daily model job
+use the following fixed limits for their main tests.
+
+| Limit | Duration | Setting |
+| ----- | -------- | ------- |
+| Main pytest session | 2 hours | `--pto-session-timeout 7200` |
+| Main device task execution | 2 hours 30 minutes | `task-submit --max-time 9000` |
+| Client wait from submission, including queueing and execution | 2 hours 45 minutes | `task-submit --timeout 9900` |
+| Entire GitHub Actions job | 3 hours | `timeout-minutes: 180` |
+
+These timers overlap. Setup, queueing, sequential steps and report uploads
+share the job's three hours. SDMA, SDMA fault-recovery and DFX smokes use
+the same Daily client wait, with 600 seconds per pytest session and 1800
+seconds per device task. The Per-PR main scene sweeps allow 20 minutes for
+pytest. When a pytest session times out, its `HUNG` group lists the cases
+still running. The separate A2/A3 Network1 job has a 60-minute limit.
 
 For platform-specific pruning, the same `manual` value accepts a platform list,
 for example `"manual": ["a2a3sim", "a5sim"]`; standalone tests use
@@ -391,14 +573,13 @@ benefit — device bin-packing for L3, xdist fanout for L2, and a shared
 `ChipWorker` per `(runtime, device)`:
 
 ```bash
-# Recommended CI invocation — a2a3 deselects SDMA and network1 tests, as the job does,
-# and runs SDMA as a second pass afterwards
-pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
-pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5 -x
+# Recommended CI invocation — a2a3 isolates SDMA and excludes network1 and the RDMA demo
+pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
+pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5 -x
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4 -x
 
-# A5 runners run the non-network1 corpus, including SDMA tests
-pytest examples tests/st --platform a5 --exclude-level 4 --device 0-7 -x
+# A5 runners include SDMA; the RDMA demo requires a qualified RoCE environment
+pytest examples tests/st --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --device 0-7 -x
 ```
 
 `-x` (`--exitfirst`) is appropriate for CI, where aborting on first
@@ -470,17 +651,19 @@ not need `--max-parallel` manually.
 ### Scheduling constraints
 
 - PR simulation and no-hardware unit tests run on the self-hosted CPU pool; Daily retains GitHub-hosted coverage.
+- PR jobs build and test the merge SHA from the original event. Change detection compares the original PR base and head. Daily jobs use their event SHA, and comment-triggered hardware jobs use their authorized merge SHA. Rerunning a job uses the same revision even after the PR or base branch moves.
 - Change detection and pre-commit start with 100 commits of checkout history. They use the admitted PR base SHA when available, fetching only a missing base commit. If the merge-base is outside the shallow history, they deepen the head and base histories in two bounded rounds of 100 and 400 commits, without fetching every branch or tag. Unresolved history makes the detector run the full matrix; pre-commit fails with an explicit error rather than emitting an empty base SHA.
-- `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. An arch flag is `false` only when every changed file is in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) or in `NON_CODE`. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (`tests/ut/py/`, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix. Explicit `/run-a5` hardware suites remain manual.
-- **Test-category axis:** `ST_ONLY='^(tests/st/|examples/)'` and `UT_ONLY='^tests/ut/'`, applied in the same shape as the arch patterns — a category is unaffected only when *every* changed file is exclusively the other's. `st_affected` gates automatic scene-test jobs; `ut_affected` gates automatic `ut` and `ut-a2a3`. Explicit `/run-a5` requests run all three A5 hardware suites without change detection. Anything belonging to neither (root `conftest.py`, `pyproject.toml`, `simpler_setup/`, `tests/lint/`) flips both, so shared infrastructure always runs both suites.
+- `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/` except `.claude/skills/onboard-arch-precheck/check.sh`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. Each architecture ignores files in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) and in `NON_CODE`. WSE also ignores the onboard architecture precheck. Changing only that script leaves `wse_changed=false` and selects A2/A3 and A5 scene tests plus A5 hardware UT. The native capture suite under `tests/st/a2a3/kernel_capture/` runs on both A2/A3 and A5, with platform-specific recovery sources. Each platform also owns its `tests/ut/py/{arch}/` directory. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (top-level `tests/ut/py/` modules, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix.
+- **Suite and UT selection.** The detector sets `st_affected=false` when all code changes match `UT_ONLY='^(tests/ut/|tools/)'`, with two shared inputs that also select scene tests
+  (`tools/ci/direct-mpi-requirements.txt` and `tools/ci/verify_direct_mpi.py`). For each UT-affecting path the detector accumulates architectures in `ut_arches` and sets the device and SDK flags for the applicable architectures. Ordinary UT modules select CPU tests. A device or SDK module selects the matching environment. Shared infrastructure and an unavailable diff select all supported environments.
 - **Corpus axis:** `EXAMPLES_ONLY='^examples/'` and `TESTS_ONLY='^(tests/)'`, same shape again, one per side of the product jobs' payload. `packaging-matrix` and `profiling-flags-smoke` build and install the product and then exercise it with a fixed, tiny payload — one entry-point script (a `tests/st/` file) and one `vector_example` — so neither reads either suite as a corpus, and a diff confined to `examples/` or to `tests/` cannot reach them: `wheel.packages` is `["simpler_setup", "python/simpler"]`, so both partitions are provably absent from the product. A payload file changed under either is still exercised by the scene-test job that reads the same corpus.
-- **Gated jobs (scene tests):** automatic `st-sim-{a2a3,a5,wse}` and `st-onboard-a2a3` run iff their platform's flag **and** `st_affected` are `true`. Explicit `/run-a5` requests are not filtered by these gates.
-- **Platform-independent jobs (UT + packaging):** automatic `ut`, `ut-a2a3` and `packaging-matrix` ignore the *platform* flags — unit tests exercise shared contracts (nanobind bindings, RuntimeBuilder, ring buffers, etc.) and the risk of silently skipping a regression outweighs the CI minutes saved. The `tests/ut/cpp/{arch}/` entry in the gating regex only *attributes* an arch-specific C++ UT change to that platform (so it does not spuriously flip the other platforms' scene-test flags); it does not gate the UT jobs themselves. The gated UT jobs do respect `ut_affected`, which is a statement about test category rather than silicon. `packaging-matrix` respects the corpus axis, which is a statement about which corpus a job reads: neither `examples/` nor `tests/` is in `wheel.packages`, so a diff confined to either partition cannot change what the packaging job builds.
-- **`non_code_only` is the same `NON_CODE` set, not a narrower one.** It is `true` when no changed file falls outside it. Nothing in the set can change what the code does, and no workflow consumes any of it beyond its own gate: `pre-commit` is ungated so it always exercises `.pre-commit-config.yaml`, `docs.yml` is unconditional on every PR so it always exercises `mkdocs.yml` / `docs/`, and **no workflow invokes anything under `.claude/`** (`grep -rn '\.claude' .github/workflows/` finds only comments). An **empty diff short-circuits the whole step**: attribution is impossible, so a single guard sets `non_code_only=false`, every arch and category flag `true`, and both corpus flags (`examples_only`, `tests_only`) `false`, then returns — running the full matrix, packaging and the profiling smoke included. That guard is deliberately one place; testing emptiness per flag is what previously left `non_code_only` false while the arch flags also came out false, running UT and packaging but skipping every scene test.
+- **Gated jobs (scene tests):** automatic `st-sim-{a2a3,a5,wse}`, `st-onboard-{a2a3,a5}` and `st-framework-{a2a3,a5}` run iff their platform's flag **and** `st_affected` are `true`.
+- **CPU UT and packaging.** `ut` retains the common CPU coverage on every UT-affecting diff and also runs the selected architectures. `packaging-matrix` checks the corpus flags because its wheel inputs exclude both `examples/` and `tests/`.
+- **`non_code_only` is the same `NON_CODE` set, not a narrower one.** It is `true` when no changed file falls outside it. Nothing in the set can change what the code does, and no workflow consumes any of it beyond its own gate: `pre-commit` is ungated so it always exercises `.pre-commit-config.yaml` and `docs.yml` is unconditional on every PR so it always exercises `mkdocs.yml` / `docs/`. An **empty diff short-circuits the whole step**: attribution is impossible, so a single guard sets `non_code_only=false`, every arch and category flag `true`, and both corpus flags (`examples_only`, `tests_only`) `false`, then returns — running the full matrix, packaging and the profiling smoke included. That guard is deliberately one place; testing emptiness per flag is what previously left `non_code_only` false while the arch flags also came out false, running UT and packaging but skipping every scene test.
 
   The arch flags subtract `NON_CODE` before deciding, so a non-code-only change already makes all three `false`. An arch-gated job therefore needs no separate non-code check. See [`.claude/rules/ci-change-detection.md`](../.claude/rules/ci-change-detection.md) for the invariants these gates must keep.
 
-- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** Within the default test environment, three selections partition the corpus (`examples tests/st`): the ordinary sweep takes `-m "not sdma and not sdma_fault"` with `--exclude-level 4`, one queued task runs `-m "sdma and not sdma_fault"` for the demos, and a separate one-device task runs `-m sdma_fault` for the AICore fault-injection case. The three are disjoint and exhaustive over both markers, and all three name the same paths, so a case cannot land in two tasks or in none. Provisioning the SDMA workspace creates 48 device-only STARS streams that live in the device fault domain, and tearing them down once any AICore task has poisoned that card blocks minutes rather than milliseconds — whether the teardown is a device reset or an explicit stream destroy ([#1425](https://github.com/hw-native-sys/simpler/issues/1425)). The cost therefore falls on whichever process still holds those streams when the fault happens, which is why the fault-injection case gets a task containing nothing else. Separate `task-submit` tasks preserve that on every onboard runner, independent of pytest ordering. Network1 tests are selected by `--level 4` in `st-network1-onboard-a2a3` and explicitly excluded from ordinary onboard ST lanes.
+- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** Within the default test environment, three selections partition the single-host corpus (`examples tests/st`, with Network1 tests handled separately and the RDMA demo excluded from the ordinary sweep): the ordinary sweep takes `-m "not sdma and not sdma_fault"` with `--exclude-level 4`, one queued task runs `-m "sdma and not sdma_fault"` with `--exclude-level 4` for the single-host demos, and a separate one-device task runs `-m sdma_fault` for the AICore fault-injection case. The three are disjoint over both markers and exhaustive over the single-host corpus, and all three name the same paths, so a single-host case cannot land in two tasks or in none. Provisioning the SDMA workspace creates 48 device-only STARS streams that live in the device fault domain, and tearing them down once any AICore task has poisoned that card blocks minutes rather than milliseconds — whether the teardown is a device reset or an explicit stream destroy ([#1425](https://github.com/hw-native-sys/simpler/issues/1425)). The cost therefore falls on whichever process still holds those streams when the fault happens, which is why the fault-injection case gets a task containing nothing else. Separate `task-submit` tasks preserve that on every onboard runner, independent of pytest ordering. Network1 tests are selected by `--level 4` in `st-network1-onboard-a2a3`; the ordinary sweep and the non-fault SDMA task explicitly exclude them.
 
 ### Feature coverage verification
 
@@ -517,8 +700,9 @@ An explicit `ASCEND_PROCESS_LOG_PATH` takes precedence.
 
 Program is the default product: a test declares
 `runtime_product("kernel"|"auxiliary")` only when it is not Program. Kernel tests
-also declare `execution_mode("eager"|"capture_replay")`; Program and auxiliary
-groups are mode-free because Program only supports eager. Runtime identity comes
+also declare `execution_mode("eager"|"capture_replay")` to identify the tested
+framework usage scenario. This marker does not select a Simpler execution path.
+Program and auxiliary groups are mode-free. Runtime identity comes
 from the existing runtime marker, scene class or parameter instance; conflicting
 sources are errors. `SceneTestCase` defaults to Program through
 `_st_runtime_product`; its `_st_execution_mode` default applies only when the
@@ -536,10 +720,6 @@ Coverage groups are `program/<runtime>`, `auxiliary/<runtime>` and
 `kernel/<runtime>/eager|capture_replay`. The policy in
 `simpler_setup/test_coverage.py` requires Program and Kernel eager
 for HBG and TMR in default onboard sweeps, plus native HBG capture on A2/A3 and A5.
-A5 default sweeps additionally require `program/percounter`, including all applicable
-non-exempt members. Percounter classification accepts scene declarations, runtime markers,
-coverage-runtime markers and runtime parameters for Program or auxiliary tests on A5.
-It does not qualify Kernel or framework coverage, and adds no requirements on A2/A3.
 Framework sweeps require Kernel eager for both runtimes and the graph-capture
 groups declared in the applicable corpus, including their mandatory members.
 The stock Torch-NPU native-capture tests declare Kernel capture/replay separately
@@ -594,8 +774,9 @@ The scoped skip audit preserves these existing exceptions:
 | HBG unpublished-dlopen validation runs only on sim | Exact skip exception on its onboard architecture. |
 | A2/A3 HBG graph-execution AICore SO-reload probe runs only on sim | Exact reason on A2/A3; reported as skipped, never qualified. |
 | Quarantined A5 chunked URMA fetch | Exact existing quarantine reason on A2/A3 and A5: collection preserves explicit skip markers before platform filtering. It remains skipped and cannot satisfy required execution. |
+| A5 URMA GETs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaMultiJettyLargeGets::test_run`, `TestUrmaMultiJettyTiming::test_run` and `TestHbgUrmaLargeGets::test_run` | A2/A3 and A5 accept only the reason `A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)`. The limit applies per request. Daily runs GETs at exactly 256 MiB. Remove both skip markers once repeated large GETs and subsequent small transfers pass on the same A5 device pair without a reset. |
+| A5 URMA PUTs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaChunkedPut::test_run`, `TestUrmaMultiJettyLargePuts::test_run` and `TestHbgUrmaLargePuts::test_run` | Collection preserves explicit skips before platform filtering, so A2/A3 and A5 accept only the reason `A5 URMA PUTs over 256 MiB can stall a device pair (#3085)`. Remove both `skip` and `coverage_skip` once repeated large PUTs and subsequent small URMA transfers pass on the same A5 device pair without a reset. |
 | Visible-device remapping receives the identity two-device grant `[0, 1]` | Exact reason allowed on A2/A3 and A5; other skips fail verification. |
-| A5 RDMA workspace build option disabled | Exact exception for that smoke only. |
 | A5 manual CSA frozen fixture absent | Exact exception; reported as skipped, never qualified. |
 | Daily PMU counting-window case without `--enable-pmu 1` | Exact A2/A3 skip; the separate DFX smoke enables PMU and verifies actual counting. |
 | Sim-only branches, unavailable `/proc/self/maps`, missing matching run-completion case | No new onboard exemption; unexpected skips fail. |
@@ -614,11 +795,18 @@ and `setup-framework/`. Execution modes belong to test declarations and coverage
 reports, so future qualified capture cases share this environment and device lease.
 The suite includes Kernel eager and native graph capture/replay declarations;
 actual qualification requires their source-bound passing execution receipts.
+Both architectures prepare the bridge, native probe, destroy shim and consumer
+kernel cache before acquiring four physical devices. Preparation uses the installed
+wheel's `PYTHONPATH`, and the device task reuses those artifacts with one pytest
+process per device. The framework job allows three hours in Daily on both platforms.
+Per-PR allows 60 minutes on A5 and 45 minutes on A2/A3, including preparation
+and queue wait.
+The shared consumers and tests live in `examples/workers/l2/framework_kernel/`
+and `tests/st/worker/framework_kernel/`. The two scenario labels remain separate
+coverage groups so passing ordinary submission cannot qualify graph replay.
 
-Comment-trigger workflows are loaded from the default branch, whereas their local
-actions and identity scripts come from the checked-out PR. The canonical
-`setup-framework/action.yml` and `identity.py` are therefore the only implementation:
-there is no second suite or dependency pin to keep in step. An older caller's passing
+Framework jobs use the checked-out revision's `setup-framework/action.yml`
+and `identity.py`. An older caller's passing
 result qualifies only its own verification contract; candidate coverage summaries
 require a caller that enables feature verification.
 
@@ -631,10 +819,9 @@ settings are external to Git and cannot be migrated by a YAML rename. Do not add
 an extra suite merely to emit the retired name. Recheck merge requirements before
 merging the migration; a public ruleset query does not inspect legacy protection.
 
-`st-framework-a2a3` runs automatically on affected PRs. A5 framework
-eager validation for ordinary PRs is part of `/run-a5`. Both run in Daily.
-Automatic callers use the corresponding `a2a3_changed && st_affected` gate;
-the explicit A5 command runs without a change gate. Each uses its architecture runner pool.
+`st-framework-a2a3` and `st-framework-a5` run automatically on affected PRs.
+Each PR job uses its architecture's runner pool and the corresponding
+`<arch>_changed && st_affected` gate. Both jobs also run in Daily.
 All callers reuse `_st-framework.yml` with an explicit platform. Setup validates `a2a3|a5`, builds `build_package_<platform>`,
 and records the matching onboard runtime roots. The exclusive task checks actual
 silicon before backend import and passes the same platform to identity recording
@@ -719,9 +906,9 @@ after close. Its distinct refusal summary cannot count as verified payloads;
 the required per-task capture remains unimplemented under
 [#2666](https://github.com/hw-native-sys/simpler/issues/2666). Refusal tests do not
 deliver that capability. All combinations
-enter the same dynamic plan without a workflow case list. The client wait is bounded at 15 minutes,
-including queueing; the execution watchdog is also 15 minutes. Individual
-subprocess timeouts do not reserve additional aggregate execution time.
+enter the same dynamic plan without a workflow case list. For Per-PR framework jobs,
+the client waits up to 35 minutes including queueing, and device execution is limited
+to 20 minutes. Daily uses the main-test limits listed above.
 
 Pre-admission recovery consumers check stale Buffer registration and wrong
 caller context refusals. Each refusal is followed by healthy work on the same
@@ -754,41 +941,15 @@ framework-callback close or early HOST-backing release. It does not establish
 overlap, arbitrary strides/cross-tile aliasing, PyPTO dispatch or capture/replay.
 Qualification is limited to the actual platform and environment in each receipt.
 
-### A5 hardware validation (`/run-a5`)
+### PR hardware test commands
 
-A repo maintainer or admin can comment exactly `/run-a5` on an open PR targeting this repo's
-`main` branch. Surrounding whitespace is accepted; extra arguments or text are
-ignored. `ci-a5-comment.yml` checks the commenter's current `admin` permission
-or `maintain` role (returned as `role_name`, with `permission: write`)
-with `getCollaboratorPermissionLevel` before resolving the PR's head repository
-and base SHA, then pinning their GitHub-generated merge commit in the upstream
-repository, including fork PRs. The gate verifies that the
-merge commit has exactly the observed base and head as its two parents. Pending
-or stale snapshots are re-read for up to 60 seconds; a persistent mismatch or
-conflict fails the gate before any suite is scheduled. The gate summary records all three
-SHAs. Testing the merge includes current main's CI interfaces even for a PR whose
-head predates their introduction. This qualifies integration with that base,
-not the standalone head. Non-PR comments and unverified or
-requests without maintain or admin access cannot schedule hardware work.
+Maintainers and admins can request the A3 two-machine Network1 suite with
+`/run a3-network1` or `/run-a3-network1`. The controller pins the PR test merge
+and reports the result and job-log link under `ci/run/a3-network1` in PR Checks.
+A5 UT and onboard scene tests run through automatic PR CI on affected changes.
+The A5 comment command is disabled.
 
-Every admitted request runs `ut-a5` with CANN examples, `st-onboard-a5` with DFX
-smokes, and `st-framework-a5` through the existing reusable workflows.
-No change detector filters an explicit request, including a documentation-only
-PR. A new admitted request cancels the previous same-PR job for each suite;
-unmatched and denied comments cannot cancel admitted jobs. Pushes do not
-retrigger these suites; comment again to test a new head. The gate refuses any
-run attempt after the first, so "Re-run all jobs" cannot admit a head the
-comment never saw; "Re-run failed jobs" keeps the original gate outputs and
-retests the admitted SHA. The gate and report jobs only call the GitHub API and
-run on GitHub-hosted `ubuntu-24.04`, so a burst of comments never queues on the
-self-hosted pools.
-
-The final A5 PR comment records the tested merge, original head and base, each suite's
-result and the workflow run link. Skipped and cancelled jobs retain those results
-and are not reported as passing. The issue-comment workflow itself uses the
-default branch's definition, so this new command cannot execute on GitHub until
-`ci-a5-comment.yml` is merged into the default branch. Local mocked-API tests
-validate its scripts and topology before that deployment.
+See [PR hardware test commands](ci/pr-commands.md) for permissions and recovery.
 
 ### Self-hosted CPU runner contract
 
@@ -806,7 +967,7 @@ run the local `setup-python` wrapper from the workflow's fixed SHA in
 `.ci-support`, so CPU jobs do not prepare its remote setup action and old
 tested PR heads need not contain the wrapper. CI static analysis also targets
 Python 3.10. Daily retains separate GitHub-hosted Ubuntu/macOS coverage. The
-A5 comment gate/report and docs jobs also use GitHub-hosted runners.
+docs jobs also use GitHub-hosted runners.
 
 Provision Python 3.10 or newer, GCC 15, CMake, Ninja, GoogleTest, Graphviz, clang-tidy 18 and a matching CPU Torch wheel on each CPU runner. The distribution package names depend on the host OS. `setup-venv` installs a PyPI `ninja` into the venv on every lane, which shadows the dnf-provided `ninja-build` on `PATH` whenever the venv is active — deliberately, so CMake's generator selection is identical on CPU and GitHub-hosted runners. Same tool, different provenance; the dnf package stays in the contract for builds that run outside the venv. When the pre-commit selector requests clang-tidy preparation — for eligible C/C++, `.pre-commit-config.yaml`, or an unknown path — the job creates `g++-15` as a stand-in for the Ubuntu Toolchain PPA compiler. On the agents `g++` resolves to a conda GCC 15 prefix rather than `/usr/bin/g++`, so that diff's sim artifacts are built with GCC 15 and `compile_commands.json` names that prefix's `<triple>-g++`; `tests/lint/clang_tidy.py` drops the triple before replaying a command, without which clang-tidy adopts it as a target and resolves no C++ standard library at all. `ci.yml` lints with clang-tidy 18 and HCE 2.0 packages only LLVM 12, so an agent additionally provides 18 on `PATH` as `clang-tidy-18`, installed together with its clang builtin headers — a clang-tidy whose prefix carries no `lib/clang/<major>/include` resolves no resource dir and fails every `#include <stddef.h>`. The pre-commit job shadows the distro `clang-tidy` only on that build path; Python-only and other lint-only diffs do not build sim artifacts or create either compiler shim. On APT-based self-hosted CPU runners, the same bounded APT action used by the other CPU jobs installs missing build/lint tools before verification; an existing `clang-tidy-18` satisfies the lint-tool requirement. Non-APT runners must provide the tools in advance, and verification still fails if any required tool is unavailable.
 
@@ -820,6 +981,30 @@ missing. The provisioned interpreter must therefore already satisfy the `test`
 extra (notably `torch>=2.3`). GitHub-hosted Daily legs still install torch from
 the CPU index, because those images carry none.
 
+### Direct MPI coverage
+
+The Linux `ut` job and the Linux simulation and single-host scene jobs for
+A2/A3 and A5 install the pinned mpi4py and MPICH wheels before building
+Simpler. The same MPICH installation supplies the compiler wrapper, the
+launcher, and the runtime library. Setup
+checks the native extension and mpi4py in a three-rank job using the venv's
+`mpirun`. Tests discover `mpirun` on `PATH`. Calls that accept `mpirun_path`
+can still select a launcher explicitly.
+
+Tests that start a Direct MPI job use the `direct_mpi` marker. The Linux UT
+Direct MPI lane, the regular Linux simulation lanes and the main single-host
+hardware lanes for A2/A3 and A5 pass `--require-direct-mpi`. A marked case
+must pass or report a skip with the exact declared reason on an allowed
+platform. The Linux UT lane exercises automatic dispatch to two A5Sim Python
+SubWorkers without a chip. A5 simulation and onboard jobs run standalone L3
+cases with two local chip ranks and with one chip rank plus two Python
+SubWorkers. The onboard job compiles its vector-add kernels before requesting devices.
+Nested Fabric Deferred Notify runs in simulation and on single-host
+A3 with two allocated devices. The single-host lane assumes both allocated
+devices share a SoC model and probes it once. The case may skip when the
+CANN configuration identifies the host as A2. Network1 uses a separate cross-host lane and its
+pre-provisioned MPI environment.
+
 ## Hardware Classification
 
 Three hardware tiers, applied to all test categories. See [hardware classification](testing/environments.md#hardware-classification) for per-category selection mechanisms, and [Test Sources](#test-sources) for folder layouts.
@@ -829,6 +1014,33 @@ Three hardware tiers, applied to all test categories. See [hardware classificati
 | No hardware | `[self-hosted, cpu]` (PR); `ubuntu-latest` / `macos-latest` for `st-sim-*`, `macos-latest` for `ut` (Daily) | `ut`, `st-sim-*` |
 | Platform-specific (a2a3) | `[self-hosted, a2a3]` | `ut-a2a3`, `st-onboard-a2a3` |
 | Platform-specific (a5) | `[self-hosted, a5]` | `ut-a5`, `st-onboard-a5` |
+
+The A2/A3 and A5 unit-test jobs build SDK and hardware C++ targets on the
+host with at most four parallel build tasks per invocation. The build script
+uses `ccache` by default when available and skips adding a second launcher
+when the compiler already resolves to `ccache`.
+It honors `CMAKE_CXX_COMPILER_LAUNCHER` (including an empty value) and
+existing CMake cache entries. It sets `CCACHE_BASEDIR` to the checkout root
+so runner workspaces can share objects. Versions supporting
+`--show-log-stats` report
+each build separately without resetting the runner's shared counters.
+
+Self-hosted Actions runners share a local Git repository for PTO-ISA at
+`~/.cache/simpler/pto-isa.git`. An absolute `CI_CACHE_ROOT` replaces
+`~/.cache`. Use a private directory shared only by trusted jobs. Hits bypass the
+writer lock. On a miss, the writer checks the pin again under the lock
+before downloading it. Jobs wait up to 120 seconds for the writer lock
+before falling back to a direct clone. Each new `pto_isa.pin` can reuse
+Git objects from previous pins. The cache grows with fetched history
+and has no per-pin working trees or size limit. Jobs fetch an independent shallow copy into
+`build/pto-isa` and check the commit and working tree before use. The
+runner cache can be removed between jobs without invalidating job copies.
+A cache failure falls back to the regular GitHub and GitCode clone path.
+If Git detects damaged objects after a successful fallback, the runner
+tries to rebuild the cache from the verified checkout. It skips repair
+if another writer holds the lock. Other pins may need to be fetched
+again. Repair failures leave the job checkout usable. No runner cache
+is uploaded.
 
 On a self-hosted runner, every step that touches an NPU — pytest and ctest
 alike — must hold its devices exclusively while it runs. There are two a2a3
@@ -843,9 +1055,8 @@ runner pools, branched at run time on the host arch (`uname -m`):
   `--device ${DEVICE_RANGE}`.
 
 a5 runners always use `task-submit` and run the full non-network1 scene-test corpus,
-including SDMA tests, on both x86_64 and ARM64. Steps that only build (cmake,
-`RuntimeBuilder`, the
-`cann-examples` smokes) take no lock on either arch. The same device-lock rule
+including SDMA tests, on both x86_64 and ARM64. The A5 Daily CANN job
+reserves devices only after its host and device binaries are built. The same device-lock rule
 applies to local onboard work — see
 [.claude/rules/running-onboard.md](../.claude/rules/running-onboard.md).
 
@@ -855,6 +1066,9 @@ populates the `build/cache/kernels/` cache; the subsequent pytest invocation
 keeps the existing batch-level device allocation and reconstructs each
 `ChipCallable` from that cache. The warm-up does not acquire one lock per case,
 and runners with exclusive devices continue to execute pytest directly.
+A5 also builds the native capture probes before requesting devices. The
+pytest step reads the probe commands and capacity input hashes from the
+job-specific manifest named by `SIMPLER_CAPTURE_PROBES`.
 Both onboard jobs pass `--compile-workers 8`, which caps the entire warm-up at
 eight compiler processes. Class-level concurrency and the parallel artifacts
 inside a large callable share that budget instead of multiplying it. Without an
@@ -863,17 +1077,13 @@ simulation jobs have no separate warm-up step. PR simulation jobs can reuse
 the CPU runner's on-disk caches; Daily GitHub-hosted jobs start with a cold
 local kernel cache.
 
-The DFX smokes reuse the runner's device allocation after the main scene-test
-sweep. The `run-onboard-dfx-smokes` CI action distributes `dep_gen`, chip
-swimlane, PMU, and args dump round-robin across the allocated devices and keeps
-`-p no:xdist` inside each pytest process. Those are the four a5 smokes; a2a3
-adds a fifth smoke for host-build-graph `dep_gen`. A device runs at most one
-smoke at a time, so a one-device allocation runs serially while multiple
-devices run as many independent lanes as both the allocation and platform's
-smoke count permit. With four or fewer a2a3 devices, the fifth smoke waits to
-reuse its round-robin device. Each smoke retains its own log and exit status,
-so one failure does not suppress the remaining DFX results; the aggregate step
-fails after all logs have been reported.
+Daily onboard DFX requests a separate device allocation after the main scene-test
+sweep. The `run-onboard-dfx-smokes` action distributes the dependency graph,
+chip swimlane, PMU and args-dump checks across the allocated devices. Each
+device runs one pytest process at a time with `-p no:xdist`. The A5 HBG
+args-dump modes also run in sequence because they share output paths.
+The action reports each smoke's log and exit status before returning the
+combined result.
 
 A warm-up that cannot compile a class reports it and keeps going: the pass only
 fills a cache, so the locked pytest run that follows is what recompiles the
@@ -924,23 +1134,18 @@ environment and reuses its local hook cache; it does not download the
 
 ### `tests/ut/` — Python unit tests (ut-py)
 
-Python unit tests. Run via pytest, filtered by `--platform` + `requires_hardware` marker.
-
-| File | Content | Hardware? |
-| ---- | ------- | --------- |
-| `test_task_interface.py` | nanobind extension API tests | No |
-| `test_runtime_builder.py` (mocked classes) | RuntimeBuilder discovery, error handling, build logic | No |
-| `test_runtime_builder.py::TestRuntimeBuilderIntegration` | Real compilation across platform × runtime | Yes (`@pytest.mark.requires_hardware`) |
+Python UTs run with the architecture and resource selectors described in
+[unit-test classification](testing/environments.md#unit-tests).
+`test_runtime_builder.py` exercises mocked build and discovery contracts.
+`toolkit/test_runtime_builder_integration.py` verifies real compiler artifacts.
+The simulated platforms compile on the CPU runner and onboard platforms compile
+on their SDK-enabled hosts before device-backed tests start.
 
 ### `tests/ut/cpp/` — C++ unit tests (ut-cpp)
 
-GoogleTest-based tests for pure C++ modules. Run via ctest, filtered by label `-LE` exclusion.
-
-| Runner | Command |
-| ------ | ------- |
-| No hardware | `ctest --test-dir tests/ut/cpp/build -LE requires_hardware` |
-| a2a3 | `ctest --test-dir tests/ut/cpp/build -L "^requires_hardware(_a2a3)?$"` |
-| a5 | `ctest --test-dir tests/ut/cpp/build -L "^requires_hardware(_a5)?$"` |
+CTest applies architecture and execution labels. The CPU sweep includes
+`ut_common` and each affected architecture. Currently A2/A3 has a device-backed
+CTest and A5 has a host-side SDK CTest.
 
 The no-hardware job follows ctest with two checks that read the build rather
 than run it, catching what ctest structurally cannot.
@@ -995,46 +1200,12 @@ Cases are discovered by pytest via `test_*.py` files. Each test module ends with
 
 ## Selection Scheme
 
-A single `--platform` flag controls hardware/non-hardware splitting across all three categories.
+### UT (pytest and CTest)
 
-### ut-py (pytest marker)
-
-```python
-@pytest.mark.requires_hardware                  # any hardware
-class TestRuntimeBuilderIntegration:
-    ...
-
-@pytest.mark.requires_hardware("a2a3")          # a2a3 specifically
-class TestA2A3Feature:
-    ...
-```
-
-Selection:
-
-```bash
-# No hardware (no-hw tests run, requires_hardware tests skip)
-pytest tests/ut
-
-# Hardware (no-hw tests skip, hw + platform-specific tests run)
-pytest tests/ut --platform a2a3
-```
-
-### ut-cpp (ctest label)
-
-```cmake
-# any hardware
-set_tests_properties(test_runtime_integration PROPERTIES LABELS "requires_hardware")
-# a2a3-specific
-set_tests_properties(test_a2a3_feature PROPERTIES LABELS "requires_hardware_a2a3")
-```
-
-Selection uses `-LE` (label exclude) on no-hw runner and `-L` (label include) on device runners:
-
-```bash
-ctest -LE requires_hardware                # no-hardware runner: unlabeled and no_hardware
-ctest -L "^requires_hardware(_a2a3)?$"      # a2a3 runner: hw + a2a3-specific
-ctest -L "^requires_hardware(_a5)?$"        # a5 runner: hw + a5-specific
-```
+The CPU job includes common cases and the affected architecture scopes.
+SDK checks execute on a matching host. Device checks use the matching device
+queue. See [unit-test classification](testing/environments.md#unit-tests) for
+case declarations and the corresponding pytest and CTest commands.
 
 ### st (`@scene_test`)
 

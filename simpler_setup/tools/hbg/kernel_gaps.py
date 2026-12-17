@@ -55,7 +55,7 @@ def kernel_gap_events(profiles, streams, tasks, fanin_map):
         )
         if len(kernels) < 2:
             continue
-        worker, epoch = profile["worker_id"], profile["run_epoch"]
+        worker, sequence = profile["worker_id"], profile["execution_sequence"]
         index, stream = lanes.get(profile["scheduler_id"], (profile["scheduler_id"], {}))
         track = {"pid": 2, "tid": 30000 + index * 10 + 2}
         if track["tid"] not in named_lanes:
@@ -84,20 +84,20 @@ def kernel_gap_events(profiles, streams, tasks, fanin_map):
             for left, right, (stage,) in _clip(exclusive, exclusive_ends, start, end):
                 by_stage[stage] += right - left
             if sum(by_stage.values()) != end - start:
-                raise ValueError(f"Kernel gap partition does not cover worker {worker}, run {epoch}")
+                raise ValueError(f"Kernel gap partition does not cover worker {worker}, run {sequence}")
             overlaps = [(left, right) for left, right, _ in _clip(idle, idle_ends, start, end)]
             before, after = previous["task_id"], following["task_id"]
             args = {
                 "worker_id": worker,
-                "run_epoch": epoch,
+                "execution_sequence": sequence,
                 "previous_task_id": before,
                 "previous_reg_task_id": previous["reg_task_id"],
                 "next_task_id": after,
                 "next_reg_task_id": following["reg_task_id"],
                 "no_progress_us": to_us(sum(right - left for left, right in overlaps)),
                 "exclusive_us": {stage: to_us(cycles) for stage, cycles in sorted(by_stage.items())},
-                **predecessor_returns.get((epoch, after), {}),
-                **publications.get((epoch, worker, following["reg_task_id"]), {}),
+                **predecessor_returns.get((sequence, after), {}),
+                **publications.get((sequence, worker, following["reg_task_id"]), {}),
             }
             ts = previous["end_time_us"]
             events.append(

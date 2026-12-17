@@ -151,7 +151,7 @@ inline bool output_dir_fits(size_t length) { return length + kOutputDirNameHeadr
  * unpublished export holds are known before it is accepted.
  */
 struct HostGraphExport {
-    uint64_t run_epoch{0};
+    uint64_t capture_id{0};
     char output_dir[kMaxOutputDirBytes]{};
     uint32_t output_dir_len{0};
     std::vector<TaskEntry> tasks;

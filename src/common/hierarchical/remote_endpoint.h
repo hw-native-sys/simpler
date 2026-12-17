@@ -16,7 +16,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,15 +31,53 @@ class RemoteL3Transport {
 public:
     virtual ~RemoteL3Transport() = default;
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
-    virtual std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) = 0;
+    virtual bool try_submit_lease_frame(const std::vector<uint8_t> &frame) {
+        submit_frame(frame);
+        return true;
+    }
+    virtual std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) = 0;
+    virtual std::vector<uint8_t> wait_for_recoverable_control_reply(uint64_t sequence, double timeout_s) {
+        return wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+    }
+    virtual std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double timeout_s) {
+        return wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+    }
+    virtual double command_timeout_s() const { return 30.0; }
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
+    virtual bool supports_deferred_progress() const { return false; }
+    virtual uint32_t task_pipeline_depth() const { return 1; }
+    virtual bool reports_task_capacity() const { return false; }
+    virtual bool try_submit_staging_frame(const std::vector<uint8_t> &) { return false; }
+    virtual int32_t poll_staging_reply(uint64_t) { return 0; }
+    virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
+        submit_progress_frame(frame);
+        return true;
+    }
     virtual bool
     poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) = 0;
+    virtual bool try_submit_peer_cancel(const std::vector<uint8_t> &) { return true; }
     virtual bool supports_group_batch() const { return false; }
+    virtual void request_task_cancel(const remote_l3::FrameHeader &) {}
     virtual void submit_group_progress_frame(
         const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
     );
     virtual void shutdown() {}
+};
+
+class DeviceLeaseControlNotSent : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseReplyPending : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseRejected : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 class RemoteL3SocketTransport : public RemoteL3Transport {
@@ -49,8 +89,11 @@ public:
     ~RemoteL3SocketTransport() override;
 
     void expect_hello_ready(uint64_t session_id, int32_t worker_id, const std::string &comm_profile);
+    void request_task_cancel(const remote_l3::FrameHeader &header) override;
     void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
+    double command_timeout_s() const override { return runtime_timeout_s_; }
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     void shutdown() override;
@@ -73,9 +116,12 @@ private:
     std::chrono::steady_clock::time_point attach_deadline_{};
     int fd_{-1};
     int health_fd_{-1};
+    int cancel_wake_[2]{-1, -1};
     std::thread health_thread_;
     std::atomic<bool> health_stop_{false};
     std::atomic<bool> health_failed_{false};
+    std::atomic<uint64_t> cancel_sequence_{0};
+    bool accepts_cancel_{false};
     std::mutex health_mu_;
     std::string health_error_;
     std::vector<uint8_t> progress_write_;
@@ -110,6 +156,7 @@ public:
     std::vector<uint8_t>
     exchange_group_task(const std::vector<uint8_t> &frame, int32_t target_rank, uint64_t task_slot, int32_t group_size);
     void shutdown(const std::vector<uint8_t> &frame);
+    void request_task_cancel(int32_t rank, uint64_t command_sequence);
     bool terminal() const;
 
 private:
@@ -119,6 +166,13 @@ private:
     int mpirun_pid_{-1};
     double runtime_timeout_s_{30.0};
     uint64_t next_sequence_{1};
+    std::mutex cancel_mu_;
+    uint64_t active_task_sequence_{0};
+    struct RankCommand {
+        uint64_t active{0};
+        uint64_t cancelled{0};
+    };
+    std::vector<RankCommand> rank_commands_;
     bool shutdown_sent_{false};
     mutable std::mutex lane_mu_;
     std::mutex group_mu_;
@@ -156,10 +210,14 @@ public:
     ~MpiGroupMailboxTransport() override;
 
     void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     bool supports_group_batch() const override { return true; }
+    void request_task_cancel(const remote_l3::FrameHeader &header) override {
+        channel_->request_task_cancel(target_rank_, header.sequence);
+    }
     void submit_group_progress_frame(
         const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
     ) override;
@@ -200,17 +258,28 @@ class RemoteL3Endpoint : public WorkerEndpoint {
 public:
     RemoteL3Endpoint(
         int32_t worker_id, uint64_t session_id, std::string transport_name,
-        std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3
+        std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3,
+        bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
+    const char *task_publication_blocker() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
+    bool activate_progress(RunId run_id) override;
+    size_t available_staging_transport() override;
     void request_progress_stop() noexcept override;
     void report_progress_error(const std::string &reason) noexcept override;
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) noexcept override;
+    void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
+    void control_generic(
+        uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
+    ) override;
+    uint64_t control_committed_device_memory() override;
+    DeviceMemoryInfo control_device_memory_info() override;
+    DfxFlushReport control_dfx_flush(double timeout_s) override;
     void control_remote_prepare_register(
         remote_l3::RemoteRegistryTarget target_registry, CallableKind callable_kind, const uint8_t *digest,
         const void *payload, size_t payload_size
@@ -249,19 +318,62 @@ private:
     std::mutex command_mu_;
     std::condition_variable command_cv_;
 
+    struct HostWriteback {
+        uint8_t *destination;
+        size_t size;
+        size_t element_size{1};
+        std::vector<uint8_t> mask{};
+    };
+
     struct PendingTask {
         bool occupied{false};
+        bool remote_owns_task{false};
+        bool launch_reported{false};
+        bool peer_cancel_requested{false};
+        bool peer_cancel_sent{false};
         WorkerDispatch dispatch{};
+        RunId run_id{INVALID_RUN_ID};
         uint64_t sequence{0};
+        remote_l3::FrameType frame_type{remote_l3::FrameType::TASK};
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> frame;
+        std::vector<HostWriteback> host_writebacks;
     } pending_task_;
+    struct PendingLeaseReply {
+        uint64_t sequence;
+        remote_l3::ControlName command_name;
+        std::vector<uint8_t> command_bytes;
+    };
+    std::optional<PendingLeaseReply> pending_lease_reply_;
+    static constexpr char kPendingLeaseTaskError[] =
+        "RemoteL3Endpoint: reconcile the device lease before submitting a task";
+    struct StagedTask {
+        WorkerDispatch dispatch;
+        RunId run_id;
+        std::vector<uint8_t> payload;
+        std::vector<HostWriteback> host_writebacks;
+        enum class Phase { LOCAL, AWAITING_ACK, QUEUED, VALIDATED, PREPARED, LAUNCH_SENT, CANCEL_SENT };
+        Phase phase{Phase::LOCAL};
+        bool cancelled{false};
+    };
+    std::deque<StagedTask> staged_tasks_;
+    bool control_active_{false};
     bool progress_stop_requested_{false};
     std::string progress_stop_reason_;
 
-    remote_l3::TaskPayloadWire build_task_payload(const TaskSlotState &slot, int32_t group_index) const;
+    remote_l3::TaskPayloadWire build_task_payload(
+        const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+    ) const;
+    static remote_l3::TaskPayloadWire build_sub_task_payload(
+        const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+    );
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
+    bool try_post_pending_task();
+    bool progress_staged_task(WorkerEndpointProgress &progress);
     remote_l3::ControlReplyPayload run_control(
-        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
+        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false,
+        double timeout_s = -1.0
     );
 };
 

@@ -16,8 +16,10 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from simpler import mpi_direct_supervisor
 from simpler.mpi_direct_cleanup import (
     CLEANUP_SCHEMA,
     MAX_FAILURE_BYTES,
@@ -28,6 +30,7 @@ from simpler.mpi_direct_cleanup import (
     _CleanupReceiver,
     _print_cleanup_reports,
     _RankCleanupReporter,
+    _RankFailureDrain,
     cleanup_failure,
 )
 from simpler.mpi_direct_protocol import _gate_recv, _gate_send
@@ -167,6 +170,86 @@ def test_external_receiver_accepts_all_ranks_independently(ledger):
     assert [item.cleanup for item in ledger.snapshot().values()] == ["succeeded", "succeeded", "failed"]
 
 
+@pytest.mark.parametrize("missing_peer", [False, True])
+def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatch, missing_peer):
+    with _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver:
+        reporters = [
+            _RankCleanupReporter("127.0.0.1", receiver.port, "token", identity)
+            for identity in ledger.snapshot().values()
+        ]
+        watches = [_RankFailureDrain(reporter) for reporter in reporters]
+        for watch in watches:
+            watch.start()
+        try:
+            watches[1].request(RuntimeError("remote command failed"))
+            assert all(watch.requested.wait(1) for watch in watches)
+            reporting_count = 2 if missing_peer else 3
+            for reporter in reporters[:reporting_count]:
+                reporter.finish([])
+
+            def terminate(_proc):
+                assert ledger.snapshot()[0].cleanup == "succeeded"
+                assert ledger.snapshot()[2].cleanup == ("unknown" if missing_peer else "succeeded")
+
+            monkeypatch.setattr(mpi_direct_supervisor, "_terminate_job", terminate)
+            started = time.monotonic()
+            proc: Any = SimpleNamespace(poll=lambda: None)
+            assert mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.1) == 1
+            if missing_peer:
+                assert time.monotonic() - started >= 0.1
+        finally:
+            for watch in watches:
+                watch.close()
+
+
+def test_root_transport_failure_starts_the_supervisor_drain(ledger, monkeypatch):
+    with _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver:
+        reporters = [
+            _RankCleanupReporter("127.0.0.1", receiver.port, "token", identity)
+            for identity in ledger.snapshot().values()
+        ]
+        transport_failed = threading.Event()
+        root, child = (_RankFailureDrain(reporter) for reporter in reporters[:2])
+        root.start(
+            transport_error=lambda: "timed out waiting for HEALTH" if transport_failed.is_set() else "",
+            watch_deadline=time.monotonic() + 2,
+        )
+        child.start()
+        try:
+            transport_failed.set()
+            assert child.requested.wait(2)
+            assert "timed out waiting for HEALTH" in receiver.failure
+            for reporter in reporters:
+                reporter.finish([])
+            terminated = []
+            monkeypatch.setattr(mpi_direct_supervisor, "_terminate_job", terminated.append)
+            proc: Any = SimpleNamespace(poll=lambda: None)
+            assert mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.1) == 1
+            assert terminated == [proc]
+        finally:
+            root.close()
+            child.close()
+
+
+def test_root_requires_a_supervisor_watch_before_start(ledger, monkeypatch):
+    reporter = _RankCleanupReporter("127.0.0.1", 12345, "token", ledger.snapshot()[0])
+    root = _RankFailureDrain(reporter)
+
+    def time_out(peer, message, *, deadline):
+        assert peer.fileno() >= 0
+        assert message["watch"] is True
+        assert deadline == startup_deadline
+        raise TimeoutError("watch handshake timed out")
+
+    monkeypatch.setattr(reporter, "_connect", time_out)
+    startup_deadline = time.monotonic() + 2
+    try:
+        with pytest.raises(RuntimeError, match="could not subscribe.*watch handshake timed out"):
+            root.start(transport_error=lambda: "", watch_deadline=startup_deadline)
+    finally:
+        root.close()
+
+
 @pytest.mark.parametrize("accept_errno", [errno.ECONNABORTED, errno.EMFILE])
 def test_receiver_recovers_from_transient_accept_error(ledger, accept_errno):
     receiver = _CleanupReceiver("127.0.0.1", "token", ledger)
@@ -205,6 +288,8 @@ def test_receiver_accept_error_waits_interruptibly_unless_listener_closed(closed
 
     receiver._listener = SimpleNamespace(accept=accept, fileno=lambda: -1 if closed else 10)
     receiver._stop = SimpleNamespace(is_set=lambda: stopped, wait=wait)
+    receiver._failure = None
+    receiver._watches = {}
     receiver._run()
     if closed:
         assert not waits

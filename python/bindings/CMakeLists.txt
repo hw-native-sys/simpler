@@ -45,6 +45,7 @@ execute_process(
 )
 
 nanobind_add_module(_task_interface ${BINDING_SOURCES} ${HIERARCHICAL_SOURCES})
+target_include_directories(_task_interface PRIVATE ${CMAKE_SOURCE_DIR}/src/common/platform_comm)
 
 target_compile_definitions(_task_interface PRIVATE
     SIMPLER_BUILD_COMMIT="${SIMPLER_BUILD_COMMIT}"
@@ -77,6 +78,18 @@ target_include_directories(_task_interface PRIVATE
 )
 
 target_link_libraries(_task_interface PRIVATE ${CMAKE_DL_LIBS} pthread)
+
+# The ordinary mailbox runtime builds without an MPI installation.
+option(SIMPLER_NATIVE_MPI "Build native Direct MPI controller progress when MPI is available" ON)
+if(SIMPLER_NATIVE_MPI)
+    set(MPI_CXX_SKIP_MPICXX TRUE)
+    find_package(MPI QUIET COMPONENTS CXX)
+    if(MPI_CXX_FOUND)
+        target_sources(_task_interface PRIVATE ${HIERARCHICAL_SRC}/mpi_direct_progress.cpp)
+        target_compile_definitions(_task_interface PRIVATE SIMPLER_NATIVE_MPI)
+        target_link_libraries(_task_interface PRIVATE MPI::MPI_CXX)
+    endif()
+endif()
 
 # POSIX shm_open / shm_unlink (used by worker_manager.cpp broadcast_register) live
 # in librt on glibc < 2.34 and in libSystem on macOS. glibc 2.34+ folded librt

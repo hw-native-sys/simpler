@@ -58,7 +58,12 @@ def _validate_json(value: Any) -> None:
 
 @dataclass(frozen=True, init=False)
 class NodeStartupHook:
-    """An importable preparation function with a defensive snapshot of JSON parameters."""
+    """An importable preparation function with a defensive snapshot of JSON parameters.
+
+    For a nested Direct MPI L3, the hook state may provide `task_scope(args)`.
+    The returned context manager surrounds the remote Run and can hold a
+    request on a Fabric domain owned by that L3.
+    """
 
     import_path: str
     _parameters_json: str = field(repr=False)
@@ -162,6 +167,7 @@ class _StartupStages:
         self.rank = rank
         self.deadline = deadline
         self.stage = "startup"
+        self.protocol_error = ""
         self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._abort)
         self._timer.daemon = True
         self._timer.start()
@@ -170,21 +176,27 @@ class _StartupStages:
         print(f"MPI rank {self.rank} {self.stage}: deadline exceeded; exiting rank", file=sys.stderr, flush=True)
         os._exit(124)
 
-    def run(self, stage: str, action, *, error_context: str = ""):
+    def run(self, stage: str, action, *, error_context: str = "", protocol: str = ""):
         self.stage = stage + error_context
         result = None
         error = ""
         try:
             self._check_deadline()
+            if self.protocol_error:
+                raise ValueError(self.protocol_error)
             result = action()
             self._check_deadline()
         except BaseException as exc:  # noqa: BLE001 -- all peers must reach the same stage status exchange.
             error = f"{type(exc).__name__}: {exc}"
-        statuses = self.comm.allgather((self.rank, not error, error))
+        statuses = self.comm.allgather((self.rank, not error, error or protocol))
         self._check_deadline()
         failures = [f"rank {rank} {self.stage}: {message}" for rank, ok, message in statuses if not ok]
         if failures:
             raise RuntimeError("; ".join(failures))
+        if protocol and any(message != protocol for _, _, message in statuses):
+            # Report in the next existing status exchange. Older ranks ignore a
+            # successful rank's message but all versions honor a failed stage.
+            self.protocol_error = "incompatible MPI group task coordination protocol across ranks"
         return result
 
     def _check_deadline(self) -> None:

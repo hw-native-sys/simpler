@@ -20,8 +20,8 @@
 
 namespace {
 using Role = RunCompletionFence::StreamRole;
-constexpr NativeRunIdentity kRun{1, 1, 1, 0};
-constexpr NativeRunIdentity kNext{2, 1, 2, 0};
+constexpr NativeRunIdentity kRun{1, 1, 0};
+constexpr NativeRunIdentity kNext{1, 2, 0};
 
 class CallerOrderTest : public testing::Test {
 protected:
@@ -178,6 +178,33 @@ TEST_F(CallerOrderTest, CallerWaitPinsTheKernelFenceUntilItsOwnProofCompletes) {
     EXPECT_EQ(order.retire(kNext), 0);
     EXPECT_EQ(order.release(), 0);
     EXPECT_EQ(destroyed, 3);
+}
+
+TEST_F(CallerOrderTest, CooperativeTailWaitRetainsTheCallerReferenceOnExpiry) {
+    arm();
+    LaunchProgressSink sink;
+    ASSERT_EQ(
+        order.fork(
+            kRun, sink,
+            [] {
+                return 0;
+            }
+        ),
+        0
+    );
+    publish_whole_boundary();
+    ASSERT_EQ(order.join(kRun, fence), 0);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(order.progress_discharge(kRun, 100, start).has_value());
+    EXPECT_FALSE(order.progress_discharge(kRun, 100, start + 99ms).has_value());
+    EXPECT_NE(fence.retire(kRun), 0);
+    EXPECT_EQ(order.progress_discharge(kRun, 100, start + 100ms), std::optional<int>(-91));
+    EXPECT_NE(fence.retire(kRun), 0);
+    completed = true;
+    EXPECT_EQ(order.discharge(kRun, 100, true, false), 0);
+    EXPECT_EQ(order.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
 }
 
 TEST_F(CallerOrderTest, EveryForkFailureIsSubmittedAndNeedsAllThreeStreams) {
@@ -543,4 +570,40 @@ TEST_F(CallerOrderTest, ExternalRecordingEndDoesNotDischargeAnEagerCallerReferen
     EXPECT_NE(order.end_external_use(kRun), 0);
     EXPECT_NE(order.retire(kRun), 0);
     EXPECT_EQ(destroyed, 0);
+}
+
+// The same reference transition serves pure polls and bounded waits, but a
+// pure poll cannot start a deadline or invoke an SDK wait/stream synchronization.
+TEST_F(CallerOrderTest, QueryOnlyDischargeNeverArmsOrWaitsAndConsumesOnce) {
+    arm();
+    LaunchProgressSink sink;
+    ASSERT_EQ(
+        order.fork(
+            kRun, sink,
+            [] {
+                return 0;
+            }
+        ),
+        0
+    );
+    publish_whole_boundary();
+    ASSERT_EQ(order.join(kRun, fence), 0);
+    const auto before = trace;
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(order.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    }
+    EXPECT_EQ(trace, before);
+    EXPECT_NE(fence.retire(kRun), 0);
+    // Query-only calls did not start the cooperative budget.
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(order.progress_discharge(kRun, 100, start + 500ms).has_value());
+    EXPECT_FALSE(order.progress_discharge(kRun, 100, start + 599ms).has_value());
+    EXPECT_EQ(trace, before);
+    completed = true;
+    EXPECT_EQ(order.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(order.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(trace, before);
+    EXPECT_EQ(order.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
 }

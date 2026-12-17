@@ -64,6 +64,7 @@ class TestBatchPagedAttention(SceneTestCase):
         {
             "name": "Case1",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
             "params": {
                 "batch": 256,
                 "num_heads": 16,
@@ -107,6 +108,7 @@ class TestBatchPagedAttention(SceneTestCase):
         },
         {
             "name": "CaseSmall1",
+            "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
             "params": {
                 "batch": 1,

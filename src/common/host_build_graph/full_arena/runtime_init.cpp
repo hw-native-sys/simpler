@@ -33,7 +33,6 @@ ReadyQueueCapacities limit_queue_capacities() {
         capacities.ready_sync[i] = READY_QUEUE_CAPACITY_LIMIT;
     }
     capacities.dummy = READY_QUEUE_CAPACITY_LIMIT;
-    capacities.graph_prepare = GRAPH_PREPARE_QUEUE_CAPACITY_LIMIT;
     return capacities;
 }
 
@@ -111,7 +110,6 @@ SchedulerLayout SchedulerState::reserve_layout(DeviceArena &arena, const ReadyQu
         layout.off_ready_sync_queue_slots[i] = ready_queue_reserve_layout(arena, capacities.ready_sync[i]);
     }
     layout.off_dummy_ready_queue_slots = ready_queue_reserve_layout(arena, capacities.dummy);
-    layout.off_graph_prepare_queue_slots = ready_queue_reserve_layout(arena, capacities.graph_prepare);
     // Polling: no dep_pool arena region — producer dependencies are inline ids on
     // the payload and readiness is via the task_states array.
     return layout;
@@ -136,7 +134,6 @@ bool SchedulerState::init_data_from_layout(const SchedulerLayout &layout, Device
         ready_queue_init_data_from_layout(&sched->ready_sync_queues[i], layout.capacities.ready_sync[i]);
     }
     ready_queue_init_data_from_layout(&sched->dummy_ready_queue, layout.capacities.dummy);
-    ready_queue_init_data_from_layout(&sched->graph_prepare_queue, layout.capacities.graph_prepare);
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         ready_queue_init_data_from_layout(&sched->early_dispatch_queues[i], CHIP_EARLY_DISPATCH_QUEUE_SIZE);
     }
@@ -168,7 +165,6 @@ void SchedulerState::seed_queue_slots() {
         sched->ready_sync_queues[i].seed_slots();
     }
     sched->dummy_ready_queue.seed_slots();
-    sched->graph_prepare_queue.seed_slots();
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         sched->early_dispatch_queues[i].seed_slots();
     }
@@ -185,7 +181,6 @@ void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceAr
         ready_queue_wire_arena_pointers(&sched->ready_sync_queues[i], arena, layout.off_ready_sync_queue_slots[i]);
     }
     ready_queue_wire_arena_pointers(&sched->dummy_ready_queue, arena, layout.off_dummy_ready_queue_slots);
-    ready_queue_wire_arena_pointers(&sched->graph_prepare_queue, arena, layout.off_graph_prepare_queue_slots);
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         ready_queue_wire_arena_pointers(
             &sched->early_dispatch_queues[i], arena, layout.off_early_dispatch_queue_slots[i]
@@ -205,7 +200,6 @@ void SchedulerState::destroy() {
         ready_queue_destroy(&sched->ready_sync_queues[i]);
     }
     ready_queue_destroy(&sched->dummy_ready_queue);
-    ready_queue_destroy(&sched->graph_prepare_queue);
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         ready_queue_destroy(&sched->early_dispatch_queues[i]);
     }

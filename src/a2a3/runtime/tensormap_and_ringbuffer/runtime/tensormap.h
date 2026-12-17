@@ -159,29 +159,11 @@ struct alignas(64) ChipTensorMapEntry {
      * the source and gets written into next_in_bucket; that's harmless
      * because link_entry() overwrites next_in_bucket immediately after.
      *
-     * Cache line 2 (stride / extent_elem_cache) is derived from line 1 when
-     * the source is canonically contiguous (is_contiguous && start_offset==0),
-     * so the producer simpler::tmr::Tensor's cache line 2 stays cold during insert. Only
-     * non-contiguous producers pay one extra line 2 read.
+     * Overlap checks compare the producer's exact view strides.
      */
     void copy_from_tensor(const simpler::tmr::Tensor &tensor) {
         memcpy(this, &tensor, 64);
-        if (tensor.is_contiguous && tensor.start_offset == 0) {
-            uint64_t numel = 1;
-            for (uint32_t i = 0; i < tensor.ndims; i++)
-                numel *= tensor.shapes[i];
-            extent_elem_cache = numel;
-            uint32_t s = 1;
-            for (int32_t i = static_cast<int32_t>(tensor.ndims) - 1; i >= 0; i--) {
-                strides[i] = s;
-                s *= tensor.shapes[i];
-            }
-        } else {
-            extent_elem_cache = tensor.extent_elem_cache;
-            for (uint32_t i = 0; i < tensor.ndims; i++) {
-                strides[i] = tensor.strides[i];
-            }
-        }
+        extent_elem_cache = copy_tensor_view_strides(tensor, strides);
     }
 
     /**

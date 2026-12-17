@@ -11,7 +11,7 @@
 
 One fixed Graph body holds three predicated tasks, one per operand source
 (boundary tensor, Graph-internal tensor, view of a boundary tensor). The body is
-invoked four times: invocation 0 records the Definition, the rest replay it as
+invoked four times: invocation 0 records the Graph, the rest replay it as
 outer Graph tasks.
 
 Each invocation supplies its own gate buffer and its own gate scalar:
@@ -51,7 +51,7 @@ INIT_VAL = -1.0
 GATES = ((0, 0, 1), (1, 0, 1), (0, 1, 1), (0, 0, 0))
 
 
-@pytest.mark.scheduler_mode("resident")
+@pytest.mark.scheduler_mode("calendar")
 @scene_test(level=2, runtime="host_build_graph")
 class TestGraphPredicatedDispatchA5(SceneTestCase):
     """graph_predicated_dispatch: predicates recorded into a Graph resolve per replay."""

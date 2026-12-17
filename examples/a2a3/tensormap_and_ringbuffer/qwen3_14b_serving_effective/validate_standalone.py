@@ -87,7 +87,7 @@ def main() -> int:
     if len(params) != 25 or "sampled_ids" not in params or "sampled_ids_host" in params:
         raise ValueError("expected the compare1_compat 25-parameter decode ABI")
     config = decode_meta["distributed_config"]
-    if config["runtime"] != "tensormap_and_ringbuffer" or config["aicpu_thread_num"] != 4:
+    if config["runtime"] != "tensormap_and_ringbuffer":
         raise ValueError("decode runtime configuration differs from compare1_compat")
 
     result = {
@@ -102,7 +102,6 @@ def main() -> int:
         "decode_abi_parameter_count": len(params),
         "artifact_file_count": artifact_file_count,
         "runtime": config["runtime"],
-        "aicpu_thread_num": config["aicpu_thread_num"],
     }
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

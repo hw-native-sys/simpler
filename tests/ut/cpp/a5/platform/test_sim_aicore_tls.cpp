@@ -63,11 +63,11 @@ public:
         if (handle_ != nullptr) EXPECT_EQ(dlclose(handle_), 0);
     }
     bool valid() const { return handle_ != nullptr; }
-    uint64_t run(uint64_t epoch, pthread_key_t protected_key) const {
-        using Probe = uint64_t (*)(uint64_t, pthread_key_t);
+    uint64_t run(pthread_key_t protected_key) const {
+        using Probe = uint64_t (*)(pthread_key_t);
         auto probe = reinterpret_cast<Probe>(dlsym(handle_, "run_sim_tls_wrapper_probe"));
         EXPECT_NE(probe, nullptr);
-        return probe != nullptr ? probe(epoch, protected_key) : UINT64_MAX;
+        return probe != nullptr ? probe(protected_key) : UINT64_MAX;
     }
     int initialize() const {
         using Initialize = int (*)();
@@ -100,17 +100,17 @@ TEST(SimAicoreTls, RealWrapperAllocatesOnceAndUnloadReturnsEveryKey) {
     {
         WrapperModule settle;
         ASSERT_TRUE(settle.valid()) << dlerror();
-        EXPECT_EQ(settle.run(1, guard.first()), UINT64_C(6) << 32);
+        EXPECT_EQ(settle.run(guard.first()), UINT64_C(6) << 32);
     }
     const size_t baseline = available_keys();
-    ASSERT_GT(baseline, 10u);
+    ASSERT_GT(baseline, 9u);
     {
         WrapperModule module;
         ASSERT_TRUE(module.valid()) << dlerror();
-        EXPECT_EQ(module.run(101, guard.first()), UINT64_C(6) << 32);
-        EXPECT_EQ(available_keys(), baseline - 10);
-        EXPECT_EQ(module.run(UINT64_MAX, guard.first()), UINT64_C(6) << 32);
-        EXPECT_EQ(available_keys(), baseline - 10);
+        EXPECT_EQ(module.run(guard.first()), UINT64_C(6) << 32);
+        EXPECT_EQ(available_keys(), baseline - 9);
+        EXPECT_EQ(module.run(guard.first()), UINT64_C(6) << 32);
+        EXPECT_EQ(available_keys(), baseline - 9);
     }
     EXPECT_EQ(available_keys(), baseline);
 }
@@ -119,12 +119,12 @@ TEST(SimAicoreTls, MoreThanOneHundredRealWrapperReloadsKeepTheirIdentityAndKeyBu
     ReservedKeys guard;
     ASSERT_TRUE(guard.acquire(1));
     const size_t baseline = available_keys();
-    for (uint64_t epoch = 1; epoch <= 128; ++epoch) {
-        SCOPED_TRACE(epoch);
+    for (uint64_t iteration = 1; iteration <= 128; ++iteration) {
+        SCOPED_TRACE(iteration);
         {
             WrapperModule module;
             ASSERT_TRUE(module.valid()) << dlerror();
-            ASSERT_EQ(module.run(epoch, guard.first()), UINT64_C(6) << 32);
+            ASSERT_EQ(module.run(guard.first()), UINT64_C(6) << 32);
         }
         ASSERT_EQ(available_keys(), baseline);
     }
@@ -136,40 +136,40 @@ TEST_P(SimAicoreTlsExhaustion, PartialCreationRollsBackWithoutCallingExecutorOrU
     ReservedKeys guard;
     ASSERT_TRUE(guard.acquire(1));
     const size_t baseline = available_keys();
-    ASSERT_GE(baseline, 10u);
+    ASSERT_GE(baseline, 9u);
     ReservedKeys held;
     ASSERT_TRUE(held.acquire(baseline - GetParam()));
     {
         WrapperModule module;
         ASSERT_TRUE(module.valid()) << dlerror();
-        EXPECT_EQ(module.run(101, guard.first()), 0u);
+        EXPECT_EQ(module.run(guard.first()), 0u);
         EXPECT_EQ(available_keys(), GetParam());
         EXPECT_EQ(module.initialize(), EAGAIN);
         held.release_to(0);
         EXPECT_EQ(module.initialize(), EAGAIN);
-        EXPECT_EQ(module.run(102, guard.first()), 0u);
+        EXPECT_EQ(module.run(guard.first()), 0u);
     }
     EXPECT_EQ(available_keys(), baseline);
     WrapperModule retry;
     ASSERT_TRUE(retry.valid()) << dlerror();
     EXPECT_EQ(retry.initialize(), 0);
-    EXPECT_EQ(retry.run(103, guard.first()), UINT64_C(6) << 32);
+    EXPECT_EQ(retry.run(guard.first()), UINT64_C(6) << 32);
 }
 
 TEST_P(SimAicoreTlsExhaustion, LoaderPreflightReportsExhaustionBeforeAnyWrapperStarts) {
     ReservedKeys guard;
     ASSERT_TRUE(guard.acquire(1));
     const size_t baseline = available_keys();
-    ASSERT_GE(baseline, 10u);
+    ASSERT_GE(baseline, 9u);
     ReservedKeys held;
     ASSERT_TRUE(held.acquire(baseline - GetParam()));
     WrapperModule module;
     ASSERT_TRUE(module.valid()) << dlerror();
     EXPECT_EQ(module.initialize(), EAGAIN);
     EXPECT_EQ(available_keys(), GetParam());
-    EXPECT_EQ(module.run(101, guard.first()), 0u);
+    EXPECT_EQ(module.run(guard.first()), 0u);
 }
 
-INSTANTIATE_TEST_SUITE_P(EachPartialKeySet, SimAicoreTlsExhaustion, ::testing::Range<size_t>(0, 10));
+INSTANTIATE_TEST_SUITE_P(EachPartialKeySet, SimAicoreTlsExhaustion, ::testing::Range<size_t>(0, 9));
 
 }  // namespace

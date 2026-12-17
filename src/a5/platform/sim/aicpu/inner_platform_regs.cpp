@@ -23,6 +23,12 @@
 #include "aicpu/platform_regs.h"
 #include "common/platform_config.h"
 
+uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t launch_clusters) {
+    if (launch_clusters > PLATFORM_MAX_BLOCKDIM || core_id >= launch_clusters * PLATFORM_CORES_PER_BLOCKDIM)
+        return UINT32_MAX;
+    return core_id < launch_clusters ? core_id : (core_id - launch_clusters) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+}
+
 volatile uint32_t *get_reg_ptr(uint64_t reg_base_addr, RegId reg) {
     volatile uint8_t *reg_base = reinterpret_cast<volatile uint8_t *>(reg_base_addr);
     return reinterpret_cast<volatile uint32_t *>(sparse_reg_ptr(reg_base, reg_offset(reg)));

@@ -1,0 +1,309 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+/**
+ * The percounter scheduler's GM wire structs, shared by the host that builds
+ * them, the AICPU that publishes the topology into them, and the AICore lanes
+ * that read them.
+ *
+ * Host-only planning (the layout planner and the table builder) lives in
+ * host/region_plan.h; this header is compiled by the AICore
+ * target too, so it includes nothing host-only.
+ *
+ * Offsets are relative to the execution or profiling region that owns them.
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+#include "async_completion_types.h"
+#include "common/lane_mask.h"
+#include "scheduler/ssbuf.h"
+#include "invocation_context.h"
+#include "platform_comm/urma_run_binding.h"
+#include "scheduler/calendar_wire.h"
+#include "scheduler/scheduler_types.h"
+
+namespace simpler::percounter {
+
+struct PercounterMixSignal {
+    volatile uint32_t arrive[PLATFORM_CORES_PER_BLOCKDIM];
+    volatile uint32_t release[PLATFORM_CORES_PER_BLOCKDIM];
+};
+
+struct alignas(64) PercounterSsbufRegion {
+    PercounterMixSignal mix;
+    volatile uint32_t start[PLATFORM_AIV_CORES_PER_BLOCKDIM];
+    volatile uint32_t cube_progress;
+    // AIV0 publishes its one-based local row after the corresponding
+    // hardware wait. One row may cross several distinct generations.
+    volatile uint32_t vector_progress[3];
+    // cube_progress can be visible before the other Cubes finish.
+    // Only a completed Cube barrier may publish this ordinal.
+    volatile uint32_t cube_exit;
+    uint8_t reserved
+        [PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal) -
+         sizeof(start) - sizeof(cube_progress) - sizeof(vector_progress) - sizeof(cube_exit)];
+    PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
+};
+static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);
+static_assert(
+    offsetof(PercounterSsbufRegion, contexts) + PERCOUNTER_SSBUF_REGION_OFFSET == PERCOUNTER_CONTEXT_SSBUF_OFFSET
+);
+
+inline __aicore__ PERCOUNTER_SSBUF PercounterSsbufRegion *percounter_ssbuf_region(uint64_t hardware_base) {
+    return reinterpret_cast<PERCOUNTER_SSBUF PercounterSsbufRegion *>(hardware_base + PERCOUNTER_SSBUF_REGION_OFFSET);
+}
+
+// Each defer head owns its own GM atomic sector.
+struct alignas(128) PercounterCounter {
+    uint64_t completion_notify_address;
+    uint64_t calendar_defer_head;
+    uint32_t completion_notify_target;
+    uint32_t calendar_defer_bit;
+    uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
+    uint64_t arguments_address;
+    uint64_t argument_replica_base;
+    uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
+    uint64_t calendar_barrier_defer_pending;
+    uint64_t calendar_barrier_sim_arrived;
+    uint64_t calendar_barrier_sim_entered;
+};
+static_assert(sizeof(PercounterCounter) == 128);
+
+inline constexpr uint32_t PERCOUNTER_ASYNC_CAPACITY = MAX_COMPLETIONS_PER_TASK;
+static_assert(PERCOUNTER_ASYNC_CAPACITY <= 64);
+
+// One physical invocation can append at most one completion record.
+struct alignas(128) PercounterAsyncCompletion {
+    uint64_t calendar_defer_owner;
+    uint64_t next;
+    uint64_t pending_mask;
+    uint64_t completion_add_cmd;
+    uint64_t calendar_sample;
+    uint32_t urma_sender_plus_one;  // Source AIV; any lane may observe this record.
+    alignas(64) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
+};
+static_assert(sizeof(PercounterAsyncCompletion) == 2176);
+static_assert(offsetof(PercounterAsyncCompletion, calendar_defer_owner) == 0);
+static_assert(offsetof(PercounterAsyncCompletion, urma_sender_plus_one) < 64);
+static_assert(
+    std::is_trivially_copyable_v<PercounterAsyncCompletion> && std::is_standard_layout_v<PercounterAsyncCompletion>
+);
+
+inline bool percounter_sync_widths_fit(const uint64_t *widths, uint64_t clusters, uint64_t aivs_per_cluster) {
+    return widths[0] <= clusters && widths[1] <= clusters * aivs_per_cluster && widths[2] <= clusters;
+}
+
+struct alignas(64) PercounterGraphTemplate {
+    uint64_t task_count;
+};
+
+enum : uint32_t {
+    PERCOUNTER_GRAPH_PREP_UNLOCALIZED = 0,
+    PERCOUNTER_GRAPH_PREP_LOCALIZED = 1,
+    PERCOUNTER_GRAPH_PREP_MATERIALIZED = 2,
+};
+
+// Each invocation owns its preparation record.
+struct alignas(64) PercounterGraphInvocation {
+    uint64_t template_offset;
+    // Host task that owns the invocation storage and boundary arguments.
+    uint64_t shell_task_id;
+    // Percounter id of body task 0; body task i is `body_base + i`.
+    uint64_t body_base;
+    uint32_t task_count;
+    uint32_t next_local_task;
+    uint32_t completed_tasks;
+    uint32_t prep_state;
+    uint32_t entry_boundary;
+};
+static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphInvocation> && std::is_standard_layout_v<PercounterGraphInvocation>
+);
+
+struct alignas(64) PercounterGraphProfile {
+    uint64_t shell_task_id;
+    uint64_t body_base;
+    uint64_t materialize_start_cycles;
+    uint64_t materialize_end_cycles;
+    uint64_t materializer_thread_id;
+};
+static_assert(sizeof(PercounterGraphProfile) == 64);
+
+inline constexpr uint64_t PERCOUNTER_GRAPH_READY_FAILED = 1;
+inline constexpr uint32_t PERCOUNTER_GRAPH_READY_STEP_SHIFT = 1;
+
+// Each physical cluster polls its own 128-byte L2 sector so at most three local
+// lanes read the same line when checking Graph entry readiness.
+// Encodes `(published_steps << PERCOUNTER_GRAPH_READY_STEP_SHIFT) | failed`.
+struct alignas(128) PercounterGraphReadySector {
+    uint64_t state;
+};
+static_assert(sizeof(PercounterGraphReadySector) == 128);
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphReadySector> && std::is_standard_layout_v<PercounterGraphReadySector>
+);
+
+struct PercounterLaneAssemblyCursor {
+    uint32_t range_index;
+    uint32_t row_cursor;
+    uint32_t boundary;
+    uint32_t waits;
+    uint32_t wait_count;
+};
+
+// The cursors distribute segmented lane assembly, invocation localization, body-task chunks and ordered publication.
+struct alignas(128) PercounterGraphPrepare {
+    uint64_t next_localize_step;
+    uint64_t next_bind_step;
+    uint64_t published_step;
+    uint64_t publish_lock;
+    uint64_t scheduled_graph_steps;
+    uint64_t lane_cut_claim;
+    uint32_t assembled_lane_cut;
+    uint32_t completed_lane_workers;
+    uint32_t lane_cut_lock;
+    uint32_t lazy_cursor_base_cut;
+    alignas(64) uint64_t error;
+    uint64_t error_claim;
+    uint64_t error_invocation;
+    uint64_t aborted;
+    uint64_t test_hold_waiter_observed;
+    alignas(64) PercounterLaneAssemblyCursor lane_cursors[SCHEDULER_WORKER_CAPACITY];
+    alignas(128) PercounterGraphReadySector cluster_ready[SCHEDULER_CLUSTER_CAPACITY];
+};
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphPrepare> && std::is_standard_layout_v<PercounterGraphPrepare>
+);
+
+struct alignas(64) PercounterAicpuTiming {
+    uint64_t ready_publish_start_cycles;
+    uint64_t ready_publish_end_cycles;
+    uint64_t observe_start_cycles;
+    uint64_t sinks_observed_cycles;
+    uint64_t observe_end_cycles;
+    uint64_t shutdown_start_cycles;
+    uint64_t shutdown_end_cycles;
+    uint64_t graph_prepare_start_cycles;
+    uint64_t graph_prepare_end_cycles;
+    uint64_t graph_tasks_prepared;
+    uint64_t calendar_bytes_written;
+};
+
+// Calendar plan and DFX key: [block count:16, block index:16, task ID:32].
+inline constexpr uint32_t PERCOUNTER_ORDER_BLOCK_IDX_SHIFT = 32;
+inline constexpr uint32_t PERCOUNTER_ORDER_BLOCK_NUM_SHIFT = 48;
+inline constexpr uint64_t PERCOUNTER_ORDER_TASK_MASK = 0xffffffffULL;
+inline constexpr uint64_t PERCOUNTER_ORDER_BLOCK_MASK = 0xffffULL;
+
+inline __aicore__ uint64_t percounter_order_entry(int64_t task_id, int32_t block_idx, int32_t block_num) {
+    return ((static_cast<uint64_t>(block_num) & PERCOUNTER_ORDER_BLOCK_MASK) << PERCOUNTER_ORDER_BLOCK_NUM_SHIFT) |
+           ((static_cast<uint64_t>(block_idx) & PERCOUNTER_ORDER_BLOCK_MASK) << PERCOUNTER_ORDER_BLOCK_IDX_SHIFT) |
+           (static_cast<uint64_t>(task_id) & PERCOUNTER_ORDER_TASK_MASK);
+}
+
+inline __aicore__ int64_t percounter_order_task_id(uint64_t entry) {
+    return static_cast<int64_t>(entry & PERCOUNTER_ORDER_TASK_MASK);
+}
+
+inline __aicore__ int32_t percounter_order_block_idx(uint64_t entry) {
+    return static_cast<int32_t>((entry >> PERCOUNTER_ORDER_BLOCK_IDX_SHIFT) & PERCOUNTER_ORDER_BLOCK_MASK);
+}
+
+inline __aicore__ int32_t percounter_order_block_num(uint64_t entry) {
+    return static_cast<int32_t>((entry >> PERCOUNTER_ORDER_BLOCK_NUM_SHIFT) & PERCOUNTER_ORDER_BLOCK_MASK);
+}
+
+struct alignas(128) PercounterControl {
+    uint64_t task_count;
+    // Top-level sinks: the tasks no task in the table consumes. Every task
+    // reaches one along consumer edges, so their completion covers the graph.
+    uint64_t sink_count;
+    uint64_t sinks_offset;
+    uint64_t mix_task_count;
+    uint64_t max_sync_blocks[3];
+    uint64_t table_task_count;
+    uint64_t graph_invocation_count;
+    uint64_t graph_invocations_offset;
+    uint64_t graph_prepare_offset;
+    uint64_t requires_mix_init;
+    uint64_t counters_offset;
+    uint64_t lane_error;
+    uint64_t graph_storage_address;
+    uint64_t graph_storage_count;
+    uint64_t callable_addresses_address;
+    uint64_t callable_addresses_count;
+    uint64_t calendar_offset;
+    uint64_t args_dump_offset;
+    uint64_t image_bytes;
+    // One deferred-completion registration scratch per physical lane. The condition
+    // cap is one record's, and the epoch is what tells a record of this run
+    // from one the retained storage still held.
+    uint64_t async_groups_offset;
+    uint64_t async_entries_offset;
+    // One shared GM submission guard per SDMA channel group.
+    uint64_t sdma_guards_offset;
+    uint64_t async_run_epoch;
+    uint64_t async_completions_offset;
+    uint64_t async_completion_capacity;
+    uint64_t profiling_level;
+    uint64_t profiling_address;
+    uint64_t profiling_bytes;
+    uint64_t profile_buffers_offset;
+    uint64_t graph_profiles_offset;
+    uint64_t lane_error_claim;
+    uint64_t lane_error_task;
+    uint64_t lane_error_detail;
+    UrmaRunBindings urma;
+
+    // The host requests a cold PGO sample. Only successful completion validates it.
+    // This cache line occupies padding before the shared AICore counters.
+    alignas(64) uint32_t calendar_sample_armed;
+    uint32_t calendar_sample_complete;
+    uint64_t test_hold_ready_step;  // Set only in the fault test's staged image. Zero disables the hold.
+
+    // Allocation precedes the corresponding block's completed publication.
+    // Both counters are monotone; equality after all blocks ran permits exit.
+    alignas(128) uint64_t async_registered;
+    uint64_t async_settled;
+    uint64_t aicpu_profile_offset;
+    uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
+    // The host upload clears these before either processor starts, including on replay.
+    alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
+    alignas(128) UrmaDrainReport urma_drain;
+    // Published by AICPU before START; untouched by AICore Scalar DCache before START
+    // so cached post-START reads observe topology and timeout without extra DCCI or bypass loads.
+    alignas(128) uint64_t cluster_count;
+    uint64_t aiv_per_cluster;
+    uint64_t scheduler_timeout_cycles;
+    uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
+};
+static_assert(
+    offsetof(PercounterControl, async_registered) % 128 == 0,
+    "the deferred-group counts are the atomics lanes write; they must start a cache line, or every reader of "
+    "their neighbours pays for it"
+);
+static_assert(
+    offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
+    "the supervisor's error word must not share a line with the counts lanes increment"
+);
+static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
+static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
+static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
+
+}  // namespace simpler::percounter

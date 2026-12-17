@@ -301,7 +301,7 @@ def test_a_scheduler_loop_span_lands_on_the_scheduler_lane_and_no_invocation():
 
     A loop iteration drains completions and dispatches tasks belonging to
     whichever runs happened to be ready, so it carries no `run_id` and its `inv`
-    is 0 rather than a run epoch. The swimlane still has to place it — `role`
+    is 0. The swimlane still has to place it — `role`
     names the lane, which is why the attribute is there and not inferred from the
     name — and the invocation-keyed views still have to leave it out, or every
     one of them gains a forged invocation 0.
@@ -671,16 +671,20 @@ def test_rounds_table_reports_aicore_wall_separately_from_device_wall():
     assert "Avg Device: 750.0 us [1/1]" in output.getvalue()
 
 
-def _run_records(*, run_epoch, prepare, device, release, run_id=0, dispatch_id=0, slot_id=0, pid=7, inv=None):
+def _run_records(
+    *, generation, prepare, device, release, run_id=0, dispatch_id=0, slot_id=0, pid=7, inv=None, ctx="0x42"
+):
     """One phased native run's spans, as the `chip.run` tree carries them.
 
     `prepare` and `device` are (ts, dur). The root span carries the identity and
     spans the whole lifetime, so it must enclose the children.
     """
-    invocation = run_epoch if inv is None else inv
-    identity = f"run_id={run_id} dispatch_id={dispatch_id} slot_id={slot_id} generation=1 run_epoch={run_epoch}"
+    invocation = generation if inv is None else inv
+    lease = f"slot_id={slot_id} generation={generation} ctx={ctx}"
+    identity = f"run_id={run_id} dispatch_id={dispatch_id} {lease}"
+    submit = [] if dispatch_id else [_record(pid, 0, "chip.direct_submit", lease, ts=prepare[0] - 1, dur=0)]
     root_end = release + 10
-    return [
+    return submit + [
         _record(pid, invocation, "chip.run.bind", depth=1, ts=prepare[0], dur=prepare[1]),
         _record(pid, invocation, "chip.run.runner_run", depth=1, ts=device[0], dur=device[1]),
         _record(pid, invocation, "chip.run.claim_release", depth=1, ts=release, dur=5),
@@ -693,8 +697,8 @@ def test_native_overlap_reads_identity_from_the_invocation_root():
 
     `(pid, inv)` is what joins them — the same grouping the TPOT views use.
     """
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, prepare=(150, 30), device=(240, 100), release=340)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, prepare=(150, 30), device=(240, 100), release=340)
 
     checks = assert_native_overlap(parse_spans(lines))
 
@@ -710,8 +714,8 @@ def test_native_overlap_accepts_a_prepare_that_outlasts_the_device_window():
     proved. Demanding containment turns a slow host into a failure whose message
     blames the wrong thing.
     """
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, prepare=(190, 40), device=(240, 100), release=340)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, prepare=(190, 40), device=(240, 100), release=340)
 
     assert len(assert_native_overlap(parse_spans(lines))) == 1
 
@@ -720,39 +724,88 @@ def test_native_overlap_accepts_a_prepare_that_outlasts_the_device_window():
 
 
 def test_native_overlap_rejects_a_prepare_after_the_device_window():
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, prepare=(210, 20), device=(240, 100), release=340)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, prepare=(210, 20), device=(240, 100), release=340)
 
     with pytest.raises(NativeOverlapError, match="did not overlap"):
         assert_native_overlap(parse_spans(lines))
 
 
 def test_native_overlap_rejects_device_work_before_the_predecessor_release():
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=250)
-    lines += _run_records(run_epoch=2, prepare=(150, 30), device=(240, 100), release=400)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=250)
+    lines += _run_records(generation=2, prepare=(150, 30), device=(240, 100), release=400)
 
     with pytest.raises(NativeOverlapError, match="reordered before the claim release"):
         assert_native_overlap(parse_spans(lines))
 
 
-def test_native_overlap_orders_by_run_epoch_when_dispatch_id_is_absent():
-    """`_submit_chip_run_direct` defaults run_id and dispatch_id to 0.
+@pytest.mark.parametrize(
+    "defect", [None, "foreign", "unavailable", "overlap", "missing", "clock", "unbound", "cross_device"]
+)
+def test_native_overlap_checks_joined_device_order(defect):
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 150), release=250)
+    lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(190, 100), release=300)
+    pred = 3 if defect == "foreign" else 1
+    join = f"s_slot=1 s_disp=0 p_inv={pred} p_slot=0 p_disp=0 observed=1 unfired=1 rc=0"
+    lines.append(_record(7, 2, "chip.run.joined_launch", join, depth=1, ts=205, dur=0))
+    marker = "chip.run.runner_run.device_boundaries"
+    device = -1 if defect == "unbound" else 0
+    lines.append(_record(7, 1, marker, f"dev_id={device} wo_end=42 wo_rc=0 ts_hz=1000000", depth=2, ts=250))
+    start = 41 if defect == "overlap" else 42
+    rc = -1 if defect == "unavailable" else 0
+    hz = 10 if defect == "clock" else 1000000
+    if defect != "missing":
+        successor_device = 1 if defect == "cross_device" else device
+        attrs = f"dev_id={successor_device} aic_start={start} aic_rc={rc} ts_hz={hz}"
+        lines.append(_record(7, 2, marker, attrs, depth=2, ts=290))
+    if defect is None:
+        assert len(assert_native_overlap(parse_spans(lines))) == 1
+    else:
+        with pytest.raises(NativeOverlapError):
+            assert_native_overlap(parse_spans(lines))
 
-    `run_epoch` is the only identity those runs carry, so it is what orders them.
-    """
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, prepare=(150, 30), device=(240, 100), release=340)
 
-    identities = [check.predecessor for check in assert_native_overlap(parse_spans(lines))]
+def test_native_overlap_checks_direct_submission_order_across_slots():
+    lines = _run_records(generation=2, inv=10, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=1, inv=11, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
 
-    assert identities[0].dispatch_id == 0
-    assert identities[0].run_epoch == 1
-    assert identities[0].sequence == 1
+    with pytest.raises(NativeOverlapError, match="launch order is not monotonic"):
+        assert_native_overlap(parse_spans(lines))
+
+
+@pytest.mark.parametrize("defect", ["absent", "duplicate", "late", "other worker"])
+def test_native_overlap_needs_proof_of_direct_submission(defect):
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    marker, *second = _run_records(generation=2, prepare=(150, 30), device=(240, 100), release=340)
+    if defect == "duplicate":
+        lines.extend([marker, marker])
+    elif defect == "late":
+        lines.append(marker.replace("ts=149", "ts=151"))
+    elif defect == "other worker":
+        lines.append(marker.replace("ctx=0x42", "ctx=0x43"))
+    with pytest.raises(NativeOverlapError, match="direct submission"):
+        assert_native_overlap(parse_spans(lines + second))
+
+
+def test_native_overlap_does_not_compare_workers_in_one_process():
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, ctx="0x43", prepare=(150, 30), device=(240, 100), release=340)
+
+    with pytest.raises(NativeOverlapError, match="at least two complete native runs"):
+        assert_native_overlap(parse_spans(lines))
+
+
+def test_native_overlap_does_not_compare_dispatches_with_direct_generations():
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, dispatch_id=10, prepare=(150, 30), device=(240, 100), release=340)
+
+    with pytest.raises(NativeOverlapError, match="mixed"):
+        assert_native_overlap(parse_spans(lines))
 
 
 def test_native_overlap_orders_by_dispatch_id_when_the_scheduler_allocates_one():
-    lines = _run_records(run_epoch=1, dispatch_id=10, run_id=5, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, dispatch_id=11, run_id=6, prepare=(150, 30), device=(240, 100), release=340)
+    lines = _run_records(generation=8, dispatch_id=10, run_id=5, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, dispatch_id=11, run_id=6, prepare=(150, 30), device=(240, 100), release=340)
 
     checks = assert_native_overlap(parse_spans(lines))
 
@@ -761,15 +814,15 @@ def test_native_overlap_orders_by_dispatch_id_when_the_scheduler_allocates_one()
 
 def test_native_overlap_skips_an_invocation_that_is_not_a_phased_run():
     """A lexical `chip.run` carries no identity attrs, so it orders nothing."""
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, prepare=(150, 30), device=(240, 100), release=340)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, prepare=(150, 30), device=(240, 100), release=340)
     lines += [_record(7, 99, "chip.run", "", depth=0, ts=10, dur=5)]
 
     assert len(assert_native_overlap(parse_spans(lines))) == 1
 
 
 def test_native_overlap_needs_two_runs_on_one_lane():
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
 
     with pytest.raises(NativeOverlapError, match="at least two complete native runs"):
         assert_native_overlap(parse_spans(lines))
@@ -782,7 +835,7 @@ def test_claim_release_span_stays_inside_the_invocation_tree():
     child of the root is what the tree already knows how to render — and it
     cannot displace the root the way a second depth-0 span would.
     """
-    lines = _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
 
     invocation = group_invocations(invocation_spans(list(parse_spans(lines))))[0]
 
@@ -809,9 +862,9 @@ def test_claim_release_span_stays_inside_the_invocation_tree():
 )
 def test_instant_proof_before_root_preserves_native_overlap(name):
     lines = [_record(7, 1, name, depth=1, ts=50, dur=0)]
-    lines += _run_records(run_epoch=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
     lines += [_record(7, 2, name, depth=1, ts=150, dur=0)]
-    lines += _run_records(run_epoch=2, prepare=(150, 30), device=(240, 100), release=340)
+    lines += _run_records(generation=2, prepare=(150, 30), device=(240, 100), release=340)
 
     checks = assert_native_overlap(parse_spans(lines))
     invocations = group_invocations(invocation_spans(list(parse_spans(lines))))
@@ -830,9 +883,9 @@ def test_swimlane_splits_an_interleaved_thread_into_one_lane_per_pipeline_slot()
     very overlap the lane is meant to show. The pipeline slot is what a run holds
     exclusively, so runs sharing one cannot overlap.
     """
-    lines = _run_records(run_epoch=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
-    lines += _run_records(run_epoch=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
+    lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
+    lines += _run_records(generation=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
 
     trace = to_host_swimlane(list(parse_spans(lines)))
     lanes = {
@@ -842,10 +895,14 @@ def test_swimlane_splits_an_interleaved_thread_into_one_lane_per_pipeline_slot()
     }
 
     assert sorted(lanes.values()) == ["pipeline slot 0 (tid 7)", "pipeline slot 1 (tid 7)"]
+    # Submission points carry no invocation, but must land on their own slot.
+    markers = [e for e in trace["traceEvents"] if e.get("name") == "chip.direct_submit"]
+    assert len(markers) == 3
+    assert all(lanes[e["tid"]].startswith(f"pipeline slot {e['args']['slot_id']} ") for e in markers)
     # Two runs shared slot 0, so that lane holds both — and neither overlaps.
     roots = defaultdict(list)
     for event in trace["traceEvents"]:
-        if event["ph"] == "X" and event["args"]["depth"] == 0:
+        if event["ph"] == "X" and event["name"] == "chip.run":
             roots[event["tid"]].append((event["ts"], event["ts"] + event["dur"]))
     assert sorted(len(windows) for windows in roots.values()) == [1, 2]
     for windows in roots.values():
@@ -862,8 +919,8 @@ def test_swimlane_keeps_a_sequential_thread_on_its_own_tid():
     The L3 scheduler thread carries a pipeline slot but runs strictly
     sequentially, so it must keep its real tid.
     """
-    lines = _run_records(run_epoch=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, slot_id=1, prepare=(300, 20), device=(350, 100), release=460)
+    lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, slot_id=1, prepare=(300, 20), device=(350, 100), release=460)
 
     trace = to_host_swimlane(list(parse_spans(lines)))
     lanes = {
@@ -1005,7 +1062,7 @@ def test_host_record_spans_keep_legacy_recording_on_main_lane():
             "inv": 5,
             "records": [
                 {"phase": "record_sub_task", "start_ns": 1_000, "end_ns": 1_080, "detail": 4},
-                {"phase": "build_definition", "start_ns": 1_100, "end_ns": 1_180, "detail": 4},
+                {"phase": "build_graph_image", "start_ns": 1_100, "end_ns": 1_180, "detail": 4},
                 {"phase": "graph_submit", "start_ns": 1_200, "end_ns": 1_250, "detail": 77},
             ],
         }
@@ -1142,7 +1199,7 @@ def test_ext_name_cannot_impersonate_one_of_our_level_words():
 def test_ext_spans_stay_out_of_the_invocation_keyed_views():
     """A producer has no ``inv``, so admitting its spans would forge one lane for all of them.
 
-    ``inv`` is our correlation key (a native run epoch) and the public surface
+    ``inv`` is our correlation key (a process-local invocation ID) and the public surface
     does not expose it, so every external record carries 0. Grouping on
     ``(pid, inv)`` would collapse unrelated producer spans into a single
     invocation and contaminate the rounds and TPOT tables computed from it.
@@ -1244,9 +1301,9 @@ def test_ext_spans_cannot_reshape_our_lanes_or_our_dispatch_flow():
     that same thread must not decide whether the split happens, into how many
     lanes, or which spans a dispatch flow arrow connects.
     """
-    lines = _run_records(run_epoch=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(run_epoch=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
-    lines += _run_records(run_epoch=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
+    lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
+    lines += _run_records(generation=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
     baseline = to_host_swimlane(list(parse_spans(lines)))
 
     # The same log, plus a producer on that thread claiming a slot of its own, a

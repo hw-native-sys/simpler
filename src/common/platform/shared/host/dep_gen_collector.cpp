@@ -250,7 +250,8 @@ void DepGenCollector::begin_run_host_state() {
         std::scoped_lock lock(records_mutex_);
         host_clamped_ = false;
         refused_records_ = 0;
-        foreign_epoch_records_ = 0;
+        foreign_recording_records_ = 0;
+        ordinary_execution_ = ExecutionReceipt{};
         charged = retained_records_.release();
     }
     if (charged > 0) credit_record_block(charged);
@@ -314,7 +315,7 @@ void DepGenCollector::append_buffer_records(const void *buf_host_ptr) {
     // Read the identity before copying: it decides which run's graph these
     // records join. The device buffer goes back to the pool after this and a
     // later run re-stamps it, so nothing may consult it again.
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t recording_key = buf->recording_key;
 
     std::scoped_lock lock(records_mutex_);
     // Every field below is this lock's, including the clamp flag the run
@@ -323,24 +324,20 @@ void DepGenCollector::append_buffer_records(const void *buf_host_ptr) {
     if (clamped) host_clamped_ = true;
     if (n == 0) return;
     if (retain_across_runs_ && retained_ready_ && terminal_banks_.opened()) {
-        // More than one run can be open, so the identity the producer stamped
-        // picks the receipts rather than being checked against the one admitted
-        // epoch. A stamp naming no open run is still foreign — filing it under a
-        // fresh key would make a stray buffer look like a graph — but a
-        // successor's records are no longer foreign merely because its
-        // predecessor has not sealed.
+        // Admitted recordings may overlap while the host drains a predecessor.
+        // Only the matching recording can claim a buffer.
         RunReceipts *owner = nullptr;
         for (RunReceipts &entry : run_receipts_) {
-            if (entry.open && entry.run_epoch == run_epoch) {
+            if (entry.open && entry.recording_key == recording_key) {
                 owner = &entry;
                 break;
             }
         }
         if (owner == nullptr) {
-            foreign_epoch_records_ += n;
+            foreign_recording_records_ += n;
             LOG_ERROR(
                 "dep_gen: %u records arrived stamped 0x%llx, which names no admitted run — no graph claims them", n,
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             total_collected_ += n;
             return;
@@ -371,15 +368,13 @@ void DepGenCollector::append_buffer_records(const void *buf_host_ptr) {
         return;
     }
     if (retain_across_runs_ && retained_ready_) {
-        // Grouping by whatever epoch a buffer carries is not identity: an
-        // epoch this collector never admitted names no run, and filing it
-        // under a fresh key would make a stray buffer look like a graph.
-        if (!retained_epoch_open_ || run_epoch != retained_epoch_) {
-            foreign_epoch_records_ += n;
+        // Unadmitted buffers cannot form a graph.
+        if (!retained_recording_open_ || recording_key != retained_recording_key_) {
+            foreign_recording_records_ += n;
             LOG_ERROR(
                 "dep_gen: %u records arrived stamped 0x%llx, which is not the admitted run — this run's graph is "
                 "untrustworthy",
-                n, static_cast<unsigned long long>(run_epoch)
+                n, static_cast<unsigned long long>(recording_key)
             );
             total_collected_ += n;
             return;
@@ -406,23 +401,23 @@ void DepGenCollector::append_buffer_records(const void *buf_host_ptr) {
         total_collected_ += n;
         return;
     }
-    std::vector<DepGenRecord> &run_records = records_by_run_[run_epoch];
+    std::vector<DepGenRecord> &run_records = records_by_run_[recording_key];
     run_records.insert(run_records.end(), buf->records, buf->records + n);
     total_collected_ += n;
 }
 
-bool DepGenCollector::open_run_receipts(uint64_t run_epoch) {
+bool DepGenCollector::open_run_receipts(uint64_t recording_key) {
     std::scoped_lock lock(records_mutex_);
     for (const RunReceipts &entry : run_receipts_) {
         // One identity, one entry: a repeated admission of the same run would
         // otherwise split its edges across two of them.
-        if (entry.open && entry.run_epoch == run_epoch) return false;
+        if (entry.open && entry.recording_key == recording_key) return false;
     }
     for (RunReceipts &entry : run_receipts_) {
         if (entry.open) continue;
         const size_t charged = entry.records.release();
         if (charged > 0) credit_record_block(charged);
-        entry.run_epoch = run_epoch;
+        entry.recording_key = recording_key;
         entry.received = 0;
         entry.refused = 0;
         entry.clamped = false;
@@ -432,12 +427,12 @@ bool DepGenCollector::open_run_receipts(uint64_t run_epoch) {
     return false;
 }
 
-void DepGenCollector::drop_run_receipts(uint64_t run_epoch) {
+void DepGenCollector::drop_run_receipts(uint64_t recording_key) {
     size_t charged = 0;
     {
         std::scoped_lock lock(records_mutex_);
         for (RunReceipts &entry : run_receipts_) {
-            if (!entry.open || entry.run_epoch != run_epoch) continue;
+            if (!entry.open || entry.recording_key != recording_key) continue;
             charged = entry.records.release();
             entry = RunReceipts{};
             break;
@@ -451,7 +446,60 @@ void DepGenCollector::drop_run_receipts(uint64_t run_epoch) {
 // ---------------------------------------------------------------------------
 
 void DepGenCollector::on_buffer_collected(const DepGenReadyBufferInfo &info) {
+    const auto *buffer = static_cast<const DepGenBuffer *>(info.host_buffer_ptr);
+    if (buffer == nullptr) return;
+    if ((info.execution_sequence != 0 || buffer->execution_sequence != 0) &&
+        (info.recording_key != buffer->recording_key || info.execution_sequence != buffer->execution_sequence ||
+         info.record_count != buffer->count)) {
+        std::scoped_lock lock(records_mutex_);
+        foreign_recording_records_ += std::max<uint32_t>(info.record_count, 1);
+        LOG_ERROR("DepGen ready descriptor and copied payload disagree");
+        return;
+    }
+    if (info.execution_sequence != 0) {
+        std::scoped_lock lock(records_mutex_);
+        const auto owner = std::find_if(run_receipts_.begin(), run_receipts_.end(), [&info](const RunReceipts &entry) {
+            return entry.open && entry.recording_key == info.recording_key;
+        });
+        auto &receipt = owner != run_receipts_.end() ? owner->execution : ordinary_execution_;
+        receipt.receive(info.recording_key, info.execution_sequence);
+    }
     append_buffer_records(info.host_buffer_ptr);
+}
+
+void DepGenCollector::ExecutionReceipt::receive(uint64_t key, uint64_t seq) {
+    if (buffers != 0 && (recording_key != key || sequence != seq)) mismatched = true;
+    recording_key = key;
+    sequence = seq;
+    ++buffers;
+}
+
+bool DepGenCollector::ExecutionReceipt::matches(bool require_run_success) const {
+    if (!end.has_value()) return true;
+    const auto &counts = dfx_feature_end(*end, DfxExecutionFeature::DepGen);
+    return !mismatched && (!require_run_success || end->status == 0) && counts.status == 0 &&
+           counts.dropped_records == 0 && counts.published_buffers == buffers &&
+           (buffers == 0 || (recording_key == end->recording_key && sequence == end->execution_sequence));
+}
+
+bool DepGenCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
+    if (key == 0 || end.recording_key != key || end.execution_sequence == 0 ||
+        (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::DepGen)) == 0)
+        return false;
+    std::scoped_lock lock(records_mutex_);
+    for (auto &owner : run_receipts_) {
+        if (owner.open && owner.recording_key == key) {
+            if (owner.execution.end.has_value()) return false;
+            owner.execution.end = end;
+            return true;
+        }
+    }
+    if (retain_across_runs_ && retained_ready_ &&
+        (terminal_banks_.opened() || !retained_recording_open_ || retained_recording_key_ != key))
+        return false;
+    if (ordinary_execution_.end.has_value()) return false;
+    ordinary_execution_.end = end;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,33 +509,38 @@ void DepGenCollector::on_buffer_collected(const DepGenReadyBufferInfo &info) {
 bool DepGenCollector::reconcile_counters() { return reconcile_report().clean; }
 
 simpler::dfx::dep_gen_runs::ReconcileReport
-DepGenCollector::reconcile_report_from_terminal(uint64_t run_epoch, simpler::dfx::credit::Reservation &bank) {
+DepGenCollector::reconcile_report_from_terminal(uint64_t recording_key, simpler::dfx::credit::Reservation &bank) {
     report_drain_drops();
     bool clamped = false;
     bool foreign = false;
+    uint64_t sequence = 0;
     uint64_t received = 0;
     {
         std::scoped_lock lock(records_mutex_);
         // This run's own receipts, not the collector's running totals: a
         // predecessor's or a successor's arrivals are counted in their own
         // entries, and comparing against a shared total would charge this run
-        // for theirs. `foreign_epoch_records_` stays collector-wide, because a
+        // for theirs. `foreign_recording_records_` stays collector-wide, because a
         // record naming no admitted run belongs to none of them.
         const RunReceipts *owner = nullptr;
         for (const RunReceipts &entry : run_receipts_) {
-            if (entry.open && entry.run_epoch == run_epoch) {
+            if (entry.open && entry.recording_key == recording_key) {
                 owner = &entry;
                 break;
             }
         }
         clamped = owner != nullptr ? owner->clamped : host_clamped_;
         const uint64_t refused = owner != nullptr ? owner->refused : refused_records_;
-        foreign = foreign_epoch_records_ > 0 || refused > 0;
+        const auto &receipt = owner != nullptr ? owner->execution : ordinary_execution_;
+        if (receipt.end) sequence = receipt.end->execution_sequence;
+        foreign = foreign_recording_records_ > 0 || refused > 0 || !receipt.matches();
         received = owner != nullptr ? owner->received : total_collected_;
     }
-    return simpler::dfx::dep_gen_runs::reconcile_from_terminal(
-        terminal_banks_.settle(bank, run_epoch, received), clamped, foreign
+    auto report = simpler::dfx::dep_gen_runs::reconcile_from_terminal(
+        terminal_banks_.settle(bank, recording_key, received), clamped, foreign
     );
+    report.execution_sequence = sequence;
+    return report;
 }
 
 simpler::dfx::dep_gen_runs::ReconcileReport DepGenCollector::reconcile_report() {
@@ -568,7 +621,11 @@ simpler::dfx::dep_gen_runs::ReconcileReport DepGenCollector::reconcile_report() 
         // this is a consistent read rather than a racing one.
         std::scoped_lock lock(records_mutex_);
         out.host_clamped = host_clamped_;
-        out.identity_foreign = foreign_epoch_records_ > 0 || refused_records_ > 0;
+        if (ordinary_execution_.end) out.execution_sequence = ordinary_execution_.end->execution_sequence;
+        // Emergency shutdown can flush a complete graph. Require the DepGen
+        // status, receipts and producer counters even when the run itself failed.
+        out.identity_foreign = foreign_recording_records_ > 0 || refused_records_ > 0 ||
+                               !ordinary_execution_.matches(/*require_run_success=*/false);
     }
     out.reset_unpublished = reset_unpublished_;
     if (out.host_clamped || out.identity_foreign || out.reset_unpublished) clean = false;

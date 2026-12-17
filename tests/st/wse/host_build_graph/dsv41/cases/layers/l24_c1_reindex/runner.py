@@ -1,0 +1,116 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Original whole-layer invocation with native actual observations."""
+
+import json
+import os
+from pathlib import Path
+
+from simpler.task_interface import CallConfig
+
+from ....common.deployment import LI_GROUPS
+from ....layers.l24_c1_reindex import program
+from ...common.layer_outputs import check_c1, collect, tail_fields, verify_c1_fetch, verify_indexer
+from ...common.native_predecessor import export_layer, target_fingerprint
+from ...common.task_barrier import check_layer
+from . import application, golden
+
+
+def fields(binding, expected):
+    specs = tail_fields(binding, expected)
+    for output in ("selected_positions",):
+        if output in expected:
+            owners = [g[0] for g in LI_GROUPS]
+            endpoints = tuple(binding.outputs["selected_records"])
+            specs[output] = dict(owners=owners, endpoints=endpoints, storage_dtype=expected[output].dtype.str)
+    return specs
+
+
+def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)):
+    """Run exactly one original case on the caller's exclusively owned Worker."""
+    work = Path(work)
+    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
+    run_root = Path(os.environ["DSV41_RUN_ROOT"]).resolve()
+    export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", run_root / "layers" / case / "run")).resolve()
+    if export_root.exists():
+        raise ValueError("native predecessor output directory must be fresh")
+    if work.resolve().is_relative_to(export_root):
+        raise ValueError("layer work files must stay outside the fresh native predecessor output directory")
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = golden.make_inputs(case)
+    expected = golden.reference(inputs)
+    built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
+    if config is None:
+        config = CallConfig()
+        config.enable_chip_swimlane = 1
+        config.output_prefix = str(work / "capture")
+    binding = program.deploy(
+        worker,
+        inputs,
+        built=built,
+        build_dir=work / "build",
+        config=config,
+        pto_isa_root=pto_isa_root,
+        device_ids=device_ids,
+    )
+    check_layer(binding, 24)
+    specs = fields(binding, expected)
+    actual = collect(worker, binding, expected, specs=specs)
+    checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
+    routes = dict(
+        indexer=verify_indexer(binding),
+        front=binding.stages["front"].verify_routes(worker),
+        gate=binding.stages["gate"].verify(worker),
+        ffn=binding.stages["ffn"].verify(worker),
+    )
+    verify_c1_fetch(binding, 24, actual["selected_positions"], inputs.incoming["pool"], inputs.incoming["table"])
+    evidence = dict(
+        case=case,
+        routes=routes,
+        checks=checks,
+        source_outputs=sorted(actual),
+        runs=len(binding.runs),
+        next_global_offset=binding.next_global_offset,
+    )
+    (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    failed = {name: result for name, result in checks.items() if not result["passed"]}
+    if failed:
+        raise AssertionError(json.dumps(failed, indent=2))
+    binding.completion.wait()
+    topology = []
+    for child, device in enumerate(binding.device_ids):
+        memory = worker.device_memory(worker_id=child)
+        if memory.get_base_addr(coreid=29).nbytes <= 0:
+            raise ValueError("Core29 has no application SRAM")
+        try:
+            memory.get_base_addr(coreid=30)
+        except (ValueError, RuntimeError, IndexError):
+            pass
+        else:
+            raise ValueError("native predecessor output requires the 30-Core runtime")
+        topology.append(
+            dict(device_id=device, core_count=30, pe_per_core=4, core29_accessible=True, core30_rejected=True)
+        )
+    checkout = next(parent for parent in Path(__file__).resolve().parents if (parent / "CLAUDE.md").is_file())
+    manifest = export_layer(
+        binding,
+        export_root,
+        layer=inputs.options["layer"],
+        case=case,
+        fields=specs,
+        expected=expected,
+        profile=profile,
+        topology=topology,
+        target=target_fingerprint(checkout),
+        provenance=inputs.incoming.get("provenance", ()),
+    )
+    evidence.update(native_export_root=str(export_root), native_run_id=manifest["run_id"], topology=topology)
+    (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    return binding, inputs, expected, actual, specs, evidence

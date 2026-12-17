@@ -100,7 +100,7 @@ TEST(HostPhaseRecords, SlotsSpanEveryBufferInOrder) {
 
 TEST(HostPhaseRecords, ConcurrentProducersLoseNothingAndDoNotOverlapSlots) {
     // The pool has one writer per producer thread of a pass -- a Graph workload
-    // records one thread per concurrent Definition plus the submitting one. Each
+    // records one thread per concurrent Graph plus the submitting one. Each
     // record must land exactly once, which is what makes the slot claim, rather
     // than a lock, sufficient.
     constexpr uint32_t kThreads = 8;
@@ -241,7 +241,7 @@ TEST(HostPhaseRecords, SubmitProjectionKeepsOnlyTaskSubmittingKinds) {
     record_n(pool, HostPhaseKind::OrchAllocTensors, 2);
     record_n(pool, HostPhaseKind::OrchRecordSubTask, 277);
     record_n(pool, HostPhaseKind::OrchGraphSubmit, 40);
-    record_n(pool, HostPhaseKind::OrchBuildDefinition, 1);
+    record_n(pool, HostPhaseKind::OrchBuildGraphImage, 1);
     record_n(pool, HostPhaseKind::BindHostOrch, 1);
     store.finish(47, /*invocation_id=*/9);
 

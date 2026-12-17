@@ -11,14 +11,16 @@ host run/bind: stage external tensors, execute orchestration to completion
         ↓
 host: copy the prebuilt graph image to device memory
         ↓
-device: attach the image, classify tasks, dispatch with AICPU schedulers
+device: attach/reset the image, then prepare, classify and dispatch concurrently
         ↓
 host: collect outputs and destroy/reset per-run state
 ```
 
-The device has no orchestration thread. Every launched AICPU thread participates
-in scheduling its assigned AICore workers; the highest-index thread first
-attaches the prebuilt runtime and publishes the boot barrier.
+The device has no orchestration thread. Graph runs reserve M for preparation and P for completion
+resolution; the remaining S threads own AICore workers. The highest-index
+thread attaches the image, then all threads join task-state initialization.
+P/S classify outer-task strides incrementally while M publishes prepared Graph
+prefixes; each Graph has one S intake owner.
 
 This ordering is the defining constraint of the runtime. The host constructs the
 whole graph before any device task can complete.
@@ -50,7 +52,7 @@ For each run, the host:
 3. binds the runtime to the orchestration DSO;
 4. calls the orchestration entry synchronously;
 5. finalizes task counts and records the prepared metadata sources in Runtime's host-only pending publication;
-6. returns from bind, then synchronously publishes Definitions, any resident
+6. returns from bind, then synchronously publishes Graph images, any resident
    scheduler state, and finally the shared-memory image with the copied zone.
 
 The exclusive pipeline slot retains only `OrchestrationScratch`: TensorMap
@@ -77,10 +79,10 @@ hold old and replacement arrays. No new lock or device allocation is involved.
 
 Ready-queue populations are accumulated when a task slot receives its final
 classification. Ordinary tasks, hidden allocation tasks and outer Graph tasks
-participate; Graph definition populations are still combined at bind. Output
+participate. Bind folds the recorded sub-tasks into the queue counts. Output
 layout entries are initialized and read only at `OUTPUT` argument positions.
 
-`publish_run_image_impl` is the single metadata consumer. Definition and compact
+`publish_run_image_impl` is the single metadata consumer. Recorded Graph images and compact task
 image sources are retained by the exclusive pipeline slot; A5 scheduler source
 storage moves into the same pending record. Device allocations keep their
 existing owners. No rebind/growth may replace borrowed staging before the copy
@@ -100,17 +102,27 @@ An orchestration fatal stops this sequence before the upload. The orchestrator
 runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
-Step 1 gives each caller tensor a slice of the runner's retained temporary buffer
-rather than a per-run `device_malloc` / `device_free` pair: bind packs the run's
-HOST/H2D tensors to a 1024-aligned required size, grows the buffer only when a
-run needs more than is currently retained, and bump-slices each tensor from it,
-so a steady-state workload performs no temporary device allocation at all. The
+Step 1 stages each caller tensor in a device buffer rather than a per-run
+`device_malloc` / `device_free` pair: bind packs the staged HOST/H2D tensors to
+a 1024-aligned required size and bump-slices each tensor from the chosen
+buffer, so a steady-state workload performs no temporary device allocation. The
 slices are recorded as `BufferNoop` leases — validate copies the written ones
-back and releases none, and the buffer itself is freed once at Worker finalize.
-The buffer is per pipeline slot; a run holds its slot from bind through validate
-and a concurrent reservation is admitted only on a distinct slot, so no other
-run can re-slice a buffer whose slices are still live. The mechanism
-(`RetainedTempBump`, `src/common/utils/retained_temp_bump.h`) is shared with
+back and releases none.
+
+The retained temporary buffer is per pipeline slot and lives across runs (freed
+once at Worker finalize). Bind grows it only when a run's staged tensors need
+more than is currently retained. A run holds its slot from bind through
+validate and a concurrent reservation is admitted only on a distinct slot, so
+no other run can re-slice a buffer whose slices are still live.
+
+On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
+disabled, read-only `IN` H2D tensors take slices of a separate workspace
+`ExecutionInput` block, and the retained buffer carries only the remaining H2D
+tensors. The input block belongs to the workspace ledger, is retained until the
+run's device execution is proved retired, and can then be reused by a prepare
+on any pipeline slot. A saved graph keeps the block across a prepare retry; an
+abandoned attempt returns the reference. The mechanism (`RetainedTempBump`,
+`src/common/utils/retained_temp_bump.h`) is shared with
 `tensormap_and_ringbuffer`; that runtime's `RUNTIME_LOGIC.md` §2.4 carries the
 grow/slice details.
 
@@ -346,10 +358,11 @@ The whole graph must fit at once; nothing is reclaimed mid-run.
 This is host-orchestration logging. The allocator records the corresponding
 runtime error and unwinds; it does not terminate the process directly.
 
-The graph heap is not one of those capacities. Orchestration allocates it out of
-a virtual window, and its device region is committed afterwards at the size the
-graph turned out to need, so a graph too large for the device fails at that
-commit — which names the byte count it asked for — rather than in the allocator.
+Orchestration measures heap use in a virtual window. At bind time the host
+compares the aligned requirement with `runtime_env.ring_heap` (slot 0,
+default 256 MiB). An oversized graph fails with the required and configured
+byte counts. On success the device reserves the configured capacity, which
+stays fixed for the lifetime of the context.
 
 ## 5. Submission and Dependencies
 
@@ -386,7 +399,8 @@ the readiness truth on device.
 ## 6. Boot Classification and Wake Lists
 
 Submit does not push tasks into ready queues. After the graph arrives on device,
-boot classification scans every submitted task exactly once:
+P/S intake classifies each submitted outer task exactly once in disjoint
+strides, with bounded work per scheduler iteration:
 
 - a task whose fanins are all complete is routed to its shape queue;
 - otherwise it registers on its latest-submitted unmet producer's intrusive
@@ -394,6 +408,13 @@ boot classification scans every submitted task exactly once:
   often a waiter is transferred between wake lists and the CAS contention
   those transfers cause; and
 - producer completion reclassifies every detached waiter.
+
+There is no classification-complete barrier before dispatch. M publishes
+`published_tasks` only after constructing a Graph slice; its S intake owner
+registers dependencies before advancing `admitted_tasks`. External readiness
+and the admitted prefix jointly gate root routing. Ordinary intake continues
+past a Graph whose next slice is not ready, and intake errors stop dispatch
+before another queued task is issued.
 
 Completion flags are monotonic, so this consumer-pull scheme cannot miss a
 producer transition and does not require periodic dependency polling.
@@ -519,3 +540,38 @@ layout sizes do not make tagged entries compatible with a scheduler that treats
 every cell as an untagged pointer. The MIX/pure scene test checks numerical
 correctness; it does not assert temporal overlap. Production-scheduler unit
 tests check lane eligibility and placement.
+
+## Graph preparation threads
+
+A run with a recorded Graph requires five active AICPU threads. Three
+S threads own AICore clusters, P resolves completed tasks and external Graph
+gates, and M prepares Graph bodies. Runs without recorded Graphs use
+`min(4, usable)` active threads, reserving one for P and the rest for S.
+The host rejects pools with fewer than five usable CPUs for recorded Graphs
+or fewer than two otherwise.
+
+`HbgThreadPlan` defines the active participant count and derives the S/P/M
+indices for both Host validation and device initialization. The platform maps
+its colocated prefix onto the probed CPUs. `GraphMaterializer` owns preparation
+progress and publication completion; S and P observe that progress through one
+interface while retaining their own stall clocks. All roles share diagnostic
+finalization after their last role-specific record.
+
+Classification initializes ordinary ready queues and Graph wake lists, then
+releases P/S without a Graph-collection pass. M walks the Host task list directly
+in submission order. It creates each shell, copies the recorded fanin CSR into
+that invocation's storage and publishes slices of materialized sub-tasks. A completion may precede shell
+creation: an atomic readiness latch and release/acquire shell publication form a
+two-sided handoff, so either M consumes the signal or P acquires the shell.
+Root routing requires external readiness and a prefix admitted by S. The
+route cursor gives every root exactly one routing owner. Independent ordinary
+kernels can dispatch and complete before M reaches the first Graph.
+
+M does not wait for external fanin and does not join the S drain barrier.
+Published tasks execute only after their ordinary dependencies are satisfied.
+M uses its own launch-package Graph image view. Invalid identities, BUSY results
+and zero-progress pending slices terminate through the scheduler error protocol.
+
+Materialization progress contributes to the S/P stall budget. Normal completion
+requires both all submitted tasks and M publication-tail completion. The executor
+retains every participant through its final completion gate before teardown.

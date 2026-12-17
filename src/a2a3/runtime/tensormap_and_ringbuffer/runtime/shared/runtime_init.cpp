@@ -134,13 +134,26 @@ bool SchedulerState::RingSchedState::init_data_from_layout(void *sm_dev_base, in
 void SchedulerState::RingSchedState::reset_for_reuse(
     void *sm_dev_base, int32_t ring_id, std::atomic<int32_t> *orch_err
 ) {
-    ring = sm_layout::ring_header_addr(sm_dev_base, ring_id);
-    last_task_alive = 0;
-    advance_lock.store(0, std::memory_order_relaxed);
-    dep_pool.reset_for_reuse(orch_err);
+    auto *expected_ring = sm_layout::ring_header_addr(sm_dev_base, ring_id);
+    if (ring != expected_ring) {
+        ring = expected_ring;
+    }
+    if (last_task_alive != 0) {
+        last_task_alive = 0;
+    }
+    if (advance_lock.load(std::memory_order_relaxed) != 0) {
+        advance_lock.store(0, std::memory_order_relaxed);
+    }
+    if (!dep_pool.is_clean_for_reuse(orch_err)) {
+        dep_pool.reset_for_reuse(orch_err);
+    }
 #if SIMPLER_DFX
-    dep_pool_snapshot_tail.store(1, std::memory_order_relaxed);
-    dep_pool_snapshot_top.store(1, std::memory_order_relaxed);
+    if (dep_pool_snapshot_tail.load(std::memory_order_relaxed) != 1) {
+        dep_pool_snapshot_tail.store(1, std::memory_order_relaxed);
+    }
+    if (dep_pool_snapshot_top.load(std::memory_order_relaxed) != 1) {
+        dep_pool_snapshot_top.store(1, std::memory_order_relaxed);
+    }
 #endif
 }
 
@@ -487,36 +500,32 @@ static bool reset_orchestrator(
     orch->fanin_seen_current_epoch = next_epoch;
 
     auto *orch_err = sm_layout::orch_error_code_addr(sm_dev_base);
-    if constexpr (!Prepared) {
-        uint64_t heap_offset = 0;
-        for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-            void *ring_heap_base = reinterpret_cast<char *>(gm_heap) + heap_offset;
-            auto *task_descs_dev = sm_layout::ring_task_descriptors_addr(sm_dev_base, task_window_sizes, r);
-            auto *slot_states_dev = sm_layout::ring_slot_states_addr(sm_dev_base, task_window_sizes, r);
-            auto *cur_idx_dev = sm_layout::ring_current_task_index_addr(sm_dev_base, r);
-            auto *last_alive_dev = sm_layout::ring_last_task_alive_addr(sm_dev_base, r);
-
-            orch->rings[r].task_allocator.init(
-                task_descs_dev, static_cast<int32_t>(task_window_sizes[r]), cur_idx_dev, last_alive_dev, ring_heap_base,
-                heap_sizes[r], orch_err, slot_states_dev, 0, static_cast<uint8_t>(r)
-            );
-            heap_offset += heap_sizes[r];
-            orch->rings[r].fanin_pool.reset_for_reuse(orch_err);
+    uint64_t heap_offset = 0;
+    char *sm = static_cast<char *>(sm_dev_base);
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
+        void *ring_heap_base = reinterpret_cast<char *>(gm_heap) + heap_offset;
+        TaskDescriptor *task_descs_dev = nullptr;
+        ChipTaskSlotState *slot_states_dev = nullptr;
+        if constexpr (Prepared) {
+            task_descs_dev = reinterpret_cast<TaskDescriptor *>(sm + prepared->rings[r].descriptors);
+            slot_states_dev = reinterpret_cast<ChipTaskSlotState *>(sm + prepared->rings[r].slot_states);
+        } else {
+            task_descs_dev = sm_layout::ring_task_descriptors_addr(sm_dev_base, task_window_sizes, r);
+            slot_states_dev = sm_layout::ring_slot_states_addr(sm_dev_base, task_window_sizes, r);
         }
-    } else {
-        uint64_t heap_offset = 0;
-        char *sm = static_cast<char *>(sm_dev_base);
-        for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-            void *ring_heap_base = reinterpret_cast<char *>(gm_heap) + heap_offset;
-            auto *task_descs_dev = reinterpret_cast<TaskDescriptor *>(sm + prepared->rings[r].descriptors);
-            auto *slot_states_dev = reinterpret_cast<ChipTaskSlotState *>(sm + prepared->rings[r].slot_states);
-            auto *cur_idx_dev = sm_layout::ring_current_task_index_addr(sm_dev_base, r);
-            auto *last_alive_dev = sm_layout::ring_last_task_alive_addr(sm_dev_base, r);
+        auto *cur_idx_dev = sm_layout::ring_current_task_index_addr(sm_dev_base, r);
+        auto *last_alive_dev = sm_layout::ring_last_task_alive_addr(sm_dev_base, r);
+        if (!orch->rings[r].task_allocator.is_clean_for_reuse(
+                task_descs_dev, static_cast<int32_t>(task_window_sizes[r]), cur_idx_dev, last_alive_dev, ring_heap_base,
+                heap_sizes[r], orch_err, slot_states_dev, 0, static_cast<uint8_t>(r)
+            )) {
             orch->rings[r].task_allocator.init(
                 task_descs_dev, static_cast<int32_t>(task_window_sizes[r]), cur_idx_dev, last_alive_dev, ring_heap_base,
                 heap_sizes[r], orch_err, slot_states_dev, 0, static_cast<uint8_t>(r)
             );
-            heap_offset += heap_sizes[r];
+        }
+        heap_offset += heap_sizes[r];
+        if (!orch->rings[r].fanin_pool.is_clean_for_reuse(orch_err)) {
             orch->rings[r].fanin_pool.reset_for_reuse(orch_err);
         }
     }
@@ -615,7 +624,9 @@ RuntimeArenaLayout runtime_reserve_layout(
     }
     layout.offsets.orch = OrchestratorState::reserve_layout(arena, task_window_sizes_i32, dep_pool_capacities);
     layout.offsets.sched = SchedulerState::reserve_layout(arena, dep_pool_capacities);
+    [[maybe_unused]] const size_t bootstrap_offset = arena.reserve(sizeof(RuntimeArenaBootstrap), CHIP_ALIGN_SIZE);
     layout.offsets.off_runtime = arena.reserve(sizeof(RuntimeContext), CHIP_ALIGN_SIZE);
+    assert(bootstrap_offset + sizeof(RuntimeArenaBootstrap) == layout.offsets.off_runtime);
     layout.offsets.off_mailbox = arena.reserve(sizeof(AICoreCompletionMailbox), alignof(AICoreCompletionMailbox));
 
     layout.offsets.arena_size = arena.total_size();
@@ -666,6 +677,16 @@ RuntimeContext *runtime_init_data_from_layout(
     static_assert(std::is_trivially_destructible_v<AICoreCompletionMailbox>);
     ::new (arena.region_ptr(layout.offsets.off_mailbox)) AICoreCompletionMailbox{};
 
+    return rt;
+}
+
+RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
+    const auto &layout = bootstrap.layout;
+    RuntimeContext *rt = runtime_init_data_from_layout(
+        arena, layout, MODE_EXECUTE, sm, layout.prepared.sm_bytes, reinterpret_cast<void *>(bootstrap.gm_heap_addr),
+        layout.sizing.heap_sizes
+    );
+    if (rt != nullptr) rt->prebuilt_layout = layout;
     return rt;
 }
 

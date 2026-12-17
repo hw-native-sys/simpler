@@ -29,8 +29,7 @@
  * parity task_id % RING_SIZE keeps N and N+1 from colliding.
  */
 
-#ifndef PLATFORM_AICORE_PMU_COLLECTOR_AICORE_H_
-#define PLATFORM_AICORE_PMU_COLLECTOR_AICORE_H_
+#pragma once
 
 #include "aicore/aicore.h"
 #include "common/platform_config.h"
@@ -45,9 +44,8 @@ constexpr uint64_t PMU_AICORE_CTRL_ENABLE_BIT = 0x1ULL;
  * Fenced on both sides for the reason the a2a3 copy states: the toolchain's own
  * `metrics_prof_start` / `metrics_prof_stop`
  * (`__clang_cce_aicore_functions.h`, CANN 9.0.0 BiSheng) set and clear this
- * same bit 0 with a `pipe_barrier(PIPE_ALL)` either side, and its guard covers
- * `__NPU_ARCH__ == 3510` as well. Contract conformance, not evidence about
- * what the counters hold afterwards.
+ * same bit 0 on A5, with a `pipe_barrier(PIPE_ALL)` on each side.
+ * Contract conformance, not evidence about what the counters hold afterwards.
  */
 __aicore__ __attribute__((always_inline)) static inline void pmu_aicore_begin() {
     pipe_barrier(PIPE_ALL);
@@ -133,5 +131,3 @@ pmu_aicore_record_task(__gm__ PmuAicoreRing *ring, uint64_t reg_base, uint32_t t
     dcci(slot, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 }
-
-#endif  // PLATFORM_AICORE_PMU_COLLECTOR_AICORE_H_

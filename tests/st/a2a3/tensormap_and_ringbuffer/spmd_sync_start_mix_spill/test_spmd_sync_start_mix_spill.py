@@ -78,13 +78,10 @@ class TestSpmdSyncStartMixSpill(SceneTestCase):
         ],
     }
 
-    # Three AICPU threads provide two schedulers. The full-device cohorts span
-    # both ownership partitions, covering cross-scheduler pending-slot staging.
     CASES = [
         {
             "name": "Case1",
             "platforms": ["a2a3sim", "a2a3"],
-            "config": {"aicpu_thread_num": 3},
             "params": {},
         }
     ]

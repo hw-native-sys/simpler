@@ -37,6 +37,9 @@ on:
         default: '["ubuntu-24.04"]'
         type: string
     outputs:
+      checkout_sha:
+        description: "Merge commit from the original PR event for downstream test jobs."
+        value: ${{ jobs.detect.outputs.checkout_sha }}
       a2a3_changed:
         description: "Whether the diff can affect a2a3."
         value: ${{ jobs.detect.outputs.a2a3_changed }}
@@ -55,6 +58,21 @@ on:
       ut_affected:
         description: "Whether unit tests can be affected."
         value: ${{ jobs.detect.outputs.ut_affected }}
+      ut_arches:
+        description: "Architecture-specific CPU UT suites to run alongside shared tests (comma-separated)."
+        value: ${{ jobs.detect.outputs.ut_arches }}
+      ut_hardware_a2a3:
+        description: "Whether a change can affect A2/A3 hardware unit tests."
+        value: ${{ jobs.detect.outputs.ut_hardware_a2a3 }}
+      ut_hardware_a5:
+        description: "Whether a change can affect A5 hardware unit tests."
+        value: ${{ jobs.detect.outputs.ut_hardware_a5 }}
+      ut_sdk_a2a3:
+        description: "Whether a change can affect A2/A3 toolkit-only unit tests."
+        value: ${{ jobs.detect.outputs.ut_sdk_a2a3 }}
+      ut_sdk_a5:
+        description: "Whether a change can affect A5 toolkit-only unit tests."
+        value: ${{ jobs.detect.outputs.ut_sdk_a5 }}
       examples_only:
         description: "Whether every code change is under examples/."
         value: ${{ jobs.detect.outputs.examples_only }}
@@ -67,12 +85,18 @@ jobs:
     name: detect-changes
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     outputs:
+      checkout_sha: ${{ github.sha }}
       a2a3_changed: ${{ steps.check.outputs.a2a3_changed }}
       a5_changed: ${{ steps.check.outputs.a5_changed }}
       wse_changed: ${{ steps.check.outputs.wse_changed }}
       non_code_only: ${{ steps.check.outputs.non_code_only }}
       st_affected: ${{ steps.check.outputs.st_affected }}
       ut_affected: ${{ steps.check.outputs.ut_affected }}
+      ut_arches: ${{ steps.check.outputs.ut_arches }}
+      ut_hardware_a2a3: ${{ steps.check.outputs.ut_hardware_a2a3 }}
+      ut_hardware_a5: ${{ steps.check.outputs.ut_hardware_a5 }}
+      ut_sdk_a2a3: ${{ steps.check.outputs.ut_sdk_a2a3 }}
+      ut_sdk_a5: ${{ steps.check.outputs.ut_sdk_a5 }}
       examples_only: ${{ steps.check.outputs.examples_only }}
       tests_only: ${{ steps.check.outputs.tests_only }}
     steps:
@@ -93,12 +117,9 @@ jobs:
           HEAD_SHA: ${{ inputs.head_sha }}
         run: |
           HEAD_REV=$(git rev-parse HEAD)
-          if [ -n "$HEAD_SHA" ]; then
-            if git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              HEAD_REV="$HEAD_SHA"
-            else
-              echo "head_sha $HEAD_SHA is not present after checkout; using HEAD"
-            fi
+          if [ -n "$HEAD_SHA" ] && [ "$HEAD_REV" != "$HEAD_SHA" ]; then
+            echo "::error::Expected PR head $HEAD_SHA, checked out $HEAD_REV"
+            exit 1
           fi
 
           BASE_URL="https://github.com/${BASE_REPOSITORY}.git"
@@ -129,11 +150,12 @@ jobs:
           # `run:` is `bash -e`, so a failing git diff would abort the step
           # before the guard below and take every output with it. Let only the
           # exit status decide, and turn a failure into an empty list so the
-          # fail-open guard handles both cases identically.
+          # fail-open guard handles both cases identically. Get both paths of a
+          # rename because the source and destination can own different tests.
           if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             echo "No usable base commit: cannot attribute changes"
             FILES=""
-          elif ! FILES=$(git diff --name-only "${BASE}...${HEAD_REV}"); then
+          elif ! FILES=$(git diff --no-renames --name-only "${BASE}...${HEAD_REV}"); then
             echo "git diff failed (unresolved base/head SHA?); treating as unattributable"
             FILES=""
           fi
@@ -148,6 +170,11 @@ jobs:
             echo "wse_changed=true" >> "$GITHUB_OUTPUT"
             echo "st_affected=true" >> "$GITHUB_OUTPUT"
             echo "ut_affected=true" >> "$GITHUB_OUTPUT"
+            echo "ut_arches=a2a3,a5,wse" >> "$GITHUB_OUTPUT"
+            echo "ut_hardware_a2a3=true" >> "$GITHUB_OUTPUT"
+            echo "ut_hardware_a5=true" >> "$GITHUB_OUTPUT"
+            echo "ut_sdk_a2a3=true" >> "$GITHUB_OUTPUT"
+            echo "ut_sdk_a5=true" >> "$GITHUB_OUTPUT"
             echo "examples_only=false" >> "$GITHUB_OUTPUT"
             echo "tests_only=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -160,9 +187,12 @@ jobs:
           # Every gate below derives from this set. CI implementation workflows
           # are deliberately absent: a change to gates or job bodies must run
           # everything.
-          NON_CODE='^(docs/|\.docs/|\.claude/|mkdocs\.yml$|\.github/workflows/docs\.yml$|\.gitignore$|\.pre-commit-config\.yaml$)|\.md$'
-
-          CODE=$(echo "$FILES" | grep -vE "$NON_CODE" || true)
+          NON_CODE='^(docs/|[.]docs/|[.]claude/|mkdocs[.]yml$|[.]github/workflows/docs[.]yml$|[.]gitignore$|[.]pre-commit-config[.]yaml$)|[.]md$'
+          # Both onboard framework jobs and the A5 hardware UT run this script.
+          ONBOARD_PRECHECK='^[.]claude/skills/onboard-arch-precheck/check[.]sh$'
+          CODE=$(printf '%s\n' "$FILES" | awk -v skip="$NON_CODE" -v precheck="$ONBOARD_PRECHECK" '
+            $0 ~ precheck || $0 !~ skip
+          ')
           if [ -z "$CODE" ]; then
             echo "non_code_only=true" >> "$GITHUB_OUTPUT"
             echo "No file here can change what the code does; pre-commit + docs are the whole gate"
@@ -170,17 +200,11 @@ jobs:
             echo "non_code_only=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # This self-contained benchmark and its local tests run manually.
-          # Keep FILES intact for fail-open attribution, code classification and
-          # packaging gates; only automatic ST/UT impact excludes this subtree.
-          MANUAL_ONLY='^tests/fdwic/dsv41_scheduler/'
-          AUTO_TEST_FILES=$(echo "$FILES" | grep -vE "$MANUAL_ONLY" || true)
-
           # Architecture axis: skip a partition only when every changed file is
           # in the sibling partition or non-code.
-          WSE_ONLY='^(src/wse/|examples/wse/|tests/(st|ut/cpp)/wse/)'
-          A5_ONLY='^(src/a5/|examples/a5/|tests/(st|ut/cpp)/a5/)'
-          A2A3_REMAINING=$(echo "$AUTO_TEST_FILES" | grep -vE "$A5_ONLY|$WSE_ONLY" | grep -vE "$NON_CODE" || true)
+          WSE_ONLY='^(src/wse/|examples/wse/|simpler_setup/tools/wse/|tests/(st|ut/cpp|ut/py)/wse/)'
+          A5_ONLY='^(src/a5/|examples/a5/|tests/(st|support|ut/cpp|ut/py)/a5/|tests/st/a2a3/kernel_capture/native/capture_recovery_a5\.cpp$)'
+          A2A3_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A5_ONLY|$WSE_ONLY" || true)
           if [ -n "$A2A3_REMAINING" ]; then
             echo "a2a3_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting a2a3:"
@@ -190,8 +214,14 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping a2a3"
           fi
 
-          A2A3_ONLY='^(src/a2a3/|examples/a2a3/|tests/(st|ut/cpp)/a2a3/)'
-          A5_REMAINING=$(echo "$AUTO_TEST_FILES" | grep -vE "$A2A3_ONLY|$WSE_ONLY" | grep -vE "$NON_CODE" || true)
+          A2A3_ONLY='^(src/a2a3/|examples/a2a3/|tests/(st|ut/cpp|ut/py)/a2a3/)'
+          # Both onboard platforms run the native capture suite under tests/st/a2a3.
+          SHARED_CAPTURE='^tests/st/a2a3/kernel_capture/'
+          # A5 capacity scenes share the notification adapter and owner with A2A3.
+          SHARED_GATES='^tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/(notify[.]py|notify_gate[.]cpp|process[.]py)$'
+          A5_REMAINING=$(echo "$CODE" | awk -v sibling="$A2A3_ONLY|$WSE_ONLY" -v capture="$SHARED_CAPTURE" -v gates="$SHARED_GATES" '
+            NF && ($0 !~ sibling || $0 ~ gates || ($0 ~ capture && $0 !~ /\/capture_recovery_a2a3\.cpp$/))
+          ')
           if [ -n "$A5_REMAINING" ]; then
             echo "a5_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting a5:"
@@ -201,7 +231,7 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping a5"
           fi
 
-          WSE_REMAINING=$(echo "$AUTO_TEST_FILES" | grep -vE "$A2A3_ONLY|$A5_ONLY" | grep -vE "$NON_CODE" || true)
+          WSE_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK" || true)
           if [ -n "$WSE_REMAINING" ]; then
             echo "wse_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting wse:"
@@ -211,11 +241,12 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping wse"
           fi
 
-          # Test-category axis. Repo-local tools are not used by scene tests.
+          # Test-category axis. Scene jobs also consume the shared MPI setup inputs.
           ST_ONLY='^(tests/st/|examples/)'
           UT_ONLY='^(tests/ut/|tools/)'
+          SHARED_MPI='^tools/ci/(direct-mpi-requirements[.]txt|verify_direct_mpi[.]py)$'
 
-          ST_REMAINING=$(echo "$AUTO_TEST_FILES" | grep -vE "$UT_ONLY" | grep -vE "$NON_CODE" || true)
+          ST_REMAINING=$(echo "$CODE" | awk -v ut="$UT_ONLY" -v mpi="$SHARED_MPI" 'NF && ($0 !~ ut || $0 ~ mpi)')
           if [ -n "$ST_REMAINING" ]; then
             echo "st_affected=true" >> "$GITHUB_OUTPUT"
           else
@@ -223,19 +254,65 @@ jobs:
             echo "All changes are unit-test/tooling-only or non-code; skipping scene tests"
           fi
 
-          UT_REMAINING=$(echo "$AUTO_TEST_FILES" | grep -vE "$ST_ONLY" | grep -vE "$NON_CODE" || true)
-          if [ -n "$UT_REMAINING" ]; then
+          UT_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$ST_ONLY" || true)
+          # Scene sources also consumed by tests.ut.py.hardware.a5_ut_fixtures.
+          A5_FIXTURES='^examples/a5/tensormap_and_ringbuffer/(host_ddr_gather|host_ddr_map|vector_example)/'
+          A5_FIXTURES+='|^tests/st/(common/kernel_eager_state|a5/host_build_graph/vector_example)/'
+          A5_FIXTURES+='|^tests/st/a5/tensormap_and_ringbuffer/(predicated_dispatch/kernels/aic/kernel_write_gate|mx_fp_gemm/kernels/aic/kernel_fp_gemm)\.cpp$'
+          A5_FIXTURES+='|^tests/st/(automatic_reported_fatal|runtime_fatal_codes/kernels/aiv/kernel_async_completion_invalid)\.cpp$'
+          a5_fixture_changes=$(printf '%s\n' "$CODE" | grep -E "$A5_FIXTURES" || true)
+          if [ -n "$UT_REMAINING" ] || [ -n "$a5_fixture_changes" ]; then
             echo "ut_affected=true" >> "$GITHUB_OUTPUT"
           else
             echo "ut_affected=false" >> "$GITHUB_OUTPUT"
             echo "All changes are scene-test/example-only or non-code; skipping unit tests"
           fi
 
+          # Use only paths that can affect UT. A scene from another platform in
+          # the same PR must not select that platform's CPU suite or devices.
+          ut_arches=()
+          for arch in a2a3 a5 wse; do
+            case "$arch" in
+              a2a3) other_arch_paths="$A5_ONLY|$WSE_ONLY|$ONBOARD_PRECHECK" ;;
+              a5)   other_arch_paths="$A2A3_ONLY|$WSE_ONLY" ;;
+              wse)  other_arch_paths="$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK" ;;
+            esac
+            arch_ut=$(printf '%s\n' "$UT_REMAINING" | grep -vE "$other_arch_paths" || true)
+            if [ "$arch" = a5 ] && [ -n "$a5_fixture_changes" ]; then
+              arch_ut=$(printf '%s\n' "$arch_ut" "$a5_fixture_changes")
+            fi
+            if [ -n "$arch_ut" ]; then
+              ut_arches+=("$arch")
+            fi
+            if [ "$arch" = wse ]; then continue; fi
+
+            # Hardware and toolkit tests have exclusive directories enforced
+            # during collection/registration. Helpers and build inputs may be
+            # used by either suite, even within one architecture's UT tree.
+            printf '%s\n' "$arch_ut" | awk -v arch="$arch" -v precheck="$ONBOARD_PRECHECK" '
+              !NF { next }
+              $0 ~ precheck { hardware = 1; next }
+              /^(tests\/st|examples)\// { hardware = 1; next }
+              /^tests\/ut\/(py|cpp)\/(.*\/)?toolkit\// { sdk = 1; next }
+              /^tests\/ut\/(py|cpp)\/(.*\/)?hardware\// { hardware = 1; next }
+              /^tests\/ut\/(py|cpp)\/(.*\/)?nohardware\// { next }
+              /\/(conftest\.py|CMakeLists\.txt)$/ || /\.cmake$/ { hardware = sdk = 1; next }
+              /^tests\/ut\/(py|cpp)\/(.*\/)?(support|fixtures)\// { hardware = sdk = 1; next }
+              /^tests\/ut\/(py\/(.*\/)?test_[^\/]+\.py|cpp\/(common|a2a3|a5|wse)\/(.*\/)?test_[^\/]+\.cpp)$/ { next }
+              { hardware = sdk = 1 }
+              END {
+                print "ut_hardware_" arch "=" (hardware ? "true" : "false")
+                print "ut_sdk_" arch "=" (sdk ? "true" : "false")
+              }
+            ' >> "$GITHUB_OUTPUT"
+          done
+          (IFS=,; echo "ut_arches=${ut_arches[*]}") >> "$GITHUB_OUTPUT"
+
           # Corpus axis: product-build jobs read neither examples/ nor tests/
           # as a corpus, so a diff confined to either partition cannot reach
           # them and is covered by the scene-test job that reads the payload.
           EXAMPLES_ONLY='^examples/'
-          NON_EXAMPLE=$(echo "$FILES" | grep -vE "$EXAMPLES_ONLY" | grep -vE "$NON_CODE" || true)
+          NON_EXAMPLE=$(printf '%s\n' "$CODE" | grep -vE "$EXAMPLES_ONLY" || true)
           if [ -n "$NON_EXAMPLE" ]; then
             echo "examples_only=false" >> "$GITHUB_OUTPUT"
           else
@@ -244,7 +321,7 @@ jobs:
           fi
 
           TESTS_ONLY='^(tests/)'
-          NON_TEST=$(echo "$FILES" | grep -vE "$TESTS_ONLY" | grep -vE "$NON_CODE" || true)
+          NON_TEST=$(printf '%s\n' "$CODE" | grep -vE "$TESTS_ONLY" || true)
           if [ -n "$NON_TEST" ]; then
             echo "tests_only=false" >> "$GITHUB_OUTPUT"
           else

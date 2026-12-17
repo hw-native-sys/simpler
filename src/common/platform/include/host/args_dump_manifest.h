@@ -136,6 +136,8 @@ struct ManifestMeta {
     uint64_t truncated_args{0};
     std::optional<uint64_t> dropped_records{0};
     bool recorded_window{false};
+    uint64_t execution_sequence{0};
+    int32_t execution_status{0};
     // Ordinary runs only: completeness of record-loss accounting, not payloads.
     std::optional<bool> dropped_records_complete;
     // Empty means `null`: the level selected no payload, so no payload file
@@ -171,6 +173,10 @@ inline void write_manifest_prologue(std::ostream &json, const ManifestMeta &meta
     else json << "null";
     json << ",\n";
     if (meta.recorded_window) json << "  \"recorded_window\": true,\n";
+    if (meta.execution_sequence != 0) {
+        json << "  \"execution_sequence\": " << meta.execution_sequence << ",\n";
+        json << "  \"execution_status\": " << meta.execution_status << ",\n";
+    }
     if (meta.dropped_records_complete.has_value()) {
         json << "  \"dropped_records_complete\": " << (*meta.dropped_records_complete ? "true" : "false") << ",\n";
     }
@@ -197,8 +203,8 @@ inline void write_arg_json(std::ostream &json, const DumpedArg &dt) {
     std::string shape_str = dims_to_string(dt.shapes, dt.ndims);
     std::string strides_str = dims_to_string(dt.strides, dt.ndims);
 
-    json << "    {\"run_epoch\": " << dt.run_epoch << ", \"task_id\": \"0x" << std::hex << std::setfill('0')
-         << std::setw(16) << TaskId::to_uint64(dt.task_id) << std::dec << "\"";
+    json << "    {\"task_id\": \"0x" << std::hex << std::setfill('0') << std::setw(16) << TaskId::to_uint64(dt.task_id)
+         << std::dec << "\"";
     json << ", \"func_id\": [";
     for (int32_t f = 0; f < dt.func_count; f++) {
         if (f) json << ", ";

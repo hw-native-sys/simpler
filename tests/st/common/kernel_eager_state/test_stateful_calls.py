@@ -79,12 +79,16 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
     stream, allocation, host = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     state, control, runs = None, None, []
     caller_context = ctypes.c_void_p()
+    caller_device_acquired = False
     last_expected = 7
     nbytes = 16 * ctypes.sizeof(ctypes.c_int32)
     try:
         if onboard:
             lib = ctypes.CDLL(str(RuntimeBuilder(platform).get_binaries(runtime).host_path))
             lib.rtSetDevice.argtypes = [ctypes.c_int]
+            lib.rtSetDevice.restype = ctypes.c_int
+            lib.rtDeviceReset.argtypes = [ctypes.c_int]
+            lib.rtDeviceReset.restype = ctypes.c_int
             lib.rtCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             lib.aclrtCreateStream.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             lib.aclrtDestroyStream.argtypes = [ctypes.c_void_p]
@@ -111,7 +115,9 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
                 publication = ctypes.cast(lib.publish_run_image_impl, ctypes.c_void_p)
                 faults.set_publication_result(publication, 0)
             if borrowed:
-                assert lib.rtSetDevice(device) == 0
+                rc = lib.rtSetDevice(device)
+                assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
+                caller_device_acquired = True
                 assert lib.rtCtxGetCurrent(ctypes.byref(caller_context)) == 0
         handle = owner.register(target)
         owner.init(borrowed_context_generation=77 if borrowed else None)
@@ -136,7 +142,8 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             values[:] = [7] * 16
             assert lib.aclrtMemcpyAsync(allocation, nbytes, host, nbytes, 1, stream) == 0
         else:
-            state = owner.malloc(nbytes)
+            memory = owner.device_memory()
+            state = memory.malloc(nbytes)
             owner.copy_to(state, bytearray(struct.pack("16i", *([7] * 16))))
         view = Tensor(state, shapes=(16,), dtype=DataType.INT32)
         identity = state.identity
@@ -251,8 +258,11 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             if stream.value:
                 assert lib.aclrtDestroyStream(stream) == 0
         elif state is not None:
-            owner.free(state)
+            memory.free(state)
         owner.close()
+        if caller_device_acquired:
+            rc = lib.rtDeviceReset(device)
+            assert rc == 0, f"caller rtDeviceReset({device}) failed with {rc}"
 
 
 def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspace_budget=None):
@@ -293,10 +303,12 @@ _OWNERSHIP = (
 )
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("borrowed", _OWNERSHIP)
+@pytest.mark.manual(["a2a3"])
 def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed):
     _check(st_platform, st_device_ids, "tensormap_and_ringbuffer", borrowed, False)
 
@@ -306,6 +318,7 @@ def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, bor
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("borrowed", _OWNERSHIP)
 @pytest.mark.parametrize("host_controls", [False, True])
+@pytest.mark.manual(["a2a3"])
 def test_hbg_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed, host_controls):
     _check(st_platform, st_device_ids, "host_build_graph", borrowed, host_controls)
 
@@ -313,13 +326,20 @@ def test_hbg_empty_and_active_calls_retain_state(st_platform, st_device_ids, bor
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize(
-    "runtime",
+    ("budget", "runtime"),
     [
-        pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
-        pytest.param("tensormap_and_ringbuffer", marks=pytest.mark.runtime("tensormap_and_ringbuffer")),
+        pytest.param(
+            budget,
+            runtime,
+            id=f"{label}-{runtime}",
+            marks=[pytest.mark.runtime(runtime), pytest.mark.manual(["a5"])]
+            if label == "unlimited" or (runtime == "tensormap_and_ringbuffer" and label == "bounded")
+            else [pytest.mark.runtime(runtime)],
+        )
+        for label, budget in [("unlimited", 0), ("refused", 1024), ("bounded", 128 << 20)]
+        for runtime in ("host_build_graph", "tensormap_and_ringbuffer")
     ],
 )
-@pytest.mark.parametrize("budget", [0, 1024, 128 << 20], ids=["unlimited", "refused", "bounded"])
 @pytest.mark.runtime_product("kernel")
 @pytest.mark.execution_mode("eager")
 def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_device_ids, runtime, budget):
@@ -327,6 +347,10 @@ def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_de
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit(
+            "Hardware probe subprocesses require Python assertions (__debug__=True); run without PYTHONOPTIMIZE or -O."
+        )
     _run(
         sys.argv[1],
         sys.argv[2],

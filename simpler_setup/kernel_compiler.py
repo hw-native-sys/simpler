@@ -60,7 +60,7 @@ _ARTIFACT_LOGIC_MODULES = (
 _CPU_SIM_TARGET_FLAGS = {
     "a2a3sim": ("-DPTO_CPU_SIM_TARGET_A2A3",),
     "a5sim": ("-DPTO_CPU_SIM_TARGET_A5",),
-    "wsesim": ("-DPTO_CPU_SIM_TARGET_A5", "-DSIMPLER_CPU_SIM_TARGET_WSE"),
+    "wsesim": ("-DPTO_CPU_SIM_TARGET_LINX",),
 }
 
 
@@ -97,19 +97,6 @@ def _executable_cache_identity(executable: str) -> dict[str, object]:
         }
     except (OSError, subprocess.SubprocessError) as error:
         return {"name": os.path.basename(executable), "error": type(error).__name__}
-
-
-def _cmake_bool_env_enabled(name: str, default: bool = False) -> bool:
-    """Interpret a CMake-style boolean env var (ON/OFF/1/0/TRUE/FALSE/YES/NO)."""
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    normalized = value.strip().upper()
-    if normalized in {"1", "ON", "TRUE", "YES", "Y"}:
-        return True
-    if normalized in {"0", "OFF", "FALSE", "NO", "N"}:
-        return False
-    return default
 
 
 @cache
@@ -240,19 +227,36 @@ class KernelCompiler:
             return []
         return [f"-fsanitize={self._sanitizers}", "-fno-omit-frame-pointer", "-O1"]
 
+    def _capture_wse_tiles(self) -> bool:
+        return (
+            self.platform == "wsesim"
+            and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+            and os.environ.get("SIMPLER_WSE_CAPTURE_MEMORY") != "0"
+        )
+
+    def _tile_probe_include(self) -> Path:
+        return self.platform_dir / "sim" / "memory_trace" / "include"
+
     def _sim_incore_compile_flags(self, core_type: str) -> list[str]:
         """Return the complete compiler flags for one CPU-sim kernel."""
         try:
             target_flags = _CPU_SIM_TARGET_FLAGS[self.platform]
         except KeyError as error:
             raise ValueError(f"Unsupported CPU simulator platform: {self.platform}") from error
+        # ChipWorker loads the cancellation hook from the process-wide sim context.
+        link_flags = (
+            ["-Wl,-U,_pto_cpu_sim_cancel_requested"] if self.platform == "a2a3sim" and sys.platform == "darwin" else []
+        )
         return [
             *self.gxx15.get_compile_flags(core_type=core_type),
+            *link_flags,
             *target_flags,
+            *(["-include", "wse_tile_probe.h"] if self._capture_wse_tiles() else []),
             "-include",
             "pto/cpu/target_config.hpp",
             "-include",
             "cpu_sim_target.h",
+            *(["-include", "wse/linx_kernel_entry.h"] if self.platform == "wsesim" else []),
             *self._sanitizer_flags(self.gxx15),
         ]
 
@@ -270,6 +274,7 @@ class KernelCompiler:
             # must see this on their include path so orchestration cpp can
             # resolve e.g. "common/core_type.h" the same way it did before.
             str(self.project_root / "src" / "common" / "platform" / "include"),
+            str(self.project_root / "src" / "common"),
         ]
 
     def get_orchestration_include_dirs(self, runtime_name: str) -> list[str]:
@@ -321,20 +326,25 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
+        a2a3 and a5, including their simulators, also receive
+        ``src/<arch>/platform/include``.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
             str(Path(__file__).resolve().parent / "incore"),
             str(self.project_root / "src" / "common" / "platform" / "include"),
+            str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a5", "a5sim"):
-            include_dirs.append(str(self.project_root / "src" / "a5" / "runtime"))
+        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
+            arch = self.platform.removesuffix("sim")
+            include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
-        """Feature macros forwarded to incore compiles for the RDMA overlay."""
-        if self.platform == "a5" and _cmake_bool_env_enabled("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", default=False):
-            return ["-DPTO_RDMA_SUPPORTED", "-DPTO_RDMA_BACKEND_HNS_1825_SUPPORTED"]
+        """PTO-ISA RDMA capability and backend for each onboard architecture."""
+        if self.platform in ("a2a3", "a5"):
+            backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
+            return ["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"]
         return []
 
     @staticmethod
@@ -443,7 +453,7 @@ class KernelCompiler:
         )
 
     def _orchestration_toolchain(self, runtime_name: str) -> Union[GxxToolchain, Aarch64GxxToolchain]:
-        if runtime_name in ("host_build_graph", "percounter"):
+        if runtime_name == "host_build_graph":
             return self.host_gxx
         if runtime_name == "tensormap_and_ringbuffer":
             if self.platform.endswith("sim"):
@@ -497,19 +507,33 @@ class KernelCompiler:
         else:
             assert self.ccec is not None, "ccec toolchain is only available for hardware platforms"
             incore = self.ccec
-            flags = incore.get_compile_flags(core_type=core_type)
+            flags = [*incore.get_compile_flags(core_type=core_type), *self._incore_feature_defines()]
             linker = {
                 "identity": _executable_cache_identity(self.ccec.linker_path),
                 "flags": ["-e", "kernel_entry"],
             }
+        wse_headers = {}
+        if self.platform == "wsesim":
+            include = self.platform_dir / "include"
+            wse_headers["wse_entry"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse/linx_kernel_entry.h", "wse/pe_identity.h", "common/hardware_spec.h")
+            ]
+        if self._capture_wse_tiles():
+            include = self._tile_probe_include()
+            wse_headers["wse_tile_probe"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse_tile_probe.h", "pto/cpu/linx/memory.hpp")
+            ]
         return {
+            **wse_headers,
             "schema": _COMPILE_CACHE_SCHEMA,
             "logic": _artifact_logic_token(),
             "identity": _executable_cache_identity(incore.cxx_path),
             "core_type": core_type,
             "flags": flags,
             "linker": linker,
-            "pto_isa_commit": read_pto_isa_pin() if self.platform.endswith("sim") else None,
+            "pto_isa_commit": read_pto_isa_pin(),
         }
 
     def _run_subprocess(
@@ -1003,6 +1027,8 @@ class KernelCompiler:
 
         if pto_isa_root is None:
             pto_isa_root = ensure_pto_isa_root()
+        if self._capture_wse_tiles():
+            cmd.append(f"-I{compiler_visible_path(self._tile_probe_include())}")
         pto_include = os.path.join(pto_isa_root, "include")
         pto_pto_include = os.path.join(pto_isa_root, "include", "pto")
         cmd.extend([f"-I{compiler_visible_path(pto_include)}", f"-I{compiler_visible_path(pto_pto_include)}"])

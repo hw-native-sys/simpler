@@ -15,17 +15,14 @@
 #include <cstddef>
 #include "common/run_terminal_accumulator.h"
 
-/** The active result binding in the AICPU DSO. Native begin sets it once
- * before the gate releases callbacks. The atomic setter also serves standalone
- * producers and sim arming; readers never use the pair as retirement proof. */
-extern "C" void set_platform_run_result(uint64_t region_base, uint64_t run_epoch);
-extern "C" uint64_t get_platform_run_result_base();
-extern "C" uint64_t get_platform_run_result_epoch();
-
-// A nonzero base must name a cold-initialized NativeInvocationResultStorage,
-// not merely a standalone result prefix. The owner retains it through all use.
-// A zero base requests no private record; the epoch still identifies execution.
-// Raw legacy 0/0 is accepted, but a nonzero base requires a nonzero epoch.
-extern "C" int32_t aicpu_begin_native_invocation(int32_t callbacks, uint64_t region_base, uint64_t run_epoch);
+// The entry gate binds an optional NativeInvocationResultStorage for the
+// lifetime of all callbacks. Its peer cancellation word is host-owned.
+extern "C" int32_t aicpu_begin_native_invocation(int32_t callbacks, uint64_t region_base);
+extern "C" const uint32_t *aicpu_peer_cancel_flag();
 extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, const void *payload, size_t bytes);
-extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status);
+extern "C" void aicpu_wait_for_native_invocation_callbacks();
+// The runtime arms its own storage before work. Only the last successful
+// callback confirms the sample.
+extern "C" void aicpu_arm_success_flag(uint32_t *target);
+extern "C" int32_t
+aicpu_finish_native_invocation(int32_t callback_index, int32_t status, void (*finish_dfx)(int32_t) = nullptr);

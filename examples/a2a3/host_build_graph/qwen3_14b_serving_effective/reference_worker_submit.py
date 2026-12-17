@@ -38,8 +38,6 @@ from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 from weights import iter_kernel_weights, rope_tables
 
-from simpler_setup.torch_interop import torch_dtype_to_datatype
-
 LOGIT_RELATIVE_L2_MAX = 0.05
 COSINE_MIN = 0.999
 
@@ -113,8 +111,10 @@ def load_kv_reference(root, reference_digest):
 
 
 def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=None, layer_cache=None, host_staged=()):
+    memory = worker.device_memory(worker_id=0)
+
     def upload(name, tensor):
-        device = worker.alloc_child_tensor(0, tuple(tensor.shape), torch_dtype_to_datatype(tensor.dtype).value)
+        device = memory.malloc(tensor.nbytes)
         devices[name] = device
         staging = _host_buffer(worker, tensor)
         try:
@@ -133,7 +133,7 @@ def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=
         devices.update(shared_devices)
     kv_shape = (LAYERS * fixture.num_pages * HEADS * PAGE, HEAD_DIM)
     for name in ("k_cache", "v_cache"):
-        devices[name] = worker.alloc_child_tensor(0, kv_shape, torch_dtype_to_datatype(torch.bfloat16).value)
+        devices[name] = memory.malloc(math.prod(kv_shape) * torch.bfloat16.itemsize)
     for layer in range(LAYERS):
         if layer_cache is None:
             values = fixture.layer(layer)
@@ -163,7 +163,7 @@ def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=
     ):
         hosts[name] = _host_buffer(worker, torch.zeros(shape, dtype=dtype))
         if name not in host_staged:
-            devices[name] = worker.alloc_child_tensor(0, shape, torch_dtype_to_datatype(dtype).value)
+            devices[name] = memory.malloc(math.prod(shape) * dtype.itemsize)
             worker.copy_to(devices[name], hosts[name])
 
 
@@ -176,16 +176,10 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--kv-reference", type=Path)
-    parser.add_argument(
-        "--depth2-probe",
-        action="store_true",
-        help="record a requested depth=2 probe and run the safe serial depth=1 fallback",
-    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     _LAST_OUTPUT["path"] = args.output
     repo_root = Path(__file__).resolve().parents[4]
-    depth2_fallback = args.depth2_probe
     torch.set_num_threads(8)
     fixture = ReferenceFixture(args.fixture)
     if not 1 <= args.steps <= fixture.steps:
@@ -204,12 +198,7 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
     report = {
         "status": "running",
         "steps_requested": args.steps,
-        "launch_depth": 1,
-        "launch_depth_requested": 2 if args.depth2_probe else 1,
-        "depth2_policy": "safe_serial_fallback" if args.depth2_probe else "serial_default",
-        "depth2_conclusion": (
-            "safe_serial_fallback_host_sampled_token_feedback" if depth2_fallback else "not_requested"
-        ),
+        "feedback": "host_sampled_token_after_wait",
         "eos_policy": "fixed dispatch count; compare all frozen tokens",
         "logit_gate": {
             "relative_l2_max": LOGIT_RELATIVE_L2_MAX,
@@ -247,7 +236,6 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
         runtime="host_build_graph",
         device_ids=[args.device],
         num_sub_workers=0,
-        launch_depth=1,
     )
     devices, hosts = {}, {}
     failure = None

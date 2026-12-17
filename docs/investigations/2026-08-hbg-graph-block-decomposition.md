@@ -26,9 +26,11 @@ submissions and shrinking host orchestration time.
 ## What was tried
 
 Three forms of the same program, measured back to back on one machine
-(`SIMPLER_SKIP_DEVICE_RUN=1`, so the host path is measured without device
-execution behind it; `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` for the per-kind
-`host-orch phase=` breakdown; 3 rounds × 2 ranks per form):
+using a host-only timing path available at the measured commit. These runs
+used `SIMPLER_SKIP_DEVICE_RUN=1` and `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1`
+for three rounds on two ranks per form. The current
+[prepare-only procedure](../dfx/hbg-bind-phases.md#measure-onboard-bind-without-submitting-the-kernel)
+uses the native API.
 
 - **pair** — as merged: one 743-node Definition, 20 replays.
 - **split/l42** — the body's four top-level scopes become four Definitions

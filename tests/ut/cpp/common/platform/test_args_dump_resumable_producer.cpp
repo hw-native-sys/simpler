@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "support/test_task_id.h"
 #include "common/diagnostic_run_terminal.h"
 
@@ -47,13 +47,13 @@ protected:
             source[i] = i + 10;
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shared.get()));
-        set_platform_run_result(0, 123);
+        simpler::dfx::device_execution::current.recording_key = 123;
         dump_args_init(2, DumpArgsLevel::FULL);
     }
     void TearDown() override {
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_dump_args_enabled(false);
     }
     ArgsDumpInfo tensor(uint32_t elements = 8) {
@@ -173,6 +173,23 @@ TEST_F(ResumableDumpTest, PausedLaneDoesNotBlockAnotherProducer) {
     EXPECT_TRUE(dump_arg_abandon(&a));
 }
 
+TEST_F(ResumableDumpTest, SmallerRunRejectsWritesToRemovedLane) {
+    for (int lane = 0; lane < 2; ++lane) {
+        dump_args_flush(lane);
+        dump_args_close_run(lane);
+    }
+    simpler::dfx::device_execution::current.recording_key = 124;
+    dump_args_init(1, DumpArgsLevel::FULL);
+
+    EXPECT_EQ(dump_arg_record(1, tensor()), -1);
+    EXPECT_EQ(meta[1]->count, 0u);
+    EXPECT_EQ(states[1]->arena_write_offset, 0u);
+
+    ASSERT_EQ(dump_arg_record(0, tensor()), 0);
+    EXPECT_EQ(meta[0]->recording_key, 124u);
+    EXPECT_EQ(meta[0]->count, 1u);
+}
+
 TEST_F(ResumableDumpTest, ArenaPressureWaitsWithoutRefusalsOrOverwrite) {
     states[0]->arena_size = 32;
     ASSERT_EQ(dump_arg_record(0, tensor()), 0);
@@ -237,11 +254,11 @@ TEST_F(ResumableDumpTest, OpenAndAbandonedReservationsNeverPublishSettledTermina
     DumpArgReservation a;
     ASSERT_EQ(dump_arg_try_begin(0, tensor(), &a), DumpArgBeginResult::Ready);
     dump_args_close_run(0);
-    EXPECT_EQ(bank[0].run_epoch, 123u);
+    EXPECT_EQ(bank[0].recording_key, 123u);
     EXPECT_NE(bank[0].counts_unknown, 0u);
     EXPECT_TRUE(dump_arg_abandon(&a));
     dump_args_close_run(0);
-    EXPECT_EQ(bank[0].run_epoch, 123u);
+    EXPECT_EQ(bank[0].recording_key, 123u);
     EXPECT_NE(bank[0].counts_unknown, 0u);
     EXPECT_EQ(states[0]->run_dropped_record_count, 1u);
     set_platform_dump_args_run_terminal(0);

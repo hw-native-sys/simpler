@@ -169,12 +169,11 @@ def _first_join_evidence(spans, run_ids, *, allow_serial=False):
                 span.inv,
                 int(fields["dispatch_id"]),
                 int(fields["slot_id"]),
-                int(fields["run_epoch"]),
             )
         elif span.name == "chip.run.runner_run.device_boundaries":
             boundaries[span.pid, span.inv] = fields
         elif span.name == "chip.run.joined_launch":
-            joins.append((span.pid, fields))
+            joins.append((span.pid, span.inv, fields))
         elif span.name == "chip.run.runner_run.aicpu_launch":
             launches.add((span.pid, span.inv))
     if len(runs) != 2:
@@ -183,7 +182,7 @@ def _first_join_evidence(spans, run_ids, *, allow_serial=False):
     if first[0] != second[0]:
         raise AssertionError("requests ran on different chip children")
     joined = False
-    for pid, fields in joins:
+    for pid, inv, fields in joins:
         if (
             pid == first[0]
             and int(fields.get("p_disp", -1)) == first[2]
@@ -191,7 +190,7 @@ def _first_join_evidence(spans, run_ids, *, allow_serial=False):
             and int(fields.get("s_disp", -1)) == second[2]
             and int(fields.get("s_slot", -1)) == second[3]
         ):
-            if int(fields.get("p_epoch", -1)) != first[4] or int(fields.get("s_epoch", -1)) != second[4]:
+            if int(fields.get("p_inv", -1)) != first[1] or inv != second[1]:
                 return None
             if fields.get("observed") != "1" or fields.get("unfired") != "1" or fields.get("rc") != "0":
                 return None
@@ -272,7 +271,7 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
     from _task_interface import _set_host_log_directory  # noqa: PLC0415
 
     _set_host_log_directory(str(host_log_directory))
-    report = {"status": "running", "launch_depth": 2, "steps_requested": args.steps, "requests": [[], []]}
+    report = {"status": "running", "steps_requested": args.steps, "requests": [[], []]}
     worker = None
     error = None
     hosts = []
@@ -305,7 +304,6 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             runtime="host_build_graph",
             device_ids=[args.device],
             num_sub_workers=0,
-            launch_depth=2,
         )
         chip_handle = worker.register(chip)
         worker.init()

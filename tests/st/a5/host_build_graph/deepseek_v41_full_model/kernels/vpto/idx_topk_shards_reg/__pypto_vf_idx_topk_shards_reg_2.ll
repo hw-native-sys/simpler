@@ -1,0 +1,39 @@
+; ModuleID = 'ptoas.hivm.official.vector'
+source_filename = "ptoas.hivm.official.vector"
+
+declare <256 x i1> @llvm.hivm.pset.b32(i32)
+
+declare <64 x i32> @llvm.hivm.vdups.z.v64i32(i32, <256 x i1>, i32)
+
+declare void @llvm.hivm.vstsx1.v64i32(<64 x i32>, ptr addrspace(6), i32, i32, i32, <256 x i1>)
+
+define void @__pypto_vf_idx_topk_shards_reg_2(ptr addrspace(6) %0, i32 %1) #0 {
+  br label %3
+
+3:                                                ; preds = %aivscope.latch, %2
+  %4 = phi i64 [ %9, %aivscope.latch ], [ 0, %2 ]
+  %5 = icmp slt i64 %4, 1
+  br i1 %5, label %6, label %10
+
+6:                                                ; preds = %3
+  %7 = call <256 x i1> @llvm.hivm.pset.b32(i32 0)
+  %8 = call <64 x i32> @llvm.hivm.vdups.z.v64i32(i32 %1, <256 x i1> %7, i32 1)
+  call void @llvm.hivm.vstsx1.v64i32(<64 x i32> %8, ptr addrspace(6) %0, i32 256, i32 2, i32 0, <256 x i1> %7)
+  br label %aivscope.latch
+
+aivscope.latch:                                   ; preds = %6
+  %9 = add i64 %4, 1
+  br label %3, !llvm.loop !1
+
+10:                                               ; preds = %3
+  ret void
+}
+
+attributes #0 = { "target-cpu"="dav-c310-vec" "target-features"="+ATOMIC,+ArchV130,+AregRedefinable,+ArithmeticBf16,+AtomicForB8 ,+F8e4m3,+F8e5m2,+F8e8m0,+FFTSBlk,+Fp4e1m2x2,+Fp4e2m1x2,+LDExtRefine,+MOVX8,+SPR7bits,+SyncV,+dav-c310-vec" }
+
+!llvm.module.flags = !{!0}
+!hivm.annotations = !{}
+
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = distinct !{!1, !2}
+!2 = !{!"llvm.loop.aivector_scope"}

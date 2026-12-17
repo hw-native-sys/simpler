@@ -84,14 +84,19 @@ inline int validate_kernel_callable_image(const void *callable_image, size_t cal
     if (used > storage_size) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 
     for (int32_t i = 0; i < callable->child_count_; ++i) {
-        if (used > SIZE_MAX - (CALLABLE_ALIGN - 1)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        const size_t aligned = (used + CALLABLE_ALIGN - 1) & ~(static_cast<size_t>(CALLABLE_ALIGN) - 1);
         const size_t offset = callable->child_offsets_[i];
-        if (aligned < used || offset != aligned || offset > storage_size ||
+        if (offset % CALLABLE_CHILD_ALIGN != 0 || offset < used || offset > storage_size ||
             CoreCallable::binary_data_offset() > storage_size - offset) {
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
         const auto *child = reinterpret_cast<const CoreCallable *>(callable->storage_ + offset);
+        size_t aligned = 0;
+        if (!try_compute_aligned_child_offset(
+                header_size, used, CoreCallable::binary_data_offset(), child->binary_align_, &aligned
+            ) ||
+            offset != aligned) {
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
         if (child->sig_count_ < 0 || child->sig_count_ > CORE_MAX_TENSOR_ARGS) {
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }

@@ -42,15 +42,15 @@ inline void log_boundary_failure(const char *what_failed, const std::exception_p
 
 /**
  * Close one retained run's boundary: publish what this run produced on the
- * host, then snapshot its epoch.
+ * host, then snapshot its recording.
  *
  * `run_close` copies the collector's host-phase records — and, where a
- * runtime has one, its extension sections — into the epoch's own metadata. The
+ * runtime has one, its extension sections — into the recording's own metadata. The
  * collector holds exactly one copy of that state, so the publication has to
  * reach it first; a snapshot taken ahead of the publication carries whatever
  * the previous run left behind.
  *
- * A publication that throws, at any point, marks this epoch incomplete before
+ * A publication that throws, at any point, marks this recording incomplete before
  * the close reads it. That is what keeps an absent or half-written host state
  * from being sealed as a complete one: the artifact carries whatever did land
  * and settles at a partial verdict. The mark is set before anything is
@@ -60,10 +60,10 @@ inline void log_boundary_failure(const char *what_failed, const std::exception_p
  *
  * What survives which failure:
  *
- * - **publication fails, close succeeds** — the epoch is sealed
+ * - **publication fails, close succeeds** — the recording is sealed
  *   `metadata_complete: false` with a partial verdict, so the artifact itself
  *   carries the evidence, and the publication's exception is re-raised.
- * - **close fails** — the epoch may never be sealed at all, so *no* file need
+ * - **close fails** — the recording may never be sealed at all, so *no* file need
  *   carry a verdict for it, and the slot it holds is not returned. The
  *   evidence is then the collector's sticky fatal, which a flush and `close()`
  *   both read, plus the log lines above; the close's own exception propagates,
@@ -78,8 +78,8 @@ inline void log_boundary_failure(const char *what_failed, const std::exception_p
  */
 template <typename PublishHostState>
 void close_run_boundary(
-    ChipSwimlaneCollector &collector, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped,
-    PublishHostState &&publish_host_state
+    ChipSwimlaneCollector &collector, uint64_t recording_key, bool device_execution_complete,
+    bool device_producers_stopped, PublishHostState &&publish_host_state
 ) {
     std::exception_ptr publication_failure;
     try {
@@ -90,18 +90,18 @@ void close_run_boundary(
     if (publication_failure) {
         // State first, and it allocates nothing. Describing the failure comes
         // after, where throwing costs only the description.
-        collector.note_host_state_incomplete();
+        collector.note_host_state_incomplete(recording_key);
         log_boundary_failure("a run's host state did not fully publish", publication_failure);
     }
     try {
-        collector.run_close(run_epoch, device_execution_complete, device_producers_stopped);
+        collector.run_close(recording_key, device_execution_complete, device_producers_stopped);
     } catch (...) {
         std::exception_ptr close_failure;
         try {
             close_failure = std::current_exception();
         } catch (...) {}
         collector.note_boundary_close_failed();
-        log_boundary_failure("a run boundary could not close its epoch", close_failure);
+        log_boundary_failure("a run boundary could not close its recording", close_failure);
         if (publication_failure) {
             log_boundary_failure("the boundary that could not close had also failed to publish", publication_failure);
         }
@@ -129,10 +129,10 @@ void close_run_boundary(
  */
 template <typename Collector>
 void settle_failed_run_terminal_bank(
-    Collector &collector, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    Collector &collector, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (device_execution_complete || !device_producers_stopped) return;
-    collector.discard_run_terminal_bank(run_epoch);
+    collector.discard_run_terminal_bank(recording_key);
 }
 
 }  // namespace simpler::dfx::runs

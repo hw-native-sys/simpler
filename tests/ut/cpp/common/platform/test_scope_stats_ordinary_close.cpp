@@ -28,7 +28,7 @@
 #include <thread>
 #include <unistd.h>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "device_runner_base.h"
 #include "host/profiling_copy.h"
@@ -49,7 +49,7 @@ struct ProfilerBaseTestPeer {
 
 namespace {
 
-constexpr uint64_t kRunEpoch = 8200;
+constexpr uint64_t kRecordingKey = 8200;
 using simpler::dfx::scope_stats_runs::Capacities;
 using simpler::dfx::scope_stats_runs::CapacityMetadata;
 std::atomic<const volatile void *> refused_source{nullptr};
@@ -157,7 +157,7 @@ protected:
         values.heap[0] = 8192;
         values.tensormap = 47;
         capacities_.values = values;
-        collector.begin_run(kRunEpoch, &capacities_);
+        collector.begin_run(kRecordingKey, &capacities_);
         start_collector();
         ASSERT_TRUE(collector.collector_threads_started());
         shm_ = collector.get_scope_stats_shm_device_ptr();
@@ -166,7 +166,7 @@ protected:
         set_scope_stats_enabled(true);
         set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm_));
         set_platform_scope_stats_run_terminal(0);
-        set_platform_run_result(0, kRunEpoch);
+        simpler::dfx::device_execution::current.recording_key = kRecordingKey;
         scope_stats_aicpu_set_orch_thread_idx(0);
         scope_stats_aicpu_begin_run();
     }
@@ -176,7 +176,7 @@ protected:
         set_scope_stats_enabled(false);
         set_platform_scope_stats_base(0);
         set_platform_scope_stats_run_terminal(0);
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         runner_.collector().stop();
         runner_.collector().finalize(nullptr, close_free);
         fs::remove_all(root_);
@@ -203,17 +203,20 @@ protected:
     void expect_held() {
         ASSERT_NE(state_->current_buf_ptr, 0u);
         const auto *buffer = reinterpret_cast<const ScopeStatsBuffer *>(state_->current_buf_ptr);
-        ASSERT_EQ(buffer->run_epoch, kRunEpoch);
+        ASSERT_EQ(buffer->recording_key, kRecordingKey);
         ASSERT_EQ(buffer->count, 1u);
     }
 
-    void close(bool complete, bool stopped, uint64_t epoch = kRunEpoch) {
+    void close(bool complete, bool stopped, uint64_t epoch = kRecordingKey) {
         DfxRunConfig dfx;
-        dfx.output_prefix = root_.string();
+        dfx.output = simpler::dfx::RecordingOutput(root_);
+        recording_ = dfx.output.directory();
+        ASSERT_FALSE(recording_.empty());
         runner_.close_scope_stats_run_boundary(dfx, epoch, complete, stopped);
     }
 
-    fs::path artifact() const { return root_ / "scope_stats" / "scope_stats.jsonl"; }
+    fs::path recording_;
+    fs::path artifact() const { return recording_ / "scope_stats" / "scope_stats.jsonl"; }
 
     void expect_unknown(const std::string &jsonl, uint64_t received = 1) {
         EXPECT_NE(jsonl.find("\"counts_unknown\": true"), std::string::npos) << jsonl;
@@ -275,7 +278,7 @@ protected:
         ASSERT_NE(head, header->queue_tails[0]);
         const uint64_t old_buffer = header->queues[0][head % PLATFORM_SCOPE_STATS_READYQUEUE_SIZE].buffer_ptr;
         ASSERT_NE(old_buffer, 0u);
-        ASSERT_EQ(reinterpret_cast<const ScopeStatsBuffer *>(old_buffer)->run_epoch, kRunEpoch);
+        ASSERT_EQ(reinterpret_cast<const ScopeStatsBuffer *>(old_buffer)->recording_key, kRecordingKey);
         ASSERT_EQ(collector.total_collected(), 0u);
 
         GatedClose closing(gate_, [this] {
@@ -291,35 +294,34 @@ protected:
 
         CapacityMetadata next_capacities = capacities_;
         next_capacities.required = capacity_required;
-        collector.begin_run(kRunEpoch + 1, &next_capacities);
-        set_platform_run_result(0, kRunEpoch + 1);
+        collector.begin_run(kRecordingKey + 1, &next_capacities);
+        simpler::dfx::device_execution::current.recording_key = kRecordingKey + 1;
         scope_stats_aicpu_begin_run();
         // The actual producer's open scope supplies the same site's end in
         // the new epoch. The old queued begin cannot belong to that scope.
         scope_stats_end(0, 5, 7, 4096, 8192, 4, 6, 8);
         ASSERT_NE(state_->current_buf_ptr, 0u);
         const auto *held = reinterpret_cast<const ScopeStatsBuffer *>(state_->current_buf_ptr);
-        ASSERT_EQ(held->run_epoch, kRunEpoch + 1);
+        ASSERT_EQ(held->recording_key, kRecordingKey + 1);
         ASSERT_EQ(held->count, 1u);
         ASSERT_EQ(held->records[0].phase, SCOPE_STATS_PHASE_END);
         start_collector();
-        close(/*complete=*/true, /*stopped=*/false, kRunEpoch + 1);
+        close(/*complete=*/true, /*stopped=*/false, kRecordingKey + 1);
 
         EXPECT_EQ(header->queue_heads[0], header->queue_tails[0]);
         const auto records = collector.collected_records();
         EXPECT_EQ(records.size(), 1u) << "a previous epoch's publication entered the new collection";
-        EXPECT_EQ(collector.collected_for_run(kRunEpoch), 0u);
-        EXPECT_EQ(collector.collected_for_run(kRunEpoch + 1), 1u);
+        EXPECT_EQ(collector.collected_for_run(kRecordingKey), 0u);
+        EXPECT_EQ(collector.collected_for_run(kRecordingKey + 1), 1u);
         for (const auto &record : records) {
-            EXPECT_EQ(record.run_epoch, kRunEpoch + 1);
+            EXPECT_EQ(record.recording_key, kRecordingKey + 1);
             EXPECT_EQ(record.record.phase, SCOPE_STATS_PHASE_END);
         }
         const auto jsonl = read_file(artifact());
         EXPECT_NE(jsonl.find("\"site\": \"shared_site.cpp:11\""), std::string::npos) << jsonl;
         EXPECT_NE(jsonl.find("\"phase\": \"end\""), std::string::npos) << jsonl;
         EXPECT_EQ(jsonl.find("\"phase\": \"begin\""), std::string::npos) << jsonl;
-        EXPECT_EQ(jsonl.find("\"run_epoch\": 8200"), std::string::npos) << jsonl;
-        EXPECT_NE(jsonl.find("\"run_epoch\": 8201"), std::string::npos) << jsonl;
+        EXPECT_EQ(jsonl.find("recording_key"), std::string::npos) << jsonl;
         const auto status = collector.retained_run_stats_for_test();
         EXPECT_TRUE(status.has_error) << "the discarded foreign publication must report the existing host error";
         EXPECT_GT(status.host_failures, 0u);
@@ -384,7 +386,7 @@ TEST_F(ScopeStatsOrdinaryClose, UnknownCompletionExportsOnlyHostOwnedRecordsAndJ
     const auto jsonl = read_file(artifact());
     EXPECT_NE(jsonl.find("\"site\": \"published.cpp:11\""), std::string::npos) << jsonl;
     EXPECT_EQ(jsonl.find("held.cpp"), std::string::npos) << jsonl;
-    EXPECT_NE(jsonl.find("\"run_epoch\": 8200"), std::string::npos) << jsonl;
+    EXPECT_EQ(jsonl.find("recording_key"), std::string::npos) << jsonl;
     EXPECT_NE(jsonl.find("\"phase\": \"begin\""), std::string::npos) << jsonl;
     EXPECT_EQ(jsonl.find("\"phase\": \"end\""), std::string::npos) << jsonl;
     expect_unknown(jsonl);
@@ -438,7 +440,7 @@ TEST_F(ScopeStatsOrdinaryClose, UnknownCloseDoesNotReadAnUnpublishedHeldBuffer) 
 }
 
 TEST_F(ScopeStatsOrdinaryClose, UnknownCloseWithoutSavedCapacitiesMarksThemUnknown) {
-    runner_.collector().begin_run(kRunEpoch);
+    runner_.collector().begin_run(kRecordingKey);
     collect_published();
     close(/*complete=*/false, /*stopped=*/false);
     const auto jsonl = read_file(artifact());
@@ -457,12 +459,13 @@ TEST_F(ScopeStatsOrdinaryClose, UnknownCloseWithoutHostRecordsEmitsNoArtifact) {
     EXPECT_FALSE(fs::exists(artifact()));
 }
 
-TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseRemovesOnlyThePreviousArtifactAtTheSamePrefix) {
+TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseLeavesThePreviousRecordingIntact) {
     record("previous.cpp");
     close(/*complete=*/true, /*stopped=*/false);
     ASSERT_TRUE(fs::exists(artifact()));
     ASSERT_NE(read_file(artifact()).find("previous.cpp"), std::string::npos);
-    const auto sibling = artifact().parent_path() / "unrelated.txt";
+    const auto previous = artifact();
+    const auto sibling = previous.parent_path() / "unrelated.txt";
     {
         std::ofstream out(sibling);
         out << "preserve this sibling";
@@ -470,23 +473,24 @@ TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseRemovesOnlyThePreviousArtifactA
     }
 
     auto &collector = runner_.collector();
-    collector.begin_run(kRunEpoch + 1, &capacities_);
-    set_platform_run_result(0, kRunEpoch + 1);
+    collector.begin_run(kRecordingKey + 1, &capacities_);
+    simpler::dfx::device_execution::current.recording_key = kRecordingKey + 1;
     scope_stats_aicpu_begin_run();
     record("unpublished_next.cpp");
     ASSERT_EQ(collector.total_collected(), 0u);
-    close(/*complete=*/false, /*stopped=*/false, kRunEpoch + 1);
+    close(/*complete=*/false, /*stopped=*/false, kRecordingKey + 1);
 
     EXPECT_FALSE(collector.collector_threads_started());
-    EXPECT_FALSE(fs::exists(artifact())) << "the preceding run's artifact still appears to describe this run";
+    EXPECT_FALSE(fs::exists(artifact()));
+    EXPECT_NE(read_file(previous).find("previous.cpp"), std::string::npos);
     EXPECT_EQ(read_file(sibling), "preserve this sibling");
 }
 
 TEST_F(ScopeStatsOrdinaryClose, ProducerlessNormalRunPreservesMetadataOnlyArtifact) {
     CapacityMetadata producerless;
     producerless.required = false;
-    runner_.collector().begin_run(kRunEpoch + 1, &producerless);
-    close(/*complete=*/true, /*stopped=*/false, kRunEpoch + 1);
+    runner_.collector().begin_run(kRecordingKey + 1, &producerless);
+    close(/*complete=*/true, /*stopped=*/false, kRecordingKey + 1);
     const auto jsonl = read_file(artifact());
     EXPECT_NE(jsonl.find("\"total\": 0"), std::string::npos) << jsonl;
     EXPECT_NE(jsonl.find("\"fatal\": false"), std::string::npos) << jsonl;
@@ -498,12 +502,12 @@ TEST_F(ScopeStatsOrdinaryClose, NextCompletedRunClearsUnknownCollectionState) {
     collect_published();
     close(/*complete=*/false, /*stopped=*/false);
     expect_unknown(read_file(artifact()));
-    runner_.collector().begin_run(kRunEpoch + 1, &capacities_);
+    runner_.collector().begin_run(kRecordingKey + 1, &capacities_);
     start_collector();
-    set_platform_run_result(0, kRunEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kRecordingKey + 1;
     scope_stats_aicpu_begin_run();
     record("next.cpp");
-    close(/*complete=*/true, /*stopped=*/false, kRunEpoch + 1);
+    close(/*complete=*/true, /*stopped=*/false, kRecordingKey + 1);
     const auto jsonl = read_file(artifact());
     EXPECT_NE(jsonl.find("\"site\": \"next.cpp:11\""), std::string::npos) << jsonl;
     EXPECT_NE(jsonl.find("\"total\": 1"), std::string::npos) << jsonl;

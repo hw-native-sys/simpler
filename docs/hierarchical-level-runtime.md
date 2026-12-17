@@ -148,11 +148,11 @@ See [scheduler.md](scheduler.md) for the dispatch loop and coordination.
 The **execution layer**. `WorkerManager` holds two pools of `WorkerThread`
 endpoint-lane objects (next-level pool and sub pool). The Scheduler thread owns
 progress across those lanes; each local lane owns one shared-memory mailbox
-region and returns explicit progress/completion events. Compatibility endpoints
-encode one task in the base frame and wait for `TASK_DONE`. Direct A2/A3 onboard
-chip endpoints instead multiplex two task frames: the same Scheduler progress
-owner can poll the active native run while validating a staged successor, then
-activate that successor only after the predecessor's native finalization fence.
+region and returns explicit progress/completion events. Each direct chip mailbox has reusable request frames and separate
+run-state entries. When a chip supports staging, the scheduler can offer
+eligible FIFO successors before predecessor retirement. Early activation
+requires native preparation, full predecessor acceptance and ordered
+device execution. See [mailbox progress](worker-manager.md#32-staged-progress-path).
 
 - Next-level (chip) children run `_chip_process_loop`, which constructs a
   `ChipWorker` and dispatches each kernel through it.

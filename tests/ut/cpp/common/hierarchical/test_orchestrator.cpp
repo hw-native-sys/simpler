@@ -791,6 +791,30 @@ TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
     }
 }
 
+TEST_F(OrchestratorFixture, ReleasingOneRunDoesNotWaitForCompactionWhileAnotherIsOpen) {
+    orch.close_run_submission(run_id);
+    orch.wait_run(run_id);
+    const RunId next = orch.begin_run();
+    std::mutex scheduler_mutex;
+    orch.set_scheduler_loop_mutex(&scheduler_mutex);
+    std::unique_lock<std::mutex> held(scheduler_mutex);
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    auto release = std::async(std::launch::async, [&]() {
+        entered.set_value();
+        orch.release_run(run_id);
+    });
+    started.wait();
+    const auto state = release.wait_for(std::chrono::milliseconds(250));
+    held.unlock();
+    release.get();
+    EXPECT_EQ(state, std::future_status::ready);
+    orch.close_run_submission(next);
+    orch.wait_run(next);
+    orch.release_run(next);
+    orch.set_scheduler_loop_mutex(nullptr);
+}
+
 TEST_F(OrchestratorFixture, EmptyRunCompletesWhenSubmissionCloses) {
     EXPECT_FALSE(orch.run_done(run_id));
     orch.close_run_submission(run_id);
@@ -902,6 +926,37 @@ TEST_F(OrchestratorFixture, SequentialRunsHaveDistinctIdsAndErrorsDoNotLeak) {
     EXPECT_FALSE(orch.run_failed(second));
     EXPECT_NO_THROW(orch.wait_run(second));
     orch.release_run(second);
+}
+
+TEST_F(OrchestratorFixture, ParentCancelBeforeCloseRejectsNewWorkAndRetiresQueuedSlots) {
+    orch.submit_next_level(C(82), single_tensor_args(0x8200, TensorArgType::OUTPUT), cfg, 0);
+    orch.request_parent_cancel(run_id);
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(
+        orch.submit_next_level(C(83), single_tensor_args(0x8300, TensorArgType::OUTPUT), cfg, 0), std::runtime_error
+    );
+    orch.close_run_submission(run_id);
+    EXPECT_TRUE(orch.run_done(run_id));
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+    RunId next = orch.begin_run();
+    orch.request_parent_cancel(run_id);
+    orch.close_run_submission(next);
+    EXPECT_NO_THROW(orch.wait_run(next));
+    orch.release_run(next);
+}
+
+TEST_F(OrchestratorFixture, ParentCancelAfterCloseStillWaitsForDispatchedWork) {
+    auto result = orch.submit_next_level(C(82), single_tensor_args(0x8200, TensorArgType::OUTPUT), cfg, 0);
+    S(result.task_slot).state.store(TaskState::RUNNING);
+    orch.close_run_submission(run_id);
+    orch.request_parent_cancel(run_id);
+    EXPECT_FALSE(orch.run_done(run_id));
+    S(result.task_slot).state.store(TaskState::COMPLETED);
+    EXPECT_TRUE(orch.on_consumed(result.task_slot));
+    EXPECT_TRUE(orch.run_done(run_id));
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
 }
 
 TEST_F(OrchestratorFixture, FailedSubmissionCompletesWithoutEnteringDeviceWork) {
@@ -1106,6 +1161,93 @@ TEST_F(OrchestratorFixture, CancellationRetriesBeforeAnyPreparedFailureReleasesC
     EXPECT_EQ(S(producer.task_slot).state.load(std::memory_order_acquire), TaskState::CONSUMED);
     EXPECT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::CONSUMED);
     orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, ParentCancelRetriesInterruptedReleaseAfterGraphClose) {
+    auto producer = orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0);
+    auto consumer = orch.submit_next_level(C(78), single_tensor_args(0x7700, TensorArgType::INPUT), cfg, 0);
+    ASSERT_EQ(S(producer.task_slot).state.load(), TaskState::READY);
+    ASSERT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
+    orch.close_run_submission(run_id);
+    int snapshots = 0;
+    orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::FAILURE_FANIN_SNAPSHOT && ++snapshots == 2) throw std::bad_alloc();
+    });
+    EXPECT_THROW(orch.request_parent_cancel(run_id), std::bad_alloc);
+    EXPECT_FALSE(orch.run_done(run_id));
+    for (auto slot : {producer.task_slot, consumer.task_slot}) {
+        EXPECT_TRUE(S(slot).failure_propagation_pending.load());
+        EXPECT_EQ(S(slot).fanout_released.load(), 0);
+    }
+    orch.set_test_hook({});
+    orch.request_parent_cancel(run_id);
+    ASSERT_TRUE(orch.run_done(run_id));
+    try {
+        orch.wait_run(run_id);
+        FAIL() << "parent cancellation reported success";
+    } catch (const std::runtime_error &exc) {
+        EXPECT_STREQ(exc.what(), "parent dispatch failed (peer error 108)");
+    }
+    orch.request_parent_cancel(run_id);
+    for (auto slot : {producer.task_slot, consumer.task_slot}) {
+        EXPECT_EQ(S(slot).state.load(), TaskState::CONSUMED);
+        EXPECT_FALSE(S(slot).failure_propagation_pending.load());
+        EXPECT_EQ(S(slot).fanout_released.load(), S(slot).fanout_total + 1);
+    }
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, LostRouteFailsTaskAndRunWaitersWithoutPublishingPhysicalEnd) {
+    auto completion = std::make_shared<TaskCompletion>();
+    auto task =
+        orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0, {}, {}, completion);
+    orch.close_run_submission(run_id);
+    const auto queued = orch.begin_run();
+    orch.close_run_submission(queued);
+    orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost staging receipt")));
+    EXPECT_THROW((void)completion->wait(0.0), std::runtime_error);
+    EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
+    EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
+    EXPECT_THROW(orch.begin_run(), ParentCancelCleanupFailed);
+    EXPECT_NE(S(task.task_slot).state.load(), TaskState::CONSUMED);
+}
+
+TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingTheRun) {
+    auto producer = orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0);
+    auto consumer = orch.submit_next_level(C(78), single_tensor_args(0x7700, TensorArgType::INPUT), cfg, 0);
+    orch.close_run_submission(run_id);
+    const RunId queued = orch.begin_run();
+    orch.close_run_submission(queued);
+    orch.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::FAILURE_FANIN_SNAPSHOT) throw std::bad_alloc();
+    });
+    EXPECT_THROW(orch.request_parent_cancel(run_id), std::bad_alloc);
+    EXPECT_THROW(orch.request_parent_cancel(run_id), std::bad_alloc);
+    auto waiter = std::async(std::launch::async, [&] {
+        return orch.wait_run_for(run_id, 2.0);
+    });
+    orch.abandon_parent_cancel(run_id);
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    try {
+        (void)waiter.get();
+        FAIL() << "unsettled run returned from wait without an error";
+    } catch (const ParentCancelCleanupFailed &exc) {
+        EXPECT_NE(std::string(exc.what()).find("peer error 108"), std::string::npos);
+        EXPECT_NE(std::string(exc.what()).find("cleanup failed"), std::string::npos);
+    }
+    EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
+    EXPECT_THROW(orch.wait_run_accepted(run_id), ParentCancelCleanupFailed);
+    EXPECT_TRUE(orch.run_cancel_cleanup_failed(run_id));
+    EXPECT_TRUE(orch.run_cancel_cleanup_failed(queued));
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
+    EXPECT_THROW(orch.begin_run(), ParentCancelCleanupFailed);
+    for (auto slot : {producer.task_slot, consumer.task_slot}) {
+        EXPECT_NE(S(slot).state.load(), TaskState::CONSUMED);
+        EXPECT_EQ(S(slot).fanout_released.load(), 0);
+    }
 }
 
 TEST_F(OrchestratorFixture, FailedReverseEdgePublicationRollsBackTheProducerReference) {
@@ -1400,17 +1542,20 @@ TEST(SubmitFailure, ASlotWhoseSubmitThrewIsFullyReclaimedByCancellation) {
     args.add_tensor(t, TensorArgType::OUTPUT);
     CallableIdentity callable;
     callable.digest.fill(88);
-    EXPECT_THROW((void)orch.submit_next_level(callable, args, cfg, 0), std::bad_alloc);
+    auto completion = std::make_shared<TaskCompletion>();
+    EXPECT_THROW((void)orch.submit_next_level(callable, args, cfg, 0, {}, {}, completion), std::bad_alloc);
     ASSERT_TRUE(injected);
+    EXPECT_TRUE(completion->done());
+    EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
 
     orch.set_test_hook({});
     orch.scope_end();
-    orch.fail_run_submission(run, std::make_exception_ptr(std::runtime_error("graph construction failed")));
+    orch.close_run_submission(run);
 
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED)
         << "a slot charged a scope reference it never registered stalls the run fence";
     EXPECT_TRUE(orch.run_done(run));
-    EXPECT_THROW(orch.wait_run(run), std::runtime_error);
+    EXPECT_THROW(orch.wait_run(run), std::bad_alloc);
     orch.release_run(run);
     allocator.shutdown();
 }
@@ -1524,8 +1669,11 @@ TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingS
     output.strides[0] = 1;
     output.dtype = DataType::UINT8;
     args.add_tensor(output, TensorArgType::OUTPUT);
-    EXPECT_THROW((void)orch.submit_next_level(C(90), args, cfg, 0), std::bad_alloc);
+    auto completion = std::make_shared<TaskCompletion>();
+    EXPECT_THROW((void)orch.submit_next_level(C(90), args, cfg, 0, {}, {}, completion), std::bad_alloc);
     ASSERT_TRUE(injected);
+    EXPECT_TRUE(completion->done());
+    EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
     ASSERT_NE(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
     EXPECT_EQ(allocator.active_count(), 0) << "a task slot absent from its run kept the HeapRing slab live";
@@ -1797,4 +1945,21 @@ TEST_F(OrchestratorFixture, AnAlreadyEndedSuccessorRetiresWhenItsSlowPredecessor
     }
     orch.release_run(run_id);
     orch.release_run(second);
+}
+
+TEST(DirectedSubReadyQueues, EnumeratesOnlyPendingTargetsAcrossRuns) {
+    DirectedSubReadyQueues queues;
+    EXPECT_TRUE(queues.pending_worker_ids().empty());
+    queues.push_single(1, 5, 10);
+    queues.push_single(1, 6, 11);
+    queues.push_single(2, 5, 12);
+    EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1, 2}));
+    TaskSlot slot;
+    ASSERT_TRUE(queues.try_pop_single(1, 5, slot));
+    EXPECT_EQ(slot, 10);
+    queues.erase_run(5);
+    EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1}));
+    ASSERT_TRUE(queues.try_pop_single(1, 6, slot));
+    EXPECT_EQ(slot, 11);
+    EXPECT_TRUE(queues.pending_worker_ids().empty());
 }

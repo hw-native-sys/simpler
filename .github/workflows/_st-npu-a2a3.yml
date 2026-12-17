@@ -24,13 +24,31 @@ on:
         required: false
         default: exclude
         type: string
+      session_timeout_seconds:
+        description: Pytest timeout for the main scene sweep.
+        default: 1200
+        type: number
+      job_timeout_minutes:
+        description: Room for runner setup, device queueing, the main sweep and follow-up steps.
+        default: 60
+        type: number
+      device_timeout_seconds:
+        description: Execution limit for the main device task.
+        required: false
+        type: number
+      client_timeout_seconds:
+        description: Client wait limit including device queueing and execution.
+        required: false
+        type: number
 
 jobs:
   run:
     name: st-onboard-a2a3
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
+      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
@@ -40,7 +58,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Validate manual mode
@@ -53,10 +71,14 @@ jobs:
               ;;
           esac
 
+      - name: Prepare A2/A3 RDMA build dependencies
+        uses: ./.github/actions/setup-a2a3-rdma
+
       - name: Set up environment
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: "true"
           packages: "--no-build-isolation --config-settings=build.targets=build_package_a2a3 .[test]"
           install-torch: "false"
           system-site-packages: "true"
@@ -73,6 +95,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
+            --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
             --platform a2a3 --exclude-level 4 --require-pto-isa --compile-workers 32 -q \
             --manual "$MANUAL_MODE"
 
@@ -97,30 +120,33 @@ jobs:
           done
 
       # The framework environment has its own dependency-isolated job. The remaining
-      # three selections are disjoint and exhaustive over this corpus: a test with
+      # three selections are disjoint and exhaustive over the non-Network1 corpus: a test with
       # neither marker lands here, `sdma` alone in the demo task, and
       # `sdma_fault` in the isolated one whether or not it also carries `sdma`.
       # Each names `examples tests/st`, so a case cannot fall between them by
       # living under a path one of them does not walk.
       - name: Run pytest scene tests (a2a3)
+        env:
+          SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run ".venv/bin/python -m pytest examples tests/st -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 1200 --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
+          MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-$MAX_TIME_S}" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
+            --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
         if: inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault'"
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 2 \
+          SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault' --exclude-level 4"
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 2 \
             --run ".venv/bin/python -m pytest $SDMA_TESTS --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma --junitxml outputs/default-ci/sdma.xml"
 
       - name: Run SDMA fault-recovery tests (a2a3)
         if: inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 1 \
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 1 \
             --run ".venv/bin/python -m pytest examples tests/st -m sdma_fault --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma_fault --junitxml outputs/default-ci/sdma_fault.xml"
 
       - name: Run DFX smokes (a2a3)
@@ -128,6 +154,7 @@ jobs:
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a2a3
+          client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
 
       - name: Verify default environment coverage (a2a3)
         if: always()

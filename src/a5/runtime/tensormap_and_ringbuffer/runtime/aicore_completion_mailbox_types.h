@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "constants.h"
+#include "platform_comm/async/types.h"
 
 // Types shared across the AICore↔AICPU boundary.
 //
@@ -36,8 +37,9 @@ inline constexpr int32_t MAX_COMPLETIONS_PER_TASK = 64;
 #define COMPLETION_TYPE_COUNTER 0
 #define COMPLETION_TYPE_SDMA_EVENT_RECORD 1
 #define COMPLETION_TYPE_URMA_EVENT_HANDLE 2
-#define COMPLETION_TYPE_RDMA_EVENT_HANDLE 3
 #define COMPLETION_TYPE_CCU 4
+inline constexpr int32_t COMPLETION_TYPE_RDMA_QUEUE_TARGET =
+    static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_QUEUE_TARGET);
 
 // DeferredCompletionEntry / DeferredCompletionSlab back the per-task scratch
 // area that AICore writes into to record "this completion has to be observed
@@ -66,6 +68,22 @@ struct alignas(CHIP_ALIGN_SIZE) DeferredCompletionSlab {
 static_assert(
     sizeof(DeferredCompletionSlab) % CHIP_ALIGN_SIZE == 0,
     "DeferredCompletionSlab size must preserve array element cache-line boundaries"
+);
+
+static_assert(
+    COMPLETION_TYPE_COUNTER == static_cast<int32_t>(simpler::comm::async::CompletionType::COUNTER),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_SDMA_EVENT_RECORD == static_cast<int32_t>(simpler::comm::async::CompletionType::SDMA_EVENT_RECORD),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_URMA_EVENT_HANDLE == static_cast<int32_t>(simpler::comm::async::CompletionType::URMA_EVENT_HANDLE),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_CCU == static_cast<int32_t>(simpler::comm::async::CompletionType::CCU), "completion type drift"
 );
 
 #endif  // SRC_A5_RUNTIME_TENSORMAP_AND_RINGBUFFER_RUNTIME_AICORE_COMPLETION_MAILBOX_TYPES_H_

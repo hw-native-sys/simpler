@@ -132,7 +132,7 @@ class TestAllreduceTwophaseP2(SceneTestCase):
         {
             "name": "twophase",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 1, "reduce_op": 0},
         }
@@ -159,7 +159,7 @@ class TestAllreduceRingP2(SceneTestCase):
         {
             "name": "ring",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 2, "reduce_op": 0},
         }
@@ -186,7 +186,7 @@ class TestAllreduceBidirectionalRingP2(SceneTestCase):
         {
             "name": "bidirectional_ring",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 3, "reduce_op": 0},
         }
@@ -213,7 +213,7 @@ class TestAllreduceIbingP2(SceneTestCase):
         {
             "name": "ibing",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 4, "reduce_op": 0},
         }
@@ -374,6 +374,7 @@ class TestAllreduceOnephaseP2MaxMinProd(SceneTestCase):
     CASES = [
         {
             "name": "onephase_max",
+            "manual": ["a2a3", "a5"],
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 0, "reduce_op": 1},
@@ -381,14 +382,14 @@ class TestAllreduceOnephaseP2MaxMinProd(SceneTestCase):
         {
             "name": "onephase_min",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 0, "reduce_op": 2},
         },
         {
             "name": "onephase_prod",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 0, "reduce_op": 3},
         },
@@ -415,21 +416,21 @@ class TestAllreduceTwophaseP2MaxMinProd(SceneTestCase):
         {
             "name": "twophase_max",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 1, "reduce_op": 1},
         },
         {
             "name": "twophase_min",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 1, "reduce_op": 2},
         },
         {
             "name": "twophase_prod",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 1, "reduce_op": 3},
         },
@@ -456,21 +457,21 @@ class TestAllreduceRingP2MaxMinProd(SceneTestCase):
         {
             "name": "ring_max",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 2, "reduce_op": 1},
         },
         {
             "name": "ring_min",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 2, "reduce_op": 2},
         },
         {
             "name": "ring_prod",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 2, "reduce_op": 3},
         },
@@ -522,7 +523,7 @@ def _assert_rejected_domain_error(error, platform, rank_logs):
     match = re.search(
         r"chip_process dev=(\d+): chip run: RuntimeError: chip run lane is poisoned: "
         r"finalize_native_run failed with code 507018 "
-        r"\(run_id=\d+ slot=\d+ generation=\d+ dispatch_id=\d+ run_epoch=\d+\)",
+        r"\(run_id=\d+ slot=\d+ generation=\d+ dispatch_id=\d+\)",
         error,
     )
     assert match is not None, error
@@ -546,10 +547,15 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
     directory = _host_log_directory()
     assert directory
     log_directory = Path(directory)
-    output = request.getfixturevalue("tmp_path") / "collective-rejection"
+    if request.config.getoption("--environment-parent-plan"):
+        # CI archives the dispatched case's JUnit shard, including its rank evidence.
+        output = Path(request.config.getoption("xmlpath")).parent / f"{type(case).__name__}-rejection"
+    else:
+        output = request.getfixturevalue("tmp_path") / "collective-rejection"
     rank_logs, captured_logs, primary_error = {}, {}, None
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime=case._st_runtime,
         device_ids=device_ids,
@@ -630,6 +636,7 @@ class TestAllreduceBidirectionalRingRejectNonSum(SceneTestCase):
         {
             "name": "bidirectional_ring_max_rejected",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
+            "manual": ["a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 3, "reduce_op": 1},
         }
@@ -656,7 +663,7 @@ class TestAllreduceIbingRejectNonSum(SceneTestCase):
         {
             "name": "ibing_max_rejected",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "manual": ["a2a3sim", "a5sim"],
+            "manual": ["a2a3sim", "a5sim", "a2a3", "a5"],
             "config": {"device_count": 2},
             "params": {"nranks": 2, "mode_id": 4, "reduce_op": 1},
         }

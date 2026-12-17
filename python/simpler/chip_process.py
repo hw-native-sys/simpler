@@ -24,8 +24,10 @@ from pathlib import Path
 from time import monotonic
 
 _CONFIG_FIELDS = (
-    "aicpu_thread_num",
     "enable_chip_swimlane",
+    "enable_core_swimlane",
+    "core_swimlane_ring_size_mib",
+    "calendar_pgo_mode",
     "enable_dump_args",
     "enable_pmu",
     "enable_dep_gen",
@@ -83,7 +85,72 @@ def _spawn_file_actions(pass_fds: set[int], cleanup: contextlib.ExitStack) -> li
     return actions
 
 
-def launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, deadline) -> int:
+def launch_subworker(worker, index, snapshots, deadline: float) -> None:
+    """Start a CPU mailbox worker without inheriting active MPI threads."""
+    import cloudpickle  # noqa: PLC0415
+
+    entries = [entry for entry in snapshots if entry[4] == "LOCAL_PYTHON"]
+    tracker_fd = resource_tracker.getfd()
+    assert tracker_fd is not None
+    with tempfile.TemporaryFile() as bootstrap, contextlib.ExitStack() as cleanup:
+        cloudpickle.dump(
+            (
+                worker._sub_shms[index].name,
+                entries,
+                worker._shared_heap_files,
+                (worker._owner_instance_id, os.getpid()),
+                deadline,
+            ),
+            bootstrap,
+        )
+        bootstrap.seek(0)
+        bootstrap_fd = bootstrap.fileno()
+        heap_fds = {fd for _owner, _pid, fds in worker._shared_heap_files for fd in fds}
+        actions = _spawn_file_actions(heap_fds | {bootstrap_fd, tracker_fd}, cleanup)
+        command = [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "sys.path[:] = sys.argv[3:]\n"
+            "from simpler.chip_process import _subworker_main\n"
+            "_subworker_main(int(sys.argv[1]), int(sys.argv[2]))",
+            str(bootstrap_fd),
+            str(tracker_fd),
+            *(entry for entry in sys.path if isinstance(entry, str)),
+        ]
+        pid = os.posix_spawn(sys.executable, command, os.environ, file_actions=actions, setpgroup=0)
+        worker._sub_pids.append(pid)
+        worker._startup_group_leader_pids.add(pid)
+
+
+def _subworker_main(bootstrap_fd: int, tracker_fd: int) -> None:
+    import cloudpickle  # noqa: PLC0415
+
+    from .worker import _forked_child_main, _make_local_identity_tables, _sub_worker_loop  # noqa: PLC0415
+
+    resource_tracker._resource_tracker._fd = tracker_fd
+    with os.fdopen(bootstrap_fd, "rb") as bootstrap:
+        name, snapshots, heap_files, exec_parent, deadline = cloudpickle.load(bootstrap)
+    if os.getppid() != exec_parent[1] or monotonic() >= deadline:
+        raise RuntimeError("SubWorker bootstrap: parent exited or startup deadline exceeded")
+    mailbox = SharedMemory(name=name)
+    buf = mailbox.buf
+    assert buf is not None
+
+    def setup():
+        return _make_local_identity_tables(
+            snapshots, callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"), target_namespace="LOCAL_PYTHON"
+        )
+
+    _forked_child_main(
+        buf,
+        "sub worker",
+        setup,
+        lambda tables: _sub_worker_loop(buf, *tables, shared_heap_files=heap_files, exec_parent=exec_parent),
+    )
+
+
+def launch_chip(worker, index, device_id, snapshots, log_level, deadline) -> int:
     """Pass owned bootstrap data and heap fds; never create a second child reaper."""
     from .comm_endpoints import DEVICE_AICORE, DEVICE_AICPU  # noqa: PLC0415
     from .task_interface import _bind_host_log_session_directory  # noqa: PLC0415
@@ -108,9 +175,7 @@ def launch_chip(worker, index, device_id, snapshots, log_level, requested_depth,
         log_level=log_level,
         host_log_directory=_bind_host_log_session_directory(),
         chip_rank=index,
-        launch_depth=requested_depth if worker._automatic_admission_requested else worker._launch_depth,
         collect_across_runs=bool(worker._config.get("collect_across_runs", False)),
-        pipeline_depth_request=requested_depth,
         automatic_admission=worker._automatic_admission_requested,
         shared_heap_files=worker._shared_heap_files,
         parent_pid=os.getpid(),
@@ -204,11 +269,8 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             prewarm_config=_unpack_config(data["prewarm_config"]),
             enable_sdma=data["enable_sdma"],
             chip_rank=data["chip_rank"],
-            launch_depth=data["launch_depth"],
             collect_across_runs=data["collect_across_runs"],
-            pipeline_depth_request=data["pipeline_depth_request"],
             automatic_admission=data["automatic_admission"],
-            startup_deadline=data["deadline"],
             fork_inherited=False,
             expected_parent_pid=data["parent_pid"],
             shared_heap_files=data["shared_heap_files"],

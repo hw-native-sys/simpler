@@ -103,28 +103,6 @@ def _runtime_compiler_inputs(compiler) -> dict:
     return result
 
 
-def _normalize_overlay_env(name: str) -> Optional[str]:
-    """Return "ON"/"OFF" for a CMake-style bool env var, or None if unset/invalid."""
-    value = os.environ.get(name)
-    if value is None:
-        return None
-    normalized = value.strip().upper()
-    if normalized in {"1", "ON", "TRUE", "YES", "Y"}:
-        return "ON"
-    if normalized in {"0", "OFF", "FALSE", "NO", "N"}:
-        return "OFF"
-    return None
-
-
-def _a5_async_workspace_overlay_defines() -> dict[str, str]:
-    """Forward the optional RDMA provider selection, clearing stale cached ON values.
-
-    A5 SDMA and URMA providers are always compiled. Compilation creates no
-    resources; communication domains select their engines at allocation time.
-    """
-    return {"SIMPLER_ENABLE_PTO_RDMA_WORKSPACE": _normalize_overlay_env("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE") or "OFF"}
-
-
 def _abbrev_stamp(stamp: str) -> str:
     """Abbreviate each commit in a (possibly composite) cache stamp for logging.
 
@@ -297,10 +275,18 @@ class RuntimeBuilder:
         cfg = build_config[target]
         include_dirs = [str((config_dir / p).resolve()) for p in cfg["include_dirs"]]
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
-        if self._arch == "a5" and config_dir.name == "tensormap_and_ringbuffer":
+        tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
+        if tmr_uses_pto or (
+            self._arch == "a5"
+            and config_dir.name == "host_build_graph"
+            and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
+        ):
             from .pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
-            include_dirs.append(str(Path(ensure_pto_isa_root()) / "include"))
+            pto_root = Path(ensure_pto_isa_root())
+            include_dirs.append(str(pto_root / "include"))
+            if tmr_uses_pto:
+                include_dirs.append(str(pto_root / "pkg_inc"))
         return include_dirs, source_dirs
 
     def _requires_pto_isa_metadata_validation(self) -> bool:
@@ -327,7 +313,7 @@ class RuntimeBuilder:
         invalid, let ``read_pto_isa_pin`` raise so an embedding onboard build
         cannot silently proceed with unknown PTO-ISA headers.
         """
-        if not self._requires_pto_isa_metadata_validation() and self.platform not in {"a5sim", "wsesim"}:
+        if not self._requires_pto_isa_metadata_validation() and self.platform not in {"a2a3sim", "a5sim", "wsesim"}:
             return ""
         from .pto_isa import read_pto_isa_pin  # noqa: PLC0415
 
@@ -494,12 +480,6 @@ class RuntimeBuilder:
                 defines["SIMPLER_RUNTIME_NAME"] = name
                 if build_pto_isa_commit:
                     defines["SIMPLER_PTO_ISA_BUILD_COMMIT"] = build_pto_isa_commit
-                # Forward the full a5 backend selection — one explicit value per
-                # overlay — so a value left in the CMake cache by an earlier
-                # build cannot survive a reconfigure (see
-                # _a5_async_workspace_overlay_defines).
-                if self._arch == "a5" and self._variant == "onboard":
-                    defines.update(_a5_async_workspace_overlay_defines())
             cmake_defines = defines or None
             # compile() adds a {target}/ subdirectory inside build_dir
             cache_dir = self._CACHE_DIR / arch / variant / name

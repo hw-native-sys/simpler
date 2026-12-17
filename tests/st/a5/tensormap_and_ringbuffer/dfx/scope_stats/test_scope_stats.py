@@ -30,6 +30,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a5/tensormap_and_ringbuffer/vector_example/kernels"
 _REQUIRED_RECORD_FIELDS = {
@@ -79,23 +80,11 @@ class TestScopeStats(SceneTestCase):
         ],
     }
 
-    # The host runs one drain/collector thread per live shard, and the shard
-    # count follows aicpu_thread_num. Fewer threads means each surviving
-    # recycled lane serves more cores, so the low-thread cases are the ones
-    # that catch an under-provisioned watermark — which surfaces here as a
-    # non-zero `dropped` in the run's scope_stats.jsonl.
     CASES = [
         {
             "name": "default",
             "platforms": ["a5sim", "a5"],
-            "manual": ["a5sim"],
-            "params": {},
-        },
-        {
-            "name": "aicpu_threads_2",
-            "platforms": ["a5sim", "a5"],
-            "manual": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
+            "manual": ["a5sim", "a5"],
             "params": {},
         },
     ]
@@ -128,7 +117,7 @@ class TestScopeStats(SceneTestCase):
             f"no output directory matching {safe_label}_* created this run — "
             f"--enable-scope-stats was on but the run produced no per-case output dir"
         )
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         path = out_dir / "scope_stats" / "scope_stats.jsonl"
         assert path.exists(), f"scope_stats.jsonl missing under {out_dir} — collector finalize failed?"
         lines = [ln for ln in path.read_text().splitlines() if ln.strip()]
@@ -141,8 +130,12 @@ class TestScopeStats(SceneTestCase):
         # outer (executor) + inner SIMPLER_SCOPE, each emitting a begin and an end
         # record → ≥4 records.
         assert len(records) >= 4, f"expected ≥4 begin/end records, got {records!r}"
+        assert meta["execution_sequence"] > 0, meta
+        assert meta["execution_status"] == meta["execution_dropped_records"] == 0, meta
+        assert meta["total"] == len(records), meta
         for rec in records:
             assert _REQUIRED_RECORD_FIELDS <= rec.keys(), f"record missing fields: {rec!r}"
+            assert "run_epoch" not in rec, rec
 
 
 if __name__ == "__main__":

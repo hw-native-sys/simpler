@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -212,6 +213,8 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
 class PrebuiltRuntimeArenaCache {
 public:
     void invalidate() {
+        ++generation_;
+        initialized_ = false;
         valid_ = false;
         hash_ = 0;
         key_.clear();
@@ -223,6 +226,16 @@ public:
     }
 
     bool is_valid() const { return valid_; }
+    // Cache entry replacement can keep both the backing address and size.
+    uint64_t generation() const { return generation_; }
+    bool owns_image(const void *target, const void *source, size_t bytes) const {
+        return valid_ && target == runtime_arena_base_ && source == image_.data() && bytes == image_.size();
+    }
+    bool initialized() const { return valid_ && initialized_.load(std::memory_order_acquire); }
+    void mark_initialized() { initialized_.store(valid_, std::memory_order_release); }
+    // Failure observers may run after another preparation has been admitted.
+    // They may revoke readiness, but never inspect or certify the mutable cache.
+    void forget_initialization() { initialized_.store(false, std::memory_order_release); }
 
     bool lookup(
         uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
@@ -247,6 +260,8 @@ public:
         uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
         void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
     ) {
+        ++generation_;
+        initialized_ = false;
         valid_ = false;
         hash_ = hash;
         key_.assign(static_cast<const uint8_t *>(key_data), static_cast<const uint8_t *>(key_data) + key_size);
@@ -259,7 +274,9 @@ public:
     }
 
 private:
+    std::atomic<bool> initialized_{false};
     bool valid_{false};
+    uint64_t generation_{0};
     uint64_t hash_{0};
     std::vector<uint8_t> key_;
     void *gm_heap_base_{nullptr};

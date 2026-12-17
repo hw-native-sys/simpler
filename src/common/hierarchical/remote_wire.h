@@ -23,10 +23,9 @@
 
 namespace remote_l3 {
 
-// 4: `BufferDescriptor.nbytes` is the whole backing extent and a `Tensor` may carry a non-zero
-// `byte_offset`. Version 3 interprets those fields differently even though the wire layout is
-// identical, so the frame header rejects a peer that would decode the wrong semantics.
-static constexpr uint32_t PROTOCOL_VERSION = 4;
+// Tasks carry explicit domain identities for target-side context scalar binding.
+// CallConfig carries Core Swimlane ring size and Calendar PGO mode.
+static constexpr uint32_t PROTOCOL_VERSION = 7;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -34,6 +33,29 @@ static constexpr uint32_t MAX_ERROR_BYTES = 4096U;
 static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
+inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
+// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
+inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
+inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
+inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
+
+inline constexpr uint64_t host_inline_l3_args_flags(TensorArgType tag, TensorTransfer transfer) {
+    return HOST_INLINE_L3_ARGS | (static_cast<uint64_t>(transfer) << HOST_INLINE_TRANSFER_SHIFT) |
+           (static_cast<uint64_t>(tag) << HOST_INLINE_TAG_SHIFT);
+}
+
+struct HostStagingRange {
+    uintptr_t address{0};
+    size_t size{0};
+    bool reads{false};
+    bool writes{false};
+};
+
+// Validate the local views without reading them. The scheduler copies inputs once ready.
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false, bool allow_host_none = false
+);
+
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
 static constexpr uint32_t REMOTE_BUFFER_ACCESS_READ = 1U << 0;
@@ -48,7 +70,18 @@ enum class FrameType : uint32_t {
     COMPLETION = 5,
     HEALTH = 6,
     SHUTDOWN = 7,
+    CANCEL_TASK = 8,
+    PEER_CANCEL = 11,
+    TASK_STAGE = 12,
+    TASK_STAGE_ACK = 13,
+    TASK_LAUNCH = 14,
+    TASK_PREPARE = 15,
+    TASK_PROGRESS = 16,
+    TASK_ACTIVATE = 9,
+    TASK_CANCEL = 10,
 };
+
+enum class StageAck : uint8_t { VALIDATED = 1, PREPARED = 2, CANCELLED = 3, QUEUED = 4 };
 
 enum class ControlName : uint32_t {
     UNREGISTER_CALLABLE = 1,
@@ -68,7 +101,18 @@ enum class ControlName : uint32_t {
     RELEASE_DOMAIN = 15,
     COPY_TO_DOMAIN = 16,
     COPY_FROM_DOMAIN = 17,
+    UNMAP_DOMAIN = 31,
+    DEVICE_MEMORY_INFO = 32,
+    FLUSH_DIAGNOSTICS = 33,
+    ALLOC_L2_DEVICE_BUFFER = 34,
+    COMMITTED_DEVICE_MEMORY = 35,
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 36,
+    LEASE_L2_DEVICE_BUFFER = 37,
+    MPI_SUB_CONTROL = 38,
+    RETIRE_L3_DEVICE_EXPORT = 39,
 };
+
+constexpr int32_t DEVICE_LEASE_RETRY = 3;
 
 enum class ReadyState : uint32_t {
     NOT_READY = 0,
@@ -78,6 +122,7 @@ enum class ReadyState : uint32_t {
 enum class RemoteRegistryTarget : uint32_t {
     REMOTE_TASK_DISPATCHER = 1,
     INNER_L3_WORKER = 2,
+    REMOTE_CHIP_WORKER = 3,
 };
 
 // FrameHeader::flags bit: the caller addresses every member of the target's
@@ -86,6 +131,11 @@ enum class RemoteRegistryTarget : uint32_t {
 inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
 // Every defined flag bit; a frame carrying any other bit is rejected.
 inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
+inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
+inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
+inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
+inline constexpr uint64_t HELLO_FEATURE_TASK_STAGING = 1ULL << 3;
+inline constexpr unsigned HELLO_PIPELINE_DEPTH_SHIFT = 32;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -112,12 +162,12 @@ struct HelloPayload {
 
 struct RemoteTaskArgsWire {
     std::vector<Tensor> tensors;
-    // Host-side requests are checked before v4 encoding. Empty means legacy location defaults;
-    // this vector adds no bytes to the protocol, which cannot represent other requests.
+    // Sender-side requests checked against each tensor's wire representation.
     std::vector<TensorTransfer> transfers;
     std::vector<RemoteTensorSidecar> remote_desc;
     std::vector<uint64_t> scalars;
     std::vector<uint8_t> inline_payload;
+    std::vector<DomainContextBinding> domain_contexts;
 };
 
 struct TaskPayloadWire {
@@ -130,6 +180,7 @@ struct CompletionPayload {
     uint64_t sequence{0};
     int32_t error_code{0};
     std::string error_message;
+    std::vector<uint8_t> host_writeback{};
 };
 
 struct ControlPayload {
@@ -172,6 +223,7 @@ struct ReleaseImportRequest {
 };
 
 std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload);
+FrameHeader decode_frame_header(const uint8_t *data, size_t size);
 DecodedFrame decode_frame(const uint8_t *data, size_t size);
 DecodedFrame decode_frame(const std::vector<uint8_t> &data);
 
@@ -194,7 +246,10 @@ std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload);
 TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload);
-CompletionPayload decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence);
+CompletionPayload decode_completion(
+    const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0,
+    uint32_t *admissible_sets = nullptr
+);
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
 ControlPayload decode_control(const uint8_t *data, size_t size);

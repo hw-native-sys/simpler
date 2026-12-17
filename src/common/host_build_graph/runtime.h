@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,7 +46,6 @@
 #include "common/platform_config.h"
 #include "aicpu/platform_aicpu_affinity.h"  // MAX_GATE_THREADS (aicpu_allowed_cpus bound)
 #include "callable_limits.h"
-#include "core_async_capability.h"
 #include "core_input_cache_proof.h"
 #include "task_args.h"
 #include "aicore_teardown.h"
@@ -87,7 +87,7 @@
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. Shutdown (A2/A3): EXIT -> EXITED -> window-close -> GM release -> AICore returns
+ * 7. A2/A3 shutdown follows EXIT -> COND nonce -> close and readback -> GM release -> return
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.
@@ -101,35 +101,25 @@
  * between cores and optimize cache coherency operations.
  *
  * Field Access Patterns:
- * - aicpu_ready: unused on a2a3. On a5 it is the AICPU's resident hand-off
- *   publication: the AICPU writes SCHEDULER_RUNTIME_MODE_RESIDENT_READY once a
- *   worker's context is filled, and that worker's AICore polls its own copy for
- *   it. The host publishes the selected mode in
- *   DeviceRuntimeLaunchDesc::scheduler_bootstrap, not here
- * - aicore_done: Written by AICore, read by AICPU (final report; physical_core_id
- *   and core_type are published alongside it in the same write). AICPU clears
- *   this marker and aicpu_ready only after acknowledged retirement.
- * - task: Written by AICPU before window-open, read by AICore after window-open.
- *   On a5 the AICPU publishes it again at resident hand-off; the AICore's
- *   pre-READY context address comes from scheduler_bootstrap instead
+ * - aicpu_ready: the AICPU's per-worker start publication on WSE.
+ *   A5 calendar lanes wait for START on the shared SoC SRAM word.
+ * - aicore_done: AICore publishes this marker after physical_core_id and core_type.
+ *   AICPU clears it after acknowledged retirement.
+ *   A rejected A5 lane without a retirement owner withdraws its own marker.
+ * - task: Written by AICPU before window-open and read by AICore after window-open.
+ *   A5 obtains its calendar control address from scheduler_bootstrap.
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
  * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
- * - report_epoch: This run's identity, written by AICore *after* the payload and
- *   its store barrier, so it commits the report. A native program run carries a
- *   non-zero epoch in its launch arguments and the AICPU accepts only a report
- *   bearing exactly that value; kernel/persistent launches carry 0 and keep the
- *   `aicore_done != 0` predicate. 0 is never a valid native epoch, so it cannot
- *   be confused with never-written device memory
  */
 struct Handshake {
-    volatile uint32_t aicpu_ready;  // a2a3: unused. a5: AICPU resident hand-off publication (see above)
+    volatile uint32_t aicpu_ready;  // WSE per-worker start publication
     volatile uint32_t aicore_done;  // AICore ready signal: 0=not ready, core_id+1=ready
-    volatile uint64_t task;         // DispatchPayload*, or on a5 a SchedulerWorkerContext address
+    volatile uint64_t task;         // DispatchPayload* for dispatch-driven runtimes
     volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
-    volatile uint32_t physical_core_id;  // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;      // Commit marker for a native program run's report; 0 = unstamped
-    volatile uint64_t work_start_cycle;  // First business kernel on this core; zero when no kernel executed
-    volatile uint64_t work_end_cycle;    // Last business kernel on this core, after its output store barrier
+    volatile uint32_t physical_core_id;   // Physical core ID (reported by AICore with aicore_done)
+    volatile uint64_t work_start_cycle;   // First business kernel on this core; zero when no kernel executed
+    volatile uint64_t work_end_cycle;     // Last business kernel on this core, after its output store barrier
+    volatile uint32_t retired_lifecycle;  // Calendar EXIT generation echoed after quiescence
 } __attribute__((aligned(64)));
 
 // The AICore owns this line's writeback: it flushes the whole line with
@@ -141,16 +131,22 @@ static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 // The payload offsets are the device-side wire contract: AICore writes them and
 // the AICPU sweeps read them back, so a field that moved would mis-decode
-// silently. `report_epoch` occupies padding the struct already had, which is why
-// adding it moves nothing and leaves the whole report inside one cache line.
+// silently.
 static_assert(offsetof(Handshake, aicpu_ready) == 0);
 static_assert(offsetof(Handshake, aicore_done) == 4);
 static_assert(offsetof(Handshake, task) == 8);
 static_assert(offsetof(Handshake, core_type) == 16);
 static_assert(offsetof(Handshake, physical_core_id) == 20);
-static_assert(offsetof(Handshake, report_epoch) == 24);
-static_assert(offsetof(Handshake, work_start_cycle) == 32);
-static_assert(offsetof(Handshake, work_end_cycle) == 40);
+static_assert(offsetof(Handshake, work_start_cycle) == 24);
+static_assert(offsetof(Handshake, work_end_cycle) == 32);
+static_assert(offsetof(Handshake, retired_lifecycle) == 40);
+
+// Only the retirement owner can clear the Calendar ACK after releasing a worker.
+inline void aicore_invalidate_retired_report(Handshake *report) {
+    report->aicore_done = 0;
+    report->aicpu_ready = 0;
+    report->retired_lifecycle = 0;
+}
 
 // Read only after every core has retired. Missing endpoints invalidate the
 // whole window. A business-kernel window may explicitly exclude idle cores
@@ -167,83 +163,19 @@ aicore_reduce_work_window(const Handshake *reports, int count, AicoreWorkWindow 
 }
 
 /**
- * Whether `handshake` carries a report this run may act on.
+ * Host-authored scheduler bootstrap inputs. The device reads them after launch.
+ * A5 publishes the calendar mode and its shared control block. WSE publishes
+ * the resident mode and the base of its worker-context array.
  *
- * `expected_epoch` is the run's own identity, which the host supplies in
- * `KernelArgs::run_result_epoch` and the AICPU reads back through
- * `get_platform_run_result_epoch()`. A native program run passes a non-zero
- * value and is answered only by a report stamped with exactly that number, so a
- * marker left by an earlier run is rejected rather than mistaken for this one's.
- *
- * A kernel/persistent launch passes 0 and keeps the original predicate: its
- * producer writes no stamp, and its per-run reset is what makes `aicore_done`
- * meaningful. HBG invalidates retired reports before serial reuse, including
- * replays with an unchanged epoch. Accepting the epoch does not order the payload reads that
- * follow — the caller's existing `rmb()` does that.
- */
-inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
-    if (handshake->aicore_done == 0) return false;
-    return expected_epoch == 0 || handshake->report_epoch == expected_epoch;
-}
-
-/** Retire a report only after its core's final writeback and exit ACK.
- * The caller owns cache publication and excludes the next execution until it
- * completes. Payload and identity remain available for post-run diagnostics.
- */
-inline void aicore_invalidate_retired_report(Handshake *handshake) {
-    handshake->aicore_done = 0;
-    handshake->aicpu_ready = 0;
-}
-
-/**
- * Stage everything a native program run's report publishes before its commit
- * marker, including the reverse hand-off words the AICPU will answer with.
- *
- * `pending_mode` is the value that means "no reply yet" for the caller's
- * protocol. Clearing the reply here is what makes an accepted report also mean
- * "this is not last run's READY": these stores and the marker that commits them
- * differ only by the caller's barrier, so an AICPU that accepts this run's
- * epoch cannot have seen the predecessor's reply still standing.
- *
- * The barrier, the marker store and the write-back stay at the call site: they
- * are architecture intrinsics, and their order relative to this staging is the
- * protocol.
- */
-inline __aicore__ void aicore_stage_native_report(
-    __gm__ Handshake *handshake, uint32_t physical_core_id, CoreType core_type, uint32_t done, uint32_t pending_mode
-) {
-    handshake->aicpu_ready = pending_mode;
-    handshake->task = 0;
-    handshake->physical_core_id = physical_core_id;
-    handshake->core_type = core_type;
-    handshake->aicore_done = done;
-}
-
-/**
- * Host-authored scheduler bootstrap inputs, A5 host_build_graph only.
- *
- * Both words are written by the host alone and read by the AICPU and the AICore;
- * no device tier writes them. That is what separates them from `Handshake`, where
- * `aicpu_ready` doubles as the AICPU's RESIDENT_READY publication and `task` as
- * the address the AICPU republishes at hand-off.
- *
- * `runtime_mode` is 0 until a run publishes a choice: a zero is "no scheduler
- * selected", not a selection. A5 HBG accepts only resident modes.
- * `worker_context_base` is the device address of worker 0's
- * SchedulerWorkerContext, so worker i's context is
- * `worker_context_base + i * sizeof(SchedulerWorkerContext)`; it is 0 whenever
- * the mode is not resident.
- *
- * One 64-byte line of its own so a single AICore `scheduler_observe_cache_line`
- * covers exactly the words that follow it, and so no field another tier writes
- * can share the line. Declared on A2/A3 and read and written by no A2/A3 code —
- * unused reserved storage there.
+ * A2/A3 leaves the unused storage zero. The dedicated cache line lets AICore
+ * acquire these words without fetching fields another tier writes.
  */
 struct alignas(64) SchedulerBootstrapInputs {
-    volatile uint32_t runtime_mode;         // A5 HBG: SCHEDULER_RUNTIME_MODE_*; 0 = none published
-    volatile uint32_t reserved_;            // keeps worker_context_base 8-byte aligned
-    volatile uint64_t worker_context_base;  // device address of worker 0's SchedulerWorkerContext, 0 when unused
-    uint64_t context_ready_address;         // Optional A5 READY generation, sampled before reporting this launch.
+    volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
+    uint32_t calendar_worker_limits;        // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
+    volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
+    uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
+    uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
 };
 
 static_assert(sizeof(SchedulerBootstrapInputs) == 64);
@@ -281,11 +213,9 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     // Execution parameters for AICPU scheduling.
     //
-    // aicpu_thread_num is the total AICPU thread count launched on this run.
-    // host_build_graph builds the task graph on the host, so there is no
-    // on-device orchestrator: every thread is a scheduler that dispatches tasks
-    // to AICore. The highest-index thread additionally performs the one-time
-    // host-orch boot (attach SM, latch task count) before it starts dispatching.
+    // aicpu_thread_num counts active participants after the affinity gate.
+    // The architecture assigns their roles. On A2/A3 a recorded graph
+    // dedicates one participant to materialization.
     int aicpu_thread_num;
     uint64_t ccu_workspace_addr;
 
@@ -314,7 +244,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // memory header holds no task counter for the boot thread to read.
     int32_t host_total_tasks;
 
-    // Where this run's Graph Definition section is, and which kind of carrier
+    // Where this run's recorded Graph section is, and which kind of carrier
     // delivered it. The bytes themselves never travel here: on device they are
     // the tail of each AICPU thread's own launch argument package, which RTS
     // copies, and in simulation they are the run-owned host snapshot the runner
@@ -336,9 +266,13 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     uint32_t graph_section_source;
     // Per-invocation granularity travels in every descriptor publication.
     uint32_t chip_swimlane_level;
-    uint32_t pmu_event_type;   // PmuEventType; zero while PMU is disabled.
-    uint32_t dump_args_level;  // DumpArgsLevel; zero while argument dumping is disabled.
-    uint32_t graph_section_reserved[9];
+    uint32_t pmu_event_type;        // PmuEventType; zero while PMU is disabled.
+    uint32_t dump_args_level;       // DumpArgsLevel; zero while argument dumping is disabled.
+    uint32_t graph_section_offset;  // Packet-relative; zero for the simulated carrier.
+    LaunchImageSection image_section;
+    uint64_t calendar_start_gate_local;
+    uint64_t calendar_start_gate_config;
+    uint64_t calendar_start_gate_epoch;
 
     // Size of the shipped shared-memory image, argument pools included. Set by the
     // host before the image is copied; the AICPU cannot recompute it because the pool
@@ -407,6 +341,7 @@ private:
         // `CallableArtifacts` owns them for the callable's lifetime, so neither
         // the SO bytes nor the symbol names have a home in here.
         int32_t active_callable_id_;
+        uint64_t callable_content_hash_{0};
 
         // Host view of the active callable's registration-owned object-address
         // table, borrowed for as long as that callable stays registered, plus
@@ -414,7 +349,6 @@ private:
         // the first is a host pointer, and because the host lookup must not
         // reach for the device address `dev` carries.
         const uint64_t *callable_table_host_;
-        const CoreAsyncCapability *callable_async_capabilities_;
         uint64_t callable_entry_table_addr_;
 
         // Host-side tensor ledger for the run's H2D and D2H transfers.
@@ -434,7 +368,7 @@ private:
         // each core's own report.
         std::vector<CoreType> core_type_rule_;
 
-        // Sources for one synchronous publication. Definition and execution-image
+        // Sources for one synchronous publication. Graph and execution-image
         // staging belong to the exclusive slot; scheduler staging is owned here.
         // Destinations remain owned by their existing slot/bank or scheduler owner.
         struct MetadataRegion {
@@ -456,6 +390,7 @@ private:
             std::vector<HbgImageReference> image_references;
             std::vector<MetadataRegion> prerequisites;
             std::vector<std::shared_ptr<const void>> resources;
+            std::function<void(const struct HostApi &)> on_execution_complete;
         };
         RunImagePublication pending_publication_;
         std::shared_ptr<const RunImagePublication> prepared_publication_;
@@ -503,6 +438,9 @@ public:
     void retain_pending_resource(std::shared_ptr<const void> resource) {
         host_.pending_publication_.resources.push_back(std::move(resource));
     }
+    void on_pending_execution_complete(std::function<void(const struct HostApi &)> callback) {
+        host_.pending_publication_.on_execution_complete = std::move(callback);
+    }
     using RunImagePublication = HostOnlyState::RunImagePublication;
     void restore_pending_publication(RunImagePublication publication) {
         host_.pending_publication_ = std::move(publication);
@@ -546,6 +484,7 @@ public:
 
     int get_worker_count() const { return dev.worker_count; }
     void set_worker_count(int n) { dev.worker_count = n; }
+    bool has_recorded_graphs() const { return dev.graph_section_bytes != 0; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
@@ -553,14 +492,16 @@ public:
         return reinterpret_cast<const RuntimeSharedState *>(dev.shared_state_addr)->workers;
     }
 
-    // The two bootstrap words move together, so every A5 selection path goes
-    // through here: a resident base surviving a legacy selection would name an
-    // allocation that selection has already released, and a resident mode
-    // without its base would send each AICore to a null context.
-    void publish_scheduler_bootstrap(uint32_t mode, uint64_t worker_context_base, uint64_t context_ready_address = 0) {
+    // Publish or clear the mode and its backing allocation together.
+    void publish_scheduler_bootstrap(
+        uint32_t mode, uint64_t worker_context_base, uint64_t lifecycle_notify_address = 0,
+        uint64_t rejected_exit_address = 0
+    ) {
         dev.scheduler_bootstrap.runtime_mode = mode;
+        dev.scheduler_bootstrap.calendar_worker_limits = 0;
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;
-        dev.scheduler_bootstrap.context_ready_address = context_ready_address;
+        dev.scheduler_bootstrap.lifecycle_notify_address = lifecycle_notify_address;
+        dev.scheduler_bootstrap.rejected_exit_address = rejected_exit_address;
     }
     AicoreTeardownControl *get_teardown_gates() {
         return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->teardown_gates;
@@ -575,7 +516,7 @@ public:
     }
 
     /**
-     * Name this run's Graph Definition section.
+     * Name this run's recorded Graph section.
      *
      * Called once per bind, before publication, and with `base` zero for the
      * launch carrier: that section's address is each reading thread's own and is
@@ -620,8 +561,9 @@ public:
     // The callable this runtime is stamped with. The platform stores it once the
     // id is known to be registered, and reads it back on the prepare path to
     // resolve that callable again.
-    void set_active_callable_id(int32_t callable_id);
+    void set_active_callable_id(int32_t callable_id, uint64_t content_hash = 0);
     int32_t get_active_callable_id() const;
+    uint64_t callable_content_hash() const { return host_.callable_content_hash_; }
 
     /**
      * The active callable's CoreCallable object address for `func_id`, read
@@ -632,8 +574,6 @@ public:
      * the descriptor carries is never dereferenced here.
      */
     uint64_t get_function_bin_addr(int func_id) const;
-    CoreAsyncCapability get_function_async_capability(int func_id) const;
-    bool bind_callable_async_capabilities(const struct HostApi &api);
     const CoreInputCacheProof *get_function_input_cache_proof(int func_id) const;
     friend void bind_registered_input_cache_proofs(Runtime &runtime, const std::vector<CoreInputCacheProof> &proofs);
 
@@ -734,11 +674,11 @@ size_t runtime_device_extent_size(const Runtime &rt);
 // Bytes carried in a Kernel invocation launch package.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// HBG keeps orchestration arguments on the host and carries Graph Definitions
+// HBG keeps orchestration arguments on the host and carries recorded Graphs
 // in their own launch section; it has no TMR entry-argument route.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
-// How many bytes of Graph Definition section this run's descriptor names, or 0
+// How many bytes of recorded Graph section this run's descriptor names, or 0
 // when it names none. Read by the shared host launch path to check the length a
 // bind staged against the one the run publishes, so the two cannot disagree; a
 // runtime with no Graph concept answers 0.

@@ -19,6 +19,7 @@
 #include "async_kernel_api.h"
 #include "sdma_completion_registration.h"
 #include "sdma_submission_guard.h"
+#include "comm/async/backends/sdma/submit.h"
 #include "host_build_graph/completion_types.h"
 #include "common/platform_config.h"
 #include "host_build_graph/runtime_status.h"
@@ -36,6 +37,8 @@ inline constexpr uint32_t SDMA_SCRATCH_ALIGNMENT = pto::comm::sdma::UB_ALIGN_SIZ
 
 namespace pto2::detail {
 
+inline __aicore__ uint32_t sdma_cluster_channel_group() { return static_cast<uint32_t>(get_block_idx()); }
+
 namespace {
 
 class SdmaSubmissionScope {
@@ -45,7 +48,7 @@ public:
     SdmaSubmissionScope &operator=(const SdmaSubmissionScope &) = delete;
 
     inline __aicore__ bool acquire(AsyncCtx &ctx) {
-        guard_ = resident::sdma_submission_guard(ctx.resident, static_cast<uint32_t>(get_block_idx()));
+        guard_ = resident::sdma_submission_guard(ctx.resident, sdma_cluster_channel_group());
         if (guard_ == nullptr) return false;
         const uint64_t start = get_sys_cnt();
         constexpr uint64_t timeout = UINT64_C(5) * PLATFORM_PROF_SYS_CNT_FREQ;
@@ -144,27 +147,30 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
         return false;
     }
     if (source_bytes == 0) return true;
+    simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+    if (writer.error_code() != SIMPLER_ERROR_NONE) return false;
     pto2::detail::SdmaSubmissionScope submission;
     if (!submission.acquire(ctx)) return false;
+    // A5 SDMA TPUT copies through the MTE fallback and returns no record, so it
+    // must not be held back by resident-group condition capacity.
+    const auto request =
+        desc.op == SdmaOp::TPUT ?
+            simpler::comm::async::sdma::tput(
+                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
+                simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
+            ) :
+            simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
     pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession(desc.scratch, desc.workspace, session, desc.sync_id)) {
-        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        return false;
-    }
-
-    const uint32_t record_limit = session.cfg.sdma.queueNum;
-    pto2::resident::AsyncReservation reservation{};
-    reservation = pto2::resident::reserve_conditions(ctx.resident, record_limit);
-    if (reservation.serial == 0) return false;
-
-    pto::comm::AsyncEvent event;
-    if (desc.op == SdmaOp::TGET) {
-        event = pto::comm::TGET_ASYNC(desc.dst, desc.src, session);
+    const bool session_ok = pto::comm::BuildAsyncSession(
+        desc.scratch, desc.workspace, session, desc.sync_id, {pto::comm::sdma::kDefaultSdmaBlockBytes, 0, 1},
+        pto2::detail::sdma_cluster_channel_group()
+    );
+    bool registered = false;
+    if (session_ok) {
+        registered = !simpler::comm::async::submit_request(writer, request, session).failed();
     } else {
-        event = pto::comm::TPUT_ASYNC(desc.dst, desc.src, session);
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     }
-    const bool registered =
-        pto2::detail::register_pto_async_event(ctx, event, session, reservation, record_limit, desc.op);
     if (!submission.release(registered, desc.workspace)) {
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         return false;

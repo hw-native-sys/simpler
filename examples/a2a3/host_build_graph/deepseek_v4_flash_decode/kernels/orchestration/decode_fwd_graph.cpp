@@ -1264,7 +1264,7 @@ struct CommConfig : simpler::hbg::ConfigBase {
 
 // The CSA expert block reads the same context plus one more parameter: which routing arm the
 // recorded body takes. The branch is resolved once at record time and fixed in the
-// Definition, so the two arms are two Graphs rather than one Graph with a per-invocation
+// Graph, so the two arms are two Graphs rather than one Graph with a per-invocation
 // choice.
 struct CsaMoeConfig : simpler::hbg::ConfigBase {
     CommConfig comm;
@@ -1586,11 +1586,11 @@ void csa_moe_block(const GraphTaskArgs &args, const CsaMoeConfig &config) {
         params_t176.set_allow_early_resolve(true);
         TaskOutputTensors task_176_outs = rt_submit_task(mixed_176, params_t176);
         int64_t active_route_tiles_inline2579_inline11064 = ((active_tokens_inline2578_inline11042__phi_v4 + 7) / 8);
-        // A body is recorded once per Definition key, so a host-side branch on a
+        // A body is recorded once per Graph key, so a host-side branch on a
         // per-layer boundary scalar would bake the first recorded layer's arm into
         // every replay — layer 2 takes route_hash_1, layers 4..40 must take
         // route_sort. `route_by_hash` carries the predicate as a Graph config
-        // value, which rt_submit_graph folds into the key: two Definitions, each
+        // value, which rt_submit_graph folds into the key: two Graphs, each
         // layer replaying its own. (Eight in total for the pass, which is what the
         // recorder pool prewarms.)
         if (config.route_by_hash) {
@@ -7276,8 +7276,8 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     hash_moe_l0_block_args_l0.add_inout(hidden_inline709);
     // Static because the body reads all ten as values. nt_inline677__rv_v2 is the token
     // count: it is fixed for a run of this shape, and a workload whose token count moves
-    // between invocations loses Definition reuse for these keys permanently, since a
-    // published Definition is never replaced. Forwarding is not available for it -- the
+    // between invocations loses Graph reuse for these keys permanently, since a
+    // published Graph is never replaced. Forwarding is not available for it -- the
     // body computes with the number.
     // The distributed-MoE context, settled once for the run and read by every expert block.
     // nt is the last of these to be fixed -- the loop above accumulates it -- so this sits

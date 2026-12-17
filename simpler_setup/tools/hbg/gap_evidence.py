@@ -20,16 +20,16 @@ def latest_predecessor_returns(tasks, fanin_map):
     for row in tasks:
         if row.get("executed") is not True:
             continue
-        key = row["run_epoch"], row["task_id"]
+        key = row["execution_sequence"], row["task_id"]
         if key not in returns or returns[key]["end_time_us"] < row["end_time_us"]:
             returns[key] = row
 
     evidence = {}
-    for epoch, task in returns:
-        observed = [returns[epoch, pred] for pred in fanin_map.get(task, ()) if (epoch, pred) in returns]
+    for sequence, task in returns:
+        observed = [returns[sequence, pred] for pred in fanin_map.get(task, ()) if (sequence, pred) in returns]
         if observed:
             latest = max(observed, key=lambda row: row["end_time_us"])
-            evidence[epoch, task] = {
+            evidence[sequence, task] = {
                 "latest_observed_predecessor_kernel": {
                     "task_id": latest["task_id"],
                     "worker": latest["core_id"],
@@ -56,13 +56,13 @@ def build_mix_publications(profiles, tasks, streams):
             continue
         for row in profile["rows"]:
             if row["kind"] == "scalar_mix_notify_members" and row.get("task_id") is not None:
-                key = (profile["run_epoch"], proxies[worker], row["task_id"])
+                key = (profile["execution_sequence"], proxies[worker], row["task_id"])
                 publications[key].append((worker, row))
 
     members = defaultdict(list)
     for task in tasks:
         if task.get("group_kind") == 2:
-            members[task["run_epoch"], task["cluster_index"], task["task_id"]].append(task)
+            members[task["execution_sequence"], task["cluster_index"], task["task_id"]].append(task)
 
     evidence = {}
     for key, rows in members.items():
@@ -74,7 +74,7 @@ def build_mix_publications(profiles, tasks, streams):
         for row in rows:
             if not row["executed"] or row["start_time_us"] < publication["start_time_us"]:
                 continue
-            identity = (row["run_epoch"], row["core_id"], row["reg_task_id"])
+            identity = (row["execution_sequence"], row["core_id"], row["reg_task_id"])
             evidence[identity] = {
                 "mix_publication": {
                     "cluster": row["cluster_index"],

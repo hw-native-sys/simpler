@@ -81,6 +81,8 @@ CTRL_GLOBAL_DOMAIN_IMPORT = 20
 CTRL_GLOBAL_DOMAIN_RELEASE = 21
 CTRL_GLOBAL_DOMAIN_COPY_TO = 22
 CTRL_GLOBAL_DOMAIN_COPY_FROM = 23
+# Chip-child command 31 belongs to fixed memory window queries.
+CTRL_GLOBAL_DOMAIN_UNMAP = 32
 
 LOCAL_DOMAIN_MAGIC = b"SGD1"
 LOCAL_PREPARE_REQUEST = struct.Struct("<4sIQQIIIQ")
@@ -251,6 +253,12 @@ class GlobalDomainCommand:
         if self.attachments:
             raise ValueError(f"Global CommDomain has no attachment row for node worker {node_worker_id}")
         return ()
+
+
+# A leaf can participate in domains owned by both its L3 and the root L4.
+# The L4 relay uses the upper half of the leaf's native allocation ID space.
+NESTED_GLOBAL_DOMAIN_ID = 1 << 63
+NESTED_GLOBAL_DOMAIN_CONTEXT = struct.Struct("<QQQ")
 
 
 @dataclass(frozen=True)

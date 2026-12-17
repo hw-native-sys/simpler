@@ -10,16 +10,18 @@ and [worker-manager.md](worker-manager.md) for endpoint execution.
 
 ## 1. Queue topology
 
-The final queue layout separates directed NEXT_LEVEL work from freely
-scheduled SUB work:
+READY queues separate directed tasks from work that can run on any SUB worker:
 
 ```text
 NextLevelReadyQueues
 ├── group FIFO
 └── stable worker id -> single-task FIFO
 
+DirectedSubReadyQueues
+└── stable worker id -> single-task FIFO
+
 ReadyQueue
-└── shared SUB FIFO
+└── shared SUB FIFO (untargeted singles and groups)
 
 Scheduler
 └── completion FIFO
@@ -30,24 +32,26 @@ Scheduler
 ```text
 NEXT_LEVEL single -> next_level.single[target_worker_id]
 NEXT_LEVEL group  -> next_level.group
-SUB               -> ready_sub
+SUB with target   -> targeted_sub.single[target_worker_id]
+SUB without target -> ready_sub
 ```
 
 Both immediately-ready submissions and dependency-released consumers use
-this function. A directed task therefore cannot re-enter a shared
-NEXT_LEVEL queue after waiting in PENDING.
+this function. A directed task keeps its target even after waiting in PENDING.
 
-Each `ReadyQueue` is a mutex-protected non-blocking FIFO, partitioned by run:
-a task is enqueued under its own `run_id`, and the Scheduler pops only from the
-partition of the run that currently holds the FIFO head. That is what keeps two
-admitted runs from interleaving their device work while both are live.
+Each `ReadyQueue` is a mutex-protected non-blocking FIFO partitioned by
+`run_id`. Ordinary group, single and SUB dispatch share one active-head
+snapshot per pass. When a partition empties it is removed.
 
-An empty ready partition is removed, so a later task of that run re-enters
-partition insertion order. Whole-run ordering comes from the active-run
-snapshot, which is shared by group, single and SUB dispatch in one pass.
-For N: A -> B and N+1: C, C may stage while B is PENDING; it activates only
-after N becomes terminal. Successor staging uses a separate `prepare_only`
-path; see [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
+For staging, the scheduler scans consecutive leased successors in FIFO
+order. A `prepare_only` task can stage only after earlier tasks targeting
+its endpoint have been published. For example, if A depends on B and
+targets worker 0, a later run must wait to stage on worker 0 until A is
+dispatched. It may stage on another available worker. Early activation
+requires all preceding submissions to close and all their dispatches to
+reach acceptance without error. The scheduler offers the entire authorized
+prefix to the endpoints. Only natively prepared work can activate early.
+See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
 Root submission, run activation, stop requests, a worker publishing itself
 idle, and group-member completions that do not enqueue a terminal task
@@ -100,6 +104,7 @@ while (true) {
     reserved_workers = dispatch_next_level_group();
     dispatch_next_level_singles(reserved_workers);
     dispatch_sub_ready();
+    dispatch_targeted_sub_ready();
 
     if (stop_requested && all workers are idle) {
         drain final completions;
@@ -166,10 +171,14 @@ not release the reservation.
 
 ## 4. SUB dispatch
 
-SUB has no public worker-ID selection. All READY SUB tasks share one FIFO.
-For a single task the Scheduler chooses any idle SUB worker. For a group it
-chooses the required number of distinct idle SUB workers; if there are not
-enough, it returns the task to the queue and stops that drain pass.
+A single SUB task with a target Worker ID enters that worker's FIFO. The
+Scheduler skips busy targets without blocking other workers' queues. It never
+moves a directed task to another worker.
+
+Untargeted singles and SUB groups share a FIFO. The Scheduler checks this FIFO
+before the directed queues. It picks any idle SUB worker for a single or enough
+distinct idle workers for a group. If too few are idle, it requeues the task,
+ends the shared pass and proceeds to the directed queues.
 
 This is intentionally separate from NEXT_LEVEL placement. SUB free scheduling
 does not provide a compatibility path for omitted NEXT_LEVEL targets.
@@ -233,7 +242,8 @@ The scheduling invariants are:
 2. A NEXT_LEVEL single is present only in its target worker's FIFO.
 3. A NEXT_LEVEL group is present only in the group FIFO and launches only on
    its complete target set.
-4. SUB slots never carry target-worker metadata.
+4. A directed SUB single has exactly one target and uses only its FIFO.
+   Untargeted singles and SUB groups carry no targets and use the shared FIFO.
 5. Only the Scheduler calls `WorkerThread::dispatch`.
 6. Only one successful PENDING-to-READY transition enqueues a consumer.
 7. A group produces one aggregate DAG completion regardless of member count.

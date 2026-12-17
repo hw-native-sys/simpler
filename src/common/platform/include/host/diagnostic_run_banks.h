@@ -261,7 +261,7 @@ public:
         // the storage those banks name is safe to free is the one question
         // `release_backing` asks, and it is asked below.
         {
-            std::lock_guard<std::mutex> lk(quarantine_mu_);
+            std::scoped_lock lk(quarantine_mu_);
             for (auto &parked : quarantined_)
                 parked.release();
         }
@@ -401,7 +401,7 @@ public:
         // and there is nothing here that could tell the two apart.
         if (!reservation.held()) return false;
         {
-            std::lock_guard<std::mutex> lk(quarantine_mu_);
+            std::scoped_lock lk(quarantine_mu_);
             for (auto &parked : quarantined_) {
                 if (parked.held()) continue;
                 parked = std::move(reservation);
@@ -423,11 +423,11 @@ public:
      * proved stopped. False when this run has none parked, which is the
      * ordinary answer for a run whose close already settled its own bank.
      */
-    bool reclaim(uint64_t run_epoch) {
-        if (run_epoch == 0) return false;
-        std::lock_guard<std::mutex> lk(quarantine_mu_);
+    bool reclaim(uint64_t recording_key) {
+        if (recording_key == 0) return false;
+        std::scoped_lock lk(quarantine_mu_);
         for (auto &parked : quarantined_) {
-            if (!parked.held() || parked.run_epoch() != run_epoch) continue;
+            if (!parked.held() || parked.recording_key() != recording_key) continue;
             parked.release();
             return true;
         }
@@ -436,7 +436,7 @@ public:
 
     /** Banks held for a stop proof that never came. */
     size_t quarantined_banks() const {
-        std::lock_guard<std::mutex> lk(quarantine_mu_);
+        std::scoped_lock lk(quarantine_mu_);
         size_t held = 0;
         for (const auto &parked : quarantined_) {
             if (parked.held()) held++;
@@ -459,9 +459,9 @@ public:
      * to the reservation that produced it, rather than to whichever run happens
      * to be reading.
      */
-    Reservation reserve(uint64_t run_epoch) noexcept {
-        if (!opened() || run_epoch == 0) return {};
-        return credits_.reserve_terminal_bank(run_epoch);
+    Reservation reserve(uint64_t recording_key) noexcept {
+        if (!opened() || recording_key == 0) return {};
+        return credits_.reserve_terminal_bank(recording_key);
     }
 
     /**
@@ -513,7 +513,7 @@ public:
      * so the reuse that follows cannot overwrite figures nobody has read.
      */
     RunReconciliation settle(
-        Reservation &reservation, uint64_t run_epoch, uint64_t received, ProducerNote *notes_out = nullptr,
+        Reservation &reservation, uint64_t recording_key, uint64_t received, ProducerNote *notes_out = nullptr,
         int notes_capacity = 0, int *notes_filled = nullptr
     ) {
         RunReconciliation out;
@@ -524,7 +524,7 @@ public:
         if (notes_filled != nullptr) *notes_filled = 0;
 
         if (!opened()) return out;
-        if (run_epoch == 0 || reservation.run_epoch() != run_epoch) return out;
+        if (recording_key == 0 || reservation.recording_key() != recording_key) return out;
         if (!reservation.issued_by(&credits_, CreditKind::TerminalBank)) return out;
 
         const size_t bank = reservation.index();
@@ -540,9 +540,10 @@ public:
         // same mirror under the same identity, because after the release the
         // bank belongs to whichever run claims it next.
         const RunReconciliation reconciled =
-            reconcile_run(mirrored_bank(bank), stride_, expected_, run_epoch, received);
+            reconcile_run(mirrored_bank(bank), stride_, expected_, recording_key, received);
         if (notes_out != nullptr && notes_filled != nullptr) {
-            *notes_filled = collect_producer_notes(mirrored_bank(bank), stride_, run_epoch, notes_out, notes_capacity);
+            *notes_filled =
+                collect_producer_notes(mirrored_bank(bank), stride_, recording_key, notes_out, notes_capacity);
         }
         reservation.release();
         return reconciled;

@@ -39,6 +39,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 # Path is relative to this file's directory (the SceneTestCase build helper
 # resolves CALLABLE sources from there). dummy_task already ships the two
@@ -84,14 +85,11 @@ class TestDepGenChain(SceneTestCase):
     SENTINEL = 42.0
     INIT_VAL = -1.0
 
-    # One scheduler owns every core, keeping the capture shard topology fixed
-    # while the explicit-dependency count crosses overflow boundaries.
     CASES = [
         {
             "name": "n_64_no_chain",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": ["a2a3sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 64},
         },
         # Keep one representative boundary in the default Sim sweep; the
@@ -99,21 +97,18 @@ class TestDepGenChain(SceneTestCase):
         {
             "name": "n_65_single_overflow",
             "platforms": ["a2a3sim", "a2a3"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 65},
         },
         {
             "name": "n_200_single_overflow",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": ["a2a3sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 200},
         },
         {
             "name": "n_589_two_overflow",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": ["a2a3sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 589},
         },
     ]
@@ -163,7 +158,7 @@ class TestDepGenChain(SceneTestCase):
         assert matches, (
             f"no output dir for case {case_name!r} created this run — scene didn't run / capture regression?"
         )
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         deps_path = out_dir / "deps.json"
         # _post_validate is only invoked when dep_gen was effectively enabled;
         # absence of deps.json means the host runner declined to emit it (most

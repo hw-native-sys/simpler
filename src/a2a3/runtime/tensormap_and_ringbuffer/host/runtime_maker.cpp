@@ -47,6 +47,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../common/runtime_status.h"
@@ -60,6 +61,8 @@
 #include "common/platform_config.h"
 #include "common/strace.h"
 #include "common/unified_log.h"
+#include "runtime_status/kernel_validation_log.h"
+#include "tensormap_and_ringbuffer/cancelled_run_result.h"
 #include "host/platform_compile_info.h"
 #include "host/kernel_pipeline_contract.h"
 #include "worker/pipeline_contract.h"
@@ -114,7 +117,9 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
+extern "C" int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_CONCURRENT; }
+
+extern "C" int peer_cancel_supported_impl(void) { return 1; }
 
 /**
  * One run's native submission may be ordered behind another's on this platform.
@@ -124,25 +129,15 @@ extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
  * arena, orchestrates and dispatches until every task completes, retires the
  * cores, and destroys the runtime context, all across its own span.
  *
- * a2a3 submits every run on one persistent AICPU + AICore stream pair, and the
- * two streams carry different halves of the ordering:
+ * Only a predecessor with a whole-operator boundary can be joined. Its AICPU
+ * stream waits for its own AICore completion after the AICPU payload and
+ * before recording that boundary. The payload must launch before this wait
+ * so it can complete the handshake with the AICore workers.
  *
- *   - The successor's AICore work waits on an *event*: its stream takes
- *     `aclrtStreamWaitEvent` on the predecessor's whole-operator boundary, and
- *     records a proof event immediately behind that wait so the predecessor can
- *     retire its own boundary without awaiting this run's kernels.
- *   - The successor's AICPU op is ordered by the *queue*: a stream is a FIFO,
- *     and the predecessor's AICPU payload, its own-AICore-boundary wait, its
- *     whole-operator marker and its boundary record all sit ahead of it. So the
- *     arena reset cannot be dispatched until the predecessor's own AICore kernel
- *     has ended, which is what the single shared instance needs.
- *
- * That second half is sound only behind a boundary covering both of the
- * predecessor's kernels, and only such a boundary is offered: the own-AICore
- * wait is queued *after* the AICPU payload — the AICPU kernel spins in the
- * handshake until the AICore workers publish, so holding its launch behind its
- * own AICore kernel's end would deadlock the pair — and a predecessor that
- * published no whole-operator boundary is refused as a join target.
+ * The successor's AICPU stream (the caller stream when supplied) waits on
+ * that boundary and records proof of wait consumption. It then records the
+ * entry fork event that the successor's AICore stream waits on. Both kernels
+ * are ordered after the predecessor even when the caller streams differ.
  *
  * The bind cannot rewrite those regions beside a live run either:
  * `prepared_run_config_compatible_impl` below answers yes only on a
@@ -153,16 +148,8 @@ extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // The five device owners can hold two runs open on this runtime. Every
-    // producer stamps the run epoch its AICPU op was launched with onto the
-    // buffer it publishes, and settles that run's own accounting into the
-    // terminal bank its pipeline slot reserves, so the host tells the two
-    // apart by identity rather than by arrival order.
-    //
-    // The ordering above is what makes that sufficient here: a successor's
-    // AICPU op cannot begin before its predecessor's has returned, so the two
-    // runs' device producers never record at the same instant. Only their host
-    // collection overlaps.
+    // The device runs in stream order. The host may collect both recordings
+    // concurrently because each owns a separate terminal bank.
     return 1;
 }
 
@@ -295,8 +282,33 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
     if (api == nullptr || host_header == nullptr) return 0;
     size_t bytes = 0;
     const void *snapshot = api->run_result(&bytes);
-    if (snapshot == nullptr || bytes != SHARED_MEMORY_ERROR_TAIL_BYTES) return 0;
-    memcpy(reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET, snapshot, bytes);
+    using Cancelled = TmrCancelledRunResult<SHARED_MEMORY_ERROR_TAIL_BYTES>;
+    static_assert(std::is_trivially_copyable_v<KernelErrorDetail> && std::is_standard_layout_v<KernelErrorDetail>);
+    static_assert(
+        std::is_trivially_copyable_v<kernel_validation::Failure> &&
+        std::is_standard_layout_v<kernel_validation::Failure>
+    );
+    static_assert(std::is_trivially_copyable_v<KernelErrorCleanup> && std::is_standard_layout_v<KernelErrorCleanup>);
+    static_assert(std::is_trivially_copyable_v<Cancelled> && std::is_standard_layout_v<Cancelled>);
+    if (snapshot == nullptr || (bytes != SHARED_MEMORY_ERROR_TAIL_BYTES && bytes != sizeof(Cancelled))) return 0;
+    memcpy(
+        reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET, snapshot,
+        SHARED_MEMORY_ERROR_TAIL_BYTES
+    );
+    if (bytes == sizeof(Cancelled)) {
+        KernelErrorCleanup cleanup;
+        memcpy(
+            &cleanup, reinterpret_cast<const uint8_t *>(snapshot) + offsetof(Cancelled, retirement), sizeof(cleanup)
+        );
+        // The platform validated the whole snapshot before returning its payload.
+        LOG_ERROR(
+            "Run retirement: core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
+            "source=%u core=%d task=0x%llx",
+            cleanup.core_error, cleanup.async_error, cleanup.released_cores, cleanup.expected_cores,
+            cleanup.drained_conditions, cleanup.complete, cleanup.source, cleanup.core,
+            static_cast<unsigned long long>(cleanup.task_token)
+        );
+    }
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
     return runtime_status_from_error_codes(orch_error_code, sched_error_code);
@@ -542,7 +554,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
     const PipelineContract candidate = {
         PTO_PIPELINE_CONTRACT_ABI_VERSION,
         6,
-        2,
+        get_pipeline_contract()->pipeline_depth,
         {
             {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, sizeof(ChipStorageTaskArgs)},
             {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, sizes.total_heap},
@@ -738,6 +750,8 @@ static bool build_runtime_image(
     }
     runtime_wire_arena_pointers(*host_arena, layout, rt);
     rt->prebuilt_layout = layout;
+    auto *bootstrap = runtime_arena_bootstrap(host_arena->base(), layout.offsets.off_runtime);
+    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(ptrs.gm_heap), 1};
 
     *out_layout = layout;
     return true;
@@ -760,8 +774,8 @@ static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const R
     return scope_stats_capacities(layout.sizing, layout.offsets.orch.tensor_map.pool_size);
 }
 
-// The cache owns a host template, not proof that an earlier graph executed.
-// Every run snapshots its image before the backing can be reused or invalidated.
+// The platform owns initialization and backing-lifetime proofs. It may reuse
+// an initialized image or retain a snapshot for ordered publication.
 static int stage_runtime_image(const HostApi *api, void *target, const void *source, size_t bytes) {
     const HostMetadataRegion region{target, source, bytes};
     const int rc = api->stage_launch_metadata(&region, 1);
@@ -828,8 +842,8 @@ static void store_prebuilt_runtime_image(
     );
 }
 
-// The image is arg-independent. A run snapshots it for ordered launch; explicit
-// prewarm publishes immediately. Cache callbacks are best-effort, so the current
+// The image is arg-independent. The platform stages or initializes it for a run;
+// explicit prewarm publishes immediately. Cache callbacks are best-effort, so the current
 // bind receives fresh addresses and layout without requiring a cache round-trip.
 static int build_and_cache_prebuilt_arena(
     const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs *out_ptrs = nullptr,
@@ -1133,6 +1147,8 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
         int32_t orch_error_code = host_header.orch_error_code.load(std::memory_order_relaxed);
         int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
         LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status);
+        if (host_header.kernel_failure.code == orch_error_code || host_header.kernel_failure.code == sched_error_code)
+            log_kernel_validation(host_header.kernel_failure);
         // A scheduler no-progress timeout (code 100) carries a device-classified
         // sub-reason + locators so the failure line is self-diagnosing without a
         // device-log dive. The full stall snapshot stays in the device log / plog.

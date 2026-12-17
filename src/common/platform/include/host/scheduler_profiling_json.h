@@ -22,7 +22,6 @@
 #include <string>
 
 #include "common/scheduler_profiling.h"
-#include "host/collected_record.h"
 
 // A stream carries no runtime name of its own. The runtime is a property of the whole
 // capture -- one run compiles against one runtime -- so it is stated once, in the
@@ -30,7 +29,7 @@
 // where only one exists, and it would be absent below SCHED_PHASES anyway, where a
 // capture has no streams at all.
 inline void chip_swimlane_write_scheduler_ring_records(
-    std::ostream &out, const std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>>> &streams,
+    std::ostream &out, const std::vector<std::vector<ChipSwimlaneAicpuSchedPhaseRecord>> &streams,
     const std::vector<uint32_t> &dropped_records, bool counts_unknown, bool include_aicore
 ) {
     out << "{\n    \"streams\": [";
@@ -38,9 +37,8 @@ inline void chip_swimlane_write_scheduler_ring_records(
     for (size_t stream_index = 0; stream_index < streams.size(); ++stream_index) {
         using Participant = std::tuple<SchedPhaseParticipantKind, uint32_t, uint32_t>;
         std::set<Participant> participants;
-        std::map<Participant, std::vector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>>> groups;
-        for (const auto &collected : streams[stream_index]) {
-            const auto &record = collected.record;
+        std::map<Participant, std::vector<ChipSwimlaneAicpuSchedPhaseRecord>> groups;
+        for (const auto &record : streams[stream_index]) {
             participants.insert(
                 {record.participant_kind, record.participant_worker_id, record.participant_physical_core_id}
             );
@@ -50,7 +48,7 @@ inline void chip_swimlane_write_scheduler_ring_records(
                                                                                   record.participant_worker_id,
                     record.participant_kind == SchedPhaseParticipantKind::Aicpu ? UINT32_MAX :
                                                                                   record.participant_physical_core_id}]
-                .push_back(collected);
+                .push_back(record);
         }
         for (const auto &group : groups) {
             const auto &[kind, worker, physical] = group.first;
@@ -70,11 +68,10 @@ inline void chip_swimlane_write_scheduler_ring_records(
             else out << dropped << ", \"truncated\": " << (dropped == 0 ? "false" : "true");
             out << "}, \"records\": [";
             for (size_t record_index = 0; record_index < records.size(); ++record_index) {
-                const ChipSwimlaneAicpuSchedPhaseRecord &record = records[record_index].record;
+                const ChipSwimlaneAicpuSchedPhaseRecord &record = records[record_index];
                 if (record_index != 0) out << ",";
                 out << "\n        {\"start_cycles\": " << record.start_time << ", \"end_cycles\": " << record.end_time
-                    << ", \"run_epoch\": " << records[record_index].run_epoch << ", \"loop_iter\": " << record.loop_iter
-                    << ", \"kind\": \"" << sched_phase_kind_name(record.kind)
+                    << ", \"loop_iter\": " << record.loop_iter << ", \"kind\": \"" << sched_phase_kind_name(record.kind)
                     << "\", \"tasks_processed\": " << record.tasks_processed << ", \"task_id\": ";
                 if ((!aicpu && record.participant_has_task != 0) ||
                     (aicpu && sched_phase_carries_task_id(record.kind))) {
@@ -87,7 +84,7 @@ inline void chip_swimlane_write_scheduler_ring_records(
             if (!records.empty()) out << "\n      ";
             out << "], \"metrics\": [";
             for (size_t record_index = 0; record_index < records.size(); ++record_index) {
-                const ChipSwimlaneAicpuSchedPhaseRecord &record = records[record_index].record;
+                const ChipSwimlaneAicpuSchedPhaseRecord &record = records[record_index];
                 if (record_index != 0) out << ",";
                 out << "\n        {\"record_index\": " << record_index;
                 if (aicpu && sched_phase_carries_pop_counters(record.kind)) {
@@ -110,7 +107,7 @@ inline void chip_swimlane_write_scheduler_ring_records(
 
 /** The eager snapshot owns AICore phases; ordinary AICPU phases remain independent. */
 inline void chip_swimlane_write_scheduler_records(
-    std::ostream &out, const std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>>> &streams,
+    std::ostream &out, const std::vector<std::vector<ChipSwimlaneAicpuSchedPhaseRecord>> &streams,
     const std::vector<uint32_t> &dropped_records, bool counts_unknown = false, const std::string *snapshot = nullptr
 ) {
     if (snapshot == nullptr) {

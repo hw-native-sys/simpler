@@ -35,9 +35,10 @@ For the `Worker` API underneath the framework, see
 
 ## Asynchronous completion and cross-card transfer
 
-Each of these registers an async event and lets the consumer wait on deferred
-completion rather than on task end. Both are **onboard-only**;
-`sdma_async_completion_demo` needs two dies.
+`prefetch_async_demo` submits one AIV task that waits for the prefetch event
+before reading the data. The cross-card SDMA and RDMA examples register transfer
+completions with the AICPU scheduler. It schedules dependent tasks after their
+producers finish and the transfers complete.
 
 These mechanism-focused examples use the scene-test lifecycle. For a complete
 direct `Worker` communication-domain walkthrough from construction through
@@ -47,6 +48,7 @@ direct `Worker` communication-domain walkthrough from construction through
 | ------- | --------- | ------- |
 | [`prefetch_async_demo/`](prefetch_async_demo/) | `TPREFETCH_ASYNC` over the runtime-injected SDMA workspace, provisioned once by `Worker(enable_sdma=True)` and injected into every kernel's `GlobalContext`. | 1 |
 | [`sdma_async_completion_demo/`](sdma_async_completion_demo/) | `send_request_entry(async_ctx, SdmaTget(...))` submits an asynchronous SDMA GET from a peer's window slot and registers completion internally. | 2 |
+| [`rdma_async_completion_demo/`](rdma_async_completion_demo/) | One AIV per rank posts a 256-byte RDMA PUT and GET. After both ranks finish, the host checks each destination against the corresponding peer source. | 2 RoCE-capable A3 devices |
 
 The cross-architecture notification-counter and deferred-notify watchdogs live
 under [`tests/st/worker/comm_domain/`](../../../tests/st/worker/comm_domain/).

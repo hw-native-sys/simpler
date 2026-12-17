@@ -35,13 +35,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     const uint32_t e = get_block_idx(args), lane = e % 3;
     if (!active(e, mask)) return;
     auto *meta = data<uint64_t>(args, 8) + e * kMeta;
+    dcci(meta, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(meta + kMeta / 2, cache_line_t::SINGLE_CACHE_LINE);
+    dsb((mem_dsb_t)0);
     meta[1] = 1;
     if (meta[0] != 1) meta[6] |= 1;
     uint32_t record = 0;
     for (uint32_t peer = 0; peer < comm->rankNum; ++peer) {
         if (peer == comm->rankId) continue;
         const uint32_t at = (e * comm->rankNum + peer) * kLine;
-        if (data<int32_t>(args, 1)[at] != 1) meta[6] |= 2;
+        auto *signal = data<int32_t>(args, 1) + at;
+        dcci(signal, cache_line_t::SINGLE_CACHE_LINE);
+        dsb((mem_dsb_t)0);
+        if (*signal != 1) meta[6] |= 2;
         if (lane != 0) {
             const uint64_t address = meta[8 + record * 2], expected = meta[9 + record * 2];
             if (address == 0 || expected == 0 || read_done(address) < expected) meta[6] |= 4;
@@ -55,10 +61,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     for (uint32_t peer = 0; peer < comm->rankNum; ++peer) {
         if (peer == comm->rankId) continue;
         const uint32_t at = (e * comm->rankNum + peer) * kLine;
-        // No test-local payload invalidate: visibility belongs to the runtime's consumer acquire.
+        auto *source = data<int32_t>(args, 2) + at;
+        auto *output = data<int32_t>(args, 6) + at;
+        dcci(source, cache_line_t::SINGLE_CACHE_LINE);
+        dcci(source + kLine / 2, cache_line_t::SINGLE_CACHE_LINE);
+        dsb((mem_dsb_t)0);
         for (uint32_t i = 0; i < kLine; ++i)
-            data<int32_t>(args, 6)[at + i] = data<int32_t>(args, 2)[at + i];
-        publish(data<int32_t>(args, 6) + at, kLine * sizeof(int32_t));
+            output[i] = source[i];
+        publish(output, kLine * sizeof(int32_t));
         if (lane != 0) {
             const uint32_t offset = (e * comm->rankNum + peer) * (elements + kLine);
             copy_and_add(data<float>(args, 4) + offset, data<float>(args, 5) + offset, elements);

@@ -697,11 +697,19 @@ class TestSubtreeCancellation:
     """
 
     def test_stuck_midinit_subtree_killpg_reaps_grandchild(self, monkeypatch):
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
         # Shrink the cooperative-cleanup grace so the stuck survivor hits the
         # killpg backstop quickly.
         monkeypatch.setattr(worker_mod, "_ROLLBACK_GRACEFUL_TIMEOUT_S", 1.0)
+
+        grandchild_forked = Event()
+        startup_timeout_s = 1.0
+
+        def startup_clock():
+            # The startup deadline expires only after the intended subtree
+            # exists. Cleanup then uses the real monotonic clock.
+            return startup_timeout_s + time.monotonic() if grandchild_forked.is_set() else 0.0
+
+        monkeypatch.setattr(worker_mod, "_monotonic", startup_clock)
 
         gshm = SharedMemory(create=True, size=8)
         gbuf = gshm.buf
@@ -717,11 +725,12 @@ class TestSubtreeCancellation:
                         time.sleep(3600)
                     except BaseException:  # noqa: BLE001, PERF203
                         pass
-            struct.pack_into("q", _gbuf, 0, pid)
             # Swallow the cooperative cancel so this subtree becomes a stuck
             # survivor only killpg can reap.
             while True:
                 try:
+                    struct.pack_into("q", _gbuf, 0, pid)
+                    grandchild_forked.set()
                     time.sleep(3600)
                 except BaseException:  # noqa: BLE001, PERF203
                     pass
@@ -729,7 +738,7 @@ class TestSubtreeCancellation:
         l3 = _l3_child()
         l3.init = _fork_grandchild_then_ignore_cancel  # noqa: SLF001
 
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=1.0)
+        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=startup_timeout_s)
         w4.register(_trivial_orch)
         w4.add_worker(l3)
         try:
@@ -737,6 +746,7 @@ class TestSubtreeCancellation:
                 with pytest.raises(RuntimeError, match="deadline"):
                     w4.init()
 
+            assert grandchild_forked.is_set(), "startup deadline fired before the subtree existed"
             gpid = struct.unpack_from("q", gbuf, 0)[0]
             assert gpid > 0, "grandchild was never forked"
             # killpg reaped the whole process group: the grandchild is gone.
@@ -1279,13 +1289,18 @@ class TestLevel2Lifecycle:
                 super().__init__()
                 object.__setattr__(self, "_armed", True)
 
-            def publish(self, error, incomplete, *, cleanup_complete=False):
+            def publish(self, error, incomplete, *, cleanup_complete=False, fallback_error=None):
                 if self._armed:
                     object.__setattr__(self, "_armed", False)
                     entered.set()
                     assert release.wait(10.0)
                     raise interrupt
-                return super().publish(error, incomplete, cleanup_complete=cleanup_complete)
+                return super().publish(
+                    error,
+                    incomplete,
+                    cleanup_complete=cleanup_complete,
+                    fallback_error=fallback_error,
+                )
 
             @property
             def done(self):
@@ -1406,13 +1421,80 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_release_all_buffers", consume_pre_child_budget)
         captured: dict = {}
 
-        def capture_reap(groups, deadline, report_pids=None, reports=None):
+        def capture_reap(groups, deadline, report_pids=None, reports=None, l0_deadline=None):
             captured["remaining"] = deadline - clock.monotonic()
+            assert l0_deadline is not None
+            captured["l0_remaining"] = l0_deadline - clock.monotonic()
 
         monkeypatch.setattr(Worker, "_reap_child_groups", staticmethod(capture_reap))
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w._teardown_ready_tree()
         assert captured["remaining"] == pytest.approx(1.0)
+        assert captured["l0_remaining"] == pytest.approx(worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S)
+
+    def test_only_a5_l0_child_can_finish_after_ordinary_reap_deadline(self, monkeypatch):
+        clock = _install_manual_worker_clock(monkeypatch)
+        monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
+        calls = {}
+
+        def exit_after_65_seconds(pid, _flags):
+            calls[pid] = clock.now
+            return (pid, 0) if clock.now >= 65 else (0, 0)
+
+        monkeypatch.setattr(worker_mod.os, "waitpid", exit_after_65_seconds)
+        shms = [SharedMemory(create=True, size=worker_mod.MAILBOX_FRAME_SIZE) for _ in range(2)]
+        ordinary, l0 = 8001, 8002
+        try:
+            worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(shms[1].buf, worker_mod._OFF_A5_L0_USED), 1)
+            groups = [(list(shms), [ordinary, l0])]
+            with pytest.raises(TimeoutError, match=str(ordinary)):
+                Worker._reap_child_groups(
+                    groups,
+                    worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S,
+                    l0_deadline=worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S,
+                )
+            assert groups == [([shms[0]], [ordinary])]
+            assert calls[l0] == 65
+            assert calls[ordinary] <= worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S + 1
+        finally:
+            for shm in shms:
+                shm.close()
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    @pytest.mark.parametrize("nested_level", [3, 4])
+    def test_nested_child_relays_actual_leaf_l0_use_even_on_orchestration_error(self, monkeypatch, nested_level):
+        inner = Worker(level=nested_level, platform="a5", runtime="tensormap_and_ringbuffer")
+        leaf = SimpleNamespace(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE))
+        monkeypatch.setattr(inner, "_chip_shms" if nested_level == 3 else "_next_level_shms", [leaf])
+        parent_buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
+        digest = bytes(worker_mod.CALLABLE_HASH_DIGEST_BYTES)
+        outer_config = CallConfig()
+        outer_config.enable_core_swimlane = True
+        monkeypatch.setattr(worker_mod, "_reexport_args_from_mailbox", lambda *args: TaskArgs())
+        monkeypatch.setattr(worker_mod, "_read_config_from_mailbox", lambda *args, **kwargs: outer_config)
+
+        def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):
+            # Outer L0=true, leaf L0=false. Then reverse them and fail after the leaf dispatch.
+            monkeypatch.setattr(inner, "run", lambda *args: None)
+            assert handle_task(parent_buf, parent_buf) == (0, "")
+            parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_L0_USED)
+            assert worker_mod._mailbox_load_i32(parent_addr) == 0
+            outer_config.enable_core_swimlane = False
+
+            def run_then_fail(*args):
+                worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(leaf.buf, worker_mod._OFF_A5_L0_USED), 1)
+                raise ValueError("after L0")
+
+            monkeypatch.setattr(inner, "run", run_then_fail)
+            code, message = handle_task(parent_buf, parent_buf)
+            assert code and "after L0" in message
+            assert worker_mod._mailbox_load_i32(parent_addr) == 1
+
+        monkeypatch.setattr(worker_mod, "_run_mailbox_loop", handle_two_tasks)
+        worker_mod._child_worker_loop(parent_buf, {1: object()}, {digest: 1}, {}, inner)
 
     def test_reap_child_groups_stuck_child_no_starvation(self, monkeypatch):
         # A stuck child in one group must not starve the reap of healthy children

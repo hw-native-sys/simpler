@@ -597,18 +597,9 @@ bool compute_scenario_allowed_cpus(
     return true;
 }
 
-bool build_aicpu_launch_plan(
-    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error
-) {
+bool build_aicpu_launch_plan(const AicpuTopology &topology, AicpuLaunchPlan &out_plan, std::string &out_error) {
     out_plan = {};
     out_error.clear();
-    out_plan.requested_active_count = requested_active_count;
-    const bool automatic = requested_active_count == 0;
-    if (!automatic && (requested_active_count < 2 || requested_active_count > PLATFORM_MAX_AICPU_THREADS)) {
-        out_error = "requested active count must be in [2, " + std::to_string(PLATFORM_MAX_AICPU_THREADS) + "]";
-        return false;
-    }
-
     const size_t stable_reachable = topology.os_schedulable_cpus.size();
     out_plan.stable_reachable_count = static_cast<int32_t>(stable_reachable);
     if (stable_reachable < 2) {
@@ -630,14 +621,7 @@ bool build_aicpu_launch_plan(
         return false;
     }
 
-    const int32_t desired = automatic ? PLATFORM_DEFAULT_AICPU_THREAD_NUM : requested_active_count;
-    const int32_t effective = automatic ? std::min<int32_t>(desired, out_plan.stable_reachable_count) : desired;
-    if (!automatic && stable_reachable < static_cast<size_t>(effective)) {
-        out_error = "stable reachable AICPU count " + std::to_string(stable_reachable) +
-                    " cannot satisfy requested active count " + std::to_string(effective);
-        return false;
-    }
-
+    const int32_t effective = std::min<int32_t>(PLATFORM_DEFAULT_AICPU_THREAD_NUM, out_plan.stable_reachable_count);
     out_plan.effective_active_count = effective;
     // The affinity gate only sees every user CPU when CANN launches one
     // representative for every bit in the authoritative device-side OCCUPY
@@ -1115,7 +1099,6 @@ std::string format_aicpu_topology_json(
     if (!topology.os_schedulable_cpus.empty()) out << '\n';
     out << "  ],\n"
         << "  \"launch_plan\": {\n"
-        << "    \"requested_active_count\": " << launch_plan.requested_active_count << ",\n"
         << "    \"effective_active_count\": " << launch_plan.effective_active_count << ",\n"
         << "    \"stable_reachable_count\": " << launch_plan.stable_reachable_count << ",\n"
         << "    \"launch_count\": " << launch_plan.launch_count << ",\n"

@@ -21,13 +21,12 @@ from typing import Any
 
 from simpler.mpi_direct_cleanup import MpiDirectCleanupReport
 from simpler.mpi_direct_supervisor import run_supervisor
-from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
     ChipCallable,
-    CoreCallable,
     DataType,
     RemoteTensorRef,
     TaskArgs,
@@ -35,9 +34,7 @@ from simpler.task_interface import (
 )
 from simpler.worker import RemoteCallable
 
-from simpler_setup.elf_parser import extract_text_section
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 
 CONTROLLER_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:controller"
 REMOTE_ORCH_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:remote_l3_vector_orch"
@@ -67,37 +64,30 @@ def remote_l3_vector_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
     chip_args.add_tensor(args.tensor(1), TensorArgType.INPUT)
     chip_args.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
     _REMOTE_KEEPALIVE[:] = [chip_args]
-    orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)
+    orch.submit_next_level(chip_handle, chip_args, cfg, worker=args.scalar(4))
 
 
-def _build_chip_callable(platform: str, runtime: str) -> ChipCallable:
-    root = Path(__file__).resolve().parents[4]
-    kernels = root / "examples" / "workers" / "l3" / "multi_chip_dispatch" / "kernels"
-    compiler = KernelCompiler(platform=platform)
-    kernel = compiler.compile_incore(
-        source_path=str(kernels / "aiv" / "vector_add_kernel.cpp"),
-        core_type="aiv",
-        pto_isa_root=ensure_pto_isa_root(),
-        extra_include_dirs=compiler.get_orchestration_include_dirs(runtime),
-    )
-    orchestration = compiler.compile_orchestration(
-        runtime_name=runtime,
-        source_path=str(kernels / "orchestration" / "vector_add_orch.cpp"),
-    )
-    return ChipCallable.build(
-        signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-        func_name="vector_add_orchestration",
-        binary=orchestration,
-        children=[
-            (
-                0,
-                CoreCallable.build(
-                    signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-                    binary=kernel if platform.endswith("sim") else extract_text_section(kernel),
-                ),
-            )
+def _build_chip_callable(platform: str, runtime: str, *, cache_only: bool = False) -> ChipCallable:
+    kernels = Path(__file__).resolve().parents[2] / "l3" / "multi_chip_dispatch" / "kernels"
+    signature = [ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT]
+    spec = {
+        "orchestration": {
+            "source": str(kernels / "orchestration" / "vector_add_orch.cpp"),
+            "function_name": "vector_add_orchestration",
+            "config_name": "vector_add_orchestration_config",
+            "signature": signature,
+        },
+        "incores": [
+            {
+                "func_id": 0,
+                "source": str(kernels / "aiv" / "vector_add_kernel.cpp"),
+                "core_type": "aiv",
+                "signature": signature,
+            }
         ],
-    )
+    }
+    key = l3_compile_cache_key("vector_add_mpi_direct_l3", "_build_chip_callable", "vector_add", platform, runtime)
+    return compile_chip_callable_spec(spec, platform, runtime, key, cache_only=cache_only)
 
 
 def _array(value: float) -> Any:
@@ -111,12 +101,13 @@ def _task_args(handles, digest: bytes) -> TaskArgs:
         args.add_tensor(RemoteTensorRef(handle, shape=(ELEMENTS,), dtype=DataType.FLOAT32), direction)
     for offset in range(0, len(digest), 8):
         args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little", signed=False))
+    args.add_scalar(0)  # L2 worker on the selected L3
     return args
 
 
 def controller(context) -> None:
     """Rank-0 controller invoked by ``simpler.mpi_direct_runtime``."""
-    executors = context.topology.executors
+    executors = context.topology.children_of(context.topology.controller_rank)
     if len(executors) != 2:
         raise ValueError("vector_add_mpi_direct_l3 requires exactly two L3 executor ranks")
     worker_ids = tuple(spec.worker_id for spec in executors)
@@ -148,23 +139,24 @@ def controller(context) -> None:
             expected[worker_id] = (_array(0.0), lhs + rhs)
 
         members = tuple(
-            (spec.worker_id, local_index) for spec in executors for local_index in range(len(spec.device_ids))
+            (spec.worker_id, local_index)
+            for spec in executors
+            for local_index in range(len(context.topology.device_members(spec)))
         )
 
         def parent_orch(orch, _args, cfg):
-            orch.allocate_global_domain(
-                name="vector-add-mpi-direct-l3",
-                members=members,
-                window_size=1024 * 1024,
-            )
+            if members:
+                orch.allocate_global_domain(
+                    name="vector-add-mpi-direct-l3",
+                    members=members,
+                    window_size=1024 * 1024,
+                )
             local_args = [_task_args(task_inputs[worker_id], digest) for worker_id in worker_ids]
             keepalive[:] = local_args
             for worker_id, task_args in zip(worker_ids, local_args):
                 orch.submit_next_level(remote_handle, task_args, cfg, worker=worker_id)
 
-        config = CallConfig()
-        config.aicpu_thread_num = 2
-        worker.run(parent_orch, config=config)
+        worker.run(parent_orch)
 
         for worker_id, handles in task_inputs.items():
             output, wanted = expected[worker_id]
@@ -181,7 +173,7 @@ def controller(context) -> None:
 
 
 def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:
-    expected = [(0, None, "L4"), *((spec.rank, spec.worker_id, "L3") for spec in topology.executors)]
+    expected = [(0, None, "L4"), *((spec.rank, spec.public_worker_id, spec.role) for spec in topology.executors)]
     if set(reports) != {rank for rank, _worker_id, _role in expected}:
         raise AssertionError(f"incomplete cleanup report ranks: {sorted(reports)}")
     reference = reports[0]
@@ -221,6 +213,7 @@ def run(  # noqa: PLR0913 -- mirrors the two-host CLI surface used by the other 
     mpirun_path: str = "mpirun",
     launcher_family: str = "auto",
     health_timeout: float | None = None,
+    direct_l2: bool = True,
 ) -> int:
     local_ids = _parse_devices(local_devices, label="local")
     remote_ids = _parse_devices(remote_devices, label="remote")
@@ -258,9 +251,11 @@ def run(  # noqa: PLR0913 -- mirrors the two-host CLI surface used by the other 
             launcher_family=launcher_family,
             python_executable=python_executable,
             cleanup_reports=reports,
+            expand_l2=direct_l2,
         )
         if result == 0:
-            _check_cleanup_reports(MpiDirectTopology.from_dict(topology), reports)
+            launched = expand_l4_mpi_topology(topology)[0] if direct_l2 else topology
+            _check_cleanup_reports(MpiDirectTopology.from_dict(launched), reports)
             print("vector_add_mpi_direct_l3 cleanup reports passed")
         return result
 
@@ -282,6 +277,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mpirun-path", default="mpirun")
     parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
+    parser.add_argument(
+        "--direct-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run each nested L2 in its own MPI rank (default)",
+    )
     return parser.parse_args()
 
 

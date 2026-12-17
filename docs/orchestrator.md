@@ -26,6 +26,24 @@ return opaque `TaskHandle` objects. A later `TaskArgs.add_dep(handle)` or
 inference cannot derive.
 `submit_sub` and `submit_sub_group` still return `None`.
 
+`TaskArgs.snapshot_for_replay()` copies tensor views, tags, transfer requests,
+and scalars into an independent builder for local `submit_next_level` or
+`submit_next_level_group` calls. It returns `None` for explicit task dependencies,
+CCU bindings, `TensorTransfer.MAP`, remote sidecars, domain-context bindings,
+file-backed heap slices (`SHARED_FD_SLICE`) and Region-private `VMM_SHAREABLE` handles.
+
+The snapshot does not copy tensor data or extend any resource lifetime. Keep
+buffer addresses and identities stable and retain the buffers and any resources
+named by scalars until the last replay completes. Never replay intermediates
+from `orch.alloc()` or `worker.alloc_shared_tensor()` across runs. Their heap
+slots can be reused after scope exit and consumer completion, even when a
+fork-inherited `FORK_SHM` view yields a snapshot.
+
+Each submission infers dependencies for the current run and applies the usual
+submission checks. Device allocations are checked against the target worker.
+The runtime cannot verify the lifetime of fork-inherited host addresses or
+resources named by scalars.
+
 The C++ `SubmitResult` name is an alias of the same run-scoped handle:
 
 ```cpp
@@ -37,7 +55,8 @@ public:
                                     const CallConfig &config,
                                     int32_t worker,
                                     const std::vector<int32_t> &eligible_worker_ids = {},
-                                    const RemoteTaskArgsSidecar &remote_sidecar = {});
+                                    const RemoteTaskArgsSidecar &remote_sidecar = {},
+                                    std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_next_level_group(const CallableIdentity &callable,
                                           const std::vector<TaskArgs> &args_list,
                                           const CallConfig &config,
@@ -45,7 +64,9 @@ public:
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
                                           const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {});
     SubmitResult submit_sub(const CallableIdentity &callable,
-                            const TaskArgs &args);
+                            const TaskArgs &args,
+                            std::optional<int32_t> worker_id = std::nullopt,
+                            std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_sub_group(const CallableIdentity &callable,
                                    const std::vector<TaskArgs> &args_list);
 
@@ -84,8 +105,11 @@ submit-time error. Naming a producer that has already completed or reached
 The monotonic `run_id` prevents a stale handle from accidentally naming a slot
 reused after the Ring resets.
 
-**Status**: `submit_sub` takes only `(CallableIdentity, args)` — no
-`config`, since SUB has no per-call config.
+For individual `submit_next_level` and `submit_sub` calls, callers can also supply
+a fresh `TaskCompletion`. The scheduler publishes its terminal outcome before
+reclaiming the task slot. This allows the caller to observe the result before
+the orchestration function returns, including after the task's nested scope
+has closed. The run fence still reports failures and covers run-wide cleanup.
 
 The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
 `Worker.submit` through private bindings. They are not part of the user-facing
@@ -112,28 +136,27 @@ worker.run(orchestration, args, config)
 worker.submit(orchestration, args, config).wait()
 ```
 
-L2 `submit()` returns a `RunHandle` for the chip run admitted by its native
-lane. The backend's negotiated capability determines whether a successor may
-prepare early or submission must drain its predecessor. Successful `wait()` /
-`result()` completes the run and its required finalization. At L3 and above, graph
-callbacks remain serialized. A later `submit` is admitted while logical
-pending-run capacity remains available; the default capacity follows the
-negotiated depth. `begin_run` may construct such a pending run without a native
-lease, and `refresh_leases_locked` assigns the lease when the run enters an
-active or preparable role. Endpoint acceptance remains the launch fence a run's
-own dispatches advance — on A2A3 onboard, after both device kernels are
-enqueued and before stream synchronization, with endpoints lacking an earlier
-signal falling back to completion — but it no longer gates the next callback.
-Each run still owns its completion error, keepalives, and cleanup independently.
+L2 `submit()` returns a `RunHandle` for the run admitted by its native
+lane. The lane checks resource capacity and backend support when deciding
+whether to prepare and enqueue a successor. Successful `wait()` or
+`result()` completes the run and its required finalization.
 
-`close_run_submission()` closes task declarations; tasks may still be PENDING
-or READY. A second `begin_run()` is rejected while construction remains open,
-but the executing FIFO head can dispatch tasks before its callback returns.
-An eligible successor may be sent to its endpoint with `prepare_only` while
-the predecessor executes. Closing submission or accepting every predecessor
-task does not activate that successor: the current FIFO advances only when
-the predecessor becomes terminal. A successor promoted while its callback is
-still open may then execute its ready tasks.
+At L3 and above, graph callbacks remain serialized. `begin_run` waits
+for room in the FIFO under the current admission capacity. A successor
+can begin building before a lease is available. Closing its submission
+makes the run eligible for a lease, which `refresh_leases_locked`
+assigns in FIFO order. Existing leases survive a capacity reduction.
+Physical retirement returns the lease and applies the smallest endpoint
+capacity report before waking waiting callers. See
+[automatic run admission](task-flow.md#automatic-run-admission).
+
+The active head can dispatch tasks while its callback is still building.
+A prepared successor can stage an eligible single with `prepare_only`.
+Early activation requires every earlier run to close submission and all
+its dispatches to reach acceptance without error. Both the scheduler and
+explicit observers consult this same contiguous prefix. The backend checks
+whether it can enqueue the successor and order its execution behind the
+predecessor. Physical retirement still controls FIFO head promotion.
 
 Python direct-control calls inside a callback must precede its first task
 submission and wait for that run to hold the FIFO head. Ownerless control
@@ -147,9 +170,14 @@ Python `RemoteCallable` handles supply callable eligibility, and
 Orchestrator validates exact placement, worker existence, local-vs-remote
 compatibility, remote handle access rights for the tensor tag, bare host
 pointers, and remote null OUTPUT tensors before committing the slot.
-For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker ids rather
-than C++ worker-thread vector indices. SUB submit APIs expose no worker
-selection and use the shared SUB ready queue.
+For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker IDs.
+For SUB tasks, `register(fn, workers=[...])` and `submit_sub(..., worker=id)`
+use the parent's SubWorker IDs. Explicit IDs must be unique among that
+parent's SubWorkers and may overlap its NEXT_LEVEL IDs. Python maps each
+explicit ID to a dense native slot in declaration order after the compute
+children. Directed tasks use a per-target FIFO for a local SubWorker or a
+Direct MPI CPU rank on any declared host. Untargeted submissions with an
+unrestricted handle use the full SubWorker pool.
 
 ---
 
@@ -292,10 +320,10 @@ notification edge at all.
 
 **Step 6 — publication and READY routing**: `fanin_count` and the transition
 from BUILDING to PENDING or READY are published together under `fanout_mu`. An
-immediately READY task is routed to its exact NEXT_LEVEL worker FIFO, the
-NEXT_LEVEL group FIFO, or the shared SUB FIFO. The same routing function is
-used when Scheduler releases the final dependency. See
-[scheduler.md](scheduler.md) §1.
+immediately READY NEXT_LEVEL task enters its worker FIFO or the group FIFO.
+A directed SUB single enters its target worker's FIFO. Untargeted SUB singles
+and SUB groups enter the shared SUB FIFO. The Scheduler uses the same routes
+when the final dependency completes. See [scheduler.md](scheduler.md) §1.
 
 ---
 
@@ -347,31 +375,15 @@ repair preserves already-terminal and still-running members before indexing.
 Sub tasks resolve a Python function by callable digest in the SUB child:
 
 ```cpp
-SubmitResult Orchestrator::submit_sub(const CallableIdentity &callable, TaskArgs args) {
-    TaskSlot sid = ring_.alloc();
-    TaskSlotState &s = slots_[sid];
-    s.reset();
-    s.worker_type = WorkerType::SUB;
-    s.callable    = callable;
-    s.task_args   = std::move(args);
-
-    std::vector<TaskSlot> producers;
-    std::unordered_set<TaskSlot> producers_seen;
-    for (int i = 0; i < s.task_args.tensor_count(); i++) {
-        TensorArgType tag = s.task_args.tag(i);
-        uint64_t ptr      = s.task_args.tensor(i).data;
-        if (tag == INPUT || tag == INOUT)
-            if (auto prod = tensormap_.lookup(ptr); prod != INVALID)
-                if (producers_seen.insert(prod).second)
-                    producers.push_back(prod);
-        if (tag == OUTPUT || tag == INOUT || tag == OUTPUT_EXISTING)
-            tensormap_.insert(ptr, sid);
-    }
-
-    s.fanin_count = static_cast<int32_t>(producers.size());
-    scope_.register_task(sid);
-    scheduler_.enqueue_wiring(sid, std::move(producers));
-    return {sid};
+SubmitResult Orchestrator::submit_sub(
+    const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
+    std::shared_ptr<TaskCompletion> completion
+) {
+    std::vector<int32_t> targets;
+    if (worker_id) targets.push_back(*worker_id);
+    return submit_impl(
+        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, {}, std::move(completion)
+    );
 }
 ```
 

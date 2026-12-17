@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "mpi_direct_transport.h"
+#include "orchestrator.h"
 #include "remote_wire.h"
 #include "ring.h"
 #include "worker_manager.h"
@@ -40,14 +42,17 @@ std::vector<uint8_t> make_frame(remote_l3::FrameType type, uint64_t sequence, st
     return remote_l3::encode_frame(header, payload);
 }
 
-std::vector<uint8_t> make_hello() {
+std::vector<uint8_t> make_hello(uint64_t features = remote_l3::FEATURE_TASK_CANCEL, int32_t worker_id = WORKER_ID) {
     remote_l3::HelloPayload hello;
     hello.session_id = SESSION_ID;
-    hello.worker_id = WORKER_ID;
+    hello.worker_id = worker_id;
     hello.protocol_version = remote_l3::PROTOCOL_VERSION;
+    hello.feature_flags = features;
     hello.comm_profile = "sim";
     hello.ready_state = remote_l3::ReadyState::READY;
-    return make_frame(remote_l3::FrameType::HELLO, 0, remote_l3::encode_hello(hello));
+    return remote_l3::encode_frame(
+        {remote_l3::FrameType::HELLO, SESSION_ID, worker_id, 0}, remote_l3::encode_hello(hello)
+    );
 }
 
 std::shared_ptr<MpiDirectTransportHub> ready_hub() {
@@ -75,6 +80,225 @@ TEST(MpiDirectTransportHub, RoutesRawSlr3FramesWithoutEnvelope) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     EXPECT_EQ(transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 11), completion);
     EXPECT_EQ(hub->pending_frame_bytes(), 0U);
+}
+
+TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_REMOTE_CHIP));
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0);
+    transport.expect_hello_ready(true);
+    transport.request_task_cancel({remote_l3::FrameType::CANCEL_TASK, SESSION_ID, WORKER_ID, 11});
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+}
+
+TEST(MpiDirectTransportHub, DeepPipelineGrantAndReceiptsArePerToken) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 8);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (8ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    transport.expect_hello_ready(true);
+    EXPECT_EQ(transport.task_pipeline_depth(), 8U);
+    for (uint64_t token = 11; token <= 17; ++token) {
+        ASSERT_TRUE(transport.try_submit_staging_frame(make_frame(remote_l3::FrameType::TASK_STAGE, token)));
+        hub->deliver(
+            MPI_RANK, MpiDirectTag::COMMAND_REPLY, make_frame(remote_l3::FrameType::TASK_STAGE_ACK, token, {1})
+        );
+    }
+    EXPECT_EQ(transport.poll_staging_reply(12), 1);
+    EXPECT_EQ(transport.poll_staging_reply(11), 1);
+    for (uint64_t token = 13; token <= 17; ++token)
+        EXPECT_EQ(transport.poll_staging_reply(token), 1);
+    EXPECT_EQ(transport.poll_staging_reply(12), 0);
+}
+
+TEST(MpiDirectTransportHub, StagingReceiptMustMatchOutstandingRequestAndIsBounded) {
+    using Type = remote_l3::FrameType;
+    for (const auto scenario : {"wrong-token", "wrong-phase", "timeout"}) {
+        auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+        hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 2);
+        constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING |
+                                  (2ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
+        hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features));
+        MpiDirectTransport transport(hub, WORKER_ID, 1.0, 0.005, true);
+        transport.expect_hello_ready(true);
+        ASSERT_TRUE(transport.try_submit_staging_frame(make_frame(Type::TASK_CANCEL, 11)));
+        if (std::string(scenario) == "timeout") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            EXPECT_THROW(transport.poll_staging_reply(11), std::runtime_error);
+        } else {
+            const auto ack = std::string(scenario) == "wrong-token" ? make_frame(Type::TASK_STAGE_ACK, 12, {3}) :
+                                                                      make_frame(Type::TASK_STAGE_ACK, 11, {1});
+            EXPECT_THROW(hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, ack), std::runtime_error);
+        }
+    }
+}
+
+TEST(MpiDirectTransportHub, RejectsUnrequestedOrUnrepresentablePipelineGrant) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    EXPECT_THROW(hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", UINT32_MAX), std::invalid_argument);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (5ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    EXPECT_THROW(transport.expect_hello_ready(true), std::runtime_error);
+}
+
+TEST(MpiDirectTransportHub, StagingFeatureAndPositiveGrantMustMatchRequest) {
+    for (uint32_t limit : {0U, 2U}) {
+        for (bool staging : {false, true}) {
+            for (uint64_t grant : {0U, 1U, 2U}) {
+                if ((limit != 0) == staging && staging == (grant != 0)) continue;
+                auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+                hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", limit);
+                auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | (grant << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
+                if (staging) features |= remote_l3::HELLO_FEATURE_TASK_STAGING;
+                hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features));
+                MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+                EXPECT_THROW(transport.expect_hello_ready(true), std::runtime_error);
+            }
+        }
+    }
+}
+
+TEST(MpiDirectTransportHub, SingleSlotStillReportsCapacity) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 1);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (4ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    transport.expect_hello_ready(true);
+    EXPECT_EQ(transport.task_pipeline_depth(), 1U);
+    EXPECT_TRUE(transport.reports_task_capacity());
+    EXPECT_EQ(hub->staging_grant(), 1U);
+}
+
+TEST(MpiDirectTransportHub, FoldsControllerAndHeterogeneousExecutorGrants) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 4);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (3ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    hub->register_route(WORKER_ID + 1, MPI_RANK + 1, SESSION_ID, "sim", 4);
+    hub->deliver(
+        MPI_RANK + 1, MpiDirectTag::LIFECYCLE,
+        make_hello(features | (8ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT), WORKER_ID + 1)
+    );
+    MpiDirectTransport first(hub, WORKER_ID, 1.0, 1.0, true);
+    MpiDirectTransport second(hub, WORKER_ID + 1, 1.0, 1.0, true);
+    first.expect_hello_ready(true);
+    second.expect_hello_ready(true);
+    EXPECT_EQ(first.task_pipeline_depth(), 3U);
+    EXPECT_EQ(second.task_pipeline_depth(), 4U);
+    EXPECT_EQ(hub->staging_grant(), 3U);
+}
+
+TEST(MpiDirectTransportHub, StagedL3HostArgsRequirePeerSupport) {
+    MpiDirectTransport old_peer(ready_hub(), WORKER_ID, 1.0, 1.0);
+    EXPECT_THROW(old_peer.expect_hello_ready(false, true), std::runtime_error);
+
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_L3_HOST_ARGS));
+    MpiDirectTransport peer(hub, WORKER_ID, 1.0, 1.0);
+    EXPECT_NO_THROW(peer.expect_hello_ready(false, true));
+}
+
+class ShortLeaseWaitTransport : public MpiDirectTransport {
+public:
+    using MpiDirectTransport::MpiDirectTransport;
+    std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double) override {
+        return MpiDirectTransport::wait_for_lease_reply(sequence, 0.001);
+    }
+};
+
+auto take_lease_request(const std::shared_ptr<MpiDirectTransportHub> &hub) {
+    auto outgoing = hub->poll_outbound(1.0);
+    if (!outgoing) throw std::runtime_error("missing lease command");
+    auto frame = remote_l3::decode_frame(outgoing->frame);
+    hub->complete_outbound(outgoing->ticket);
+    EXPECT_EQ(frame.header.frame_type, remote_l3::FrameType::CONTROL);
+    return frame;
+}
+
+void reply_to_lease(
+    const std::shared_ptr<MpiDirectTransportHub> &hub, const remote_l3::FrameHeader &request,
+    remote_l3::ControlName command, int32_t code, int rank = MPI_RANK
+) {
+    remote_l3::ControlReplyPayload reply;
+    reply.sequence = request.sequence;
+    reply.control_name = command;
+    reply.error_code = code;
+    hub->deliver(
+        rank, MpiDirectTag::COMMAND_REPLY,
+        remote_l3::encode_frame(
+            {remote_l3::FrameType::CONTROL_REPLY, SESSION_ID, request.worker_id, request.sequence},
+            remote_l3::encode_control_reply(reply)
+        )
+    );
+}
+
+TEST(MpiDirectTransport, ForwardedRetirementProgressesOnAnotherRouteAndRetriesTheOriginalIdentity) {
+    auto hub = ready_hub();
+    const int32_t other_id = WORKER_ID + 1;
+    hub->register_route(other_id, MPI_RANK + 1, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK + 1, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::FEATURE_TASK_CANCEL, other_id));
+    WorkerManager manager;
+    for (int32_t id : {WORKER_ID, other_id}) {
+        auto transport = std::make_unique<ShortLeaseWaitTransport>(hub, id, 1.0, 5.0);
+        transport->expect_hello_ready();
+        manager.add_next_level_endpoint(
+            std::make_unique<RemoteL3Endpoint>(id, SESSION_ID, "direct", std::move(transport))
+        );
+    }
+    Ring ring;
+    ring.init(0);
+    manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
+    const auto command = remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
+    const std::vector<uint8_t> lease{1, 2, 3};
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, true), std::runtime_error);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    auto pending = take_lease_request(hub);
+    TensorMap tensors;
+    Scope scope;
+    NextLevelReadyQueues next;
+    next.reset({WORKER_ID, other_id});
+    ReadyQueue sub;
+    Orchestrator orch;
+    orch.init(&tensors, &ring, &scope, &sub, &next, &manager);
+    const auto run = orch.begin_run();
+    CallableIdentity callable;
+    callable.digest.fill(0x5a);
+    for (const auto &ids : {std::vector<int32_t>{WORKER_ID, other_id}, std::vector<int32_t>{other_id, WORKER_ID}}) {
+        EXPECT_THROW(orch.submit_next_level_group(callable, {{}, {}}, {}, ids), TaskPublicationRefused);
+    }
+    TaskSlot queued = INVALID_SLOT;
+    EXPECT_FALSE(next.try_pop_group(run, queued));
+    orch.close_run_submission(run);
+    orch.release_run(run);
+    EXPECT_THROW(manager.control_remote_domain(other_id, command, lease, false), DeviceLeaseReplyPending);
+    auto other = take_lease_request(hub);
+    reply_to_lease(hub, other.header, command, 0, MPI_RANK + 1);
+    EXPECT_TRUE(manager.control_remote_domain(other_id, command, lease, false).empty());
+    reply_to_lease(hub, pending.header, command, remote_l3::DEVICE_LEASE_RETRY);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    auto retry = take_lease_request(hub);
+    EXPECT_GT(retry.header.sequence, pending.header.sequence);
+    EXPECT_EQ(retry.payload, pending.payload);
+    reply_to_lease(hub, retry.header, command, 0);
+    EXPECT_TRUE(manager.control_remote_domain(WORKER_ID, command, lease, false).empty());
+    manager.stop();
+    ring.shutdown();
 }
 
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {
@@ -160,6 +384,84 @@ TEST(MpiDirectTransport, RejectsHelloProfileAndSessionMismatch) {
     }
 }
 
+TEST(MpiDirectTransport, ExportLeaseCanRetireAfterRetainAndReleaseReplyTimeouts) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.01, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "sim", std::move(transport));
+    constexpr auto control_name = remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER;
+    // Buffer ID, generation, exact lease token, and retain flag.
+    std::vector<uint8_t> request(3 * sizeof(uint64_t) + 1);
+    request[0] = request[sizeof(uint64_t)] = 1;
+    request[3 * sizeof(uint64_t) - 1] = 0x80;
+    request.back() = 1;
+
+    auto complete_outbound = [&](uint64_t sequence) {
+        auto outgoing = hub->poll_outbound(0.0);
+        ASSERT_TRUE(outgoing.has_value());
+        auto frame = remote_l3::decode_frame(outgoing->frame);
+        auto control = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+        EXPECT_EQ(frame.header.sequence, sequence);
+        EXPECT_EQ(control.control_name, control_name);
+        EXPECT_EQ(control.command_bytes, request);
+        hub->complete_outbound(outgoing->ticket);
+    };
+    auto deliver_reply = [&](uint64_t sequence, int32_t error_code) {
+        remote_l3::ControlReplyPayload reply;
+        reply.sequence = sequence;
+        reply.control_name = control_name;
+        reply.error_code = error_code;
+        if (error_code != 0) reply.error_message = "late release failure";
+        hub->deliver(
+            MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+            make_frame(remote_l3::FrameType::CONTROL_REPLY, sequence, remote_l3::encode_control_reply(reply))
+        );
+    };
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_FALSE(hub->terminal());
+    complete_outbound(1);
+    deliver_reply(1, 0);
+
+    request.back() = 0;
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_FALSE(hub->terminal());
+    complete_outbound(2);
+    deliver_reply(2, 1);
+    deliver_reply(3, 0);
+
+    EXPECT_TRUE(endpoint.control_remote_domain(control_name, request).empty());
+    complete_outbound(3);
+    EXPECT_FALSE(hub->terminal());
+}
+
+TEST(MpiDirectTransport, FreeRemoteBufferReplyTimeoutFailsTheTransport) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.01, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "sim", std::move(transport));
+    constexpr auto control_name = remote_l3::ControlName::FREE_REMOTE_BUFFER;
+    // Worker ID, buffer ID, and generation in the control payload.
+    std::vector<uint8_t> request(sizeof(int32_t) + 2 * sizeof(uint64_t));
+    request[0] = WORKER_ID;
+    request[sizeof(int32_t)] = request[sizeof(int32_t) + sizeof(uint64_t)] = 1;
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_TRUE(hub->terminal());
+    EXPECT_NE(hub->terminal_error().find("timed out waiting for inbound frame"), std::string::npos);
+
+    auto outgoing = hub->poll_outbound(0.0);
+    ASSERT_TRUE(outgoing.has_value());
+    auto frame = remote_l3::decode_frame(outgoing->frame);
+    auto control = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+    EXPECT_EQ(control.control_name, control_name);
+    EXPECT_EQ(control.command_bytes, request);
+    hub->complete_outbound(outgoing->ticket);
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    EXPECT_THROW(hub->poll_outbound(0.0), std::runtime_error);
+}
+
 TEST(MpiDirectTransport, ProgressReplyExpiresAtItsDeadline) {
     auto hub = ready_hub();
     MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1e-9);
@@ -187,6 +489,31 @@ TEST(MpiDirectTransport, ProgressApiIsNonBlocking) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     ASSERT_TRUE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
     EXPECT_EQ(reply, completion);
+}
+
+TEST(MpiDirectTransport, CancelRetriesAfterOutboundCreditReturns) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 2.0);
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello());
+    transport.expect_hello_ready();
+    transport.submit_progress_frame(
+        make_frame(remote_l3::FrameType::TASK, 21, std::vector<uint8_t>(remote_l3::MAX_FRAME_PAYLOAD_BYTES))
+    );
+    auto task = hub->poll_outbound(0.0);
+    ASSERT_TRUE(task.has_value());
+    auto header = remote_l3::decode_frame(make_frame(remote_l3::FrameType::CANCEL_TASK, 21)).header;
+    EXPECT_NO_THROW(transport.request_task_cancel(header));
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+    hub->complete_outbound(task->ticket);
+    std::vector<uint8_t> reply;
+    EXPECT_FALSE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
+    auto cancel = hub->poll_outbound(0.0);
+    ASSERT_TRUE(cancel.has_value());
+    EXPECT_EQ(cancel->tag, MpiDirectTag::HEALTH);
+    EXPECT_EQ(cancel->frame, remote_l3::encode_frame(header, {}));
+    hub->complete_outbound(cancel->ticket);
+    EXPECT_EQ(hub->pending_frame_bytes(), 0u);
 }
 
 TEST(MpiDirectTransport, ShutdownWakesOnlyItsRouteWaiter) {
@@ -295,6 +622,47 @@ TEST(MpiDirectTransportHub, HealthFrameIsOutOfBand) {
     auto completion = make_frame(remote_l3::FrameType::COMPLETION, 10);
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     EXPECT_EQ(transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 10), completion);
+}
+
+TEST(MpiDirectTransport, SubWorkerControlTimesOutWhileTaskOccupiesCommandLane) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 1.0, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "mpi-direct", std::move(transport), WorkerEndpointKind::MPI_SUB);
+
+    Ring ring;
+    ring.init(0);
+    const auto slot = ring.alloc();
+    endpoint.submit_progress(&ring, {slot.slot, 0, 1});
+    const auto outbound = hub->poll_outbound(0.0);
+    ASSERT_TRUE(outbound.has_value());
+    const auto sequence = remote_l3::decode_frame(outbound->frame).header.sequence;
+    hub->complete_outbound(outbound->ticket);
+
+    auto control = std::async(std::launch::async, [&] {
+        std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> digest{};
+        endpoint.control_generic(0, nullptr, 0, 0.01, digest.data());
+    });
+    if (control.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        endpoint.request_progress_stop();
+        FAIL() << "control must time out before the running task completes";
+    }
+    try {
+        control.get();
+        ADD_FAILURE() << "control unexpectedly succeeded";
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("timed out waiting for the command lane"), std::string::npos);
+    }
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+        make_frame(remote_l3::FrameType::COMPLETION, sequence, remote_l3::encode_completion({sequence, 0, ""}))
+    );
+    WorkerEndpointProgress progress;
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+    ring.shutdown();
 }
 
 TEST(MpiDirectTransport, WorkerManagerStopSendsLifecycleShutdownAfterProgressStop) {

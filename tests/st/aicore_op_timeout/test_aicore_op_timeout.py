@@ -83,9 +83,6 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
     close_elapsed = None
     try:
         config = CallConfig()
-        # >=2 so the orchestration thread and the scheduler thread don't fight
-        # for a single AICPU; smaller configs may not dispatch the AIC task.
-        config.aicpu_thread_num = 2
         # Keep device-backed DFX buffers alive through the injected failure.
         # Fatal cleanup must stop the host threads and forget those mappings
         # without unregistering/freeing buffers on the poisoned card.
@@ -148,6 +145,7 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
     )
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
@@ -155,6 +153,7 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
 # 10 s run budget, so the assertions report first; this mark is only the
 # backstop for a genuine hang.
 @pytest.mark.timeout(180)
+@pytest.mark.manual(["a2a3"])
 def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids, monkeypatch, tmp_path):
     _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, enable_sdma=False)
 

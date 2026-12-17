@@ -13,13 +13,11 @@
 
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <new>
 #include <utility>
 #include <vector>
 
-#include "host/aligned_image_storage.h"
+#include "host/runtime_image_storage.h"
 #include "host/scratch_pool.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
@@ -37,16 +35,7 @@ class PreparedRunResources {
 public:
     struct CallableUse {};
 
-    // A published owner has a distinct lifetime from the runner's unfinished
-    // device-use record, but both hold exactly the same preparation backing.
-    static std::shared_ptr<const PreparedRunResources>
-    publish_owner(std::shared_ptr<const PreparedRunResources> resources) {
-        struct Owner {
-            std::shared_ptr<const PreparedRunResources> resources;
-        };
-        auto owner = std::make_shared<Owner>(Owner{std::move(resources)});
-        return std::shared_ptr<const PreparedRunResources>(owner, owner->resources.get());
-    }
+    void *heap_base() const { return heap_lease_.base; }
 
     struct TemporaryStorage {
         void *base{nullptr};
@@ -78,7 +67,7 @@ public:
         }
     };
 
-    using ImageStorage = AlignedImageStorage;
+    using ImageStorage = RuntimeImageStorage;
 
     struct ArenaRegion {
         ArenaRegion(DeviceArena::AllocFn alloc, DeviceArena::FreeFn free_fn, void *ctx) :
@@ -201,11 +190,9 @@ public:
         shared_resources_ = std::move(resources);
     }
 
-    // The prepared-resources object's lease on the retained staging block. It
-    // is held for as long as any owner (the run use, a published owner, or an
-    // caller-owned run) can reach this preparation; the block's owner uses
-    // this explicit count, not a shared_ptr count, to decide growth and
-    // retirement.
+    // The staging lease survives as long as any use or external owner can
+    // reach this preparation. The block uses this explicit count for growth
+    // and retirement.
     void hold_temporary(std::shared_ptr<TemporaryStorage> storage) {
         temporary_ = std::move(storage);
         if (temporary_) {
@@ -260,8 +247,6 @@ public:
         resources_(std::move(resources)) {}
     PreparedRunUse(const PreparedRunUse &) = delete;
     PreparedRunUse &operator=(const PreparedRunUse &) = delete;
-    PreparedRunUse(PreparedRunUse &&) noexcept = default;
-    PreparedRunUse &operator=(PreparedRunUse &&) noexcept = default;
     const std::shared_ptr<const PreparedRunResources> &resources() const { return resources_; }
 
     void note(WorkspaceManager::RunFact fact) {

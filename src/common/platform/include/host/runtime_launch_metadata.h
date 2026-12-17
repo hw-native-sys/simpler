@@ -10,11 +10,14 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 #include "common/host_api.h"
+#include "host/runtime_image_storage.h"
 #include "runtime_c_api.h"
 
 // One invocation's metadata values. DMA sources belong to the slot; publication
@@ -42,7 +45,7 @@ public:
 
     int prepare(
         const HostMetadataRegion *regions, size_t count, bool deliver_execution_image = false,
-        std::vector<HbgImageReference> *owner = nullptr
+        std::vector<HbgImageReference> *owner = nullptr, std::shared_ptr<const RuntimeImageStorage> image_owner = {}
     ) {
         if (count != 0 && regions == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         size_t total = 0;
@@ -65,6 +68,13 @@ public:
                 }
                 if (owner && (owner->data() != region.image_references || owner->size() != region.reference_count))
                     return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+                if (image_owner) {
+                    const auto base = reinterpret_cast<uintptr_t>(image_owner->storage.get());
+                    const auto source = reinterpret_cast<uintptr_t>(region.host_source);
+                    if (base == 0 || source < base || source - base > image_owner->capacity ||
+                        region.bytes > image_owner->capacity - (source - base))
+                        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+                }
                 image_seen = true;
                 continue;
             }
@@ -77,7 +87,15 @@ public:
         Region image{};
         for (size_t i = 0; i < count; ++i) {
             const auto *source = static_cast<const std::byte *>(regions[i].host_source);
-            Region region{regions[i].device_target, {source, source + regions[i].bytes}};
+            Region region{regions[i].device_target, {}};
+            if (deliver_execution_image && regions[i].execution_image && image_owner) {
+                // The slot detaches its staging before a later prepare can write it.
+                region.image_owner = image_owner;
+                region.image_source = source;
+                region.image_bytes = regions[i].bytes;
+            } else {
+                region.bytes.assign(source, source + regions[i].bytes);
+            }
             if (deliver_execution_image && regions[i].execution_image) {
                 region.mutable_prefix_bytes =
                     regions[i].mutable_prefix_bytes == UINT64_MAX ? regions[i].bytes : regions[i].mutable_prefix_bytes;
@@ -106,18 +124,62 @@ public:
     }
 
     size_t size() const { return bytes_; }
-    bool has_execution_image() const { return !execution_image_.bytes.empty(); }
+    bool has_execution_image() const { return execution_image_.size() != 0; }
     HostMetadataRegion execution_image() const {
         return {
             execution_image_.target,
-            execution_image_.bytes.data(),
-            execution_image_.bytes.size(),
+            execution_image_.data(),
+            execution_image_.size(),
             true,
             execution_image_.mutable_prefix_bytes,
             execution_image_.references.data(),
             execution_image_.references.size()
         };
     }
+    const std::shared_ptr<const RuntimeImageStorage> &execution_image_owner() const {
+        return execution_image_.image_owner;
+    }
+    // A private HBG snapshot leaves only the control header in the packet.
+    // A partial reset, a patched reference or an alias with a prerequisite
+    // requires the original image and its AICPU restoration order.
+    size_t snapshot_bytes() const {
+        const auto &image = execution_image_;
+        constexpr size_t header = HBG_SNAPSHOT_HEADER_BYTES;
+        const auto base = reinterpret_cast<uintptr_t>(image.target);
+        if (image.size() <= header || image.size() % header != 0 || base % header != 0 ||
+            image.size() > UINTPTR_MAX - base || image.mutable_prefix_bytes != image.size() ||
+            !image.references.empty())
+            return 0;
+        size_t total = 0;
+        for (const auto &region : regions_) {
+            const auto dst = reinterpret_cast<uintptr_t>(region.target);
+            if (region.size() > UINTPTR_MAX - dst || (dst < base + image.size() && base < dst + region.size()))
+                return 0;
+            if (region.size() > SIZE_MAX - (header - 1) - total) return 0;
+            total += snapshot_stride(region.size());
+        }
+        const size_t body = image.size() - header;
+        return body > SIZE_MAX - total ? 0 : total + body;
+    }
+
+    // Packing the immutable source and recording its copies must use identical
+    // offsets. The image body is the last write before the launch fork.
+    template <typename Visit>
+    int visit_snapshot_regions(Visit &&visit) const {
+        if (execution_image_.size() <= HBG_SNAPSHOT_HEADER_BYTES) return PTO_RUNTIME_ERR_INVALID_STATE;
+        size_t offset = 0;
+        for (const auto &region : regions_) {
+            const int rc = visit(region.target, region.data(), region.size(), offset);
+            if (rc != 0) return rc;
+            offset += snapshot_stride(region.size());
+        }
+        constexpr size_t header = HBG_SNAPSHOT_HEADER_BYTES;
+        const auto &image = execution_image_;
+        return visit(
+            static_cast<std::byte *>(image.target) + header, image.data() + header, image.size() - header, offset
+        );
+    }
+
     void clear() {
         regions_.clear();
         execution_image_ = {};
@@ -145,11 +207,22 @@ public:
     }
 
 private:
+    static size_t snapshot_stride(size_t bytes) {
+        constexpr size_t align = HBG_SNAPSHOT_HEADER_BYTES;
+        return (bytes + align - 1) & ~(align - 1);
+    }
+
     struct Region {
         void *target;
         std::vector<std::byte> bytes;
         uint64_t mutable_prefix_bytes{0};
         std::vector<HbgImageReference> references{};
+        std::shared_ptr<const RuntimeImageStorage> image_owner{};
+        const std::byte *image_source{nullptr};
+        size_t image_bytes{0};
+
+        const std::byte *data() const { return image_owner ? image_source : bytes.data(); }
+        size_t size() const { return image_owner ? image_bytes : bytes.size(); }
     };
     std::vector<Region> regions_;
     Region execution_image_{};

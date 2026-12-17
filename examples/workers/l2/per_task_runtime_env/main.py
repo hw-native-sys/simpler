@@ -158,9 +158,10 @@ def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> N
     expected = host_a + host_b
     host_out = torch.zeros(N_ROWS, N_COLS, dtype=torch.float32)
 
-    a_h = worker.malloc(NBYTES)
-    b_h = worker.malloc(NBYTES)
-    out_h = worker.malloc(NBYTES)
+    memory = worker.device_memory()
+    a_h = memory.malloc(NBYTES)
+    b_h = memory.malloc(NBYTES)
+    out_h = memory.malloc(NBYTES)
     worker.copy_to(a_h, host_a)
     worker.copy_to(b_h, host_b)
 
@@ -174,9 +175,9 @@ def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> N
     worker.run(chip_handle, args, config)
 
     worker.copy_from(host_out, out_h)
-    worker.free(a_h)
-    worker.free(b_h)
-    worker.free(out_h)
+    memory.free(a_h)
+    memory.free(b_h)
+    memory.free(out_h)
 
     assert torch.allclose(host_out, expected, rtol=1e-5, atol=1e-5), f"{label} result mismatch"
     print(f"[per_task_runtime_env] '{label}' golden check PASSED")

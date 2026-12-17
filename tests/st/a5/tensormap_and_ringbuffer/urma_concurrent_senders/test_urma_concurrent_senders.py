@@ -44,7 +44,7 @@ def concurrent_senders_orch(orch, callables, task_args, config):
                 domain[0].buffers[name].tensor((peers * count if name == "source" else count,), DataType.FLOAT32),
                 TensorArgType.INPUT,
             )
-        for name in ("out", "result", "records", "layout"):
+        for name in ("out", "result", "records"):
             args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, name)), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(domain.device_context(0, workspace_engines=("urma",)))
         for name in ("elems", "slots", "peers", "waves", "repeats", "independent"):
@@ -62,7 +62,7 @@ class _UrmaConcurrentSenders(SceneTestCase):
                 "orchestration": {
                     "source": "kernels/orchestration/concurrent_senders_orch.cpp",
                     "function_name": "aicpu_orchestration_entry",
-                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.OUT] + [D.IN] * 7,
+                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT] + [D.IN] * 7,
                 },
                 "incores": [
                     {
@@ -101,7 +101,6 @@ class _UrmaConcurrentSenders(SceneTestCase):
             TensorArg("out", torch.zeros(peers * slots * elems)),
             TensorArg("result", torch.zeros(peers * slots * elems)),
             TensorArg("records", torch.zeros((waves + 1) * slots * RECORD_WORDS + marker_words, dtype=torch.int64)),
-            TensorArg("layout", torch.zeros(16, dtype=torch.int64)),
             Scalar("elems", elems),
             Scalar("slots", slots),
             Scalar("peers", peers),
@@ -114,26 +113,21 @@ class _UrmaConcurrentSenders(SceneTestCase):
         pass
 
     def compare_outputs(self, test_args, golden_args, output_names, params):
-        width = int(test_args.layout[0])
         slots, peers, waves = (params[key] for key in ("slots", "peers", "waves"))
         elems = params.get("elems", TILE_ELEMS)
-        assert 0 < width <= slots
-        expected = torch.zeros(peers, slots * elems)
-        expected[:, : width * elems] = test_args.source.reshape(peers, -1)[:, : width * elems]
+        expected = test_args.source.reshape(peers, slots * elems)
         assert torch.equal(test_args.out.reshape(peers, -1), expected), "PUT -> deferred GET data mismatch"
         assert torch.equal(test_args.result.reshape(peers, -1), expected + 1), "deferred GET consumer mismatch"
-        records = test_args.records[: (waves + 1) * slots * RECORD_WORDS].reshape(waves + 1, slots, RECORD_WORDS)[
-            :, :width
-        ]
+        records = test_args.records[: (waves + 1) * slots * RECORD_WORDS].reshape(waves + 1, slots, RECORD_WORDS)
         assert torch.all(records[:, :, 0] == 1), f"missing/failed transfer records: {records[:, :, :8]}"
         for wave in range(waves + 1):
             rows = records[wave]
             if wave in (0, waves) or params.get("independent", 0) not in (1, 3):
-                assert len(set(rows[:, 1].tolist())) == width, "concurrent senders reused one physical queue owner"
+                assert len(rows[:, 24].unique()) == slots, "concurrent AIVs registered the same peer 1 completion row"
             assert torch.all(rows[:, 6] == 1), "expected the default single jetty per AIV and peer"
-            assert torch.all(rows[:, 23] > rows[:, 1] * rows[:, 6]), "sender exceeds the per-peer queue range"
-            peer_one_rows = rows[:, 23] + rows[:, 1] * rows[:, 6]
-            assert torch.equal(rows[:, 5], peer_one_rows), "queue row differs from peer and stable AIV identity"
+            qp_bases = rows[:, 1]
+            assert torch.all(qp_bases >= 0) and torch.all(qp_bases + rows[:, 6] <= rows[:, 23])
+            peer_one_rows = rows[:, 23] + qp_bases
             assert torch.equal(rows[:, 24], peer_one_rows), "peer 1 completion used another queue row"
             chunks = (elems * 4 + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)
             repetitions = params["repeats"] if wave < waves else 1
@@ -144,23 +138,30 @@ class _UrmaConcurrentSenders(SceneTestCase):
             assert torch.all(rows[:, 13] > rows[:, 12]), "first queue did not post any request"
             assert torch.equal(rows[:, 26], rows[:, 29] + rows[:, 28]), "peer 1 address differs from its MR offset"
             if peers == 2:
-                peer_two_rows = 2 * rows[:, 23] + rows[:, 1] * rows[:, 6]
+                peer_two_rows = 2 * rows[:, 23] + qp_bases
                 assert torch.equal(rows[:, 25], peer_two_rows), "peer 2 completion used another queue row"
                 assert torch.all(rows[:, 25] != rows[:, 24]), "different peers shared a physical queue row"
                 assert torch.all(rows[:, 14] > rows[:, 22]), "peer 2 queue did not post any request"
                 assert torch.equal(rows[:, 27], rows[:, 30] + rows[:, 28]), "peer 2 address differs from its MR offset"
             if params.get("independent") == 2 and wave < waves:
-                assert sorted(rows[:, 18].tolist()) == [0, 1], "MIX did not exercise both runtime AIV lanes"
-                assert len(set(rows[:, 1].tolist())) == 2, "MIX siblings shared a stable sender identity"
-        if width > 1:
+                roots = rows[:, 5].unique()
+                assert len(roots) == 1 and roots[0] != 0, "MIX AIVs used different or invalid domain workspaces"
+                blocks = rows[:, 3].unique()
+                assert len(blocks) == slots // 2 and len(blocks) >= 2
+                assert torch.all(rows[:, 21] == 2), "expected two physical AIV lanes per MIX block"
+                for block in blocks:
+                    siblings = rows[rows[:, 3] == block]
+                    assert sorted(siblings[:, 4].tolist()) == [0, 1], "MIX did not exercise both physical AIV lanes"
+                    assert sorted(siblings[:, 18].tolist()) == [0, 1], "MIX did not exercise both runtime AIV lanes"
+        if slots > 1:
             first = records[0]
             assert int(first[:, 8].max()) < int(first[:, 9].min()), "producer intervals did not overlap"
         if params.get("wrap"):
             owners = {}
             for row in records[:waves].reshape(-1, RECORD_WORDS):
-                sender = int(row[1])
-                if sender not in owners:
-                    owners[sender] = [
+                qp_base = int(row[1])
+                if qp_base not in owners:
+                    owners[qp_base] = [
                         int(row[12]),
                         int(row[16]),
                         int(row[13]),
@@ -169,23 +170,23 @@ class _UrmaConcurrentSenders(SceneTestCase):
                         int(row[10]),
                     ]
                 else:
-                    owners[sender][2] = max(owners[sender][2], int(row[13]))
-                    owners[sender][3] = max(owners[sender][3], int(row[17]))
-            wrapped = [sender for sender, (c0, b0, c1, b1, cd, bd) in owners.items() if c1 - c0 > cd and b1 - b0 > bd]
+                    owners[qp_base][2] = max(owners[qp_base][2], int(row[13]))
+                    owners[qp_base][3] = max(owners[qp_base][3], int(row[17]))
+            wrapped = [qp_base for qp_base, (c0, b0, c1, b1, cd, bd) in owners.items() if c1 - c0 > cd and b1 - b0 > bd]
             assert wrapped, f"no SQ/CQ pair wrapped: {owners}"
             print(f"URMA wrapped queue owners: {wrapped}")
         if params.get("independent") == 3:
             pending = records[1, :, 12] - records[1, :, 19]
             print(f"URMA reuse observation, submitted-minus-completed at entry: {pending.tolist()}")
         print(
-            f"URMA PER_PEER acceptance: senders={width}, peers={peers}, waves={waves}, "
+            f"URMA PER_PEER acceptance: AIVs={slots}, peers={peers}, waves={waves}, "
             f"jetties={sorted(set(records[:, :, 6].flatten().tolist()))}, "
             f"sq_depth={int(records[0, 0, 10])}, cq_depth={int(records[0, 0, 11])}"
         )
         if params.get("independent") == 2:
             print(
-                f"URMA MIX identities [stable, logical, raw CCE block, raw CCE subblock]: "
-                f"{records[0, :, 1:5].tolist()}, runtime lanes={records[0, :, 18].tolist()}"
+                f"URMA MIX [qpIdxBase, logical slot, CCE block, CCE subblock]: {records[0, :, 1:5].tolist()}, "
+                f"subblock dimensions={records[0, :, 21].tolist()}, peer 1 rows={records[0, :, 24].tolist()}"
             )
         if peers == 2:
             print(f"URMA per-peer queue rows [peer 1, peer 2]: {records[0, :, 24:26].tolist()}")
@@ -225,7 +226,7 @@ class TestUrmaMixSiblings(_UrmaConcurrentSenders):
             "platforms": ["a5"],
             "manual": True,
             "config": {"device_count": 2, "num_sub_workers": 0},
-            "params": {"slots": 2, "peers": 1, "waves": 3, "repeats": 4, "independent": 2},
+            "params": {"slots": 4, "peers": 1, "waves": 3, "repeats": 4, "independent": 2},
         }
     ]
 
@@ -250,9 +251,9 @@ class TestUrmaQueueWrap(_UrmaConcurrentSenders):
             "name": "queue_wrap",
             "platforms": ["a5"],
             "manual": True,
-            # One scheduler owner keeps the two producers on a bounded set of queues for physical ring reuse.
-            "config": {"device_count": 2, "num_sub_workers": 0, "aicpu_thread_num": 2},
-            "params": {"slots": 2, "peers": 1, "waves": 4097, "repeats": 8, "independent": 1, "wrap": True},
+            "config": {"device_count": 2, "num_sub_workers": 0},
+            # Cover two sender queues per scheduler across all four scheduler partitions.
+            "params": {"slots": 2, "peers": 1, "waves": 4097, "repeats": 32, "independent": 1, "wrap": True},
         }
     ]
 

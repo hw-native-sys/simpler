@@ -31,7 +31,7 @@ from _task_ids import hbg_sub_task, tmr_task
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CONSUMER = _ROOT / "examples/workers/l2/framework_eager/diagnostic_selection.py"
+_CONSUMER = _ROOT / "examples/workers/l2/framework_kernel/diagnostic_selection.py"
 
 
 def _load(path, name):
@@ -48,30 +48,32 @@ def consumer(monkeypatch):
     return _load(_CONSUMER, "diagnostic_consumer")
 
 
-def _write(folder, runtime, level, event, epoch):
+def _write(folder, runtime, level, event, sequence):
     if not level:
         return
     task = hbg_sub_task(1, 0) if runtime == "host_build_graph" else tmr_task(1, 0)
     capture = Capture(runtime=runtime, level=level)
     if level == 1:
-        capture.aicore_task(task_id=task, start=120, end=180, run_epoch=epoch)
+        capture.aicore_task(task_id=task, start=120, end=180)
     else:
-        capture.task(task_id=task, start=120, end=180, run_epoch=epoch)
+        capture.task(task_id=task, start=120, end=180)
     if level >= 3:
-        capture.sched_phase(phase=sorted(legal_phase_names(runtime, "aicpu"))[0], start=100, end=200, run_epoch=epoch)
-    (folder / "chip_swimlane_records.json").write_text(json.dumps(capture.build()))
+        capture.sched_phase(phase=sorted(legal_phase_names(runtime, "aicpu"))[0], start=100, end=200)
+    raw = capture.build()
+    raw["metadata"]["collection"] = {"execution_end": {"sequence": sequence, "status": 0, "dropped_records": 0}}
+    (folder / "chip_swimlane_records.json").write_text(json.dumps(raw))
     with (folder / "pmu.csv").open("w", newline="") as out:
         writer = csv.writer(out)
-        writer.writerow(["event_type", "run_epoch", "pmu_total_cycles"])
-        writer.writerow([event, epoch, 123])
+        writer.writerow(["event_type", "recording_key", "pmu_total_cycles", "execution_sequence"])
+        writer.writerow([event, 100 + sequence, 123, sequence])
 
 
 @pytest.fixture
 def exports(tmp_path, consumer):
     (tmp_path / "poison").mkdir()
     for index, (level, event) in enumerate(consumer._SELECTIONS):
-        folder = tmp_path / str(index)
-        folder.mkdir()
+        folder = tmp_path / str(index) / "recording_0" / f"execution_{index + 10}" if level else tmp_path / str(index)
+        folder.mkdir(parents=True)
         _write(folder, "host_build_graph", level, event, index + 10)
     return tmp_path
 
@@ -80,15 +82,15 @@ def test_canonical_reader_accepts_per_call_selections(consumer, exports):
     assert consumer._check_exports(exports, "host_build_graph") == [11, 12]
 
 
-def test_off_call_rejects_retained_swimlane_form_without_fixed_files(consumer, exports):
-    retained = exports / "3/swimlane-0"
-    retained.mkdir()
-    capture = Capture(runtime="host_build_graph", level=1).aicore_task(
-        task_id=hbg_sub_task(1, 0), start=120, end=180, run_epoch=13
-    )
-    artifact = retained / "records_e13.json"
-    artifact.write_text(json.dumps(capture.build()))
-    assert {task["run_epoch"] for task in read_perf_data(artifact)["tasks"]} == {13}
+def test_off_call_rejects_unexpected_execution(consumer, exports):
+    execution = exports / "3/recording_0/execution_13"
+    execution.mkdir(parents=True)
+    capture = Capture(runtime="host_build_graph", level=1).aicore_task(task_id=hbg_sub_task(1, 0), start=120, end=180)
+    artifact = execution / "chip_swimlane_records.json"
+    raw = capture.build()
+    raw["metadata"]["collection"] = {"execution_end": {"sequence": 13, "status": 0, "dropped_records": 0}}
+    artifact.write_text(json.dumps(raw))
+    assert {task["execution_sequence"] for task in read_perf_data(artifact)["tasks"]} == {13}
     assert not (exports / "3/chip_swimlane_records.json").exists()
     assert not (exports / "3/pmu.csv").exists()
     with pytest.raises(AssertionError):
@@ -103,26 +105,37 @@ def test_off_calls_allow_host_logs_without_diagnostic_records(consumer, exports)
 
 @pytest.mark.parametrize(
     "defect",
-    ["stale_level", "stale_event", "duplicate_epoch", "mixed_epoch", "stale_phase", "off_record", "poison", "missing"],
+    [
+        "stale_level",
+        "stale_event",
+        "duplicate_sequence",
+        "mixed_sequence",
+        "missing_phase",
+        "off_record",
+        "poison",
+        "missing",
+    ],
 )
 def test_actual_checker_rejects_misattribution(consumer, exports, defect):
-    folder = exports / "2"
+    folder = exports / "2/recording_0/execution_12"
     if defect == "stale_level":
         _write(folder, "host_build_graph", 1, 4, 12)
     elif defect == "stale_event":
         _write(folder, "host_build_graph", 3, 2, 12)
-    elif defect == "duplicate_epoch":
+    elif defect == "duplicate_sequence":
         _write(folder, "host_build_graph", 3, 4, 11)
-    elif defect == "mixed_epoch":
+    elif defect == "mixed_sequence":
         with (folder / "pmu.csv").open("a") as out:
-            out.write("4,11,123\n")
-    elif defect == "stale_phase":
+            out.write("4,112,123,11\n")
+    elif defect == "missing_phase":
         path = folder / "chip_swimlane_records.json"
         data = json.loads(path.read_text())
-        data["scheduler_records"]["streams"][0]["records"][0]["run_epoch"] = 11
+        del data["scheduler_records"]
         path.write_text(json.dumps(data))
     elif defect == "off_record":
-        _write(exports / "3", "host_build_graph", 1, 2, 13)
+        unexpected = exports / "3/recording_0/execution_13"
+        unexpected.mkdir(parents=True)
+        _write(unexpected, "host_build_graph", 1, 2, 13)
     elif defect == "poison":
         (exports / "poison/pmu.csv").write_text("late export")
     elif defect == "missing":
@@ -143,8 +156,8 @@ def transport(consumer, monkeypatch):
     stream = SimpleNamespace(npu_stream=17)
 
     class Run:
-        def __init__(self, selection, epoch):
-            self.selection, self.epoch = selection, epoch
+        def __init__(self, selection, sequence):
+            self.selection, self.sequence = selection, sequence
 
         def wait(self):
             assert events.count("submit") == 4 and "framework boundary" in events
@@ -152,7 +165,10 @@ def transport(consumer, monkeypatch):
                 raise error
             events.append("retire")
             folder, runtime, level, event = self.selection
-            _write(folder, runtime, level, event, self.epoch)
+            if level:
+                folder = folder / "recording_0" / f"execution_{self.sequence}"
+                folder.mkdir(parents=True)
+                _write(folder, runtime, level, event, self.sequence)
 
     class Worker:
         closed = False
@@ -243,7 +259,7 @@ def test_whole_consumer_freezes_config_and_retires_after_final_boundary(
 ):
     summary = consumer.run(runtime, 0, Path("recording.so"), tmp_path / "diagnostics", platform=platform)
     assert summary["platform"] == platform
-    assert summary["observed"] == [8, 12, 16, 20] and summary["run_epochs"] == [2, 3]
+    assert summary["observed"] == [8, 12, 16, 20] and summary["execution_sequences"] == [2, 3]
     assert summary["caller_configs_mutated"]
     assert [(level, event) for _, _, level, event in transport.snapshots] == [(0, 0), (1, 2), (3, 4), (0, 0)]
     assert (
@@ -266,10 +282,10 @@ def test_whole_consumer_unknown_completion_keeps_owners(consumer, transport, tmp
     assert all(not buffer.closed for frame in frames for buffer in frame["buffers"])
 
 
-@pytest.mark.parametrize("defect", [None, "wrong_value", "wrong_selection", "mixed_epoch", "missing_mutation"])
+@pytest.mark.parametrize("defect", [None, "wrong_value", "wrong_selection", "mixed_sequence", "missing_mutation"])
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
 def test_real_st_rejects_incomplete_summary(tmp_path, monkeypatch, defect, platform):
-    st = _load(_ROOT / "tests/st/worker/framework_eager/test_diagnostic_selection.py", "diagnostic_st")
+    st = _load(_ROOT / "tests/st/worker/framework_kernel/test_diagnostic_selection.py", "diagnostic_st")
     summary = dict(
         platform=platform,
         runtime="host_build_graph",
@@ -279,7 +295,7 @@ def test_real_st_rejects_incomplete_summary(tmp_path, monkeypatch, defect, platf
         calls=4,
         selections=[[0, 0], [1, 2], [3, 4], [0, 0]],
         caller_configs_mutated=True,
-        run_epochs=[2, 3],
+        execution_sequences=[2, 3],
         caller_thread=1,
         callback_threads=[2] * 4,
     )
@@ -287,8 +303,8 @@ def test_real_st_rejects_incomplete_summary(tmp_path, monkeypatch, defect, platf
         summary["observed"] = [8, 12, 16, -1998]
     elif defect == "wrong_selection":
         summary["selections"] = [[0, 0], [1, 2], [1, 2], [0, 0]]
-    elif defect == "mixed_epoch":
-        summary["run_epochs"] = [2, 2]
+    elif defect == "mixed_sequence":
+        summary["execution_sequences"] = [2, 2]
     elif defect == "missing_mutation":
         summary["caller_configs_mutated"] = False
     result = SimpleNamespace(

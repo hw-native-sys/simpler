@@ -161,7 +161,11 @@ extern "C" rtError_t rtMemcpyAsync(
 ) {
     static auto real = next_symbol<decltype(&rtMemcpyAsync)>("rtMemcpyAsync");
     const int rc = real(destination, capacity, source, bytes, kind, stream);
-    if (observe_publications && rc == 0 && kind == RT_MEMCPY_HOST_TO_DEVICE)
-        captured_submission.publications.push_back({destination, source, bytes});
+    if (observe_publications && rc == 0 && (kind == RT_MEMCPY_HOST_TO_DEVICE || kind == RT_MEMCPY_DEVICE_TO_DEVICE)) {
+        using capture_test::PublicationSource;
+        const auto source_kind =
+            kind == RT_MEMCPY_DEVICE_TO_DEVICE ? PublicationSource::Device : PublicationSource::Host;
+        captured_submission.publications.push_back({destination, source, bytes, source_kind});
+    }
     return rc;
 }

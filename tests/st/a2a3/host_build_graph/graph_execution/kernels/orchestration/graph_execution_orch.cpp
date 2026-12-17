@@ -22,7 +22,7 @@
 namespace {
 
 // Which kernel the second task runs. A construction parameter rather than a boundary
-// scalar: the recorded Definition hard-codes the choice, so two variants are two Graphs.
+// scalar: the recorded Graph hard-codes the choice, so two variants are two Graphs.
 struct LayerConfig : simpler::hbg::ConfigBase {
     explicit LayerConfig(int v) :
         variant(v) {}

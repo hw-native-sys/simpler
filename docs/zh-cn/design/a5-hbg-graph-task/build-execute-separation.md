@@ -1,8 +1,10 @@
 # HBG 调度设计：提前准备、最小领取与轻量等待
 
+> **历史文档。** 本页保留旧版A5 HBG resident 调度设计及其测量。文中的“当前”指当时的版本。现行协议见 [A5 HBG 日历调度](../../../../src/a5/runtime/host_build_graph/README.md)。
+
 全局自取与簇内 MIX 共用执行入口。每核从原自取记录或本 lane 的 MIX 记录执行；每簇 AIV0 发布 MIX 描述符，Host 计算的 rank 和每 lane 阈值约束互相冲突的资源承诺。任务形状和启动检查见[协作任务的 Host 准备与 Device 校验](admission-preparation.md)。
 
-在 A5 HBG 的 L3 图上，普通自取路径依次可见查目录、领执行票、本核准备、fanin 检查和执行。MIX 的 AIV0 在本簇有空闲 SSBUF 槽位时领取一个 block 的执行票，随即发布本代描述符。活动成员按各自的 lane 接收 Host 预建的 Call。泳道图中 `CLAIM_EXECUTE` 表示领执行票，`DISPATCH · notify_mix_members` 表示簇内通知。执行许可、对后继发布完成贡献和本核退役分别计时。各阶段和短调用的显示规则见[芯片泳道图说明](../../../dfx/chip-swimlane-profiling.md#a5-hbg-scalar-detail-at-level-3)。
+在 A5 HBG 的 L3 图上，普通自取路径依次可见查目录、领执行票、本核准备、fanin 检查和执行。MIX 的 AIV0 在本簇有空闲 SSBUF 槽位时领取一个 block 的执行票，随即发布本代描述符。活动成员按各自的 lane 接收 Host 预建的 Call。泳道图中 `CLAIM_EXECUTE` 表示领执行票，`DISPATCH · notify_mix_members` 表示簇内通知。执行许可、对后继发布完成贡献和本核退役分别计时。各阶段和短调用的显示规则见[芯片泳道图说明](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f/docs/dfx/chip-swimlane-profiling.md#a5-hbg-scalar-detail-at-level-3)。
 
 设计参考 `atomic_probe/pa_scheduler/cross_core_only_scheduler` 的有序领取与固定归属。Host 根据现有数据和 Graph 控制依赖生成稳定拓扑序，提前构造不可变 Call。Device 按序分发，接收本执行者的数据并准备，条件满足后原地执行。性能裁决沿用[7 组 AICore L0 口径](#performance-retention-policy)。
 
@@ -694,24 +696,11 @@ Host 根据折叠控制节点、展开 Graph 后的实际依赖找出全部设�
 
 当前组的条件条目由本核登记和封口。检查时读取真实通知地址。CCU 的读清顺序、SDMA 的阈值语义以及消费者获取输入的可见性边界照常生效。
 
-### 按 lane 分类完成能力
+### Deferred completion 登记
 
-`async_capability` 是 kernel 的静态完成合同，随 CoreCallable 保存并进入缓存身份。当前兼容阶段在注册入口把缺失声明、`None`、条件字段为零的显式 `UNKNOWN`，以及旧序列化格式的全零声明，统一转换为 `DEFERRED(max_conditions=64, condition_types=3)`。不得把未知能力当作同步，也不能由某次运行没有登记条件推断为同步。转换在持有的副本上完成，缓存身份使用转换后的声明，不修改调用者的原始缓冲区。非法类型、版本、字段及边界仍报错；显式 UNKNOWN 携带非零条件字段也不接受。
+Host 为每个参与 kernel 的 block 和 lane 准备完成记录。每条记录最多登记 64 个条件。设备在 kernel 返回时读取本次实际登记。没有登记时提交执行和完成两个信用。有登记时提交执行信用，等实际信号满足后再提交完成信用。一个 1C2V block 的目标是六个信用。
 
-公共 `set_callable_tables()` 保持四参数接口。A5 HBG 在准备阶段通过 HostApi，按当前 callable ID 借用注册器持有的只读能力表，并校验其长度与函数表一致；重新绑定或查询失败都会清除旧能力引用。能力表随 callable 注册生命周期保留，不在每次准备时复制。TMR 不获取该视图，也不参与能力表绑定。
-
-Host 和 Device 内部只保留 `SYNCHRONOUS`、`DEFERRED` 两态，不恢复 UNKNOWN 调度分支。注册入口验证并归一化每个 kernel，包括本次未使用的入口。Host 在 Graph 展开后只按本次实际可执行的 leaf kernel、每个活动 lane 选择容量；未使用的合法 DEFERRED 声明不会给纯同步图增加异步布局。补齐上游准确声明仍有价值：未知入口按最大容量保留异步上下文和 P/Q 完成协议，只有显式 SYNCHRONOUS 才能享受零布局和同步快速路径。
-
-- `SYNCHRONOUS` 任务在 kernel 返回时完成，可以向其他 rank 发信号。需要等待其他 rank 信号的 kernel 必须声明为 `DEFERRED` 并登记完成条件。本核流水线同步和同卡 `sync_start` 组内协作仍按各自协议执行。Host 为同步任务分配零条件容量，Device 只提交物理完成 P。
-- `DEFERRED`：Host 按已验证的条件上界和类型声明分配；Device 返回时提交 P，空登记或最终 CHECK 提交 Q。
-
-纯同步图的 async layout 大小为零，不准备异步上下文，不探测 activity，也不运行 CHECK 服务。混合图只为可能异步的 lane 保留资源；同步 lane 不因同 task 或同图中其他 lane 的能力而分配异步组。预备 context 明确写入零 async 字段和无效 group 索引，重放不能沿用先前执行的登记状态。
-
-CntNotify 每任务目标贡献为 `block_num × (active_lane_count + possible_async_lane_count)`。同步普通执行返回仅写一次 INC；可能异步的普通执行零登记时可合并提交 P/Q 两个信用。有异步登记时，P/Q 分开提交。MIX 的 Q 只由具有异步组的 lane 提交，每个活动 lane 在自己的成功返回路径提交一份 P。例：AIC 同步、两个 AIV 可能异步，每 block 为 P3+Q2，共5，不是6。
-
-SYNCHRONOUS 只描述自身完成语义，不表示前驱数据已经可见。前驱逻辑 DONE、正常依赖获取和必要的缓存/顺序操作仍然成立。Host 沿真实依赖传播 DEFERRED 祖先信息，只对确有此类祖先的任务设置输入获取标记；其他任务不查询全图 activity。所有执行计划都必须基于入口归一化后的能力完成这个计算，内部缺失或无效能力仍拒绝准备。带标记的消费者保留实际执行核上的获取。不能因为消费者自身同步就删除异步前驱的数据可见性保证。
-
-验证关注纯同步图零布局、混 lane 信用总数、DEFERRED 的零登记/实际 CHECK、UNKNOWN 和旧调用归一化、无效声明被拒绝和重放。未知入口即使本次没有实际登记也走空 seal；真实登记仍等待 CHECK 提交 Q，不能提前发布 DONE。性能仍使用同一份业务二进制与注册元数据，对照 7 组 AICore L0 wall；声明来源和实际生效覆盖需要一并记录，不把未传入 runtime 的源码分类当成优化已生效。
+Host 沿展开后的依赖传播输入可见性要求。后继观察到前驱逻辑完成后，仍在实际执行核上获取输入。
 
 ### CntNotify 资源复用与控制状态选型
 
@@ -777,7 +766,7 @@ Host 规划按拓扑秩从近到远遍历真实前驱，遇到最近且容量足
 - 当前优化目标先减少同地址 atomic 请求，再减少 atomic 总调用及重复 ld_dev。每项策略比较同一组输入下 7 个 AICore L0 均值的总和及逐项变化：功能正确、明确消减冗余 atomic／ld_dev 且总和回退不超过0.5%时可保留，回退超过0.5%则撤回。计数减少和耗时收益分别提供证据，不能将新增 DCCI/DSB、普通读写或其他地址竞争隐去。percounter 作为定位参照，比较结论须由可比版本、输入及计时边界的实际对照支持。5 µs 交接用于分析关键路径，不能替代 7 组指标。
 - 最终性能以 AICore L0 `chip.run.runner_run.aicore_wall` 为准：在无 L1/L3 插桩的运行中，直接取所有实际 AIC/AIV kernel 的最晚 end 减最早 begin，包含首尾之间的调度空洞、依赖和通信等待，排除头尾 AICPU 开销。每个用例在同一设备分配内按 A×5、B×5、B×5、A×5 的顺序对照。A 为基线，B 为候选。每段先预热再计时 5 轮，预热排除在外。报告四段均值，并用每个版本各 10 轮的均值计算变化；无 kernel 的核不参与归并，缺失或无效时间戳不能用 Device wall 代替。HBG、基线及 percounter 必须核实同一首尾边界；percounter 原调度循环窗口不得直接冒充 kernel 首尾窗口。L1/L3 只用于定位。
 - 双卡用例每轮先做跨卡 Device 同步，再开始上述 L0 计时。测试启动门必须位于 AICPU 计时入口之前：两卡完成本轮入队后才允许设备会合，随后执行原有 AICPU/AICore 流程；同步门自身等待不计入 AICore L0；只有首末实际 kernel 之间的计算、调度空洞及通信等待计入，AICPU 启停与首末 kernel 之外的准备、退出不计入主指标。单卡不加门。每轮取两个 rank 的本卡耗时最大值，再对十轮求均值；不得跨卡相减硬件计数器或从旧样本减去估计的启动差。基线、候选与 percounter 均须使用同一门；旧的未同步双卡数据另标口径，不能直接作为新口径基线。
-- 性能验收使用 `dsv41_scheduler` 当前清单的 7 组配对对照，保持各组原 kernel、输入、图、sync_start 配置一致。6 组回放须通过数值验证；新版原生 MoE 沿用已约定的72/72性能专用模式，明确标记 `numerical_validation:false`，不能把执行成功当作数值通过；全部 7 组（含 MoE 与 layers_19_21 通信场景）的 AICore L0 均值之和决定是否保留，同时披露逐项回退；Graph、MIX、sync_start、defer_wait 的通用功能另按上述合同验证。单个 SWA 或其他模型的收益不能替代全套结果。
+- 当时的性能验收使用历史套件的 7 组配对对照，保持各组原 kernel、输入、图、sync_start 配置一致。6 组回放须通过数值验证；新版原生 MoE 沿用已约定的72/72性能专用模式，明确标记 `numerical_validation:false`，不能把执行成功当作数值通过；全部 7 组（含 MoE 与 layers_19_21 通信场景）的 AICore L0 均值之和决定是否保留，同时披露逐项回退；Graph、MIX、sync_start、defer_wait 的通用功能另按上述合同验证。单个 SWA 或其他模型的收益不能替代全套结果。
 - 所有硬件任务使用 `task-submit --device auto --device-num N`，在任务内使用并记录实际 `TASK_DEVICE`；attention 单卡，同一分配内做配对对照，记录先后顺序。
 - L1/L3 也区分预热与正式采集；不从单条交接里扣除整次 L1−L0，不累加跨核或嵌套 span 冒充串行耗时。5 µs 判断同时报告低扰动观测、采集开销和未达标原因。
 - 对照完整目标方案前后，并保留各独立改动的归因。常规性能改动以综合收益决定保留，1% 收益也记录；已证明消减冗余 atomic／ld_dev 的结构性修改适用上述不超过0.5%回退的保留例外，超过0.5%则撤回；回退如实记录。无 ±5% 忽略区间。有收益的独立修改分别本地 commit，未经允许不 push。
@@ -785,4 +774,4 @@ Host 规划按拓扑秩从近到远遍历真实前驱，遇到最近且容量足
 
 比较容量时固定执行结构。每行列出 W1、W2、W3、W4 四档同卡耗时，报告 7 项总和和各档相对 W4 的变化。单列 `G_worker/G_dep`、block 起跑跨度、实际参与核数/组数和域内进展；首次 kernel 提前不能代替 7 组 L0 均值总和改善。
 
-当前清单使用 `pypto_lib_latest` 的七个原生用例。单卡运行 `swa`、`c2a_full`、`c1a_reindex`、`c1a_reuse`、`engram`，双卡运行 `moe` 和 `layers_19_21`。用例集以 [list_cases.py](../../../../tests/fdwic/dsv41_scheduler/production/list_cases.py) 的输出为准。
+历史验收使用 `pypto_lib_latest` 的七个原生用例。单卡运行 `swa`、`c2a_full`、`c1a_reindex`、`c1a_reuse`、`engram`，双卡运行 `moe` 和 `layers_19_21`。旧用例清单见 [list_cases.py](https://github.com/hw-native-sys/simpler/blob/1ea06c2aee35993c288887582cb7f802b2724546/tests/fdwic/dsv41_scheduler/production/list_cases.py)。目前按 [pypto-lib 基准测试指南](../../../../.claude/skills/dsv41-scheduler-benchmark/references/pypto-lib.md)运行真实模型用例。

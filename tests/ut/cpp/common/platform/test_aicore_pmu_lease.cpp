@@ -133,20 +133,19 @@ namespace {
 constexpr int kDevice = 0;
 constexpr const char *kVisibleDevices = "ASCEND_RT_VISIBLE_DEVICES";
 
-// A release naming an epoch that never acquired leaves the channel alone.
 TEST(AicorePmuLeaseTest, ReleaseWithoutAcquireIsANoop) {
     calls().reset();
     AicorePmuLease lease;
-    EXPECT_TRUE(lease.acquire(kDevice, /*run_epoch=*/1));
+    EXPECT_TRUE(lease.acquire(kDevice, /*recording_key=*/1));
     EXPECT_EQ(calls().started.size(), 1U);
 
     // The rollback path for a run an earlier collector refused: it reaches the
     // release without ever having reached the acquire.
-    lease.release(/*run_epoch=*/2);
+    lease.release(/*recording_key=*/2);
     EXPECT_TRUE(calls().stopped.empty());
     EXPECT_TRUE(lease.held());
 
-    lease.release(/*run_epoch=*/1);
+    lease.release(/*recording_key=*/1);
     EXPECT_EQ(calls().stopped.size(), 1U);
     EXPECT_FALSE(lease.held());
 }
@@ -243,7 +242,7 @@ TEST(AicorePmuLeaseTest, RemappedDeviceIsTranslatedBeforeTheHalCall) {
 
     {
         AicorePmuLease lease;
-        EXPECT_TRUE(lease.acquire(/*device_id=*/1, /*run_epoch=*/1));
+        EXPECT_TRUE(lease.acquire(/*device_id=*/1, /*recording_key=*/1));
         ASSERT_EQ(calls().started.size(), 1U);
         EXPECT_EQ(calls().started[0], 6U);
         lease.release(1);

@@ -44,12 +44,15 @@ struct ChipRunState {
     // because a queued run prepares at the front, long after its submit.
     NativeRunProvenance provenance{};
     volatile int32_t *accepted_state{nullptr};
+    const int32_t *peer_cancel_request{nullptr};
+    std::shared_ptr<ChipRunCancelFlag> owned_peer_cancel;
     int32_t accepted_value{0};
     ChipWorkerNativeRun native_run{};
     void *caller_stream{nullptr};
     Phase phase{Phase::QUEUED};
     ChipRunPreparationDisposition disposition{ChipRunPreparationDisposition::VALIDATED_ONLY};
     bool pipeline_leased{true};
+    bool prepare_at_front{false};
     bool activated{false};
     bool crossed_launch_fence{false};
     bool depth_one_fallback{false};
@@ -59,7 +62,7 @@ struct ChipRunState {
     // round, because what clears it is another run's retirement rather than
     // this run reaching the front. A run carrying it owns resources an
     // unprepared run does not, so every abandonment path gives them back.
-    bool resource_wait{false};
+    ChipWorkerNativeRun waiting_attempt;
     // The backend declined to order this run behind the run ahead of it. Kept
     // per run because the pair cannot change while both are live: the run ahead
     // stays ahead until it retires, and this one then reaches the front and
@@ -83,6 +86,10 @@ struct ChipRunState {
     uint64_t credit_blocked_generation{0};
     bool credit_deadline_set{false};
     std::chrono::steady_clock::time_point credit_deadline{};
+    // The requested observer of the executing head stays active until
+    // retirement. The runtime owns the actual synchronization deadlines.
+    bool observation_started{false};
+    bool observes_shared_streams{false};
     // Every device span this run names is covered by a caller allocation of
     // this device context, and this run holds the borrow over each. Set once at
     // admission and cleared at release, so it answers "may this run join".
@@ -211,6 +218,11 @@ struct ChipRunLaneState {
         if (admission_stopped) throw std::runtime_error("chip run lane has stopped admitting runs");
         if (poison != nullptr) rethrow_as_poisoned(poison);
         worker->validate_execution_context();
+    }
+
+    void require_reclamation_allowed() const {
+        if (retention_fenced)
+            throw std::runtime_error("chip run resources are retained until terminal peer stop is confirmed");
     }
 
     // Caller-owned runs remain in fifo for lifetime tracking;
@@ -346,29 +358,28 @@ struct ChipRunLaneState {
      * host-orchestration phase state is held per pipeline slot, and everything
      * it hands to the resident collector is published under this claim.
      *
-     * The predecessor's shape does. A successor's preparation runs its own host
-     * graph build, which may read the bytes of a device argument, and what keeps
-     * that read off bytes this run has not produced is this run's declaration of
-     * what it produces — which covers only spans whose owner it could prove. A
-     * predecessor holding no borrow over every device span it names has no such
-     * proof, so it carries no preparation either: its successor prepares at the
-     * front, after it has retired. That is the same condition `joinable_shape`
-     * puts on the launch, applied to the earlier boundary.
+     * When preparation can inspect application DEVICE values, every predecessor
+     * span needs a borrow so its pending writes can be tracked. A backend that
+     * only binds their addresses can prepare behind the same FIFO head.
      */
     bool permits_native_successor(const ChipRunState &predecessor) const {
-        if (!worker->supports_concurrent_native_prepare()) return false;
         if (predecessor.phase != ChipRunState::Phase::LAUNCHED) return false;
-        return joinable_shape(predecessor);
+        const int mode = worker->native_prepare_mode();
+        if (mode <= PTO_NATIVE_PREPARE_UNAVAILABLE) return false;
+        return mode == PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY || joinable_shape(predecessor);
     }
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
         run->native_run = worker->prepare_native_run_for_lane(
             run->callable_id, &run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
-            run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_
+            run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
+            run->waiting_attempt
         );
+        run->waiting_attempt = {};
         run->phase = ChipRunState::Phase::PREPARED;
         run->disposition = ChipRunPreparationDisposition::NATIVE_PREPARED;
+        if (run->peer_cancel_request != nullptr) worker->bind_peer_cancel(run->native_run, run->peer_cancel_request);
     }
 
     void poison_with(const std::shared_ptr<ChipRunState> &run, std::exception_ptr error) {
@@ -384,9 +395,10 @@ struct ChipRunLaneState {
      * discharges whatever this identity did establish, which after a throw here is nothing.
      *
      * No direction is recorded — `ChipStorageTaskArgs` carries no tag — so the borrow says only
-     * that this run may reach those bytes, which is what a release has to respect either way. A
-     * run whose spans do not all resolve still holds the known allocations and stays on the
-     * serial path. Unknown external storage retains the caller's lifetime obligation.
+     * that this run may reach those bytes, which is what a release has to respect either way.
+     * Incomplete coverage preserves the borrows on known allocations and prevents joined launch.
+     * The caller owns the lifetime of external storage. An address-only backend can prepare a
+     * successor while such a predecessor is running.
      *
      * The span is the tensor's `nbytes()`, while the runtime's bind names `buffer.size` for the
      * same tensor. Both resolve to the containing allocation, so they agree on every question
@@ -426,15 +438,12 @@ struct ChipRunLaneState {
      * than handing its borrows back.
      */
     bool release_run_plan(const std::shared_ptr<ChipRunState> &run) noexcept {
-        if (!run->resource_wait) return true;
-        run->resource_wait = false;
+        if (!run->waiting_attempt) return true;
         if (worker == nullptr) return true;
         int rc = 0;
         try {
-            // Zero epoch: a run whose prepare asked to wait never received a
-            // native-run identity, and the slot holds exactly one plan, so the
-            // slot alone names what has to be given back.
-            rc = worker->abort_run_plan(run->lease.slot_id, 0);
+            rc = worker->abort_run_plan(run->waiting_attempt);
+            if (rc == 0) run->waiting_attempt = {};
         } catch (...) {
             rc = -1;
         }
@@ -471,10 +480,8 @@ struct ChipRunLaneState {
             if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
                 char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
                 const int size = std::snprintf(
-                    attrs, sizeof(attrs),
-                    "ctx=%p borrow=%llu ep=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
+                    attrs, sizeof(attrs), "ctx=%p borrow=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
                     worker->device_ctx_, static_cast<unsigned long long>(borrow_identity(*run)),
-                    static_cast<unsigned long long>(run->native_run.run_epoch),
                     static_cast<unsigned long long>(run->lease.generation),
                     static_cast<unsigned long long>(run->dispatch_id), run->lease.slot_id,
                     static_cast<unsigned long long>(run->run_id), proven_done ? 1 : 0, proven_done ? 0 : 1
@@ -490,19 +497,23 @@ struct ChipRunLaneState {
         run->device_spans_borrowed = false;
     }
 
-    void retire_execution(const std::shared_ptr<ChipRunState> &run) {
-        // The execution queue ends here. The live handle still owns semantic
-        // observation and Program IO; neither is a prerequisite of a successor.
+    void retire_execution(const std::shared_ptr<ChipRunState> &run, bool observing = false) {
+        // Physical retirement returns execution capacity. The handle still owns its result and Program IO.
         completed.push_back(run);
         release_device_spans(run, true);
         run->phase = ChipRunState::Phase::ENDED;
         const auto it = std::find(fifo.begin(), fifo.end(), run);
         if (it != fifo.end()) fifo.erase(it);
+        if (run->owner == ChipRunOwner::Lane && run->observes_shared_streams &&
+            (observing || run->observation_started)) {
+            const auto next = execution_at(0);
+            if (!next || !next->crossed_launch_fence) launch_observer = run;
+        }
     }
 
-    void wait_for_execution(const std::shared_ptr<ChipRunState> &run) {
+    void wait_for_execution(const std::shared_ptr<ChipRunState> &run, bool observing = false) {
         worker->wait_native_run_completion(run->native_run);
-        retire_execution(run);
+        retire_execution(run, observing);
     }
 
     bool transfer_framework(const std::shared_ptr<ChipRunState> &run) {
@@ -551,11 +562,16 @@ struct ChipRunLaneState {
                 run->error == nullptr && prior_poison == nullptr && joined_failure == nullptr,
                 &run->native_context_destroyed
             );
+        } catch (const CoreSwimlaneCaptureFailed &) {
+            if (run->error == nullptr) run->error = std::current_exception();
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
             if (run->error == nullptr) run->error = finalize_error;
-            if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
+            if (!finalized) {
+                worker->withhold_native_run_outputs(run->native_run);
+                poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
+            }
         }
         if (joined_failure != nullptr && !no_submission_released) poison_with(run, joined_failure);
         if (prior_poison != nullptr && run->error == nullptr) run->error = prior_poison;
@@ -585,11 +601,16 @@ struct ChipRunLaneState {
         auto it = std::find(fifo.begin(), fifo.end(), run);
         if (it != fifo.end()) fifo.erase(it);
         const auto observed = std::find(completed.begin(), completed.end(), run);
+        if (launch_observer == run) launch_observer.reset();
         if (observed != completed.end()) completed.erase(observed);
     }
 
     void fail_prepare(const std::shared_ptr<ChipRunState> &run) noexcept {
         run->error = std::current_exception();
+        if (run->phase == ChipRunState::Phase::PREPARED) {
+            retire_unlaunched(run);
+            return;
+        }
         bool inputs_released = false;
         try {
             std::rethrow_exception(run->error);
@@ -605,6 +626,18 @@ struct ChipRunLaneState {
         run->phase = ChipRunState::Phase::TERMINAL;
         const auto position = std::find(fifo.begin(), fifo.end(), run);
         if (position != fifo.end()) fifo.erase(position);
+    }
+
+    bool cancel_before_launch(const std::shared_ptr<ChipRunState> &run) noexcept {
+        if (run->peer_cancel_request == nullptr || __atomic_load_n(run->peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+            return false;
+        try {
+            throw std::runtime_error("peer failed in the same run before launch");
+        } catch (...) {
+            run->error = std::current_exception();
+        }
+        retire_unlaunched(run);
+        return true;
     }
 
     void fail_launch(const std::shared_ptr<ChipRunState> &run) noexcept {
@@ -634,7 +667,7 @@ struct ChipRunLaneState {
             }
             return;
         }
-        if (!run->activated || run->phase == ChipRunState::Phase::LAUNCHED ||
+        if ((!run->activated && !run->prepare_at_front) || run->phase == ChipRunState::Phase::LAUNCHED ||
             run->phase == ChipRunState::Phase::TERMINAL) {
             return;
         }
@@ -648,19 +681,20 @@ struct ChipRunLaneState {
                 // without launching: the run ahead of it is what frees those
                 // resources, and the progress that retires it is the same
                 // progress that brings this run back here.
-                run->resource_wait = true;
                 return;
             } catch (...) {
                 fail_prepare(run);
                 return;
             }
-            run->resource_wait = false;
         }
+        if (!run->activated) return;
         // Read before the attempt, so a release landing between the two cannot
         // be missed by a waiter that parks on it.
         const uint64_t generation_before = credit_generation();
         try {
-            if (worker->launch_native_run(run->native_run, run->caller_stream) ==
+            if (cancel_before_launch(run)) return;
+            if (launch_observer) return;
+            if (worker->launch_native_run(run->native_run, run->caller_stream, &run->observes_shared_streams) ==
                 ChipWorker::NativeLaunch::DiagnosticCreditFull) {
                 note_credit_blocked(run, generation_before, /*at_front=*/true);
                 return;
@@ -714,14 +748,13 @@ struct ChipRunLaneState {
         } catch (...) {
             run->error = std::current_exception();
         }
-        // The carrier is retired before anything is called released. A run
-        // that reached PREPARED owns a native run on the worker — the
-        // runtime's own prepared state, its bindings and its entry in
-        // `native_runs_` — and only `finalize_native_run` destroys it.
-        // Marking the run terminal without that leaves the carrier live for
-        // the worker's whole life and makes the slot's reuse a claim rather
-        // than a fact. A QUEUED run never crossed that boundary and owns no
-        // carrier, but may still own a waiting plan.
+        retire_unlaunched(run);
+        return true;
+    }
+
+    void retire_unlaunched(const std::shared_ptr<ChipRunState> &run) noexcept {
+        // PREPARED owns a carrier and bindings until finalize succeeds.
+        // QUEUED may own a waiting plan but has no carrier.
         bool finalized = true;
         if (run->phase == ChipRunState::Phase::PREPARED) {
             try {
@@ -748,7 +781,6 @@ struct ChipRunLaneState {
         run->phase = ChipRunState::Phase::TERMINAL;
         auto it = std::find(fifo.begin(), fifo.end(), run);
         if (it != fifo.end()) fifo.erase(it);
-        return true;
     }
 
     /** How many runs in the queue have crossed the launch boundary. */
@@ -772,9 +804,9 @@ struct ChipRunLaneState {
      * caller's. What brings it inside the scope is the borrow: a run holds one
      * over the caller allocation covering every device span it names, so the
      * caller's release is refused for as long as the device may still reach
-     * those bytes. Joined launch requires full coverage: unresolved spans keep
-     * the run on the serial path, with their lifetime guaranteed by the caller.
-     * Known allocations remain borrowed even when coverage is incomplete.
+     * those bytes. Joined launch requires full coverage for each run.
+     * The caller guarantees the lifetime of unresolved spans, and known
+     * allocations remain borrowed when coverage is incomplete.
      */
     static bool joinable_shape(const ChipRunState &run) {
         for (int32_t i = 0; i < run.args.tensor_count(); ++i) {
@@ -806,7 +838,7 @@ struct ChipRunLaneState {
      * for one more. `permits_joined_diagnostic_launch` decides the first here,
      * and asks the backend the second.
      */
-    bool permits_joined_launch(const ChipRunState &predecessor, const ChipRunState &successor) const {
+    bool permits_joined_launch(const ChipRunState &predecessor, const ChipRunState &successor, size_t launched) const {
         if (!worker->supports_joined_native_launch()) return false;
         if (predecessor.phase != ChipRunState::Phase::LAUNCHED) return false;
         if (successor.phase != ChipRunState::Phase::PREPARED) return false;
@@ -815,6 +847,9 @@ struct ChipRunLaneState {
         if (!joinable_shape(predecessor) || !joinable_shape(successor)) return false;
         if (worker->holds_live_comm_resources()) return false;
         if (predecessor.config.diagnostics_any() || successor.config.diagnostics_any()) {
+            // The collector may have granted fewer epochs than the slot
+            // directory. A refusal here can clear as the oldest run retires.
+            if (launched >= worker->retained_epoch_limit_granted_) return false;
             return permits_joined_diagnostic_launch(predecessor, successor);
         }
         return true;
@@ -841,6 +876,7 @@ struct ChipRunLaneState {
         const CallConfig &pred = predecessor.config;
         const CallConfig &succ = successor.config;
         if (pred.enable_chip_swimlane != succ.enable_chip_swimlane) return false;
+        if (pred.enable_core_swimlane != succ.enable_core_swimlane) return false;
         if (pred.enable_dump_args != succ.enable_dump_args) return false;
         if (pred.enable_pmu != succ.enable_pmu) return false;
         if (pred.enable_dep_gen != succ.enable_dep_gen) return false;
@@ -850,7 +886,8 @@ struct ChipRunLaneState {
 
     /**
      * Launch the front, then every activated run behind it that may follow it
-     * onto the device, up to the configured launch depth.
+     * onto the device. Every prepared run already owns a slot. A smaller
+     * capacity report affects new leases only.
      *
      * The launched runs are a prefix of the queue: only the front is launched
      * on its own, and each further one is ordered behind the newest launched
@@ -877,16 +914,18 @@ struct ChipRunLaneState {
         launch_front();
         if (poison != nullptr) return;
         size_t launched = launched_count();
-        while (launched != 0 && launched < static_cast<size_t>(worker->launch_depth())) {
+        while (launched != 0) {
             const auto predecessor = execution_at(launched - 1);
             const auto successor = execution_at(launched);
             if (!predecessor || !successor) return;
-            if (!permits_joined_launch(*predecessor, *successor)) return;
+            if (!permits_joined_launch(*predecessor, *successor, launched)) return;
             bool joined = false;
             const uint64_t generation_before = credit_generation();
             try {
+                if (cancel_before_launch(successor)) return;
                 joined = worker->launch_native_run_joined(
-                    successor->native_run, predecessor->native_run, successor->caller_stream
+                    successor->native_run, predecessor->native_run, successor->caller_stream,
+                    &successor->observes_shared_streams
                 );
             } catch (...) {
                 successor->error = std::current_exception();
@@ -949,7 +988,6 @@ struct ChipRunLaneState {
             // Same treatment as at the front: it keeps everything it holds and
             // is offered again, because what it waits for is another run's
             // retirement rather than its own position in the queue.
-            run->resource_wait = true;
             return;
         } catch (...) {
             fail_prepare(run);
@@ -976,15 +1014,18 @@ struct ChipRunLaneState {
         }
     }
 
-    bool progress(const std::shared_ptr<ChipRunState> &target) {
+    bool progress(
+        const std::shared_ptr<ChipRunState> &target, bool observation_requested = false, bool waiting_for_target = false
+    ) {
         if (target->owner == ChipRunOwner::FrameworkObserver && target->error != nullptr)
             std::rethrow_exception(target->error);
         if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED) return true;
+        if (retention_fenced) return false;
         worker->validate_execution_context();
         const auto front = execution_at(0);
         if (!front) throw std::runtime_error("chip run lane lost a nonterminal execution");
         if (front != target) {
-            (void)progress(front);
+            (void)progress(front, observation_requested && target->crossed_launch_fence, false);
             if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED)
                 return true;
             if (execution_at(0) != target) return false;
@@ -1010,22 +1051,38 @@ struct ChipRunLaneState {
         }
         if (target->phase != ChipRunState::Phase::LAUNCHED) return false;
 
+        target->observation_started = target->observation_started || observation_requested;
         try {
-            if (!worker->poll_native_run(target->native_run)) return false;
+            const bool complete = target->observation_started ?
+                                      worker->progress_native_run_observation(target->native_run) :
+                                      worker->poll_native_run(target->native_run);
+            if (!complete) return false;
         } catch (...) {
             const std::exception_ptr poll_error = std::current_exception();
+            if (target->observation_started) {
+                // Observation failure is not a last-use proof. Preserve the
+                // runtime verdict and suppress HOST delivery before cleanup.
+                if (target->error == nullptr) target->error = poll_error;
+                poison_with(target, target->error);
+                if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
+                finish(target);
+                launch_ready_prefix();
+                return true;
+            }
             if (target->owner == ChipRunOwner::FrameworkObserver) {
                 if (target->error == nullptr) target->error = poll_error;
                 poison_with(target, target->error);
                 std::rethrow_exception(target->error);
             }
+            // Withhold outputs before cleanup, but let a native error take precedence over the poll error.
+            worker->withhold_native_run_outputs(target->native_run);
             finish(target);
             if (target->error == nullptr) target->error = poll_error;
             poison_with(target, target->error);
             launch_ready_prefix();
             return true;
         }
-        retire_execution(target);
+        retire_execution(target, waiting_for_target);
         launch_ready_prefix();
         return true;
     }
@@ -1043,6 +1100,10 @@ struct ChipRunLaneState {
     enum class DrainOutcome : int { Progressed, CreditBlocked };
 
     DrainOutcome drain_front(bool observe = false) {
+        if (launch_observer) {
+            finish(launch_observer);
+            return DrainOutcome::Progressed;
+        }
         const auto run = execution_at(0);
         if (!run) return DrainOutcome::Progressed;
         if (run->owner == ChipRunOwner::FrameworkObserver && run->error != nullptr) {
@@ -1092,7 +1153,7 @@ struct ChipRunLaneState {
             }
             return DrainOutcome::Progressed;
         }
-        if (run->resource_wait && !completed.empty()) {
+        if (run->waiting_attempt && !completed.empty()) {
             // Actual workspace pressure may require delivery of an old call's
             // retained host outputs. Poll/progress never takes this path.
             const auto previous = completed.front();
@@ -1200,10 +1261,10 @@ struct ChipRunLaneState {
     // wakeup primitive rather than a busy loop. Reports whether it actually
     // blocked, so a caller that cannot be unblocked this way does not spin on
     // it.
-    bool block_on_front() {
+    bool block_on_front(const std::shared_ptr<ChipRunState> &observer = nullptr) {
         const auto front = execution_at(0);
         if (!front) return false;
-        if (front->resource_wait && !completed.empty()) {
+        if (front->waiting_attempt && !completed.empty()) {
             const auto previous = completed.front();
             if (previous->owner == ChipRunOwner::FrameworkObserver) {
                 if (!transfer_framework(previous)) throw std::runtime_error("framework transfer is busy");
@@ -1212,7 +1273,7 @@ struct ChipRunLaneState {
         }
         if (front->phase != ChipRunState::Phase::LAUNCHED) return false;
         try {
-            wait_for_execution(front);
+            wait_for_execution(front, front == observer);
         } catch (...) {
             const std::exception_ptr wait_error = std::current_exception();
             if (front->error == nullptr) front->error = wait_error;
@@ -1231,6 +1292,8 @@ struct ChipRunLaneState {
     std::condition_variable resource_changed;
     std::deque<std::shared_ptr<ChipRunState>> fifo;
     std::vector<std::shared_ptr<ChipRunState>> completed;
+    // The observed run that retired the last active execution owns the idle streams until finish().
+    std::shared_ptr<ChipRunState> launch_observer;
     std::vector<uint64_t> generations;
     uint64_t direct_generation{0};
     std::exception_ptr poison;
@@ -1240,6 +1303,7 @@ struct ChipRunLaneState {
     // lane must not launch, while the runs already launched keep their own
     // outcomes and their own drains.
     bool admission_stopped{false};
+    bool retention_fenced{false};
 };
 
 ChipRun::ChipRun(std::shared_ptr<ChipRunLaneState> lane, std::shared_ptr<ChipRunState> run) :
@@ -1249,9 +1313,18 @@ ChipRun::ChipRun(std::shared_ptr<ChipRunLaneState> lane, std::shared_ptr<ChipRun
 bool ChipRun::done() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
     return lane_->progress(run_);
+}
+
+bool ChipRun::progress_observation() {
+    if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    if (run_->owner != ChipRunOwner::Lane) throw std::logic_error("cooperative observation requires lane ownership");
+    return lane_->progress(run_, /*observation_requested=*/true);
 }
 
 bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) {
@@ -1263,6 +1336,7 @@ bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) 
             if (run_->owner != ChipRunOwner::FrameworkObserver)
                 throw std::logic_error("run has no framework observation owner");
             if (run_->framework_transferred) return true;
+            lane_->require_reclamation_allowed();
             lane_->worker->validate_execution_context();
             // Physical retirement is established already. A later cleanup request may
             // retry the same canonical carrier, without polling, launching or observing
@@ -1315,17 +1389,27 @@ bool ChipRun::wait_until(Deadline deadline) {
     lane_->validate_process();
     {
         std::unique_lock<std::mutex> lock(lane_->mu);
+        if (lane_->retention_fenced && run_->phase == ChipRunState::Phase::TERMINAL) {
+            lane_->rethrow_run_error(run_);
+            return true;
+        }
+        lane_->require_reclamation_allowed();
         if (run_->owner == ChipRunOwner::Caller) {
             const auto released = [&] {
                 return run_->native_context_destroyed && run_->caller_last_use_proven;
             };
             bool complete;
             if (deadline == Deadline::max()) {
-                lane_->resource_changed.wait(lock, released);
+                lane_->resource_changed.wait(lock, [&] {
+                    return released() || lane_->retention_fenced;
+                });
                 complete = true;
             } else {
-                complete = lane_->resource_changed.wait_until(lock, deadline, released);
+                complete = lane_->resource_changed.wait_until(lock, deadline, [&] {
+                    return released() || lane_->retention_fenced;
+                });
             }
+            lane_->require_reclamation_allowed();
             if (complete) lane_->rethrow_run_error(run_);
             return complete;
         }
@@ -1335,6 +1419,7 @@ bool ChipRun::wait_until(Deadline deadline) {
         std::shared_ptr<ChipRunState> blocked_front;
         {
             std::unique_lock<std::mutex> lk(lane_->mu);
+            lane_->require_reclamation_allowed();
             if (run_->owner == ChipRunOwner::FrameworkObserver && run_->error != nullptr &&
                 !run_->native_context_destroyed) {
                 // Only an explicit observer may retry known-intact carrier
@@ -1345,20 +1430,27 @@ bool ChipRun::wait_until(Deadline deadline) {
                 lane_->rethrow_run_error(run_);
                 return true;
             }
-            if (lane_->progress(run_)) {
+            if (lane_->progress(run_, /*observation_requested=*/false, /*waiting_for_target=*/true)) {
                 if (run_->phase == ChipRunState::Phase::ENDED) {
                     // Observation still uses the original execution context. A refusal
                     // leaves the completed run intact for a later waiter.
                     lane_->worker->validate_execution_context();
                     lane_->finish(run_);
+                    lane_->launch_ready_prefix();
+                    lane_->prepare_queued_successors();
                 }
                 lane_->rethrow_run_error(run_);
                 return true;
             }
+            if (lane_->launch_observer && !run_->crossed_launch_fence) {
+                if (!unbounded && Clock::now() >= deadline) return false;
+                lane_->finish(lane_->launch_observer);
+                continue;
+            }
             // An unbounded waiter has no deadline to end its loop, so polling
             // here would spin for the whole run. Block on the device instead;
             // if nothing is blockable yet the poll loop below still applies.
-            if (unbounded && lane_->block_on_front()) continue;
+            if (unbounded && lane_->block_on_front(run_)) continue;
             // Nothing to block on at the device, because the front was never
             // launched: it is waiting for a collector's capacity. That is the
             // other thing this loop would otherwise spin on, and the only
@@ -1397,6 +1489,25 @@ void ChipRun::expire_credit_deadline_for_test() {
     run_->credit_deadline = Clock::now() - std::chrono::milliseconds(1);
 }
 
+void ChipRun::prepare_front() {
+    if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lk(lane_->mu);
+    if (run_->owner == ChipRunOwner::Caller)
+        throw std::logic_error("the caller owns submission and finalization of this run");
+    if (run_->phase == ChipRunState::Phase::TERMINAL) {
+        lane_->rethrow_run_error(run_);
+        return;
+    }
+    lane_->require_reclamation_allowed();
+    lane_->worker->validate_execution_context();
+    run_->prepare_at_front = true;
+    lane_->launch_front();
+    if (run_->phase == ChipRunState::Phase::TERMINAL) {
+        lane_->rethrow_run_error(run_);
+    }
+}
+
 void ChipRun::activate() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
@@ -1407,12 +1518,28 @@ void ChipRun::activate() {
         lane_->rethrow_run_error(run_);
         return;
     }
+    lane_->require_reclamation_allowed();
     lane_->worker->validate_execution_context();
     run_->activated = true;
     lane_->launch_ready_prefix();
     // Activating a queued run is what launches it, and its launch is what lets the run behind it
     // be prepared — so this follows every activation, not only the front's.
     lane_->prepare_queued_successors();
+}
+
+void ChipRun::bind_peer_cancel(const int32_t *request) {
+    if (lane_ == nullptr || run_ == nullptr || request == nullptr)
+        throw std::runtime_error("invalid peer cancel binding");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lk(lane_->mu);
+    // Eager successor preparation can finish with an error before submit returns its handle.
+    if (run_->phase == ChipRunState::Phase::TERMINAL && !run_->crossed_launch_fence) lane_->rethrow_run_error(run_);
+    if (run_->phase != ChipRunState::Phase::QUEUED && run_->phase != ChipRunState::Phase::PREPARED)
+        throw std::runtime_error("peer cancellation must bind before launch");
+    if (run_->peer_cancel_request != nullptr && run_->peer_cancel_request != request)
+        throw std::runtime_error("peer cancellation already bound");
+    if (run_->phase == ChipRunState::Phase::PREPARED) lane_->worker->bind_peer_cancel(run_->native_run, request);
+    run_->peer_cancel_request = request;
 }
 
 void ChipRun::abandon() {
@@ -1422,6 +1549,7 @@ void ChipRun::abandon() {
     if (run_->owner == ChipRunOwner::Caller)
         throw std::logic_error("the caller owns submission and finalization of this run");
     if (run_->phase == ChipRunState::Phase::TERMINAL) return;
+    lane_->require_reclamation_allowed();
     if (run_->phase == ChipRunState::Phase::LAUNCHED || run_->phase == ChipRunState::Phase::ENDED) {
         throw std::runtime_error("cannot abandon a launched ChipRun");
     }
@@ -1463,6 +1591,14 @@ bool ChipRun::execution_ended() const {
     return run_->phase == ChipRunState::Phase::ENDED;
 }
 
+uint64_t ChipRun::runtime_buffer_addr() const {
+    if (lane_ == nullptr || run_ == nullptr) return 0;
+    lane_->validate_process();
+    std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
+    if (!lk.owns_lock() || lane_->closed || lane_->worker == nullptr) return 0;
+    return lane_->worker->runtime_buffer_addr(run_->native_run);
+}
+
 bool ChipRun::lane_poisoned() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
@@ -1483,7 +1619,7 @@ void ChipRun::finalize_after_last_use() {
     std::lock_guard<std::mutex> lock(lane_->mu);
     if (run_->owner != ChipRunOwner::Caller) throw std::logic_error("run has no caller-owned lifetime");
     if (run_->native_context_destroyed) return;
-    if (run_->native_run.run_epoch == 0) lane_->rethrow_run_error(run_);
+    if (!run_->native_run) lane_->rethrow_run_error(run_);
     std::exception_ptr error;
     try {
         lane_->worker->finalize_native_run_impl(run_->native_run, nullptr, false, &run_->native_context_destroyed);
@@ -1544,10 +1680,12 @@ ChipRun ChipRunLane::submit(
         throw RunPreparationRefused("chip run lane pipeline lease generation is stale");
     }
     for (const auto &candidate : state_->fifo) {
-        if ((run_id != 0 && candidate->run_id == run_id) ||
-            (dispatch_id != 0 && candidate->dispatch_id == dispatch_id)) {
-            throw RunPreparationRefused("chip run lane received a duplicate run or dispatch identity");
-        }
+        // A parent run can dispatch multiple tasks to this endpoint. Its
+        // dispatch ID identifies each task; the run ID groups those tasks.
+        const bool has_dispatch_ids = dispatch_id != 0 && candidate->dispatch_id != 0;
+        const bool duplicate =
+            has_dispatch_ids ? candidate->dispatch_id == dispatch_id : run_id != 0 && candidate->run_id == run_id;
+        if (duplicate) throw RunPreparationRefused("chip run lane received a duplicate run or dispatch identity");
         if (!ChipRunLaneState::external_only(*candidate) && candidate->lease.slot_id == lease.slot_id) {
             throw RunPreparationRefused("chip run lane pipeline slot is already occupied");
         }
@@ -1560,26 +1698,33 @@ ChipRun ChipRunLane::submit(
         dispatch_id < executing_front->dispatch_id) {
         throw RunPreparationRefused("chip run lane cannot reorder before an active dispatch");
     }
-    auto run = std::make_shared<ChipRunState>();
-    run->callable_id = callable_id;
-    run->args = args;
-    run->config = config;
-    run->lease = lease;
-    run->run_id = run_id;
-    run->dispatch_id = dispatch_id;
-    run->provenance = provenance;
-    run->accepted_state = accepted_state;
-    run->accepted_value = accepted_value;
-    run->pipeline_leased = true;
-    run->activated = activated;
-    state_->generations[lease.slot_id] = lease.generation;
-    auto position = std::upper_bound(
-        state_->fifo.begin(), state_->fifo.end(), dispatch_id,
-        [](uint64_t id, const std::shared_ptr<ChipRunState> &candidate) {
-            return id < candidate->dispatch_id;
-        }
-    );
-    state_->fifo.insert(position, run);
+    std::shared_ptr<ChipRunState> run;
+    try {
+        run = std::make_shared<ChipRunState>();
+        run->callable_id = callable_id;
+        run->args = args;
+        run->config = config;
+        run->lease = lease;
+        run->run_id = run_id;
+        run->dispatch_id = dispatch_id;
+        run->provenance = provenance;
+        run->accepted_state = accepted_state;
+        run->accepted_value = accepted_value;
+        run->pipeline_leased = true;
+        run->activated = activated;
+        state_->generations[lease.slot_id] = lease.generation;
+        auto position = std::upper_bound(
+            state_->fifo.begin(), state_->fifo.end(), dispatch_id,
+            [](uint64_t id, const std::shared_ptr<ChipRunState> &candidate) {
+                return id < candidate->dispatch_id;
+            }
+        );
+        state_->fifo.insert(position, run);
+    } catch (const std::bad_alloc &) {
+        // FIFO insertion has the strong exception guarantee. Only this pre-borrow refusal
+        // permits the submitting child to retire Host uses without a returned run handle.
+        throw UnadmittedAllocationError{};
+    }
 
     try {
         // Inside the unwind, and before anything can prepare or launch: from admission on, the
@@ -1618,7 +1763,8 @@ ChipRun ChipRunLane::submit(
 
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -1629,21 +1775,16 @@ ChipRun ChipRunLane::submit(
     const bool caller_owned = owner == ChipRunOwner::Caller;
     if (caller_owned && (!caller_stream || !prepared_out || state_->execution_size() != 0))
         throw RunPreparationRefused("caller-owned submission requires an available lane and a caller stream");
-    state_->require_eager_admission();
-
-    // Direct admission follows the runtime contract but keeps the lane as its
-    // only authority. A run whose predecessor permits a native successor may queue behind it up to
-    // the lane's capacity; otherwise admission drains the front and retains depth-one behavior.
-    // In particular, the submit past that capacity waits here before a slot generation is
-    // minted or native preparation begins.
-    while (!caller_owned) {
+    // Direct submission can try the next free identity immediately. Prepare
+    // checks actual workspace demand, including reuse and any required wait.
+    // A parked prepare keeps its slot and prevents another successor passing it.
+    const size_t slot_count = state_->generations.size();
+    for (;;) {
         state_->require_eager_admission();
         const auto front = state_->execution_at(0);
         if (!front) break;
-        const auto predecessor = state_->execution_back();
-        const bool has_successor_capacity =
-            state_->execution_size() < state_->generations.size() && state_->permits_native_successor(*predecessor);
-        if (has_successor_capacity) break;
+        if (state_->execution_size() < slot_count && state_->permits_native_successor(*state_->execution_back())) break;
+        if (defer_launch) throw RunPreparationRefused("no native successor capacity");
         if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked) {
             // Retrying under this lock would spin: the capacity comes back on
             // a collector's writer, which this thread is holding the lane
@@ -1659,7 +1800,7 @@ ChipRun ChipRunLane::submit(
     }
 
     uint32_t slot_id = 0;
-    for (; slot_id < state_->generations.size(); ++slot_id) {
+    for (; slot_id < slot_count; ++slot_id) {
         const bool occupied = std::any_of(
             state_->fifo.begin(), state_->fifo.end(), [slot_id](const std::shared_ptr<ChipRunState> &candidate) {
                 return !ChipRunLaneState::external_only(*candidate) && candidate->lease.slot_id == slot_id;
@@ -1667,7 +1808,7 @@ ChipRun ChipRunLane::submit(
         );
         if (!occupied) break;
     }
-    if (slot_id == state_->generations.size()) {
+    if (slot_id == slot_count) {
         throw std::runtime_error("chip run lane has no free direct runtime slot after admission");
     }
     if (state_->direct_generation == std::numeric_limits<uint64_t>::max()) {
@@ -1685,7 +1826,10 @@ ChipRun ChipRunLane::submit(
     run->caller_stream = caller_stream;
     run->owner = owner;
     run->pipeline_leased = false;
-    run->activated = true;
+    run->activated = !defer_launch;
+    run->prepare_at_front = defer_launch;
+    run->owned_peer_cancel = std::move(peer_cancel);
+    if (run->owned_peer_cancel) run->peer_cancel_request = &run->owned_peer_cancel->requested;
     state_->fifo.push_back(run);
     if (prepared_out != nullptr) *prepared_out = ChipRun(state_, run);
     try {
@@ -1701,6 +1845,19 @@ ChipRun ChipRunLane::submit(
         state_->fifo.pop_back();
         throw;
     }
+    // Only this overload assigns a lane-wide generation under the submission lock.
+    // An explicit lease can have dispatch_id=0 and a slot-local generation.
+    try {
+        if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
+            char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+            std::snprintf(
+                attrs, sizeof(attrs), "ctx=%p slot_id=%u generation=%llu", state_->worker->device_ctx_, slot_id,
+                static_cast<unsigned long long>(run->lease.generation)
+            );
+            STRACE_CONTEXT(0, 0, 0);
+            STRACE_HOST_SPAN_AT_A("chip.direct_submit", STRACE_NOW_NS(), 0, 0, attrs);
+        }
+    } catch (...) {}
     if (caller_owned) {
         try {
             state_->prepare(run);
@@ -1708,7 +1865,7 @@ ChipRun ChipRunLane::submit(
             state_->fail_prepare(run);
             state_->rethrow_run_error(run);
         }
-        // The original run owns its epoch's buffer references through finalization.
+        // The submitted call holds its buffer references through finalization.
         // A successful enqueue releases the slot, even before device execution.
         state_->worker->submit_native_run_to_caller(run->native_run, caller_stream);
         run->crossed_launch_fence = true;
@@ -1717,16 +1874,12 @@ ChipRun ChipRunLane::submit(
         run->phase = ChipRunState::Phase::CALLER_SUBMITTED;
         return ChipRun(state_, std::move(run));
     }
-    if (state_->execution_at(0) == run) {
-        state_->launch_ready_prefix();
-    } else {
-        state_->prepare_successor_if_eligible(run);
-    }
+    if (state_->execution_at(0) != run) state_->prepare_successor_if_eligible(run);
+    state_->launch_ready_prefix();
     if (caller_stream != nullptr) {
         // Returning a prepared-only handle would let the caller enqueue its
         // consumer ahead of this run's exit wait. A declined join waits for
         // the predecessor here, before the caller can append any such work.
-        state_->launch_ready_prefix();
         while (run->phase != ChipRunState::Phase::LAUNCHED && run->phase != ChipRunState::Phase::TERMINAL) {
             const auto front = state_->execution_at(0);
             if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked && front != nullptr) {
@@ -1753,6 +1906,7 @@ int32_t ChipRunLane::with_callable_addition(const std::function<int32_t()> &oper
 std::pair<int, bool> ChipRunLane::observe_framework_submissions() {
     state_->validate_process();
     std::lock_guard<std::mutex> lock(state_->mu);
+    state_->require_reclamation_allowed();
     if (state_->worker == nullptr) throw std::runtime_error("chip run lane has no observation owner");
     return state_->observe_framework();
 }
@@ -1760,6 +1914,7 @@ std::pair<int, bool> ChipRunLane::observe_framework_submissions() {
 void ChipRunLane::drain() {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
+    state_->require_reclamation_allowed();
     if (state_->worker != nullptr) state_->worker->validate_execution_context();
     if (std::any_of(state_->fifo.begin(), state_->fifo.end(), [](const auto &run) {
             return run->owner == ChipRunOwner::Caller;
@@ -1796,6 +1951,7 @@ void ChipRunLane::close(bool report_run_error) {
     // touched — `close_credit_gate` drains callers who need that mutex.
     {
         std::lock_guard<std::mutex> validate(state_->mu);
+        state_->require_reclamation_allowed();
         if (state_->worker != nullptr) state_->worker->validate_execution_context();
         if (std::any_of(state_->fifo.begin(), state_->fifo.end(), [](const auto &run) {
                 return run->owner == ChipRunOwner::Caller;
@@ -1820,6 +1976,7 @@ void ChipRunLane::close(bool report_run_error) {
         if (report_run_error && state_->poison != nullptr) std::rethrow_exception(state_->poison);
         return;
     }
+    state_->require_reclamation_allowed();
     while (const auto front = state_->execution_at(0)) {
         if (state_->drain_front(true) == ChipRunLaneState::DrainOutcome::CreditBlocked) {
             // The gate was detached above, so no release can reach a waiter
@@ -1868,12 +2025,27 @@ void ChipRunLane::stop_admission() noexcept {
     if (!state_->in_current_process()) return;
     std::lock_guard<std::mutex> lk(state_->mu);
     state_->admission_stopped = true;
+    if (state_->retention_fenced) return;
     try {
         if (state_->worker != nullptr) state_->worker->validate_execution_context();
     } catch (...) {
         return;
     }
     state_->abandon_unlaunched();
+}
+
+void ChipRunLane::fence_admission() noexcept {
+    if (!state_->in_current_process()) return;
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->admission_stopped = true;
+    state_->retention_fenced = true;
+    state_->resource_changed.notify_all();
+}
+
+void ChipRunLane::release_terminal_fence() noexcept {
+    if (!state_->in_current_process()) return;
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->retention_fenced = false;
 }
 
 bool ChipRunLane::poisoned() const {

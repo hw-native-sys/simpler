@@ -14,14 +14,25 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <list>
 #include <utility>
 #include <string>
+#include <thread>
 #include <vector>
+#include "runtime/rt.h"
 namespace native_admission_transport {
 struct AsyncCopy {
     void *destination;
     const void *source;
     size_t bytes;
+    rtMemcpyKind_t kind;
+    rtStream_t stream;
+};
+struct StreamEvent {
+    enum class Op { Record, Wait };
+    Op op;
+    void *stream;
+    void *event;
 };
 struct Control {
     size_t ceiling{std::numeric_limits<size_t>::max()};
@@ -59,8 +70,11 @@ struct Control {
     void *failed_async_destination{nullptr};
     int async_copy_rc{0};
     std::vector<AsyncCopy> deferred_copies;
+    std::vector<void *> private_upload_streams;
+    int private_upload_rc{0};
     int free_rc{0};
     void *selected_free{nullptr};
+    std::pair<void *, size_t> reuse_once{};
     int selected_free_rc{0};
     size_t selected_free_attempts{0};
     int loader_start_rc{-1};
@@ -76,12 +90,18 @@ struct Control {
     std::function<int(void *, void *, size_t, const std::string &)> aicpu_payload;
     std::vector<std::vector<unsigned char>> aicpu_argument_copies;
     size_t binary_register_calls{0};
+    // The provider owns these opaque tokens through context teardown.
+    std::list<uint8_t> registered_binaries;
     size_t event_create_calls{0};
+    bool trace_stream_events{false};
+    std::vector<StreamEvent> stream_events;
     size_t event_destroy_calls{0};
     size_t live_events{0};
     size_t fail_event_create{0};
     int event_destroy_rc{0};
     int capture_info_rc{0};
+    size_t capture_queries{0};
+    void *recording_stream{nullptr};
     bool recording_invalidated{false};
     size_t stream_create_calls{0};
     size_t fail_stream_create{0};
@@ -100,7 +120,10 @@ struct Control {
     std::vector<void *> observed_streams;
     bool events_complete{true};
     bool recording_active{false};
+    // CANN capture modes belong to the thread that exchanges them.
+    std::thread::id caller_thread{std::this_thread::get_id()};
     size_t capture_mode_exchanges{0};
+    size_t reader_capture_mode_exchanges{0};
     size_t fail_capture_mode_exchange{0};
     int event_wait_rc{0};
     std::vector<std::pair<void *, const void *>> uploads;

@@ -16,10 +16,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "host/run_resource_cost.h"
+
+class WorkspaceRun;
 
 /**
  * Admission state for a device context that sizes its own concurrency.
@@ -49,6 +53,8 @@
  */
 class AutoAdmissionState {
 public:
+    using Run = std::shared_ptr<WorkspaceRun>;
+
     /** Which prepare stage a slot's saved plan has reached. */
     enum class Phase : uint8_t {
         /** No live plan on this slot. */
@@ -84,16 +90,16 @@ public:
      */
     struct Claim {
         void *base{nullptr};
-        uint32_t region_domain{0};
-        uint32_t region_index{0};
-        uint64_t epoch{0};
+        Run run;
         bool was_region_backing{false};
     };
 
     /** What a plan still owns, and what it is waiting for. */
     struct SlotPlan {
         Phase phase{Phase::None};
-        uint64_t epoch{0};
+        Run run;
+        // Borrowed only while parked. The caller keeps its attempt alive.
+        const void *wait_owner{nullptr};
         bool holds_token{false};
         bool plan_stamped{false};
         bool holds_input_staging{false};
@@ -104,13 +110,13 @@ public:
          * population genuinely differs between staging inputs and committing
          * regions, and a stage that never waited holds none.
          */
-        std::vector<uint64_t> staging_snapshot;
-        std::vector<uint64_t> commit_snapshot;
+        std::vector<Run> staging_snapshot;
+        std::vector<Run> commit_snapshot;
         /**
          * Identities whose retirement this plan has already spent, across both
          * stages. Monotone, so a plan cannot wait twice on one retirement.
          */
-        std::vector<uint64_t> consumed;
+        std::vector<Run> consumed;
     };
 
     AutoAdmissionState() = default;
@@ -120,9 +126,8 @@ public:
     /**
      * Turn automatic admission on for `granted` slots, once.
      *
-     * Off until a context asks: an explicitly configured context, a borrowed
-     * one and a simulated one all leave this holding nothing, and every query
-     * below answers as it did before.
+     * Fixed-grant A5 calendar preparation can still retain an in-progress
+     * plan without enabling automatic resource growth.
      */
     void configure(size_t granted) {
         std::scoped_lock lk(mu_);
@@ -131,6 +136,12 @@ public:
         proven_.assign(granted, false);
         proven_cost_.assign(granted, RunResourceCost{});
         enabled_ = true;
+    }
+
+    // Fixed grants need the same attempt ownership without growth or admission proofs.
+    void ensure_plan_slots(size_t granted) {
+        std::scoped_lock lk(mu_);
+        if (granted > plans_.size()) plans_.resize(granted);
     }
 
     bool enabled() const {
@@ -244,14 +255,13 @@ public:
      * than releasing and re-taking it — which would let another plan interleave
      * a second peak between the two halves of this one.
      */
-    Growth acquire_growth_token(uint32_t slot, uint64_t epoch) {
+    Growth acquire_growth_token(uint32_t slot) {
         std::scoped_lock lk(mu_);
         if (!enabled_ || slot >= plans_.size()) return Growth::Granted;
         SlotPlan &plan = plans_[slot];
         if (token_owner_ == slot && plan.holds_token) return Growth::Granted;
         if (token_owner_ != kNoOwner) return Growth::WaitForToken;
         token_owner_ = slot;
-        token_epoch_ = epoch;
         plan.holds_token = true;
         return Growth::Granted;
     }
@@ -262,7 +272,6 @@ public:
         plans_[slot].holds_token = false;
         if (token_owner_ == slot) {
             token_owner_ = kNoOwner;
-            token_epoch_ = 0;
         }
     }
 
@@ -281,33 +290,28 @@ public:
     /**
      * Open or re-enter a plan on `slot`.
      *
-     * A retry is the *same* submission continuing, so its wait set, the
-     * identities it has spent and its growth permission all survive — only the
-     * attempt's own identity and stage move. That is what bounds the waits: a
-     * retry that re-captured a fresh wait set each time would wait once per
-     * live consumer for ever, which is the retry loop this design refuses.
+     * Retries share the submission's growth permission and wait set. Each
+     * retirement can unblock that submission once, even across stage changes.
      *
      * A plan is ended by `end_plan` — at a completed commit or an abandonment —
      * and only then does the next run on the slot start clean.
      */
-    void begin_plan(uint32_t slot, uint64_t epoch, Phase phase) {
+    void begin_plan(uint32_t slot, const Run &run, Phase phase) {
         std::scoped_lock lk(mu_);
         if (slot >= plans_.size()) return;
         SlotPlan &plan = plans_[slot];
-        plan.epoch = epoch;
+        plan.run = run;
         plan.phase = phase;
     }
 
-    /**
-     * The caller has exclusively reserved this slot for a retry. Adopt its
-     * existing plan before any fallible preparation, so even an attach failure
-     * can abort by the new exact epoch. A fresh slot must stay plan-free.
-     */
-    void adopt_plan_attempt(uint32_t slot, uint64_t epoch) {
+    // A retry disarms the old cancellation before any fallible preparation.
+    // A saved graph continues to own the same tensor staging.
+    Run adopt_plan_attempt(uint32_t slot) {
         std::scoped_lock lk(mu_);
-        if (slot >= plans_.size() || plans_[slot].phase == Phase::None) return;
-        plans_[slot].epoch = epoch;
-        if (token_owner_ == slot) token_epoch_ = epoch;
+        if (slot >= plans_.size()) return {};
+        SlotPlan &plan = plans_[slot];
+        plan.wait_owner = nullptr;
+        return plan.plan_stamped ? plan.run : Run{};
     }
 
     void set_phase(uint32_t slot, Phase phase) {
@@ -325,19 +329,17 @@ public:
         if (slot < plans_.size()) plans_[slot].holds_input_staging = true;
     }
 
-    /**
-     * Record that this attempt's epoch-scoped references have been given back.
-     *
-     * A wait hands back what belongs to the attempt that could not proceed —
-     * its claims and its input-staging reference — because the retry takes its
-     * own under its own identity. Keeping them would leave one reference per
-     * attempt on a block that is only ever used by one, and a block's
-     * reference table is finite. What the wait keeps is the slot's saved plan,
-     * which is the slot's rather than any attempt's.
-     */
-    void note_epoch_refs_released(uint32_t slot) {
+    // A saved graph keeps its own staging when the prepare attempt parks.
+    void note_attempt_refs_released(uint32_t slot, const void *wait_owner) {
         std::scoped_lock lk(mu_);
-        if (slot < plans_.size()) plans_[slot].holds_input_staging = false;
+        if (slot >= plans_.size()) return;
+        plans_[slot].holds_input_staging = false;
+        plans_[slot].wait_owner = wait_owner;
+    }
+
+    bool waiting_for(uint32_t slot, const void *owner) const {
+        std::scoped_lock lk(mu_);
+        return owner != nullptr && slot < plans_.size() && plans_[slot].wait_owner == owner;
     }
 
     SlotPlan plan(uint32_t slot) const {
@@ -346,14 +348,13 @@ public:
     }
 
     /** Forget a plan entirely. The caller owns releasing whatever it held. */
-    void end_plan(uint32_t slot) {
+    SlotPlan end_plan(uint32_t slot) {
         std::scoped_lock lk(mu_);
-        if (slot >= plans_.size()) return;
+        if (slot >= plans_.size()) return {};
         if (token_owner_ == slot) {
             token_owner_ = kNoOwner;
-            token_epoch_ = 0;
         }
-        plans_[slot] = SlotPlan{};
+        return std::exchange(plans_[slot], SlotPlan{});
     }
 
     // --------------------------------------------------------------- waiting
@@ -370,14 +371,14 @@ public:
      * @return false when the stage already has a snapshot, or when `holders`
      *         offers nothing this plan has not already spent
      */
-    bool capture_wait_set(uint32_t slot, Phase phase, const std::vector<uint64_t> &holders) {
+    bool capture_wait_set(uint32_t slot, Phase phase, const std::vector<Run> &holders) {
         std::scoped_lock lk(mu_);
         if (slot >= plans_.size()) return false;
         SlotPlan &plan = plans_[slot];
-        std::vector<uint64_t> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
+        std::vector<Run> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
         if (!snapshot.empty()) return has_pending_locked(plan, snapshot);
-        for (const uint64_t holder : holders) {
-            if (holder == 0 || holder == plan.epoch) continue;
+        for (const Run &holder : holders) {
+            if (!holder || holder == plan.run) continue;
             if (contains(plan.consumed, holder)) continue;
             if (contains(snapshot, holder)) continue;
             snapshot.push_back(holder);
@@ -386,13 +387,13 @@ public:
     }
 
     /** Identities of `phase`'s wait set this plan has not yet spent. */
-    std::vector<uint64_t> pending_wait_set(uint32_t slot, Phase phase) const {
+    std::vector<Run> pending_wait_set(uint32_t slot, Phase phase) const {
         std::scoped_lock lk(mu_);
-        std::vector<uint64_t> pending;
+        std::vector<Run> pending;
         if (slot >= plans_.size()) return pending;
         const SlotPlan &plan = plans_[slot];
-        const std::vector<uint64_t> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
-        for (const uint64_t holder : snapshot) {
+        const std::vector<Run> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
+        for (const Run &holder : snapshot) {
             if (!contains(plan.consumed, holder)) pending.push_back(holder);
         }
         return pending;
@@ -424,8 +425,8 @@ public:
         std::scoped_lock lk(mu_);
         if (slot >= plans_.size()) return false;
         SlotPlan &plan = plans_[slot];
-        std::vector<uint64_t> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
-        for (const uint64_t holder : snapshot) {
+        std::vector<Run> &snapshot = phase == Phase::Staging ? plan.staging_snapshot : plan.commit_snapshot;
+        for (const Run &holder : snapshot) {
             if (contains(plan.consumed, holder)) continue;
             if (still_holding(holder)) continue;
             plan.consumed.push_back(holder);
@@ -474,12 +475,12 @@ private:
     inline static __attribute__((visibility("hidden"))) simpler::ModuleThreadValue<std::vector<Claim> *> active_claims_;
     static constexpr uint32_t kNoOwner = 0xFFFFFFFFu;
 
-    static bool contains(const std::vector<uint64_t> &values, uint64_t value) {
+    static bool contains(const std::vector<Run> &values, const Run &value) {
         return std::find(values.begin(), values.end(), value) != values.end();
     }
 
-    bool has_pending_locked(const SlotPlan &plan, const std::vector<uint64_t> &snapshot) const {
-        for (const uint64_t holder : snapshot) {
+    bool has_pending_locked(const SlotPlan &plan, const std::vector<Run> &snapshot) const {
+        for (const Run &holder : snapshot) {
             if (!contains(plan.consumed, holder)) return true;
         }
         return false;
@@ -505,7 +506,6 @@ private:
     mutable std::mutex mu_;
     bool enabled_{false};
     uint32_t token_owner_{kNoOwner};
-    uint64_t token_epoch_{0};
     std::vector<SlotPlan> plans_;
     std::vector<bool> proven_;
     std::vector<RunResourceCost> proven_cost_;

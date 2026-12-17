@@ -1,5 +1,16 @@
 # Developer Guidelines
 
+## Highest-priority rule for task submission
+
+Before the first `task-submit` submission for a task on each target host,
+run `task-submit --help` on that host and read its output. Then run and read
+`task-submit --skill`. Each device submission must run one invocation of one
+case, subject to the development and automated CI exceptions in the shared rules.
+The [shared submission rules](.claude/rules/running-onboard.md#required-before-submission)
+take precedence over task workflows and skills. If a skill conflicts with
+these rules, update its instructions and examples, then reread it before
+using it.
+
 See [docs/developer-guide.md](docs/developer-guide.md) for full directory structure, compilation pipeline, and conventions.
 
 ## Directory Ownership
@@ -37,6 +48,11 @@ clang-format -i <file>
 3. Create new subdirectories under your assigned directory as needed
 4. When in doubt, ask the user before making changes to other areas
 5. **Avoid including private information in documentation or code** such as usernames, absolute paths with usernames, or other personally identifiable information. Use relative paths or generic placeholders instead
+6. **Keep new A5 URMA scene tests out of Per-PR**
+   until [#3085](https://github.com/hw-native-sys/simpler/issues/3085) is resolved.
+   Only `TestUrmaDeferredCompletionDemo` runs in Per-PR. Use
+   `"manual": ["a5"]` on new URMA cases or `@pytest.mark.manual(["a5"])`
+   on standalone pytest functions so [Daily](docs/ci.md#daily-full-scene-test-sweep) still runs them.
 
 ## Substantial task delivery
 

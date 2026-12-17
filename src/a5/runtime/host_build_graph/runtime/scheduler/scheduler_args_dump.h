@@ -12,14 +12,14 @@
 #pragma once
 
 #include "common/args_dump.h"
-#include "scheduler_memory.h"
+#include "gm.h"
 #include "scheduler_types.h"
 
 enum class SchedulerArgsDumpStatus : uint64_t { Idle = 0, WouldBlock = 1, InProgress = 2, Sealed = 3, Aborted = 4 };
 enum class SchedulerArgsDumpArrival : uint8_t { Waiting, Publisher, Ready, Invalid };
 
 struct alignas(64) SchedulerArgsDumpHeader {
-    uint64_t run_epoch;
+    uint64_t recording_key;
     uint64_t task_count;
     uint64_t selected_count;
     uint64_t worker_count;
@@ -64,14 +64,8 @@ struct alignas(64) SchedulerArgsDumpTask {
 // async context check refuses the request before a kernel can submit work.
 inline constexpr uint32_t SCHEDULER_ARGS_DUMP_ASYNC_OUTPUT_REFUSED = 1;
 
-inline __aicore__ void
-scheduler_args_dump_limit_async_output(__gm__ const SchedulerArgsDumpTask *task, __gm__ GlobalContext &context) {
-    if (task != nullptr && task->output_tensor_mask != 0 && context.async_present == 1)
-        context.async_output_capture_refused = SCHEDULER_ARGS_DUMP_ASYNC_OUTPUT_REFUSED;
-}
-
 struct alignas(64) SchedulerArgsDumpRequest {
-    uint64_t run_epoch;
+    uint64_t recording_key;
     uint64_t task_id;
     uint64_t stage;
     uint64_t publisher;
@@ -81,7 +75,7 @@ struct alignas(64) SchedulerArgsDumpRequest {
 };
 
 struct alignas(64) SchedulerArgsDumpAck {
-    uint64_t run_epoch;
+    uint64_t recording_key;
     uint64_t task_id;
     uint64_t stage;
     uint64_t publisher;
@@ -93,9 +87,9 @@ struct alignas(64) SchedulerArgsDumpAck {
 
 // Phase identity survives chunk requests on the publisher's channel.
 inline __aicore__ bool scheduler_args_dump_ack_matches_phase(
-    const SchedulerArgsDumpAck &ack, uint64_t epoch, uint64_t task_ref, ArgsDumpStage stage, uint64_t publisher
+    const SchedulerArgsDumpAck &ack, uint64_t recording_key, uint64_t task_ref, ArgsDumpStage stage, uint64_t publisher
 ) {
-    return ack.run_epoch == epoch && ack.task_id == task_ref && ack.stage == static_cast<uint64_t>(stage) &&
+    return ack.recording_key == recording_key && ack.task_id == task_ref && ack.stage == static_cast<uint64_t>(stage) &&
            ack.publisher == publisher;
 }
 
@@ -122,8 +116,8 @@ inline __aicore__ SchedulerArgsDumpStatus scheduler_args_dump_ack_status(const S
 namespace {
 
 struct SchedulerArgsDumpAckReader {
-    inline __aicore__ uint64_t load(__gm__ uint64_t &word) const { return scheduler_gm_query(word); }
-    inline __aicore__ void barrier() const { scheduler_cache_barrier(); }
+    inline __aicore__ uint64_t load(__gm__ uint64_t &word) const { return percounter_gm_read(word); }
+    inline __aicore__ void barrier() const { percounter_memory_barrier(); }
 };
 
 }  // namespace
@@ -140,7 +134,7 @@ static inline __aicore__ bool scheduler_args_dump_observe_ack(
     const uint64_t tick = reader.load(ack->tick);
     reader.barrier();
     SchedulerArgsDumpAck next{};
-    next.run_epoch = reader.load(ack->run_epoch);
+    next.recording_key = reader.load(ack->recording_key);
     next.task_id = reader.load(ack->task_id);
     next.stage = reader.load(ack->stage);
     next.publisher = reader.load(ack->publisher);
@@ -241,7 +235,7 @@ inline bool scheduler_args_dump_plan_layout(
 // Initialization and selection run before publication; no participant can yet
 // update the phase words.
 inline bool scheduler_args_dump_init_image(
-    void *base, uint64_t capacity, const SchedulerArgsDumpLayout &layout, uint64_t run_epoch, DumpArgsLevel level
+    void *base, uint64_t capacity, const SchedulerArgsDumpLayout &layout, DumpArgsLevel level
 ) {
     if (base == nullptr || layout.total_size == 0 || layout.total_size > capacity ||
         reinterpret_cast<uintptr_t>(base) % alignof(SchedulerArgsDumpHeader) != 0)
@@ -250,7 +244,6 @@ inline bool scheduler_args_dump_init_image(
     for (uint64_t offset = 0; offset < layout.total_size; ++offset)
         bytes[offset] = 0;
     auto *header = static_cast<SchedulerArgsDumpHeader *>(base);
-    header->run_epoch = run_epoch;
     header->task_count = layout.task_count;
     header->selected_count = layout.selected_count;
     header->worker_count = layout.worker_count;
@@ -307,9 +300,9 @@ inline __aicore__ uint64_t scheduler_args_dump_publisher(uint32_t worker) {
 // read. AICPU only reads its invalidated copy and never mutates this line.
 static inline __aicore__ uint64_t scheduler_args_dump_load(__gm__ volatile uint64_t &word) {
 #if defined(__CCE_AICORE__)
-    return scheduler_gm_fetch_add(word, UINT64_C(0));
+    return percounter_gm_fetch_add(word, UINT64_C(0));
 #else
-    return scheduler_gm_query(word);
+    return percounter_gm_read(word);
 #endif
 }
 
@@ -322,7 +315,7 @@ static inline __aicore__ bool scheduler_args_dump_task_valid(__gm__ SchedulerArg
 // BEFORE does not await future blocks: a task may occupy more than one wave.
 static inline __aicore__ SchedulerArgsDumpArrival scheduler_args_dump_enter(__gm__ SchedulerArgsDumpTask *task) {
     if (!scheduler_args_dump_task_valid(task)) return SchedulerArgsDumpArrival::Invalid;
-    const uint64_t prior = scheduler_gm_compare_exchange(task->before_state, UINT64_C(0), UINT64_C(1));
+    const uint64_t prior = percounter_gm_compare_exchange(task->before_state, UINT64_C(0), UINT64_C(1));
     if (prior == 0) return SchedulerArgsDumpArrival::Publisher;
     if (prior == 1) return SchedulerArgsDumpArrival::Waiting;
     return prior == 2 ? SchedulerArgsDumpArrival::Ready : SchedulerArgsDumpArrival::Invalid;
@@ -330,7 +323,7 @@ static inline __aicore__ SchedulerArgsDumpArrival scheduler_args_dump_enter(__gm
 
 static inline __aicore__ bool scheduler_args_dump_can_execute(__gm__ SchedulerArgsDumpTask *task) {
     if (!scheduler_args_dump_task_valid(task) || scheduler_args_dump_load(task->before_state) != 2) return false;
-    scheduler_cache_barrier();
+    percounter_memory_barrier();
     return true;
 }
 
@@ -341,14 +334,14 @@ static inline __aicore__ SchedulerArgsDumpArrival
 scheduler_args_dump_return(__gm__ SchedulerArgsDumpTask *task, Publish publish) {
     if (!scheduler_args_dump_can_execute(task)) return SchedulerArgsDumpArrival::Invalid;
     if (!publish()) {
-        scheduler_gm_store(task->aborted, UINT64_C(1));
+        percounter_gm_store(task->aborted, UINT64_C(1));
         return SchedulerArgsDumpArrival::Invalid;
     }
-    scheduler_cache_barrier();
-    const uint64_t prior = scheduler_gm_fetch_add(task->returned_participants, UINT64_C(1));
-    scheduler_cache_barrier();
+    percounter_memory_barrier();
+    const uint64_t prior = percounter_gm_fetch_add(task->returned_participants, UINT64_C(1));
+    percounter_memory_barrier();
     if (prior >= task->expected_participants) {
-        scheduler_gm_store(task->aborted, UINT64_C(1));
+        percounter_gm_store(task->aborted, UINT64_C(1));
         return SchedulerArgsDumpArrival::Invalid;
     }
     return prior + 1 == task->expected_participants ? SchedulerArgsDumpArrival::Publisher :
@@ -356,7 +349,7 @@ scheduler_args_dump_return(__gm__ SchedulerArgsDumpTask *task, Publish publish) 
 }
 
 static inline __aicore__ bool scheduler_args_dump_seal(
-    __gm__ SchedulerArgsDumpTask *task, ArgsDumpStage stage, const SchedulerArgsDumpAck &ack, uint64_t epoch,
+    __gm__ SchedulerArgsDumpTask *task, ArgsDumpStage stage, const SchedulerArgsDumpAck &ack, uint64_t recording_key,
     uint64_t request_tick
 ) {
     if (!scheduler_args_dump_task_valid(task) ||
@@ -364,14 +357,15 @@ static inline __aicore__ bool scheduler_args_dump_seal(
         return false;
     const bool before = stage == ArgsDumpStage::BEFORE_DISPATCH;
     const uint64_t publisher = scheduler_args_dump_load(before ? task->publisher_before : task->publisher_after);
-    if (publisher == 0 || !scheduler_args_dump_ack_matches_phase(ack, epoch, task->task_ref, stage, publisher) ||
+    if (publisher == 0 ||
+        !scheduler_args_dump_ack_matches_phase(ack, recording_key, task->task_ref, stage, publisher) ||
         ack.tick != request_tick || scheduler_args_dump_ack_status(ack) != SchedulerArgsDumpStatus::Sealed ||
         (before ? scheduler_args_dump_load(task->before_state) != 1 :
                   !scheduler_args_dump_can_execute(task) ||
                       scheduler_args_dump_load(task->returned_participants) != task->expected_participants))
         return false;
-    scheduler_cache_barrier();
-    scheduler_gm_store(before ? task->before_state : task->after_sealed, before ? UINT64_C(2) : UINT64_C(1));
+    percounter_memory_barrier();
+    percounter_gm_store(before ? task->before_state : task->after_sealed, before ? UINT64_C(2) : UINT64_C(1));
     return true;
 }
 

@@ -530,8 +530,13 @@ def test_private_close_pins_the_joined_attempt_when_a_real_retry_finishes_first(
                 joiner_waiting.set()
             return done
 
-        def publish(self, error, incomplete, *, cleanup_complete=False):
-            outcome = super().publish(error, incomplete, cleanup_complete=cleanup_complete)
+        def publish(self, error, incomplete, *, cleanup_complete=False, fallback_error=None):
+            outcome = super().publish(
+                error,
+                incomplete,
+                cleanup_complete=cleanup_complete,
+                fallback_error=fallback_error,
+            )
             if self is created[0] and not nested:
                 # The old outcome is committed. A real reentrant retry completes
                 # the same owner's journal before the old callers return.

@@ -156,8 +156,9 @@ def test_listing_distinguishes_discarded_payload_from_empty_tensor(tmp_path, mon
     assert "DISCARDED" not in rows[1]
 
 
-def test_recorded_missing_payload_name_does_not_read_stale_default(tmp_path, monkeypatch):
-    directory = _dump(tmp_path, [_record()])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_missing_payload_name_does_not_read_stale_default(tmp_path, monkeypatch, recorded):
+    directory = _dump(tmp_path, [_record()], recorded=recorded)
     manifest_path = directory / "args_dump.json"
     manifest = json.loads(manifest_path.read_text())
     del manifest["bin_file"]
@@ -198,14 +199,54 @@ def test_write_failure_preserves_existing_export_and_removes_temporary_file(tmp_
     assert list(target.parent.iterdir()) == [target]
 
 
-def test_ordinary_legacy_manifest_keeps_default_payload_name(tmp_path, monkeypatch):
-    directory = _dump(tmp_path, [_record()], recorded=False)
-    manifest_path = directory / "args_dump.json"
-    manifest = json.loads(manifest_path.read_text())
-    del manifest["bin_file"]
-    manifest_path.write_text(json.dumps(manifest))
+def _execution(prefix, sequence):
+    directory = prefix / "recording_0" / f"execution_{sequence}" / "args_dump"
+    directory.mkdir(parents=True)
+    manifest = {"args": [_record()], "bin_file": "args.bin", "execution_sequence": sequence}
+    (directory / "args_dump.json").write_text(json.dumps(manifest))
     (directory / "args.bin").write_bytes(struct.pack("<2f", 99, 100))
-    monkeypatch.setattr(sys, "argv", ["dump_viewer", str(directory), "--export"])
+    return directory
+
+
+def test_viewer_finds_published_execution_and_skips_incomplete_writes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    prefix = tmp_path / "outputs" / "case" / "rank0" / "d0"
+    dump = _execution(prefix, 7)
+    (prefix / "recording_0/execution_8/args_dump").mkdir(parents=True)
+    assert dump_viewer._resolve_dump_dir(None).resolve() == dump
+    monkeypatch.setattr(sys, "argv", ["dump_viewer", str(dump.parent), "--export"])
     dump_viewer.main()
-    [exported] = (directory / "txt").glob("*.txt")
+    [exported] = (dump / "txt").glob("*.txt")
     assert "[0] 99\n[1] 100" in exported.read_text()
+
+
+def test_viewer_requires_an_explicit_execution_for_repeated_prefix(tmp_path, capsys):
+    dump = _execution(tmp_path, 7)
+    assert dump_viewer._resolve_dump_dir(str(tmp_path)) == dump
+    _execution(tmp_path, 8)
+    with pytest.raises(SystemExit):
+        dump_viewer._resolve_dump_dir(str(tmp_path))
+    assert "specify an execution" in capsys.readouterr().err
+    assert dump_viewer._resolve_dump_dir(str(dump)) == dump
+
+
+def test_viewer_rejects_cross_execution_manifest(tmp_path, monkeypatch):
+    dump = _execution(tmp_path, 7)
+    other = _execution(tmp_path, 8)
+    (other / "args_dump.json").write_bytes((dump / "args_dump.json").read_bytes())
+    monkeypatch.setattr(sys, "argv", ["dump_viewer", str(other)])
+    with pytest.raises(ValueError, match="sequence does not match"):
+        dump_viewer.main()
+
+
+def test_viewer_rejects_payload_from_another_execution(tmp_path, monkeypatch):
+    _execution(tmp_path, 7)
+    dump = _execution(tmp_path, 8)
+    manifest = dump / "args_dump.json"
+    data = json.loads(manifest.read_text())
+    data["bin_file"] = "../../execution_7/args_dump/args.bin"
+    manifest.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["dump_viewer", str(dump), "--export"])
+    with pytest.raises(ValueError, match="Unexpected Args Dump payload name"):
+        dump_viewer.main()
+    assert not (dump / "txt").exists()

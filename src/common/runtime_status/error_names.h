@@ -17,7 +17,7 @@
  * that stall_detail_name() already plays for the stall sub-class.
  *
  * The switches key off the SIMPLER_ERROR_* macros rather than literals, so the code values
- * live in exactly one place (the per-runtime runtime_status.h). Include this header
+ * live in runtime_status/error_codes.h. Include this header
  * *after* that one; the #error below enforces it.
  *
  * Full triage steps per code: docs/troubleshooting/device-error-codes.md
@@ -68,9 +68,11 @@ static inline const char *error_name(int32_t code) {
         return "ASYNC_WAIT_OVERFLOW";
     case SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED:
         return "ASYNC_REGISTRATION_FAILED";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
         return "READY_QUEUE_OVERFLOW";
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "PEER_RUN_FAILED";
 #endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
@@ -95,6 +97,10 @@ static inline const char *error_desc(int32_t code) {
         return "an AICore kernel rejected an index outside its valid range";
     case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
         return "an AICore kernel rejected a non-finite value";
+#endif
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "this run was cancelled because a peer failed";
 #endif
     case SIMPLER_ERROR_NONE:
         return "no error";
@@ -129,7 +135,7 @@ static inline const char *error_desc(int32_t code) {
         return "the tensormap could not reserve the entries required to register another task's outputs";
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "a submission needed more of a fixed capacity than the run has: task slots, heap "
-               "bytes, the compact argument pools, or the Definition cache";
+               "bytes, the compact argument pools, or the Graph cache";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "the scheduler saw no forward progress within its timeout; the sub_class= line below "
                "carries the device-classified reason and locators";
@@ -141,10 +147,9 @@ static inline const char *error_desc(int32_t code) {
     case SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED:
         return "the scheduler received an async completion message of an illegal kind (runtime-internal; "
                "ASYNC_WAIT_OVERFLOW normally intercepts this first)";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
-        return "a scheduler ready queue rejected a task because it had no free slot";
-#endif
+        return "the graph requires more ready queue capacity than allowed at bind time, or a scheduler enqueue found "
+               "no free slot";
     default:
         return "";
     }
@@ -153,6 +158,10 @@ static inline const char *error_desc(int32_t code) {
 // What to do next about a latched SIMPLER_ERROR_* code. Empty string for an uncovered code.
 static inline const char *error_hint(int32_t code) {
     switch (code) {
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "inspect the originating rank's first failure before retrying the group";
+#endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
     case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:
@@ -167,8 +176,7 @@ static inline const char *error_hint(int32_t code) {
                "reclaimed sooner; enable CallConfig.enable_scope_stats to see which scope peaked";
     case SIMPLER_ERROR_HEAP_RING_DEADLOCK:
         return "shrink per-task args / intermediate tensors; in a reclaiming runtime raise "
-               "runtime_env.ring_heap -- host_build_graph's graph heap has no knob, so a graph too "
-               "large for the device fails host-side at the region commit instead";
+               "runtime_env.ring_heap";
     case SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK:
         return "raise runtime_env.ring_task_window or shrink the graph; in a reclaiming "
                "runtime also check for nested submission or a stalled consumer";
@@ -198,7 +206,7 @@ static inline const char *error_hint(int32_t code) {
                "or shrink the graph; in a reclaiming runtime also inspect entry-reclaim progress";
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "read the preceding line for which capacity ran out. Task slots are a run-time knob: "
-               "raise runtime_env.ring_task_window. The Definition cache is not -- GRAPH_MAX_DEFINITIONS "
+               "raise runtime_env.ring_task_window. The Graph cache is not -- MAX_RECORDED_GRAPHS_PER_RUN "
                "is a compile-time constant (currently 16), so raising it means rebuilding the runtime; "
                "the preceding line lists the keys already held, and near-identical keys mean a Config "
                "field is varying when it should be fixed. Otherwise shrink the submitted boundary or its "
@@ -212,24 +220,15 @@ static inline const char *error_hint(int32_t code) {
     case SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW:
         return "cut the number of in-flight async completions per task, and confirm the consumer side "
                "actually polls and retires them";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
-        return "ensure runtime_env.ring_task_window does not exceed the ready-queue capacity; otherwise keep the "
-               "device "
-               "log and report the scheduler queue-accounting bug";
-#endif
+        return "for a host bind failure, inspect the queue population against its capacity limit; "
+               "for a device enqueue failure, keep the scheduler queue and task diagnostics";
     default:
         return "";
     }
 }
 
-// At most one of the two codes is ever non-zero (orchestrator and scheduler each latch
-// their own, first-writer-wins). These two pick the latched one and name the field it
-// came from, so every failure site annotates the same way without repeating the choice.
-static inline int32_t latched_error_code(int32_t orch_error_code, int32_t sched_error_code) {
-    return orch_error_code != SIMPLER_ERROR_NONE ? orch_error_code : sched_error_code;
-}
-
+// Report the field selected by latched_error_code(), including when both carry a failure.
 static inline const char *latched_error_field(int32_t orch_error_code, int32_t sched_error_code) {
     return orch_error_code != SIMPLER_ERROR_NONE ? "orch_error_code" : "sched_error_code";
 }

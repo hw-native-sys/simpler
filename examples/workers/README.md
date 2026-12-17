@@ -32,7 +32,7 @@ workers/
     vector_add/             # One AIV kernel, TaskArgs, golden check
   l3/                       # Multi-chip examples (host-level DAG)
     multi_chip_dispatch/    # Worker(level=3) + orchestration + SubWorker
-    child_memory/           # orch.malloc + child_memory=True, weight reuse across tasks
+    child_memory/           # one rank-local device allocation reused across tasks
     device_copy_offset/     # copy_to/copy_from with offsets across the fork, no kernels
   l4/                       # Multi-machine examples (one L3 here, one over TCP or mpirun)
     vector_add_mixed_l3/    # Worker(level=4) + add_remote_worker, golden checked on both sides
@@ -47,11 +47,13 @@ Why no `tensormap_and_ringbuffer/` layer? Because every example here hard-codes
 default user-facing runtime. The other runtime (`host_build_graph`) is
 covered by scene tests under `tests/st/`, not here.
 
-## L4: examples that span two machines
+## Examples that span two machines
 
-An L4 example is the only kind here that needs **two hosts**. The parent runs
-on one, holding a forked local L3, and attaches a second L3 running on the
-other over TCP:
+The [L3 Direct MPI example](l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts)
+uses one L3 Worker to drive a local L2 and a remote L2 on A2/A3 or A5.
+
+The L4 examples compose two L3 Workers. In the TCP examples, the parent
+forks a local L3 and attaches a second L3 running on the other host.
 
 ```text
 L4 parent on machine B ─┬─ local  L3 on machine B  → its own NPUs

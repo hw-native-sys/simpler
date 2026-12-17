@@ -1,0 +1,154 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+from __future__ import annotations
+
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+RDMA_BACKEND_KERNEL = (
+    REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_kernel.h"
+)
+ASYNC_WAIT = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/async_wait.h"
+MAILBOX_TYPES = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/aicore_completion_mailbox_types.h"
+HOST_COMM = REPO_ROOT / "src/a5/platform/onboard/host/comm_hccl.cpp"
+KERNEL_COMPILER = REPO_ROOT / "simpler_setup/kernel_compiler.py"
+RDMA_SCHEDULER = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_scheduler.h"
+SCHEDULER_COMPLETION = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_completion.cpp"
+RDMA_DEFERRED_DEMO = (
+    REPO_ROOT
+    / "examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/test_rdma_deferred_completion_demo.py"
+)
+RDMA_DEFERRED_AIV = RDMA_DEFERRED_DEMO.parent / "kernels" / "aiv"
+
+
+def test_rdma_kernel_backend_exposes_deferred_adapter_contract() -> None:
+    backend = RDMA_BACKEND_KERNEL.read_text(encoding="utf-8")
+
+    assert "DmaEngine::RDMA" in backend
+    assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
+    assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
+    assert "register_rdma_async_event" in backend
+    assert "rdma::decode_event_token(event.handle, reinterpret_cast<uint64_t>(workspace))" in backend
+    type_source = (REPO_ROOT / "src/common/platform_comm/async/types.h").read_text(encoding="utf-8")
+    assert "case Backend::RDMA:" in type_source
+    assert "return 1;" in type_source.split("case Backend::RDMA:", 1)[1].split("case ", 1)[0]
+
+
+def test_rdma_kernel_backend_uses_peer_mr_base_not_windows_in() -> None:
+    backend = RDMA_BACKEND_KERNEL.read_text(encoding="utf-8")
+
+    assert "peer_mr_base_addr" in backend
+    assert "peer_mr_ptr" in backend
+    assert "PeerMrBaseAddr(workspace, peer)" in backend
+    assert "windowsIn" not in backend
+
+
+def test_rdma_completion_type_is_registered_in_async_wait() -> None:
+    wait_source = ASYNC_WAIT.read_text(encoding="utf-8")
+    type_source = MAILBOX_TYPES.read_text(encoding="utf-8")
+
+    assert "CompletionType::RDMA_QUEUE_TARGET" in type_source
+    assert "backend/rdma/rdma_completion_scheduler.h" in wait_source
+    assert "struct TmrPollEnv" in wait_source
+    assert "pto2::rdma_backend::LogFailedCqe on_cqe_error" in wait_source
+    assert "poll_completion(token, io, TmrPollEnv{})" in wait_source
+    assert "retire_completion(token, TmrPollEnv{})" in wait_source
+
+
+def test_a5_comm_hccl_uses_mr1374_rdma_host_api_shape() -> None:
+    source = HOST_COMM.read_text(encoding="utf-8")
+
+    assert "#define __gm__" in source
+    assert "aclrtGetPhyDevIdByUserDevId" in source
+    assert "PTO_ROCE_PHYIDS" in source
+    assert "PTO_ROCE_ROOTINFO" in source
+    assert 'kDefaultRdmaRootinfoPath = "/etc/hccl_rootinfo.json"' in source
+    assert 'kDefaultVirtualTopologyPath = "/var/run/ascend-topologyd/virtualTopology.xml"' in source
+    assert "rdma_resolve_local_ip_from_virtual_topology(out.phy_id, out.local_ip)" in source
+    assert "rdma_resolve_local_ip_from_env(base_rank, rank_count, out.local_ip)" in source
+    assert "PTO_ROCE_LOCAL_IP" in source
+    assert "PTO_ROCE_IPS" in source
+    assert "rdma_resolve_local_ip_from_hccn_tool(device_id, out.local_ip)" in source
+    assert "rdma_resolve_local_ip_from_rootinfo(out.phy_id, out.local_ip, rootinfo_path)" in source
+    assert 's.find("\\"CLOS\\"", dev_key_pos)' in source
+    assert "hccn_tool -g -dev_info -i %d" in source
+    assert '\\"addr\\"' in source
+    assert "PtoCommGetWorkspaceSize(pto::comm::DmaEngine::RDMA, req, &workspace_size)" in source
+    assert "CreateWorkspace(" in source
+    assert "pto::comm::DmaEngine::RDMA" in source
+    assert "RdmaBackend::HNS_1825" not in source
+
+
+def test_kernel_compiler_adds_ascend_device_headers_for_rdma_backend_headers() -> None:
+    source = KERNEL_COMPILER.read_text(encoding="utf-8")
+
+    assert "get_ascend_incore_include_dirs" in source
+    assert 'root / "asc" / "include" / "interface"' in source
+    assert 'root / "asc" / "include" / "basic_api" / "interface"' in source
+    assert 'root / "ascendc" / "include" / "basic_api" / "interface"' in source
+    assert '"kernel_operator_sys_var_intf.h"' in source
+    assert '"kernel_operator_sys_var_intf_impl.h"' in source
+    assert ".rglob(header)" in source
+    assert "for inc_dir in self.get_ascend_incore_include_dirs():" in source
+
+
+def test_rdma_scheduler_stall_snapshot_reports_sq_and_cq_progress() -> None:
+    source = RDMA_SCHEDULER.read_text(encoding="utf-8")
+
+    assert "load_device_u32_or_zero" in source
+    assert "sq=0x%llx rq=0x%llx scq=0x%llx rcq=0x%llx mem=0x%llx" in source
+    assert "%s wqn=%u depth=%u wqe_size=%u head=%u tail=%u db_sw_be=0x%x" in source
+    assert "head_addr=0x%llx " in source
+    assert "tail_addr=0x%llx db_hw=0x%llx db_sw=0x%llx" in source
+    assert "%s cqn=%u depth=%u cqe_size=%u cur_head=%u cur_tail=%u target_head=%u" in source
+    assert "db_sw_be=0x%x cq_buf=0x%llx" in source
+    assert "log_rdma_mem_snapshot" in source
+    assert "log_rdma_wqe_snapshot" in source
+    assert "%s wqe index=%u addr=0x%llx raw64=" in source
+    calls = "".join(source.split())
+    assert 'log_rdma_wq_snapshot("rq"' in calls
+    assert 'log_rdma_cq_snapshot("rcq"' in calls
+
+
+def test_rdma_domain_bootstrap_resolves_env_arrays_by_domain_rank() -> None:
+    source = HOST_COMM.read_text(encoding="utf-8")
+
+    assert (
+        "resolve_rdma_bootstrap(h, domain_rank, static_cast<uint32_t>(rank_count), myDevice, rdma_bootstrap)" in source
+    )
+    assert "resolve_rdma_bootstrap(\n            h, static_cast<uint32_t>(h->rank)" not in source
+
+
+def test_rdma_kernel_uses_peer_independent_session_and_explicit_peer_ops() -> None:
+    backend = RDMA_BACKEND_KERNEL.read_text(encoding="utf-8")
+
+    assert "desc.scratch, desc.workspace, desc.local_rank, session, desc.sync_id" in backend
+    assert "desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, session" not in backend
+    assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>(desc.dst, desc.src, session, desc.peer_rank)" in backend
+    assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>(desc.dst, desc.src, session, desc.peer_rank)" in backend
+
+
+def test_a5_scheduler_orders_deferred_completion_slab_reads_after_cond() -> None:
+    source = SCHEDULER_COMPLETION.read_text(encoding="utf-8")
+    assert "volatile DeferredCompletionSlab *deferred_slab" in source
+    poll = source[source.index("void SchedulerContext::check_running_cores_for_completion(") :]
+    assert poll.index("reg_load_acquire(core.cond_ptr)") < poll.index("rmb();")
+    assert poll.index("rmb();") < poll.index("complete_slot_task(")
+    assert "deferred_slab->error_code" in source
+    assert "deferred_slab->count = 0" in source
+
+
+def test_rdma_deferred_demo_submits_get_and_put_through_the_public_kernel_api() -> None:
+    transfer = (RDMA_DEFERRED_AIV / "rdma_transfer.cpp").read_text(encoding="utf-8")
+
+    assert "pto::comm::rdma::kRdmaScratchBytes" in transfer
+    assert "RdmaTget(" in transfer and "RdmaTput(" in transfer
+    assert "send_request_entry(" in transfer
+    assert "submit_rdma_request" not in transfer
+    assert "TGET_ASYNC" not in transfer and "TPUT_ASYNC" not in transfer

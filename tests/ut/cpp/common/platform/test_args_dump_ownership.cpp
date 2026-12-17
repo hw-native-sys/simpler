@@ -49,7 +49,7 @@
 #endif
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
 #include "host/args_dump_collector.h"
@@ -120,7 +120,7 @@ struct ArgsDumpCollectorTestPeer {
     static auto configuration_native_handle(ArgsDumpCollector &collector) {
         return collector.writer_start_mutex_.native_handle();
     }
-    static uint64_t ordinary_epoch(const ArgsDumpCollector &collector) { return collector.run_epoch_; }
+    static uint64_t ordinary_epoch(const ArgsDumpCollector &collector) { return collector.recording_key_; }
     static void request_progress_report(ArgsDumpCollector &collector) {
         collector.last_progress_ms_.store(0, std::memory_order_relaxed);
     }
@@ -210,7 +210,7 @@ struct ManifestArg {
 
 std::vector<ManifestArg> manifest_args(const std::string &json) {
     std::vector<ManifestArg> args;
-    const std::string needle = "{\"run_epoch\"";
+    const std::string needle = "{\"task_id\"";
     for (size_t at = json.find(needle); at != std::string::npos; at = json.find(needle, at + 1)) {
         const size_t end = json.find('}', at);
         if (end == std::string::npos) break;
@@ -262,6 +262,15 @@ struct OutputRoot {
     fs::path prefix(const char *run) const { return base / run; }
     fs::path run_dir(const char *run) const { return prefix(run) / "args_dump"; }
     fs::path manifest(const char *run) const { return run_dir(run) / "args_dump.json"; }
+    fs::path single_payload(const char *run) const {
+        fs::path found;
+        for (const auto &entry : fs::directory_iterator(run_dir(run))) {
+            if (entry.path().extension() != ".bin") continue;
+            EXPECT_TRUE(found.empty());
+            found = entry.path();
+        }
+        return found;
+    }
 };
 
 /** The collector, its threads and the AICPU producer, wired as a runner wires them. */
@@ -297,7 +306,7 @@ struct OwnershipFixture {
         collector.fail_arena_copy_for_test(false);
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         collector.finish_retained_runs();
         collector.stop();
         (void)collector.finalize(nullptr, ownership_free);
@@ -324,7 +333,7 @@ struct OwnershipFixture {
      * the case is about what a producer still holds at its close.
      */
     void produce(uint64_t epoch, int args, bool flush_at_end = true) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++)
             record_tensor(0x900 + i, static_cast<uint32_t>(i));
@@ -440,7 +449,7 @@ TEST(ArgsDumpOwnership, ACloseReturnsOnlyAfterEveryPublishedBufferIsReceived) {
     constexpr int kRecords = 2 * PLATFORM_DUMP_RECORDS_PER_BUFFER + 88;
 
     ASSERT_TRUE(fx.begin(2301, fx.root.prefix("run-a")));
-    set_platform_run_result(/*region_base=*/0, 2301);
+    simpler::dfx::device_execution::current.recording_key = 2301;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     for (int i = 0; i < kRecords; i++)
         fx.record_tensor(0xA00 + i, static_cast<uint32_t>(i % 8));
@@ -493,7 +502,7 @@ TEST(ArgsDumpOwnership, EachRecordHoldsItsOwnTasksDataAtItsOwnInstant) {
     std::vector<int32_t> shared(kTensorElements, 11);
 
     ASSERT_TRUE(fx.begin(2501, fx.root.prefix("run-a")));
-    set_platform_run_result(/*region_base=*/0, 2501);
+    simpler::dfx::device_execution::current.recording_key = 2501;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
 
     // Task A: input is 11, and A writes 22 over the same buffer.
@@ -558,7 +567,7 @@ TEST(ArgsDumpOwnership, ArenaIsAcknowledgedOnHostOwnershipNotOnDiskProgress) {
 
     // Nothing reached the file while the writer was held, which is what makes
     // the acknowledgement above about ownership rather than about disk.
-    const fs::path payload = fx.root.run_dir("run-a") / "args.e2101.bin";
+    const fs::path payload = fx.root.single_payload("run-a");
     ASSERT_TRUE(fs::exists(payload)) << "the exclusive payload name is reserved at admission";
     EXPECT_EQ(fs::file_size(payload), 0u);
 
@@ -570,7 +579,7 @@ TEST(ArgsDumpOwnership, ArenaIsAcknowledgedOnHostOwnershipNotOnDiskProgress) {
     EXPECT_EQ(fs::file_size(payload), kTensorBytes);
     const std::string manifest = read_file(fx.root.manifest("run-a"));
     ASSERT_FALSE(manifest.empty());
-    EXPECT_EQ(manifest_string(manifest, "bin_file"), "args.e2101.bin");
+    EXPECT_EQ(manifest_string(manifest, "bin_file"), payload.filename().string());
     EXPECT_EQ(manifest_string(manifest, "collection_verdict"), "published");
 }
 
@@ -606,7 +615,7 @@ TEST(ArgsDumpOwnership, AFailedArenaReadIsRecordedAsLossNotExportedStale) {
     // No payload byte was invented from the shadow.
     EXPECT_NE(manifest.find("\"bin_file\": null"), std::string::npos);
     EXPECT_EQ(manifest.find("\"bin_size\": " + std::to_string(kTensorBytes)), std::string::npos);
-    EXPECT_EQ(fs::file_size(fx.root.run_dir("run-a") / "args.e2201.bin"), 0u);
+    EXPECT_EQ(fs::file_size(fx.root.single_payload("run-a")), 0u);
 
     // The lane settles anyway: nothing will read those arena bytes again, so
     // holding the producer on them would only spend its backstop.
@@ -786,7 +795,7 @@ TEST(ArgsDumpRunTerminal, AClaimedRunThatRecordedNothingIsAProvedEmptyManifest) 
     // all.
     MappedOwnershipFixture fx("mapped-claimed-empty");
     ASSERT_TRUE(fx.begin(6801, fx.root.prefix("run-a")));
-    set_platform_run_result(/*region_base=*/0, 6801);
+    simpler::dfx::device_execution::current.recording_key = 6801;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     dump_args_close_run(kLane);
     EXPECT_EQ(fx.close(6801), 0) << "a producer that claimed the run and settled zeroes was read as unproved";
@@ -1015,7 +1024,7 @@ TEST(ArgsDumpOwnership, OrdinaryAdmissionAndRecordedCallbackShareConfiguration) 
 TEST(ArgsDumpOwnership, OrdinaryPayloadAllocationLossSettlesButFailsQuality) {
     OwnershipFixture fx("ordinary-allocation-loss", false);
     fx.collector.begin_run(fx.root.prefix("ordinary").string(), DumpArgsLevel::FULL, 7202);
-    set_platform_run_result(0, 7202);
+    simpler::dfx::device_execution::current.recording_key = 7202;
     dump_args_init(1, DumpArgsLevel::FULL);
     std::vector<int32_t> payload(257, 123);
     ArgsDumpInfo info{};
@@ -1050,7 +1059,7 @@ TEST(ArgsDumpOwnership, OrdinaryPayloadAllocationLossSettlesButFailsQuality) {
     // A fresh zero-record invocation has no failed payload of its own. It
     // succeeds even while the collector-wide quality report remains sticky.
     fx.collector.begin_run(fx.root.prefix("ordinary-empty").string(), DumpArgsLevel::FULL, 7203);
-    set_platform_run_result(0, 7203);
+    simpler::dfx::device_execution::current.recording_key = 7203;
     dump_args_init(1, DumpArgsLevel::FULL);
     EXPECT_EQ(fx.collector.close_ordinary_run(true), 0);
     EXPECT_FALSE(fx.flush(&error));

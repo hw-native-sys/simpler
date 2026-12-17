@@ -151,20 +151,14 @@ class NativeDispatchIdentity:
     pid: int
     run_id: int
     dispatch_id: int
-    run_epoch: int
+    ctx: int
     slot_id: int
     generation: int
 
     @property
     def sequence(self):
-        """Submission order within a process.
-
-        ``dispatch_id`` is the scheduler's, and is zero on the direct-chip lane,
-        which allocates none; ``run_epoch`` is a per-process monotonic counter
-        that is always set. Neither field stands in for the other in the record —
-        the choice is made here, where it is visible.
-        """
-        return self.dispatch_id or self.run_epoch
+        """FIFO order on a single scheduler or verified direct lane."""
+        return self.dispatch_id or self.generation
 
 
 @dataclass(frozen=True)
@@ -355,16 +349,18 @@ def external_producer(name):
 def invocation_spans(spans):
     """Return the spans the invocation-keyed views may consume.
 
-    Those views key on ``(pid, inv)``, and ``inv`` is a native run epoch. Two
-    families carry none, so admitting either would group all of its spans into
-    one forged invocation: the per-task ``node``/``network*`` scheduler family,
-    and anything an external producer emitted under ``ext.``.
+    The scheduler, direct submission and external spans have no invocation.
+    Grouping them by ``(pid, inv)`` would forge an invocation zero.
 
     Everything else is kept, **including a name this parser does not recognize**.
     Dropping an unfamiliar family silently is how ``chip.prewarm.build`` once
     vanished from the tables.
     """
-    return [span for span in spans if span_family(span.name) not in ("node", "external")]
+    return [
+        span
+        for span in spans
+        if span.name != "chip.direct_submit" and span_family(span.name) not in ("node", "external")
+    ]
 
 
 def group_invocations(spans):
@@ -391,16 +387,17 @@ def bucket_by_hid(invocations):
     return buckets
 
 
-# The spans one native run contributes to the overlap proof. All three already
-# exist in the `chip.run` tree; only `claim_release` was added for it.
+# Ordinary and joined submissions share the same per-invocation host spans.
 _PREPARE_SPAN = "chip.run.bind"
 _DEVICE_SPAN = "chip.run.runner_run"
 _RELEASE_SPAN = "chip.run.claim_release"
+_JOIN_SPAN = "chip.run.joined_launch"
+_BOUNDARY_SPAN = "chip.run.runner_run.device_boundaries"
 _NATIVE_REQUIRED_SPANS = (_PREPARE_SPAN, _DEVICE_SPAN, _RELEASE_SPAN)
-_PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "run_epoch", "slot_id", "generation")
+_PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "slot_id", "generation")
 
 
-def _native_dispatches(invocations):
+def _native_dispatches(spans):
     """Map each native run's identity to its ``{span name: span}``.
 
     The identity rides on the root ``chip.run`` span, and every sub-span of
@@ -408,15 +405,22 @@ def _native_dispatches(invocations):
     the windows to the identity. An invocation whose root carries no identity is
     not a phased native run and is skipped.
     """
+    direct = defaultdict(list)
+    for span in spans:
+        if span.name == "chip.direct_submit" and span.inv == 0:
+            attrs = _parsed_attrs(span)
+            direct[span.pid, attrs.get("ctx"), attrs.get("slot_id"), attrs.get("generation")].append(span.ts)
+
+    fields = (*_PIPELINE_IDENTITY_FIELDS, "ctx")
     dispatches = {}
-    for invocation in invocations:
+    for invocation in group_invocations(invocation_spans(spans)):
         root = invocation.root()
-        if root is None:
+        if root is None or root.name != "chip.run":
             continue
         attrs = _parsed_attrs(root)
-        if not any(field in attrs for field in _PIPELINE_IDENTITY_FIELDS):
+        if not any(field in attrs for field in fields):
             continue
-        missing = [field for field in _PIPELINE_IDENTITY_FIELDS if field not in attrs]
+        missing = [field for field in fields if field not in attrs]
         if missing:
             raise NativeOverlapError(
                 f"{root.name} (pid={root.pid} inv={root.inv}) is missing identity field(s): {', '.join(missing)}"
@@ -426,29 +430,71 @@ def _native_dispatches(invocations):
                 pid=root.pid,
                 run_id=int(attrs["run_id"]),
                 dispatch_id=int(attrs["dispatch_id"]),
-                run_epoch=int(attrs["run_epoch"]),
+                ctx=int(attrs["ctx"], 16),
                 slot_id=int(attrs["slot_id"]),
                 generation=int(attrs["generation"]),
             )
         except (TypeError, ValueError) as exc:
             raise NativeOverlapError(f"{root.name} has a non-integer identity") from exc
-        if identity.sequence == 0:
-            continue
+        if not root.inv or identity.ctx <= 0 or identity.sequence <= 0:
+            raise NativeOverlapError(f"invalid native execution lane: {identity}")
+        if not identity.dispatch_id:
+            submits = direct[root.pid, attrs["ctx"], identity.slot_id, identity.generation]
+            if identity.run_id or len(submits) != 1 or submits[0] > root.ts:
+                raise NativeOverlapError(f"missing or ambiguous direct submission for {identity}")
         if identity in dispatches:
             raise NativeOverlapError(f"duplicate identity for pid={identity.pid} sequence={identity.sequence}")
         dispatches[identity] = invocation.by_name()
     return dispatches
 
 
+def _check_joined_launch(predecessor, pred_spans, successor, succ_spans):
+    """Verify the enqueue edge and the two passive markers on the same device clock."""
+    join = _parsed_attrs(succ_spans[_JOIN_SPAN])
+    expected = {
+        "p_inv": pred_spans[_DEVICE_SPAN].inv,
+        "p_disp": predecessor.dispatch_id,
+        "p_slot": predecessor.slot_id,
+        "s_disp": successor.dispatch_id,
+        "s_slot": successor.slot_id,
+    }
+    if any(join.get(key) != value for key, value in expected.items()):
+        raise NativeOverlapError(f"joined launch does not identify the adjacent runs: {join}")
+    if _BOUNDARY_SPAN not in pred_spans or _BOUNDARY_SPAN not in succ_spans:
+        raise NativeOverlapError(f"missing joined device boundaries: sequence={successor.sequence}")
+    prior = _parsed_attrs(pred_spans[_BOUNDARY_SPAN])
+    current = _parsed_attrs(succ_spans[_BOUNDARY_SPAN])
+    end, start = prior.get("wo_end"), current.get("aic_start")
+    if (
+        prior.get("wo_rc") != 0
+        or current.get("aic_rc") != 0
+        or not isinstance(prior.get("dev_id"), int)
+        or prior["dev_id"] < 0
+        or prior["dev_id"] != current.get("dev_id")
+        or not isinstance(prior.get("ts_hz"), int)
+        or prior["ts_hz"] <= 0
+        or prior["ts_hz"] != current.get("ts_hz")
+        or not isinstance(end, int)
+        or not isinstance(start, int)
+        or min(end, start) <= 0
+    ):
+        raise NativeOverlapError(f"unavailable or incomparable joined device boundaries: {prior}, {current}")
+    if start < end:
+        raise NativeOverlapError(
+            f"joined device execution reordered: sequence={successor.sequence} aic_start={start} predecessor_end={end}"
+        )
+
+
 def assert_native_overlap(spans, *, require_hidden=False):
     """Prove native prepare overlap and FIFO launch ordering for adjacent runs.
 
-    Two properties per adjacent pair on one process lane:
+    Two properties per adjacent pair on one worker lane:
 
     * ``bind(N+1)`` overlaps ``runner_run(N)`` — the intervals intersect, which
       is what makes the successor's preparation concurrent with the
       predecessor's device work.
-    * ``runner_run(N+1)`` does not start before ``claim_release(N)``.
+    * An ordinary launch follows ``claim_release(N)``. A joined enqueue can
+      precede release, but the successor's AICore must follow the whole operator.
 
     ``bind`` is the successor's own arena build and host orchestration and sits
     inside its prepare, so reading it is conservative: an overlap it reports is
@@ -460,16 +506,18 @@ def assert_native_overlap(spans, *, require_hidden=False):
     scheduling, so it is opt-in: a bind that runs long on a contended machine
     still overlaps.
     """
-    dispatches = _native_dispatches(group_invocations(invocation_spans(spans)))
-    by_pid = defaultdict(list)
+    dispatches = _native_dispatches(list(spans))
+    by_worker = defaultdict(list)
     for identity, by_name in dispatches.items():
         missing = [name for name in _NATIVE_REQUIRED_SPANS if name not in by_name]
         if missing:
             raise NativeOverlapError(f"sequence={identity.sequence} is missing span(s): {', '.join(missing)}")
-        by_pid[identity.pid].append((identity, by_name))
+        by_worker[identity.pid, identity.ctx].append((identity, by_name))
 
     checks = []
-    for lane in by_pid.values():
+    for lane in by_worker.values():
+        if len({bool(identity.dispatch_id) for identity, _ in lane}) > 1:
+            raise NativeOverlapError("mixed scheduled and direct submissions have no common FIFO sequence")
         lane.sort(key=lambda item: item[1][_DEVICE_SPAN].ts)
         for (predecessor, pred_spans), (successor, succ_spans) in zip(lane, lane[1:]):
             if successor.sequence <= predecessor.sequence:
@@ -493,14 +541,16 @@ def assert_native_overlap(spans, *, require_hidden=False):
                     f"preparation was not fully hidden: sequence={successor.sequence} prepare_end="
                     f"{succ_prepare_end} predecessor_device_end={pred_device_end}"
                 )
-            if succ_device.ts < pred_release.ts:
+            if _JOIN_SPAN in succ_spans:
+                _check_joined_launch(predecessor, pred_spans, successor, succ_spans)
+            elif succ_device.ts < pred_release.ts:
                 raise NativeOverlapError(
                     f"device execution reordered before the claim release: sequence={successor.sequence} "
                     f"device_start={succ_device.ts} predecessor_release={pred_release.ts}"
                 )
             checks.append(NativeOverlapCheck(predecessor=predecessor, successor=successor))
     if not checks:
-        raise NativeOverlapError("need at least two complete native runs on one process lane")
+        raise NativeOverlapError("need at least two complete native runs on one worker lane")
     return checks
 
 
@@ -768,7 +818,7 @@ def _roots_overlap(entries):
     the thread interleaved runs. Nesting *within* a run is wanted; nesting one
     run's spans inside another's is an artifact of flattening them onto one lane.
     """
-    roots = sorted((span.ts, span.ts + span.dur) for span, _ in entries if span.depth == 0)
+    roots = sorted((span.ts, span.ts + span.dur) for span, _ in entries if span.depth == 0 and span.dur > 0)
     return any(a[1] > b[0] for a, b in zip(roots, roots[1:]))
 
 
@@ -781,7 +831,7 @@ def _slot_by_invocation(entries):
     """
     slots = {}
     for span, attrs in entries:
-        if "slot_id" in attrs:
+        if span.name == "chip.run" and "slot_id" in attrs:
             slots[(span.pid, span.inv)] = attrs["slot_id"]
     return slots
 
@@ -800,7 +850,7 @@ def _slot_lanes(entries, slot_by_invocation):
         return None
     by_slot = defaultdict(list)
     for span, attrs in entries:
-        slot_id = slot_by_invocation.get((span.pid, span.inv))
+        slot_id = attrs.get("slot_id", slot_by_invocation.get((span.pid, span.inv)))
         if slot_id is None:
             return None
         by_slot[slot_id].append((span, attrs))
@@ -959,7 +1009,7 @@ _BIND_PHASE_NAMES = frozenset(
 # set accepts neither. An unknown phase name is silently attributed to host_main
 # rather than rejected, so a log from either era draws its recorder work on the
 # main lane -- re-capture rather than read an old log through this tool.
-_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_definition"})
+_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_graph_image"})
 
 
 def host_record_spans(spans, passes):

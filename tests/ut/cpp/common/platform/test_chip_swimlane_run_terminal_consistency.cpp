@@ -30,6 +30,7 @@
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "profiler_test_allocator.h"
@@ -59,7 +60,7 @@ void arm_run(ChipSwimlaneCollector &collector, int num_aicore, uint32_t slot, ui
     ASSERT_NE(shm, nullptr);
     collector.begin_run(prefix, ChipSwimlaneLevel::SCHEDULE_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -126,7 +127,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, UnexpectedIndexIsNotAgreementAtEqua
     ChipSwimlaneRunTerminal *stray = get_run_terminal(bank, PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE + 5);
     stray->total = 1;
     stray->dropped = 0;
-    stray->run_epoch = kEpoch;
+    stray->recording_key = kEpoch;
 
     auto c = consume(collector, /*slot=*/0, kEpoch);
     EXPECT_EQ(c.aicpu_task.verdict, Verdict::Unexpected) << "a substituted index was accepted as coverage";
@@ -199,7 +200,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, AllZeroReadableDiffersFromFailedTra
 
     // A snapshot whose transport never succeeded carries no verdict at all.
     ChipSwimlaneCollector::RunTerminalSnapshot unreadable;
-    unreadable.run_epoch = kEpoch;
+    unreadable.recording_key = kEpoch;
     EXPECT_FALSE(unreadable.transport_ok);
     EXPECT_EQ(collector.run_terminal_consistency(unreadable).aicpu_task.verdict, Verdict::Unknown)
         << "a failed transport must not be reported as missing coverage";
@@ -231,7 +232,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, ExcessEntryIsReportedEvenWithFullCo
     ChipSwimlaneRunTerminal *stray = get_run_terminal(bank, PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE + 3);
     stray->total = 0;
     stray->dropped = 0;
-    stray->run_epoch = kEpoch;
+    stray->recording_key = kEpoch;
 
     auto c = consume(collector, /*slot=*/0, kEpoch);
     EXPECT_EQ(c.aicpu_task.verdict, Verdict::Unexpected) << "an excess entry was hidden by full coverage";

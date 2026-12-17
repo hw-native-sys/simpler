@@ -14,10 +14,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <optional>
 #include <type_traits>
 
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/types.h"
+
+namespace simpler::hbg {
+
+struct GraphSubmitOptions {
+    // Explicit PGO bucket within the Worker-local Callable and Graph.
+    std::optional<uint64_t> calendar_hash;
+};
+
+enum class GraphIdSource : uint64_t { Function, Explicit };
+
+// The bucket belongs to this invocation. config_id is stable for this registered
+// orchestration library and names the exact Graph and Config identity.
+struct GraphCalendarHint {
+    uint64_t graph_id;
+    std::optional<uint64_t> calendar_hash;
+    // The registry assigns size()+1 per retained Config object. Its index and
+    // the provenance tag share one word across the orchestration library boundary.
+    uint64_t config_id : 63;
+    GraphIdSource id_source : 1;
+
+    GraphCalendarHint(
+        uint64_t graph, std::optional<uint64_t> hash, uint64_t config = 0,
+        GraphIdSource source = GraphIdSource::Explicit
+    ) :
+        graph_id(graph),
+        calendar_hash(hash),
+        config_id(config),
+        id_source(source) {}
+};
+
+}  // namespace simpler::hbg
 
 struct GraphScopeResult {
     // The submission failed: no shell was published and no recording opened. Every path
@@ -28,7 +60,7 @@ struct GraphScopeResult {
     TaskId task_id{TaskId::invalid()};
     // The recording this call opened, non-null exactly when `recording` is set.
     // The recording thread hands it back to graph_prepare so binding needs no
-    // lookup: several Definitions record at once, and finding one by key would
+    // lookup: several Graphs record at once, and finding one by key would
     // mean traversing the in-flight map under its mutex on a path whose whole
     // purpose is to not contend with the submitting thread.
     void *recording_handle{nullptr};
@@ -83,9 +115,9 @@ constexpr uint64_t graph_const_hash_impl(const char *s, uint64_t h) {
 // Compile-time FNV-1a of a name, for the rt_submit_graph overload that takes an
 // explicit identity instead of deriving one from the Graph function's address.
 //
-// The Definition cache belongs to one orchestration run and uses graph_key directly.
+// The Graph cache belongs to one orchestration run and uses graph_key directly.
 // The explicit form drops the Graph function pointer from that identity, so two
-// distinct Graph functions given one key share a single recorded Definition.
+// distinct Graph functions given one key share a single recorded Graph.
 //
 // That is the same sentence as its hazard, and the hazard is silent. Two functions
 // that are not the same Graph, given one key within one orchestration callable,
@@ -102,7 +134,7 @@ constexpr uint64_t GRAPH_KEY(const char *s) { return graph_const_hash_impl(s, 14
 //
 // A boundary of no tensors is one of them — the shape a Config-driven Graph has, where the body
 // reaches its buffers through handles its Config carries. Admitting it here is only half of that:
-// `graph_layout_definition` decides whether the recording may be published, and it carries the
+// `graph_layout_image` decides whether the recording may be published, and it carries the
 // same absence of a lower bound. The two have to agree, because a boundary admitted here and
 // refused there records a whole body and then fails at `graph_end` instead of at the submission
 // that named it.

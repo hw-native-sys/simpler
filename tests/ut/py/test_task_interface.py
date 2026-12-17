@@ -41,23 +41,31 @@ from simpler.buffer import (
     AccessMode,
     AddressSpace,
     BackendKind,
+    BufferDescriptor,
+    CanonicalIdentity,
     Tensor,
     create_host_shared_buffer,
     mint_owner_instance_id,
     remote_sidecar_tensor,
     wrap_device_malloc,
     wrap_fork_inherited,
+    wrap_vmm_window,
 )
+from simpler.comm_domain import CommDomainRef
+from simpler.global_comm_domain import GlobalDomainMember
 from simpler.task_interface import (
     PROV_DESCRIPTOR_MISMATCH,
     PROV_NOT_LIVE,
+    CommDomainHandle,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
     RemoteBufferHandle,
     RemoteTensorRef,
+    TensorTransfer,
     _remote_sidecar_for,
 )
+from simpler.worker import Worker
 
 _REF_BID = itertools.count(1)
 
@@ -97,7 +105,9 @@ def _ref_addr(ref: Tensor) -> int:
     return int.from_bytes(bytes(ref.buffer.body)[:8], "little")
 
 
-def _remote_arg_tensor(shapes, nbytes, owner_worker_id=2, buffer_id=9, generation=1, byte_offset=0):
+def _remote_arg_tensor(
+    shapes, nbytes, owner_worker_id=2, buffer_id=9, generation=1, byte_offset=0, address_space=AddressSpace.HOST
+):
     """The per-argument record a remote L3 TASK carries: the submitter's REMOTE_SIDECAR placeholder."""
     return remote_sidecar_tensor(
         shapes=tuple(shapes),
@@ -106,7 +116,7 @@ def _remote_arg_tensor(shapes, nbytes, owner_worker_id=2, buffer_id=9, generatio
         owner_worker_id=owner_worker_id,
         buffer_id=buffer_id,
         generation=generation,
-        address_space=AddressSpace.HOST,
+        address_space=address_space,
         byte_offset=int(byte_offset),
     )
 
@@ -239,7 +249,7 @@ class TestCcuCallableModules:
     def test_from_bytes_rejects_unknown_wire_version(self):
         callable_obj = ChipCallable.build(signature=[], func_name="orch", binary=b"x", children=[])
         raw = bytearray(ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size()))
-        struct.pack_into("<I", raw, 17556, 2)
+        struct.pack_into("<I", raw, 17556, 0)
 
         with pytest.raises(ValueError, match="wire version"):
             ChipCallable.from_bytes(bytes(raw))
@@ -848,6 +858,116 @@ class TestTaskArgs:
         assert args.tensor_count() == 0
         assert len(args) == 1
 
+    def test_replay_snapshot_is_independent_of_builder(self):
+        backing = wrap_device_malloc(0x1000, 32, mint_owner_instance_id(), next(_REF_BID), "L2")
+        view = backing.tensor((3,), DataType.INT32, strides=(2,), byte_offset=4)
+        host = _fork_ref(0x2000, (4,), DataType.INT32)
+        args = TaskArgs()
+        args.add_tensor(view, TensorArgType.INOUT)
+        args.add_tensor(host, TensorArgType.INPUT)
+        args.add_scalar(42)
+        snapshot = args.snapshot_for_replay()
+        args.clear()
+
+        assert isinstance(snapshot, TaskArgs)
+        assert len(snapshot) == 3
+        assert [snapshot.tensor(i) for i in range(2)] == [view, host]
+        assert [snapshot.tag(i) for i in range(2)] == [TensorArgType.INOUT, TensorArgType.INPUT]
+        assert [snapshot.transfer(i) for i in range(2)] == [TensorTransfer.NONE, TensorTransfer.H2D]
+        assert snapshot.scalar(0) == 42
+
+    def test_replay_snapshot_rejects_run_bound_arguments(self):
+        args = TaskArgs()
+        assert args.with_ccu_bindings([(1, 2, 0)]).snapshot_for_replay() is None
+
+        args.add_tensor(_fork_ref(0x1000, (4,), DataType.INT32), transfer=TensorTransfer.MAP)
+        assert args.snapshot_for_replay() is None
+
+        args.clear()
+        args.add_tensor(_remote_arg_tensor((4,), 4))
+        assert args.snapshot_for_replay() is None
+
+        args.clear()
+        descriptor = BufferDescriptor(
+            identity=CanonicalIdentity(mint_owner_instance_id(), 1, 1),
+            address_space=AddressSpace.HOST,
+            access=AccessMode.READWRITE,
+            backend_kind=BackendKind.SHARED_FD_SLICE,
+            nbytes=4,
+            body=struct.pack("<IIQ", 1, 3, 0),
+        )
+        args.add_tensor(descriptor.tensor((4,), DataType.UINT8))
+        assert args.snapshot_for_replay() is None
+
+    def test_replay_snapshot_distinguishes_vmm_window_from_shareable_handle(self):
+        window = wrap_vmm_window(0x1000, 64, mint_owner_instance_id(), next(_REF_BID))
+        args = TaskArgs()
+        args.add_tensor(window.tensor((4,), DataType.INT32))
+        assert isinstance(args.snapshot_for_replay(), TaskArgs)
+
+        shareable = BufferDescriptor(
+            identity=CanonicalIdentity(mint_owner_instance_id(), next(_REF_BID), 1),
+            address_space=AddressSpace.DEVICE,
+            access=AccessMode.READWRITE,
+            backend_kind=BackendKind.VMM_SHAREABLE,
+            nbytes=64,
+            body=struct.pack("<iIQQ", 0, 0, 1, 64),
+        )
+        args.add_tensor(shareable.tensor((4,), DataType.INT32))
+        assert args.snapshot_for_replay() is None
+
+    def test_replay_snapshot_rejects_domain_context(self):
+        domain = CommDomainHandle(
+            name="replay-domain",
+            members=(GlobalDomainMember(0, 0, 0, 0),),
+            ref=CommDomainRef(mint_owner_instance_id(), 1, 1),
+            _release_fn=None,
+        )
+        args = TaskArgs()
+        args.add_domain_context(domain, 0)
+        assert args.snapshot_for_replay() is None
+        args.clear()
+        assert isinstance(args.snapshot_for_replay(), TaskArgs)
+
+    @pytest.mark.parametrize("worker_count", [1, 2], ids=["single", "group"])
+    def test_replay_snapshot_submits_across_runs(self, tmp_path, worker_count):
+        output = tmp_path / "observed"
+
+        def consume(_orch, args, _config):
+            assert args.tensor(0).byte_offset == 4
+            assert args.transfer(0) == TensorTransfer.NONE
+            with output.open("ab") as stream:
+                stream.write(bytes((args.scalar(0),)))
+
+        worker = Worker(level=4, num_sub_workers=0)
+        try:
+            handle = worker.register(consume)
+            targets = [worker.add_worker(Worker(level=3, num_sub_workers=0)) for _ in range(worker_count)]
+            worker.init()
+            backing = worker.create_buffer(8)
+            args = TaskArgs()
+            args.add_tensor(backing.tensor((1,), DataType.INT32, byte_offset=4), transfer=TensorTransfer.NONE)
+            args.add_scalar(42)
+            snapshot = args.snapshot_for_replay()
+            assert isinstance(snapshot, TaskArgs)
+            args.clear()
+
+            def replay(orch, _args, config):
+                if worker_count == 1:
+                    task = orch.submit_next_level(handle, snapshot, config, worker=targets[0])
+                else:
+                    task = orch.submit_next_level_group(handle, [snapshot] * worker_count, config, workers=targets)
+                for add_dependency in (args.add_dep, args.add_dep_wait):
+                    args.clear()
+                    add_dependency(task)
+                    assert args.snapshot_for_replay() is None
+
+            for run_count in (1, 2):
+                worker.run(replay)
+                assert output.read_bytes() == b"*" * (worker_count * run_count)
+        finally:
+            worker.close()
+
     def test_task_handle_is_opaque_and_dependency_methods_require_one(self):
         with pytest.raises(TypeError):
             TaskHandle()
@@ -1046,6 +1166,7 @@ class TestRemoteTaskArgsSidecar:
         assert args.tensor_count() == 1
         # An arg destined for a remote worker carries a REMOTE_SIDECAR placeholder ref (no local backing).
         assert args.tensor(0).buffer.backend_kind == BackendKind.REMOTE_SIDECAR
+        assert args.snapshot_for_replay() is None
         assert args.tensor(0).buffer.nbytes == 64
         assert args.tensor(0).byte_offset == 8
         assert args.tag(0) == TensorArgType.OUTPUT
@@ -1240,17 +1361,28 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import decode_task_payload
 
         prefix = b"/tmp/remote-scope"
-        config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
-        args = struct.pack("<III", 0, 0, 0)
+        config = struct.pack("<8i", 3, 1, 0, 0, 0, 1, 128, 1) + struct.pack("<I", len(prefix)) + prefix
+        args = struct.pack("<IIII", 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
         payload = decode_task_payload(wire)
 
-        assert payload.config.aicpu_thread_num == 5
+        assert payload.config.enable_chip_swimlane == 3
         assert payload.config.enable_scope_stats is True
+        assert payload.config.core_swimlane_ring_size_mib == 128
+        assert payload.config.calendar_pgo_mode == 1
         assert payload.config.output_prefix == prefix.decode()
 
-    def test_host_inline_descriptor_materializes_local_tensor_data(self):
+    @pytest.mark.parametrize(
+        ("flags", "tag", "transfer", "address_space"),
+        [
+            (0, TensorArgType.INPUT, TensorTransfer.H2D, AddressSpace.HOST),
+            (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.HOST),
+            (0x27, TensorArgType.INOUT, TensorTransfer.H2D, AddressSpace.HOST),
+            (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.DEVICE),
+        ],
+    )
+    def test_host_inline_descriptor_materializes_local_tensor_data(self, flags, tag, transfer, address_space):
         from simpler.remote_l3_protocol import (
             RemoteAddressSpace as WireRemoteAddressSpace,
         )
@@ -1261,7 +1393,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         )
         from simpler.remote_l3_session import _materialize_task_args
 
-        tensor = _remote_arg_tensor((4,), nbytes=4)
+        tensor = _remote_arg_tensor((4,), nbytes=4, address_space=address_space)
         desc = RemoteTensorDesc(
             address_space=WireRemoteAddressSpace.HOST_INLINE,
             owner_worker_id=0,
@@ -1273,21 +1405,48 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             generation=0,
             inline_payload_offset=0,
             inline_payload_len=4,
-            flags=0,
+            flags=flags,
         )
         wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(True, desc),), (), b"abcd")
 
+        if address_space == AddressSpace.DEVICE:
+
+            def reject_allocation(_):
+                raise AssertionError("a DEVICE placeholder must be rejected before creating a Host buffer")
+
+            with pytest.raises(ValueError, match="requires a HOST tensor"):
+                _materialize_task_args(
+                    wire,
+                    {},
+                    worker_id=3,
+                    mint_inline_buffer=reject_allocation,
+                    host_writebacks=[],
+                    forward_mapped_host=True,
+                )
+            return
+
+        writebacks = []
         args, inline_backings = _materialize_task_args(
-            wire, {}, worker_id=3, mint_inline_buffer=_session_buffer_minter()
+            wire,
+            {},
+            worker_id=3,
+            mint_inline_buffer=_session_buffer_minter(),
+            host_writebacks=writebacks,
+            forward_mapped_host=bool(flags),
         )
 
-        assert len(inline_backings) == 1
-        backing = inline_backings[0]
-        arg = args.tensor(0)
-        assert arg.buffer.identity == backing.identity
-        assert arg.byte_offset == 0
-        assert ctypes.string_at(backing.base, 4) == b"abcd"
-        backing.close()
+        try:
+            backing = inline_backings[0]
+            arg = args.tensor(0)
+            assert arg.buffer.identity == backing.identity
+            assert arg.byte_offset == 0
+            assert args.tag(0) == tag
+            assert args.transfer(0) == transfer
+            assert writebacks == ([backing] if flags else [])
+            assert ctypes.string_at(backing.base, 4) == b"abcd"
+        finally:
+            for backing in reversed(inline_backings):
+                backing.close()
 
     def test_host_inline_backing_is_released_when_the_caller_closes_it(self):
         from simpler.remote_l3_protocol import (
@@ -1544,7 +1703,6 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=sig,
             binary=binary,
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         assert cc.sig_count == 3
         assert cc.sig(0) == ArgDirection.IN
@@ -1552,64 +1710,10 @@ class TestCoreCallable:
         assert cc.sig(2) == ArgDirection.SCALAR
         assert cc.binary_size == 4
 
-    @pytest.mark.parametrize("mode,count,types", [("SYNCHRONOUS", 0, 0), ("DEFERRED", 64, 3)])
-    def test_async_capability_survives_chip_serialization(self, mode, count, types):
-        capability = {"version": 1, "mode": mode, "max_conditions": count, "condition_types": types}
-        child = CoreCallable.build(signature=[], binary=b"kernel", async_capability=capability)
-        chip = ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[(7, child)])
-        raw = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
-        restored = ChipCallable.from_bytes(raw)
-        assert restored.child(0).async_capability == capability
-        assert restored.child(0).binary_size == 6
-
-    def test_unknown_async_capability_is_conservatively_deferred(self):
-        deferred = {"version": 1, "mode": "DEFERRED", "max_conditions": 64, "condition_types": 3}
-        assert CoreCallable.build(signature=[], binary=b"kernel").async_capability == deferred
-        for value in (None, {"version": 1, "mode": "UNKNOWN", "max_conditions": 0, "condition_types": 0}):
-            child = CoreCallable.build(signature=[], binary=b"kernel", async_capability=value)
-            assert child.async_capability == deferred
-
-    @pytest.mark.parametrize("version", [0, 1])
-    def test_unknown_wire_is_normalized_in_owned_copy(self, version):
-        import struct
-
-        deferred = {"version": 1, "mode": "DEFERRED", "max_conditions": 64, "condition_types": 3}
-        child = CoreCallable.build(signature=[], binary=b"kernel", async_capability=deferred)
-        chip = ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[(7, child)])
-        canonical = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
-        raw = bytearray(canonical)
-        # The public wire keeps the eight-byte capability at offset 144 of
-        # each 192-byte child header; locate the header from its binary tail.
-        child_start = len(raw) - child.buffer_size()
-        struct.pack_into("<IBBBB", raw, child_start + 144, version, 0, 0, 0, 0)
-        unchanged = bytes(raw)
-        restored = ChipCallable.from_bytes(unchanged)
-        assert restored.child(0).async_capability == deferred
-        assert ctypes.string_at(restored.buffer_ptr(), restored.buffer_size()) == canonical
-        assert bytes(raw) == unchanged
-
-    @pytest.mark.parametrize(
-        "change",
-        [
-            {"version": 0},
-            {"version": True},
-            {"mode": "INVALID"},
-            {"mode": "UNKNOWN", "max_conditions": 1},
-            {"max_conditions": 1},
-            {"condition_types": 1},
-            {"extra": 0},
-        ],
-    )
-    def test_invalid_async_capability_is_rejected(self, change):
-        value = {"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0} | change
-        with pytest.raises(ValueError, match="async_capability"):
-            CoreCallable.build(signature=[], binary=b"kernel", async_capability=value)
-
     def test_empty_signature(self):
         cc = CoreCallable.build(
             signature=[],
             binary=b"\xab",
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         assert cc.sig_count == 0
         assert cc.binary_size == 1
@@ -1619,7 +1723,6 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=[ArgDirection.IN],
             binary=binary,
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         assert cc.binary_size == 10240
 
@@ -1627,7 +1730,6 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=[ArgDirection.IN, ArgDirection.OUT],
             binary=b"",
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         assert cc.sig_count == 2
         assert cc.binary_size == 0
@@ -1636,7 +1738,6 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=[ArgDirection.IN],
             binary=b"\x00" * 100,
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         assert cc.buffer_ptr() != 0
         assert cc.buffer_size() > 100
@@ -1645,7 +1746,6 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=[ArgDirection.IN],
             binary=b"\x00",
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         with pytest.raises((IndexError, RuntimeError)):
             cc.sig(1)
@@ -1656,12 +1756,34 @@ class TestCoreCallable:
         cc = CoreCallable.build(
             signature=[ArgDirection.IN, ArgDirection.OUT],
             binary=b"\x00" * 8,
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
         r = repr(cc)
         assert "CoreCallable" in r
         assert "sig_count=2" in r
         assert "binary_size=8" in r
+        assert cc.binary_align == 0
+
+    def test_binary_align_from_extracted_text(self):
+        from simpler_setup.elf_parser import ExtractedText
+
+        tagged_256 = ExtractedText._from_bytes(b"\x00" * 16, 256)
+        cc_tagged = CoreCallable.build(signature=[ArgDirection.IN], binary=tagged_256)
+        assert cc_tagged.binary_align == 256
+
+        tagged_4 = ExtractedText._from_bytes(b"\x00" * 16, 4)
+        cc_floor = CoreCallable.build(signature=[ArgDirection.IN], binary=tagged_4)
+        assert cc_floor.binary_align == 16
+
+    def test_explicit_alignment_argument_is_not_supported(self):
+        with pytest.raises(TypeError, match="binary_align"):
+            CoreCallable.build(signature=[], binary=b"\x00" * 16, binary_align=256)
+
+    def test_bytes_subclass_with_user_alignment_is_not_extracted_text(self):
+        class UntaggedKernel(bytes):
+            alignment = 256
+
+        child = CoreCallable.build(signature=[], binary=UntaggedKernel(b"\x00" * 16))
+        assert child.binary_align == 0
 
 
 # ============================================================================
@@ -1674,7 +1796,6 @@ class TestChipCallable:
         return CoreCallable.build(
             signature=sig,
             binary=binary,
-            async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
         )
 
     @pytest.mark.parametrize("child_count", [1025, 1427, ChipCallable.MAX_CHILDREN - 1, ChipCallable.MAX_CHILDREN])
@@ -1736,18 +1857,31 @@ class TestChipCallable:
         assert chip.child_func_id(1) == 20
 
     def test_child_alignment(self):
-        """All child offsets must be multiples of 64."""
-        child0 = self._make_child([ArgDirection.IN], b"\x01" * 7)
-        child1 = self._make_child([ArgDirection.OUT], b"\x02" * 100)
-        child2 = self._make_child([ArgDirection.SCALAR], b"\x03" * 1)
+        """Each child binary must land on its declared alignment from ChipCallable base."""
+        from simpler_setup.elf_parser import ExtractedText
+
+        child0 = CoreCallable.build(signature=[ArgDirection.IN], binary=ExtractedText._from_bytes(b"\x01" * 7, 4))
+        child1 = CoreCallable.build(signature=[ArgDirection.OUT], binary=ExtractedText._from_bytes(b"\x02" * 100, 256))
+        child2 = CoreCallable.build(signature=[ArgDirection.SCALAR], binary=ExtractedText._from_bytes(b"\x03", 64))
+        child3 = CoreCallable.build(
+            signature=[ArgDirection.INOUT], binary=ExtractedText._from_bytes(b"\x04" * 33, 4096)
+        )
         chip = ChipCallable.build(
             signature=[ArgDirection.IN],
             func_name="test_func",
             binary=b"\xbb" * 10,
-            children=[(1, child0), (2, child1), (3, child2)],
+            children=[(1, child0), (2, child1), (3, child2), (4, child3)],
         )
-        for i in range(chip.child_count):
-            assert chip.child_offset(i) % 64 == 0, f"child_offset({i}) = {chip.child_offset(i)} not aligned to 64"
+        expected_aligns = [16, 256, 64, 4096]
+        chip_header_size = 17568
+        core_binary_offset = 192
+        for i, expected_align in enumerate(expected_aligns):
+            assert chip.child(i).binary_align == expected_align
+            assert chip.child_offset(i) % 16 == 0
+            total_text_offset = chip_header_size + chip.child_offset(i) + core_binary_offset
+            assert total_text_offset % expected_align == 0, (
+                f"child {i} total_text_offset={total_text_offset} not aligned to {expected_align}"
+            )
 
     def test_no_children(self):
         chip = ChipCallable.build(
@@ -1925,3 +2059,13 @@ class TestAddRefAccessSubset:
             assert args.tensor_count() == 3
         finally:
             h.close()
+
+
+def test_comm_context_abi_matches_python_layout():
+    context = task_interface_module._CommContextStruct
+    assert tuple(task_interface_module.COMM_CONTEXT_ABI) == (
+        ctypes.sizeof(context),
+        context.rankId.offset,
+        context.windowsIn.offset,
+        context.windowsOut.offset,
+    )

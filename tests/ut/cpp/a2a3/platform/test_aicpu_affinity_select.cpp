@@ -17,8 +17,8 @@
  * pure, deterministic function, so the property is testable without hardware.
  *
  * Covered:
- * - the standard 0xfc pool (cpu_id 2..7): active=4 (tensormap) and active=3
- *   (host_build_graph) both land entirely in the high cluster (cpu 4..7);
+ * - the standard 0xfc pool (cpu_id 2..7): both three and four active
+ *   threads land entirely in the high cluster (cpu 4..7);
  * - determinism (same input → same output);
  * - the cross-cluster fallback when no single cluster fits;
  * - invalid-input rejection.
@@ -26,9 +26,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "aicpu_topology_probe.h"
+#include "common/hbg_thread_plan.h"
 
 // Minimal logger stubs so aicpu_affinity_select.cpp links without pulling in
 // HostLogger. It reaches for only unified_log_error and unified_log_warn; the
@@ -70,9 +72,7 @@ TEST(A2a3AffinitySelect, TensormapFourThreadsLandInHighCluster) {
         EXPECT_EQ(cluster_of(id), 1) << "cpu " << id << " crossed a cluster";
 }
 
-// host_build_graph needs only 3 active threads (2 sched + 1 orch). They must
-// still all share one cluster — the high cluster, picked deterministically.
-TEST(A2a3AffinitySelect, HbgThreeThreadsLandInOneCluster) {
+TEST(A2a3AffinitySelect, ThreeThreadsLandInOneCluster) {
     std::vector<int32_t> allowed;
     ASSERT_TRUE(compute_allowed_cpus(standard_pool(), /*active_count=*/3, allowed));
     ASSERT_EQ(allowed.size(), 3u);
@@ -150,4 +150,46 @@ TEST(A2a3AffinitySelect, RejectsNonPositiveCount) {
     std::vector<int32_t> allowed;
     EXPECT_FALSE(compute_allowed_cpus(standard_pool(), 0, allowed));
     EXPECT_FALSE(compute_allowed_cpus(standard_pool(), -1, allowed));
+}
+
+TEST(A2a3AffinitySelect, FifthMaterializerPreservesDispatchAndCompletionCluster) {
+    std::vector<int32_t> allowed;
+    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), 5, allowed, 4));
+    EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 7, 2}));
+    EXPECT_FALSE(compute_allowed_cpus({cpu(4), cpu(5), cpu(6), cpu(7)}, 5, allowed));
+}
+
+TEST(HbgThreadPlan, GraphsRequireFiveUsableThreads) {
+    for (int usable : {0, 1, 2, 3, 4})
+        EXPECT_FALSE(simpler::a2a3::HbgThreadPlan::resolve(usable, true).valid());
+    for (int usable : {5, 6}) {
+        const auto plan = simpler::a2a3::HbgThreadPlan::resolve(usable, true);
+        ASSERT_TRUE(plan.valid());
+        EXPECT_EQ(plan.active_count, 5);
+        EXPECT_EQ(plan.scheduler_count(), 3);
+        EXPECT_EQ(plan.resolution_thread(), 3);
+        EXPECT_EQ(plan.materialization_thread(), 4);
+        EXPECT_EQ(plan.colocated_count(), 4);
+    }
+}
+
+TEST(HbgThreadPlan, OrdinaryLaunchUsesUpToFourUsableThreads) {
+    EXPECT_FALSE(simpler::a2a3::HbgThreadPlan::resolve(1, false).valid());
+    for (int usable : {2, 3, 4, 6}) {
+        const auto plan = simpler::a2a3::HbgThreadPlan::resolve(usable, false);
+        ASSERT_TRUE(plan.valid());
+        EXPECT_EQ(plan.active_count, std::min(usable, 4));
+        EXPECT_EQ(plan.scheduler_count(), plan.active_count - 1);
+        EXPECT_EQ(plan.resolution_thread(), plan.active_count - 1);
+        EXPECT_EQ(plan.materialization_thread(), -1);
+        EXPECT_EQ(plan.colocated_count(), plan.active_count);
+    }
+}
+
+TEST(AicpuAffinitySelect, PlacementConstraintIsExplicit) {
+    std::vector<int32_t> allowed;
+    const auto plan = simpler::a2a3::HbgThreadPlan::resolve(6, true);
+    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), plan.active_count, allowed, plan.colocated_count()));
+    EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 7, 2}));
+    EXPECT_FALSE(compute_allowed_cpus(standard_pool(), 4, allowed, 5));
 }

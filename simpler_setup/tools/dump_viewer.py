@@ -19,30 +19,31 @@ With no filters: lists all args.
 With filters: lists matching args. Add --export to save them to txt.
 
 Usage:
-    # List all args (auto-picks latest outputs/*/args_dump dir under ./outputs/)
+    # List all args (auto-picks the latest published execution under ./outputs/)
     python -m simpler_setup.tools.dump_viewer
 
     # List all args in a specific dump dir
-    python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump/
+    python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump/
 
     # List before-dispatch inputs of task_id 0x... (latest dir)
     python -m simpler_setup.tools.dump_viewer --task 0x0000000200000a00 --stage before --role input
 
     # Export them to txt
-    python -m simpler_setup.tools.dump_viewer outputs/<case>/args_dump/ --stage before --export
+    python -m simpler_setup.tools.dump_viewer outputs/<case>/recording_0/execution_1/ --stage before --export
 
     # Export a specific arg by index
-    python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump/ --index 42 --export
+    python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump/ --index 42 --export
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import struct
 import sys
 import tempfile
 from pathlib import Path
+
+from simpler_setup.tools.dfx_output import execution_prefix, read_args_dump_manifest, single_execution_directory
 
 DTYPE_INFO = {
     "float32": ("f", 4),
@@ -227,14 +228,26 @@ def list_args(tensors: list, indices=None):
 
 def _resolve_dump_dir(dump_dir_arg: str | None) -> Path:
     if dump_dir_arg is not None:
-        return Path(dump_dir_arg)
-    # Tests/runtime now write args_dump under outputs/<case>/args_dump/.
-    candidates = sorted(Path("outputs").glob("*/args_dump"), key=lambda p: p.stat().st_mtime)
-    if not candidates:
-        print("Error: no outputs/*/args_dump directory found", file=sys.stderr)
+        directory = Path(dump_dir_arg)
+        if (directory / "args_dump.json").is_file():
+            return directory
+        try:
+            return single_execution_directory(directory) / "args_dump"
+        except (FileNotFoundError, ValueError) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            sys.exit(1)
+
+    manifests = (
+        path
+        for path in Path("outputs").glob("**/recording_*/execution_*/args_dump/args_dump.json")
+        if execution_prefix(path.parent.parent) is not None and path.is_file()
+    )
+    latest = max(manifests, key=lambda path: (path.stat().st_mtime_ns, path), default=None)
+    if latest is None:
+        print("Error: no published Args Dump found under outputs/", file=sys.stderr)
         sys.exit(1)
-    print(f"Using latest dump directory: {candidates[-1]}")
-    return candidates[-1]
+    print(f"Using latest dump directory: {latest.parent}")
+    return latest.parent
 
 
 def _apply_filters(tensors: list, args: argparse.Namespace) -> list:
@@ -274,6 +287,15 @@ def _apply_filters(tensors: list, args: argparse.Namespace) -> list:
     return filtered
 
 
+def _read_manifest(dump_dir: Path) -> dict:
+    manifest_path = dump_dir / "args_dump.json"
+    if not manifest_path.exists():
+        print(f"Error: args_dump.json not found in {dump_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    return read_args_dump_manifest(manifest_path)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Args dump viewer — extract args from args.bin to txt files",
@@ -283,7 +305,7 @@ def main():
         "dump_dir",
         nargs="?",
         default=None,
-        help="Path to outputs/<case>_<ts>/args_dump directory (default: latest outputs/*/args_dump dir)",
+        help="Args Dump directory, execution directory or single-execution prefix (default: latest published dump)",
     )
     parser.add_argument("--task", "-t", help="Filter by task_id (e.g. 0x0000000200000a00)")
     parser.add_argument("--stage", "-s", help="Filter by stage (before / after)")
@@ -294,16 +316,13 @@ def main():
     args = parser.parse_args()
 
     dump_dir = _resolve_dump_dir(args.dump_dir)
-    manifest_path = dump_dir / "args_dump.json"
-    if not manifest_path.exists():
-        print(f"Error: args_dump.json not found in {dump_dir}", file=sys.stderr)
-        sys.exit(1)
-
-    with open(manifest_path) as f:
-        manifest = json.load(f)
+    manifest = _read_manifest(dump_dir)
 
     if manifest.get("recorded_window"):
-        print("Recorded window: raw samples; aggregate device counts and dropped records are unknown.")
+        if sequence := manifest.get("execution_sequence"):
+            print(f"Device execution {sequence}: raw samples, dropped records={manifest.get('dropped_records')}.")
+        else:
+            print("Recorded window: raw samples; aggregate device counts and dropped records are unknown.")
         print(f"Collection verdict: {manifest.get('collection_verdict', 'unknown')}")
         print(
             f"Observed losses: host_discarded_args={manifest.get('host_discarded_args', 0)}, "
@@ -313,9 +332,9 @@ def main():
     # Level 3 names args.bin only when orchestration marked at least one tensor
     # with Arg::dump(). Follow the manifest rather than inferring payload
     # availability from the level.
-    bin_name = manifest.get("bin_file") if manifest.get("recorded_window") else manifest.get("bin_file", "args.bin")
+    bin_name = manifest.get("bin_file")
     bin_path = (dump_dir / bin_name) if bin_name else None
-    args_data = manifest.get("args", manifest.get("tensors", []))
+    args_data = manifest["args"]
     entry_indices = {id(arg): index for index, arg in enumerate(args_data)}
 
     filtered = _apply_filters(args_data, args)
@@ -334,7 +353,10 @@ def main():
             and manifest.get("recorded_window")
             and not any([args.task, args.stage, args.role, args.arg is not None])
         ):
-            print("No samples were exported in this recorded window.")
+            if sequence := manifest.get("execution_sequence"):
+                print(f"No samples were exported for Device execution {sequence}.")
+            else:
+                print("No samples were exported in this recorded window.")
             return
         print("No args match the given filters.", file=sys.stderr)
         sys.exit(1)

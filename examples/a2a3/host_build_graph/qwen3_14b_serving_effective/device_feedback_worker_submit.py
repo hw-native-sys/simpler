@@ -24,7 +24,7 @@ from clone_worker_submit import (
     _await_joined_evidence,
     _source_head,
 )
-from real_worker_submit import BATCH, HIDDEN, PADDED_VOCAB, _bind, _host_buffer, _view
+from real_worker_submit import BATCH, PADDED_VOCAB, _bind, _host_buffer, _view
 from reference_fixture import ReferenceFixture
 from reference_worker_submit import (
     COSINE_MIN,
@@ -38,11 +38,9 @@ from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.tools.strace_timing import parse_spans
-from simpler_setup.torch_interop import torch_dtype_to_datatype
 
 _METADATA = ("seq_lens", "slot_mapping", "block_table")
-LAUNCH_DEPTH = 2
-FRAME_COUNT = LAUNCH_DEPTH
+FRAME_COUNT = 2
 
 
 def _parse_args():
@@ -64,7 +62,7 @@ def _feedback_buffers(resident, outputs, metadata, previous_output=None):
     return buffers
 
 
-def _run_device_chain(steps, prepare, submit, finish, *, depth=LAUNCH_DEPTH, completed=None):
+def _run_device_chain(steps, prepare, submit, finish, *, depth=FRAME_COUNT, completed=None):
     if steps < 1 or depth not in (1, 2):
         raise ValueError("require positive steps and bounded depth one or two")
     pending = []
@@ -126,12 +124,13 @@ def _allocate_frames(worker, resident, resident_hosts, fixture, steps, hosts):
         raise MemoryError(f"retained step outputs need at least {required} free bytes; device reports {available}")
     metadata = [{name: resident_hosts[name] for name in _METADATA}]
     sample = fixture.step(0)
+    memory = worker.device_memory(worker_id=0)
     for _index in range(1, FRAME_COUNT):
         out = _host_buffer(worker, torch.full((BATCH, PADDED_VOCAB), float("nan")))
         hosts.append(out)
         row = {
             "out": out,
-            "next_hidden": worker.alloc_child_tensor(0, (BATCH, HIDDEN), torch_dtype_to_datatype(torch.bfloat16).value),
+            "next_hidden": memory.malloc(resident["next_hidden"].nbytes),
         }
         outputs.append(row)
         step_hosts = {}
@@ -145,7 +144,7 @@ def _allocate_frames(worker, resident, resident_hosts, fixture, steps, hosts):
     _view(sentinel, (BATCH, 8), torch.int32).fill_(-1)
     worker.copy_to(sampled[0], sentinel)
     for _index in range(1, steps):
-        buffer = worker.alloc_child_tensor(0, (BATCH, 8), torch_dtype_to_datatype(torch.int32).value)
+        buffer = memory.malloc(sampled[0].nbytes)
         sampled.append(buffer)
         worker.copy_to(buffer, sentinel)
     host_rows = [{**source, "out": output["out"]} for source, output in zip(metadata, outputs)]
@@ -194,7 +193,7 @@ def _submission_evidence(log_directory, run_ids, *, completed_run_ids=(), requir
                 "dispatch_id": int(fields["dispatch_id"]),
                 "slot_id": int(fields["slot_id"]),
                 "generation": int(fields["generation"]),
-                "run_epoch": int(fields["run_epoch"]),
+                "host_invocation": {"pid": pid, "inv": inv},
                 "prepare_only": int(frames[run_id]["prepare_only"]),
                 "enqueued": enqueued,
             }
@@ -241,7 +240,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
     report = {
         "status": "running",
         "steps_requested": args.steps,
-        "launch_depth": LAUNCH_DEPTH,
         "frame_count": FRAME_COUNT,
         "accepted_count": 0,
         "staged_count": None,
@@ -290,7 +288,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             runtime="host_build_graph",
             device_ids=[args.device],
             num_sub_workers=0,
-            launch_depth=LAUNCH_DEPTH,
         )
         chip_handle = worker.register(chip)
         worker.init()
@@ -356,7 +353,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             report["steps"].append(row)
 
         started = time.perf_counter()
-        run_ids = _run_device_chain(args.steps, prepare, submit, finish, depth=LAUNCH_DEPTH, completed=completed)
+        run_ids = _run_device_chain(args.steps, prepare, submit, finish, completed=completed)
         report["chain_wall_s"] = time.perf_counter() - started
         report["run_ids"] = run_ids
         if any(run_id is None for run_id in run_ids):
@@ -364,7 +361,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
         report.update(_feedback_evidence(log_directory, child_pids, run_ids))
         if args.steps > 1 and report["joined_count"] == 0:
             raise AssertionError("supported DEVICE feedback chain fell back for every pair")
-        if args.steps > LAUNCH_DEPTH and report["refill_joined_count"] == 0:
+        if args.steps > FRAME_COUNT and report["refill_joined_count"] == 0:
             raise AssertionError("DEVICE feedback did not join after the initial submissions")
         for index, output in enumerate(sampled_outputs):
             worker.copy_from(resident_hosts["sampled_ids"], output)

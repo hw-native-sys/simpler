@@ -10,6 +10,7 @@
 
 import json
 import os
+from pathlib import Path
 
 from _capture_builder import Capture
 
@@ -351,6 +352,22 @@ def test_parse_scheduler_counts_hbg_p_thread_standalone_phases():
     assert threads[0]["phases_seen"] == {"resolve", "async_poll", "dummy", "idle"}
 
 
+def test_resolution_intake_counts_as_work_between_completion_records():
+    records = [
+        {"phase": "resolve_standalone", "start_time_us": 1, "end_time_us": 2, "loop_iter": 1},
+        {"phase": "resolution_intake", "start_time_us": 3, "end_time_us": 7, "loop_iter": 2},
+        {"phase": "resolve_standalone", "start_time_us": 7, "end_time_us": 8, "loop_iter": 2},
+    ]
+    thread = parse_scheduler_from_json_phases({"runtime": HBG_RUNTIME, "scheduler_records": [records]})[0]
+    assert thread["idle_us"] == 1
+    assert thread["resolution_intake_us"] == 4
+    assert thread["resolve_us"] == 2
+    assert thread["role"] == "resolution"
+
+    intake_only = parse_scheduler_from_json_phases({"runtime": HBG_RUNTIME, "scheduler_records": [[records[1]]]})[0]
+    assert intake_only["role"] == "resolution"
+
+
 def test_parse_scheduler_classifies_release_as_scheduler_work():
     data = {
         "runtime": TMR_RUNTIME,
@@ -569,12 +586,10 @@ def test_scheduler_phase_report_keeps_hbg_aicore_loop_order():
 
 
 def test_auto_select_reaches_both_the_l2_and_the_l3_capture_depths(tmp_path, monkeypatch):
-    # An L2 case writes its records at outputs/<case>/, an L3 case writes one
-    # per chip below outputs/<case>/rankN/dN/ — two levels deeper. A depth-fixed
-    # glob resolves only one of them and calls the other run "no records".
     outputs = tmp_path / "outputs"
-    l2_records = outputs / "case_l2" / "chip_swimlane_records.json"
-    l3_records = outputs / "case_l3" / "rank1" / "d0" / "chip_swimlane_records.json"
+    capture = Path("recording_3") / "execution_8" / "chip_swimlane_records.json"
+    l2_records = outputs / "case_l2" / capture
+    l3_records = outputs / "case_l3" / "rank1" / "d0" / capture
     for path in (l2_records, l3_records):
         path.parent.mkdir(parents=True)
         path.write_text("{}")
@@ -623,3 +638,20 @@ def test_dag_stats_reach_a_thread_whose_stream_was_not_the_first_recorded(tmp_pa
     assert set(threads) == {1}, f"the recorded stream is thread 1, not a renumbered 0: {sorted(threads)}"
     assert threads[1]["fanout_edges"] == 1, "the edge was charged to a thread index that does not exist"
     assert threads[1]["fanin_edges"] == 1
+
+
+def test_materializer_graph_init_starts_its_own_execution_budget():
+    data = {
+        "runtime": "host_build_graph",
+        "scheduler_records": [
+            [
+                {"phase": "graph_localize", "start_time_us": 100, "end_time_us": 105, "loop_iter": 0},
+                {"phase": "graph_prepare", "start_time_us": 105, "end_time_us": 108, "loop_iter": 1},
+            ]
+        ],
+    }
+    thread = parse_scheduler_from_json_phases(data)[0]
+    assert thread["idle_us"] == 0
+    assert thread["graph_localize_us"] == 5
+    assert thread["total_us"] == 8
+    assert _summarize_scheduler_loops({0: thread})["scheduler"]["avg_loop_us"] == 8

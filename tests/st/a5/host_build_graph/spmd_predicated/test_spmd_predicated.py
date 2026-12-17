@@ -92,8 +92,9 @@ def _run(worker, handle, block_num, gate_value):
     slots = BLOCK_NUM * FLOATS_PER_CACHE_LINE
     host_out = torch.full((slots,), UNWRITTEN, dtype=torch.float32)
     host_gate = torch.zeros((1,), dtype=torch.int32)
-    out_buffer = worker.malloc(host_out.nbytes)
-    gate_buffer = worker.malloc(host_gate.nbytes)
+    memory = worker.device_memory()
+    out_buffer = memory.malloc(host_out.nbytes)
+    gate_buffer = memory.malloc(host_gate.nbytes)
     try:
         worker.copy_to(out_buffer, host_out)
         worker.copy_to(gate_buffer, host_gate)
@@ -108,7 +109,7 @@ def _run(worker, handle, block_num, gate_value):
     finally:
         for buffer in (out_buffer, gate_buffer):
             try:
-                worker.free(buffer)
+                memory.free(buffer)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -116,6 +117,7 @@ def _run(worker, handle, block_num, gate_value):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 @pytest.mark.parametrize("gate_value", [pytest.param(1, marks=pytest.mark.manual(["a5sim"])), 0])
 def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, gate_value, capfd, drain_host_log):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
@@ -135,6 +137,7 @@ def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 @pytest.mark.parametrize(("gate_value", "expected"), [(1, 0.0), (0, UNWRITTEN)])
 def test_the_same_predicate_on_one_block_runs(st_platform, st_device_ids, gate_value, expected):
     """The other half: the predicate itself is fine, the block count is not.

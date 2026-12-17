@@ -19,8 +19,10 @@ inline __aicore__ __gm__ int32_t *data(__gm__ int64_t *args, uint32_t index) {
     return reinterpret_cast<__gm__ int32_t *>(tensor->buffer.addr) + tensor->start_offset;
 }
 inline __aicore__ void publish(__gm__ int32_t *data, uint32_t words) {
+    // Drain the scalar stores before cleaning their cache lines to GM.
+    dsb(DSB_DDR);
     pto2::detail::defer_flush_range(data, words * sizeof(int32_t));
-    dsb((mem_dsb_t)0);
+    dsb(DSB_DDR);
     pipe_barrier(PIPE_ALL);
 }
 inline __aicore__ void run(__gm__ int64_t *args) {
@@ -38,6 +40,13 @@ inline __aicore__ void run(__gm__ int64_t *args) {
     } else if (action == 1) {
         const uint32_t block = get_block_idx(args);
         if (block >= 128) return;
+#ifndef PTO_CPUSTUB_HPP
+        // Reload the producer's values when warming the predicate and payload lines.
+        dcci(first, SINGLE_CACHE_LINE);
+        dcci(second, SINGLE_CACHE_LINE);
+        dcci(second + 16, SINGLE_CACHE_LINE);
+        dsb(DSB_DDR);
+#endif
         int32_t checksum = *reinterpret_cast<volatile __gm__ int32_t *>(first);
         for (uint32_t i = 0; i < 32; ++i)
             checksum += reinterpret_cast<volatile __gm__ int32_t *>(second)[i];
@@ -56,6 +65,12 @@ inline __aicore__ void run(__gm__ int64_t *args) {
         first[0] = 1;
         publish(first, 1);
     } else if (action == 3) {
+#ifndef PTO_CPUSTUB_HPP
+        dcci(first, SINGLE_CACHE_LINE);
+        // The second view begins at word 8 and crosses into the next line.
+        dcci(second + 15, SINGLE_CACHE_LINE);
+        dsb(DSB_DDR);
+#endif
         for (uint32_t i = 0; i < 16; ++i)
             third[i] = first[i] + second[i];
         third[16] = 1;

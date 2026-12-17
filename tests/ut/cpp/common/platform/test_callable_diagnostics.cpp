@@ -44,8 +44,8 @@ protected:
         const uint8_t first[] = {1, 2, 3, 4};
         const uint8_t second[124] = {5, 6, 7, 8};
         std::vector<uint8_t> children[] = {
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, first, sizeof(first)),
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, second, sizeof(second)),
+            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, first, sizeof(first), 256),
+            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, second, sizeof(second), 4),
         };
         const int32_t ids[] = {17, 3};
         const uint8_t orch[] = {0x7f, 'E', 'L', 'F'};
@@ -55,31 +55,42 @@ protected:
     bool collected_{false};
 };
 
-TEST_F(CallableDiagnosticsTest, DefaultThresholdReportsPatchedEntryRangesAndSparseFunctionIds) {
+TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout) {
     auto caller = callable();
     const auto original = caller;
     const auto *source = reinterpret_cast<const ChipCallable *>(caller.data());
     auto image_bytes = caller;
     const auto layout = compute_chip_callable_layout(source);
-    patch_chip_callable_scratch_for_device(source, layout, 0x100000, image_bytes.data());
+    constexpr uint64_t kAllocBase = 0x100040;
+    constexpr uint64_t kChipDev = 0x100100;
+    patch_chip_callable_scratch_for_device(source, layout, kChipDev, image_bytes.data());
     auto &image = *reinterpret_cast<ChipCallable *>(image_bytes.data());
-    // The record describes the supplied publication, even when its entry
-    // differs from an address recomputed from the unresolved caller object.
-    const_cast<CoreCallable &>(image.child(0)).set_resolved_addr(0x200000);
-    const_cast<CoreCallable &>(image.child(1)).set_resolved_addr(0x300000);
 
-    log_callable_image(4, &image, 0x1234, 0x100000, image_bytes.size(), image);
+    log_callable_image(4, &image, 0x1234, {kAllocBase, kChipDev, 18507, 18252, 256}, image);
     const auto output = collect();
-    EXPECT_NE(output.find("Callable image: device=4"), std::string::npos);
-    EXPECT_NE(output.find("chip_hash=0x1234 chip_dev=0x100000"), std::string::npos);
-    EXPECT_NE(output.find("children=2"), std::string::npos);
+    EXPECT_NE(output.find("[TIMING] log_callable_image: Callable image: device=4"), std::string::npos);
     EXPECT_NE(
-        output.find("func_id=17 code_begin=0x200000 code_end_exclusive=0x200004 code_bytes=4"), std::string::npos
+        output.find("chip_hash=0x1234 chip_dev=0x100100 alloc_base=0x100040 alignment_shift=192 block_align=256"),
+        std::string::npos
     );
     EXPECT_NE(
-        output.find("func_id=3 code_begin=0x300000 code_end_exclusive=0x30007c code_bytes=124"), std::string::npos
+        output.find("alloc_bytes=18507 upload_bytes=18252 header_bytes=17568 orchestration_bytes=4 children=2"),
+        std::string::npos
     );
-    EXPECT_NE(output.find("code_fnv1a64="), std::string::npos);
+    EXPECT_NE(
+        output.find(
+            "func_id=17 child_offset=17728 child_padding=156 text_offset=17920 text_align=256 "
+            "code_begin=0x104700 code_end_exclusive=0x104704 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
+        ),
+        std::string::npos
+    );
+    EXPECT_NE(
+        output.find(
+            "func_id=3 child_offset=17936 child_padding=12 text_offset=18128 text_align=16 "
+            "code_begin=0x1047d0 code_end_exclusive=0x10484c code_bytes=124"
+        ),
+        std::string::npos
+    );
     EXPECT_EQ(caller, original);
 }
 
@@ -87,11 +98,12 @@ TEST_F(CallableDiagnosticsTest, CodeFingerprintChangesWithBytesAtTheSameAddress)
     auto bytes = callable();
     auto &image = *reinterpret_cast<ChipCallable *>(bytes.data());
     const_cast<CoreCallable &>(image.child(0)).set_resolved_addr(0x200000);
-    log_callable_image(0, &image, 0x1234, 0x100000, bytes.size(), image);
+    log_callable_image(0, &image, 0x1234, {0x100000, 0x100000, bytes.size(), bytes.size(), 256}, image);
     auto *code = static_cast<uint8_t *>(const_cast<void *>(image.child(0).binary_data()));
     code[0] ^= 0xff;
-    log_callable_image(0, &image, 0x1234, 0x100000, bytes.size(), image);
+    log_callable_image(0, &image, 0x1234, {0x100000, 0x100000, bytes.size(), bytes.size(), 256}, image);
     const auto output = collect();
+    EXPECT_NE(output.find("alloc_base=0x100000 alignment_shift=0"), std::string::npos);
     const auto first = output.find("func_id=17");
     ASSERT_NE(first, std::string::npos);
     const auto second = output.find("func_id=17", first + 1);
@@ -107,7 +119,8 @@ TEST_F(CallableDiagnosticsTest, ExplicitWarningThresholdSuppressesPublicationRec
     auto bytes = callable();
     logger_.set_level(simpler::log::LogLevel::WARN);
     log_callable_image(
-        0, bytes.data(), 1, 0x100000, bytes.size(), *reinterpret_cast<const ChipCallable *>(bytes.data())
+        0, bytes.data(), 1, {0x100000, 0x100000, bytes.size(), bytes.size(), 256},
+        *reinterpret_cast<const ChipCallable *>(bytes.data())
     );
     EXPECT_EQ(collect(), "");
 }

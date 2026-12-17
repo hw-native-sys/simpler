@@ -149,6 +149,28 @@ struct RuntimeArenaLayout {
     PreparedRunLayout prepared;
 };
 
+// The recovery recipe is immutable across invocations, outside RuntimeContext
+// and all mutable pool ranges. Only the ready cache line is device-written.
+struct alignas(CHIP_ALIGN_SIZE) RuntimeArenaBootstrap {
+    RuntimeArenaLayout layout;
+    uint64_t gm_heap_addr;
+    alignas(CHIP_ALIGN_SIZE) uint32_t ready;
+
+    bool begin() {
+        const bool was_ready = ready == 1;
+        ready = 0;
+        return was_ready;
+    }
+    void complete(bool success) { ready = success ? 1 : 0; }
+};
+static_assert(std::is_trivially_copyable_v<RuntimeArenaBootstrap> && std::is_standard_layout_v<RuntimeArenaBootstrap>);
+
+inline RuntimeArenaBootstrap *runtime_arena_bootstrap(void *base, size_t runtime_offset) {
+    return reinterpret_cast<RuntimeArenaBootstrap *>(
+        static_cast<char *>(base) + runtime_offset - sizeof(RuntimeArenaBootstrap)
+    );
+}
+
 /**
  * Runtime context
  *
@@ -239,6 +261,10 @@ RuntimeContext *runtime_init_data_from_layout(
  * both host (writing host-mirror addresses) and AICPU (writing device
  * addresses) sides.
  */
+// Rebuild mutable arena state using the stable host-provided recipe. The
+// caller owns the arena exclusively and has already cleared readiness.
+RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm);
+
 void runtime_wire_arena_pointers(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt);
 bool runtime_reset_for_reuse(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt);
 // Requires a Host-validated prepared layout matching this image's sizing.

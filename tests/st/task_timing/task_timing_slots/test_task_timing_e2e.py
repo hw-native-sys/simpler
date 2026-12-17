@@ -118,13 +118,14 @@ def _drive(
     chip_handle = worker.register(chip_callable)
     worker.init()
     try:
+        memory = worker.device_memory()
         host_a = torch.full((N_ROWS, N_COLS), 1.0, dtype=torch.float32)
         host_b = torch.full((N_ROWS, N_COLS), 2.0, dtype=torch.float32)
         expected = host_a + b_multiplier * host_b
 
-        a_h = worker.malloc(NBYTES)
-        b_h = worker.malloc(NBYTES)
-        out_h = worker.malloc(NBYTES)
+        a_h = memory.malloc(NBYTES)
+        b_h = memory.malloc(NBYTES)
+        out_h = memory.malloc(NBYTES)
         worker.copy_to(a_h, host_a)
         worker.copy_to(b_h, host_b)
 
@@ -140,9 +141,9 @@ def _drive(
 
         host_out = torch.zeros(N_ROWS, N_COLS, dtype=torch.float32)
         worker.copy_from(host_out, out_h)
-        worker.free(a_h)
-        worker.free(b_h)
-        worker.free(out_h)
+        memory.free(a_h)
+        memory.free(b_h)
+        memory.free(out_h)
         assert torch.allclose(host_out, expected, rtol=1e-5, atol=1e-5), (
             f"{func_name} output diverged; max |expected - out| = "
             f"{float(torch.max(torch.abs(host_out - expected))):.3e}"
@@ -154,7 +155,7 @@ def _drive(
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim", "a5sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim", "a5sim", "a5"])
 def test_distinct_slots_emit_markers(st_platform, st_device_ids, capfd, drain_host_log):
     # Two-task chain: t0 -> slot 0, t1 -> slot 1. out = a + 2b.
     _drive(st_platform, int(st_device_ids[0]), "task_timing_orchestration", 2)
@@ -175,7 +176,7 @@ def test_distinct_slots_emit_markers(st_platform, st_device_ids, capfd, drain_ho
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim", "a5sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim", "a5sim", "a5"])
 def test_duplicate_slot_merges_window(st_platform, st_device_ids, capfd, drain_host_log):
     dev = int(st_device_ids[0])
 
@@ -202,11 +203,11 @@ def test_duplicate_slot_merges_window(st_platform, st_device_ids, capfd, drain_h
 
 
 # host_build_graph builds the graph on the host. A2A3 folds timing through
-# PublishHandle; A5 collects resident per-subtask windows at retirement.
+# PublishHandle; A5 collects calendar kernel windows at retirement.
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim", "a5sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim", "a5sim", "a5"])
 def test_hbg_distinct_slots_emit_markers(st_platform, st_device_ids, capfd, drain_host_log):
     # Same two-task chain as test_distinct_slots_emit_markers, on the hbg path.
     _drive(st_platform, int(st_device_ids[0]), "task_timing_orchestration", 2, runtime="host_build_graph")
@@ -227,7 +228,7 @@ def test_hbg_distinct_slots_emit_markers(st_platform, st_device_ids, capfd, drai
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim", "a5sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim", "a5sim", "a5"])
 def test_hbg_duplicate_slot_merges_window(st_platform, st_device_ids, capfd, drain_host_log):
     # Same 3-task same-slot merge as test_duplicate_slot_merges_window, on the hbg
     # path: min(dispatch)/max(finish) must fold into a single slot-0 window.
@@ -290,7 +291,7 @@ def _build_mix_chip_callable(platform: str) -> ChipCallable:
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim"])
 def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, drain_host_log):
     # One MIX task (AIC matmul + AIV0 add + AIV1 mul) tagged slot 0. All three
     # subtasks fold their dispatch/finish into slot 0 -> one complete window.
@@ -305,6 +306,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
     chip_handle = worker.register(_build_mix_chip_callable(st_platform))
     worker.init()
     try:
+        memory = worker.device_memory()
         torch.manual_seed(42)
         A = torch.randn(_MATMUL_SIZE, _MATMUL_SIZE, dtype=torch.float32) * 0.01
         B = torch.randn(_MATMUL_SIZE, _MATMUL_SIZE, dtype=torch.float32) * 0.01
@@ -316,7 +318,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
         gold_I = G * H
 
         nb = _TILE_ELEMS * 4
-        bufs = {n: worker.malloc(nb) for n in "ABCDEFGHI"}
+        bufs = {n: memory.malloc(nb) for n in "ABCDEFGHI"}
         for name, t in {"A": A.flatten(), "B": B.flatten(), "D": D, "E": E, "G": G, "H": H}.items():
             worker.copy_to(bufs[name], t.contiguous())
 
@@ -339,7 +341,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
         worker.copy_from(out_F, bufs["F"])
         worker.copy_from(out_I, bufs["I"])
         for b in bufs.values():
-            worker.free(b)
+            memory.free(b)
         # The AIV0/AIV1 subtasks are element-wise (layout-agnostic): their correct
         # output proves both AIV subtasks of the mixed task executed. The AIC
         # matmul's numerical correctness (cube tile layout) is validated by the
@@ -358,7 +360,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-@pytest.mark.manual(["a2a3sim", "a5sim"])
+@pytest.mark.manual(["a2a3", "a2a3sim", "a5sim", "a5"])
 def test_spmd_task_aggregates_across_threads(st_platform, st_device_ids, capfd, drain_host_log):
     # One SPMD task (block_num=8) tagged slot 0; blocks dispatch across multiple
     # scheduler threads and must reduce to one complete slot. out = a + b.

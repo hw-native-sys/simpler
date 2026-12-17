@@ -10,10 +10,10 @@ ninety seconds on a GitHub runner. They are cheap to get subtly wrong and the
 symptom is silent — a job that should have skipped merely *passes*, so nobody
 notices until a flake in it reddens an unrelated PR.
 
-The explicit maintainer/admin `/run-a5` command in `ci-a5-comment.yml` is a separate
-exception: it runs all three requested A5 hardware suites without change
-detection, even for non-code PRs. Ordinary `ci.yml` has no automatic A5 hardware
-jobs; A5 simulation, CPU and profiling gates remain automatic. Daily retains its A5 jobs.
+PR CI runs A5 UT when the A5 device or SDK output is true. A5 onboard scene
+tests and framework tests both use `a5_changed && st_affected`.
+The maintainer/admin command `/run a3-network1` requests Daily's A3 two-machine
+Network1 suite independently of the automatic change gates.
 
 This rule is about keeping the gates honest. It is not a description of the
 current filters; those change. It is the set of invariants they must satisfy.
@@ -46,7 +46,7 @@ A file belongs in `NON_CODE` when changing it cannot change what the code does
   reusable `.github/workflows/_*.yml` CI implementation workflows define gates
   or job bodies. **Out, always.** A change to CI implementation must run
   the complete automatic matrix, including any automatically gated jobs it
-  might have just switched off. Explicit `/run-a5` hardware suites remain manual.
+  might have just switched off.
 
 The corollary is a habit, not a pattern: **adding a top-level config file or a
 tooling workflow is a change-detection event.** Ask whether `NON_CODE` needs to
@@ -82,7 +82,9 @@ A job composes the axes it is actually subject to:
 | `st-sim-{a2a3,a5}`, `st-onboard-*` | `<arch>_changed && st_affected` |
 | `st-sim-wse` | `wse_changed && st_affected` |
 | `profiling-flags-smoke` | `(a2a3_changed \|\| a5_changed) && !examples_only && !tests_only` |
-| `ut`, `ut-a2a3`, `ut-a5` | `non_code_only != true && ut_affected` |
+| `ut` | `non_code_only != true && ut_affected` |
+| `ut-a2a3` | `ut_hardware_a2a3 \|\| ut_sdk_a2a3` |
+| `ut-a5` | `ut_hardware_a5 \|\| ut_sdk_a5` |
 | `packaging-matrix` | `non_code_only != true && !examples_only && !tests_only` |
 
 WSE has a simulation scene job and no onboard job. `profiling-flags-smoke`
@@ -101,10 +103,14 @@ the scene-test job that reads the same corpus. A change to a payload file was
 the historical reason `tests/` stayed in — a now-deleted claim that `tests/`
 was "in the sdist include", which no configuration ever made true.
 
-The UT jobs stay off the arch axis on purpose — unit tests cover shared
-contracts, so the cost of a falsely-skipped regression outweighs the minutes.
-That is a decision about the *arch* axis only; the category axis is a different
-question, because a scene-test-only change genuinely cannot break a unit test.
+The CPU `ut` job runs common cases and the architectures in `ut_arches`.
+For each UT-affecting path, classify both its architecture and its execution
+requirements before combining the results. An A5 scene test alongside a WSE
+unit test must not request A5 hardware. A platform source change selects that
+platform's supported UT environments. A change confined to CPU test modules
+needs no device. Device and SDK-test directories select their own host steps.
+Shared production, test infrastructure and unattributable changes retain full
+coverage. Account for both paths of a rename.
 
 The vocabulary exists once, in `.github/workflows/_detect-changes.yml`.
 `.github/workflows/ci.yml` calls that workflow and consumes its declared
@@ -134,22 +140,9 @@ rather than invent one:
   root `conftest.py`, `pyproject.toml`, `simpler_setup/` and `tests/lint/`
   belong to no single partition, so they match no `SIBLING` and flip every flag
   true — which is what they should do, since both suites load them.
-
-### Explicit manual-only benchmark
-
-`tests/fdwic/dsv41_scheduler/` is a self-contained manual benchmark, including
-its local CPU checks. The canonical detector removes this exact subtree from
-`AUTO_TEST_FILES`, used only for architecture and ST/UT impact. It is **not**
-non-code: retain the original `FILES` for `NON_CODE`, packaging/corpus checks
-and the initial fail-open guard. Pre-commit remains unconditional.
-
-Do not extend this exception to all of `tests/fdwic/`, `tests/`, shared unit
-tests or imported runtime helpers. Mixed changes must still select the checks
-required by the remaining automatic files. Validate manual-only, mixed,
-similarly named sibling, workflow and unattributable diffs with the actual
-shell detector, and verify the resulting job gates rather than only flags.
-The manual benchmark's own checks stay under its directory and are explicitly
-invoked by its operator; they do not require a new automatic CI job.
+- **Architecture-specific test support can affect both test categories.**
+  A fixture under `tests/support/a5/` can be shared between A5 scene tests and
+  unit tests. Its architecture is A5 and its test-category flags are both true.
 
 ## 5. Fail open once, at the top
 

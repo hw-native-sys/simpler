@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "host/run_boundary_marks.h"
 #include "host/run_completion_fence.h"
 
 namespace {
@@ -38,8 +39,8 @@ static_assert(!std::is_copy_assignable_v<WaitReference>);
 static_assert(std::is_nothrow_move_constructible_v<WaitReference>);
 static_assert(!std::is_move_assignable_v<WaitReference>);
 
-constexpr NativeRunIdentity kRunA{7, 3, 11, 0};
-constexpr NativeRunIdentity kRunB{7, 3, 12, 0};
+constexpr NativeRunIdentity kRunA{3, 11, 0};
+constexpr NativeRunIdentity kRunB{3, 12, 0};
 constexpr int kTimeoutMs = 2000;
 
 // Fake device streams carrying an ordered queue of items, so a boundary means
@@ -212,6 +213,21 @@ void launch(RunCompletionFence &fence, FakeDevice &device, const NativeRunIdenti
     ASSERT_EQ(fence.record(identity, StreamRole::Aicpu, device.aicpu_stream()), 0);
 }
 
+TEST(RunCompletionFenceTest, ReusingTheSameEventAndMetadataRequiresANewWholeOperatorRecord) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    const NativeRunIdentity identity{};
+    ASSERT_EQ(fence.arm(identity), 0);
+    EXPECT_FALSE(fence.covers_operator(identity));
+    ASSERT_EQ(fence.record(identity, StreamRole::Aicpu, device.aicpu_stream(), true), 0);
+    EXPECT_TRUE(fence.covers_operator(identity));
+    EXPECT_FALSE(fence.covers_operator(kRunB));
+    ASSERT_EQ(fence.arm(identity), 0);
+    EXPECT_FALSE(fence.covers_operator(identity));
+    ASSERT_EQ(fence.record(identity, StreamRole::Aicpu, device.aicpu_stream()), 0);
+    EXPECT_FALSE(fence.covers_operator(identity));
+}
+
 TEST(RunCompletionFenceTest, ColdPreparationDoesNotArmOrSubmitAndArmReusesEvents) {
     FakeDevice device;
     RunCompletionFence fence(device.ops());
@@ -302,6 +318,39 @@ TEST(RunCompletionFenceTest, WaitRunsBothBoundariesWithTheGivenTimeout) {
     EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
 }
 
+TEST(RunCompletionFenceTest, CooperativeWaitBudgetsEachBoundaryIndependently) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start).has_value());
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 90ms).has_value());
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 101ms).has_value());
+    EXPECT_EQ(device.waits(), 0);
+    device.complete_next(device.aicore_stream(), 2);
+    EXPECT_EQ(fence.progress_wait(kRunA, 100, start + 150ms), std::optional<int>(0));
+    EXPECT_EQ(device.waits(), 0);
+    EXPECT_EQ(fence.poll(kRunA), RunCompletionFence::Completion::Complete);
+}
+
+TEST(RunCompletionFenceTest, CooperativeExpiryPreservesTheActualSdkVerdict) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start).has_value());
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 99ms).has_value());
+    EXPECT_EQ(device.waits(), 0);
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.progress_wait(kRunA, 100, start + 100ms), std::optional<int>(507047));
+    EXPECT_EQ(device.waits(), 1);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    EXPECT_EQ(fence.poll(kRunA), RunCompletionFence::Completion::Error);
+}
+
 TEST(RunCompletionFenceTest, WaitReportsTheDeviceErrorAndKeepsIt) {
     FakeDevice device;
     RunCompletionFence fence(device.ops());
@@ -314,6 +363,35 @@ TEST(RunCompletionFenceTest, WaitReportsTheDeviceErrorAndKeepsIt) {
     EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 507047);
     EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicore), 0);
     EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+}
+
+TEST(RunCompletionFenceTest, SlicedWaitGetsSdkVerdictAtExpiryAndBudgetsEachBoundary) {
+    constexpr int kEventSyncTimeout = 507047;
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start), std::nullopt);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 0);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 20);
+
+    // The host resumes after the deadline. AICPU completed after the slice.
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 110ms), std::nullopt);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 140ms), std::nullopt);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 20);
+
+    // This deadline belongs to the AICore event and still takes an SDK verdict.
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 240ms), kEventSyncTimeout);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 0);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicore), kEventSyncTimeout);
 }
 
 TEST(RunCompletionFenceTest, QueryFailureIsAnErrorNotPending) {
@@ -766,7 +844,7 @@ TEST(RunCompletionFenceTest, AForeignFenceCannotDiscardALiveToken) {
 
 // The same fence, a later run: the token's generation is gone, so charging its
 // release here would consume the current run's count.
-TEST(RunCompletionFenceTest, AStaleGenerationTokenCannotChargeTheCurrentRun) {
+TEST(RunCompletionFenceTest, ResetInvalidatesWaitersEvenWhenAllMetadataRepeats) {
     FakeDevice device;
     RunCompletionFence fence(device.ops());
     launch(fence, device, kRunA);
@@ -779,9 +857,9 @@ TEST(RunCompletionFenceTest, AStaleGenerationTokenCannotChargeTheCurrentRun) {
     fence.abandon();
     EXPECT_EQ(fence.committed_wait_count(StreamRole::Aicpu), 0u);
 
-    launch(fence, device, kRunB);
+    launch(fence, device, kRunA);
     WaitReference current;
-    ASSERT_EQ(fence.reserve_wait_reference(kRunB, StreamRole::Aicpu, StreamRole::Aicore, &current), 0);
+    ASSERT_EQ(fence.reserve_wait_reference(kRunA, StreamRole::Aicpu, StreamRole::Aicore, &current), 0);
     ASSERT_EQ(fence.commit_wait_reference(current), 0);
     ASSERT_EQ(fence.committed_wait_count(StreamRole::Aicpu), 1u);
 
@@ -885,6 +963,52 @@ TEST(RunCompletionFenceTest, AbandonDropsReferencesWhereReleaseWillNot) {
     // Its arming is gone, so the slot admits its next run.
     EXPECT_EQ(fence.arm(kRunB), 0);
     ASSERT_EQ(fence.discard_stale_wait_reference(committed), 0);
+}
+
+TEST(RunBoundaryMarksTest, IdenticalSubmissionsCannotShareAnEndTimestamp) {
+    using Position = RunBoundaryMarks::Position;
+    uint64_t ticks = 0;
+    RunBoundaryMarks marks({
+        [&](void **out) {
+            *out = &ticks;
+            return 0;
+        },
+        [](void *, void *) {
+            return 0;
+        },
+        [](void *, int) {
+            return 0;
+        },
+        [&](void *, uint64_t *out) {
+            *out = ++ticks;
+            return 0;
+        },
+        [](void *) {
+            return 0;
+        },
+    });
+    RunBoundaryMarks::Recording first{};
+    ASSERT_EQ(marks.record(Position::AicoreStart, 0, first, nullptr), 0);
+    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, first, nullptr), 0);
+    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, first, 1).available);
+    ASSERT_TRUE(marks.read(Position::WholeOperatorEnd, 0, first, 1).available);
+
+    RunBoundaryMarks::Recording second{};
+    ASSERT_EQ(marks.record(Position::AicoreStart, 0, second, nullptr), 0);
+    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, second, 1).available);
+    const auto absent = marks.read(Position::WholeOperatorEnd, 0, second, 1);
+    EXPECT_FALSE(absent.available);
+    EXPECT_NE(absent.rc, 0);
+    EXPECT_EQ(marks.read(Position::AicoreStart, 0, first, 1).timestamp, 1u);
+    EXPECT_EQ(marks.read(Position::AicoreStart, 0, second, 1).timestamp, 3u);
+
+    // After an unread record, this event can no longer establish attribution.
+    RunBoundaryMarks::Recording skipped{}, next{};
+    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, skipped, nullptr), 0);
+    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, next, nullptr), 0);
+    EXPECT_EQ(marks.read(Position::WholeOperatorEnd, 0, next, 1).rc, PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(ticks, 3u);
+    EXPECT_EQ(marks.release(), 0);
 }
 
 }  // namespace

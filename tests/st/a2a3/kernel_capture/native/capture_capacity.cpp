@@ -13,6 +13,18 @@
 using namespace simpler::capture_test;
 int main(int argc, char **argv) {
     CaptureFixture fixture(argc, argv);
+    if (fixture.tmr) {
+        auto &model = fixture.models[0];
+        check(fixture.prepare(model), "prepare-eager");
+        fixture.enqueue_ordered_inputs(model, 23);
+        check(simpler_submit_run_on_stream(fixture.context, model.run, fixture.caller), "submit-eager");
+        require(last_launch_has_inline_runtime(), "eager-inline-runtime");
+        fixture.complete_ordered_output(model, 23);
+        check(simpler_finalize_run(fixture.context, model.run), "finalize-eager");
+        model.run = nullptr;
+        fixture.poison(model);
+        std::printf("TMR_CALLER_EAGER_PASS\n");
+    }
     for (auto &model : fixture.models) {
         check(fixture.prepare(model), "prepare-capture");
         fixture.unchanged(model);
@@ -35,8 +47,7 @@ int main(int argc, char **argv) {
         "typed-workspace-refusal"
     );
     require(fixture.accepted == 0 && launch_counts() == before, "refusal-before-kernel-submission");
-    check(simpler_abort_run_plan_ctx(fixture.context, 0, fixture.epoch), "abort-only-refused-plan");
-    const auto after_budget = fixture.report("after-refusal-abort");
+    const auto after_budget = fixture.report("after-refusal");
     require(
         after_budget.reserved_bytes <= before_budget.reserved_bytes &&
             after_budget.live_blocked == before_budget.live_blocked,
@@ -61,6 +72,7 @@ int main(int argc, char **argv) {
     fixture.replay(fixture.models[0], 20);
     fixture.release(fixture.models[0]);
     fixture.close();
+    if (fixture.tmr) std::printf("TMR_CALLER_STREAM_ORDER_PASS\n");
     std::printf(
         "CAPTURE_WORKSPACE_CAPACITY_PASS runtime=%s budget=%llu models=3 grants=2 offset_views=2 refused=%d "
         "recovered=1\n",

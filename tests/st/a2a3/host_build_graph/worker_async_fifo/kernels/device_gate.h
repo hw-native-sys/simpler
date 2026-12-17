@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <pto/pto-inst.hpp>
 
 #ifdef PTO_CPUSTUB_HPP
 #include <chrono>
@@ -25,7 +26,7 @@ struct DeviceGateWord {
 };
 static_assert(sizeof(DeviceGateWord) == 128);
 
-static __aicore__ uint64_t device_gate_ticks() {
+static AICORE uint64_t device_gate_ticks() {
 #ifdef PTO_CPUSTUB_HPP
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -36,7 +37,7 @@ static __aicore__ uint64_t device_gate_ticks() {
 #endif
 }
 
-static __aicore__ bool wait_device_gate(uint64_t address) {
+static AICORE bool wait_device_gate(uint64_t address) {
     if (address == 0) return true;
     auto *gate = reinterpret_cast<__gm__ DeviceGateWord *>(address);
     gate[0].value = 1;

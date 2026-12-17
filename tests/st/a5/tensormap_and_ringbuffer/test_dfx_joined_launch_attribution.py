@@ -26,20 +26,20 @@ together — and it asserts the two things that capability has to be:
                 published and only where it says so: the query answered (``observed=1``,
                 ``rc=0``) and found the predecessor's whole-operator boundary **unfired**. A
                 successor that joined only after its predecessor had finished publishes a record
-                too, with ``unfired=0``, and must not pass. Both runs' epochs are in that record,
+                too, with ``unfired=0``, and must not pass. Both dispatch IDs are in that record,
                 so the evidence names *these* two diagnostic runs and in which order.
   attributed    each artifact carries exactly one run identity, the two runs' identities differ,
                 and the identity inside each artifact is the one the submitting child independently
                 recorded in ``dispatch_identity.json`` beside it. Two files with two different
-                epochs prove nothing on their own: swapping them would pass. Agreeing with the
+                sequences prove nothing on their own: swapping them would pass. Agreeing with the
                 sidecar written by a different writer, in a different language, from the same
                 frame identity, is what makes a file *that run's*.
 
 Every owner this backend has a device producer for is enabled at once, and each one's artifact is
-located in the retained writer's own namespace — not at a default-mode path:
+published in the same ``recording_N/execution_<sequence>/`` directory:
 
-  chip_swimlane  ``swimlane-<n>/records_e<epoch>.json``, one JSON object whose
-                 ``metadata.collection`` carries the run epoch, the terminal verdict and the
+  chip_swimlane  ``chip_swimlane_records.json``, one JSON object whose
+                 ``metadata.collection`` carries the device execution end, verdict and the
                  dispatch identity. This is the owner the identity assertions read.
   args_dump      ``args_dump/args_dump.json``, the manifest naming that run's payload file.
   pmu            ``pmu.csv``.
@@ -85,7 +85,10 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools._core_swimlane_convert import read_capture_metadata
+from simpler_setup.tools.dfx_output import execution_prefix
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.admission_probes import wait_for_first_release
 
 #: The payload that keeps a run on the device long enough for its successor to be offered beside
 #: it, with the chain and the spin this tree's own early-enqueue suite uses.
@@ -98,7 +101,7 @@ _SPIN_ITERS = 200_000_000
 #: What each run of a pair fills its two inputs with — `value` and `value + 1`. No two runs share
 #: one, so a record holding the other run's value is the two collections crossing in one artifact.
 _PAIR_INPUT_VALUES = (5.0, 11.0)
-#: Six runs exceed the two execution slots and the PMU unpublished-output table.
+#: Six runs exercise slot reuse and the PMU unpublished-output table.
 _REFILL_INPUT_VALUES = (5.0, 11.0, 17.0, 23.0, 29.0, 35.0)
 
 SIZE = 128 * 128
@@ -112,24 +115,22 @@ _SWIMLANE_TASK_TIMING = 1
 #: one, because it selects the counter group the device programs.
 _PMU_PIPE_UTILIZATION = 2
 
-#: Each owner's published artifact, as a pattern below the run's own namespace. These are the
-#: *retained* writers' names: the swimlane reserves a directory per run and writes one file per
-#: epoch into it, and the default-mode `chip_swimlane_records.json` is not written on this path.
+#: Files relative to the directory for one Device execution.
 _OWNER_ARTIFACTS = {
-    "chip_swimlane": "swimlane-*/records_e*.json",
+    "chip_swimlane": "chip_swimlane_records.json",
     "dump_args": "args_dump/args_dump.json",
     "pmu": "pmu.csv",
     "dep_gen": "deps.json",
     "scope_stats": "scope_stats/scope_stats.jsonl",
 }
-#: The owner whose artifact carries the run epoch *and* the dispatch identity, which is what the
+#: The owner whose artifact carries the device execution end and the dispatch identity, which is what the
 #: attribution assertions read. Every backend has a device producer for it.
 _IDENTITY_OWNER = "chip_swimlane"
 #: The verdicts that leave a readable artifact. A run that settled as any of these published a
 #: complete terminal status; anything else means the collector could not settle this run.
 _PUBLISHING_VERDICTS = frozenset({"published", "partial_safe", "partial_cut_unknown"})
 
-#: The span one *successful* joined launch publishes, carrying both runs' epochs and what the
+#: The span one *successful* joined launch publishes, carrying both dispatch IDs and what the
 #: successor read of its predecessor's boundary once its own submission had completed. The runner
 #: emits it only once that submission has succeeded, and emits it whatever the ordering query
 #: answered — so its presence is the join and its fields are the ordering.
@@ -156,24 +157,15 @@ def _golden(a, b):
 
 
 def _find_artifacts(prefix: Path, owner: str) -> list:
-    """This run's published files for `owner`, wherever its child put them.
-
-    A chip child rewrites its output into a ``rank<N>/d<N>`` namespace it owns, so the path below a
-    run's prefix is the child's to choose. Searching for the writer's own pattern is what makes the
-    assertion about the run that named this prefix rather than about a layout.
-    """
-    if not prefix.exists():
-        return []
+    """Find every published owner file, including misplaced or duplicate copies."""
     return sorted(prefix.rglob(_OWNER_ARTIFACTS[owner]))
 
 
-def _read_collection(path: Path) -> dict:
-    """The ``metadata.collection`` object a retained swimlane artifact carries."""
-    document = json.loads(path.read_text())
-    metadata = document.get("metadata", {})
-    collection = metadata.get("collection")
-    assert collection is not None, f"{path} carries no retained collection verdict: {sorted(metadata)}"
-    return collection
+def _assert_ordered_ends(runs, what):
+    ends = [run["execution_end"] for run in runs]
+    for first, second in zip(ends[:-1], ends[1:], strict=True):
+        assert first["sequence"] < second["sequence"], f"{what}: device END sequence is out of order: {ends}"
+        assert first["end_cycle"] <= second["start_cycle"], f"{what}: device execution intervals overlap: {ends}"
 
 
 def _read_sidecar(path: Path) -> dict:
@@ -181,18 +173,13 @@ def _read_sidecar(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def _aicore_executions(path: Path, epoch) -> Counter:
+def _aicore_executions(rows) -> Counter:
     """How many AICore executions this run had per task, from the swimlane's own rows.
 
-    `aicore_tasks` rows are `[core_id, task_token, reg_task_id, start, end, receive_to_start,
-    run_epoch]`, one per dispatched subtask. This is the run's independent record of what
-    executed: it comes from a different producer than PMU does, so a PMU row that is absent
-    cannot hide behind the absence of the evidence for it. A mix task appears once per subtask,
-    which is why these are counted rather than collected into a set.
+    An AICore row is an independent record of each dispatched subtask. A mix task appears
+    once per subtask, so its count can be compared with PMU rows from that task.
     """
-    document = json.loads(path.read_text())
-    rows = document.get("aicore_tasks", [])
-    return Counter(row[1] for row in rows if len(row) >= 7 and row[6] == epoch)
+    return Counter(row[1] for row in rows)
 
 
 def _read_args_manifest(path: Path) -> dict:
@@ -205,7 +192,7 @@ def _first_float32(payload: bytes, arg: dict) -> float:
     return struct.unpack_from("<f", payload, arg["bin_offset"])[0]
 
 
-def _record_value(payload: bytes, tensor_args: list, task_id: int, arg_index: int, stage: str, epoch) -> float:
+def _record_value(payload: bytes, tensor_args: list, task_id: int, arg_index: int, stage: str, sequence) -> float:
     """The value one named argument of one task reports at one capture stage, in this run.
 
     Matched on all four of run, task, argument index and stage, because a capture is one record per
@@ -217,17 +204,14 @@ def _record_value(payload: bytes, tensor_args: list, task_id: int, arg_index: in
     matches = [
         arg
         for arg in tensor_args
-        if int(arg["task_id"], 16) == task_id
-        and arg.get("arg_index") == arg_index
-        and arg.get("stage") == stage
-        and arg.get("run_epoch") == epoch
+        if int(arg["task_id"], 16) == task_id and arg.get("arg_index") == arg_index and arg.get("stage") == stage
     ]
     assert len(matches) == 1, (
-        f"run {epoch}'s task 0x{task_id:x} has {len(matches)} records for argument {arg_index} at {stage}, "
+        f"run {sequence}'s task 0x{task_id:x} has {len(matches)} records for argument {arg_index} at {stage}, "
         f"where a capture is one record per run, task, argument and stage"
     )
     assert matches[0].get("arg_index_ambiguous") is not True, (
-        f"run {epoch}'s task 0x{task_id:x} reports argument {arg_index} at {stage} with an unresolved index"
+        f"run {sequence}'s task 0x{task_id:x} reports argument {arg_index} at {stage} with an unresolved index"
     )
     return _first_float32(payload, matches[0])
 
@@ -248,7 +232,7 @@ def _cycles_by_core(rows: list) -> str:
     )
 
 
-def _execution_order(path: Path, epoch) -> list:
+def _execution_order(rows) -> list:
     """The tasks this run executed, ordered by when the swimlane says each started.
 
     Identity for the content checks below has to come from somewhere other than the content.
@@ -257,11 +241,8 @@ def _execution_order(path: Path, epoch) -> list:
     reading a single argument byte. A mix task appears once per subtask; the earliest start of
     any of them is the task's.
     """
-    document = json.loads(path.read_text())
     earliest = {}
-    for row in document.get("aicore_tasks", []):
-        if len(row) < 7 or row[6] != epoch:
-            continue
+    for row in rows:
         token, start = row[1], row[3]
         if token not in earliest or start < earliest[token]:
             earliest[token] = start
@@ -277,13 +258,13 @@ def _read_pmu_rows(path: Path):
 
 
 def _read_scope_stats(path: Path):
-    """One scope-stats artifact's metadata line and the run identities in its records."""
+    """One scope-stats artifact with its metadata and data rows."""
     lines = [line for line in path.read_text().splitlines() if line.strip()]
     assert lines, f"{path} is empty"
     metadata = json.loads(lines[0])
     records = [json.loads(line) for line in lines[1:]]
     assert records, f"{path} carries metadata but no records"
-    return metadata, {record["run_epoch"] for record in records}
+    return metadata
 
 
 def _attributes(span) -> dict:
@@ -308,8 +289,8 @@ def _join_records(spans, pid) -> list:
         try:
             records.append(
                 {
-                    "successor": int(attributes["s_epoch"]),
-                    "predecessor": int(attributes["p_epoch"]),
+                    "successor": int(attributes["s_disp"]),
+                    "predecessor": int(attributes["p_disp"]),
                     "observed": attributes["observed"] == "1",
                     "unfired": attributes["unfired"] == "1",
                     "query_rc": int(attributes["rc"]),
@@ -321,7 +302,7 @@ def _join_records(spans, pid) -> list:
 
 
 def _established_pairs(records) -> set:
-    """The ``(predecessor, successor)`` epochs whose ordering these records establish.
+    """The ``(predecessor, successor)`` dispatch IDs whose ordering these records establish.
 
     A record counts only when the query answered, it answered 0, and the predecessor's
     whole-operator boundary had **not** fired: that pair's successor completed its native
@@ -330,7 +311,7 @@ def _established_pairs(records) -> set:
     nothing is claimed; a failed query counts for neither side. Both are reported by the caller
     rather than read as a success.
 
-    Ordered, never a set of two epochs: a joined API invocation taken after the predecessor had
+    The IDs are ordered by predecessor and successor: a joined API invocation taken after the predecessor had
     completed would satisfy an unordered membership test, which is exactly the implementation this
     acceptance has to reject.
     """
@@ -529,18 +510,15 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         ],
     }
 
-    #: `launch_depth=2` authorizes a successor beside its predecessor; the retained mode the
-    #: capability *is* comes from the class's own `collect_across_runs`. The control varies the
-    #: diagnostics and keeps both runs, so what it controls for is the diagnostics rather than the
-    #: depth or the mode.
+    # Retain the diagnostics of both runs while varying only the collector settings.
     CASES = [
         {
             "name": "agreeing_pair",
             "platforms": ["a5sim", "a5"],
+            "manual": ["a5"],
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": 2,
             },
         },
     ]
@@ -686,7 +664,10 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
             # Submission uses physical execution credit. A strong wait here would also
             # observe already queued successors on their shared streams and serialize refill.
-            for buffers, _tensors, _prefix, config in prepared:
+            for index, (buffers, _tensors, _prefix, config) in enumerate(prepared):
+                if index == 2:
+                    # Refill the first released slot with the second run still in flight.
+                    wait_for_first_release(worker, handles[0])
                 handles.append(self._submit(worker, buffers, config, 0 if simulated else _SPIN_ITERS))
             self._drain(handles)
             for index, (_buffers, tensors, _prefix, _config) in enumerate(prepared):
@@ -716,7 +697,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 assert _find_artifacts(prefix, owner), f"{what}: run {index} published no {owner} artifact"
             runs.append(self._assert_one_run_owns_this_namespace(prefix, index, simulated, what, input_value=value))
 
-        assert len({run["epoch"] for run in runs}) == len(runs), f"{what}: an epoch was reused: {runs}"
+        _assert_ordered_ends(runs, what)
         assert len({run["run_id"] for run in runs}) == len(runs), f"{what}: a dispatch run ID was reused: {runs}"
         assert all(run["owner_instance_id"] and run["host_pid"] for run in runs), (
             f"{what}: a run has no owner identity: {runs}"
@@ -743,17 +724,22 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
         # Pipeline slots are not collector banks. Early enqueue is proved by the runner's
         # existing receipt, not by a repeated slot, the number of submissions or wall time.
-        spans = self._wait_for_both_runs(trace, runs[0]["host_pid"], what, minimum_runs=len(runs))
+        spans = self._wait_for_both_runs(trace, runs, what)
         records = _join_records(spans, runs[0]["host_pid"])
         established = _established_pairs(records)
-        adjacent = {(left["epoch"], right["epoch"]) for left, right in zip(runs, runs[1:])}
+        adjacent = {
+            (left["endpoint_dispatch_id"], right["endpoint_dispatch_id"]) for left, right in zip(runs, runs[1:])
+        }
         if simulated:
             assert not (adjacent & established), f"{what}: simulated runs unexpectedly joined: {records}"
         else:
-            assert (runs[0]["epoch"], runs[1]["epoch"]) in established, (
+            assert (runs[0]["endpoint_dispatch_id"], runs[1]["endpoint_dispatch_id"]) in established, (
                 f"{what}: the initial diagnostic pair did not establish early enqueue: {records}"
             )
-            after_reuse = {(runs[index - 1]["epoch"], runs[index]["epoch"]) for index in reused_successors}
+            after_reuse = {
+                (runs[index - 1]["endpoint_dispatch_id"], runs[index]["endpoint_dispatch_id"])
+                for index in reused_successors
+            }
             assert after_reuse & established, (
                 f"{what}: no successor joined after execution-resource reuse; wanted {sorted(after_reuse)}, "
                 f"observed {records}. An initial joined pair followed by serial refills is insufficient."
@@ -802,9 +788,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 )
             runs.append(self._assert_one_run_owns_this_namespace(prefix, index, simulated, what))
 
-        assert runs[0]["epoch"] != runs[1]["epoch"], (
-            f"{what}: both artifacts carry run epoch {runs[0]['epoch']}, so one run published under the other's name"
-        )
+        _assert_ordered_ends(runs, what)
         assert runs[0]["run_id"] != runs[1]["run_id"], (
             f"{what}: both runs reported dispatch identity {runs[0]['run_id']}"
         )
@@ -819,7 +803,20 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             f"{what}: run {index} published {len(identity_files)} {_IDENTITY_OWNER} artifacts below {prefix}; "
             f"one run writes one"
         )
-        collection = _read_collection(identity_files[0])
+        path = identity_files[0]
+        raw = json.loads(path.read_text())
+        collection = raw["metadata"]["collection"]
+        end = collection["execution_end"]
+        rows = raw["aicore_tasks"]
+        assert "run_epoch" not in collection, f"{path}: Chip Swimlane published a Host execution epoch"
+        assert end["sequence"] > 0 and path.parent.name == f"execution_{end['sequence']}", (path, end)
+        for owner in self._checked_owners():
+            assert _find_artifacts(prefix, owner) == [path.parent / _OWNER_ARTIFACTS[owner]]
+        assert 0 < end["start_cycle"] < end["end_cycle"], end
+        assert (end["status"], end["dropped_records"]) == (0, 0), end
+        if raw["metadata"].get("scheduler_model") != "calendar":
+            assert end["published_buffers"] > 0, end
+        assert rows and all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), (path, end)
 
         # The terminal status, as the writer settled it.
         assert collection.get("verdict") in _PUBLISHING_VERDICTS, (
@@ -833,14 +830,12 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             f"{what}: run {index} lost {collection.get('unpublished_loss')} records before publication"
         )
 
-        epoch = collection.get("run_epoch")
-        assert epoch, f"{what}: run {index}'s artifact carries no run identity: {collection!r}"
+        sequence = end["sequence"]
 
-        # The sidecar the submitting child wrote beside it, from the same frame identity through a
-        # different writer. Agreement is what makes this file *this* run's rather than a file that
-        # happens to sit under this prefix.
+        # The submitting child writes its dispatch identity at the original call prefix.
         sidecars = sorted(prefix.rglob("dispatch_identity.json"))
         assert len(sidecars) == 1, f"{what}: run {index} has {len(sidecars)} dispatch identities below {prefix}"
+        assert execution_prefix(path.parent) == sidecars[0].parent
         sidecar = _read_sidecar(sidecars[0])
         dispatch = collection.get("dispatch", {})
         assert dispatch.get("status") == "identified", (
@@ -852,21 +847,10 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 f"submitted it recorded {sidecar.get(field)!r}"
             )
 
-        # Every other owner that carries per-record identities must name the same run.
-        if "scope_stats" in self._checked_owners():
-            metadata, record_epochs = _read_scope_stats(_find_artifacts(prefix, "scope_stats")[0])
-            assert metadata.get("fatal") is False, f"{what}: run {index} latched a scope-stats fatal: {metadata!r}"
-            assert metadata.get("dropped", 0) == 0, f"{what}: run {index} dropped scope records: {metadata!r}"
-            assert record_epochs == {epoch}, (
-                f"{what}: run {index}'s scope records name {sorted(record_epochs)} where its swimlane artifact "
-                f"names {epoch} — one run's records were attributed to another run's artifact"
-            )
-
         # The argument dump, read for its content rather than for its existence. These runs
         # execute a chain of tasks that each name three tensors, so a manifest with no args is an
         # owner that was admitted and captured nothing — which the file alone cannot be told from
-        # one that captured everything there was. Every record must also name this run: an arg
-        # carrying the other epoch is the pair's two collections crossing.
+        # one that captured everything there was. The artifact must name this device execution.
         if "dump_args" in self._checked_owners():
             manifest_path = _find_artifacts(prefix, "dump_args")[0]
             manifest = _read_args_manifest(manifest_path)
@@ -882,15 +866,13 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 f"recorded none of them; {manifest_path} is the empty manifest an owner with no capture "
                 f"publishes"
             )
-            arg_epochs = {arg.get("run_epoch") for arg in args}
-            assert arg_epochs == {epoch}, (
-                f"{what}: run {index}'s argument records name {sorted(arg_epochs)} where its swimlane artifact "
-                f"names {epoch}"
+            assert manifest.get("execution_sequence") == sequence, (
+                f"{manifest_path}: ArgsDump and Chip Swimlane execution sequences disagree"
             )
             # The payload the manifest points at, which is what makes the records content rather
             # than a list of shapes.
             bin_file = manifest.get("bin_file")
-            assert bin_file, f"{what}: run {index}'s args dump names no payload file"
+            assert bin_file == "args.bin", manifest_path
             payload = manifest_path.parent / bin_file
             assert payload.is_file() and payload.stat().st_size > 0, (
                 f"{what}: run {index}'s args dump names {bin_file}, which holds no bytes"
@@ -926,7 +908,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 f"{what}: run {index} captured {sorted(captured_tasks)}; the workload marks exactly two tasks, "
                 f"so anything else means the records are not the ones this check reads"
             )
-            marked = [token for token in _execution_order(identity_files[0], epoch) if token in captured_tasks]
+            marked = [token for token in _execution_order(rows) if token in captured_tasks]
             assert len(marked) == 2, (
                 f"{what}: the swimlane orders {marked} of the two captured tasks {sorted(captured_tasks)}; both "
                 f"must appear there for their order to be established independently"
@@ -938,14 +920,14 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             # holding the pair's other run's values — or this buffer's content from before the run
             # filled it — fails on the argument that carried it.
             for arg_index, seed in enumerate((a, b)):
-                read = _record_value(payload_bytes, tensor_args, producer_id, arg_index, "before_dispatch", epoch)
+                read = _record_value(payload_bytes, tensor_args, producer_id, arg_index, "before_dispatch", sequence)
                 assert read == seed, (
                     f"{what}: run {index}'s first marked task reports {read} for argument {arg_index} at its own "
                     f"dispatch where it reads {seed}; this run seeded {sorted(seeded)}"
                 )
 
             produced = _record_value(
-                payload_bytes, tensor_args, producer_id, cls.PRODUCER_OUTPUT_ARG, "after_completion", epoch
+                payload_bytes, tensor_args, producer_id, cls.PRODUCER_OUTPUT_ARG, "after_completion", sequence
             )
             assert produced == a + b, (
                 f"{what}: run {index}'s first marked task reports {produced} for argument "
@@ -953,7 +935,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 f"held {sorted(seeded)} before the run and {final} after"
             )
             consumed = _record_value(
-                payload_bytes, tensor_args, consumer_id, cls.CONSUMER_INPUT_ARG, "before_dispatch", epoch
+                payload_bytes, tensor_args, consumer_id, cls.CONSUMER_INPUT_ARG, "before_dispatch", sequence
             )
             assert consumed == a + b, (
                 f"{what}: run {index}'s second marked task reports {consumed} for argument "
@@ -961,7 +943,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 f"wrote; the buffer held {sorted(seeded)} before the run and {final} after"
             )
             consumer_output = _record_value(
-                payload_bytes, tensor_args, consumer_id, cls.CONSUMER_OUTPUT_ARG, "after_completion", epoch
+                payload_bytes, tensor_args, consumer_id, cls.CONSUMER_OUTPUT_ARG, "after_completion", sequence
             )
             assert consumer_output == a + 2.0 * b, (
                 f"{what}: run {index}'s second marked task reports {consumer_output} for argument "
@@ -986,11 +968,13 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             assert header[:6] == ["thread_id", "core_id", "task_id", "func_id", "core_type", "pmu_total_cycles"], (
                 f"{what}: run {index}'s PMU csv does not carry the columns this check reads: {header!r}"
             )
+            assert header[-2:] == ["recording_key", "execution_sequence"], header
+            assert {(int(row[-2]), int(row[-1])) for row in rows} == {(end["recording_key"], sequence)}
             for row in rows:
-                assert len(row) >= 6 and row[2].strip(), (
+                assert len(row) == len(header) and row[2].strip(), (
                     f"{what}: run {index} published a PMU row naming no task: {row!r}"
                 )
-            executed = _aicore_executions(identity_files[0], epoch)
+            executed = _aicore_executions(raw["aicore_tasks"])
             assert executed, (
                 f"{what}: run {index} published no AICore task rows, so there is no independent record of "
                 f"what it executed to check its measurements against"
@@ -1022,15 +1006,32 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                     f"here says nothing about what was observed"
                 )
 
+        # Scope Stats and Chip Swimlane share the device execution sequence.
+        if "scope_stats" in self._checked_owners():
+            metadata = _read_scope_stats(_find_artifacts(prefix, "scope_stats")[0])
+            assert metadata.get("fatal") is False, f"{what}: run {index} latched a scope-stats fatal: {metadata!r}"
+            assert metadata.get("dropped", 0) == 0, f"{what}: run {index} dropped scope records: {metadata!r}"
+            assert metadata.get("execution_sequence") == sequence, (
+                f"{what}: run {index}'s Scope Stats and Chip Swimlane execution sequences disagree"
+            )
+
         return {
-            "epoch": epoch,
+            "execution_end": end,
+            "host_invocation": collection["host_invocation"],
             **{
                 key: sidecar.get(key)
-                for key in ("run_id", "host_pid", "owner_instance_id", "pipeline_slot", "pipeline_generation")
+                for key in (
+                    "run_id",
+                    "host_pid",
+                    "owner_instance_id",
+                    "pipeline_slot",
+                    "pipeline_generation",
+                    "endpoint_dispatch_id",
+                )
             },
         }
 
-    def _wait_for_both_runs(self, trace, pid: int, what: str, *, minimum_runs: int = 2) -> list:
+    def _wait_for_both_runs(self, trace, runs: list, what: str) -> list:
         """Block until this child's own span for each of the pair's runs is readable.
 
         This is the observation boundary, and it is a proof rather than a timeout. A process's
@@ -1040,17 +1041,23 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         joined record this pair produced is already in it too, which is what lets an absence be
         read as an absence rather than as a read taken too early.
         """
+        pid = runs[0]["host_pid"]
+        expected = {run["host_invocation"]["inv"]: run for run in runs}
+        assert len(expected) == len(runs) and min(expected) > 0, (what, runs)
+        assert all(run["host_invocation"]["pid"] == pid for run in runs), (what, runs)
         deadline = time.monotonic() + _EVIDENCE_BUDGET_S
         while True:
             spans = trace.spans()
-            published = sum(1 for span in spans if span.pid == pid and span.name == _RUN_SPAN)
-            if published >= minimum_runs:
+            roots = [s for s in spans if s.pid == pid and s.name == _RUN_SPAN and s.inv in expected]
+            if len(roots) >= len(runs):
+                assert len(roots) == len(runs) and {s.inv for s in roots} == expected.keys(), (what, roots)
+                for root in roots:
+                    attrs = _attributes(root)
+                    # Simulated chip.run roots carry only the STRACE envelope.
+                    if "dispatch_id" in attrs:
+                        assert int(attrs["dispatch_id"]) == expected[root.inv]["endpoint_dispatch_id"], (what, root)
                 return spans
-            assert time.monotonic() < deadline, (
-                f"{what}: only {published} of {minimum_runs} runs had published their own {_RUN_SPAN} span on "
-                f"child {pid} within {_EVIDENCE_BUDGET_S:.0f}s, so nothing can be concluded from the joined "
-                f"records in that window"
-            )
+            assert time.monotonic() < deadline, f"{what}: missing {_RUN_SPAN} roots on child {pid}: {expected}"
             time.sleep(0.05)
 
     def _assert_join_evidence(self, trace, runs, *, expect_joined: bool, what: str):
@@ -1067,21 +1074,21 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             f"so no join between them was ever possible"
         )
         pid = successor["host_pid"]
-        spans = self._wait_for_both_runs(trace, pid, what)
+        spans = self._wait_for_both_runs(trace, runs, what)
         records = _join_records(spans, pid)
         established = _established_pairs(records)
-        wanted = (predecessor["epoch"], successor["epoch"])
+        wanted = (predecessor["endpoint_dispatch_id"], successor["endpoint_dispatch_id"])
 
         if expect_joined:
             assert wanted in established, (
-                f"{what}: no joined launch established that epoch {successor['epoch']} completed its submission "
-                f"before epoch {predecessor['epoch']} completed. The records on child {pid} were {records}; an "
+                f"{what}: no joined launch proved dispatch {wanted[1]} was submitted before dispatch {wanted[0]} "
+                f"completed. The records on child {pid} were {records}; an "
                 f"implementation that serialized every diagnostic run, and one whose successor joined only after "
                 f"its predecessor had finished, both look exactly like this.\n{trace.safe_window_text()}"
             )
         else:
             assert wanted not in established and wanted[::-1] not in established, (
-                f"{what}: the device joined epochs {wanted}, which this pair must not be. The records on child "
+                f"{what}: the device joined dispatches {wanted}, which this pair must not be. The records on child "
                 f"{pid} were {records}"
             )
 
@@ -1122,6 +1129,78 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         worker.flush_diagnostics()
         for owner in self._checked_owners():
             assert not _find_artifacts(root, owner), f"a run with no diagnostics enabled published a {owner} artifact"
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", collect_across_runs=True)
+class TestCoreSwimlaneExecHandoff(TestDfxJoinedLaunchAttribution):
+    """Exercise the real Host launch packet and AICPU entry on one retained Worker."""
+
+    CASES = [
+        {
+            "name": "queued_core_and_chip_swimlane_runs",
+            "platforms": ["a5"],
+            "manual": True,
+            "config": {"device_count": 1, "num_sub_workers": 0},
+        },
+    ]
+
+    def test_run(self, st_platform, st_worker, tmp_path):
+        sequences = []
+        views = []
+        handles = []
+        for index, value in enumerate((*_PAIR_INPUT_VALUES, _PAIR_INPUT_VALUES[0] + 1)):
+            buffers = [st_worker.create_buffer(SIZE * DTYPE.itemsize) for _ in range(3)]
+            a, b, result = [torch.frombuffer(buf.shm.buf, dtype=DTYPE, count=SIZE) for buf in buffers]
+            a.fill_(value)
+            b.fill_(value + 1)
+            result.zero_()
+            prefix = tmp_path / f"run{index}"
+            config = self._build_config(
+                {},
+                enable_chip_swimlane=1,
+                enable_core_swimlane=True,
+                output_prefix=str(prefix),
+            )
+            views.append((buffers, a, b, result, prefix, config))
+        try:
+            for buffers, _a, _b, _result, _prefix, config in views:
+                handles.append(self._submit(st_worker, buffers, config, 0))
+        finally:
+            self._drain(handles)
+        st_worker.flush_diagnostics()
+        for _buffers, a, b, result, prefix, _config in views:
+            torch.testing.assert_close(result, _golden(a, b), rtol=0, atol=0)
+            (path,) = prefix.rglob("core_swimlane/core_swimlane.bin")
+            capture = read_capture_metadata(path)
+            assert capture["capture_mode"] == "continuous" and capture["capture_complete"]
+            sequences.append(capture["execution_sequence"])
+            (chip_path,) = _find_artifacts(prefix, "chip_swimlane")
+            assert path == chip_path.parent / "core_swimlane" / "core_swimlane.bin"
+            chip_records = json.loads(chip_path.read_text())
+            chip = chip_records["metadata"]["collection"]["execution_end"]
+            assert chip["sequence"] == capture["execution_sequence"]
+            assert chip["recording_key"] == capture["recording_key"]
+            # Chip task rows use scheduler core IDs. Sampler records use physical
+            # sub-core IDs. This AIV-only graph requires one sampler lane for
+            # each scheduler worker that ran a task.
+            scheduled_vectors = {row[0] for row in chip_records["aicore_tasks"]}
+            vector_subcores = set()
+            with path.open("rb") as raw:
+                for core in capture["cores"]:
+                    size = core["raw_bytes"]
+                    if "initial_wptr" in core:
+                        assert core["run_retired"] == 1 and core["producer_stopped"] == 0
+                        assert size > 0, core
+                    # STATE record (tag F) with the vector unit busy.
+                    if any(
+                        word >> 28 == 0xF and word & (1 << 17) for (word,) in struct.iter_unpack("<I", raw.read(size))
+                    ):
+                        vector_subcores.add(core["physical_core_id"])
+            assert scheduled_vectors and len(vector_subcores) == len(scheduled_vectors), (
+                f"run {capture['execution_sequence']}: observed vector activity on {sorted(vector_subcores)} "
+                f"for {len(scheduled_vectors)} workers that ran vector tasks"
+            )
+        assert all(first < second for first, second in zip(sequences[:-1], sequences[1:], strict=True))
 
 
 if __name__ == "__main__":

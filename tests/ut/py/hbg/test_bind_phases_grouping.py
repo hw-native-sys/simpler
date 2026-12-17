@@ -94,7 +94,7 @@ def test_orchestrator_operations_are_not_segments(tmp_path):
     lines = [
         _span(11, 1, "host_orch", 1_000, 1_000_000),
         _span(11, 1, "host_orch.graph_submit", 1_100, 50_000),
-        _span(11, 1, "host_orch.build_definition", 1_200, 60_000),
+        _span(11, 1, "host_orch.build_graph_image", 1_200, 60_000),
     ]
 
     binds = parse_binds(_write(tmp_path / "run.log", lines))

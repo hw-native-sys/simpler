@@ -18,7 +18,7 @@
 #include "runtime.h"
 
 /**
- * This thread's view of the run's Graph Definition section.
+ * This thread's view of the run's recorded Graph section.
  *
  * Built where a reader is about to use it and never stored: a launch package
  * belongs to the thread that entered with it, and the completion gate is a
@@ -33,7 +33,7 @@
  * accepts the other's source, so a stale view is refused rather than decoded.
  *
  * An invalid view is the answer for a run with no Graph section at all, and its
- * caller reports the Definition as unreadable through the path it already has.
+ * caller reports the Graph as unreadable through the path it already has.
  */
 inline GraphImageView graph_image_view_for_reader(const Runtime &runtime) {
     GraphImageView view{};
@@ -56,7 +56,9 @@ inline GraphImageView graph_image_view_for_reader(const Runtime &runtime) {
     const PlatformEntryArgs args = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
     if (args.args_base == nullptr) return view;
     if (args.graph_source != static_cast<uint32_t>(GraphSectionSource::LaunchEnvelope)) return view;
-    if (args.graph_offset != LAUNCH_ENVELOPE_HEADER_BYTES || args.graph_bytes != bytes) return view;
+    if (args.runtime_descriptor_bytes != RUNTIME_LAUNCH_DESCRIPTOR_BYTES ||
+        args.graph_offset != runtime_launch_payload_offset(args.runtime_descriptor_bytes) || args.graph_bytes != bytes)
+        return view;
     view.section = static_cast<const std::byte *>(args.args_base) + args.graph_offset;
     view.bytes = bytes;
     return view;

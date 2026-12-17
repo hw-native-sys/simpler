@@ -80,6 +80,17 @@ uint64_t short_deadline() { return get_sys_cnt_aicpu() + PLATFORM_PROF_SYS_CNT_F
 
 }  // namespace
 
+TEST(AicoreRetirement, SimCoreIdsKeepBothVectorsWithTheirCube) {
+    for (uint32_t clusters : {2U, 18U, 32U, 36U}) {
+        for (uint32_t c = 0; c < clusters; ++c) {
+            EXPECT_EQ(platform_cluster_from_core_id(c, clusters), c);
+            EXPECT_EQ(platform_cluster_from_core_id(clusters + 2 * c, clusters), c);
+            EXPECT_EQ(platform_cluster_from_core_id(clusters + 2 * c + 1, clusters), c);
+        }
+        EXPECT_EQ(platform_cluster_from_core_id(3 * clusters, clusters), UINT32_MAX);
+    }
+}
+
 TEST(AicoreRetirement, ReturnGatesReleaseOnlyAcknowledgedCoresAfterClose) {
     std::array<CoreRegs, 2> cores;
     std::array<AicoreTeardownControl, 2> gates{};
@@ -421,4 +432,85 @@ TEST(ExitAckFreshnessRegression2520, AnAnswerToThisRequestCanRetireWithoutObserv
     EXPECT_EQ(rc.load(std::memory_order_acquire), 0);
     EXPECT_EQ(read_reg(target.reg_addr, RegId::COND), __atomic_load_n(&control.exit_request, __ATOMIC_ACQUIRE));
     EXPECT_EQ(__atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+}
+
+TEST(CalendarHandshakeRetirement, RetiresGroupWhenAllCoresMatchExpectedExitGeneration) {
+    constexpr uint32_t kExpectedExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    std::array<uint32_t, 5> acks{};
+    std::array<AicoreTeardownControl, 5> controls{};
+    std::array<AicoreHandshakeExitTarget, 5> targets{};
+    for (size_t i = 0; i < targets.size(); ++i) {
+        targets[i] = {&acks[i], &controls[i]};
+    }
+    bool released[5]{};
+
+    std::atomic<int32_t> rc{-2};
+    std::thread retiring([&] {
+        rc.store(
+            platform_retire_calendar_handshake_group(
+                targets.data(), targets.size(), kExpectedExit, platform_aicore_exit_deadline(), released
+            ),
+            std::memory_order_release
+        );
+    });
+    for (size_t i = 0; i < targets.size(); ++i) {
+        __atomic_store_n(&acks[i], kExpectedExit, __ATOMIC_RELEASE);
+    }
+    retiring.join();
+
+    EXPECT_EQ(rc.load(std::memory_order_acquire), 0);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        EXPECT_TRUE(released[i]);
+        EXPECT_EQ(__atomic_load_n(&controls[i].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    }
+}
+
+TEST(CalendarHandshakeRetirement, DeadlineRejectsStaleGenerationsAndIsolatesSilentCores) {
+    constexpr uint32_t kPriorExit = 0x2U | AICORE_LIFECYCLE_EXIT_BIT;
+    constexpr uint32_t kCurrentExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    std::array<uint32_t, 3> acks{kCurrentExit, kPriorExit, 0U};
+    std::array<AicoreTeardownControl, 3> controls{};
+    const std::array<AicoreHandshakeExitTarget, 3> targets{
+        {{&acks[0], &controls[0]}, {&acks[1], &controls[1]}, {&acks[2], &controls[2]}}
+    };
+    bool released[3]{true, true, true};
+
+    EXPECT_EQ(platform_retire_calendar_handshake_group(targets.data(), targets.size(), kCurrentExit, 0, released), -1);
+    EXPECT_TRUE(released[0]);
+    EXPECT_FALSE(released[1]);
+    EXPECT_FALSE(released[2]);
+    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(__atomic_load_n(&controls[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
+    EXPECT_EQ(__atomic_load_n(&controls[2].post_close_release, __ATOMIC_ACQUIRE), 0U);
+}
+
+TEST(CalendarHandshakeRetirement, RejectsInvalidInputsAndInitializesReleasedBuffer) {
+    uint32_t ack = 0x3U;
+    AicoreTeardownControl control{};
+    const AicoreHandshakeExitTarget valid_target{&ack, &control};
+
+    EXPECT_EQ(platform_retire_calendar_handshake_group(nullptr, 0, 0x3U, 0, nullptr), 0);
+
+    bool released_zero_signal = true;
+    EXPECT_EQ(platform_retire_calendar_handshake_group(&valid_target, 1, 0U, 0, &released_zero_signal), -1);
+    EXPECT_FALSE(released_zero_signal);
+    EXPECT_EQ(__atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE), 0U);
+
+    bool released_null_ptr = true;
+    EXPECT_EQ(platform_retire_calendar_handshake_group(nullptr, 1, 0x3U, 0, &released_null_ptr), -1);
+    EXPECT_FALSE(released_null_ptr);
+
+    const AicoreHandshakeExitTarget missing_ack{nullptr, &control};
+    bool released_missing = true;
+    EXPECT_EQ(platform_retire_calendar_handshake_group(&missing_ack, 1, 0x3U, 0, &released_missing), -1);
+    EXPECT_FALSE(released_missing);
+
+    std::array<bool, PLATFORM_MAX_CORES> released_oob;
+    released_oob.fill(true);
+    EXPECT_EQ(
+        platform_retire_calendar_handshake_group(&valid_target, PLATFORM_MAX_CORES + 1, 0x3U, 0, released_oob.data()),
+        -1
+    );
+    for (bool flag : released_oob)
+        EXPECT_FALSE(flag);
 }

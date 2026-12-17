@@ -1,0 +1,170 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "calendar_image.h"
+#include "scheduler/argument_replicas.h"
+
+#include <algorithm>
+
+namespace simpler::percounter {
+
+namespace {
+
+uint64_t range_add_command(const PercounterCounter &counter) {
+    return a5_soc_sram_add_address(counter.completion_notify_address);
+}
+
+}  // namespace
+
+CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task) {
+    if (counter.calendar_defer_bit == 0)
+        return {counter.completion_notify_address | CALENDAR_WAIT_NOTIFY, counter.completion_notify_target};
+    const auto bit = static_cast<uint32_t>(__builtin_ctz(counter.calendar_defer_bit));
+    return {
+        counter.completion_notify_address | CALENDAR_WAIT_DEFER,
+        (uint64_t{task} << 32) | (uint64_t{bit} << 24) | counter.completion_notify_target
+    };
+}
+
+bool bind_range_calendar(
+    RangeCalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications
+) {
+    auto header = image.load<CalendarRangeHeader>(0);
+    if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
+        return false;
+    for (size_t i = 0; i < notifications.size(); ++i) {
+        if (a5_soc_sram_add_address(notifications[i]) == 0) return false;
+        image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
+    }
+    if (header.boundary_count != 0 || header.graph_order_offset != 0) {
+        if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
+            return false;
+        header.progress_notify = notifications.back();
+        image.store(0, header);
+    }
+    auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
+    for (size_t task_id = 0; task_id < image.completion.tasks.size(); ++task_id) {
+        const auto &mapped = image.completion.tasks[task_id];
+        if (mapped.slot == UINT32_MAX) continue;
+        if (mapped.slot >= image.completion.slot_count) return false;
+        auto &counter = counters[task_id];
+        counter.completion_notify_address = notifications[mapped.slot];
+        counter.completion_notify_target = mapped.target;
+        counter.calendar_defer_bit = mapped.defer_bit;
+    }
+    auto *control = region_at<PercounterControl>(host, layout.control_offset);
+    std::copy(image.sync_widths.begin(), image.sync_widths.end(), control->max_sync_blocks);
+    const size_t first_fanin_slot = image.completion.slot_count;
+    for (const auto &group : image.fused_fanins) {
+        const size_t slot = first_fanin_slot + group.slot;
+        if (slot >= notifications.size()) return false;
+        for (uint32_t member = 0; member < group.producer_count; ++member) {
+            const uint32_t producer = group.producers[member];
+            if (producer >= layout.task_count || counters[producer].completion_notify_address != 0) return false;
+            auto &counter = counters[producer];
+            counter.completion_notify_address = notifications[slot];
+            counter.completion_notify_target = group.credits;
+            if ((group.defer_mask & (uint32_t{1} << member)) != 0)
+                counter.calendar_defer_bit = uint32_t{1} << (24 + member);
+        }
+    }
+    for (const auto &patch : image.waits) {
+        switch (patch.kind) {
+        case RangeCalendarImage::WaitKind::COMPLETION:
+        case RangeCalendarImage::WaitKind::FUSED_PRODUCER: {
+            if (patch.index >= layout.task_count || counters[patch.index].completion_notify_address == 0) return false;
+            const bool fused = image.completion.tasks[patch.index].slot == UINT32_MAX;
+            if (fused != (patch.kind == RangeCalendarImage::WaitKind::FUSED_PRODUCER)) return false;
+            image.store(patch.offset, range_completion_wait(counters[patch.index], patch.index));
+            break;
+        }
+        case RangeCalendarImage::WaitKind::BARRIER_DEFER:
+            if (patch.index >= layout.task_count || patch.target == 0 || patch.target > CALENDAR_COUNT_MASK)
+                return false;
+            image.store(
+                patch.offset, CalendarWait{CALENDAR_WAIT_GM_TARGET, (uint64_t{patch.index} << 32) | patch.target}
+            );
+            break;
+        case RangeCalendarImage::WaitKind::FANIN: {
+            const size_t slot = first_fanin_slot + patch.index;
+            if (slot >= notifications.size()) return false;
+            image.store(patch.offset, CalendarWait{notifications[slot] | CALENDAR_WAIT_NOTIFY, patch.target});
+            break;
+        }
+        case RangeCalendarImage::WaitKind::FUSED_FANIN: {
+            if (patch.index >= image.fused_fanins.size()) return false;
+            const auto &group = image.fused_fanins[patch.index];
+            const size_t slot = first_fanin_slot + group.slot;
+            if (slot >= notifications.size()) return false;
+            const uint64_t target = (uint64_t{group.producer_count} << 32) | group.credits;
+            image.store(patch.offset, CalendarWait{notifications[slot] | CALENDAR_WAIT_FUSED_FANIN, target});
+            break;
+        }
+        }
+    }
+    for (const auto &patch : image.dispatches) {
+        const auto &counter = counters[patch.global_task];
+        const bool barrier_only =
+            !image.barrier_only_completion.empty() && image.barrier_only_completion[patch.global_task];
+        if (counter.completion_notify_address == 0 && !barrier_only) return false;
+        const uint32_t base_offset = patch.offset;
+        const uint64_t done_add_cmd = barrier_only ? 0 : range_add_command(counter);
+        // Update fields in place and copy raw bytes to replicas so struct padding stays deterministically zero.
+        image.store(base_offset + offsetof(CalendarDispatch, done_add_cmd), done_add_cmd);
+        if (!patch.graph_body) {
+            image.store(base_offset + offsetof(CalendarDispatch, kernel_entry), counter.function_addresses[patch.role]);
+            image.store(base_offset + offsetof(CalendarDispatch, args_address), counter.arguments_address);
+            image.store(
+                base_offset + offsetof(CalendarDispatch, prefetch_word),
+                calendar_argument_prefetch_word(counter.prefetch)
+            );
+        }
+        const uint32_t base_waits_offset = image.load<uint32_t>(base_offset + offsetof(CalendarDispatch, waits_offset));
+        const bool has_inline_wait = base_waits_offset == base_offset + offsetof(CalendarDispatch, inline_wait);
+        for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+            const uint32_t displacement = replica * patch.replica_stride;
+            const uint32_t replica_offset = base_offset + displacement;
+            std::memcpy(
+                image.bytes.data() + replica_offset, image.bytes.data() + base_offset, sizeof(CalendarDispatch)
+            );
+            if (!patch.graph_body && counter.argument_replica_base != 0) {
+                auto prefetch = counter.prefetch;
+                prefetch.tensor_distance = prefetch.tensor_bytes;
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, prefetch_word),
+                    calendar_argument_prefetch_word(prefetch)
+                );
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, args_address),
+                    counter.argument_replica_base + prefetch.tensor_bytes +
+                        (replica - 1) *
+                            calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor))
+                );
+            }
+            // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
+            if (has_inline_wait) {
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, waits_offset), base_waits_offset + displacement
+                );
+            }
+        }
+    }
+    for (const auto &patch : image.extras) {
+        if (patch.graph_body) continue;
+        image.store(
+            patch.offset + offsetof(CalendarExecutionExtra, predicate_address),
+            counters[patch.global_task].predicate_address
+        );
+    }
+    return true;
+}
+
+}  // namespace simpler::percounter

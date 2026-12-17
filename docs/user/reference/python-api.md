@@ -25,11 +25,10 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ## `Worker`
 
 ```python
-Worker(level: int, **config)
+Worker(level: int, *, device_ips=None, subworker_ids=None, subworker_ips=None, deployment=None, disable_pgo=False, **config)
 ```
 
-`level` is the only declared parameter; everything else is a keyword collected
-into `**config` and validated later. The recognized keys:
+The recognized placement and configuration keys are:
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
@@ -37,22 +36,155 @@ into `**config` and validated later. The recognized keys:
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
-| `num_sub_workers` | L3+ | host-side Python callables to fork |
+| `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
+| `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
+| `subworker_ips` | L3 and L4 on A2/A3, standalone L3 on A5 (including simulation) | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
+| `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
+| `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
-| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal retained temporary storage and three pooled arenas; both owned and borrowed contexts manage these regions by default |
+| `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
+| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
-| `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |
+| `remote_heap_ring_size` | L4 | remote-session heap ring size |
+| `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). On a fatal L2 failure, this bounds how long the supervisor waits for cleanup reports. |
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
-else raises. Remote-worker and remote-memory calls require `level >= 4`.
+else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`.
+To run one local L2 and one remote L2 under the same L3, pass
+`device_ips=[None, "192.0.2.20"]` alongside two device IDs.
+
+On A5 and A5Sim, each Direct MPI rank checks its own host when MPI first
+initializes. If the host has `ipourma*` interfaces and `UCX_NET_DEVICES` is
+unset, Simpler shortens the MPICH port name by excluding those interfaces.
+It includes other interfaces unless their state is `down`, plus native RDMA
+ports when present. Simpler leaves discovery to UCX if it cannot read the
+full list from sysfs, the list is empty or exceeds 64 entries, or an entry
+contains a comma or equals `all`.
+
+The controller shares one MPI initialization across Workers, even across
+platforms. If your hosts communicate over IPoURMA, set `UCX_NET_DEVICES`
+to a reachable interface on each host before starting the first MPI Worker.
+Setting `UCX_NET_DEVICES=all` restores UCX discovery. On hosts with many
+addresses, the port name can still exceed mpi4py's limit after filtering.
+If the controller's `MPI.Open_port()` fails, restart the application before
+starting another MPI Worker. For an oversized port name, set `UCX_NET_DEVICES`
+to a reachable interface before restarting.
+See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
+
+### SubWorker IDs and placement
+
+Use `num_sub_workers=N` for an automatically numbered local pool. For explicit
+placement, start with consecutive IDs such as `subworker_ids=[0, 1]` and
+omit `num_sub_workers` on that parent. Each parent has its own SubWorker IDs,
+independent of its compute children. IDs may also be sparse or out of order.
+Each ID pairs with the IP at the same list position. Adding a device or
+regrouping MPI ranks leaves explicit IDs unchanged.
+
+With no address list, SubWorkers run on their parent's host. For an automatic
+pool, set `num_sub_workers` and omit `workers` at registration and `worker` at
+submission to let the scheduler choose an available SubWorker.
+
+For explicit Direct MPI placement, pair each ID with an entry in `subworker_ips`.
+A standalone L3 can do this with or without devices, including on `a5` and
+`a5sim` with `tensormap_and_ringbuffer`. It cannot combine the address list
+with `l2_transport="mailbox"`.
+
+```python
+worker = Worker(
+    level=3, platform="a2a3sim", controller_host="192.0.2.10", device_ids=[0],
+    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
+)
+handle = worker.register(transfer, workers=[1])
+```
+
+Here `orch.submit_sub(handle, args, worker=1)` targets the remote process.
+SubWorker 0 and L2 Worker 0 are distinct targets selected by `submit_sub` and
+`submit_next_level`, respectively. Set `controller_host`
+when routes to remote devices and SubWorkers need different local addresses.
+
+### L4 Direct MPI deployment
+
+In `deployment["children"]`, list L3 workers first, then any Host Subworkers.
+The child index is its logical Worker ID. Each child can specify an IPv4
+`host`, which defaults to the controller host.
+
+- An L3 declares `device_ids` and can use `device_ips` to place its L2s.
+  An L3 without devices must declare at least one SubWorker. It can set
+  `subworker_ids` and `subworker_ips` in its own child entry.
+  A `None` or loopback address selects that L3's host, even for a remote L3.
+- A Host child sets `role="subworker"` and has no devices or children.
+  This deployment requires at least one L3 with devices.
+
+For explicit IDs on the L4 itself, pass the lists to `Worker` alongside
+`deployment`. Omit `role="subworker"` children on that same parent. In this
+example each parent runs SubWorker 0 locally. L4 runs SubWorker 1 on the
+second host, while the L3 there runs its own SubWorker 1 on the first host.
+
+```python
+worker = Worker(
+    level=4, platform="a2a3sim",
+    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
+    deployment={
+        "controller_host": "192.0.2.10",
+        "children": [{
+            "host": "192.0.2.20", "device_ids": [0],
+            "subworker_ids": [0, 1], "subworker_ips": [None, "192.0.2.10"],
+        }],
+    },
+)
+```
+
+Construct the L4, register its callables, and call `init()` from the application. The initializer
+joins the application process to the MPI job and makes its declared children
+ready. Subsequent requests reuse that topology until the Worker closes.
+
+L4 Host Buffers created with `create_buffer()` can be passed to a declared
+L3 through `TaskArgs`. Use contiguous tensor views and tag each argument
+`INPUT`, `OUTPUT` or `INOUT` to specify the copy direction. Direct MPI stages
+the bytes when the task dispatches and returns output bytes before completion.
+The combined inline payload is limited to 1 MiB per task. Explicit remote
+Buffers remain available for resident data.
+
+Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
+support. Call the first MPI Worker's `init()` on the application main thread.
+Use a reachable controller address for a multi-host job.
+
+On `a5` and `a5sim`, Direct MPI supports L3 and L2 compute workers with
+`tensormap_and_ringbuffer`. Set the platform on the L4 to apply it to every
+child, or specify the same platform on all children. Each L3 owns the L2s in
+its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
+L3's own host. Device numbers are local to a host, so two hosts can both
+use device 0. A5 hardware can run these tasks without a global communication
+domain. Declarative A5 L4 deployments support compute workers only. Use a
+standalone L3 for A5 Python SubWorkers. A5 Direct MPI has no Fabric windows.
+
+```python
+deployment = {
+    "controller_host": "192.0.2.10",
+    "children": [
+        {"device_ids": [0]},
+        {"host": "192.0.2.20", "device_ids": [0]},
+    ],
+}
+worker = Worker(level=4, platform="a5", deployment=deployment)
+```
+
+To use one L3 on the controller host for the same two devices, set
+`children` to `[{"device_ids": [0, 0], "device_ips": [None, "192.0.2.20"]}]`.
+
+On `a2a3` or `a2a3sim`, declared children can use `tensormap_and_ringbuffer`
+or `host_build_graph`. A standalone A2/A3 `host_build_graph` Worker
+uses the local transport by default. To select Direct MPI, construct it with
+`Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0], l2_transport="mpi")`.
 
 ### Lifecycle
 
 | Method | Notes |
 | ------ | ----- |
-| `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
-| `add_worker(worker) -> int` | Attaches a child worker; returns its id |
+| `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
 | `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
@@ -66,8 +198,9 @@ It is not a reset detector or an allocation-ownership certificate. Simulator and
 SDMA options are rejected for borrowed initialization.
 
 Both onboard ownership policies install the same internal workspace accounting.
-`workspace_budget_bytes` optionally limits the retained temporary buffer and
-three pooled arenas, including retained generations. It excludes caller tensors,
+`workspace_budget_bytes` optionally limits HOST argument staging (the retained
+temporary buffer, and read-only input staging on A2/A3 HBG) and three pooled
+arenas, including retained generations. It excludes caller tensors,
 registered code, diagnostics, RTS argument blocks and provider memory; it is not
 a device-wide memory ceiling. An absent budget imposes no byte limit. A budget
 refusal whose native preparation rolls back completely releases this invocation's
@@ -86,26 +219,40 @@ rejects implicit tensor H2D. Keep external allocations, context and stream alive
 through retirement. Successful submit has already enqueued both kernels and the
 caller exit dependency, so work appended to that caller stream is ordered after
 the operator. Caller synchronization can establish device results; `RunHandle.wait`
-still performs runtime retirement. Capture is rejected before run/source state is
-published. Borrowed close does not reset the caller device or destroy its stream.
+still performs runtime retirement. Graph recording uses the native framework
+queue interface below; ordinary RunHandle retirement does not establish a
+graph's last-use boundary. Borrowed close does not reset the caller device or destroy its stream.
 
 Frameworks with a separate host emission queue must place the submission in
 that queue's callback; passing a stream integer alone does not order a Python
 call against framework work still waiting for host emission. The optional
-[A3 framework eager reference](../../../examples/workers/l2/framework_eager/README.md)
+[framework Kernel reference](../../../examples/workers/l2/framework_kernel/README.md)
 uses the same public Worker for TMR and HBG, preserves frame/storage owners and
 uses the final framework completion boundary before runtime retirement. It
 demonstrates ordering, not overlapping execution: native admission, predecessor
 retirement and capacity backpressure can still wait. It
-requires matching torch/torch_npu/CANN and does not enable capture submission.
+requires matching torch/torch_npu/CANN. Its graph consumer uses the same
+`Worker.prepare_submission` token and native queue bridge, retaining the original
+run until graph destruction and checked cleanup. See the
+[common execution contract](../../design/native-capture-common-contract.md).
 
 ### Memory
 
+Use `worker.device_memory()` after L2 initialization. At L3, select a
+child with `worker.device_memory(worker_id=rank)`. The rank is its index in
+`device_ids`. For example, with `device_ids=[3, 1]`, rank 0 selects Device 3.
+The selected device determines which operations are available.
+
+| Selected memory | Obtaining storage | Lifetime |
+| --------------- | ----------------- | -------- |
+| `DynamicDeviceMemory` (A2/A3, A5) | `buf = memory.malloc(nbytes)` | The caller releases the buffer with `memory.free(buf)` on the same Worker and rank. |
+| `FixedDeviceMemory` (WSE) | `base = memory.get_base_addr(coreid=2)` for Core 2 local application SRAM or `base = memory.get_base_addr(memory="global")` for GM | Worker initialization creates the windows. Use `base + byte_offset` within a window. Worker close ends the view's lifetime. |
+
+Use `worker.copy_to` and `worker.copy_from` with either kind of memory.
+Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
+
 | Method | Notes |
 | ------ | ----- |
-| `malloc(size) -> Buffer` | L2 only; allocates on this worker's chip |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates on an L3 worker's chip child; use `Tensor(handle, shapes=shapes, dtype=dtype)` to name a task argument |
-| `free(handle)` | Releases a device `Buffer` returned by either allocation method |
 | `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
@@ -189,16 +336,63 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 
 | Method | Notes |
 | ------ | ----- |
-| `submit_next_level(callable_handle, args, config=None, *, worker: int) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
+| `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int]) -> TaskHandle` | Submits one group DAG node and returns its opaque handle |
-| `submit_sub(callable_handle, args=None)` | Schedules a registered host-side Python callable |
+| `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Delegates allocation to the owning Worker; target chip memory is named by the returned handle |
+| `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
+| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. A2/A3 accepts `exportable=True` for same-host VMM sharing, including Direct MPI L2. Release exports before freeing the buffer. |
+| `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable child allocation to a trusted process on the chip's host and confirm its retirement |
+| `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
-Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
+Create a fresh `simpler.task_interface.TaskCompletion` for each submission whose
+result is needed inside the callback. After successful submission, `.done` reports
+terminal state; `.wait(timeout=seconds)` returns `True` on success, `False` on wait
+expiry, or raises the task error. Omit timeout to wait until completion. Timeout
+leaves work in flight: retain buffers until the result is consumed.
+
+In an L4 `Worker(deployment=...)`, list compute children first, then Host
+children with `role: "subworker"` and an optional `host`. A Host child owns no
+devices or children. Set `platform` on the parent to share it across the deployment.
+The default is `a2a3` for both roles. Use `a2a3sim` for simulation.
+
+Without explicit `subworker_ids`, automatic IDs start with compute children,
+followed by declared Host children and then the parent's `num_sub_workers` pool.
+MPI rank placement does not change these IDs. For one compute child and two
+Host children, `worker.register(transfer)` installs `transfer(args)` on both
+Subworkers. Use `worker.register(transfer, workers=[1, 2])` to restrict registration.
+A restricted handle accepts only `submit_sub` with a selected ID (optional for a
+single target). With an unrestricted handle, omit `worker` for pool scheduling.
+Submit independent tasks before waiting to let each Subworker progress on its own.
+The application assigns card mappings and orders access to device resources.
+
+For existing KV allocations, create the buffer with `exportable=True` and
+send the resulting `BufferExport` to a consumer on the chip's host. That
+consumer maps it with `simpler.buffer_export.BufferMapping` in the ACL context
+for the exported device.
+After the consumer closes its mapping, an L4 owner can call
+`worker.retire_remote_device_export(l3_id, exported)` outside its run. This
+retires the matching L3 export even if that L3 has stopped admitting runs.
+Complete this handshake after normal L3 release too: its final ACK reclaims
+retirement history. Retry the same token and descriptor after a pending reply;
+ACK retries never repeat RETIRE. After this API returns, the old token no
+longer provides replay proof. Unacknowledged and unknown records remain protected.
+
+For retained Device-source A3 Fabric domains (local L3 or global, including
+Direct MPI L4), `worker.export_comm_domain_window(domain, domain_rank)` leases
+one logical rank window. Use `simpler.buffer_export.DomainWindowMapping` on
+that host/device's ACL context; `address(offset, nbytes)` enforces window bounds.
+Retain allocation/domain and context until transfers complete, registrations
+are removed and mappings close. Release with `release_child_export` for child
+allocations or `worker.release_comm_domain_window` for domain windows.
+
+Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
+A5 supports synchronous Host-source MTE and an optional URMA workspace in
+`host_build_graph` and `tensormap_and_ringbuffer`. Cross-rank Host-source URMA
+has been verified on a UB Host–Device link. A5 HCCS validation is pending.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
 slices with `domain.buffer_range(name)`. Both allocation methods accept a synchronous
 `initializer(domain)` for new Host domains. See [A5 Host-source domains](../../a5-host-comm-domain.md)
@@ -208,16 +402,20 @@ and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
 Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically;
 release waits for accepted tasks, and unknown cleanup remains tracked and reported with `freed=False`.
+When all participating ranks defer a collective release (`CommTeardownDeferred` from
+`simpler.task_interface`, subclass of `RuntimeError`), views stay revoked and callers can retry
+`domain.release()` or `worker.close()` after active uses retire; inside `with domain.request():`,
+an error already raised by the request body takes precedence over an exit-time `CommTeardownDeferred`.
+Repeated `release()` is a no-op after successful reclamation or an accepted in-callback mark, and
+after a terminal cleanup failure it returns without re-running backend teardown (check `domain.freed`
+for physical reclamation; unconfirmed cleanup obligations stay tracked for `worker.close()`).
 For scalar-only ref/context tasks, the owner's callback must call `get_domain(name_or_ref)`;
 a child lookup does not enroll the owner's run.
 
 ## Callables and task args
 
 ```python
-CoreCallable.build(
-    signature=[ArgDirection...], binary=kernel_bytes,
-    async_capability={"version": 1, "mode": "SYNCHRONOUS", "max_conditions": 0, "condition_types": 0},
-)
+CoreCallable.build(signature=[ArgDirection...], binary=kernel_bytes)
 
 ChipCallable.build(
     signature=[ArgDirection...],
@@ -227,24 +425,29 @@ ChipCallable.build(
 )
 ```
 
-Core callables accept a version-1 `async_capability` declaration.
-`SYNCHRONOUS` requires zero `max_conditions` and `condition_types`; `DEFERRED`
-requires a bound of 1–64 conditions and a nonzero condition-type mask from 1–3.
-For compatibility, an omitted declaration, `None`, or `UNKNOWN` with zero
-condition fields is normalized at registration to `DEFERRED` with
-`max_conditions=64` and `condition_types=3`. Legacy all-zero serialized metadata
-uses the same conservative default. Scene specs use this normalization for each
-`incores` entry and cache the canonical declaration. Invalid versions, fields,
-and bounds are still rejected. Explicit `SYNCHRONOUS` declarations retain the
-synchronous fast path; a run that happens to register no conditions does not
-establish that a kernel is synchronous.
-
 `ArgDirection` is `SCALAR`, `IN`, `OUT`, or `INOUT`. The signature list is
 positional and defines the task-arg order. `func_id` must match the id the
 orchestration submits. `ChipCallable` exposes `binary_size` and
 `scalar_count`. `scalar_count` counts the signature's `SCALAR` entries,
 including for callables loaded from cached bytes. The tensor count is
 `sig_count - scalar_count`.
+
+For a hardware kernel, pass the result of `simpler_setup.extract_text_section()`
+directly to `CoreCallable.build()`. The alignment is read from the object file
+and cannot be supplied or overridden through this API. Extraction fails if the
+section or its alignment cannot be read. For an extracted kernel,
+`CoreCallable.binary_align` reports the effective alignment, with a 16-byte
+minimum and a 1 MiB limit. A hardware registration rejects a child that lacks
+extracted alignment metadata before uploading it.
+
+Simulator shared libraries are passed as plain `bytes`. They do not use the
+hardware upload path, and `CoreCallable.binary_align` reports 0 when there is
+no extracted alignment.
+
+`ChipCallable.child_offset(i)` returns the offset of the child object from
+the start of the parent's storage area. The child's executable code starts
+after its own header. The storage-relative child offset is not the code
+address and need not be a multiple of 64.
 
 Public `Worker` calls use `TaskArgs` containing address-free `Tensor` views at
 every level. The L2 leaf resolves those views into the internal
@@ -273,13 +476,19 @@ ordering-only `WAIT` edges. Handles must come from a NEXT_LEVEL submit in the
 same orchestration run; they are opaque and cannot be constructed by the
 caller.
 
+[`TaskArgs.snapshot_for_replay()`](../../orchestrator.md#1-python-facade-and-c-internal-api)
+copies local argument descriptors. Retain the backing through the last replay.
+Never reuse `orch.alloc()` or `worker.alloc_shared_tensor()` buffers across runs.
+
 ```python
 args = TaskArgs()
 args.add_tensor(Tensor(device_buffer, shapes=(rows, cols), dtype=DataType.FLOAT32), TensorArgType.INPUT)
 ```
 
-`device_buffer` is a `Buffer` returned by `malloc`, `alloc_child_tensor`, or
-`Buffer.wrap` for a local direct-L2 device source.
+For a dynamically allocated device buffer, use the `Buffer` returned by
+`memory.malloc(nbytes)`. At direct L2 a local device source can also use
+`Buffer.wrap`. For a fixed window, construct the view with
+`(base + byte_offset).tensor(shapes, dtype)`.
 `Tensor(buffer, *, shapes, dtype, strides=None, byte_offset=0)` validates a view
 without allocation or transfer. `buffer.tensor(...)` remains a compatibility
 forwarder. Views carry descriptor values; they do not own the backing allocation.
@@ -287,18 +496,28 @@ Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
 
-### Eager workspace capacity
+### Invocation workspace capacity
 
-Owned and borrowed direct-L2 calls reuse internal arena capacity and grow it
-when a later invocation needs more storage. An empty first HBG call does not
-require a nonempty warmup or a new Worker before submitting a larger graph.
-A failed replacement allocation preserves the existing arena addresses and
-capacities; public submission errors retain their existing cleanup requirements.
+HBG separates its fixed-capacity GM heap from its growable execution arena.
+`runtime_env.ring_heap[0]` selects the heap capacity; zero selects 256 MiB.
+The first successful allocation fixes the heap capacity and address for that
+context. Later calls must request the same capacity, and preparation rejects a
+graph whose heap requirement exceeds it. Configure sufficient capacity before
+the first allocation; increasing it later requires a new context.
 
-Each native run retains its bank through retirement. Concurrent HBG preparation
-uses a different bank, while shared-bank runtimes require compatible storage
-before preparing ahead of an executing run. This does not make capture/replay
-supported: captured graphs require their own address-retention contract.
+The execution arena can grow when a later graph needs more storage. An empty
+first HBG call does not require a nonempty warmup before submitting a larger
+graph within the configured heap capacity. Failed replacement allocation
+preserves committed storage, and retained runs keep the backing they reference.
+Public submission errors retain their existing cleanup requirements.
+
+Ordered HBG runs in one context share heap and writable execution storage while
+retaining their own initial images. Concurrent Host preparation does not grant
+independent device scratch: launches and recorded replays must be ordered before
+reusing shared contents. Other runtimes follow their declared resource contracts.
+A recorded run retains its prepared backing through the graph's last use;
+ordinary retirement alone cannot establish that boundary. See the
+[resource lifetime contract](../../design/native-hbg-prepared-lifetime.md).
 
 ### Borrowed device storage
 
@@ -327,25 +546,36 @@ storage without consumer attachment. Submission performs that attachment.
 
 The caller owns the allocation and guarantees its real device, capacity and
 lifetime. `source.close()` revokes an idle registration without freeing memory;
-it refuses in-flight or unproven completion. `Worker.free` and Worker copy
+it refuses in-flight or unproven completion. `DynamicDeviceMemory.free` and Worker copy
 operations do not manage this external allocation. Use its allocator for IO
 and physical release. HOST and remote wrapping are outside this interface.
 The provider may use owned or borrowed RTS initialization; this does not transfer
 physical ownership of the wrapped allocation. See the [source lifetime contract](../../buffer-abi.md#borrowed-device-sources-at-direct-l2)
 for failure and Program Worker teardown behavior.
 
+### Native device storage
+
+On a direct A2/A3 L2 Worker initialized with a borrowed context, use
+`worker.register_device_storage(owner, address=ptr, nbytes=capacity)` to
+register an external allocation for native run borrowing. `owner` is a
+`simpler.NativeStorage` capsule, not a Python tensor or an integer pointer.
+Use the returned Buffer for all views. The optional `access` grant defaults to
+`READWRITE`. Retry an interrupted `close()` on the same Buffer. Do not free the
+address manually or submit with an unconfirmed release. See the
+[native ownership contract](../../buffer-abi.md#native-storage-owners).
+
 ## `CallConfig`
 
-`CallConfig()` defaults are fine for an ordinary run.
+`CallConfig()` defaults are fine for an ordinary run. The runtime selects the
+AICPU thread count from the device topology and workload.
 
 | Field | Default | Meaning |
 | ----- | ------- | ------- |
-| `aicpu_thread_num` | `0` | AICPU threads for this run; `0` selects the architecture default |
 | `enable_chip_swimlane` | `0` | `0` off; `1`–`4` select detail. L2 and same-host L3; a lower level simply records fewer device streams, and cross-Rank merging works at any of them |
 | `enable_dump_args` | `0` | Capture per-task arguments |
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
-| `enable_scope_stats` | `0` | Writes `<output_prefix>/scope_stats/scope_stats.jsonl` |
+| `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 | `runtime_env` | — | TRB uses `ring_task_window`, `ring_heap`, and `ring_dep_pool`. HBG uses `ring_task_window[0]` for graph task capacity; its graph heap is sized after orchestration |
 
@@ -383,8 +613,11 @@ keepalive=(...))` prepares a direct L2 invocation without launching it or waitin
 for lane capacity. It snapshots arguments/configuration, including readonly HOST/NONE control
 contents, and reserves the callable
 and referenced Simpler buffers. Pass external tensor and stream owners in
-`keepalive`; raw addresses do not retain storage. Capture and L3 Python
-orchestration are outside this interface.
+`keepalive`; raw addresses do not retain storage. The framework adapter uses the
+same token for ordinary submission and graph recording. For a graph it registers
+the model-destruction notice before enqueue, retains the original run through
+all replays, and releases owners only after checked native cleanup. L3 Python
+orchestration is outside this interface.
 
 The returned `PreparedSubmission` supports the usual `RunHandle.wait()` and
 `done` property. On the Python thread, pass `ticket.native_handle` to your native adapter.
@@ -435,7 +668,7 @@ retry after retirement; physical completion alone does not retire the Python use
 Keep the interpreter alive
 until queued callbacks and Worker cleanup finish; tokens cannot cross a fork.
 
-See the [native queue example](../../../examples/workers/l2/framework_eager/native_submission.py)
+See the [native queue example](../../../examples/workers/l2/framework_kernel/native_submission.py)
 for real framework producer/kernel/consumer ordering and cancellation handling.
 
 ## `simpler_setup`
@@ -446,7 +679,8 @@ Compilation and test scaffolding. Exported from the package root:
 | ---- | --- |
 | `KernelCompiler` | `compile_incore(source_path, core_type, pto_isa_root, extra_include_dirs)`, `compile_orchestration(runtime_name, source_path)`, `get_orchestration_include_dirs(runtime)` |
 | `ensure_pto_isa_root()` | Clones/updates the pinned pto-isa checkout and returns its path |
-| `extract_text_section(binary)` | Required on hardware platforms before wrapping a kernel `.o` |
+| `extract_text_section(binary)` | Extract hardware code as `ExtractedText` |
+| `ExtractedText` | The extractor's `bytes` result carrying read-only section alignment |
 | `scene_test(level, runtime)` / `SceneTestCase` | The decorator and base class for declarative examples and tests |
 | `TensorArg`, `Scalar`, `TaskArgsBuilder`, `CallableNamespace` | Scene-test arg construction; `TensorArg` is separate from the runtime `Tensor` type |
 | `make_chip_tensor_arg`, `torch_dtype_to_datatype` | torch interop |

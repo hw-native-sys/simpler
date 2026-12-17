@@ -24,7 +24,7 @@ run-wall `{start, end}` pair used, generalized to `N` pairs.
 | `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
 | `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the three prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
 | `ConfigValidate` | (inside `GraphBuild`, orch thread) `config_func()` + arg-count validate |
-| `ArenaWire` | (inside `GraphBuild`, orch thread) attach the prebuilt runtime arena + wire device pointers |
+| `ArenaWire` | (inside `GraphBuild`, orch thread) attach the prebuilt runtime arena + wire device pointers (A2/A3 TMR also includes error recovery reconstruction) |
 | `SmReset` | (inside `GraphBuild`, orch thread) SM/ring reset + finalize + bind, up to releasing the scheduler threads |
 | `PostOrch` | last-thread teardown after the run completes — a2a3 deinit invalidates host-DMA/SDMA-published state before reset; a5 resets scheduler state without cache invalidation. Stamped only on the thread that finishes last, so it is the real teardown tail, strictly after `sched`. |
 | `OrchWindow` | orchestrator thread's submit window (the former device-log `orch_start/end`) |
@@ -181,8 +181,7 @@ trivial example) is simply not emitted.
 
 ## Selective task-timing slots (implemented)
 
-A lightweight way to measure a specific task's (or an interval's) AICPU
-dispatch→finish window **without** enabling the chip swimlane — no collector
+A lightweight way to measure a specific task's window **without** enabling the chip swimlane — no collector
 threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
 [l2-timing.md](l2-timing.md) for how it relates to the swimlane's `finish_time`.
 
@@ -203,14 +202,18 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   The tail is a distinct record type (dispatch/finish, not start/end) reduced by
   **min(dispatch) / max(finish)**, not an `AicpuPhase`
   (those fire once per run/thread; a slot takes many block/subtask events).
-* **Boundaries (match the chip swimlane).** `dispatch` = the earliest Scheduler
+* **AICPU scheduler boundaries.** `dispatch` = the earliest Scheduler
   publication of `DATA_MAIN_BASE` (after payload publish, immediately before the
   register write; the initial gated publication for early/speculative dispatch,
   not the doorbell release). `finish` = the latest Scheduler FIN observation
   across every required block/subtask (after the COND load + `rmb()`, before
-  fanin/fanout/**deferred-completion** processing) — not the AICore kernel-end.
-* **Aggregation is intentional.** For each slot the host reduces
-  `min(dispatch)` / `max(finish)` across Scheduler threads. **Reusing one slot**
+  fanin/fanout/**deferred-completion** processing).
+* **A5 HBG calendar boundaries.** Each tagged execution contributes its
+  AICore kernel entry and return cycles. Each lane owns its slot records.
+  The final AICPU thread reduces them into the device-phase tail once all
+  lanes have acknowledged retirement.
+* **Aggregation is intentional.** Each slot uses
+  `min(dispatch)` / `max(finish)` across the contributing executions. **Reusing one slot**
   for several tagged tasks yields the window from the earliest tagged dispatch to
   the latest tagged finish (**duplicate-slot** = merged window). **Distinct
   slots** keep each task's own window, so tooling recovers
