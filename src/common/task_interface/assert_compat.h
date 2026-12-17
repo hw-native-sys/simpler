@@ -49,7 +49,11 @@ private:
 /**
  * Assertion failure handler.
  */
+#if defined(__GNUC__) || defined(__clang__)
+[[noreturn]] __attribute__((cold)) void assert_impl(const char *condition, const char *file, int line);
+#else
 [[noreturn]] void assert_impl(const char *condition, const char *file, int line);
+#endif
 
 /**
  * debug_assert macro:
@@ -61,7 +65,7 @@ private:
 #else
 #define debug_assert(cond)                          \
     do {                                            \
-        if (!(cond)) {                              \
+        if (__builtin_expect(!(cond), 0)) {         \
             assert_impl(#cond, __FILE__, __LINE__); \
         }                                           \
     } while (0)
@@ -73,7 +77,7 @@ private:
  */
 #define always_assert(cond)                         \
     do {                                            \
-        if (!(cond)) {                              \
+        if (__builtin_expect(!(cond), 0)) {         \
             assert_impl(#cond, __FILE__, __LINE__); \
         }                                           \
     } while (0)

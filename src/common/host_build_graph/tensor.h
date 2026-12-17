@@ -219,27 +219,32 @@ struct alignas(64) Tensor : TensorData {
     Tensor view(const uint32_t view_shapes[], const uint32_t view_offsets[], bool in_manual_dep = false) const {
         Tensor result;
         result.init_geometry_from(*this);
+        const uint32_t n = ndims;
+        uint64_t off_delta = 0;
         bool empty = false;
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (view_shapes[i] == 0) {
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t vs = view_shapes[i];
+            const uint32_t st = strides[i];
+            result.shapes[i] = vs;
+            result.strides[i] = st;
+            if (__builtin_expect(vs == 0, 0)) {
                 empty = true;
-                break;
+            } else {
+                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(st);
             }
-        }
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (!empty) {
-                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
-                result.start_offset += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(strides[i]);
-            }
-            result.shapes[i] = view_shapes[i];
-            result.strides[i] = strides[i];
         }
         result.manual_dep = in_manual_dep;
-        result.refresh_derived();
-        if (empty) {
+        if (__builtin_expect(empty, 0)) {
             result.is_contiguous = true;
             result.extent_elem_cache = 0;
         } else {
+#ifndef NDEBUG
+            for (uint32_t i = 0; i < n; i++) {
+                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
+            }
+#endif
+            result.start_offset += off_delta;
+            result.refresh_derived();
             result.assert_in_buffer_bounds();
         }
         return result;
@@ -445,9 +450,12 @@ private:
 
     /// Assert the view stays inside the underlying buffer (byte-range safety).
     void assert_in_buffer_bounds() const {
+#ifndef NDEBUG
         const uint64_t elem_size = get_element_size(dtype);
-        const uint64_t buffer_elems = buffer.size / elem_size;
+        const uint64_t buffer_elems = (elem_size & (elem_size - 1)) == 0 ? (buffer.size >> __builtin_ctzll(elem_size)) :
+                                                                           (buffer.size / elem_size);
         debug_assert(start_offset + extent_elem_cache <= buffer_elems);
+#endif
     }
 
     // Friends that need to construct ChipTensors

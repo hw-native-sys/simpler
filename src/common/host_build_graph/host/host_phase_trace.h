@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
+
 #include "common/host_span.h"
 
 /**
@@ -89,6 +91,10 @@ bool host_phase_records_enabled();
  * what keeps the orchestrator's per-operation hooks down to two calls returning
  * a constant.
  */
+extern std::atomic<bool> g_host_phase_trace_active;
+
+inline bool host_phase_trace_is_active() { return g_host_phase_trace_active.load(std::memory_order_relaxed); }
+
 uint64_t host_phase_now_ns();
 
 /**

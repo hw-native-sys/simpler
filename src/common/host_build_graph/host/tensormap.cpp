@@ -26,6 +26,7 @@
 
 #include "host_build_graph/host/tensormap.h"
 
+#include <cstring>
 #include <stdlib.h>
 
 #include <new>
@@ -82,7 +83,7 @@ bool ChipTensorMap::init(int32_t new_num_buckets, int32_t new_pool_size, int32_t
     std::unique_ptr<ChipTensorMapEntry *[]> new_free_list;
     std::unique_ptr<ChipTensorMapEntry *[]> new_heads;
     if (replace_buckets) {
-        new_buckets.reset(new (std::nothrow) ChipTensorMapEntry *[new_num_buckets]);
+        new_buckets.reset(new (std::nothrow) ChipTensorMapEntry *[new_num_buckets]());
         if (!new_buckets) return fail();
     }
     if (replace_pool) {
@@ -92,12 +93,23 @@ bool ChipTensorMap::init(int32_t new_num_buckets, int32_t new_pool_size, int32_t
         if (!new_free_list) return fail();
     }
     if (grow_heads) {
-        new_heads.reset(new (std::nothrow) ChipTensorMapEntry *[new_max_tasks]);
+        new_heads.reset(new (std::nothrow) ChipTensorMapEntry *[new_max_tasks]());
         if (!new_heads) return fail();
     }
 
     // Every fallible allocation precedes publication. A failure leaves both the
     // previous layout and its reachable entries intact; a success empties it.
+    if (!replace_buckets && !replace_pool && !grow_heads) {
+        max_tasks = new_max_tasks;
+        reset();
+        return true;
+    }
+    if (!replace_buckets && buckets != nullptr) {
+        std::memset(buckets.get(), 0, static_cast<size_t>(num_buckets) * sizeof(ChipTensorMapEntry *));
+    }
+    if (!grow_heads && task_entry_heads != nullptr) {
+        std::memset(task_entry_heads.get(), 0, static_cast<size_t>(task_entry_capacity) * sizeof(ChipTensorMapEntry *));
+    }
     if (replace_buckets) buckets = std::move(new_buckets);
     if (replace_pool) {
         entry_pool = std::move(new_entries);
@@ -108,23 +120,35 @@ bool ChipTensorMap::init(int32_t new_num_buckets, int32_t new_pool_size, int32_t
         task_entry_capacity = new_max_tasks;
     }
     num_buckets = new_num_buckets;
+    bucket_shift = static_cast<uint32_t>(__builtin_ctz(new_num_buckets));
     pool_size = new_pool_size;
     max_tasks = new_max_tasks;
-    reset();
+    next_entry_idx = 0;
+    free_num = 0;
     return true;
 }
 
 void ChipTensorMap::reset() {
     always_assert(buckets != nullptr && entry_pool != nullptr && task_entry_heads != nullptr);
 
-    for (int32_t i = 0; i < num_buckets; i++) {
-        buckets[i] = nullptr;
-    }
-    // Every retained head, not just the active domain: the head array outlives a
-    // smaller max_tasks, and a head left behind would point into the entry pool a
-    // later init replaces.
-    for (int32_t i = 0; i < task_entry_capacity; i++) {
-        task_entry_heads[i] = nullptr;
+    const int64_t dense_slots = static_cast<int64_t>(num_buckets) + static_cast<int64_t>(task_entry_capacity);
+    if (dense_slots >= 1024 && next_entry_idx < dense_slots / 4) {
+        // Sparse reset: every non-null bucket and task head is referenced by at least one live
+        // entry in entry_pool[0..next_entry_idx). Clearing only live entries turns O(num_buckets +
+        // task_entry_capacity) (~544 KiB memset) into O(next_entry_idx).
+        const ChipTensorMapEntry *pool = entry_pool.get();
+        ChipTensorMapEntry **b = buckets.get();
+        ChipTensorMapEntry **heads = task_entry_heads.get();
+        for (int32_t i = 0; i < next_entry_idx; ++i) {
+            const int32_t bi = pool[i].bucket_index;
+            if (bi != -1) {
+                b[bi] = nullptr;
+                heads[pool[i].producer_task_id.local_id()] = nullptr;
+            }
+        }
+    } else {
+        std::memset(buckets.get(), 0, static_cast<size_t>(num_buckets) * sizeof(ChipTensorMapEntry *));
+        std::memset(task_entry_heads.get(), 0, static_cast<size_t>(task_entry_capacity) * sizeof(ChipTensorMapEntry *));
     }
     // Entries are reached only through a bucket chain, and every chain is now empty, so
     // the pool needs nothing: the next new_entry() bump-allocates from index 0 and puts

@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 #include "assert_compat.h"
@@ -509,7 +510,7 @@ struct TaskPayload {
         simpler::hbg::Tensor *dst = tensor_data();
         for (int32_t i = 0; i < args.tensor_count(); i++) {
             if (args.tag(i) != TensorArgType::OUTPUT) {
-                dst[i].copy(args.tensor(i).ref());
+                static_cast<simpler::hbg::TensorData &>(dst[i]) = args.tensor(i).ref();
             } else {
                 init_tensor_from_create_info(
                     dst[i], args.tensor(i).create_info(),

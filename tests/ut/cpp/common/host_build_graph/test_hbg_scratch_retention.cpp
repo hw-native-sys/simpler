@@ -64,6 +64,11 @@ TEST_F(HbgScratchRetentionTest, ReinitializationRetainsStorageButDropsRunState) 
     EXPECT_EQ(orch.fanin_seen_epoch.get(), seen);
     EXPECT_FALSE(orch.is_fatal());
     EXPECT_EQ(orch.tensor_pool_cursor, 0);
+    EXPECT_EQ(orch.fanin_seen_current_epoch, 100u);
+    EXPECT_NE(orch.fanin_seen_epoch[7], orch.fanin_seen_current_epoch);
+    // Epoch wraparound clears the entire retained table and restarts from 1.
+    orch.fanin_seen_current_epoch = UINT32_MAX;
+    ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), 4096, CHIP_DEFAULT_GRAPH_TASKS));
     EXPECT_EQ(orch.fanin_seen_epoch[7], 0u);
     EXPECT_EQ(orch.fanin_seen_current_epoch, 1u);
     EXPECT_EQ(orch.inline_completed_tasks, 0);

@@ -260,6 +260,8 @@ void reset_lanes(TraceState &s) {
 
 }  // namespace
 
+std::atomic<bool> g_host_phase_trace_active{false};
+
 bool host_phase_breakdown_enabled() {
     // Read once: the value cannot change within a process, and the orchestrator
     // asks per submit-level operation.
@@ -343,14 +345,17 @@ void host_phase_record_bind(uint32_t kind, uint64_t start_ns, const char *attrs,
 void host_phase_trace_begin(const void *host_api) {
     TraceState &s = state();
     std::scoped_lock lock(s.lifecycle_mutex);
-    s.active.store(false, std::memory_order_release);
-    drain_in_flight_records(s);
+    g_host_phase_trace_active.store(false, std::memory_order_release);
+    const bool was_active = s.active.exchange(false, std::memory_order_acq_rel);
+    if (was_active) drain_in_flight_records(s);
     s.api = static_cast<const HostApi *>(host_api);
     HostPhaseRecordPool *pool =
         s.api != nullptr ?
             static_cast<HostPhaseRecordPool *>(s.api->host_phase_pool_arm(host_phase_records_enabled())) :
             nullptr;
     s.pool.store(pool, std::memory_order_release);
+    const bool enable = pool != nullptr || host_phase_breakdown_enabled();
+    if (!enable && !was_active) return;
     // Timestamps are taken whenever either sink wants them. Gating the clock on
     // one switch alone would leave the other sink recording zeros.
     s.submitted_tasks.store(0, std::memory_order_relaxed);
@@ -366,7 +371,8 @@ void host_phase_trace_begin(const void *host_api) {
     // per-bind-reset, so no two binds ever share an identity.
     s.next_lane.store(0, std::memory_order_relaxed);
     s.generation.fetch_add(1, std::memory_order_release);
-    s.active.store(s.pool != nullptr || host_phase_breakdown_enabled(), std::memory_order_release);
+    s.active.store(enable, std::memory_order_release);
+    g_host_phase_trace_active.store(enable, std::memory_order_release);
 }
 
 void host_phase_trace_note_submitted(uint64_t submitted_tasks) {
@@ -379,6 +385,7 @@ void host_phase_trace_end(const void *host_api) {
     if (s.api != host_api || !s.active.load(std::memory_order_relaxed)) {
         return;
     }
+    g_host_phase_trace_active.store(false, std::memory_order_release);
     s.active.store(false, std::memory_order_release);
     // Every record already past the `active` check finishes its counter and pool
     // work before the totals below are read and the pool is handed back, so no

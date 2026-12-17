@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <vector>
 
@@ -324,5 +325,109 @@ TEST(HbgTensorMapReuse, FailedFirstAllocationLeavesAnEmptyOwnerAndCanBeRetried) 
         EXPECT_EQ(map.max_tasks, 0);
         ASSERT_TRUE(map.init(16, 64, 32));
         EXPECT_EQ(map.current_used(), 0);
+    }
+}
+
+namespace {
+OverlapStatus reference_check_overlap(const ChipTensorMapEntry &entry, const simpler::hbg::Tensor &input) {
+    if (input.version > entry.version) return OverlapStatus::OTHER;
+    const uint64_t in_begin = input.start_offset;
+    const uint64_t in_end = input.start_offset + input.extent_elem();
+    const uint64_t ent_begin = entry.start_offset;
+    const uint64_t ent_end = entry.start_offset + entry.effective_extent_elem();
+    if (!(in_end > ent_begin && ent_end > in_begin)) return OverlapStatus::NO_OVERLAP;
+    if (input.dtype != entry.dtype || input.ndims != entry.ndims || entry.ndims == 0) return OverlapStatus::OTHER;
+    for (uint32_t i = 0; i < entry.ndims; ++i)
+        if (input.strides[i] != entry.strides[i]) return OverlapStatus::OTHER;
+    if (entry.strides[entry.ndims - 1] != 1) return OverlapStatus::OTHER;
+    for (uint32_t i = 1; i < entry.ndims; ++i)
+        if (entry.strides[i - 1] % entry.strides[i] != 0) return OverlapStatus::OTHER;
+    uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+    for (uint32_t i = 1; i < entry.ndims; ++i)
+        ref_shapes[i] = entry.strides[i - 1] / entry.strides[i];
+    const uint64_t elem_size = get_element_size(entry.dtype);
+    if (elem_size == 0) return OverlapStatus::OTHER;
+    const uint64_t numel_storage = input.buffer.size / elem_size;
+    if (numel_storage % entry.strides[0] != 0) return OverlapStatus::OTHER;
+    ref_shapes[0] = static_cast<uint32_t>(numel_storage / entry.strides[0]);
+    uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
+    uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+    uint64_t in_remain = input.start_offset;
+    uint64_t ent_remain = entry.start_offset;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        const uint32_t st = entry.strides[i];
+        in_offsets[i] = static_cast<uint32_t>(in_remain / st);
+        ent_offsets[i] = static_cast<uint32_t>(ent_remain / st);
+        in_remain %= st;
+        ent_remain %= st;
+    }
+    if (in_remain != 0 || ent_remain != 0) return OverlapStatus::OTHER;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+        if (static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+    }
+    bool contains = true;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
+        Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i]};
+        if (!in_seg.line_segment_intersection(ent_seg)) return OverlapStatus::NO_OVERLAP;
+        if (!in_seg.contains(ent_seg)) contains = false;
+    }
+    return contains ? OverlapStatus::COVERED : OverlapStatus::OTHER;
+}
+}  // namespace
+
+TEST(HbgTensorMapOverlap, FastPathsMatchReferenceAcross1DAndMultiDimViews) {
+    const DataType dtypes[] = {DataType::INT8, DataType::FLOAT16, DataType::FLOAT32, DataType::INT64};
+    for (const DataType dtype : dtypes) {
+        // 1D contiguous & sliced views with exact and over-allocated buffer sizes
+        const uint32_t s1[] = {32};
+        auto base1 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x4000), s1, 1, dtype, false, 0);
+        for (const uint64_t pad : {0ULL, 64ULL}) {
+            auto b = base1;
+            b.buffer.size += pad;
+            const uint32_t offs[] = {0, 4, 8, 16};
+            const uint32_t lens[] = {4, 8, 16};
+            for (uint32_t eo : offs) {
+                for (uint32_t el : lens) {
+                    if (eo + el > 32) continue;
+                    const uint32_t es[] = {el};
+                    const uint32_t eoff[] = {eo};
+                    auto ent_t = b.view(es, eoff);
+                    ChipTensorMapEntry entry{};
+                    entry.copy_from_tensor(ent_t);
+                    for (uint32_t io : offs) {
+                        for (uint32_t il : lens) {
+                            if (io + il > 32) continue;
+                            const uint32_t is[] = {il};
+                            const uint32_t ioff[] = {io};
+                            auto in_t = b.view(is, ioff);
+                            EXPECT_EQ(entry.check_overlap(in_t), reference_check_overlap(entry, in_t));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3D row-major views covering zero-offset, sub-tile, singleton-dim, and padded buffers
+        const uint32_t s3[] = {4, 6, 8};
+        auto base3 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x8000), s3, 3, dtype, false, 0);
+        for (const uint64_t pad : {0ULL, 128ULL}) {
+            auto b = base3;
+            b.buffer.size += pad;
+            const std::vector<std::pair<std::array<uint32_t, 3>, std::array<uint32_t, 3>>> views = {
+                {{4, 6, 8}, {0, 0, 0}}, {{2, 3, 4}, {0, 0, 0}}, {{4, 3, 4}, {0, 0, 0}}, {{2, 3, 4}, {1, 2, 2}},
+                {{2, 3, 4}, {2, 3, 4}}, {{1, 1, 4}, {0, 0, 0}}, {{1, 6, 8}, {3, 0, 0}},
+            };
+            for (const auto &ev : views) {
+                auto ent_t = b.view(ev.first.data(), ev.second.data());
+                ChipTensorMapEntry entry{};
+                entry.copy_from_tensor(ent_t);
+                for (const auto &iv : views) {
+                    auto in_t = b.view(iv.first.data(), iv.second.data());
+                    EXPECT_EQ(entry.check_overlap(in_t), reference_check_overlap(entry, in_t));
+                }
+            }
+        }
     }
 }

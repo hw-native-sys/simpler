@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <limits>
 #include <new>
+#include <chrono>
 #include <utility>
 
 #include "assert_compat.h"
@@ -142,6 +143,8 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
     auto retained_map = std::move(tensor_map);
     auto retained_seen = std::move(fanin_seen_epoch);
     const size_t retained_capacity = fanin_seen_capacity;
+    any_early_resolve = false;
+    const uint32_t retained_epoch = fanin_seen_current_epoch;
     this->~OrchestratorState();
     auto *orch = new (static_cast<void *>(this)) OrchestratorState{};
     orch->tensor_map = std::move(retained_map);
@@ -169,15 +172,22 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
     // non-null with the memset below in range.
     const auto slots = static_cast<size_t>(max_tasks);
     if (slots > orch->fanin_seen_capacity) {
-        std::unique_ptr<uint32_t[]> grown(new (std::nothrow) uint32_t[slots]);
+        std::unique_ptr<uint32_t[]> grown(new (std::nothrow) uint32_t[slots]());
         if (!grown) {
             LOG_ERROR("Orchestrator scratch allocation failed (max_tasks=%" PRIu64 ")", max_tasks);
             return false;
         }
         orch->fanin_seen_epoch = std::move(grown);
         orch->fanin_seen_capacity = slots;
+        orch->fanin_seen_current_epoch = 1;
+    } else {
+        uint32_t next_epoch = retained_epoch + 1;
+        if (next_epoch == 0) {
+            memset(orch->fanin_seen_epoch.get(), 0, orch->fanin_seen_capacity * sizeof(uint32_t));
+            next_epoch = 1;
+        }
+        orch->fanin_seen_current_epoch = next_epoch;
     }
-    memset(orch->fanin_seen_epoch.get(), 0, slots * sizeof(uint32_t));
 
     if (!orch->tensor_map.init_default(static_cast<int32_t>(max_tasks))) {
         return false;
@@ -195,9 +205,7 @@ namespace simpler::hbg {
 void next_fanin_seen_epoch(OrchestratorState *orch) {
     uint32_t next = orch->fanin_seen_current_epoch + 1;
     if (next == 0) {
-        memset(
-            orch->fanin_seen_epoch.get(), 0, static_cast<size_t>(orch->task_allocator.capacity()) * sizeof(uint32_t)
-        );
+        memset(orch->fanin_seen_epoch.get(), 0, orch->fanin_seen_capacity * sizeof(uint32_t));
         next = 1;
     }
     orch->fanin_seen_current_epoch = next;
@@ -388,6 +396,7 @@ static bool prepare_task(
     out->slot_state->logical_block_num = block_num;
     out->slot_state->active_mask = active_mask;
     out->slot_state->task_attrs = task_attrs;
+    if (task_attrs.allow_early_resolve()) orch->any_early_resolve = true;
     out->slot_state->may_defer = args.launch_spec.may_defer();
     if (args.launch_spec.phase_anchor()) orch->phase_anchors.push_back(out->alloc_result.task_id);
     out->slot_state->task_kind = active_mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL;
@@ -581,17 +590,22 @@ resolve_dispatch_predicate(OrchestratorState *orch, const CoreTaskPredicate &pre
 // kernel_ids (all INVALID_KERNEL_ID for dummy). Performs tensormap sync, fanin
 // computation (explicit_deps + auto), output registration, slot init, and
 // Orch-side wiring/ready publication.
+
 static TaskOutputTensors submit_task_common(
     OrchestratorState *orch, const CoreTaskArgs &args, LaneMask active_mask, TaskAttrs task_attrs,
-    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id
+    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id,
+    const OutputLayout *precomputed_layout = nullptr, bool has_registrable_outputs = true
 ) {
     ORCH_STEP_START();
     ORCH_PHASE_START();
     TaskOutputTensors result;
     DispatchPredicate resolved_predicate{};
     if (!resolve_dispatch_predicate(orch, args.predicate(), &resolved_predicate)) return result;
-    OutputLayout layout;
-    calculate_output_layout(args, layout);
+    OutputLayout local_layout;
+    if (precomputed_layout == nullptr) {
+        calculate_output_layout(args, local_layout);
+    }
+    const OutputLayout &layout = precomputed_layout != nullptr ? *precomputed_layout : local_layout;
     PreparedTask prepared;
     if (!prepare_task(orch, args, layout.total_output_size, active_mask, task_attrs, &prepared)) {
         return result;
@@ -648,7 +662,22 @@ static TaskOutputTensors submit_task_common(
     }
 
     // === STEP 3: Lookup inputs (creator retention + tensormap modifier lookup) ===
+    uint32_t *const fanin_seen = orch->fanin_seen_epoch.get();
+    const uint32_t fanin_epoch = orch->fanin_seen_current_epoch;
+    const uint32_t active_tasks_u = static_cast<uint32_t>(orch->task_allocator.active_count());
     auto runtime_emit = [&](TaskId producer_task_id) -> bool {
+        if (__builtin_expect(producer_task_id.is_global(), 1)) {
+            const int32_t prod_local = producer_task_id.local_id();
+            if (__builtin_expect(static_cast<uint32_t>(prod_local) < active_tasks_u, 1)) {
+                const uint32_t slot = static_cast<uint32_t>(prod_local);
+                if (fanin_seen[slot] == fanin_epoch) return true;
+                fanin_seen[slot] = fanin_epoch;
+                if (__builtin_expect(payload.fanin_count < CHIP_MAX_FANIN, 1)) {
+                    fanin_slots[payload.fanin_count++] = prod_local;
+                    return true;
+                }
+            }
+        }
         return append_fanin_or_fail(*orch, producer_task_id, fanin_slots, payload.fanin_count);
     };
 
@@ -664,7 +693,14 @@ static TaskOutputTensors submit_task_common(
             return result;
         }
     } else {
-        if (!compute_task_fanin(dep_inputs, orch->tensor_map, orch->in_manual_scope(), runtime_emit)) {
+        auto already_seen = [&](TaskId producer_task_id) -> bool {
+            if (__builtin_expect(!producer_task_id.is_global(), 0)) return false;
+            const uint32_t slot = static_cast<uint32_t>(producer_task_id.local_id());
+            return slot < active_tasks_u && fanin_seen[slot] == fanin_epoch;
+        };
+        if (!compute_task_fanin(
+                dep_inputs, orch->tensor_map, orch->in_manual_scope(), runtime_emit, NoDepAnnotate{}, already_seen
+            )) {
             return result;
         }
     }
@@ -672,20 +708,19 @@ static TaskOutputTensors submit_task_common(
     ORCH_STEP_LAP(g_orch_lookup_ns);
 
     // === STEP 4: Register outputs/inouts in TensorMap (must be separate from lookup) ===
-    // Reserve pool capacity for this task's inserts before registering, so an
-    // exhausted pool reports here rather than tripping new_entry()'s hard assert
-    // mid-registration.
-    int32_t tensormap_needed = count_registrable_outputs(dep_inputs, orch->in_manual_scope());
-    if (tensormap_needed > 0 && !ensure_tensormap_capacity(orch, tensormap_needed)) {
-        return result;
+    if (has_registrable_outputs) {
+        if (orch->tensor_map.free_entries() < dep_inputs.tensor_count) {
+            const int32_t tensormap_needed = count_registrable_outputs(dep_inputs, orch->in_manual_scope());
+            if (tensormap_needed > 0 && !ensure_tensormap_capacity(orch, tensormap_needed)) {
+                return result;
+            }
+        }
+        register_task_outputs(dep_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
     }
-    register_task_outputs(dep_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
 
     ORCH_STEP_LAP(g_orch_insert_ns);
 
     // === STEP 5: Batch-write to GM (single cache line burst) ===
-    // Deferred from allocation phase to avoid scattered GM writes that get
-    // evicted by TensorMap lookup/insert cache pressure.
     __builtin_prefetch(&task, 1, 1);
     task.task_id = task_id;
     task.kernel_id[static_cast<int>(SubtaskSlot::AIC)] = aic_kernel_id;
@@ -694,14 +729,7 @@ static TaskOutputTensors submit_task_common(
     task.packed_buffer_base = prepared.alloc_result.packed_base;
     task.packed_buffer_end = prepared.alloc_result.packed_end;
 
-    // append_fanin_or_fail wrote every producer's local id into the payload's fanin
-    // region and counted them in payload.fanin_count. payload.init writes
-    // tensor_count/scalar_count only and must not touch either, or it would discard
-    // that.
-    payload.init(args, result, prepared.alloc_result, layout);
-
-    // Predicate validation runs before task allocation. Copy the resolved, bounded
-    // operand address into the device payload only after the rest of the payload exists.
+    payload.init(args, result, prepared.alloc_result, const_cast<OutputLayout &>(layout));
     payload.predicate = resolved_predicate;
     ORCH_STEP_LAP(g_orch_args_ns);
 
@@ -732,8 +760,8 @@ static TaskOutputTensors submit_task_common(
     // their fill order: a flag-free graph schedules exactly as it always has.
     int32_t *const fanin_row = payload.fanin_data();
     SharedMemoryTaskHeader &sm_tasks = orch->sm_header->tasks;
-    bool ed_candidate =
-        payload.fanin_count > 0 && !task_attrs.has_predicate() && active_mask.to_shape() != ResourceShape::DUMMY;
+    bool ed_candidate = orch->any_early_resolve && payload.fanin_count > 0 && !task_attrs.has_predicate() &&
+                        active_mask.to_shape() != ResourceShape::DUMMY;
     for (int32_t i = 0; ed_candidate && i < payload.fanin_count; i++) {
         const ChipTaskSlotState &producer = sm_tasks.get_slot_state_by_task_id(fanin_row[i]);
         if (producer.task_kind == TaskKind::GRAPH) {
@@ -767,13 +795,39 @@ static TaskOutputTensors submit_task_common(
 }
 
 TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
-    if (!require_device_arguments(this, args)) return {};
     auto *orch = this;
-
-    // Orchestration API should short-circuit after fatal, but keep this entry
-    // robust as a no-op in case a caller reaches it directly.
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
+    }
+    OutputLayout pre_layout;
+    pre_layout.total_output_size = 0;
+    bool has_registrable = false;
+    const bool arg_has_error = args.has_error();
+    if (!arg_has_error) {
+        const int32_t tc = args.tensor_count();
+        const auto *tags = args.tag_data();
+        const auto *tensors = args.tensor_data();
+        for (int32_t i = 0; i < tc; ++i) {
+            const TensorArgType tag = tags[i];
+            if (tag == TensorArgType::OUTPUT) {
+                pre_layout.offsets[i] = pre_layout.total_output_size;
+                pre_layout.buffer_sizes[i] =
+                    CHIP_ALIGN_UP(tensors[i].create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
+                pre_layout.total_output_size += pre_layout.buffer_sizes[i];
+            } else {
+                const auto &t = tensors[i].ref();
+                if (__builtin_expect(t.address_space != AddressSpace::DEVICE, 0)) {
+                    orch->report_fatal(
+                        SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
+                        "device task argument %d is HOST; pass a separate HOST/H2D or DEVICE/NONE argument", i
+                    );
+                    return {};
+                }
+                if ((tag == TensorArgType::INOUT || tag == TensorArgType::OUTPUT_EXISTING) && !t.manual_dep) {
+                    has_registrable = true;
+                }
+            }
+        }
     }
 
     // Validate Arg construction (errors recorded by add_input/add_output/etc.)
@@ -854,7 +908,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
 
     return submit_task_common(
         orch, args, active_mask, task_attrs, normalized.aic_kernel_id, normalized.aiv0_kernel_id,
-        normalized.aiv1_kernel_id
+        normalized.aiv1_kernel_id, &pre_layout, has_registrable
     );
 }
 
@@ -864,12 +918,11 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
 // bucket; dispatch loop short-circuits to completion. Accepts the same Arg
 // shape as submit_task; scalars are permitted but never consumed.
 TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args) {
-    if (!require_device_arguments(this, args)) return {};
     auto *orch = this;
-
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
     }
+    if (!require_device_arguments(this, args)) return {};
 
     if (args.has_error()) {
         LOG_ERROR("========================================");
@@ -900,37 +953,55 @@ TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args)
 }
 
 TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
-    if (!require_device_arguments(this, args)) return {};
     auto *orch = this;
-    // Orchestration API should short-circuit after fatal, but keep this entry
-    // robust as a no-op in case a caller reaches it directly.
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
     }
-
-    if (args.tensor_count() <= 0) {
+    const int32_t tc = args.tensor_count();
+    const bool arg_err = args.has_error();
+    OutputLayout layout;
+    layout.total_output_size = 0;
+    if (!arg_err) {
+        const auto *tags = args.tag_data();
+        const auto *tensors = args.tensor_data();
+        for (int32_t i = 0; i < tc; ++i) {
+            if (__builtin_expect(tags[i] != TensorArgType::OUTPUT, 0)) {
+                if (tensors[i].ref().address_space != AddressSpace::DEVICE) {
+                    orch->report_fatal(
+                        SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
+                        "device task argument %d is HOST; pass a separate HOST/H2D or DEVICE/NONE argument", i
+                    );
+                    return {};
+                }
+                report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
+                );
+                return TaskOutputTensors{};
+            }
+            layout.offsets[i] = layout.total_output_size;
+            layout.buffer_sizes[i] = CHIP_ALIGN_UP(tensors[i].create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
+            layout.total_output_size += layout.buffer_sizes[i];
+        }
+    }
+    if (__builtin_expect(tc <= 0, 0)) {
         report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors requires at least one TensorCreateInfo");
         return TaskOutputTensors{};
     }
-    if (args.scalar_count() != 0) {
+    if (__builtin_expect(args.scalar_count() != 0, 0)) {
         report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
         );
         return TaskOutputTensors{};
     }
-    for (int32_t i = 0; i < args.tensor_count(); i++) {
-        if (args.tag(i) != TensorArgType::OUTPUT) {
-            report_fatal(
-                SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
-            );
-            return TaskOutputTensors{};
+    if (__builtin_expect(arg_err, 0)) {
+        for (int32_t i = 0; i < tc; i++) {
+            if (args.tag(i) != TensorArgType::OUTPUT) {
+                report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
+                );
+                return TaskOutputTensors{};
+            }
         }
-    }
-
-    ORCH_STEP_START();
-    ORCH_PHASE_START();
-
-    if (args.has_error()) {
         report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s",
             args.error_msg() ? args.error_msg() : "alloc_tensors failed to construct output-only Arg"
@@ -938,17 +1009,10 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
         return TaskOutputTensors{};
     }
 
-    // A Graph body may allocate. The allocation records as a kernel-less sub-task
-    // — the same shape submit_dummy_task records — and replay reserves the
-    // intermediate heap for every sub-task anyway, so the outputs land at
-    // addresses the replayed Graph derives for itself.
-    //
-    // An allocation is transparent to early-dispatch qualification inside a body
-    // exactly as it is at top level: its output is ready at creation, so it must
-    // never be the unflagged producer that disqualifies a consumer. The top-level
-    // path marks the slot after prepare_task, which this branch returns before, so
-    // here the recorded attrs carry the mark instead.
-    if (active_graph_recording(orch) != nullptr) {
+    ORCH_STEP_START();
+    ORCH_PHASE_START();
+
+    if (__builtin_expect(active_graph_recording(orch) != nullptr, 0)) {
         TaskAttrs alloc_attrs;
         alloc_attrs.set_early_resolve(true);
         return graph_record_submit_sub_task(
@@ -956,17 +1020,45 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
         );
     }
 
-    OutputLayout layout;
-    calculate_output_layout(args, layout);
-    PreparedTask prepared;
-    // Kernel-less alloc task: no active subtasks, no dispatch-time attributes. The
-    // early-dispatch hint is force-set below (see the flag-the-creator note).
-    if (!prepare_task(orch, args, layout.total_output_size, LaneMask{}, TaskAttrs{}, &prepared)) {
+    always_assert(orch->scope_stack_top >= 0 && "Cannot submit task outside a scope");
+    const int16_t block_num = args.launch_spec.block_num();
+    if (__builtin_expect(block_num <= 0, 0)) {
+        orch->report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
+            "block_num=%d with 0 active slots requires 0 subtasks; expected block_num >= 1 and total <= %d", block_num,
+            std::numeric_limits<int16_t>::max()
+        );
         return TaskOutputTensors{};
     }
+    TaskAllocResult alloc_result = orch->task_allocator.alloc(layout.total_output_size);
+    if (__builtin_expect(alloc_result.failed(), 0)) {
+        orch_mark_fatal(orch, SIMPLER_ERROR_HEAP_RING_DEADLOCK);
+        return TaskOutputTensors{};
+    }
+    const TaskId task_id = TaskId::make_global(alloc_result.task_id);
+    ChipTaskStorage &storage = orch->sm_header->tasks.storage_at(alloc_result.task_id);
+    ChipTaskSlotState &slot_state = storage.slot;
+    TaskDescriptor &task = storage.task;
+    TaskPayload &payload = storage.payload;
 
-    TaskDescriptor &task = *prepared.task;
-    TaskPayload &payload = *prepared.payload;
+    simpler::hbg::Tensor *const dst_tensors = orch->tensor_pool + orch->tensor_pool_cursor;
+    payload.bind_regions(
+        dst_tensors, orch->scalar_pool + orch->scalar_pool_cursor, orch->fanin_pool + orch->fanin_pool_cursor
+    );
+    orch->tensor_pool_cursor += tc;
+
+    slot_state.reset_for_reuse();
+    slot_state.total_required_subtasks = 0;
+    slot_state.logical_block_num = block_num;
+    slot_state.active_mask = LaneMask{};
+    slot_state.task_attrs = TaskAttrs{};
+    slot_state.task_attrs.set_early_resolve(true);
+    slot_state.may_defer = args.launch_spec.may_defer();
+    if (__builtin_expect(args.launch_spec.phase_anchor(), 0)) orch->phase_anchors.push_back(alloc_result.task_id);
+    slot_state.task_kind = TaskKind::DUMMY;
+    slot_state.initial_task_state = CHIP_TASK_COMPLETED;
+    orch->ready_queue_populations.add_task(LaneMask{}, TaskAttrs{}, TaskKind::DUMMY);
+    orch->sm_header->tasks.store_completed(alloc_result.task_id);
 
     ORCH_STEP_LAP(g_orch_alloc_ns);
 
@@ -977,49 +1069,35 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     }
 #endif
 
-    task.task_id = prepared.task_id;
+    task.task_id = task_id;
     task.kernel_id[static_cast<int>(SubtaskSlot::AIC)] = INVALID_KERNEL_ID;
     task.kernel_id[static_cast<int>(SubtaskSlot::AIV0)] = INVALID_KERNEL_ID;
     task.kernel_id[static_cast<int>(SubtaskSlot::AIV1)] = INVALID_KERNEL_ID;
-    task.packed_buffer_base = prepared.alloc_result.packed_base;
-    task.packed_buffer_end = prepared.alloc_result.packed_end;
+    task.packed_buffer_base = alloc_result.packed_base;
+    task.packed_buffer_end = alloc_result.packed_end;
 
     TaskOutputTensors outputs;
-    outputs.set_task_id(prepared.task_id);
-    payload.init(args, outputs, prepared.alloc_result, layout);
-    payload.fanin_count = 0;  // hidden-alloc tasks have no producer dependencies
-    ORCH_STEP_LAP(g_orch_args_ns);
-
-    if (prepared.slot_state != nullptr) {
-        // Hidden alloc tasks complete inline in the orchestrator before any
-        // consumer can exist, so they have no fanout to notify and no worker
-        // subtasks to retire. Running the full on_task_complete path
-        // would only pay unnecessary fanout_lock / traversal overhead here.
-        // The generic slot initialization done in prepare_task() is still
-        // required — a consumer reads this slot's task_attrs, set below — but
-        // worker dispatch fields are never observed for hidden alloc tasks.
-        //
-        // Flag the creator so it does NOT suppress its consumers' early-dispatch.
-        // Under the direct-only model an unflagged producer disqualifies its
-        // consumer. A buffer allocation is pure memory whose output is ready at
-        // creation — it should always be transparent, never a barrier. Unlike a
-        // codegen task there is no Arg-driven hint to honor here, so mark it
-        // unconditionally.
-        prepared.slot_state->task_attrs.set_early_resolve(true);
-        // Polling: pre-set the device-visible task_states byte in the H2D
-        // image. That byte is the only completion a consumer polls, so a
-        // hidden-alloc producer completed here on the host must publish it —
-        // otherwise every consumer register_wakes on a producer that never runs
-        // on device and the run hangs.
-        SharedMemoryTaskHeader &done_tasks = orch->sm_header->tasks;
-        int32_t done_local = prepared.task_id.local_id();
-        prepared.slot_state->initial_task_state = CHIP_TASK_COMPLETED;
-        done_tasks.store_completed(done_local);
+    outputs.set_task_id(task_id);
+    payload.tensor_count = tc;
+    payload.scalar_count = 0;
+    payload.fanin_count = 0;
+    const auto *tensors = args.tensor_data();
+    char *const packed_base = static_cast<char *>(alloc_result.packed_base);
+    for (int32_t i = 0; i < tc; ++i) {
+        init_tensor_from_create_info(
+            dst_tensors[i], tensors[i].create_info(), packed_base + layout.offsets[i], layout.buffer_sizes[i]
+        );
+        dst_tensors[i].owner_task_id = task_id;
+        outputs.materialize_output(dst_tensors[i]);
     }
+    payload.predicate = DispatchPredicate{};
+    payload.dump_metadata = {};
+    payload.reset_execution_state();
+    ORCH_STEP_LAP(g_orch_args_ns);
     orch->inline_completed_tasks++;
 
     ORCH_STEP_LAP(g_orch_fanin_ns);
-    ORCH_PHASE_END(HostPhaseKind::OrchAllocTensors, TaskId::to_uint64(prepared.task_id));
+    ORCH_PHASE_END(HostPhaseKind::OrchAllocTensors, TaskId::to_uint64(task_id));
 
 #if SIMPLER_DFX
     orch->tasks_submitted++;

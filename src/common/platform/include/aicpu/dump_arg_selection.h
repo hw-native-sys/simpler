@@ -23,8 +23,6 @@ struct DumpArgSelection {
     void clear() {
         dump_arg_mask_ = 0;
         dump_arg_index_ambiguous_mask_ = 0;
-        clear_scalar_sources();
-        clear_scalar_dtypes(0, CORE_MAX_SCALAR_ARGS);
     }
 
     uint64_t dump_arg_mask() const { return dump_arg_mask_; }
@@ -155,8 +153,8 @@ private:
 
     uint64_t dump_arg_mask_{0};
     uint64_t dump_arg_index_ambiguous_mask_{0};
-    uintptr_t scalar_source_ptrs_[CORE_MAX_SCALAR_ARGS]{};
-    uint8_t scalar_dtypes_[CORE_MAX_SCALAR_ARGS]{};
+    uintptr_t scalar_source_ptrs_[CORE_MAX_SCALAR_ARGS];
+    uint8_t scalar_dtypes_[CORE_MAX_SCALAR_ARGS];
 };
 
 #endif  // SRC_COMMON_PLATFORM_INCLUDE_AICPU_DUMP_ARG_SELECTION_H_
