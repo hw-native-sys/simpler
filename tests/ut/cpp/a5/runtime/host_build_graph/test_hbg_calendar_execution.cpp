@@ -313,11 +313,45 @@ TEST(GraphCalendarCache, BoundedLruMapRollsBackListNodeOnIndexAllocationFailure)
     EXPECT_EQ(*map.find(2), 20);
 }
 
+TEST(CalendarLayout, SynchronousLanesLeaveReservedGroupsUntouchedAndResetThePreviousMarker) {
+    PercounterLayout layout{};
+    ASSERT_TRUE(plan_layout(0, 0, &layout, 2));
+    ASSERT_GE(layout.async_groups_offset, sizeof(PercounterControl));
+    ASSERT_EQ(layout.async_completion_capacity, 0U);
+    std::vector<uint8_t> storage(layout.total_size + alignof(PercounterControl) - 1, 0xff);
+    void *image = storage.data();
+    auto storage_size = storage.size();
+    ASSERT_NE(std::align(alignof(PercounterControl), layout.total_size, image, storage_size), nullptr);
+    ASSERT_TRUE(build_tables({}, layout, image, {}, {}));
+    auto *control = region_at<PercounterControl>(image, layout.control_offset);
+    auto *group = region_at<pto2::resident::AsyncGroupData>(image, layout.async_groups_offset) + 3;
+    group->run_epoch = 17;
+    control->async_run_epoch = 42;
+    LaneConfig cfg{};
+    auto *region = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
+    cfg.bind_ssbuf(region);
+    cfg.lane_context->global.async_present = 1;
+    cfg.lane_context->global.async_group_offset = 512;
+    percounter_prepare_lane_context(cfg, control, 3, {}, {0, 2}, 2, 2);
+    EXPECT_EQ(group->run_epoch, 17U);
+    EXPECT_FALSE(cfg.defer_enabled);
+    EXPECT_EQ(cfg.async_group, nullptr);
+    EXPECT_EQ(cfg.async_entries, nullptr);
+    EXPECT_EQ(cfg.async_completions, nullptr);
+    const auto &global = cfg.lane_context->global;
+    EXPECT_EQ(global.async_present, 0U);
+    EXPECT_EQ(global.async_group_offset, 0U);
+    EXPECT_EQ(global.async_image_address, reinterpret_cast<uint64_t>(control));
+    EXPECT_EQ(global.async_group_index, 3U);
+    EXPECT_EQ(global.async_run_epoch, 42U);
+}
+
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     using namespace pto2::resident;
     constexpr uint32_t cluster_count = 2;
     PercounterLayout layout{};
-    ASSERT_TRUE(plan_layout(0, 0, &layout, cluster_count));
+    ASSERT_TRUE(plan_layout(0, 0, &layout, cluster_count, 0, {}, 2));
+    ASSERT_NE(layout.sdma_guards_offset, 0U);
     ASSERT_LE(layout.sdma_guards_offset + cluster_count * sizeof(AsyncSdmaSubmissionGuard), layout.upload_size);
     std::vector<uint8_t> storage(layout.total_size + alignof(PercounterControl) - 1, 0xff);
     void *image = storage.data();
@@ -327,10 +361,13 @@ TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     auto *control = region_at<PercounterControl>(image, layout.control_offset);
     control->cluster_count = cluster_count;
     const auto init_lane = [&](uint32_t lane) {
-        const uint64_t group = layout.async_groups_offset + lane * sizeof(AsyncGroupData);
-        const uint64_t entries =
-            layout.async_entries_offset + lane * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
-        percounter_init_async_record(control, lane, group, entries, control->async_run_epoch, cluster_count);
+        LaneConfig cfg{};
+        percounter_prepare_lane_context(cfg, control, lane, {}, {0, 1}, cluster_count, 2);
+        EXPECT_TRUE(cfg.defer_enabled);
+        EXPECT_EQ(cfg.lane_context->global.async_present, 1U);
+        EXPECT_EQ(cfg.async_completion_capacity, 2U);
+        const auto group = cfg.lane_context->global.async_group_offset;
+        EXPECT_EQ(group, layout.async_groups_offset + lane * sizeof(AsyncGroupData));
         return AsyncWriter{static_cast<uint8_t *>(image), layout.total_size, control->async_run_epoch, group, lane};
     };
     const auto v0 = init_lane(2);

@@ -272,6 +272,7 @@ inline int32_t percounter_supervise(
     const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
     const uint64_t progress_notify = calendar->progress_notify;
+    const bool has_deferred_tasks = calendar->has_deferred_tasks != 0;
     const uint64_t completion_target =
         progress_notify == 0 ? control->sink_count : uint64_t{calendar->boundary_count} + calendar->worker_count;
     const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
@@ -303,8 +304,7 @@ inline int32_t percounter_supervise(
     uint32_t error_poll_count = 0;
     uint64_t error = 0;
     uint64_t outstanding = 0;
-    uint64_t registered = 0;
-    uint64_t settled = 0;
+    uint64_t deferred_progress = 0;
     while (true) {
         uint64_t prepared_delta = 0;
         uint64_t written_delta = 0;
@@ -330,16 +330,17 @@ inline int32_t percounter_supervise(
         }
         const bool sinks_done = resolved >= completion_target;
         // The final sink publication follows every registration allocation.
-        if (sinks_done || error_poll_count == 63) {
+        if (has_deferred_tasks && (sinks_done || error_poll_count == 63)) {
             cache_invalidate_range(&control->async_registered, 2 * sizeof(uint64_t));
-            registered = control->async_registered;
-            settled = control->async_settled;
+            const uint64_t registered = control->async_registered;
+            const uint64_t settled = control->async_settled;
+            deferred_progress = registered + settled;
             outstanding = registered - settled;
         }
         const uint64_t now = get_sys_cnt_aicpu();
         // A deferred kernel that returned without its condition met shows up in
         // the registration count before any counter moves, so both are progress.
-        const uint64_t progress = resolved + registered + settled;
+        const uint64_t progress = resolved + deferred_progress;
         if (service_args_dump() || prepared_delta != 0 || written_delta != 0 || progress != last_progress) {
             last_progress = progress;
             last_progress_cycles = now;

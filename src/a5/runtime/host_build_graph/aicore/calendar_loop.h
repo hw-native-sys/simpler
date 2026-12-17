@@ -2422,7 +2422,6 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
         return percounter_calendar_execute_lane<check_defer, true>(cfg, image, bytes, lane, boundaries);
     };
     const bool defer = calendar->has_deferred_tasks != 0;
-    if (!defer) percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
     if ((defer ? execute(std::true_type{}) : execute(std::false_type{})) && credit != 0) {
         percounter_memory_barrier();
         percounter_calendar_add(credit);
