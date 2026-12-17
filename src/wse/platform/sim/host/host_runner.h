@@ -119,8 +119,8 @@ public:
     struct ActiveExecution {
         // A retired execution holds the context open until its observation is finalized.
         struct ContextLease {};
-        explicit ActiveExecution(const std::shared_ptr<ContextLease> &lease) noexcept :
-            context_lease(lease) {}
+        explicit ActiveExecution(std::shared_ptr<ContextLease> lease) noexcept :
+            context_lease(std::move(lease)) {}
         ActiveExecution(const ActiveExecution &) = delete;
         ActiveExecution &operator=(const ActiveExecution &) = delete;
         ActiveExecution(ActiveExecution &&) noexcept = default;
@@ -201,6 +201,7 @@ public:
     virtual void bind_group_memory(int32_t device_id) = 0;
     virtual void initialize_fixed_memory() = 0;
     virtual std::vector<wse::GlobalMemoryWindow> global_memory_windows() const = 0;
+    virtual std::vector<wse::KernelSyncWindow> kernel_sync_windows() const = 0;
     virtual void *allocate_graph_storage(size_t bytes) { return allocate_tensor(bytes); }
     virtual void free_graph_storage(void *ptr) { free_tensor(ptr); }
     /** Total physical device backing committed by this runner. */

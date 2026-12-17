@@ -16,8 +16,8 @@ the full-size case. The resident QR producer exports ten 128 B code
 and 4 B scale slices per token. The gather retains every scope member,
 including empty receivers. Each 128 B segment gives 32 B to each PE.
 Each 4 B segment gives one byte to each PE. The common mover uses bounded
-PTO loads and stores. Same-Device spans read SRAM directly. Foreign spans
-use a completed shared-GM publication. The device image does not keep a
+PTO loads and stores. All spans in this domain read directly from the
+original source SRAM. The device image does not keep a
 second copy of those gather wires; the exchange plan is the segment program.
 
 The M64 operand starts at `destination + 64`. Scales start at
@@ -33,8 +33,8 @@ A row shuffle handles non-prefix intervals before the bounded store.
 The second gather sends each query only to its assigned scan recipients.
 Each recipient assembles its zero-padded BF16 `[64,128]` block at the
 original token offset. With eight queries, 32 heads and 15 recipients
-per query, this moves 983,040 bytes in total. Foreign publication covers
-only the live slices of each phase. The two Hadamard column tiles share
+per query, this moves 983,040 bytes in total. Only the live slices of each
+phase are transferred. The two Hadamard column tiles share
 one input load. Mode 2 assigns heads `pe, pe+4, ...` and encodes four groups of 32
 per head with E2M1 nearest-even rounding. Explicit Hadamard modes 0 and 1
 apply the supplied BF16 transform and FP32 scaling before encoding.

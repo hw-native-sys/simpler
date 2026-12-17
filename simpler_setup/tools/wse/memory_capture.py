@@ -56,7 +56,12 @@ def _uint(row, key):
 
 
 def _window_id(region):
-    return region["memory"], region.get("gm_domain_id", region.get("core_id"))
+    storage = region.get("gm_domain_id", region.get("core_id"))
+    if "source_device_id" in region:
+        storage = region["source_device_id"], storage
+    if region.get("mapping_id"):
+        storage = storage, region["mapping_id"]
+    return region["memory"], storage
 
 
 class _Windows:
@@ -66,6 +71,8 @@ class _Windows:
         self.bases = []
         self.regions = []
         self.cores = set()
+        self.history = []
+        self.mapping_events = []
 
     def add(self, row):
         owner, base, length = (_uint(row, key) for key in ("owner", "base", "bytes"))
@@ -82,6 +89,8 @@ class _Windows:
         region: dict[str, str | int] = (
             {"memory": "global" if core == -1 else "sync"} if core < 0 else {"memory": "local", "core_id": core}
         )
+        if "source_device_id" in row:
+            region["source_device_id"] = _uint(row, "source_device_id")
         if core == -2:
             public = _uint(row, "app_bytes")
             if public > length:
@@ -89,12 +98,40 @@ class _Windows:
             region["app_bytes"] = public
         if core == -1 and "gm_domain_id" in row:
             region.update(gm_domain_id=_uint(row, "gm_domain_id"), backing_offset=_uint(row, "backing_offset"))
+            if row.get("mapping_id"):
+                region.update(
+                    mapping_id=_uint(row, "mapping_id"),
+                    source_byte_origin=_uint(row, "source_byte_origin"),
+                    source_capacity=_uint(row, "source_capacity"),
+                    read_only=_uint(row, "read_only"),
+                )
+                if region["read_only"] != 1:
+                    raise ValueError("GM grants must be read-only")
+                if region["source_byte_origin"] + length > region["source_capacity"]:
+                    raise ValueError("GM grant exceeds its physical source capacity")
+                if any(previous.get("mapping_id") == region["mapping_id"] for previous in self.history):
+                    raise ValueError("duplicate GM mapping identity")
         if any(_window_id(other) == _window_id(region) for other in self.regions):
             raise ValueError(f"duplicate Worker memory window {_window_id(region)}")
         self.owner = owner
-        self.cores.add(core)
+        if "source_device_id" not in region:
+            self.cores.add(core)
         self.bases.insert(at, base)
-        self.regions.insert(at, {**region, "bytes": length})
+        stored = {**region, "bytes": length}
+        self.regions.insert(at, stored)
+        self.history.append(stored)
+        if region.get("mapping_id") and "monotonic_ns" in row:
+            self.mapping_events.append(dict(kind="map", **stored, monotonic_ns=_uint(row, "monotonic_ns")))
+
+    def remove(self, row):
+        self.check_live(row)
+        token = _uint(row, "mapping_id")
+        index = next((i for i, region in enumerate(self.regions) if region.get("mapping_id") == token), None)
+        if not token or index is None:
+            raise ValueError("unknown GM mapping identity")
+        region = self.regions.pop(index)
+        self.bases.pop(index)
+        self.mapping_events.append(dict(kind="unmap", **region, monotonic_ns=_uint(row, "monotonic_ns")))
 
     def check_live(self, row):
         if self.closed or self.owner is None or _uint(row, "owner") != self.owner:
@@ -109,20 +146,27 @@ class _Windows:
         if region["memory"] == "sync":
             if offset + length > region["app_bytes"]:
                 raise ValueError("access overlaps private calendar synchronization SRAM")
-            return {"memory": "sync", "offset": offset, "bytes": length}
         location = {"memory": region["memory"], "offset": offset, "bytes": length}
+        if "source_device_id" in region:
+            location["source_device_id"] = region["source_device_id"]
         if region["memory"] == "local":
             location["core_id"] = region["core_id"]
         elif "gm_domain_id" in region:
             location["gm_domain_id"] = region["gm_domain_id"]
+            if region.get("mapping_id"):
+                location.update(mapping_id=region["mapping_id"], mapping_offset=offset, read_only=region["read_only"])
+                location["offset"] += region["source_byte_origin"]
         return location
 
     def resolve(self, row):
         self.check_live(row)
         if row["op"] not in ("read", "write"):
             raise ValueError(f"unknown memory operation {row['op']!r}")
+        location = self.location(_uint(row, "addr"), _uint(row, "bytes"))
+        if row["op"] == "write" and location.get("read_only"):
+            raise ValueError("write to a read-only GM grant")
         return {
-            **self.location(_uint(row, "addr"), _uint(row, "bytes")),
+            **location,
             "actor": row["kind"],
             "op": row["op"],
             "monotonic_ns": _uint(row, "monotonic_ns"),
@@ -138,12 +182,14 @@ class _Windows:
             address, stride = _uint(row, side), _uint(row, side + "_stride_bytes")
             extent = (rows - 1) * stride + width
             location = self.location(address, extent)
-            remote_core = location["memory"] == "local" and location["core_id"] != core
+            remote_core = location["memory"] == "local" and (
+                "source_device_id" in location or location["core_id"] != core
+            )
             if op == "read":
                 home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
                 if not (remote_core or home_gm):
                     raise ValueError("DMA source must be remote Core SRAM or home GM")
-            elif location.get("core_id") != core:
+            elif "source_device_id" in location or location.get("core_id") != core:
                 raise ValueError("DMA destination must be the issuing Core's application SRAM")
             if mode == "remote" and not remote_core:
                 continue
@@ -181,6 +227,8 @@ class _Windows:
                 raise ValueError("Tile ranges overlap, are out of order, or cross a memory window")
         if parts[0]["memory"] == "sync":
             raise ValueError("synchronization traffic must be a sync record")
+        if row["op"] in ("write", "TSTORE") and parts[0].get("read_only"):
+            raise ValueError("write to a read-only GM grant")
         event = {**parts[0], "bytes": total}
         if len(parts) > 1:
             event["ranges"] = [[p["offset"], p["bytes"]] for p in parts]
@@ -469,7 +517,7 @@ def _access_locality(access, home_domain):
         return "host"
     if access["memory"] == "global":
         return "remote" if access.get("gm_domain_id", home_domain) != home_domain else "global"
-    return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
+    return "local" if "source_device_id" not in access and access["core_id"] == access["issuer_core_id"] else "remote"
 
 
 def resolve_records(lines, expected_id=None, *, summary=False):
@@ -514,6 +562,10 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 header = row
             elif kind == "window":
                 windows.add(row)
+            elif kind == "window_unmap":
+                if kernel.active:
+                    raise ValueError("GM mapping retired while a kernel is active")
+                windows.remove(row)
             elif not memory and kind in ("pe", "host", "dma", "tile_begin", "tile_end", "pto_begin", "pto_end"):
                 raise ValueError("application memory record while memory collection is disabled")
             elif kind == "sync" and not header.get("sync_capture"):
@@ -577,7 +629,8 @@ def _decoded_documents(kernel, header, raw, counts):
         "complete": True,
         "record_counts": counts if memory else None,
         "clock": "CLOCK_MONOTONIC",
-        "windows": kernel.windows.regions,
+        "windows": kernel.windows.history,
+        **({"mapping_events": kernel.windows.mapping_events} if kernel.windows.mapping_events else {}),
     }
 
     totals = {
@@ -618,7 +671,10 @@ def _decoded_documents(kernel, header, raw, counts):
 
 
 def _gm_extent(window):
-    return tuple(_uint(window, key) for key in ("gm_domain_id", "backing_offset", "bytes"))
+    return (
+        *(_uint(window, key) for key in ("gm_domain_id", "backing_offset", "bytes")),
+        *(window.get(key, 0) for key in ("mapping_id", "source_byte_origin", "read_only")),
+    )
 
 
 def _verify_device_layouts(directory, devices):
@@ -635,7 +691,10 @@ def _verify_device_layouts(directory, devices):
             (w["bytes"] for w in windows if w.get("gm_domain_id", stream["gm_domain_id"]) == stream["gm_domain_id"]), 0
         )
         if "global_memory_windows" in layout:
-            if sorted(map(_gm_extent, windows)) != sorted(map(_gm_extent, layout["global_memory_windows"])):
+            recorded = set(map(_gm_extent, windows))
+            declared = set(map(_gm_extent, layout["global_memory_windows"]))
+            fixed = {window for window in recorded if not window[3]}
+            if not declared <= recorded or {window for window in declared if not window[3]} != fixed:
                 raise ValueError(f"captured GM windows differ from Device {device} layout")
         if stream["gm_domain_id"] != gm["gm_domain_id"] or capacity != gm["bytes"]:
             raise ValueError(f"captured GM domain or capacity differs from Device {device} layout")

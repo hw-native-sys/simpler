@@ -10,7 +10,9 @@
  */
 #include "group_service.h"
 #include <gtest/gtest.h>
+#include <array>
 #include <cstddef>
+#include <csignal>
 #include <cstring>
 #include <condition_variable>
 #include <cstdlib>
@@ -95,9 +97,9 @@ namespace {
 struct Image {
     WseGraphDescriptor descriptor{};
     WseGroupPlan definition{};
-    wse::GroupMember members[2]{};
+    wse::GroupMember members[4]{};
     WseNodePlan node{};
-    WseBlockPlan block[2]{};
+    WseBlockPlan block[4]{};
     explicit Image(uint32_t count = 2, uint32_t device = 0) {
         descriptor.graph.task_count = 1;
         descriptor.nodes_address = reinterpret_cast<uint64_t>(&node);
@@ -139,7 +141,7 @@ struct GroupServiceTest : testing::Test {
 TEST_F(GroupServiceTest, OrdinaryTopologyDoesNotUseCollectiveMaskLimit) {
     std::vector<int32_t> devices(33);
     std::iota(devices.begin(), devices.end(), 0);
-    wse::GroupService service(directory, devices, 1, 0);
+    wse::GroupService service(directory, devices, 1, 0, 4);
     WseGraphDescriptor empty{};
     EXPECT_EQ(service.prepare(empty, identity(1), nullptr), nullptr);
     Image local(1);
@@ -149,17 +151,260 @@ TEST_F(GroupServiceTest, OrdinaryTopologyDoesNotUseCollectiveMaskLimit) {
         run->await_ready();
     });
 }
-TEST_F(GroupServiceTest, RejectsRemoteMembersRegardlessOfSharedGm) {
+TEST_F(GroupServiceTest, RejectsCrossDomainOrUnsubmittedRemoteMembers) {
     for (uint32_t remote : {0u, 4u}) {
         Image image(2, 3);
         image.members[1].device_id = remote;
-        wse::GroupService service(directory, {0, 3, 4}, 2, 3);
+        wse::GroupService service(directory, {0, 3, 4}, 2, 3, 4);
         EXPECT_THROW(service.prepare(image.descriptor, identity(remote + 1), nullptr), std::invalid_argument);
+    }
+}
+
+TEST_F(GroupServiceTest, DomainGroupWaitsForLatePhysicalPeAndReusesItsId) {
+    const std::vector<int32_t> devices{0, 3, 4};
+    wse::GroupService left(directory, devices, 3, 0, 4), right(directory, devices, 3, 3, 4);
+    wse::GroupService ordinary(directory, devices, 3, 4, 4);
+    for (uint64_t iteration = 1; iteration <= 2; ++iteration) {
+        Image first(4), second(4);
+        for (auto *image : {&first, &second}) {
+            image->node.block_plan_count = 1;
+            image->block[0].core_id = 2;
+            image->block[0].thread_num = 2;
+            image->block[0].thread_pes[0] = 2;
+            image->block[0].thread_pes[1] = 3;
+            for (uint32_t rank = 0; rank < 4; ++rank)
+                image->members[rank] = {rank < 2 ? 0u : 3u, 2, 2 + rank % 2};
+        }
+        struct Events {
+            std::mutex mutex;
+            std::condition_variable changed;
+            uint32_t arrivals = 0, releases = 0;
+        } events;
+        wse::BarrierTracePort trace{
+            &events, [](void *context, const wse::BarrierRecord *record, const char *) noexcept {
+                if (record->kind != wse::BarrierKind::GROUP || record->epoch != 1) return;
+                auto &state = *static_cast<Events *>(context);
+                std::lock_guard lock(state.mutex);
+                state.arrivals += record->phase == wse::BarrierEventPhase::ARRIVE;
+                state.releases += record->phase == wse::BarrierEventPhase::RELEASE;
+                state.changed.notify_all();
+            }
+        };
+        std::unique_ptr<wse::GroupRun> a, b, c;
+        ASSERT_NO_THROW(a = left.prepare(first.descriptor, identity(iteration, 0, 3), nullptr, &trace));
+        ASSERT_NO_THROW(b = right.prepare(second.descriptor, identity(iteration, 1, 3), nullptr, &trace));
+        WseGraphDescriptor empty{};
+        ASSERT_NO_THROW(c = ordinary.prepare(empty, identity(iteration, 2, 3), nullptr));
+        a->prepared();
+        b->prepared();
+        c->prepared();
+        a->await_ready();
+        b->await_ready();
+        c->await_ready();
+        const auto ports = std::array{a->port(), b->port()};
+        std::promise<void> release_late;
+        auto late = release_late.get_future().share();
+        std::vector<std::future<void>> peers;
+        for (uint32_t rank = 0; rank < 4; ++rank)
+            peers.push_back(std::async(std::launch::async, [&, rank] {
+                if (rank == 3) late.wait();
+                const auto &port = ports[rank / 2];
+                for (uint32_t round = 0; round < 2; ++round)
+                    port.sync(port.context, 0, 2, 2 + rank % 2);
+            }));
+        bool first_three = false;
+        {
+            std::unique_lock lock(events.mutex);
+            first_three = events.changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                return events.arrivals == 3;
+            });
+            EXPECT_EQ(events.releases, 0u);
+        }
+        release_late.set_value();
+        for (auto &peer : peers)
+            EXPECT_NO_THROW(peer.get());
+        EXPECT_TRUE(first_three);
+        EXPECT_EQ(events.arrivals, 4u);
+        EXPECT_EQ(events.releases, 4u);
+    }
+}
+TEST_F(GroupServiceTest, MissingRemoteBindingRejectsOrdinaryPeerBeforeLaunchAndAllowsRetry) {
+    const std::vector<int32_t> devices{0, 3, 4};
+    wse::GroupService left(directory, devices, 2, 0, 4), right(directory, devices, 2, 3, 4);
+    wse::GroupService ordinary(directory, devices, 2, 4, 4);
+    Image image(2);
+    image.node.block_plan_count = 1;
+    image.members[1] = {3, 0, 0};
+    WseGraphDescriptor empty{};
+    {
+        auto a = left.prepare(image.descriptor, identity(1, 0, 3), nullptr);
+        auto b = right.prepare(empty, identity(1, 1, 3), nullptr);
+        auto c = ordinary.prepare(empty, identity(1, 2, 3), nullptr);
+        a->prepared();
+        b->prepared();
+        c->prepared();
+        EXPECT_THROW(a->await_ready(), std::runtime_error);
+        EXPECT_THROW(b->await_ready(), std::runtime_error);
+        EXPECT_THROW(c->await_ready(), std::runtime_error);
+    }
+    auto a = left.prepare(image.descriptor, identity(2, 0, 3), nullptr);
+    auto b = right.prepare(image.descriptor, identity(2, 1, 3), nullptr);
+    auto c = ordinary.prepare(empty, identity(2, 2, 3), nullptr);
+    a->prepared();
+    b->prepared();
+    c->prepared();
+    EXPECT_NO_THROW(a->await_ready());
+    EXPECT_NO_THROW(b->await_ready());
+    EXPECT_NO_THROW(c->await_ready());
+}
+TEST_F(GroupServiceTest, OrderedRemoteMembershipMustAgreeBeforeOrdinaryLaunch) {
+    const std::vector<int32_t> devices{0, 3, 4};
+    wse::GroupService left(directory, devices, 2, 0, 4), right(directory, devices, 2, 3, 4);
+    wse::GroupService ordinary(directory, devices, 2, 4, 4);
+    Image first(2), second(2);
+    for (auto *image : {&first, &second}) {
+        image->node.block_plan_count = 1;
+        image->members[1] = {3, 0, 0};
+    }
+    std::swap(second.members[0], second.members[1]);
+    WseGraphDescriptor empty{};
+    auto a = left.prepare(first.descriptor, identity(1, 0, 3), nullptr);
+    auto c = ordinary.prepare(empty, identity(1, 2, 3), nullptr);
+    a->prepared();
+    c->prepared();
+    EXPECT_THROW(right.prepare(second.descriptor, identity(1, 1, 3), nullptr), std::invalid_argument);
+    EXPECT_THROW(a->await_ready(), std::runtime_error);
+    EXPECT_THROW(c->await_ready(), std::runtime_error);
+}
+TEST_F(GroupServiceTest, NonFourDeviceDomainsAndDisjointIdZeroBindingsAreIndependent) {
+    const std::vector<int32_t> devices{0, 2, 3, 5};
+    std::vector<std::unique_ptr<wse::GroupService>> services;
+    std::vector<std::unique_ptr<wse::GroupRun>> runs;
+    for (uint32_t rank = 0; rank < devices.size(); ++rank) {
+        const uint32_t device = devices[rank];
+        services.push_back(std::make_unique<wse::GroupService>(directory, devices, 2, device, 3));
+        Image image(2);
+        image.node.block_plan_count = 1;
+        const uint32_t first = device / 3 * 3;
+        image.members[0] = {first, 0, 0};
+        image.members[1] = {first + 2, 0, 0};
+        runs.push_back(services.back()->prepare(image.descriptor, identity(1, rank, devices.size()), nullptr));
+        runs.back()->prepared();
+    }
+    for (const auto &run : runs)
+        EXPECT_NO_THROW(run->await_ready());
+    std::vector<std::future<void>> peers;
+    for (const auto &run : runs) {
+        const auto port = run->port();
+        peers.push_back(std::async(std::launch::async, [port] {
+            port.sync(port.context, 0, 0, 0);
+        }));
+    }
+    for (auto &peer : peers)
+        EXPECT_NO_THROW(peer.get());
+}
+TEST_F(GroupServiceTest, DisjointDomainGroupsShareIdWithoutSharingFailure) {
+    const std::vector<int32_t> devices{0, 1, 2, 3};
+    std::vector<std::unique_ptr<wse::GroupService>> services;
+    std::vector<std::unique_ptr<wse::GroupRun>> runs;
+    for (uint32_t device = 0; device < 4; ++device) {
+        services.push_back(std::make_unique<wse::GroupService>(directory, devices, 2, device, 4));
+        Image image(2);
+        image.node.block_plan_count = 1;
+        image.members[0] = {device / 2 * 2, 0, 0};
+        image.members[1] = {device / 2 * 2 + 1, 0, 0};
+        runs.push_back(services.back()->prepare(image.descriptor, identity(device / 2 + 1, device % 2, 2), nullptr));
+        runs.back()->prepared();
+    }
+    for (const auto &run : runs)
+        EXPECT_NO_THROW(run->await_ready());
+    runs[0]->abort("first independent Group failed");
+    const auto left = runs[2]->port(), right = runs[3]->port();
+    auto peer = std::async(std::launch::async, [right] {
+        right.sync(right.context, 0, 0, 0);
+    });
+    EXPECT_NO_THROW(left.sync(left.context, 0, 0, 0));
+    EXPECT_NO_THROW(peer.get());
+    const auto failed = runs[1]->port();
+    EXPECT_THROW(failed.sync(failed.context, 0, 0, 0), std::runtime_error);
+}
+TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdReuse) {
+    const std::vector<int32_t> devices{0, 2, 3};
+    int ready[2], go[2], arrived[2];
+    ASSERT_EQ(pipe(ready), 0);
+    ASSERT_EQ(pipe(go), 0);
+    ASSERT_EQ(pipe(arrived), 0);
+    Image image(2);
+    image.node.block_plan_count = 1;
+    image.members[0] = {0, 0, 0};
+    image.members[1] = {3, 0, 0};
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (!child) {
+        try {
+            wse::GroupService first(directory, devices, 1, 0, 4);
+            std::array<int, 2> observation{arrived[1], go[0]};
+            wse::BarrierTracePort trace{
+                &observation, [](void *context, const wse::BarrierRecord *row, const char *) noexcept {
+                    if (row->kind == wse::BarrierKind::GROUP && row->phase == wse::BarrierEventPhase::ARRIVE) {
+                        const auto &pipes = *static_cast<std::array<int, 2> *>(context);
+                        char token;
+                        (void)write(pipes[0], "a", 1);
+                        // Keep the arrived PE outside the service mutex until termination.
+                        (void)read(pipes[1], &token, 1);
+                    }
+                }
+            };
+            auto run = first.prepare(image.descriptor, identity(1, 0, 2), nullptr, &trace);
+            run->prepared();
+            if (write(ready[1], "r", 1) != 1) _exit(31);
+            char token;
+            if (read(go[0], &token, 1) != 1) _exit(32);
+            run->await_ready();
+            const auto port = run->port();
+            port.sync(port.context, 0, 0, 0);
+            _exit(33);
+        } catch (...) {
+            _exit(34);
+        }
+    }
+    char token;
+    ASSERT_EQ(read(ready[0], &token, 1), 1);
+    wse::GroupService peer(directory, devices, 1, 3, 4), independent(directory, devices, 1, 2, 4);
+    auto run = peer.prepare(image.descriptor, identity(1, 1, 2), nullptr);
+    run->prepared();
+    run->await_ready();
+    Image separate(1, 2);
+    auto other = independent.prepare(separate.descriptor, identity(99), nullptr);
+    other->prepared();
+    other->await_ready();
+    ASSERT_EQ(write(go[1], "g", 1), 1);
+    ASSERT_EQ(read(arrived[0], &token, 1), 1);
+    ASSERT_EQ(kill(child, SIGKILL), 0);
+    siginfo_t info{};
+    ASSERT_EQ(waitid(P_PID, child, &info, WEXITED | WNOWAIT), 0);
+    ASSERT_EQ(info.si_status, SIGKILL);
+    const auto port = run->port(), unrelated = other->port();
+    EXPECT_THROW(port.sync(port.context, 0, 0, 0), std::runtime_error);
+    EXPECT_NO_THROW(unrelated.sync(unrelated.context, 0, 0, 0));
+    run.reset();
+    Image retry(1, 3);
+    EXPECT_NO_THROW({
+        auto fresh = peer.prepare(retry.descriptor, identity(2), nullptr);
+        fresh->prepared();
+        fresh->await_ready();
+        const auto next = fresh->port();
+        next.sync(next.context, 0, 0, 0);
+    });
+    EXPECT_EQ(waitpid(child, nullptr, 0), child);
+    for (const auto &pipe : {ready, go, arrived}) {
+        close(pipe[0]);
+        close(pipe[1]);
     }
 }
 TEST_F(GroupServiceTest, LocalCoreMembersCompleteRepeatedBarriers) {
     Image image(2, 3);
-    wse::GroupService service(directory, {3, 0}, 2, 3);
+    wse::GroupService service(directory, {3, 0}, 2, 3, 4);
     auto run = service.prepare(image.descriptor, identity(1), nullptr);
     run->prepared();
     run->await_ready();
@@ -185,7 +430,7 @@ TEST_F(GroupServiceTest, EachDeviceLeasesIdZeroConcurrentlyAcrossProcesses) {
             bool announced = false;
             try {
                 Image image(1, devices[rank]);
-                wse::GroupService service(directory, devices, 1, devices[rank]);
+                wse::GroupService service(directory, devices, 1, devices[rank], 4);
                 auto run = service.prepare(image.descriptor, identity(1, rank, 4), nullptr);
                 char state = 'R';
                 if (write(ready[1], &state, 1) != 1) _exit(2);
@@ -226,7 +471,7 @@ TEST_F(GroupServiceTest, EachDeviceLeasesIdZeroConcurrentlyAcrossProcesses) {
 TEST_F(GroupServiceTest, TraceOpenFailureDoesNotPreventCollective) {
     const auto output = directory + "/not-a-directory";
     std::ofstream(output) << "occupied";
-    wse::GroupService service(directory, {0}, 1, 0);
+    wse::GroupService service(directory, {0}, 1, 0, 4);
     Image image(1);
     EXPECT_NO_THROW({
         auto run = service.prepare(image.descriptor, identity(1), output.c_str());
@@ -239,7 +484,7 @@ TEST_F(GroupServiceTest, TraceOpenFailureDoesNotPreventCollective) {
 TEST_F(GroupServiceTest, SharedTracePrefixRetainsBothPhysicalDevices) {
     const auto output = directory + "/records";
     for (uint32_t device : {0u, 1u}) {
-        wse::GroupService service(directory, {0, 1}, 1, device);
+        wse::GroupService service(directory, {0, 1}, 1, device, 4);
         Image image(1, device);
         auto run = service.prepare(image.descriptor, identity(1), output.c_str());
         run->prepared();
@@ -258,7 +503,7 @@ TEST_F(GroupServiceTest, SharedTracePrefixRetainsBothPhysicalDevices) {
     EXPECT_EQ(files, 2);
 }
 TEST_F(GroupServiceTest, SameDeviceRejectsConflictingStartupMappings) {
-    wse::GroupService left(directory, {0, 1}, 2, 0), different(directory, {0, 2}, 2, 0);
+    wse::GroupService left(directory, {0, 1}, 2, 0, 4), different(directory, {0, 2}, 2, 0, 4);
     Image image;
     auto run = left.prepare(image.descriptor, identity(1), nullptr);
     EXPECT_THROW(different.prepare(image.descriptor, identity(1), nullptr), std::invalid_argument);
@@ -267,7 +512,7 @@ TEST_F(GroupServiceTest, SameDeviceRejectsConflictingStartupMappings) {
 #if defined(__linux__)
 TEST_F(GroupServiceTest, InvalidLatePeerPreventsEveryKernelStart) {
     const std::vector<int32_t> devices{0, 1, 2, 3};
-    wse::GroupService first(directory, devices, 1, 0), bad(directory, devices, 1, 2);
+    wse::GroupService first(directory, devices, 1, 0, 4), bad(directory, devices, 1, 2, 4);
     Image valid(1, 0), invalid(1, 2);
     invalid.block[0].thread_pes[0] = 3;
     auto run = first.prepare(valid.descriptor, identity(1, 0, 4), nullptr);
@@ -294,7 +539,7 @@ TEST_F(GroupServiceTest, InvalidLatePeerPreventsEveryKernelStart) {
     EXPECT_EQ(sentinel.load(), 0xDEADC0DE);
 }
 TEST_F(GroupServiceTest, CancelledAdmissionWakesWaiterAndRetiresLateParticipant) {
-    wse::GroupService first(directory, {0, 1}, 1, 0), second(directory, {0, 1}, 1, 1);
+    wse::GroupService first(directory, {0, 1}, 1, 0, 4), second(directory, {0, 1}, 1, 1, 4);
     WseGraphDescriptor ordinary{};
     auto run = first.prepare(ordinary, identity(1, 0, 2), nullptr);
     run->prepared();
@@ -312,21 +557,22 @@ TEST_F(GroupServiceTest, CancelledAdmissionWakesWaiterAndRetiresLateParticipant)
     EXPECT_TRUE(std::filesystem::is_empty(directory));
 }
 TEST_F(GroupServiceTest, ExitedDeviceReleasesSubmissionWithoutWaitingForWorkerTeardown) {
-    wse::GroupService local(directory, {0, 1}, 1, 0);
+    wse::GroupService local(directory, {0, 1}, 1, 0, 4);
     auto first = local.begin_submission(identity(1, 0, 2));
     first->prepared();
     const pid_t child = fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
         try {
-            wse::GroupService peer(directory, {0, 1}, 1, 1);
+            wse::GroupService peer(directory, {0, 1}, 1, 1, 4);
             auto admission = peer.begin_submission(identity(1, 1, 2));
             _exit(EXIT_SUCCESS);
         } catch (...) {
             _exit(EXIT_FAILURE);
         }
     }
-    // Hold the exited child in the process table until the admission waiter sees it.
+    // Hold the exited child in the process table until the admission waiter sees
+    // it.
     siginfo_t info{};
     ASSERT_EQ(waitid(P_PID, child, &info, WEXITED | WNOWAIT), 0);
     EXPECT_EQ(info.si_status, EXIT_SUCCESS);
@@ -341,7 +587,7 @@ TEST_F(GroupServiceTest, ExitedDeviceReleasesSubmissionWithoutWaitingForWorkerTe
     EXPECT_EQ(waitpid(child, nullptr, 0), child);
 }
 TEST_F(GroupServiceTest, MixedOrdinaryParticipantsAcknowledgePreparation) {
-    wse::GroupService left(directory, {0, 1}, 1, 0), right(directory, {0, 1}, 1, 1);
+    wse::GroupService left(directory, {0, 1}, 1, 0, 4), right(directory, {0, 1}, 1, 1, 4);
     Image image(1);
     WseGraphDescriptor ordinary{};
     for (uint64_t id = 1; id <= 4; ++id) {
@@ -360,7 +606,7 @@ TEST_F(GroupServiceTest, MixedOrdinaryParticipantsAcknowledgePreparation) {
     EXPECT_FALSE(std::filesystem::exists(directory + "/device-1/groups"));
 }
 TEST_F(GroupServiceTest, FailedParentRejectsLateOrdinaryPeerAfterLeaseReuse) {
-    wse::GroupService left(directory, {0, 1}, 1, 0), right(directory, {0, 1}, 1, 1);
+    wse::GroupService left(directory, {0, 1}, 1, 0, 4), right(directory, {0, 1}, 1, 1, 4);
     Image image(1);
     WseGraphDescriptor ordinary{};
     auto first = left.prepare(image.descriptor, identity(1, 0, 2), nullptr);
@@ -378,7 +624,7 @@ TEST_F(GroupServiceTest, FailedParentRejectsLateOrdinaryPeerAfterLeaseReuse) {
     EXPECT_THROW(right.prepare(ordinary, identity(1, 1, 2), nullptr), std::runtime_error);
 }
 TEST_F(GroupServiceTest, RejectsDuplicateMembersAndUndeclaredGroupBindings) {
-    wse::GroupService service(directory, {0}, 2, 0);
+    wse::GroupService service(directory, {0}, 2, 0, 4);
     Image duplicate;
     duplicate.members[1] = duplicate.members[0];
     EXPECT_THROW(service.prepare(duplicate.descriptor, identity(1), nullptr), std::invalid_argument);
@@ -387,7 +633,7 @@ TEST_F(GroupServiceTest, RejectsDuplicateMembersAndUndeclaredGroupBindings) {
     EXPECT_THROW(service.prepare(undeclared.descriptor, identity(2), nullptr), std::invalid_argument);
 }
 TEST_F(GroupServiceTest, TimeoutRechecksSatisfiedConditionUnderMutex) {
-    wse::GroupService service(directory, {0}, 2, 0);
+    wse::GroupService service(directory, {0}, 2, 0, 4);
     Image image;
     auto run = service.prepare(image.descriptor, identity(1), nullptr);
     run->prepared();
@@ -413,7 +659,7 @@ TEST_F(GroupServiceTest, TimeoutRechecksSatisfiedConditionUnderMutex) {
     EXPECT_GE(race.deadline_seconds, -60);
 }
 TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
-    wse::GroupService service(directory, {0}, 2, 0);
+    wse::GroupService service(directory, {0}, 2, 0, 4);
     Image image;
     for (bool depart_first : {false, true}) {
         auto run = service.prepare(image.descriptor, identity(depart_first ? 2 : 1), nullptr);
@@ -445,7 +691,7 @@ TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
     }
 }
 TEST_F(GroupServiceTest, AbortPublishesFailureWithoutAllocationAndReleasesMutex) {
-    wse::GroupService service(directory, {0}, 1, 0);
+    wse::GroupService service(directory, {0}, 1, 0, 4);
     Image image(1);
     auto run = service.prepare(image.descriptor, identity(1, 0, 1), nullptr);
     auto port = run->port();
@@ -453,19 +699,21 @@ TEST_F(GroupServiceTest, AbortPublishesFailureWithoutAllocationAndReleasesMutex)
     observed_lock = nullptr;
     fail_every_allocation = true;
     port.abort(
-        port.context, "abort publication must not allocate even for a reason longer than the short string buffer"
+        port.context, "abort publication must not allocate even for a "
+                      "reason longer than the short string buffer"
     );
     fail_every_allocation = false;
     observe_lock = false;
     ASSERT_NE(observed_lock, nullptr);
     const int state = pthread_mutex_trylock(observed_lock);
-    // Both outcomes refer to this thread's lock; release it before reporting the regression.
+    // Both outcomes refer to this thread's lock; release it before reporting the
+    // regression.
     pthread_mutex_unlock(observed_lock);
     EXPECT_EQ(state, 0);
     EXPECT_THROW(run->prepared(), std::runtime_error);
 }
 TEST_F(GroupServiceTest, AdmissionAllocationFailureLeavesNoUnownedLease) {
-    wse::GroupService service(directory, {0}, 1, 0);
+    wse::GroupService service(directory, {0}, 1, 0, 4);
     Image image(1);
     int failures = 0;
     for (int point = 0;; ++point) {
@@ -498,7 +746,7 @@ TEST_F(GroupServiceTest, OrdinarySubmissionSupportsMoreThanThirtyTwoDevices) {
     std::vector<std::unique_ptr<wse::GroupRun>> runs;
     WseGraphDescriptor ordinary{};
     for (uint32_t i = 0; i < devices.size(); ++i) {
-        services.push_back(std::make_unique<wse::GroupService>(directory, devices, 1, i));
+        services.push_back(std::make_unique<wse::GroupService>(directory, devices, 1, i, 4));
         runs.push_back(services.back()->prepare(ordinary, identity(1, i, devices.size()), nullptr));
         ASSERT_NE(runs.back(), nullptr);
     }
@@ -509,7 +757,7 @@ TEST_F(GroupServiceTest, OrdinarySubmissionSupportsMoreThanThirtyTwoDevices) {
 }
 
 TEST_F(GroupServiceTest, RepeatedDirectCallsWithZeroDescriptorFieldsKeepSeparateRecordings) {
-    wse::GroupService service(directory, {0}, 1, 0);
+    wse::GroupService service(directory, {0}, 1, 0, 4);
     Image image(1);
     NativeRunDescriptor direct{};
     for (int i = 0; i < 2; ++i) {
@@ -524,7 +772,7 @@ TEST_F(GroupServiceTest, RepeatedDirectCallsWithZeroDescriptorFieldsKeepSeparate
 }
 
 TEST_F(GroupServiceTest, UnadmittedDirectCallCannotAbortTheActiveGroup) {
-    wse::GroupService service(directory, {0}, 2, 0);
+    wse::GroupService service(directory, {0}, 2, 0, 4);
     Image first(1), conflict(2);
     NativeRunDescriptor direct{};
     auto run = service.prepare(first.descriptor, direct, nullptr);
@@ -534,7 +782,7 @@ TEST_F(GroupServiceTest, UnadmittedDirectCallCannotAbortTheActiveGroup) {
 }
 
 TEST_F(GroupServiceTest, LocalGroupDoesNotRequireAGroupedWorkerSubmission) {
-    wse::GroupService service(directory, {0, 1}, 1, 0);
+    wse::GroupService service(directory, {0, 1}, 1, 0, 4);
     Image image(1);
     NativeRunDescriptor native{};
     native.run_id = 1;

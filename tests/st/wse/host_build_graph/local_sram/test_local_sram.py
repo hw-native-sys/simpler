@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import _bound_host_logs
@@ -199,5 +199,47 @@ def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platf
         assert tensors[1].tolist() == [999, 101, 999]
         for window in windows:
             release_view(worker, window)
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_direct_l2_rejects_fixed_window_allocation_aliases(tmp_path, st_platform, st_device_ids, reverse):
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    signature = [D.INOUT, D.INOUT]
+    compiled = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "alias_outputs_orch.cpp",
+        signature,
+        [("alias_outputs.cpp", signature)],
+    )
+    entry = worker.register(compiled)
+    try:
+        worker.init()
+        memory = worker.device_memory()
+        allocation = memory.alloc_local([2], shape=(128,), dtype=DataType.UINT32)
+        raw = memory.get_base_addr(coreid=2)
+        assert allocation[0].base == raw.base
+        endpoints = [allocation[0], raw]
+        if reverse:
+            endpoints.reverse()
+        arguments = TaskArgs()
+        for address in endpoints:
+            arguments.add_tensor(address.tensor(shapes=(128,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        config = CallConfig()
+        config.enable_chip_swimlane = 1
+        config.output_prefix = str(tmp_path / "rejected")
+        with pytest.raises(ValueError, match="overlapping bytes"):
+            worker.run(entry, arguments, config)
+        assert not list(tmp_path.rglob("wse_events.jsonl"))
+        valid = TaskArgs()
+        for address in (raw, raw + 4096):
+            valid.add_tensor(address.tensor(shapes=(128,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        worker.run(entry, valid)
+        observed = bytearray(512)
+        worker.copy_from(observed, raw)
+        assert observed == (17).to_bytes(4, "little") * 128
+        memory.free_local(allocation)
     finally:
         worker.close()

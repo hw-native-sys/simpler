@@ -55,7 +55,7 @@ def _read_binding(worker, name, binding):
     return np.stack(values)
 
 
-def _planned_transfer(plan):
+def _planned_transfer(plan, records):
     """Count plan edges. Byte totals are the declared payloads, not captured traffic."""
     copies = nbytes = consumed = 0
     for group in plan.publications:
@@ -63,9 +63,16 @@ def _planned_transfer(plan):
             for source, _snapshot, _core in batch:
                 copies += 1
                 nbytes += int(np.prod(source.shapes))
+    # Every split/combined target in this aligned domain reads the producer's SRAM.
+    producer = records.tensor()
     for group in plan.consumptions:
         for batch in group.values():
-            consumed += len(batch)
+            for source, _destination, _core in batch:
+                assert source.buffer.identity == producer.buffer.identity
+                row, offset = divmod(source.byte_offset - producer.byte_offset, 68)
+                assert 0 <= row < records.nbytes // 68
+                assert (offset, tuple(source.shapes)) in ((0, (64,)), (64, (4,)))
+                consumed += 1
     return copies, nbytes, consumed
 
 
@@ -169,7 +176,7 @@ def run_case(
                     for owner, record in zip(replicas, key.traffic["split_k"], strict=True)
                     if record["device"] != producer
                 ]
-                copies, nbytes, consumptions = _planned_transfer(key.writeback)
+                copies, nbytes, consumptions = _planned_transfer(key.writeback, key.outputs["records"])
                 observations.append(
                     dict(
                         batch=run["batch"],

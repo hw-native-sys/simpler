@@ -25,6 +25,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ..host_binding import CORE_CAPACITY, core_words, pack_cores
 from ..peer_binding import prepare_peers as bind_peers
+from ..tensor_transfer import reject_source_destination_overlaps
 
 
 def upload(worker, address, payload):
@@ -87,6 +88,7 @@ class Plan:
     next_global_offset: int
     group_base: int
     local_barriers: bool
+    bindings: tuple = field(kw_only=True)
     kernel_id: int = field(default=120, kw_only=True)
 
     @property
@@ -134,6 +136,9 @@ class Plan:
         return tuple(complete)
 
     def launch(self, orch, handles, config, *, dependencies=()):
+        # Indirect sources are absent from the gather's explicit Tensor arguments.
+        for binding in self.bindings:
+            binding.bind(orch)
         published = self._launch(orch, handles, self.publications, config, 0, dependencies)
         return (
             self._launch(orch, handles, self.gathers, config, 1, (*dependencies, *published))
@@ -225,10 +230,31 @@ def prepare_publication(
         consumer_devices_by_source=readers,
     )
     operations, cursor = _publications(worker, sources, peers, memories, peers.next_global_offset)
-    return peers, Plan(_group(operations), (), cursor, 0, False)
+    return peers, Plan(_group(operations), (), cursor, 0, False, bindings=(peers,))
 
 
-def _validate_receiver(group, sources, rank, reference, destination, data, memories, device_ids):
+def _row_reads(group, sources, rank, destination, data):
+    if len(data) != len(sources) + 1 or data[0] != 0 or any(a > b for a, b in zip(data, data[1:])):
+        raise ValueError("row prefix must be ordered with one boundary per logical member")
+    receives = (
+        (not group.get("limit", 0) or rank < group["limit"])
+        if group.get("destination_rank", -1) < 0
+        else rank == group["destination_rank"]
+    )
+    if not receives:
+        return
+    rows = group.get("rows", 0)
+    if rows < 0 or rows * data[-1] > destination.nbytes:
+        raise ValueError("row gather output exceeds its actual bound destination")
+    for index, source in enumerate(sources):
+        size = rows * (data[index + 1] - data[index])
+        if size > source.nbytes:
+            raise ValueError("row gather exceeds its actual source")
+        if size:
+            yield index, 0, size
+
+
+def _receiver_reads(group, sources, rank, reference, destination, data, memories, device_ids):
     if not 0 <= rank < len(sources) or (reference.child, reference.core, reference.device_id) != (
         destination.child,
         destination.core,
@@ -243,15 +269,7 @@ def _validate_receiver(group, sources, rank, reference, destination, data, memor
         if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
             raise ValueError("receiver view exceeds its actual application SRAM")
     if group["kind"] == "rows":
-        if len(data) != len(sources) + 1 or data[0] != 0 or any(a > b for a, b in zip(data, data[1:])):
-            raise ValueError("row prefix must be ordered with one boundary per logical member")
-        receives = (
-            (not group.get("limit", 0) or rank < group["limit"])
-            if group.get("destination_rank", -1) < 0
-            else rank == group["destination_rank"]
-        )
-        if receives and group.get("rows", 0) * data[-1] > destination.nbytes:
-            raise ValueError("row gather output exceeds its actual bound destination")
+        yield from _row_reads(group, sources, rank, destination, data)
     elif group["kind"] == "segments":
         for source, start, to, count in data:
             if (
@@ -262,8 +280,34 @@ def _validate_receiver(group, sources, rank, reference, destination, data, memor
                 or to + count > destination.nbytes
             ):
                 raise ValueError("segment exceeds its actual source or destination endpoint")
+            yield source, start, count
     else:
         raise ValueError("native exchange kind must name a source row or segment gather")
+
+
+def _checked_groups(groups, memories, device_ids):
+    """Check all receivers together before any group's tables are uploaded."""
+    checked, reads, writes = [], [], []
+    for group in groups:
+        sources = tuple(group["sources"])
+        receivers = tuple(group["receivers"])
+        if not sources or not receivers:
+            raise ValueError("native exchange requires ordered sources and receiver bindings")
+        source_consumers = [set() for _ in sources]
+        for rank, reference, destination, data in receivers:
+            spans = _receiver_reads(group, sources, rank, reference, destination, data, memories, device_ids)
+            total = 0
+            for source, start, count in spans:
+                source_consumers[source].add(destination.device_id)
+                reads.append((sources[source], start, count))
+                total += count
+            if group["kind"] == "segments":
+                writes.extend((destination, to, count) for _, _, to, count in data)
+            elif total:
+                writes.append((destination, 0, total))
+        checked.append((group, sources, receivers, source_consumers))
+    reject_source_destination_overlaps(reads, writes)
+    return checked
 
 
 def prepare(
@@ -290,19 +334,8 @@ def prepare(
     publications = []
     gathers = []
     cursor = global_offset
-    for group in groups:
-        sources = tuple(group["sources"])
-        receivers = tuple(group["receivers"])
-        if not sources or not receivers:
-            raise ValueError("native exchange requires ordered sources and receiver bindings")
-        source_consumers = [set() for _ in sources]
-        for rank, reference, destination, data in receivers:
-            _validate_receiver(group, sources, rank, reference, destination, data, memories, device_ids)
-            used = range(len(sources)) if group["kind"] == "rows" else {span[0] for span in data}
-            for source in used:
-                if group["kind"] == "rows" and data[source + 1] == data[source]:
-                    continue
-                source_consumers[source].add(destination.device_id)
+    bindings = []
+    for group, sources, receivers, source_consumers in _checked_groups(groups, memories, device_ids):
         peers = bind_peers(
             worker,
             sources,
@@ -312,6 +345,7 @@ def prepare(
             device_ids=device_ids,
             consumer_devices_by_source=source_consumers,
         )
+        bindings.append(peers)
         cursor = peers.next_global_offset
         phase, cursor = _publications(worker, sources, peers, memories, cursor)
         publications.extend(phase)
@@ -357,15 +391,19 @@ def prepare(
         cursor,
         group_base,
         local_barriers,
+        bindings=tuple(bindings),
         kernel_id=kernel_id,
     )
 
 
 @dataclass
 class RegionPlan(Plan):
-    region_binding: object
     members: int
     receivers: tuple
+
+    @property
+    def region_binding(self):
+        return self.bindings[0]
 
 
 def prepare_regions(  # noqa: PLR0912,PLR0913
@@ -399,6 +437,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     if len(receivers) != members or {rank for rank, _, _, _ in receivers} != set(range(members)):
         raise ValueError("region gather must retain every original logical member, including empty owners")
     canonical = []
+    source_aliases = []
     for region in regions:
         for old in canonical:
             if old.member != region.member:
@@ -421,6 +460,9 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
                     region.endpoint.core,
                     region.endpoint.device_id,
                 ):
+                    # A window and an allocation can share a table row but have independent lifetimes.
+                    if old.endpoint.address.identity != region.endpoint.address.identity:
+                        source_aliases.append(region.endpoint)
                     break
                 if (
                     old.endpoint.child,
@@ -439,6 +481,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
             continue
     regions = tuple(canonical)
     readers = [set() for _ in regions]
+    reads, writes = [], []
     locations = []
     for rank, reference, destination, data in receivers:
         if (reference.child, reference.core, reference.device_id) != (
@@ -477,6 +520,10 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
                 raise ValueError("segment must resolve to an actual bounded source region")
             selected = min(matches, key=lambda index: regions[index].endpoint.nbytes)
             readers[selected].add(destination.device_id)
+            region = regions[selected]
+            reads.append((region.endpoint, start - region.offset, count))
+            writes.append((destination, to, count))
+    reject_source_destination_overlaps(reads, writes)
     if local_barriers and len(set(locations)) != len(locations):
         raise ValueError("logical members cannot share a physical barrier participant")
     binding = peer_binding.prepare_regions(
@@ -485,6 +532,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         memories,
         members=members,
         consumer_devices_by_region=readers,
+        source_aliases=source_aliases,
         device_ids=devices,
         global_offset=global_offset,
     )
@@ -539,9 +587,9 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         cursor,
         group_base,
         local_barriers,
-        binding,
         members,
         receivers,
+        bindings=(binding,),
         kernel_id=kernel_id,
     )
 

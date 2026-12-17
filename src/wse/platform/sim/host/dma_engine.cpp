@@ -29,11 +29,23 @@ bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_byt
 }
 }  // namespace
 
-DmaEngine::DmaEngine(uint32_t core, const std::vector<MemoryWindow> &windows, MemoryWindow home_gm) :
+DmaEngine::DmaEngine(
+    uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width
+) :
     core_(core),
     windows_(windows),
+    cores_(
+        std::count_if(
+            windows.begin(), windows.end(),
+            [&](const auto &source) {
+                return source.device_id == windows.front().device_id;
+            }
+        )
+    ),
+    domain_width_(domain_width),
     home_gm_(home_gm) {
-    if (core >= windows_.size()) throw std::invalid_argument("WSE DMA Core has no application SRAM");
+    if (!domain_width_) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
+    if (core >= cores_) throw std::invalid_argument("WSE DMA Core has no application SRAM");
     worker_ = std::thread(&DmaEngine::run, this);
 }
 
@@ -96,17 +108,20 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     std::lock_guard lock(mutex_);
     if (!accepting_ || pe >= PE_PER_CORE) throw std::logic_error("WSE DMA port is unavailable");
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
-    if (!fits(windows_[core_], t.dst, t.rows, t.row_bytes, t.dst_stride_bytes))
+    if (!fits({windows_[core_].base, windows_[core_].bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes))
         throw std::out_of_range("WSE DMA destination exceeds local application SRAM");
     const auto fits_source = [&](MemoryWindow window) {
         return fits(window, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
     };
-    int32_t src_core = GLOBAL_MEMORY;
+    int32_t src_window = GLOBAL_MEMORY;
     if (!fits_source(home_gm_)) {
-        const auto source = std::find_if(windows_.begin(), windows_.end(), fits_source);
+        const auto source = std::find_if(windows_.begin(), windows_.end(), [&](const auto &source) {
+            return source.device_id / domain_width_ == windows_.front().device_id / domain_width_ &&
+                   fits_source({source.base, source.bytes});
+        });
         if (source == windows_.end() || source == windows_.begin() + core_)
             throw std::out_of_range("WSE DMA source must fit in home GM or one remote Core's application SRAM");
-        src_core = static_cast<int32_t>(source - windows_.begin());
+        src_window = static_cast<int32_t>(source - windows_.begin());
     }
     if (t.notify_address &&
         (t.notify_address % alignof(uint32_t) || !fits(sync_, t.notify_address, 1, sizeof(uint32_t), 0)))
@@ -119,7 +134,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (slot == end) throw std::runtime_error("WSE DMA PE has no free submission slots");
     if (last_id_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("WSE DMA event ID exhausted");
     const DmaEvent event{slot, ++last_id_, reinterpret_cast<uintptr_t>(this)};
-    slots_[slot] = {t, event.id, 0, 0, src_core};
+    slots_[slot] = {t, event.id, 0, 0, src_window};
     __atomic_store_n(words_ + slot, DmaCompletionWord{}, __ATOMIC_RELAXED);
     if (observer_) observer_(record(DmaPhase::Submit, slot));
     ++pending_;
@@ -155,10 +170,14 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
         phase,
         core_,
         slot / DmaSlotsPerPe,
-        d.src_core,
+        d.src_window == GLOBAL_MEMORY ? GLOBAL_MEMORY : static_cast<int32_t>(windows_[d.src_window].owner % cores_),
+        d.src_window == GLOBAL_MEMORY ? windows_.front().device_id : windows_[d.src_window].device_id,
         {slot, d.id, reinterpret_cast<uintptr_t>(this)},
         d.transfer,
-        d.transfer.src - (d.src_core == GLOBAL_MEMORY ? home_gm_ : windows_[d.src_core]).base,
+        d.transfer.src - (d.src_window == GLOBAL_MEMORY ?
+                              home_gm_ :
+                              MemoryWindow{windows_[d.src_window].base, windows_[d.src_window].bytes})
+                             .base,
         d.transfer.dst - windows_[core_].base,
         static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec
     };

@@ -59,7 +59,7 @@ struct Group {
         if (endpoints) {
             const auto &source = endpoints[member];
             if (relative > source.extent || bytes > source.extent - relative) __builtin_trap();
-            const auto base = source.device_id == device_id ? source.sram : source.published;
+            const auto base = source.sram_visible ? source.sram : source.published;
             if (!base || relative > UINT64_MAX - base) __builtin_trap();
             return base + relative;
         }
@@ -137,7 +137,7 @@ inline void publish_rows_for_receivers(
     for (uint64_t row = 0; row < rows; ++row)
         for (unsigned chunk = 0; chunk < owners_per_row; ++chunk) {
             const auto owner = (first_owner + row * owners_per_row + chunk) % group.members;
-            if (group.endpoints[owner].device_id == group.device_id) continue;
+            if (group.endpoints[owner].sram_visible) continue;
             if (!group.endpoints[group.rank()].published) __builtin_trap();
             group.publish(source + row * stride_bytes + pe * (row_bytes / 4) + chunk * chunk_bytes, chunk_bytes);
         }
@@ -149,7 +149,7 @@ inline void publish_rows_for_receivers(
 namespace peer_regions {
 struct Region {
     uint64_t source, published, extent, offset;
-    uint32_t member, device, core, reserved;
+    uint32_t member, device, core, sram_visible;
 };
 static_assert(sizeof(Region) == 48 && offsetof(Region, member) == 32);
 static_assert(std::is_trivially_copyable_v<Region> && std::is_standard_layout_v<Region>);
@@ -184,7 +184,7 @@ struct Group {
     }
     uint64_t segment_source(unsigned member, uint64_t offset, uint64_t bytes) const {
         const auto &region = regions[find(member, offset, bytes)];
-        const auto base = region.device == device ? region.source : region.published;
+        const auto base = region.sram_visible ? region.source : region.published;
         if (!base || offset - region.offset > UINT64_MAX - base) __builtin_trap();
         return base + offset - region.offset;
     }

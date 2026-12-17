@@ -34,7 +34,7 @@ struct DmaEvent {
 struct DmaDescriptor {
     DmaTransfer transfer;
     uint64_t id, row, byte_in_row;
-    int32_t src_core;  // GLOBAL_MEMORY for the submitting Device's home GM window.
+    int32_t src_window;  // GLOBAL_MEMORY or an index in the admitted application SRAM source table.
 };
 using DmaCompletionWord = uint64_t;
 

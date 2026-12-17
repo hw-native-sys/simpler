@@ -159,6 +159,15 @@ Return a pooled domain only after the whole parent run completes, never on
 submit return or one rank's local completion. Failure without confirmed device
 termination must not return the domain to the pool. Pool exhaustion applies
 backpressure; it does not justify aliasing an unfinished run's windows.
+
+For L3 WSE, [existing GM grants](../src/wse/docs/sram.md#worker-usage) use the same
+handle and release lifecycle with `bindings=...` instead of `window_size`/`buffers`.
+They expose read-only `member(rank).buffers[name]` views of exact existing pages,
+not new symmetric windows or communication workspaces. Creation and reuse precede
+the first task. They preserve source values and original dependency identity;
+revocation waits for in-flight readers. Ordinary allocations on other platforms
+retain their existing contract.
+
 Only the creating Worker owns release. Lookup, creation, publication and release share
 the callback serializer; concurrent matching requests share one transaction and conflicts fail.
 `Worker.close()` attempts to free remaining owned domains after its existing lease/fence drain.

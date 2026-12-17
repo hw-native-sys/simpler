@@ -20,11 +20,12 @@ from . import memory_capture, memory_events
 
 
 def _target(row):
+    prefix = f"Device {row['source_device_id']} / " if "source_device_id" in row else ""
     if row["memory"] == "local":
-        return f"Core {row['core_id']}"
+        return prefix + f"Core {row['core_id']}"
     if row["memory"] == "global":
         return f"GM {row['gm_domain_id']}" if "gm_domain_id" in row else "GM"
-    return "Sync SRAM"
+    return prefix + "Sync SRAM"
 
 
 class _Activity:
@@ -67,7 +68,7 @@ class _Activity:
 
     def sync(self, row):
         lane = row["issuer_core_id"], row["pe_id"]
-        self._update(self.lanes[lane]["groups"], ("sync", row["op"], "Sync SRAM", row["order"]), row, row["bytes"])
+        self._update(self.lanes[lane]["groups"], ("sync", row["op"], _target(row), row["order"]), row, row["bytes"])
 
     @staticmethod
     def _update(groups, key, row, measured):
@@ -325,11 +326,9 @@ def _annotation_groups(directory, summary, annotations):
 
 def _annotate_bounds(group, indexes):
     target = group["target"]
-    window = (
-        target.replace("Core ", "core-")
-        if target.startswith("Core ")
-        else {"Sync SRAM": "sync", "GM": "global"}.get(target, target)
-    )
+    window = target.replace("Core ", "core-").replace("Sync SRAM", "sync")
+    if window == "GM":
+        window = "global"
     if window not in indexes:
         return None
     matches, missing = indexes[window].annotate([(group["low"], group["high"])])

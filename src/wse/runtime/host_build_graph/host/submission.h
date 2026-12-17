@@ -32,10 +32,15 @@ struct WseLaunchRecords {
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
 };
 struct WseLaunchState {
-    explicit WseLaunchState(const std::vector<wse::GlobalMemoryWindow> &windows, uint32_t device) :
+    explicit WseLaunchState(
+        const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
+        uint32_t device
+    ) :
         global_windows(windows),
+        sync_windows(sync),
         device_id(device) {}
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
+    const std::vector<wse::KernelSyncWindow> &sync_windows;
     uint32_t device_id;
     std::mutex launches_mutex;
     WseLaunchRecords launches;

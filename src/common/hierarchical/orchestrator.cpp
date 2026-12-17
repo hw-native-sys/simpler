@@ -2027,6 +2027,9 @@ void Orchestrator::infer_deps(
         }
     };
 
+    std::vector<std::pair<TensorKey, TensorFootprint>> pending_outputs;
+    pending_outputs.reserve(tensor_count_hint);
+
     // Tag-driven dependency inference — mirrors L2
     // (src/a2a3/runtime/tensormap_and_ringbuffer/runtime/orchestrator.cpp
     //  steps B and 4):
@@ -2050,10 +2053,22 @@ void Orchestrator::infer_deps(
             // blocks whose bounding boxes interleave — independent.
             TensorFootprint view{};
             bool has_key = false;
+            if (const auto *storage = a.storage_reference(static_cast<size_t>(i))) {
+                CanonicalIdentityHash idh;
+                const auto identity = static_cast<uint64_t>(idh(storage->identity));
+                key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
+                          TensorKey::local_child(identity, storage->source_worker_id) :
+                          TensorKey::local_host(identity);
+                view = tensor_footprint(r);
+                view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
+                view.backing_nbytes = storage->nbytes;
+                has_key = true;
+            }
             if (!remote_sidecars.empty()) {
                 const auto &sidecar = remote_sidecars[g];
                 if (static_cast<size_t>(i) < sidecar.tensors.size() &&
                     sidecar.tensors[static_cast<size_t>(i)].present) {
+                    if (has_key) throw std::invalid_argument("operand has both local and remote storage origins");
                     const RemoteTensorDesc &desc = sidecar.tensors[static_cast<size_t>(i)].desc;
                     TensorAddressKind kind = desc.address_space == RemoteAddressSpace::HOST_INLINE ?
                                                  TensorAddressKind::HOST_INLINE :
@@ -2092,16 +2107,12 @@ void Orchestrator::infer_deps(
             }
             case TensorArgType::INOUT: {
                 take_producers(key, view);
-                output_keys.push_back(key);
-                if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
-                tensormap_->insert(run_id, key, view, slot);
+                pending_outputs.emplace_back(key, view);
                 break;
             }
             case TensorArgType::OUTPUT:
             case TensorArgType::OUTPUT_EXISTING: {
-                output_keys.push_back(key);
-                if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
-                tensormap_->insert(run_id, key, view, slot);
+                pending_outputs.emplace_back(key, view);
                 break;
             }
             case TensorArgType::NO_DEP:
@@ -2109,6 +2120,13 @@ void Orchestrator::infer_deps(
                 break;
             }
         }
+    }
+    // Every member reads the pre-submission producer map. Publishing an early
+    // member's overwrite must not hide a predecessor needed by a later member.
+    for (const auto &[key, view] : pending_outputs) {
+        output_keys.push_back(key);
+        if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
+        tensormap_->insert(run_id, key, view, slot);
     }
 }
 

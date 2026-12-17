@@ -1267,6 +1267,7 @@ class CommDomainHandle:
         "requested_window_size",
         "memory_source",
         "_host_mappings",
+        "_backend_release",
         "_fabric_windows",
         "_ccu_register_fn",
         "_ccu_registrations",
@@ -1305,6 +1306,7 @@ class CommDomainHandle:
         self.name = name
         self.memory_source = memory_source
         self._host_mappings = []
+        self._backend_release = None
         self._fabric_windows: tuple[tuple[bytes, int, int], ...] = ()
         self._ccu_register_fn = None
         self._ccu_registrations = {}
@@ -2436,9 +2438,9 @@ class ChipWorker:
         """Whether this runtime exposes platform-owned device address windows."""
         return self._impl.has_fixed_memory_windows
 
-    def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
+    def get_fixed_memory_window(self, core_id: int, device_id: int = -1) -> tuple[int, int]:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
-        return self._impl.get_fixed_memory_window(core_id)
+        return self._impl.get_fixed_memory_window(core_id, device_id)
 
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""

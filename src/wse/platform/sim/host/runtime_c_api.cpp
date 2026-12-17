@@ -49,6 +49,58 @@ int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64
     }
 }
 
+int get_domain_memory_window_ctx(
+    DeviceContextHandle ctx, int32_t device_id, int32_t core_id, uint64_t *base, uint64_t *bytes
+) {
+    if (!base || !bytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *base = *bytes = 0;
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto *runner = static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        if (!runner->program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const auto window = runner->fixed_memory_window(core_id, device_id);
+        if (!window.bytes) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        *base = window.base;
+        *bytes = window.bytes;
+        return 0;
+    } catch (const std::invalid_argument &) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int import_gm_range_ctx(
+    DeviceContextHandle ctx, uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes, uint64_t *base
+) {
+    if (!ctx || !base) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *base = 0;
+    auto &runner = *static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard lock(runner.callable_registration_mutex());
+        if (!runner.program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        *base = runner.import_gm_range(token, source_device, offset, bytes).base;
+        return 0;
+    } catch (const std::invalid_argument &) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+int release_gm_range_ctx(DeviceContextHandle ctx, uint64_t token) {
+    if (!ctx || !token) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &runner = *static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard lock(runner.callable_registration_mutex());
+        if (!runner.program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner.release_gm_range(token);
+        return 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 DeviceContextHandle create_device_context(void) {
     try {
         return static_cast<DeviceContextHandle>(new DeviceRunner());

@@ -50,8 +50,9 @@ def reset_replay_buffers(worker, binding):
             for endpoint in binding.output_endpoints[name].values():
                 worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
         for rank, endpoint in kv_sums.items():
-            slot = binding.peers.publications[rank][endpoint.child]
-            worker.copy_to(slot, host)
+            slots = binding.peers.publications[rank]
+            if slots is not None:
+                worker.copy_to(slots[endpoint.child], host)
     finally:
         worker.release_buffer(host)
 

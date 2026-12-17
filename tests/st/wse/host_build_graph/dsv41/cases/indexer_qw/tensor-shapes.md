@@ -27,9 +27,9 @@ copies only missing rows from the first producer of the token.
 The BF16 hidden state `[8,5120]` and weights `[32,5120]` supply 80
 ordered K64 shards. The weight owner at rank 37 publishes scaled BF16
 `[8,32]`. Each scan recipient gathers 64 bytes for its token, with 16
-bytes per PE. Local reads use SRAM. The source publishes the 512-byte
-matrix once to shared GM for foreign reads. The default delivery reads
-1920 bytes locally and 5760 bytes from GM. No Q row moves in this step.
+bytes per PE. The default delivery reads the 512-byte matrix directly
+from source SRAM, with 1920 bytes read by same-Device consumers and
+5760 bytes by same-domain peer Devices. No Q row moves in this step.
 
 ## Observations
 

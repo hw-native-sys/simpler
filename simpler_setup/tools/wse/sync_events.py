@@ -34,14 +34,67 @@ def _coverage(ranges, start, end):
     return cursor >= end
 
 
-def _app_capacity(capture):
+def _app_capacity(capture, source_device=None):
     for w in capture["windows"]:
-        if w["memory"] == "sync":
+        if w["memory"] == "sync" and w.get("source_device_id") == source_device:
             capacity = w.get("app_bytes")
             if type(capacity) is not int or not 0 <= capacity <= w["bytes"]:
                 raise ValueError("invalid application synchronization SRAM extent")
             return capacity
     return 0
+
+
+def _competing_publication(capture, store, load):
+    """Check the original capture before Device and dispatch filtering."""
+    words = capture.get("sync_write_words", {})
+    offset, width = store["offset"], store["bytes"]
+    for word in range(offset & ~3, offset + width, 4):
+        for row in words.get(word, ()):
+            if row is store or row["monotonic_ns"] > load["end_ns"] or not _overlaps(row, offset, width):
+                continue
+            if (row["offset"], row["bytes"]) != (offset, width) or row.get("written") in (None, store["written"]):
+                return True
+    return False
+
+
+def _data_window(stream, row):
+    if row["memory"] == "global":
+        return "global", row.get("gm_domain_id", stream["gm_domain_id"])
+    return "local", row.get("source_device_id", stream["device_id"]), row["core_id"]
+
+
+def protocol_writes(streams):
+    """Index physical data windows once, keeping each writing Device distinct."""
+    writes = defaultdict(lambda: defaultdict(list))
+    for stream in streams:
+        for row in stream["accesses"]:
+            if row["op"] == "write":
+                writes[_data_window(stream, row)][stream["device_id"]].append(row)
+    return writes
+
+
+def _peer_overwrite(capture, data, first, last):
+    writes = capture.get("protocol_writes")
+    if not writes:
+        return False
+    start, size = data["offset"], data["bytes"]
+    for device, rows in writes.get(_data_window(capture, data), {}).items():
+        if device == capture["device_id"]:
+            continue
+        for row in rows:
+            stamp = row["monotonic_ns"]
+            # The process-wide DMA trace only records completion. Its start can precede the last read.
+            if row.get("end_ns", stamp) < first or (stamp > last and row["actor"] != "dma"):
+                continue
+            if "operands" in row:
+                if any(first <= op["monotonic_ns"] <= last and _overlaps(op, start, size) for op in row["operands"]):
+                    return True
+            elif "ranges" in row:
+                if any(lo < start + size and start < lo + length for lo, length in row["ranges"]):
+                    return True
+            elif _overlaps(row, start, size):
+                return True
+    return False
 
 
 def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_notifications):  # noqa: PLR0912
@@ -68,7 +121,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
     data_capacity = next((w["bytes"] for w in capture["windows"] if window_key(w) == key), 0)
     if key == "sync" or not 0 <= start < end <= data_capacity:
         raise ValueError(f"invalid protected data interval: {data!r}")
-    touching = [(i, r) for i, r in enumerate(synced) if _overlaps(r, offset, width)]
+    touching = [(i, r) for i, r in enumerate(synced) if "source_device_id" not in r and _overlaps(r, offset, width)]
     exact = [(i, r) for i, r in touching if (r["offset"], r["bytes"]) == (offset, width)]
     hits = [(i, r) for i, r in exact if _identity(r) == consumer and r.get("observed") == target]
     protected = []
@@ -142,6 +195,8 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
     if len(candidates) != 1:
         return "warning", "The observed value has no unique measured publication.", None
     store_index, store = candidates[0]
+    if _competing_publication(capture, store, load):
+        return "warning", "Another write to the physical sync word may have supplied the observed value.", None
     if any(
         i != store_index and ("written" not in r or (r["offset"], r["bytes"]) != (offset, width))
         for i, r in writes_before
@@ -161,6 +216,8 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
     if not _coverage(before, start, end):
         return "error", "Release precedes a full producer write of the protected range.", None
     first_write = min(r["stamp"] for r, _ in writes)
+    if _peer_overwrite(capture, data, origin + first_write, origin + last_read_end):
+        return "warning", "Another Device may have overwritten the protected range before the last consumer read.", None
     if any(
         r["stamp"] <= last_read_end
         and (
@@ -202,8 +259,8 @@ def kernel_sync_evidence(
     capture, annotations, accesses, origin, indexed, scopes, window_key, complete, dma_completions
 ):
     records = capture.get("sync_accesses", [])
-    capacity = _app_capacity(capture)
     for r in records:
+        capacity = _app_capacity(capture, r.get("source_device_id"))
         if r.get("memory") != "sync" or not 0 <= r["offset"] < r["offset"] + r["bytes"] <= capacity:
             raise ValueError("application access overlaps private calendar synchronization SRAM")
     for r in records:
@@ -241,7 +298,20 @@ def _track_map(events, level):
     }
 
 
-def _dma_notifications(events, records, origin):
+def sync_write_words(streams, device):
+    """Collect competing stores by physical target before splitting into dispatches."""
+    words = defaultdict(list)
+    for stream in streams:
+        for row in stream.get("sync_accesses", ()):
+            if row.get("source_device_id", stream["device_id"]) != device:
+                continue
+            if row["op"] != "read" and row.get("success") is not False:
+                for word in range(row["offset"] & ~3, row["offset"] + row["bytes"], 4):
+                    words[word].append(row)
+    return words
+
+
+def _dma_notifications(events, records, origin, competing_words=(), *, device_id=None):
     """Link an observed value transition only when exactly one recorded DMA could publish it."""
     writes = defaultdict(list)
     for event in events:
@@ -249,16 +319,22 @@ def _dma_notifications(events, records, origin):
         if event.get("cat") == "wse.dma" and args.get("phase") == "complete" and "notify_offset" in args:
             writes[args["notify_offset"]].append(event)
     candidates = {offset: entries[0] for offset, entries in writes.items() if len(entries) == 1}
+    for offset in competing_words:
+        candidates.pop(offset, None)
     if not candidates:
         return {}
     # The collector admits only application sync words; calendar SRAM is disjoint and
     # Host copies to sync SRAM are rejected. Any observed overlapping kernel write is ambiguous.
     for r in records:
+        if device_id is not None and r.get("source_device_id", device_id) != device_id:
+            continue
         if r["op"] != "read" and r.get("success") is not False:
             for word in range(r["offset"] & ~3, r["offset"] + r["bytes"], 4):
                 candidates.pop(word, None)
     prior, edges = set(), {}
     for i, r in enumerate(records):
+        if "source_device_id" in r:
+            continue
         done = candidates.get(r["offset"])
         if done is None or r["op"] != "read" or r["bytes"] != 4 or r["order"] != "acquire" or "observed" not in r:
             continue
@@ -271,7 +347,7 @@ def _dma_notifications(events, records, origin):
     return edges
 
 
-def append_kernel_sync(trace, joined):
+def append_kernel_sync(trace, joined, *, competing_words=(), device_id=None):
     records, checks = joined["sync_accesses"], joined["sync_protocols"]
     level = trace["metadata"]["chip_swimlane_level"]
     if not records:
@@ -288,7 +364,7 @@ def append_kernel_sync(trace, joined):
             flow = {"id": flow_id, "cat": "flow", "name": check["name"]}
             edges[src].append({**flow, "ph": "s"})
             edges[dst].append({**flow, "ph": "f", "bp": "e"})
-    dma_notifications = _dma_notifications(events, records, origin)
+    dma_notifications = _dma_notifications(events, records, origin, competing_words, device_id=device_id)
     last, displayed = {}, {}
     for index, r in enumerate(records):
         core, pe = _identity(r)
@@ -299,6 +375,7 @@ def append_kernel_sync(trace, joined):
             r["op"],
             r["order"],
             r["offset"],
+            r.get("source_device_id"),
             r["bytes"],
             r.get("observed"),
         )
@@ -322,7 +399,8 @@ def append_kernel_sync(trace, joined):
                     "ph": "X",
                     "dur": (r["end_ns"] - r["monotonic_ns"]) / 1000,
                     "cat": "wse.sync.kernel",
-                    "name": f"Sync {r['op']} · +{r['offset']:#x}",
+                    "name": (f"Device {r['source_device_id']} / " if "source_device_id" in r else "")
+                    + f"Sync {r['op']} · +{r['offset']:#x}",
                     "args": args,
                 }
             )

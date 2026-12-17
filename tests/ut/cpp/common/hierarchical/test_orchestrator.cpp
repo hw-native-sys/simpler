@@ -143,6 +143,16 @@ struct OrchestratorFixture : public ::testing::Test {
         return a;
     }
 
+    static TaskArgs device_row_args(uint64_t buffer_id, uint64_t row, uint64_t rows, TensorArgType tag) {
+        auto host = row_view_args(buffer_id, row, rows, tag);
+        auto tensor = host.tensor(0);
+        tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+        tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::VMM_WINDOW);
+        TaskArgs result;
+        result.add_tensor(tensor, tag);
+        return result;
+    }
+
     // Helper: a TaskArgs holding rows [r0, r0+rows) x cols [c0, c0+cols) of a `R`x`C` UINT8 matrix
     // keyed by `buffer_id`. Two of these can be disjoint while their bounding boxes interleave,
     // which is what makes the per-dimension stage of the overlap cascade load-bearing.
@@ -275,6 +285,70 @@ TEST_F(OrchestratorFixture, GroupDuplicateInputsKeepOneProducer) {
     EXPECT_EQ(S(consumer.task_slot).fanin_count, 1);
     ASSERT_EQ(S(consumer.task_slot).fanin_producers.size(), 1u);
     EXPECT_EQ(S(consumer.task_slot).fanin_producers[0], producer.task_slot);
+}
+
+TEST_F(OrchestratorFixture, GroupReadsPreviousProducerBeforePublishingItsOwnOutputs) {
+    auto producer = orch.submit_next_level(C(42), single_tensor_args(0xBEEF, TensorArgType::OUTPUT), cfg, 0);
+    TaskSlot ready;
+    ASSERT_TRUE(rq.try_pop(ready));
+    ASSERT_EQ(ready, producer.task_slot);
+    auto output = single_tensor_args(0xBEEF, TensorArgType::OUTPUT_EXISTING);
+    auto input = single_tensor_args(0xBEEF, TensorArgType::INPUT);
+    auto group = orch.submit_next_level_group(C(43), {output, input}, cfg, {0, 1});
+    EXPECT_EQ(S(group.task_slot).state.load(), TaskState::PENDING);
+    ASSERT_EQ(S(group.task_slot).fanin_producers.size(), 1u);
+    EXPECT_EQ(S(group.task_slot).fanin_producers[0], producer.task_slot);
+}
+
+TEST_F(OrchestratorFixture, StorageReferencesJoinAliasedDeviceViewsAcrossExecutionWorkers) {
+    auto output = device_row_args(0x101, 3, 8, TensorArgType::OUTPUT_EXISTING);
+    output.set_storage_reference(0, identity_for(0xCAFE), 0, 16, 64);
+    auto producer = orch.submit_next_level(C(42), output, cfg, 0);
+    auto input = device_row_args(0x202, 1, 4, TensorArgType::INPUT);
+    input.set_storage_reference(0, identity_for(0xCAFE), 0, 18, 64);
+    auto consumer = orch.submit_next_level(C(43), input, cfg, 3);
+    EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
+    ASSERT_EQ(S(consumer.task_slot).fanin_producers.size(), 1u);
+    EXPECT_EQ(S(consumer.task_slot).fanin_producers[0], producer.task_slot);
+    input.tensor(0).byte_offset = 2;
+    auto disjoint = orch.submit_next_level(C(43), input, cfg, 1);
+    EXPECT_EQ(S(disjoint.task_slot).state.load(), TaskState::READY);
+}
+
+TEST_F(OrchestratorFixture, DistinctSourceStorageAndUnannotatedDeviceViewsRemainIndependent) {
+    auto output = device_row_args(0x101, 0, 8, TensorArgType::OUTPUT_EXISTING);
+    output.set_storage_reference(0, identity_for(0xCAFE), 0, 0, 64);
+    orch.submit_next_level(C(42), output, cfg, 0);
+    auto input = device_row_args(0x101, 0, 8, TensorArgType::INPUT);
+    input.set_storage_reference(0, identity_for(0xCAFF), 1, 0, 64);
+    auto different = orch.submit_next_level(C(43), input, cfg, 1);
+    EXPECT_EQ(S(different.task_slot).state.load(), TaskState::READY);
+    auto legacy_output = device_row_args(0x303, 0, 8, TensorArgType::OUTPUT_EXISTING);
+    orch.submit_next_level(C(42), legacy_output, cfg, 0);
+    auto legacy_input = device_row_args(0x303, 0, 8, TensorArgType::INPUT);
+    auto legacy = orch.submit_next_level(C(43), legacy_input, cfg, 3);
+    EXPECT_EQ(S(legacy.task_slot).state.load(), TaskState::READY);
+}
+
+TEST_F(OrchestratorFixture, StorageReferenceRejectsAnOutOfRangeBacking) {
+    auto args = device_row_args(0x101, 0, 8, TensorArgType::INPUT);
+    EXPECT_THROW(args.set_storage_reference(0, identity_for(0xCAFE), 0, 60, 64), std::invalid_argument);
+    EXPECT_THROW(args.set_storage_reference(0, identity_for(0xCAFE), -1, 0, 64), std::invalid_argument);
+    EXPECT_THROW(args.set_storage_reference(1, identity_for(0xCAFE), 0, 0, 64), std::out_of_range);
+}
+
+TEST_F(OrchestratorFixture, OverlappingWritableAliasesAreRejectedBeforePublication) {
+    auto first = device_row_args(0x101, 3, 8, TensorArgType::OUTPUT_EXISTING);
+    auto second = device_row_args(0x202, 1, 4, TensorArgType::INPUT);
+    TaskArgs args;
+    args.add_tensor(first.tensor(0), TensorArgType::OUTPUT_EXISTING);
+    args.add_tensor(second.tensor(0), TensorArgType::INPUT);
+    args.set_storage_reference(0, identity_for(0xCAFE), 0, 16, 64);
+    args.set_storage_reference(1, identity_for(0xCAFE), 0, 18, 64);
+    EXPECT_THROW(orch.submit_next_level(C(42), args, cfg, 0), std::invalid_argument);
+    EXPECT_EQ(tm.size(), 0);
+    args.set_storage_reference(1, identity_for(0xCAFE), 0, 24, 64);
+    EXPECT_NO_THROW(orch.submit_next_level(C(42), args, cfg, 0));
 }
 
 TEST_F(OrchestratorFixture, SubmitAfterFailedProducerPoisonsConsumer) {

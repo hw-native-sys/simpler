@@ -400,7 +400,7 @@ struct WseRun {
             }
         }
         if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
-        ImageBuilder image(storage, region_count);
+        ImageBuilder image(storage, cores);
         const auto owners = task_owners(*d, source_plans, count, cores);
         std::vector<bool> has_successor(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -732,14 +732,15 @@ struct WseRun {
 };
 
 extern "C" WseRun *wse_create_run_with_gm_windows(
-    const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, uint32_t region_count,
-    const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
-    uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
-    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count, const wse::GroupPort *groups,
-    const wse::BarrierTracePort *trace
+    const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
+    uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
+    const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,
+    const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows, size_t global_window_count,
+    const wse::GroupPort *groups, const wse::BarrierTracePort *trace
 ) {
     try {
-        if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !regions)
+        if (!d || !cores || cores > wse::MAX_CORE_COUNT || cores > region_count || region_count > UINT32_MAX ||
+            region_count > uint64_t{cores} * devices_per_gm_domain || region_count % cores || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
@@ -751,8 +752,8 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
             sync.runtime_base != sync.base + sync.capacity - sync.reserve || sync.runtime_base % alignof(uint32_t))
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
         return new WseRun(
-            d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level, dma_ports,
-            global_windows, global_window_count, groups, trace
+            d, cores, regions, static_cast<uint32_t>(region_count), allocations, allocation_count, *binding,
+            swimlane_level, dma_ports, global_windows, global_window_count, groups, trace
         );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
