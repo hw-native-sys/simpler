@@ -39,6 +39,7 @@ from typing import Any, Callable
 from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _DeviceLeaseReplyPending
 
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
+from ._runtime_env import unpack_runtime_env
 from .buffer import (
     AccessMode,
     AddressSpace,
@@ -2094,7 +2095,9 @@ def run_session(
         # this runner's process group (see start_new_session in the daemon)
         # rather than splitting into their own — the daemon reaps the whole
         # L3->L2 subtree with one killpg on the runner.
-        inner_worker.init(_startup_deadline=startup_deadline)
+        inner_worker.init(
+            runtime_env=unpack_runtime_env(manifest.get("runtime_env")), _startup_deadline=startup_deadline
+        )
 
         listen_host = str(manifest.get("listen_host", "127.0.0.1"))
         command_port = int(manifest.get("command_port", 0) or 0)

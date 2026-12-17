@@ -136,7 +136,7 @@ simpler_init(ctx, device_id,                          // attach + binary takeove
              aicpu_binary, aicpu_size,
              aicore_binary, aicore_size,
              dispatcher_binary, dispatcher_size,
-             prewarm_config);
+             runtime_env);
 size_t size = get_runtime_size();
 size_t alignment = get_runtime_alignment();
 void *runtime = allocate_zeroed_aligned(size, alignment); // stable until finalize

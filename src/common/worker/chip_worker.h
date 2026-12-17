@@ -123,11 +123,8 @@ public:
     /// the process-owned state before use. On sim, libcpu_sim_context.so is
     /// retained in a process-wide registry because host_runtime.so resolves PTO
     /// simulator hooks from its RTLD_GLOBAL symbol scope.
-    /// On an owned context, `prewarm_config`, when non-null, builds + caches the prebuilt
-    /// runtime-arena for its ring sizing right after the device comes up (the
-    /// sizing is fork-constant, delivered by COW into init). A no-op for
-    /// runtimes without a prebuilt arena. Borrowed init reads it for admission
-    /// without prewarming those arenas.
+    /// Both owned and borrowed contexts copy `runtime_env` once. A null
+    /// pointer selects runtime defaults. Backing is admitted on demand.
     /// `enable_sdma` opts this Worker into the async-DMA (SDMA) workspace, so
     /// kernels can use get_dma_workspace. Off by default; a Worker that does not
     /// opt in creates no SDMA streams and its kernels read a zero address for
@@ -165,7 +162,7 @@ public:
 
     void init(
         const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
-        const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
+        const std::string &dispatcher_path, int device_id, const RuntimeEnv *runtime_env = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
         uint32_t slot_directory_size = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
@@ -736,10 +733,6 @@ private:
     using CommBarrierFn = int (*)(void *);
     using CommNotifyCleanupFailedFn = void (*)(void *);
     using CommDestroyFn = int (*)(void *);
-    using KernelSupportedFn = decltype(&simpler_kernel_mode_supported);
-    using KernelInitFn = decltype(&simpler_kernel_mode_init);
-    using KernelPrepareCallableFn = decltype(&simpler_kernel_mode_prepare_callable);
-    using KernelLaunchFn = decltype(&simpler_kernel_mode_launch);
 
     struct CommSession {
         void *handle = nullptr;
@@ -941,10 +934,6 @@ private:
     CommNotifyCleanupFailedFn comm_notify_cleanup_failed_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
     CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
-    KernelSupportedFn kernel_supported_fn_ = nullptr;
-    KernelInitFn kernel_init_fn_ = nullptr;
-    KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;
-    KernelLaunchFn kernel_launch_fn_ = nullptr;
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
     std::unordered_map<uint64_t, size_t> comm_session_index_;

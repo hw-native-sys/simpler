@@ -161,7 +161,7 @@ int fake_create_event(void *, void **event) noexcept {
 int fake_destroy_event(void *, void *) noexcept { return 0; }
 
 int initialize_capture_runner(Runner &runner) {
-    int rc = runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
+    int rc = runner.latch_test_kernel();
     if (rc != 0) return rc;
     KernelContextOps ops{&runner,
                          fake_current_device,
@@ -1292,11 +1292,6 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 ChipStorageTaskArgs args;
                 args.add_tensor(tensor);
                 CallConfig config{};
-                for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-                    config.runtime_env.ring_task_window[ring] = 4;
-                    config.runtime_env.ring_heap[ring] = test_heap_capacity();
-                    config.runtime_env.ring_dep_pool[ring] = 4;
-                }
                 auto actual_state = [&]() {
                     require(worker.native_runs_.size() == 1, 2);
                     return static_cast<NativeRunContext<DeviceRunnerBase> *>(
@@ -1445,11 +1440,6 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
             std::array<void *, 2> device_outputs{};
             CallConfig config{};
-            for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-                config.runtime_env.ring_task_window[ring] = 4;
-                config.runtime_env.ring_heap[ring] = test_heap_capacity();
-                config.runtime_env.ring_dep_pool[ring] = 4;
-            }
             auto submit = [&](std::vector<uint8_t> &host, uint32_t slot, uint64_t run_id, uint8_t result) {
                 ChipTensor tensor;
                 const uint32_t shape[] = {static_cast<uint32_t>(host.size())};
@@ -2597,11 +2587,6 @@ static void check_retirement_pending_program_lane(bool blocking) {
     {
         ChipRunLane lane(worker);
         CallConfig config{};
-        for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-            config.runtime_env.ring_task_window[ring] = 4;
-            config.runtime_env.ring_heap[ring] = test_heap_capacity();
-            config.runtime_env.ring_dep_pool[ring] = 4;
-        }
         std::array<std::vector<uint8_t>, 3> host{
             std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71)
         };
@@ -3017,7 +3002,7 @@ TEST_F(NativeAdmissionTest, NativeReleasableProofReadsRealSuccessfulCloseAndOuts
 
 TEST_F(NativeAdmissionTest, KernelColdCleanupFailureStopsAdmissionAndRetainsItsControlStream) {
     Runner runner;
-    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
     KernelContextOps ops{&runner,
                          fake_current_device,
                          fake_current_context,
@@ -3155,7 +3140,7 @@ TEST_F(NativeAdmissionTest, ValidDownwardAdjustmentIsAccepted) {
 TEST_F(NativeAdmissionTest, BorrowedDeviceDoesNotConfigureTheGlobalOperatorTimeout) {
     TimeoutEnvironment env({"3000000", "4000", "2000"});
     TimeoutRunner runner;
-    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
     KernelContextOps ops;
     ops.get_current_device = fake_current_device;
     ops.get_current_context = fake_current_context;
@@ -3187,7 +3172,7 @@ TEST_F(NativeAdmissionTest, OnlyAnotherEagerResultCanSupplyCalendarQuotaOnRetire
 
 TEST_F(NativeAdmissionTest, RegistrationRefusesWhileANativeRunIsOutstanding) {
     Runner runner;
-    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
     KernelContextOps ops;
     ops.context = &runner;
     ops.get_current_device = fake_current_device;
@@ -3610,7 +3595,7 @@ TEST_F(NativeAdmissionTest, CapacityRefusalAllowsTheSamePreparedIdentityToLaunch
     for (bool kernel : {false, true}) {
         SCOPED_TRACE(kernel ? "Kernel" : "Program");
         ArmedAdmissionRunner runner;
-        ASSERT_EQ(runner.execution_mode_latch().latch(kernel ? SIMPLER_MODE_KERNEL : SIMPLER_MODE_PROGRAM), 0);
+        ASSERT_EQ(kernel ? runner.latch_test_kernel() : runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
         if (kernel) {
             KernelContextOps ops;
             ops.context = &runner;
@@ -4181,8 +4166,6 @@ TEST_F(NativeAdmissionTest, MultiregionFailureKeepsEveryPublishedBackingAndRolls
 }
 
 TEST_F(NativeAdmissionTest, UnscopedArenaSetupKeepsContextRegionBackingsDistinct) {
-    // This is the unscoped entry used by simpler_init prewarm: the GM heap,
-    // shared memory and runtime image must still publish into distinct regions.
     Runner runner;
     const auto before = control().successful_allocations;
     ASSERT_EQ(runner.setup_static_arena(0, 4096, 2048, 1024), 0);
@@ -4367,7 +4350,6 @@ TEST_F(NativeAdmissionTest, NativePrepareModeReflectsDeviceArgumentAccess) {
 
 TEST_F(NativeAdmissionTest, ShippedArenaTopologiesAreServiceable) {
     Runner runner;
-    Attempt attempt(runner, 0, 1);
     const bool hbg = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
     const PipelineContract *program = get_pipeline_contract();
     ASSERT_NE(program, nullptr);
@@ -4380,7 +4362,7 @@ TEST_F(NativeAdmissionTest, ShippedArenaTopologiesAreServiceable) {
     EXPECT_EQ(heap->resource_class, hbg ? PTO_PIPELINE_POOLED_SCRATCH : PTO_PIPELINE_SCRATCH);
     EXPECT_EQ(pipeline_resource_banks_for_slot(*program, 1).image, 0u);
     PipelineContract kernel{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&attempt.config, &kernel), 0);
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&runner.runtime_env(), &kernel), 0);
     EXPECT_TRUE(is_valid_pipeline_contract(&kernel, SIMPLER_MODE_KERNEL));
     EXPECT_TRUE(has_serviceable_arena_topology(kernel));
     EXPECT_EQ(kernel.resource_count, hbg ? 4u : 6u);
@@ -6186,13 +6168,8 @@ int initialize_cold_kernel_runner(ColdKernelRunner &runner, uint32_t grant) {
     if (!runner.set_run_resource_grant(grant)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
-    CallConfig config{};
-    for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-        config.runtime_env.ring_task_window[i] = 4;
-        config.runtime_env.ring_heap[i] = test_heap_capacity();
-        config.runtime_env.ring_dep_pool[i] = 4;
-    }
-    return simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &config, 1);
+    const auto env = test_runtime_env();
+    return simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 1);
 }
 size_t uploads_to(const void *target) {
     return static_cast<size_t>(std::count_if(control().uploads.begin(), control().uploads.end(), [target](auto &copy) {
@@ -6200,6 +6177,82 @@ size_t uploads_to(const void *target) {
     }));
 }
 }  // namespace
+
+TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitRetry) {
+    ColdKernelRunner runner;
+    control().loader_start_rc = 0;
+    const uint8_t binary = 1;
+    auto env = test_runtime_env();
+    auto initialize = [&] {
+        return simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 0, nullptr, 0);
+    };
+    env.ring_task_window[0] = uint64_t{1} << 30;
+    if (std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer") {
+        env.ring_task_window[1] = uint64_t{1} << 30;
+    }
+    ASSERT_NO_THROW(env.validate());
+    const auto allocations = control().allocations;
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(control().allocations, allocations);
+    EXPECT_EQ(control().stream_create_calls, 0u);
+    EXPECT_EQ(runner.device_id(), -1);
+    EXPECT_FALSE(runner.program_initialized());
+
+    env = test_runtime_env();
+    env.ring_task_window[0] = 8;
+    ASSERT_EQ(initialize(), 0);
+    env.ring_task_window[0] = 0;
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.runtime_env().ring_task_window[0], 8u);
+    EXPECT_EQ(runner.bank_region_size(0, 0), 0u);
+    Attempt attempt(runner, 0, 94000);
+    ASSERT_EQ(attempt.prepare(), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, KernelSizingRefusalPrecedesAllocationAndAllowsInitRetry) {
+    if (std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer") GTEST_SKIP();
+    ColdKernelRunner runner;
+    ASSERT_TRUE(runner.set_run_resource_grant(2));
+    control().loader_start_rc = 0;
+    const uint8_t binary = 1;
+    auto env = test_runtime_env();
+    auto initialize = [&] {
+        return simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 1);
+    };
+
+    // Each ring is legal, but the aggregate window exceeds the runtime's index range.
+    env.ring_task_window[0] = env.ring_task_window[1] = uint64_t{1} << 30;
+    ASSERT_NO_THROW(env.validate());
+    const auto allocations = control().allocations;
+    const auto uploads = control().uploads.size();
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(control().allocations, allocations);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(runner.device_id(), -1);
+    EXPECT_EQ(runner.kernel_execution_state().phase(), KernelContextPhase::New);
+    EXPECT_EQ(runner.reservations(), 0u);
+
+    env = test_runtime_env();
+    env.ring_heap[0] = 2 * kUnit;
+    ASSERT_EQ(initialize(), 0);
+    env.ring_heap[0] = 0;
+    EXPECT_EQ(runner.runtime_env().ring_heap[0], 2 * kUnit);
+    const auto *heap = find_pipeline_resource(runner.kernel_contract(), PTO_PIPELINE_GM_HEAP);
+    ASSERT_NE(heap, nullptr);
+    EXPECT_EQ(heap->bytes_per_copy, 5 * kUnit);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    for (const bool caller_owned : {false, true}) {
+        SCOPED_TRACE(caller_owned);
+        Attempt attempt(runner, 0, 94001 + static_cast<uint64_t>(caller_owned));
+        use_caller_preparation(attempt);
+        attempt.caller_owned = caller_owned;
+        ASSERT_EQ(attempt.prepare(), 0);
+        EXPECT_EQ(runner.bank_region_size(0, 0), 5 * kUnit);
+        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        EXPECT_TRUE(attempt.empty());
+    }
+}
 
 TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstActivePrepare) {
     ColdKernelRunner runner;
@@ -6282,7 +6335,8 @@ TEST_F(NativeAdmissionTest, ProgramReservesSharedStateButNeverAnExternalDescript
     ColdKernelRunner runner;
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
-    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+    const auto env = test_runtime_env();
+    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 0, nullptr, 0), 0);
     EXPECT_EQ(runner.result_storage().args.runtime_upload_source, nullptr);
     EXPECT_EQ(control().host_allocations, 0u);
     Attempt attempt(runner, 0, 10101);
@@ -6325,7 +6379,8 @@ TEST_F(NativeAdmissionTest, ProgramEntryCountsComeFromBindingNotRegisteredSignat
         );
         control().loader_start_rc = 0;
         const uint8_t binary = 1;
-        ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+        const auto env = test_runtime_env();
+        ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 0, nullptr, 0), 0);
         Attempt attempt(runner, 0, 10102);
         if (!with_tensor) attempt.args.clear();
         const int scalars = with_tensor ? 10 : 14;
@@ -7012,13 +7067,8 @@ TEST_F(NativeAdmissionTest, KernelCapturePreparesColdSlotBeforeRecording) {
     ASSERT_TRUE(runner.set_run_resource_grant(3));
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
-    CallConfig config{};
-    for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-        config.runtime_env.ring_task_window[i] = 4;
-        config.runtime_env.ring_heap[i] = test_heap_capacity();
-        config.runtime_env.ring_dep_pool[i] = 4;
-    }
-    ASSERT_EQ(simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &config, 1), 0);
+    const auto env = test_runtime_env();
+    ASSERT_EQ(simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 1), 0);
     EXPECT_EQ(control().binary_register_calls, 1u);
     const size_t bootstrap_events = static_cast<size_t>(KernelEventKind::Count) + 5u * 2u;
     EXPECT_EQ(control().event_create_calls, bootstrap_events);
@@ -7051,13 +7101,8 @@ TEST_F(NativeAdmissionTest, FailedFixedResourceCreationKeepsHandlesThroughChecke
     control().loader_start_rc = 0;
     control().fail_event_create = static_cast<size_t>(KernelEventKind::Count) + 3u;
     const uint8_t binary = 1;
-    CallConfig config{};
-    for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-        config.runtime_env.ring_task_window[i] = 4;
-        config.runtime_env.ring_heap[i] = test_heap_capacity();
-        config.runtime_env.ring_dep_pool[i] = 4;
-    }
-    EXPECT_EQ(simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &config, 1), -4210);
+    const auto env = test_runtime_env();
+    EXPECT_EQ(simpler_kernel_mode_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 1), -4210);
     const size_t held = control().live_events;
     EXPECT_EQ(held, static_cast<size_t>(KernelEventKind::Count) + 2u);
     EXPECT_EQ(runner.kernel_execution_state().phase(), KernelContextPhase::Poisoned);
@@ -8228,7 +8273,7 @@ TEST_F(NativeAdmissionTest, KernelSuccessorReusesOnlyItsOrderedInitializedArena)
                   std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
         GTEST_SKIP() << "A3 TMR Kernel only";
     Runner runner;
-    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
     std::array<uint8_t, 64> source{}, target{};
     source.fill(19);
     cache_arena_region(runner, target.data(), source.data(), source.size());
@@ -8275,7 +8320,7 @@ TEST_F(NativeAdmissionTest, KernelSuccessorRejectsReplacedArenaGeneration) {
                   std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
         GTEST_SKIP() << "A3 TMR Kernel only";
     Runner runner;
-    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
     std::array<uint8_t, 64> source{}, target{}, replacement{};
     cache_arena_region(runner, target.data(), source.data(), source.size());
     const auto image = cached_arena_region(runner);
@@ -8598,7 +8643,7 @@ TEST_F(NativeAdmissionTest, IneligibleCachedKernelArenaReuseKeepsPublicationOrde
             continue;
         SCOPED_TRACE(slot);
         Runner runner;
-        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+        ASSERT_EQ(runner.latch_test_kernel(), 0);
         std::array<uint8_t, 64> source{}, target{};
         source.fill(19);
         cache_arena_region(runner, target.data(), source.data(), source.size());
@@ -8791,11 +8836,6 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallConfig config{};
-        for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-            config.runtime_env.ring_task_window[ring] = 4;
-            config.runtime_env.ring_heap[ring] = test_heap_capacity();
-            config.runtime_env.ring_dep_pool[ring] = 4;
-        }
 
         const size_t upload_begin = control().uploads.size();
         const ChipWorkerNativeRun run =

@@ -107,11 +107,15 @@ extern "C" __attribute__((weak)) int copy_back_run_outputs_impl(
     return -1;
 }
 
-struct CallConfig;
+struct RuntimeEnv;
 struct PipelineContract;
 
+extern "C" __attribute__((weak)) int validate_program_runtime_env_impl(const RuntimeEnv * /* runtime_env */) {
+    return -1;
+}
+
 extern "C" __attribute__((weak)) int build_kernel_pipeline_contract_impl(
-    const CallConfig * /* config */, PipelineContract * /* out */
+    const RuntimeEnv * /* runtime_env */, PipelineContract * /* out */
 ) {
     return -1;
 }

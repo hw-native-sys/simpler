@@ -272,10 +272,17 @@ def test_kernel_lifecycle_retry(arch, runtime, scenario, kernel_close_faults, re
         assert "refusing to destroy an unclosed kernel context" in combined
 
 
-# RUNTIME_ENV_FIELD_GROUPS(3) * RUNTIME_ENV_RING_COUNT(4); the size assertion
-# below is what catches a layout change rather than this constant.
-_RUNTIME_ENV_UINT64_FIELDS = 12
 _OUTPUT_PREFIX_BYTES = 1024
+
+
+class RuntimeEnv(ctypes.Structure):
+    """Ring capacities copied when the worker context is initialized."""
+
+    _fields_ = [
+        ("ring_task_window", ctypes.c_uint64 * 4),
+        ("ring_heap", ctypes.c_uint64 * 4),
+        ("ring_dep_pool", ctypes.c_uint64 * 4),
+    ]
 
 
 class CallConfig(ctypes.Structure):
@@ -291,7 +298,6 @@ class CallConfig(ctypes.Structure):
         ("enable_scope_stats", ctypes.c_int32),
         ("core_swimlane_ring_size_mib", ctypes.c_int32),
         ("calendar_pgo_mode", ctypes.c_int32),
-        ("runtime_env", ctypes.c_uint64 * _RUNTIME_ENV_UINT64_FIELDS),
         ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
     ]
 
@@ -330,7 +336,7 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.POINTER(CallConfig), ctypes.c_uint64,
+        ctypes.POINTER(RuntimeEnv), ctypes.c_uint64,
     ]  # fmt: skip
     lib.simpler_kernel_mode_init.restype = ctypes.c_int
     lib.simpler_kernel_mode_prepare_callable.argtypes = [
@@ -354,7 +360,7 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.POINTER(CallConfig), ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64,
+        ctypes.POINTER(RuntimeEnv), ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64,
     ]  # fmt: skip
     lib.simpler_init.restype = ctypes.c_int
     return lib
@@ -394,7 +400,7 @@ def test_kernel_init_rejects_malformed_arguments(arch: str, runtime: str):
     provable against the loaded component.
     """
     lib = _load(arch, "sim", runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     payload = b"\x00\x01\x02\x03"
     ctx = lib.create_device_context()
     assert ctx
@@ -403,7 +409,7 @@ def test_kernel_init_rejects_malformed_arguments(arch: str, runtime: str):
         # size — or a size without a pointer — is structurally invalid.
         assert (
             lib.simpler_kernel_mode_init(
-                ctx, 0, None, len(payload), payload, len(payload), payload, len(payload), ctypes.byref(config), 1
+                ctx, 0, None, len(payload), payload, len(payload), payload, len(payload), ctypes.byref(env), 1
             )
             == PTO_RUNTIME_ERR_INVALID_ARGUMENT
         )
@@ -419,12 +425,12 @@ def test_kernel_init_rejects_malformed_arguments(arch: str, runtime: str):
                     len(payload),
                     payload,
                     len(payload),
-                    ctypes.byref(config),
+                    ctypes.byref(env),
                     generation,
                 )  # fmt: skip
                 == PTO_RUNTIME_ERR_INVALID_ARGUMENT
             )
-        # A null config is rejected before anything else is read.
+        # A null RuntimeEnv is rejected before anything else is read.
         assert (
             lib.simpler_kernel_mode_init(
                 ctx, 0, payload, len(payload), payload, len(payload), payload, len(payload), None, 1
@@ -442,7 +448,7 @@ def _run_lifecycle_retry(arch, runtime, device, scenario):
     lib.rtSetDevice.restype = ctypes.c_int
     assert lib.rtSetDevice(device) == 0
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     ctx = lib.create_device_context()
     init_args = (
         ctx,
@@ -453,7 +459,7 @@ def _run_lifecycle_retry(arch, runtime, device, scenario):
         len(aicore),
         dispatcher,
         len(dispatcher),
-        ctypes.byref(config),
+        ctypes.byref(env),
         1,
     )
     faults = ctypes.CDLL(None)
@@ -688,14 +694,14 @@ def test_simulated_components_report_kernel_mode_unsupported(arch: str, runtime:
     """A component without kernel-mode execution still validates first, then
     reports unsupported — it never claims a mode it cannot honor."""
     lib = _load(arch, "sim", runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     payload = b"\x00"
     ctx = lib.create_device_context()
     assert ctx
     try:
         assert (
             lib.simpler_kernel_mode_init(
-                ctx, 0, payload, len(payload), payload, len(payload), payload, len(payload), ctypes.byref(config), 1
+                ctx, 0, payload, len(payload), payload, len(payload), payload, len(payload), ctypes.byref(env), 1
             )
             == PTO_RUNTIME_ERR_UNSUPPORTED
         )
@@ -746,7 +752,7 @@ def test_unclaimed_sim_close_preserves_the_callers_device(arch, runtime):
 def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
     lib = _load(arch, "onboard", runtime)
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     lib.rtSetDevice.restype = ctypes.c_int
     rc = lib.rtSetDevice(device_id)
@@ -767,7 +773,7 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
                 len(aicore),
                 dispatcher,
                 len(dispatcher),
-                ctypes.byref(config),
+                ctypes.byref(env),
                 1,
             )  # fmt: skip
             == 0
@@ -789,7 +795,7 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
                 len(aicore),
                 dispatcher,
                 len(dispatcher),
-                ctypes.byref(config),
+                ctypes.byref(env),
                 0,
                 None,
                 0,
@@ -868,10 +874,13 @@ def test_auto_registration_rejects_failed_program_init(arch):
     ctx = lib.create_device_context()
     assert ctx
     try:
-        # TMR rejects a non-power-of-two task window after device attachment.
-        config = CallConfig()
-        config.runtime_env[0] = 3
-        assert lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(config), 0, None, 0) != 0
+        # A non-power-of-two task window cannot initialize a context.
+        env = RuntimeEnv()
+        env.ring_task_window[0] = 3
+        assert (
+            lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(env), 0, None, 0)
+            == PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        )
         committed = lib.committed_device_memory_ctx(ctx)
         for _ in range(2):
             out = ctypes.c_int32(99)
@@ -1037,7 +1046,7 @@ def _run_auto_prepare(arch, runtime, device):
     ctx = lib.create_device_context()
     assert ctx
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     image = _prepared_callable_image(arch, runtime)
     out = ctypes.c_int32(999)
     entry = lib.simpler_register_callable_v2
@@ -1059,7 +1068,7 @@ def _run_auto_prepare(arch, runtime, device):
                 len(aicore),
                 dispatcher,
                 len(dispatcher),
-                ctypes.byref(config),
+                ctypes.byref(env),
                 77,
             )
             == 0
@@ -1128,7 +1137,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
     _require_assertions_enabled()
     lib = _load(arch, "onboard", runtime)
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     device_acquired = False
     needs_finalize = False
     ctx = None
@@ -1154,7 +1163,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
             len(aicore),
             dispatcher,
             len(dispatcher),
-            ctypes.byref(config),
+            ctypes.byref(env),
         )
 
         def init_program():
@@ -1357,7 +1366,7 @@ def _run_program_callable_release(arch, runtime, device):
     lib.simpler_unregister_callable.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     lib.simpler_unregister_callable.restype = ctypes.c_int
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     faults = ctypes.CDLL(None)
     faults.bind_test_log.argtypes = [ctypes.c_void_p]
     faults.bind_test_log.restype = ctypes.c_int
@@ -1378,7 +1387,7 @@ def _run_program_callable_release(arch, runtime, device):
         len(aicore),
         dispatcher,
         len(dispatcher),
-        ctypes.byref(config),
+        ctypes.byref(env),
         0,
         None,
         0,
@@ -1434,7 +1443,7 @@ def _run_loader_unload_retry(arch, runtime, device, scenario):
     lib.rtSetDevice.restype = ctypes.c_int
     assert lib.rtSetDevice(device) == 0
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     faults = ctypes.CDLL(None)
     faults.bind_test_log.argtypes = [ctypes.c_void_p]
     faults.bind_test_log.restype = ctypes.c_int
@@ -1453,7 +1462,7 @@ def _run_loader_unload_retry(arch, runtime, device, scenario):
         len(aicore),
         dispatcher,
         len(dispatcher),
-        ctypes.byref(config),
+        ctypes.byref(env),
         1,
     )
     try:
@@ -1493,7 +1502,7 @@ def _run_program_loader_unload(arch, runtime, device):
     """An ordinary unload failure retains its owner until a close retry succeeds."""
     lib = _load(arch, "onboard", runtime)
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     faults = ctypes.CDLL(None)
     faults.bind_test_log.argtypes = [ctypes.c_void_p]
     faults.bind_test_log.restype = ctypes.c_int
@@ -1511,7 +1520,7 @@ def _run_program_loader_unload(arch, runtime, device):
         len(aicore),
         dispatcher,
         len(dispatcher),
-        ctypes.byref(config),
+        ctypes.byref(env),
         0,
         None,
         0,
@@ -1546,7 +1555,7 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
     lib.simpler_execution_environment_releasable_ctx.argtypes = [ctypes.c_void_p]
     lib.simpler_execution_environment_releasable_ctx.restype = ctypes.c_int
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
-    config = CallConfig()
+    env = RuntimeEnv()
     faults = ctypes.CDLL(None)
     faults.bind_test_log.argtypes = [ctypes.c_void_p]
     faults.bind_test_log.restype = ctypes.c_int
@@ -1566,7 +1575,7 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
         len(aicore),
         dispatcher,
         len(dispatcher),
-        ctypes.byref(config),
+        ctypes.byref(env),
         0,
         None,
         0,
@@ -1878,6 +1887,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
     contexts = _CallerContexts(lib, device)
     contexts.open_alternate()
     faults.arm_acl_guard()
+    env = RuntimeEnv()
     config = CallConfig()
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     ctx = lib.create_device_context()
@@ -1895,7 +1905,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
                 len(aicore),
                 dispatcher,
                 len(dispatcher),
-                ctypes.byref(config),
+                ctypes.byref(env),
                 1,
             )
             == 0

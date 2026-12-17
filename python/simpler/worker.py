@@ -97,7 +97,6 @@ from _task_interface import (
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     HOST_STRACE_ENABLED,
     MAX_REGISTERED_CALLABLE_IDS,
-    RUNTIME_ENV_RING_COUNT,
     WorkerType,
     _CallArgumentSnapshot,
     _ChipRun,
@@ -135,6 +134,7 @@ from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, bind_parent_run
+from ._runtime_env import RuntimeEnvFields, pack_runtime_env
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
@@ -364,6 +364,7 @@ from .task_interface import (
     RemoteBufferExport,
     RemoteBufferHandle,
     RunPreparationRefused,
+    RuntimeEnv,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
@@ -433,13 +434,9 @@ _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
 # 8 int32 (enable_chip_swimlane, enable_core_swimlane,
 # enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats,
-# core_swimlane_ring_size_mib, calendar_pgo_mode) + uint64
-# ring sizing overrides (3 per-ring arrays of RUNTIME_ENV_RING_COUNT:
-# ring_task_window, ring_heap, ring_dep_pool) + 1024-byte NUL-terminated
-# output_prefix. Log config travels separately via ChipWorker.init(log_level) —
-# not on per-task wire.
-_RUNTIME_ENV_UINT64_FIELD_COUNT = 3 * RUNTIME_ENV_RING_COUNT
-_CFG_FMT = struct.Struct("=8i" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "1024s")
+# core_swimlane_ring_size_mib, calendar_pgo_mode) + 1024-byte NUL-terminated
+# output_prefix. Runtime capacities and logging are set at worker startup.
+_CFG_FMT = struct.Struct("=8i1024s")
 # The generation-safe pipeline lease follows CONFIG. Args start after the
 # lease, rounded up to 8 bytes so the first
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
@@ -692,10 +689,7 @@ def _shm_name(token: str, suffix: str):
 
 # Startup readiness bound. A child that neither reports INIT_READY/INIT_FAILED
 # nor exits within this window is treated as hung and startup is aborted.
-# Generous by default so a legitimately slow device/runtime init (large
-# runtime_env.ring_heap, cold arena build) is never falsely reaped; override per Worker
-# via the `startup_timeout_s` config kwarg. The point is to bound *hangs*, not
-# to police slow-but-progressing init.
+# Allow for slow device startup. The root Worker can set startup_timeout_s.
 _STARTUP_TIMEOUT_S = 300.0
 # Parent poll granularity while waiting for children to become ready. Cheap
 # shared-memory reads dominate; the sleep only caps waitpid/deadline syscall
@@ -4737,7 +4731,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store)
 
 
-def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, identities, log config and prewarm sizing explicitly
+def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, identities, log config and runtime capacities explicitly
     buf: memoryview,
     bins,
     device_id: int,
@@ -4750,7 +4744,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     log_level: int = 25,
     platform: str = "",
     runtime: str = "",
-    prewarm_config=None,
+    runtime_env=None,
     enable_sdma: bool = False,
     chip_rank: int | None = None,
     chip_count: int = 0,
@@ -4785,7 +4779,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             device_id,
             bins,
             log_level=log_level,
-            prewarm_config=prewarm_config,
+            runtime_env=runtime_env,
             enable_sdma=enable_sdma,
             collect_across_runs=collect_across_runs,
             automatic_admission=automatic_admission,
@@ -4924,12 +4918,8 @@ def _read_config_from_mailbox(
         scope_stats,
         core_swimlane_ring_size_mib,
         calendar_pgo_mode,
-        *ring_values,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
-    ring_task_window = list(ring_values[:RUNTIME_ENV_RING_COUNT])
-    ring_heap = list(ring_values[RUNTIME_ENV_RING_COUNT : 2 * RUNTIME_ENV_RING_COUNT])
-    ring_dep_pool = list(ring_values[2 * RUNTIME_ENV_RING_COUNT : 3 * RUNTIME_ENV_RING_COUNT])
     cfg = CallConfig()
     cfg.enable_chip_swimlane = swl
     cfg.enable_core_swimlane = bool(core_swl)
@@ -4939,9 +4929,6 @@ def _read_config_from_mailbox(
     cfg.enable_scope_stats = bool(scope_stats)
     cfg.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
     cfg.calendar_pgo_mode = calendar_pgo_mode
-    cfg.runtime_env.ring_task_window = ring_task_window
-    cfg.runtime_env.ring_heap = ring_heap
-    cfg.runtime_env.ring_dep_pool = ring_dep_pool
     # NUL-terminated C string in a 1024-byte field.
     cfg.output_prefix = prefix_bytes.split(b"\x00", 1)[0].decode("utf-8")
     # Applied before the log directory is bound, so this Worker's own records
@@ -6638,10 +6625,7 @@ class Worker:
         # parent's group and rely on the root's killpg as the hard backstop.
         self._is_startup_root: bool = True
 
-        # Optional CallConfig whose ring sizing is pre-warmed at init() so the
-        # first run() with the same sizing skips the (~800ms) cold prebuilt
-        # runtime-arena build. Set by init(prewarm_config=...); None = disabled.
-        self._prewarm_config: Any | None = None
+        self._runtime_env: RuntimeEnv | None = None
 
         # Level-2 internals
         self._chip_worker: _ChipWorker | None = None
@@ -7425,6 +7409,7 @@ class Worker:
             "device_ids": list(spec.device_ids),
             "num_sub_workers": int(spec.num_sub_workers),
             "heap_ring_size": self._config.get("remote_heap_ring_size", None),
+            "runtime_env": pack_runtime_env(self._runtime_env),
             "transport": spec.transport,
             "comm_profile": spec.comm_profile,
             "cluster_id": self._global_cluster_id,
@@ -7461,6 +7446,7 @@ class Worker:
             "device_ids": list(spec.device_ids),
             "num_sub_workers": int(spec.num_sub_workers),
             "heap_ring_size": self._config.get("remote_heap_ring_size", None),
+            "runtime_env": pack_runtime_env(self._runtime_env),
             "transport": spec.transport,
             "comm_profile": spec.comm_profile,
             "cluster_id": self._global_cluster_id,
@@ -10427,9 +10413,21 @@ class Worker:
     def _burn_buffer_identity(self) -> CanonicalIdentity:
         return self._buffer_identity_allocator.burn_identity()
 
+    def _check_mpi_runtime_env(self, runtime_env: RuntimeEnv) -> None:
+        # Independently launched MPI executors receive their settings before
+        # this controller starts. Reject any request they cannot honor.
+        assert self._mpi_direct_session is not None
+        topology = self._mpi_direct_session.topology
+        expected = RuntimeEnvFields.from_env(runtime_env)
+        defaults = RuntimeEnvFields.from_env(RuntimeEnv())
+        for spec in self._mpi_direct_worker_specs:
+            for owner in (spec, *topology.children_of(spec.rank)):
+                if owner.device_ids and (owner.runtime_env or defaults) != expected:
+                    raise ValueError(f"set runtime_env in executor_ranks for MPI rank {owner.rank} before launch")
+
     def init(  # noqa: PLR0912, PLR0915
         self,
-        prewarm_config: CallConfig | None = None,
+        runtime_env: RuntimeEnv | None = None,
         *,
         _startup_deadline: float | None = None,
         borrowed_context_generation: int | None = None,
@@ -10448,14 +10446,10 @@ class Worker:
         trigger startup.
 
         Args:
-            prewarm_config: Optional CallConfig. When given, its ring sizing
-                (``runtime_env.ring_task_window`` / ``ring_heap`` /
-                ``ring_dep_pool``) is built + cached so the first ``run`` with the
-                same sizing skips the (~800ms) cold prebuilt runtime-arena build.
-                An L2 worker prewarms here; an L3+ worker prewarms each chip child
-                during hierarchy startup, before it publishes INIT_READY. A no-op
-                for runtimes without a prebuilt arena (host_build_graph). ``None``
-                (default) disables prewarm.
+            runtime_env: Runtime capacities copied at startup for this worker
+                and its chip descendants. Storage is allocated on demand. For
+                an independently launched MPI job, set capacities in the
+                device-owning executor ranks before launch.
             borrowed_context_generation: Direct onboard L2 only. Nonzero caller-managed
                 generation for the current RTS context. The caller keeps that context alive;
                 close releases runtime resources without resetting the caller's device.
@@ -10475,8 +10469,10 @@ class Worker:
             init_options["borrowed_context_generation"] = _nonzero_uint64(
                 borrowed_context_generation, "borrowed_context_generation"
             )
-        if prewarm_config is not None:
-            prewarm_config.validate()
+        if runtime_env is not None:
+            snapshot = RuntimeEnv(runtime_env)
+            snapshot.validate()
+            runtime_env = snapshot
         if self._owned_mpi_launch is not None and self._topology_parent is not None:
             raise ValueError("an automatic MPI job must be started by its root Worker")
         # Claim the startup epoch atomically: NEW -> INITIALIZING under the
@@ -10509,8 +10505,11 @@ class Worker:
             self._validate_eligible_targets()
             if self._owned_mpi_launch is not None:
                 self._owned_mpi_launch.check_startup_capabilities()
-                self._owned_mpi_launch.set_prewarm_config(prewarm_config)
-            self._prewarm_config = prewarm_config
+                assert self._mpi_direct_session is not None
+                self._mpi_direct_session.topology = self._owned_mpi_launch.set_runtime_env(runtime_env)
+            elif runtime_env is not None and self._mpi_direct_session is not None:
+                self._check_mpi_runtime_env(runtime_env)
+            self._runtime_env = runtime_env
             self._startup_error = None
             self._init_owner_thread = threading.current_thread()
             self._cancel_token = False
@@ -10694,16 +10693,12 @@ class Worker:
             if 0 <= device_id < (1 << 31):
                 global _a5_l2_initialized  # noqa: PLW0603 -- CANN state persists across Worker lifetimes
                 _a5_l2_initialized = True
-        # The prebuilt runtime-arena is prewarmed inside cw.init for the declared
-        # config's ring sizing (built right after the device comes up), so the
-        # first run() with matching sizing skips the cold arena build. enable_sdma
-        # opts this Worker into async-DMA (SDMA) workspace provisioning at init;
-        # off by default so ordinary Workers create no SDMA streams.
+        # SDMA workspace provisioning is opt-in at initialization.
         _initialize_chip_runtime(
             self._chip_worker,
             device_id,
             binaries,
-            prewarm_config=self._prewarm_config,
+            runtime_env=self._runtime_env,
             enable_sdma=bool(self._config.get("enable_sdma", False)),
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
@@ -11077,7 +11072,7 @@ class Worker:
                             log_level=chip_log_level,
                             platform=str(self._config["platform"]),
                             runtime=str(self._config["runtime"]),
-                            prewarm_config=self._prewarm_config,
+                            runtime_env=self._runtime_env,
                             enable_sdma=bool(self._config.get("enable_sdma", False)),
                             device_group=device_group,
                             chip_rank=idx,
@@ -11098,8 +11093,7 @@ class Worker:
                 self._record_chip_pid(pid)
 
             # Cross-chip init barrier.  ChipWorker.init can have a long right tail
-            # (e.g. a 4 GiB runtime_env.ring_heap pushes per-rank device_malloc beyond the
-            # host stream sync budget); without this barrier a fast-init chip
+            # during device startup. Without this barrier a fast-init chip
             # starts its aclrtSyncStream window N seconds before a slow peer
             # reaches the same point, and any cross-rank wait inside the op (HCCL
             # notify, etc.) charges the slow peer's remaining init time against
@@ -11137,7 +11131,7 @@ class Worker:
                 _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
 
                 def _setup(inner=inner_worker):
-                    # Propagate the fork-constant prewarm sizing and the shared
+                    # Propagate the fork-constant runtime capacities and the shared
                     # startup deadline so the inner subtree comes up within the
                     # parent's remaining budget. INIT_READY is published only
                     # after BOTH the inner init (its whole subtree) and the
@@ -11147,7 +11141,7 @@ class Worker:
                     # inner subtree back down before propagating, so a fallible
                     # post-init step leaves no orphaned grandchildren / shms.
                     inner.init(
-                        prewarm_config=self._prewarm_config,
+                        runtime_env=self._runtime_env,
                         _startup_deadline=deadline,
                     )
                     try:
@@ -11250,8 +11244,7 @@ class Worker:
 
         # Every ChipCallable in the startup snapshot was already uploaded by its
         # chip child before that child published INIT_READY (see
-        # _chip_process_loop), and the runtime arena was prewarmed there too — so
-        # there is no post-scheduler control_prepare on the startup path.
+        # _chip_process_loop). No additional control_prepare is needed here.
 
     def _publish_initial_mpi_subworker_callables(self) -> None:
         if not self._mpi_subworker_specs:

@@ -56,9 +56,6 @@ extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *ap
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int concurrent_native_prepare_supported_impl(void);
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
 extern "C" int prepared_run_config_compatible_impl(
     const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
 );
@@ -533,22 +530,20 @@ TEST_F(TrbRuntimeTempBufferTest, FailedImageSnapshotCanRetryWithoutReplacingAnOl
     EXPECT_EQ(release_run_bindings_impl(&second, &api_), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, ExplicitPrewarmPublishesImmediatelyAndTheRunStillSnapshots) {
+TEST_F(TrbRuntimeTempBufferTest, EmptyRunsShareOneArenaAndStageTheirOwnImages) {
     fake_.ordered_images = true;
     fake_.cache_recording = true;
-    uint64_t window[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    uint64_t heap[CHIP_MAX_RING_DEPTH] = {1024, 1024, 1024, 1024};
-    uint64_t dep[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    ASSERT_EQ(prewarm_config_impl(&api_, window, heap, dep), 0);
-    EXPECT_EQ(fake_.copy_to_count, 1);
-    EXPECT_TRUE(fake_.metadata_batches.empty());
-    Runtime runtime;
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
-    EXPECT_EQ(fake_.cache_hit_count, 1);
-    EXPECT_EQ(fake_.copy_to_count, 1);
-    EXPECT_EQ(fake_.metadata_batches.size(), 1u);
-    EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    for (size_t pass = 0; pass < 2; ++pass) {
+        Runtime runtime;
+        ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+        EXPECT_EQ(fake_.cache_store_count, 1);
+        EXPECT_EQ(fake_.cache_hit_count, pass);
+        EXPECT_EQ(fake_.setup_static_arena_count, 1);
+        EXPECT_EQ(fake_.copy_to_count, 0);
+        EXPECT_EQ(fake_.metadata_batches.size(), pass + 1);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
 }
 
 TEST_F(TrbRuntimeTempBufferTest, SeparateBackingsKeepTheirImagesAcrossSizingAndCacheChanges) {
@@ -1201,14 +1196,14 @@ TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsReuseTheArenaWithoutWrit
 
 namespace {
 
-CallConfig small_kernel_config() {
-    CallConfig config;
+RuntimeEnv small_kernel_env() {
+    RuntimeEnv env;
     for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-        config.runtime_env.ring_task_window[i] = 4;
-        config.runtime_env.ring_heap[i] = 1024;
-        config.runtime_env.ring_dep_pool[i] = 4;
+        env.ring_task_window[i] = 4;
+        env.ring_heap[i] = 1024;
+        env.ring_dep_pool[i] = 4;
     }
-    return config;
+    return env;
 }
 
 uint64_t required_bytes(const PipelineContract &contract, PipelineResourceKind kind) {
@@ -1232,9 +1227,9 @@ void expect_same_contract(const PipelineContract &a, const PipelineContract &b) 
 
 }  // namespace
 
-TEST(KernelPipelineBuilder, DefaultAndPackedInputsPreserveProgramContract) {
+TEST(KernelPipelineBuilder, SizingPreservesInputAndProgramContract) {
     const PipelineContract program_before = *get_pipeline_contract();
-    CallConfig defaults;
+    RuntimeEnv defaults;
     PipelineContract contract{};
     ASSERT_EQ(build_kernel_pipeline_contract_impl(&defaults, &contract), 0);
     EXPECT_TRUE(is_valid_tmr_kernel_pipeline_contract(&contract));
@@ -1243,21 +1238,11 @@ TEST(KernelPipelineBuilder, DefaultAndPackedInputsPreserveProgramContract) {
     // launch actually hands over.
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_TASK_ARGS), sizeof(ChipStorageTaskArgs));
 
-    // CallConfig is packed and may start at any byte; use a genuinely unaligned input.
-    alignas(uint64_t) std::array<unsigned char, sizeof(CallConfig) + 1> packed{};
-    ASSERT_NE(
-        reinterpret_cast<uintptr_t>(packed.data() + 1 + offsetof(CallConfig, runtime_env)) % alignof(uint64_t), 0u
-    );
-    const CallConfig small = small_kernel_config();
-    std::memcpy(packed.data() + 1, &small, sizeof(small));
-    const auto before = packed;
-    PipelineContract expected{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&small, &expected), 0);
-    ASSERT_EQ(
-        build_kernel_pipeline_contract_impl(reinterpret_cast<const CallConfig *>(packed.data() + 1), &contract), 0
-    );
-    expect_same_contract(contract, expected);
-    EXPECT_EQ(packed, before);
+    auto env = small_kernel_env();
+    const auto before = env;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &contract), 0);
+    EXPECT_EQ(std::memcmp(&env, &before, sizeof(env)), 0);
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), RUNTIME_ENV_RING_COUNT * 1024u);
     expect_same_contract(*get_pipeline_contract(), program_before);
     EXPECT_TRUE(is_valid_pipeline_contract(get_pipeline_contract()));
     // Both modes share scratch in stream order. The slot grant bounds
@@ -1270,46 +1255,46 @@ TEST(KernelPipelineBuilder, InvalidSizesLeaveOutputUntouched) {
     std::memset(&output, 0x5a, sizeof(output));
     std::array<unsigned char, sizeof(output)> original{};
     std::memcpy(original.data(), &output, sizeof(output));
-    auto reject = [&](const CallConfig *config) {
-        EXPECT_EQ(build_kernel_pipeline_contract_impl(config, &output), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    auto reject = [&](const RuntimeEnv *env) {
+        EXPECT_EQ(build_kernel_pipeline_contract_impl(env, &output), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(std::memcmp(&output, original.data(), sizeof(output)), 0);
     };
     reject(nullptr);
-    auto config = small_kernel_config();
-    EXPECT_EQ(build_kernel_pipeline_contract_impl(&config, nullptr), PTO_RUNTIME_ERR_INTERNAL);
+    auto env = small_kernel_env();
+    EXPECT_EQ(build_kernel_pipeline_contract_impl(&env, nullptr), PTO_RUNTIME_ERR_INTERNAL);
     for (uint64_t bad : {uint64_t{1}, uint64_t{3}, uint64_t{6}, uint64_t{1} << 31}) {
-        config = small_kernel_config();
-        config.runtime_env.ring_task_window[0] = bad;
-        reject(&config);
+        env = small_kernel_env();
+        env.ring_task_window[0] = bad;
+        reject(&env);
     }
-    config = small_kernel_config();
-    config.runtime_env.ring_task_window[0] = uint64_t{1} << 30;
-    config.runtime_env.ring_task_window[1] = uint64_t{1} << 30;
-    reject(&config);
-    config = small_kernel_config();
-    config.runtime_env.ring_heap[0] = 1023;
-    reject(&config);
-    config.runtime_env.ring_heap[0] = std::numeric_limits<uint64_t>::max();
-    reject(&config);
+    env = small_kernel_env();
+    env.ring_task_window[0] = uint64_t{1} << 30;
+    env.ring_task_window[1] = uint64_t{1} << 30;
+    reject(&env);
+    env = small_kernel_env();
+    env.ring_heap[0] = 1023;
+    reject(&env);
+    env.ring_heap[0] = std::numeric_limits<uint64_t>::max();
+    reject(&env);
     for (uint64_t bad : {uint64_t{3}, uint64_t{INT32_MAX} + 1}) {
-        config = small_kernel_config();
-        config.runtime_env.ring_dep_pool[0] = bad;
-        reject(&config);
+        env = small_kernel_env();
+        env.ring_dep_pool[0] = bad;
+        reject(&env);
     }
     // Sum fits uint64_t but adding DeviceArena base-alignment slack would overflow.
-    config = small_kernel_config();
-    config.runtime_env.ring_heap[0] = std::numeric_limits<uint64_t>::max() - 3 * 1024;
-    reject(&config);
+    env = small_kernel_env();
+    env.ring_heap[0] = std::numeric_limits<uint64_t>::max() - 3 * 1024;
+    reject(&env);
     // Last usable byte before that alignment limit is legal; reserve must not allocate it.
-    config.runtime_env.ring_heap[0] -= 1023;
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &output), 0);
+    env.ring_heap[0] -= 1023;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &output), 0);
     EXPECT_EQ(required_bytes(output, PTO_PIPELINE_GM_HEAP), std::numeric_limits<uint64_t>::max() - 1023);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySideEffects) {
-    auto config = small_kernel_config();
+    auto env = small_kernel_env();
     PipelineContract contract{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &contract), 0);
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &contract), 0);
     EXPECT_EQ(fake_.setup_static_arena_count, 0);
     EXPECT_EQ(fake_.device_malloc_count, 0);
     EXPECT_EQ(fake_.copy_to_count, 0);
@@ -1323,15 +1308,15 @@ TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySide
 }
 
 TEST_F(TrbRuntimeTempBufferTest, LargestRingCountsOnlyReserveLayout) {
-    auto config = small_kernel_config();
+    auto env = small_kernel_env();
     PipelineContract small{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &small), 0);
-    config.runtime_env.ring_task_window[0] = uint64_t{1} << 30;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &small), 0);
+    env.ring_task_window[0] = uint64_t{1} << 30;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
-        config.runtime_env.ring_dep_pool[r] = INT32_MAX;
+        env.ring_dep_pool[r] = INT32_MAX;
     }
     PipelineContract large{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &large), 0);
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &large), 0);
     EXPECT_TRUE(is_valid_tmr_kernel_pipeline_contract(&large));
     EXPECT_EQ(required_bytes(large, PTO_PIPELINE_GM_HEAP), required_bytes(small, PTO_PIPELINE_GM_HEAP));
     EXPECT_GT(required_bytes(large, PTO_PIPELINE_GM_SM), required_bytes(small, PTO_PIPELINE_GM_SM));
@@ -1341,26 +1326,26 @@ TEST_F(TrbRuntimeTempBufferTest, LargestRingCountsOnlyReserveLayout) {
     EXPECT_EQ(fake_.copy_to_count, 0);
 }
 
-// Sizing reads only its own config and writes only its own output: no static or
+// Sizing reads only its own env and writes only its own output: no static or
 // thread-local state backs it, so concurrent calls cannot interfere.
 TEST(KernelPipelineBuilder, SizingKeepsNoSharedState) {
     constexpr size_t count = 4;
-    std::array<CallConfig, count> configs;
+    std::array<RuntimeEnv, count> envs;
     std::array<PipelineContract, count> expected{};
     std::array<std::thread, count> threads;
     for (size_t i = 0; i < count; ++i) {
-        configs[i] = small_kernel_config();
-        configs[i].runtime_env.ring_task_window[0] = uint64_t{4} << i;
-        configs[i].runtime_env.ring_heap[0] = 1024 * (i + 1);
-        configs[i].runtime_env.ring_dep_pool[0] = 4 + i;
-        ASSERT_EQ(build_kernel_pipeline_contract_impl(&configs[i], &expected[i]), 0);
+        envs[i] = small_kernel_env();
+        envs[i].ring_task_window[0] = uint64_t{4} << i;
+        envs[i].ring_heap[0] = 1024 * (i + 1);
+        envs[i].ring_dep_pool[0] = 4 + i;
+        ASSERT_EQ(build_kernel_pipeline_contract_impl(&envs[i], &expected[i]), 0);
     }
     for (size_t i = 0; i < count; ++i) {
         threads[i] = std::thread([&, i] {
-            const CallConfig config = configs[i];
+            const RuntimeEnv env = envs[i];
             for (int iteration = 0; iteration < 32; ++iteration) {
                 PipelineContract actual{};
-                EXPECT_EQ(build_kernel_pipeline_contract_impl(&config, &actual), 0);
+                EXPECT_EQ(build_kernel_pipeline_contract_impl(&env, &actual), 0);
                 expect_same_contract(actual, expected[i]);
             }
         });
@@ -1587,7 +1572,10 @@ TEST_F(TrbRuntimeTempBufferTest, CachedCompleteLayoutSizeMismatchRefusesBeforeMe
     uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2049, 4097, 8193, 16385};
     uint64_t pools[CHIP_MAX_RING_DEPTH] = {7, 9, 11, 13};
-    ASSERT_EQ(prewarm_config_impl(&api_, windows, heaps, pools), 0);
+    ChipStorageTaskArgs args;
+    Runtime cold;
+    ASSERT_EQ(bind_callable_to_runtime_impl(&cold, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
+    ASSERT_EQ(finish_run(cold, 0, 0), 0);
     ASSERT_EQ(fake_.cache_store_count, 1);
     ASSERT_GT(fake_.cached_image_size, 0u);
     ASSERT_LE(fake_.cached_runtime_off + sizeof(RuntimeContext), fake_.cached_image_size);
@@ -1598,16 +1586,15 @@ TEST_F(TrbRuntimeTempBufferTest, CachedCompleteLayoutSizeMismatchRefusesBeforeMe
     ASSERT_GT(layout.offsets.arena_size, 1u);
     --layout.offsets.arena_size;
     std::memcpy(fake_.cached_image_storage.data() + layout_offset, &layout, sizeof(layout));
-    ASSERT_TRUE(fake_.metadata_batches.empty());
+    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
     const int copies = fake_.copy_to_count;
     const int allocations = fake_.setup_static_arena_count;
 
-    ChipStorageTaskArgs args;
     Runtime runtime;
     EXPECT_NE(bind_callable_to_runtime_impl(&runtime, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
     EXPECT_EQ(fake_.cache_hit_count, 1);
     EXPECT_EQ(fake_.cache_store_count, 1);
-    EXPECT_TRUE(fake_.metadata_batches.empty());
+    EXPECT_EQ(fake_.metadata_batches.size(), 1u);
     EXPECT_EQ(fake_.copy_to_count, copies);
     EXPECT_EQ(fake_.setup_static_arena_count, allocations);
     EXPECT_TRUE(runtime.scope_stats_capacity().required);
@@ -1615,15 +1602,17 @@ TEST_F(TrbRuntimeTempBufferTest, CachedCompleteLayoutSizeMismatchRefusesBeforeMe
     EXPECT_EQ(finish_run(runtime, 0, 0), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, PrewarmedBindingCapturesCapacityAndFailedRebindCannotKeepIt) {
+TEST_F(TrbRuntimeTempBufferTest, CachedBindingCapturesCapacityAndFailedRebindCannotKeepIt) {
     fake_.reset();
     fake_.cache_recording = true;
     uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2049, 4097, 8193, 16385};
     uint64_t pools[CHIP_MAX_RING_DEPTH] = {7, 9, 11, 13};
-    ASSERT_EQ(prewarm_config_impl(&api_, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_store_count, 1);
     ChipStorageTaskArgs args;
+    Runtime cold;
+    ASSERT_EQ(bind_callable_to_runtime_impl(&cold, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
+    ASSERT_EQ(finish_run(cold, 0, 0), 0);
+    ASSERT_EQ(fake_.cache_store_count, 1);
     Runtime runtime;
     ASSERT_EQ(bind_callable_to_runtime_impl(&runtime, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
     ASSERT_EQ(fake_.cache_hit_count, 1);

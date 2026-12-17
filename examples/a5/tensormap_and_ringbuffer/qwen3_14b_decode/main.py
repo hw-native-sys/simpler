@@ -44,7 +44,7 @@ from pathlib import Path
 import torch
 from simpler.buffer import Buffer
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, RuntimeEnv
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, scene_test
@@ -507,7 +507,6 @@ def _upload_fixture(child_args, signature, *, seed, seq_len, n_layers, fixture=N
 
 
 def _build_config(
-    runtime_env: dict,
     *,
     enable_chip_swimlane: int,
     enable_core_swimlane: bool,
@@ -519,9 +518,6 @@ def _build_config(
     output_prefix: str,
 ) -> CallConfig:
     config = CallConfig()
-    config.runtime_env.ring_task_window = runtime_env.get("ring_task_window", 0)
-    config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
-    config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
     config.enable_chip_swimlane = enable_chip_swimlane
     config.enable_core_swimlane = enable_core_swimlane
     config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
@@ -640,7 +636,7 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
     )
     worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device_id)
     chip_handle = worker.register(chip)
-    worker.init()
+    worker.init(runtime_env=RuntimeEnv(**runtime_env))
     child_args = ChildMemoryTaskArgs(worker)
     try:
         golden = None
@@ -662,7 +658,6 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
             _decode_golden(golden, n_layers=N_LAYERS)
         task_args = child_args.build_args(expected_count=len(param_specs(N_LAYERS)))
         config = _build_config(
-            runtime_env,
             enable_chip_swimlane=diagnostics.chip_swimlane,
             enable_core_swimlane=enable_core_swimlane,
             core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,

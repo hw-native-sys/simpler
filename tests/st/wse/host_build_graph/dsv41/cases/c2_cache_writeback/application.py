@@ -47,7 +47,6 @@ def _named_config(config, name):
         "enable_dump_args",
         "enable_pmu",
         "enable_scope_stats",
-        "runtime_env",
     ):
         setattr(selected, field, getattr(config, field))
     if config.output_prefix:

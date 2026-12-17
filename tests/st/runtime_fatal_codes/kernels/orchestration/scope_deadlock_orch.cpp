@@ -22,7 +22,7 @@
  * the shared ring fills physically -- latches FLOW_CONTROL_DEADLOCK (code 3)
  * instead; see flow_control_deadlock_orch.cpp.
  *
- * The test drives ring_task_window down via CallConfig.runtime_env.
+ * The test drives ring_task_window down via the worker RuntimeEnv.
  */
 
 #include <cstdint>

@@ -217,12 +217,13 @@ private:
         LOG_ERROR("  Requested:  %" PRIu64 " bytes + 1 task slot", requested_bytes);
         LOG_ERROR("Solution:");
         if (heap_blocked) {
-            LOG_ERROR("  Shrink the graph's intermediate tensors; this heap has no configuration knob");
+            LOG_ERROR(
+                "  Shrink the graph's intermediate tensors or raise runtime_env.ring_heap[0] at worker init on A2/A3 "
+                "or A5"
+            );
         } else {
             LOG_ERROR(
-                "  Raise the task capacity (current: %d) via CallConfig.runtime_env.ring_task_window, or shrink "
-                "the graph",
-                capacity_
+                "  Raise runtime_env.ring_task_window[0] (current: %d) at worker init or shrink the graph", capacity_
             );
         }
         LOG_ERROR("========================================");

@@ -54,6 +54,7 @@ class CaptureFixture {
 public:
     DeviceContextHandle context = nullptr;
     aclrtStream caller = nullptr;
+    RuntimeEnv capacity{};
     CallConfig config{};
     std::vector<Model> models;
     volatile int32_t accepted = 0;
@@ -66,7 +67,7 @@ public:
     void *ordered_poison = nullptr;
     void *ordered_output = nullptr;
 
-    CaptureFixture(int argc, char **argv, size_t model_count = 3) :
+    CaptureFixture(int argc, char **argv, size_t model_count, uint64_t tmr_heap_bytes) :
         models(model_count),
         tmr(false) {
         require(argc == 7, "usage-device-callable-cpu-core-dispatcher-runtime");
@@ -74,13 +75,13 @@ public:
         const auto callable = read(argv[2]), cpu = read(argv[3]), core = read(argv[4]), dispatcher = read(argv[5]);
         if (tmr) {
             for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring) {
-                config.runtime_env.ring_task_window[ring] = 64;
-                config.runtime_env.ring_heap[ring] = 1ULL << 20;
-                config.runtime_env.ring_dep_pool[ring] = 256;
+                capacity.ring_task_window[ring] = 64;
+                capacity.ring_heap[ring] = tmr_heap_bytes / RUNTIME_ENV_RING_COUNT;
+                capacity.ring_dep_pool[ring] = 256;
             }
         } else {
             // The finite-budget fixture reserves one fixed heap below its total budget.
-            config.runtime_env.ring_heap[0] = 64ULL << 20;
+            capacity.ring_heap[0] = 64ULL << 20;
         }
         device = std::atoi(argv[1]);
         check(aclInit(nullptr), "acl-init");
@@ -100,7 +101,7 @@ public:
         check(
             simpler_kernel_mode_init(
                 context, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-                &config, 1
+                &capacity, 1
             ),
             "kernel-init"
         );
@@ -175,7 +176,7 @@ public:
         std::memcpy(values.data(), ordered_output, bytes);
         verify_values(model, round, values);
     }
-    int prepare(Model &model, uint64_t workspace_bytes = 0) {
+    int prepare(Model &model, uint64_t hbg_workspace_bytes = 0) {
         require(model.model == nullptr && model.run == nullptr, "prepare-unused-run");
         const auto alignment = get_runtime_alignment();
         model.storage.resize(get_runtime_size() + alignment);
@@ -191,18 +192,13 @@ public:
         ChipStorageTaskArgs args;
         args.add_tensor(in);
         args.add_tensor(out);
-        args.add_scalar(workspace_bytes != 0 && !tmr ? workspace_bytes / sizeof(int32_t) : elements);
-        auto current = config;
-        if (workspace_bytes != 0 && tmr) {
-            for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring)
-                current.runtime_env.ring_heap[ring] = workspace_bytes / RUNTIME_ENV_RING_COUNT;
-        }
+        args.add_scalar(hbg_workspace_bytes != 0 ? hbg_workspace_bytes / sizeof(int32_t) : elements);
         NativeRunDescriptor descriptor{};
         descriptor.generation = descriptor.dispatch_id = ++sequence;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = 1;
         accepted = 0;
-        const int rc = simpler_prepare_caller_run(context, model.run, 0, &args, &current, &descriptor);
+        const int rc = simpler_prepare_caller_run(context, model.run, 0, &args, &config, &descriptor);
         if (rc != 0) {
             // A terminal refusal must already have rolled back its own resources.
             uint64_t tag = 0;

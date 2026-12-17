@@ -42,7 +42,7 @@ that trips the code.
 
 | Runtime | Bottleneck resource | Code | Fix |
 | ------- | ------------------- | ---- | --- |
-| HBG | task count | 3 | raise `runtime_env.ring_task_window` (any positive count), or shrink the graph |
+| HBG | task count | 3 | raise `runtime_env.ring_task_window` (a power of two, >= 4) at worker initialization, or shrink the graph |
 | HBG | inline fanin | 4 | reduce distinct producers to `CHIP_MAX_FANIN` (currently 128) or less; HBG has no dependency spill pool |
 | HBG | TensorMap entries | 11 | increase `CHIP_TENSORMAP_POOL_SIZE`, or reduce registered outputs |
 | HBG | submit-time capacity | 12 | see the four sources below |

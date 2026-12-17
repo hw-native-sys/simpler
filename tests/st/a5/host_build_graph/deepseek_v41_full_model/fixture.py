@@ -79,8 +79,6 @@ class Fixture:
     def __init__(self, worker, case_dir):
         fixture = json.loads((case_dir / "fixture.json").read_text())
         self.plan = json.loads((case_dir / "dispatch.json").read_text())
-        self.ring_heap = fixture["ring_heap"]
-        self.ring_dep_pool = fixture["ring_dep_pool"]
         self.specs = {spec["name"]: spec for spec in fixture["data"]}
         self.random = Random(3367)
         for name in ("target_embedding_weight", "draft_embedding_weight"):
@@ -169,8 +167,6 @@ class Fixture:
         core_swimlane_ring_size_mib=0,
     ):
         config = CallConfig()
-        config.runtime_env.ring_heap = self.ring_heap
-        config.runtime_env.ring_dep_pool = self.ring_dep_pool
         if output_prefix is not None:
             config.output_prefix = str(output_prefix)
             config.enable_dep_gen = graph

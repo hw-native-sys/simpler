@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.ut.py.hardware.test_kernel_mode_c_api import RuntimeEnv
+
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 
 #: Mirrors `PTO_PIPELINE_MAX_RESOURCES` in runtime_c_api.h. The assertions below name the depth
@@ -30,10 +32,6 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 _UNLIMITED_DEPTH = 0xFFFFFFFF
 _MAX_RESOURCES = 8
 _CONTRACT_ABI_VERSION = 2
-
-# RUNTIME_ENV_FIELD_GROUPS(3) * RUNTIME_ENV_RING_COUNT(4).
-_RUNTIME_ENV_UINT64_FIELDS = 12
-_OUTPUT_PREFIX_BYTES = 1024
 
 
 class _PipelineResource(ctypes.Structure):
@@ -53,24 +51,6 @@ class _PipelineContract(ctypes.Structure):
     ]
 
 
-class _CallConfig(ctypes.Structure):
-    """Mirror of the packed CallConfig the C ABI takes by pointer."""
-
-    _pack_ = 1
-    _fields_ = [
-        ("enable_chip_swimlane", ctypes.c_int32),
-        ("enable_core_swimlane", ctypes.c_int32),
-        ("enable_dump_args", ctypes.c_int32),
-        ("enable_pmu", ctypes.c_int32),
-        ("enable_dep_gen", ctypes.c_int32),
-        ("enable_scope_stats", ctypes.c_int32),
-        ("core_swimlane_ring_size_mib", ctypes.c_int32),
-        ("calendar_pgo_mode", ctypes.c_int32),
-        ("runtime_env", ctypes.c_uint64 * _RUNTIME_ENV_UINT64_FIELDS),
-        ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
-    ]
-
-
 def _load(arch: str, runtime: str, variant: str = "onboard") -> ctypes.CDLL:
     path = _PROJECT_ROOT / "build" / "lib" / arch / variant / runtime / "libhost_runtime.so"
     if not path.exists():
@@ -83,7 +63,7 @@ def _load(arch: str, runtime: str, variant: str = "onboard") -> ctypes.CDLL:
     lib.get_pipeline_contract.restype = ctypes.POINTER(_PipelineContract)
     lib.get_pipeline_contract.argtypes = []
     lib.build_kernel_pipeline_contract_impl.restype = ctypes.c_int
-    lib.build_kernel_pipeline_contract_impl.argtypes = [ctypes.POINTER(_CallConfig), ctypes.POINTER(_PipelineContract)]
+    lib.build_kernel_pipeline_contract_impl.argtypes = [ctypes.POINTER(RuntimeEnv), ctypes.POINTER(_PipelineContract)]
     return lib
 
 
@@ -95,9 +75,9 @@ def _program_depth(lib: ctypes.CDLL) -> int:
 
 
 def _kernel_contract(lib: ctypes.CDLL) -> _PipelineContract:
-    config = _CallConfig()
+    env = RuntimeEnv()
     out = _PipelineContract()
-    rc = lib.build_kernel_pipeline_contract_impl(ctypes.byref(config), ctypes.byref(out))
+    rc = lib.build_kernel_pipeline_contract_impl(ctypes.byref(env), ctypes.byref(out))
     assert rc == 0, f"build_kernel_pipeline_contract_impl reported {rc}"
     return out
 

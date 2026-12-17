@@ -483,13 +483,6 @@ static void mark_prebuilt_runtime_arena_cached_wrapper(
 // One immutable function table is shared by all runners. Each HostApi value
 // binds it to a specific runner and immutable per-run slot/bank selection.
 
-// Weak no-op default lives in device_runner_base.cpp; tensormap_and_ringbuffer
-// links a strong override that builds + caches the prebuilt runtime-arena.
-// simpler_init calls it directly for the fork-constant ring sizing.
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
-
 static int
 declare_caller_device_writes(void *runner_ctx, uint64_t run_id, const CallerBufferSpan *spans, uint32_t count) {
     if (runner_ctx == nullptr || (count != 0 && spans == nullptr)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -792,7 +785,7 @@ int finalize_device(DeviceContextHandle ctx) {
             LOG_ERROR("finalize_device: native run must be finalized first");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        runner->set_program_initialized(false);
+        runner->clear_program_initialized();
         // An unclaimed runner owns no simulated binding. The caller thread
         // may still be bound to another worker's live device.
         if (runner->device_id() < 0) return 0;
@@ -819,7 +812,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle) {
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     // Sim has no AICPU dispatcher (the simulator runs AICPU in-process). Accept
     // the parameters for ABI parity with the onboard implementation and ignore
@@ -833,21 +826,19 @@ int simpler_init(
     (void)sdma_warmup_size;
 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
+    if (const int status = validate_program_init_capacity(env); status != 0) return status;
 
     SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
 
-    // Latching the identity is the first thing this entry does, so a context
-    // that already belongs to kernel mode is refused before any process- or
-    // runner-state mutation below. Latching PROGRAM is idempotent, which is
-    // what lets an init -> finalize -> init sequence on the same device run
-    // again.
+    // Reject a kernel context before mutating runner or process state.
     const int latch_rc = runner->execution_mode_latch().latch(SIMPLER_MODE_PROGRAM);
     if (latch_rc != 0) {
         LOG_ERROR("simpler_init: refused — this context already belongs to kernel mode");
         return latch_rc;
     }
 
-    runner->set_program_initialized(false);
+    if (runner->program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
     runner->set_dma_workspace_request(enable_sdma != 0);
 
     int rc;
@@ -885,22 +876,7 @@ int simpler_init(
     // No CANN dlog on sim. ChipWorker bound this module's logger to the
     // process-owned state before calling simpler_init.
 
-    // Prebuilt runtime-arena prewarm for the fork-constant ring sizing, now that
-    // the runner is attached. trb links a strong prewarm_config_impl; other
-    // runtimes link the weak no-op. Only the ring sizing is read.
-    if (prewarm_config != NULL) {
-        try {
-            const HostApi prewarm_api(runner, 0, 0, &g_host_api_ops);
-            rc = prewarm_config_impl(
-                &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
-                prewarm_config->runtime_env.ring_dep_pool
-            );
-        } catch (...) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        if (rc != 0) return rc;
-    }
-    runner->set_program_initialized(true);
+    runner->complete_program_init(env);
     return 0;
 }
 
@@ -1260,9 +1236,10 @@ static int prepare_native_run(
 
         {
             STRACE("chip.run.bind");
+            const RuntimeEnv &env = runner->runtime_env();
             rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, state->config.runtime_env.ring_task_window,
-                state->config.runtime_env.ring_heap, state->config.runtime_env.ring_dep_pool
+                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
+                env.ring_dep_pool
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
@@ -1970,16 +1947,16 @@ int simpler_kernel_mode_supported(DeviceContextHandle) { return 0; }
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *config, uint64_t context_generation
+    const RuntimeEnv *runtime_env, uint64_t context_generation
 ) {
     const int rc = validate_kernel_init_args(
         ctx, device_id, aicpu_binary, aicpu_size, aicore_binary, aicore_size, dispatcher_binary, dispatcher_size,
-        config, context_generation
+        runtime_env, context_generation
     );
     if (rc != 0) return rc;
     try {
         PipelineContract contract{};
-        const int contract_rc = build_kernel_pipeline_contract_impl(config, &contract);
+        const int contract_rc = build_kernel_pipeline_contract_impl(runtime_env, &contract);
         if (contract_rc != 0 && contract_rc != PTO_RUNTIME_ERR_UNSUPPORTED) return contract_rc;
         if (contract_rc == 0 &&
             (!is_valid_pipeline_contract(&contract, SIMPLER_MODE_KERNEL) || !has_serviceable_arena_topology(contract) ||

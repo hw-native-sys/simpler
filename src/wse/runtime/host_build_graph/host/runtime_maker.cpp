@@ -28,7 +28,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -123,9 +122,9 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
     // The graph and its heap are sized by each bind's host orchestration.
     // Init declares their bank topology, without claiming a fixed capacity.
     //
@@ -162,10 +161,7 @@ extern "C" int args_dump_capture_supported_impl(void) {
     return 0;
 }
 
-// RuntimeEnv (call_config.h) is the cross-runtime ABI for per-ring config and
-// carries RUNTIME_ENV_RING_COUNT slots, shared with tensormap_and_ringbuffer.
-// host_build_graph keeps one task table and reads slot 0, so it only needs the ABI
-// to carry at least one.
+// HBG uses the first entry of the worker's capacity arrays.
 static_assert(RUNTIME_ENV_RING_COUNT >= 1, "RuntimeEnv must carry the slot host_build_graph reads");
 
 // Host monotonic clock, shared with the record pool so spans and records can be
@@ -310,56 +306,22 @@ record_bind_phase(HostPhaseKind kind, const BindPhaseMark &mark, const char *att
     );
 }
 
-// The ring sizes were once settable process-wide through PTO2_RING_TASK_WINDOW /
-// PTO2_RING_HEAP. They are per task now, through CallConfig.runtime_env, and
-// nothing reads those names. Exporting one is therefore a silent
-// misconfiguration -- the run takes the compile-time default and the requested
-// sizing appears nowhere -- so it is reported once per bind.
-static void warn_on_retired_ring_env() {
-    static constexpr const char *kRetired[] = {"PTO2_RING_TASK_WINDOW", "PTO2_RING_HEAP"};
-    for (const char *name : kRetired) {
-        if (std::getenv(name) != nullptr) {
-            LOG_WARN("%s is no longer read; size the rings per task via CallConfig.runtime_env", name);
-        }
-    }
-}
-
-// A RuntimeEnv knob array points into the #pragma pack(1) wire struct
-// (call_config.h), so its uint64_t entries are only byte-aligned — runtime_env
-// sits at offset 28 in CallConfig (after 7 int32_t), i.e. 4-byte but not 8-byte
-// aligned. Reading them as `base[idx]` is an unaligned 8-byte load: UB, and fatal
-// under UBSan (-fsanitize=alignment). Copy the bytes out instead. A null base
-// means "no per-task overrides" -> 0 (unset).
-static uint64_t read_ring_override(const uint64_t *base, int idx) {
+// Bind can receive packed arrays. Copy the first entry without assuming alignment.
+static uint64_t read_ring_override(const uint64_t *base) {
     if (base == nullptr) {
         return 0;
     }
     uint64_t value;
-    std::memcpy(&value, base + idx, sizeof(value));
+    std::memcpy(&value, base, sizeof(value));
     return value;
 }
 
-// ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
-// wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
-// entry wins over the compile-time default, and there is nothing between them.
-//
-// The heap takes no configuration: its device region is committed after
-// orchestration, sized to what the graph turned out to need, so there is nothing
-// to resolve up front. RuntimeEnv::ring_heap stays the reclaiming runtime's knob;
-// this function does not resolve it, and the caller reads it only to warn that it
-// reaches nothing here.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
-    *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
+    const uint64_t override_value = read_ring_override(ring_task_window);
+    *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
 
-    warn_on_retired_ring_env();
-
-    const uint64_t override_value = read_ring_override(ring_task_window, 0);
-    if (override_value != 0) {
-        *task_capacity = override_value;
-    }
-
-    // HBG indexes task slots directly, so any positive capacity is valid.
-    // The parent-ID bit width and shared-memory byte limit bound the maximum.
+    // A sub-task encodes its parent in a fixed-width field. A larger table
+    // could silently truncate the parent id.
     if (*task_capacity < 1 || *task_capacity > static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM)) {
         LOG_ERROR(
             "ring_task_window=%" PRIu64 " must be in [1, %d]: a modular task's local id has to fit the parent field "
@@ -382,6 +344,17 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
     }
 
     return true;
+}
+
+extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
+    uint64_t task_capacity;
+    if (runtime_env == nullptr || !resolve_graph_task_capacity(runtime_env->ring_task_window, &task_capacity)) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (read_ring_override(runtime_env->ring_heap) != 0) {
+        LOG_WARN("%s", "WSE ignores ring_heap and sizes its graph heap after orchestration");
+    }
+    return 0;
 }
 
 static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
@@ -1424,9 +1397,9 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 // Returns zero on success; publication and output delivery are separate operations.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    [[maybe_unused]] const uint64_t *ring_dep_pool, const std::vector<wse::GlobalMemoryWindow> &global_windows,
-    uint32_t device_id
+    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window,
+    [[maybe_unused]] const uint64_t *ring_heap, [[maybe_unused]] const uint64_t *ring_dep_pool,
+    const std::vector<wse::GlobalMemoryWindow> &global_windows, uint32_t device_id
 ) {
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
@@ -1476,15 +1449,6 @@ extern "C" int bind_callable_to_runtime_impl(
     uint64_t task_capacity = 0;
     if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
         return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    // The heap takes no configuration, so a set ring_heap reaches nothing in this
-    // runtime — most often it is a config written for the reclaiming one, whose knob
-    // it still is.
-    if (read_ring_override(ring_heap, 0) != 0) {
-        LOG_WARN(
-            "%s", "host_build_graph ignores ring_heap: its graph heap is committed after orchestration at the "
-                  "size the graph turned out to need"
-        );
     }
 
     // Build device args: copy from input, replace host tensor pointers with device pointers

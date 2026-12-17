@@ -185,7 +185,8 @@ def worker_transport(monkeypatch):
             self.registrations = []
             self.runs = 0
 
-        def init(self):
+        def init(self, *, runtime_env=None):
+            self.capacity = runtime_env
             self.trace.append(("init", self.identity))
             if self.device in self.owners:
                 raise RuntimeError(f"device {self.device} already has an execution Worker in this process")
@@ -384,3 +385,53 @@ def test_isolated_body_error_survives_a_failed_cleanup(worker_transport):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_capacity_change_retires_pooled_worker_before_reuse(worker_transport):
+    with ExitStack() as lifetime:
+        values, default = _pooled_fixture(lifetime)
+        cls = values["request"].node.cls
+        cls.CASES = [{"config": {"runtime_env": {"ring_heap": 8 << 20}}}]
+        resized = _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
+        assert resized is not default
+        assert resized.capacity.ring_heap == [8 << 20, 0, 0, 0]
+        assert worker_transport.trace == [("init", 1), ("close", 1), ("init", 2)]
+        cls.CASES = [{"config": {"runtime_env": {"ring_heap": [8 << 20, 0, 0, 0]}}}]
+        assert _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime) is resized
+        resized.close()
+
+
+@pytest.mark.parametrize("fixture", ["st_worker", "_isolated_l2_worker"])
+def test_scene_pytest_capacity_groups_run_each_selected_case_once(fixture):
+    from simpler_setup import SceneTestCase  # noqa: PLC0415
+
+    class MixedScene(SceneTestCase):
+        _st_runtime = "host_build_graph"
+        CASES = [
+            {
+                "name": name,
+                "platforms": ["a2a3"],
+                "manual": manual,
+                "config": {"runtime_env": {"ring_task_window": size}},
+            }
+            for name, size, manual in (("a", 8, False), ("b", 16, False), ("c", 8, False), ("d", 32, True))
+        ]
+
+    params = {}
+    config = SimpleNamespace(getoption=lambda name, default=None: {"--platform": "a2a3"}.get(name, default))
+    node = SimpleNamespace(iter_markers=lambda _name: ())
+    metafunc = SimpleNamespace(
+        config=config,
+        definition=node,
+        cls=MixedScene,
+        fixturenames=["st_worker", fixture],
+        parametrize=lambda name, values, *, indirect: params.update({name: values}) if indirect else None,
+    )
+    _ROOT_FIXTURES.pytest_generate_tests(metafunc)
+    assert list(params) == [fixture]
+    selected = []
+    for capacity in params[fixture]:
+        node.callspec = SimpleNamespace(params={fixture: capacity})
+        cases = MixedScene()._matching_cases("a2a3", SimpleNamespace(node=node, config=config))
+        selected.append([case["name"] for case in cases])
+    assert selected == [["a", "c"], ["b"]]

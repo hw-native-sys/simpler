@@ -25,6 +25,7 @@ from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 
 CASE = json.loads((CASE_DIR / "case.json").read_text())
 MODEL = json.loads(KERNEL_CONFIG.read_text())
+HEAP_BYTES = json.loads((CASE_DIR / "fixture.json").read_text())["ring_heap"]
 
 
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
@@ -46,7 +47,11 @@ class TestDeepSeekV41K5(SceneTestCase):
             "name": PROGRAM,
             "platforms": ["a5"],
             "manual": True,
-            "config": {"device_count": CASE["device_count"], "num_sub_workers": 0},
+            "config": {
+                "device_count": CASE["device_count"],
+                "num_sub_workers": 0,
+                "runtime_env": {"ring_heap": HEAP_BYTES},
+            },
         }
     ]
 

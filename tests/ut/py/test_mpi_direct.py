@@ -57,6 +57,7 @@ from simpler.task_interface import (
     DataType,
     RemoteAddressSpace,
     RemoteTensorRef,
+    RuntimeEnv,
     TaskArgs,
     TaskCompletion,
     TensorArgType,
@@ -708,6 +709,42 @@ def test_runtime_manifest_round_trip_binds_one_session(health_timeout):
     assert loaded.executor_for_rank(2).worker_id == 1
     assert loaded.executor_for_rank(1).global_device_ranks == (0,)
     assert loaded.executor_for_rank(2).global_device_ranks == (1,)
+
+
+def test_owned_launch_snapshots_capacities_in_device_ranks_only():
+    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0, 1]}, "127.0.0.1", subworkers=[(0, None)])
+    try:
+        env = RuntimeEnv(ring_task_window=64, ring_heap=[1024, 2048, 4096, 8192])
+        launch.set_runtime_env(env)
+        env.ring_task_window = 128
+        topology = MpiDirectTopology.from_dict(launch._deployment)
+        assert topology == launch.topology
+        loaded, _ = load_runtime_manifest_data(json.loads(json.dumps(topology.runtime_manifest(27))))
+        owners = [spec for spec in loaded.executors if spec.device_ids]
+        assert len(owners) == 2
+        for owner in owners:
+            assert owner.runtime_env is not None
+            assert owner.runtime_env.ring_task_window == (64,) * 4
+            assert owner.runtime_env.ring_heap == (1024, 2048, 4096, 8192)
+        assert [spec.runtime_env for spec in loaded.executors if spec.level == 0] == [None]
+    finally:
+        launch.close(startup_abort=True)
+
+
+def test_direct_controller_cannot_override_launched_chip_capacities():
+    deployment, _ = expand_l4_mpi_topology(_topology_dict())
+    worker = Worker(level=4)
+    worker._configure_mpi_direct(MpiDirectTopology.from_dict(deployment), 1, Mock())
+    with pytest.raises(ValueError, match="set runtime_env in executor_ranks"):
+        worker.init(runtime_env=RuntimeEnv(ring_task_window=64))
+    assert worker._lifecycle is _Lifecycle.NEW
+
+
+def test_direct_manifest_rejects_invalid_runtime_capacities():
+    data = _topology_dict()
+    data["executor_ranks"][0]["runtime_env"] = {"ring_task_window": 3}
+    with pytest.raises(ValueError, match="ring_task_window"):
+        MpiDirectTopology.from_dict(data)
 
 
 def test_runtime_manifest_can_be_consumed_without_a_shared_file():

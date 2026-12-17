@@ -68,7 +68,7 @@ static void check_program_packet(
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 0, nullptr, 0
+            nullptr, 0, nullptr, 0
         ),
         "program-init"
     );
@@ -146,10 +146,11 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "context");
     CallConfig config{};
+    const RuntimeEnv capacity{};
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 1
+            &capacity, 1
         ),
         "kernel-init"
     );

@@ -118,7 +118,7 @@ def test_executor_bootstrap_stages_before_init(monkeypatch):
     monkeypatch.setattr(startup_preparation, "_invoke_node_hook", hook)
     state = runtime._prepare_executor(worker, topology().executors[0], {}, 123)
     assert state[2] == "state"
-    assert events == ["artifacts", "registry", "hook", ("init", {"_startup_deadline": 123})]
+    assert events == ["artifacts", "registry", "hook", ("init", {"runtime_env": None, "_startup_deadline": 123})]
     assert topology().executors[0].enable_sdma is True
 
 
@@ -464,9 +464,12 @@ def test_executor_registry_uses_topology_descriptor_context(monkeypatch, stale_c
     )
     monkeypatch.setattr(remote_l3_session, "_install_manifest_dispatcher_registry", lambda record: {})
     worker = SimpleNamespace(init=Mock())
-    spec = topology().executors[0]
+    manifest = topology().runtime_manifest(1)
+    manifest["executor_ranks"][0]["runtime_env"] = {"ring_task_window": 64}
+    spec = MpiDirectTopology.from_dict(manifest).executors[0]
     record = {"inner_l3_worker": [], **stale_context}
     runtime._prepare_executor(worker, spec, record, 123)
+    assert worker.init.call_args.kwargs["runtime_env"].ring_task_window == [64] * 4
     assert captured[0]["platform"] == spec.platform
     assert captured[0]["runtime"] == spec.runtime
     assert record == {"inner_l3_worker": [], **stale_context}

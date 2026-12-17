@@ -19,6 +19,7 @@ from itertools import count, groupby, islice
 from pathlib import Path
 from typing import Any
 
+from ._runtime_env import RuntimeEnvFields, unpack_runtime_env
 from .remote_l3_limits import MAX_FRAME_BYTES
 
 
@@ -383,6 +384,7 @@ class MpiDirectExecutorSpec:
     parent_rank: int = 0
     collect_across_runs: bool = False
     subworker_id: int | None = None
+    runtime_env: RuntimeEnvFields | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
@@ -392,7 +394,9 @@ class MpiDirectExecutorSpec:
                     f"executor rank {data['rank']} has {field} outside compact L4 expansion. "
                     "Use host for explicit rank placement."
                 )
+        runtime_env = unpack_runtime_env(data.get("runtime_env"))
         spec = cls(
+            runtime_env=RuntimeEnvFields.from_env(runtime_env) if runtime_env is not None else None,
             collect_across_runs=data.get("collect_across_runs", False),
             enable_sdma=data.get("enable_sdma", False),
             level=int(data.get("level", 3)),
@@ -425,10 +429,11 @@ class MpiDirectExecutorSpec:
         if spec.level == 0 and (
             spec.platform not in ("cpu", "a2a3", "a2a3sim", "a5", "a5sim")
             or spec.runtime != "python"
+            or spec.runtime_env is not None
             or spec.device_ids
             or spec.num_sub_workers
         ):
-            raise ValueError("a CPU SubWorker cannot own devices or children")
+            raise ValueError("a CPU SubWorker cannot own devices, children or runtime_env")
         if spec.level == 2 and (len(spec.device_ids) != 1 or spec.num_sub_workers):
             raise ValueError("an MPI L2 executor must own one device and no children")
         if not spec.host or not spec.platform or not spec.runtime or not spec.comm_profile:

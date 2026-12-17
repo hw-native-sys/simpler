@@ -6,7 +6,7 @@
 
 Tests are dispatched through a **test dispatcher** (`conftest.py::_dispatch_test_phases` and `scene_test.py::_dispatch_test_phases_standalone`) that pipelines work along two complementary axes:
 
-1. **Resource reuse** — every `ChipWorker` init costs three `dlopen`s plus a device-context acquire. The dispatcher keeps one worker alive for the lifetime of a test group so every class, case, and round on that device reuses the same worker.
+1. **Resource reuse** — the L2 pool reuses a worker while the runtime, device, SDMA setting and capacity match. A change of capacity requires a fresh worker.
 2. **Parallelism** — when `--device` names more than one id, independent work is spread across subprocesses so N devices do N-way work.
 
 Pytest follows the hierarchy below. Standalone (`python test_*.py`) uses the
@@ -19,7 +19,7 @@ Layer 1  Level axis
 ├─ Resource phase (runs first)
 │   One isolated subprocess per job; scheduled by device_count, bin-packed
 │   against the --device pool. Two job kinds share this phase:
-│     - L3 SceneTestCase classes (one job per class)
+│     - L3 SceneTestCase classes (one job per selected capacity group)
 │     - Standalone pytest functions marked with @pytest.mark.device_count
 │       (one job per function). @pytest.mark.runtime is optional: a
 │       runtime-agnostic function gets the same devices and the same
@@ -32,8 +32,8 @@ Layer 1  Level axis
 │   ├─ Layer 2  Runtime — serial subprocess per runtime (CANN isolation)
 │   │   └─ Layer 3  Device — parallel subprocess per device (xdist for pytest,
 │   │               custom fanout for standalone). Capacity bounded by --device size
-│   │       └─ Layer 4  Class — one ChipWorker per (runtime, device), reused
-│   │                   across every class assigned to that device
+│   │       └─ Layer 4  Class — reuse a ChipWorker across compatible
+│   │                   classes and cases on the same device
 │   │           └─ Layer 5  Case — serial within a class
 │   │               └─ Layer 6  Rounds — `--rounds N` loop, reuses Worker;
 │   │                           L2 child memory is declared per tensor, independent of N
@@ -113,17 +113,18 @@ This matters on CPU-constrained CI runners. Example: an L3 case needs `device_co
   workers to 2.
 - `--device 0-15 --max-parallel 2` — L3 case fits in the pool; at most 2 subprocesses run at a time. This is what the `auto` default computes on a 2-core runner.
 
-`--max-parallel` counts top-level subprocesses, like `make -j`. One L3 class
-is one job and runs its selected cases serially in that process; those cases
-may share process state. Its Worker internally forks N chip processes for
+`--max-parallel` counts top-level subprocesses, like `make -j`. Pytest
+groups a class's selected L3 cases by worker capacity. Each group runs as
+one job and executes its cases serially in the same process.
+Its Worker internally forks N chip processes for
 `device_count`, and those forks do **not** count toward `--max-parallel`.
 
 ### Mixed L2 and L3 in one file
 
 A single file can declare both L2 and L3 classes; they're grouped by
-`(runtime, level)` internally. L3 classes run in the Resource phase, one
-subprocess per class with serial cases, alongside resource-marked pytest
-functions. L2 classes run in the L2 phase with a shared Worker per device.
+`(runtime, level)` internally. L3 capacity groups run in the Resource
+phase alongside resource-marked pytest functions. L2 classes run in the L2
+phase and share a worker when their initialization settings match.
 
 ### Profiling under parallelism
 
@@ -212,7 +213,12 @@ After the Resource phase drains, one subprocess is spawned per runtime:
 pytest --resource-child --runtime <rt> --level 2 --device 8-11 -n 4 --dist loadfile
 ```
 
-`pytest-xdist` starts 4 workers (`gw0`..`gw3`). Each worker's `pytest_configure` slices `--device 8-11` down to a single id (`gw0` → `8`, `gw1` → `9`, ...), and `st_worker` is session-scoped, so the worker initializes exactly one `ChipWorker(device=N)` and reuses it for every L2 class routed to it. `--dist loadfile` keeps all cases from one test file on the same worker, amortizing any file-level setup cost.
+`pytest-xdist` starts four workers. Each worker's `pytest_configure` selects
+one device from `--device 8-11` (`gw0` gets 8, `gw1` gets 9, and so on).
+The function-scoped `st_worker` fixture draws from the session-scoped
+`_l2_worker_pool`. It can reuse the device's `ChipWorker` across classes
+when the runtime, SDMA setting and capacity match. `--dist loadfile` keeps
+all cases from one test file on the same worker.
 
 An explicit `-p no:xdist` or `-n 0` is authoritative for the L2 children
 inherited from the top-level invocation. The dispatcher does not append xdist

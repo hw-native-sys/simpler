@@ -57,6 +57,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
         CallConfig,
         DataType,
         RunPreparationRefused,
+        RuntimeEnv,
         TaskArgs,
         Tensor,
         TensorArgType,
@@ -120,7 +121,12 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
                 caller_device_acquired = True
                 assert lib.rtCtxGetCurrent(ctypes.byref(caller_context)) == 0
         handle = owner.register(target)
-        owner.init(borrowed_context_generation=77 if borrowed else None)
+        capacity = (
+            RuntimeEnv(ring_task_window=64, ring_heap=1 << 20)
+            if workspace_budget is not None or refusal_phase is not None
+            else None
+        )
+        owner.init(borrowed_context_generation=77 if borrowed else None, runtime_env=capacity)
         if workspace_budget is not None:
             status, report = owner._chip_worker.workspace_report()
             assert status == "available"
@@ -128,9 +134,6 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             assert report["budget_enforced"] == bool(workspace_budget)
             assert report["coverage_is_partial"] == 1
         config = CallConfig()
-        if workspace_budget is not None:
-            config.runtime_env.ring_task_window = 64
-            config.runtime_env.ring_heap = 1 << 20
         if lib is not None:
             assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
             assert lib.aclrtMalloc(ctypes.byref(allocation), nbytes, 0) == 0
@@ -155,15 +158,12 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             rejected.add_tensor(view, TensorArgType.INOUT)
             rejected.add_scalar(1)
             rejected.add_scalar(777)
-            rejected_config = CallConfig()
-            rejected_config.runtime_env.ring_task_window = 64
-            rejected_config.runtime_env.ring_heap = 1 << 20
             if refusal_phase == "launch":
                 faults.arm_launch_publication_failure()
             else:
                 faults.set_publication_result(publication, -4321)
             with pytest.raises(RunPreparationRefused, match="-4321"):
-                owner.submit(handle, rejected, config=rejected_config, caller_stream=stream.value)
+                owner.submit(handle, rejected, config=config, caller_stream=stream.value)
             if refusal_phase == "launch":
                 assert faults.launch_publication_failure_hits() == 1
             assert faults.publication_call_count() == 1

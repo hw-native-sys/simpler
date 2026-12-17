@@ -92,13 +92,14 @@ output_prefix: string(max=1024)
 ```
 
 The remote codec in `src/common/hierarchical/remote_wire.*` writes the eight
-integers followed by a length-prefixed `output_prefix`. It omits `runtime_env`.
+integers followed by a length-prefixed `output_prefix`. Workers receive capacity
+settings at initialization.
 
-The local fork/shm mailbox copies all 1,152 bytes of `CallConfig` directly.
+The local fork/shm mailbox copies all 1,056 bytes of `CallConfig` directly
+(`8i1024s` in Python).
 The same eight integers occupy bytes 0–31. `enable_core_swimlane` starts at
 offset 4, `core_swimlane_ring_size_mib` at 24 and `calendar_pgo_mode` at 28.
-The 8-byte-aligned `runtime_env` starts at offset 32 and the 1,024-byte
-`output_prefix` at offset 128. The [local run-state entry](../worker-manager.md#34-frame-layout)
+The 1,024-byte `output_prefix` starts at offset 32. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK

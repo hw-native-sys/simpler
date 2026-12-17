@@ -3783,10 +3783,10 @@ NB_MODULE(_task_interface, m) {
             return os.str();
         });
 
-    // --- RuntimeEnv (per-task ring sizing; nested under CallConfig.runtime_env) ---
+    // Capacities are copied when the worker initializes.
     // Each ring resource is exposed as ONE property that accepts either an int
     // (broadcast to every ring) or a list of RUNTIME_ENV_RING_COUNT ints
-    // (per-ring). The value always reads back as a list — the wire layout is the
+    // (per-ring). The value always reads back as a list. RuntimeEnv stores a
     // four-entry array, so a broadcast scalar is stored as [v, v, v, v].
     auto get_ring_values = [](const uint64_t values[RUNTIME_ENV_RING_COUNT]) -> std::vector<uint64_t> {
         std::vector<uint64_t> out;
@@ -3838,7 +3838,19 @@ NB_MODULE(_task_interface, m) {
     };
 
     nb::class_<RuntimeEnv>(m, "RuntimeEnv")
-        .def(nb::init<>())
+        .def(
+            "__init__",
+            [set_ring_values](RuntimeEnv *self, nb::handle window, nb::handle heap, nb::handle deps) {
+                RuntimeEnv env{};
+                set_ring_values(env.ring_task_window, window, "ring_task_window");
+                set_ring_values(env.ring_heap, heap, "ring_heap");
+                set_ring_values(env.ring_dep_pool, deps, "ring_dep_pool");
+                new (self) RuntimeEnv(env);
+            },
+            nb::kw_only(), nb::arg("ring_task_window") = 0, nb::arg("ring_heap") = 0, nb::arg("ring_dep_pool") = 0
+        )
+        .def(nb::init<const RuntimeEnv &>())
+        .def("validate", &RuntimeEnv::validate)
         .def_prop_rw(
             "ring_task_window",
             [get_ring_values](const RuntimeEnv &self) {
@@ -3879,18 +3891,6 @@ NB_MODULE(_task_interface, m) {
     // --- CallConfig ---
     nb::class_<CallConfig>(m, "CallConfig")
         .def(nb::init<>())
-        // runtime_env returns an internal reference so `cfg.runtime_env.ring_heap = X`
-        // writes through to the owning CallConfig (rv_policy::reference_internal).
-        .def_prop_rw(
-            "runtime_env",
-            [](CallConfig &c) -> RuntimeEnv & {
-                return c.runtime_env;
-            },
-            [](CallConfig &c, const RuntimeEnv &re) {
-                c.runtime_env = re;
-            },
-            nb::rv_policy::reference_internal
-        )
         .def_prop_rw(
             "enable_chip_swimlane",
             [](const CallConfig &c) {
@@ -4042,7 +4042,7 @@ NB_MODULE(_task_interface, m) {
                 std::memcpy(c.output_prefix, s.data(), s.size());
             }
         )
-        .def("__repr__", [append_ring_values](const CallConfig &self) -> std::string {
+        .def("__repr__", [](const CallConfig &self) -> std::string {
             std::ostringstream os;
             os << "CallConfig(enable_chip_swimlane=" << self.enable_chip_swimlane
                << ", enable_core_swimlane=" << (self.enable_core_swimlane ? "True" : "False")
@@ -4052,11 +4052,6 @@ NB_MODULE(_task_interface, m) {
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
             if (self.calendar_pgo_mode != CallConfig::kCalendarPgoDefault) {
                 os << ", calendar_pgo_mode=" << self.calendar_pgo_mode;
-            }
-            if (self.runtime_env.any()) {
-                append_ring_values(os, "runtime_env.ring_task_window", true, self.runtime_env.ring_task_window);
-                append_ring_values(os, "runtime_env.ring_heap", true, self.runtime_env.ring_heap);
-                append_ring_values(os, "runtime_env.ring_dep_pool", true, self.runtime_env.ring_dep_pool);
             }
             if (self.output_prefix_set()) {
                 os << ", output_prefix='" << self.output_prefix << "'";
@@ -4172,19 +4167,19 @@ NB_MODULE(_task_interface, m) {
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
                const std::string &aicore_path, const std::string &dispatcher_path, int device_id,
-               std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
+               std::optional<RuntimeEnv> runtime_env, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
                bool manage_workspace, uint32_t slot_directory_size, std::optional<uint64_t> borrowed_context_generation,
                bool disable_pgo) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
-                    prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
-                    sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    slot_directory_size, borrowed_context_generation, disable_pgo
+                    runtime_env ? &*runtime_env : nullptr, enable_sdma, sim_context_path, sdma_warmup_path,
+                    collect_across_runs, workspace_budget_bytes, manage_workspace, slot_directory_size,
+                    borrowed_context_generation, disable_pgo
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
-            nb::arg("device_id"), nb::arg("prewarm_config") = nb::none(), nb::arg("enable_sdma") = false,
+            nb::arg("device_id"), nb::arg("runtime_env") = nb::none(), nb::arg("enable_sdma") = false,
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
             nb::arg("slot_directory_size") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
@@ -4196,9 +4191,8 @@ NB_MODULE(_task_interface, m) {
             // ChipWorker cross-thread-safe: init/finalize still run on the owning
             // thread (enforced by Worker.close()).
             nb::call_guard<nb::gil_scoped_release>(),
-            "Bind the runtime library and attach to device_id. When prewarm_config is "
-            "given, its ring sizing is built + cached inside init (fork-constant, no "
-            "cross-process control command). A no-op for runtimes without a prebuilt arena. "
+            "Bind the runtime library and attach to device_id. The runtime_env capacity "
+            "is fixed for the lifetime of this worker. "
             "When enable_sdma is True, provisions the async-DMA (SDMA) workspace at init so "
             "kernels can use get_dma_workspace; init raises if the platform lacks support for the requested workspace. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "

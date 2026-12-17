@@ -71,6 +71,7 @@ from simpler.task_interface import (
     CallConfig,
     CommBufferSpec,
     DataType,
+    RuntimeEnv,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
@@ -724,7 +725,6 @@ def _upload_fixture(worker: Worker, params: dict[str, Buffer], seed: int) -> Non
 
 
 def _build_config(
-    runtime: str,
     *,
     dump_args: int,
     enable_pmu: int,
@@ -733,10 +733,6 @@ def _build_config(
     output_prefix: str,
 ) -> CallConfig:
     config = CallConfig()
-    runtime_env = _RUNTIME_ENV[runtime]
-    config.runtime_env.ring_task_window = runtime_env.get("ring_task_window", 0)
-    config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
-    config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
     # An args-dump level, not a flag: 0=off, 1=partial, 2=hybrid (what
     # simpler_setup.tools.core_swimlane replays from), 3=full.
     config.enable_dump_args = dump_args
@@ -859,7 +855,7 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
         runtime=runtime,
     )
     chip_handle = worker.register(chip)
-    worker.init()
+    worker.init(runtime_env=RuntimeEnv(**_RUNTIME_ENV[runtime]))
     try:
         params = _allocate_params(worker, N_RANKS)
         whole = _allocate_whole(worker, N_RANKS)
@@ -867,7 +863,6 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
             print("[dsv4] uploading the host fixture into child memory...", flush=True)
             _upload_fixture(worker, params, seed)
         config = _build_config(
-            runtime,
             dump_args=diagnostics.dump_args,
             enable_pmu=diagnostics.pmu,
             enable_dep_gen=diagnostics.dep_gen,

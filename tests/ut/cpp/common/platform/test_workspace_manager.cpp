@@ -1491,10 +1491,7 @@ TEST(WorkspaceManagerOwnership, EligibleHoldersAreLaunchedRunsTheWorkerCanRetire
     EXPECT_FALSE(m.holds_references(retained));
 }
 
-// The context's own backing is unreferenced from the moment it is published —
-// a runtime that commits its pooled arena at prewarm holds exactly that, with
-// its device image already uploaded into it — so idleness alone cannot tell it
-// apart from a warm set. Only a block a run has held is a set's to give back.
+// Only a block a run has held is a set's to give back.
 TEST(WorkspaceManagerDefault, TheContextsOwnBackingIsNeverIdleBackingToTrim) {
     FakeBackend backend;
     WorkspaceManager m;
@@ -1502,17 +1499,17 @@ TEST(WorkspaceManagerDefault, TheContextsOwnBackingIsNeverIdleBackingToTrim) {
     ASSERT_TRUE(m.configure(backend.ops()));
     const WorkspaceManager::RegionKey region = WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap);
 
-    void *prewarmed = m.acquire(region, nullptr, kOneMiB);
-    ASSERT_NE(prewarmed, nullptr);
-    m.note_published(region, prewarmed);
-    EXPECT_FALSE(m.idle_backing(prewarmed));
-    EXPECT_EQ(m.detach_idle_backing(prewarmed), 0u);
+    void *backing = m.acquire(region, nullptr, kOneMiB);
+    ASSERT_NE(backing, nullptr);
+    m.note_published(region, backing);
+    EXPECT_FALSE(m.idle_backing(backing));
+    EXPECT_EQ(m.detach_idle_backing(backing), 0u);
 
     // A run holds it, then retires: now it is a set's storage, and idle.
-    ASSERT_TRUE(m.reference(prewarmed, run));
+    ASSERT_TRUE(m.reference(backing, run));
     report_launched_and_drained(m, run);
     report_host_side_done(m, run);
-    EXPECT_TRUE(m.idle_backing(prewarmed));
+    EXPECT_TRUE(m.idle_backing(backing));
 }
 
 TEST(WorkspaceManagerLedger, CompactionBoundsTheLedgerAndSurvivesAReissuedAddress) {

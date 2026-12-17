@@ -145,8 +145,9 @@ public:
 
 TEST_F(NativeAdmissionTest, OversizeGraphFailsBeforeHeapAllocationAndNextPrepareRecovers) {
     HeapLeaseRunner runner(AdmissionMode::FixedGrant);
-    Attempt oversized(runner, 0, 10);
-    oversized.config.runtime_env.ring_heap[0] = 1024;
+    runner.use_other_entry();
+    // The alternate graph allocates an output matching its input size.
+    Attempt oversized(runner, 0, 10, 2 * test_heap_capacity());
     EXPECT_EQ(oversized.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(runner.pooled_heap_base(), nullptr);
     EXPECT_EQ(runner.heap_leases(), 0u);
@@ -651,7 +652,7 @@ public:
         static int binary;
         aicore_bin_handle_ = &binary;
         control().loader_start_rc = 0;
-        int rc = execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
+        int rc = latch_test_kernel();
         if (rc == 0) rc = kernel_execution_state().initialize(0, make_onboard_kernel_context_ops());
         return rc == 0 ? kernel_execution_state().mark_ready_enqueued() : rc;
     }
@@ -1175,7 +1176,7 @@ public:
     }
     int initialize_kernel() {
         control().loader_start_rc = 0;
-        int rc = execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
+        int rc = latch_test_kernel();
         if (rc == 0) rc = kernel_execution_state().initialize(0, make_onboard_kernel_context_ops());
         return rc == 0 ? kernel_execution_state().mark_ready_enqueued() : rc;
     }

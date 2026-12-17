@@ -220,7 +220,7 @@ with or without devices. Use `orch.submit_sub(handle, args, worker=1)` to
 target the second host regardless of the number of L2 workers.
 
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`,
-prewarming, and chip diagnostics. Use
+worker-wide ring sizing, and chip diagnostics. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
 `Worker.device_memory_info(worker_id)` to query an onboard chip. For local
 workloads using mailbox-specific features, set `l2_transport="mailbox"`.

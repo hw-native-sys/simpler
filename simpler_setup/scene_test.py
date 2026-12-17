@@ -258,6 +258,46 @@ def _class_wants_sdma(cls) -> bool:
     return False
 
 
+def _case_runtime_capacity(cls, case, platform):
+    """Canonical Worker capacities, including only the rings the target consumes."""
+    options = case.get("config", {}).get("runtime_env", {})
+    if not options:
+        return ()
+    from simpler.task_interface import RuntimeEnv  # noqa: PLC0415
+
+    # Apply the same validation as Worker.init before omitting unused fields
+    # from the sharing key. Invalid tail entries must not disappear in HBG.
+    env = RuntimeEnv(**options)
+    env.validate()
+    capacity = []
+    for key in sorted(options):
+        values = tuple(getattr(env, key))
+        if cls._st_runtime == "host_build_graph":
+            if key == "ring_dep_pool" or (key == "ring_heap" and platform.startswith("wse")):
+                continue
+            values = (values[0], 0, 0, 0)
+        if any(values):
+            capacity.append((key, values))
+    return tuple(capacity)
+
+
+def _worker_init_options(capacity):
+    if not capacity:
+        return {}
+    from simpler.task_interface import RuntimeEnv  # noqa: PLC0415
+
+    return {"runtime_env": RuntimeEnv(**dict(capacity))}
+
+
+def _selected_by_capacity(selected_by_cls, platform):
+    groups = {}
+    for cls, cases in selected_by_cls.items():
+        for case in cases:
+            capacity = _case_runtime_capacity(cls, case, platform)
+            groups.setdefault(capacity, {}).setdefault(cls, []).append(case)
+    return groups.values()
+
+
 def _standalone_worker_groups(selected_by_cls):
     """Group by runtime, level, diagnostic retention and cold-start owner.
 
@@ -2105,7 +2145,7 @@ class SceneTestCase:
     # ------------------------------------------------------------------
 
     @classmethod
-    def _create_worker(cls, platform, device_id=0):
+    def _create_worker(cls, platform, device_id=0, *, runtime_env=None):
         """Create the L2 Worker for the standalone path.
 
         Mirrors the ``st_worker`` pytest fixture, which yields a ``Worker``
@@ -2122,7 +2162,7 @@ class SceneTestCase:
             runtime=cls._st_runtime,
             enable_sdma=_class_wants_sdma(cls),
         )
-        w.init()
+        w.init(runtime_env=runtime_env)
         return w
 
     # ------------------------------------------------------------------
@@ -2157,15 +2197,6 @@ class SceneTestCase:
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
         config = CallConfig()
-        # Per-task ring sizing (tensormap_and_ringbuffer only; 0 = unset),
-        # nested under the "runtime_env" key. This is the only way to size the
-        # rings -- there is no process-wide env. Each value is either a scalar
-        # (broadcast to every ring) or a list of RUNTIME_ENV_RING_COUNT ints
-        # (per-ring); the binding accepts both forms.
-        runtime_env = config_dict.get("runtime_env", {})
-        config.runtime_env.ring_task_window = runtime_env.get("ring_task_window", 0)
-        config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
-        config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
         config.enable_chip_swimlane = enable_chip_swimlane
         config.enable_core_swimlane = enable_core_swimlane
         config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
@@ -2554,7 +2585,11 @@ class SceneTestCase:
         manual_mode = request.config.getoption("--manual", default="exclude")
         cls_name = type(self).__name__
         matched = []
+        params = getattr(getattr(request.node, "callspec", None), "params", {})
+        capacity = params.get("st_worker", params.get("_isolated_l2_worker"))
         for case in self.CASES:
+            if capacity is not None and _case_runtime_capacity(type(self), case, st_platform) != capacity:
+                continue
             if st_platform not in case["platforms"]:
                 continue
             if not _match_selectors(cls_name, case["name"], selectors):
@@ -2856,14 +2891,18 @@ class SceneTestCase:
                 return
 
         # ----- Inline execution (single group or child mode) -----
-        by_rt_level = _standalone_worker_groups(selected_by_cls)
+        groups = (
+            (policy, group, cases)
+            for cases in _selected_by_capacity(selected_by_cls, args.platform)
+            for policy, group in _standalone_worker_groups(cases).items()
+        )
 
         ok = True
-        for (runtime, level, retention, _automatic), group in by_rt_level.items():
+        for (runtime, level, retention, _automatic), group, group_cases in groups:
             retained = "  Cross-run retention: on" if retention else ""
             print(f"\n=== Runtime: {runtime}  Level: {level}{retained} ===")
             worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
-                group, level, args, selected_by_cls
+                group, level, args, group_cases
             )
             try:
                 for cls in group:
@@ -2875,7 +2914,7 @@ class SceneTestCase:
                     # ChipCallable objects with their registered handle).
                     if level == 3 and chip_handles:
                         callable_obj = {**chip_handles}
-                    for case in selected_by_cls[cls]:
+                    for case in group_cases[cls]:
                         label = f"{cls.__name__}::{case['name']}"
                         # Newline-terminated: the run emits [STRACE] markers to
                         # stderr mid-case, which would otherwise concatenate onto
@@ -3157,8 +3196,16 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
     callables nor pre-registered chip callables, so both dicts are empty.
     """
     first_cls = group[0]
+    capacities = {
+        _case_runtime_capacity(cls, case, args.platform if args else "")
+        for cls in group
+        for case in selected_by_cls.get(cls, ())
+    }
+    if len(capacities) > 1:
+        raise ValueError("each Worker must have one runtime capacity")
+    init_options = _worker_init_options(next(iter(capacities), ()))
     if level == 2:
-        return first_cls._create_worker(args.platform, args.device), {}, {}
+        return first_cls._create_worker(args.platform, args.device, **init_options), {}, {}
 
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -3217,5 +3264,5 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
                 cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
         per_class_sub_handles[cls] = cls_sub_handles
         per_class_chip_handles[cls] = cls_chip_handles
-    worker.init()
+    worker.init(**init_options)
     return worker, per_class_sub_handles, per_class_chip_handles

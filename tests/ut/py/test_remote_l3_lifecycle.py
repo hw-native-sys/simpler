@@ -529,6 +529,7 @@ def test_run_session_bounds_subtree_by_startup_remaining_not_session_timeout(mon
 
         def init(self, *args, _startup_deadline=None, **kwargs):
             captured["deadline"] = _startup_deadline
+            captured["runtime_env"] = kwargs["runtime_env"]
             captured["at"] = time.monotonic()
 
         def close(self):
@@ -564,10 +565,12 @@ def test_run_session_bounds_subtree_by_startup_remaining_not_session_timeout(mon
     monkeypatch.setattr(remote_l3_session, "_health_loop", lambda *args: None)
 
     try:
-        remote_l3_session.run_session(_manifest(session_timeout_s=0.01, startup_remaining_s=50.0), ready_w)
+        manifest = _manifest(session_timeout_s=0.01, startup_remaining_s=50.0, runtime_env={"ring_heap": 4096})
+        remote_l3_session.run_session(manifest, ready_w)
     finally:
         os.close(ready_r)
 
+    assert captured["runtime_env"].ring_heap == [4096] * 4
     budget = captured["deadline"] - captured["at"]
     # ~50s startup budget, not the 0.01s runtime command timeout.
     assert 40.0 < budget <= 50.0

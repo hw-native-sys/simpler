@@ -34,7 +34,7 @@ protected:
     void SetUp() override {
         NativeAdmissionTest::SetUp();
         runner = std::make_unique<CaptureRunner>();
-        ASSERT_EQ(runner->execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+        ASSERT_EQ(runner->latch_test_kernel(), 0);
         auto &state = runner->kernel_execution_state();
         ASSERT_EQ(state.initialize(0, make_onboard_kernel_context_ops()), 0);
         ASSERT_EQ(state.mark_ready_enqueued(), 0);

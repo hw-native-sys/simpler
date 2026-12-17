@@ -45,8 +45,7 @@ The metadata line is also the quickest way to verify per-ring runtime sizing.
 For example, after running with:
 
 ```python
-# In the scene test's CASES entry -- ring sizing is per task, so it travels with
-# the case rather than with the process:
+# In a scene test's CASES entry, declare the capacity used at worker initialization.
 "config": {
     "runtime_env": {
         "ring_task_window": [8192, 16384, 131072, 524288],

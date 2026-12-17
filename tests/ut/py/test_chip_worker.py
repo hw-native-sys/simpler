@@ -104,56 +104,68 @@ class TestCallConfig:
         config = CallConfig()
         r = repr(config)
         assert "enable_chip_swimlane=0" in r
-        # Ring sizing only shows in repr when set.
         assert "ring_heap" not in r
 
+    def test_rejects_per_call_capacities(self):
+        with pytest.raises(AttributeError, match="runtime_env"):
+            CallConfig().runtime_env = RuntimeEnv()
+
+
+class TestRuntimeEnv:
     def test_runtime_env_defaults_and_roundtrip(self):
-        config = CallConfig()
+        env = RuntimeEnv()
         # Each resource reads back as a 4-entry list; unset = all zeros.
-        assert config.runtime_env.ring_task_window == [0, 0, 0, 0]
-        assert config.runtime_env.ring_heap == [0, 0, 0, 0]
-        assert config.runtime_env.ring_dep_pool == [0, 0, 0, 0]
+        assert env.ring_task_window == [0, 0, 0, 0]
+        assert env.ring_heap == [0, 0, 0, 0]
+        assert env.ring_dep_pool == [0, 0, 0, 0]
         # A scalar broadcasts to every ring...
-        config.runtime_env.ring_task_window = 64
-        assert config.runtime_env.ring_task_window == [64, 64, 64, 64]
+        env.ring_task_window = 64
+        assert env.ring_task_window == [64, 64, 64, 64]
         # ...a list sizes each scope-depth ring independently.
-        config.runtime_env.ring_task_window = [16, 32, 128, 256]
-        config.runtime_env.ring_heap = [
+        env.ring_task_window = [16, 32, 128, 256]
+        env.ring_heap = [
             10 * 1024 * 1024,
             64 * 1024 * 1024,
             1536 * 1024 * 1024,
             4 * 1024 * 1024 * 1024,
         ]
-        config.runtime_env.ring_dep_pool = [64, 128, 256, 512]
-        assert config.runtime_env.ring_task_window == [16, 32, 128, 256]
-        assert config.runtime_env.ring_heap == [
+        env.ring_dep_pool = [64, 128, 256, 512]
+        assert env.ring_task_window == [16, 32, 128, 256]
+        assert env.ring_heap == [
             10 * 1024 * 1024,
             64 * 1024 * 1024,
             1536 * 1024 * 1024,
             4 * 1024 * 1024 * 1024,
         ]
-        assert config.runtime_env.ring_dep_pool == [64, 128, 256, 512]
-        config.validate()
-        r = repr(config)
-        assert "runtime_env.ring_task_window=[16, 32, 128, 256]" in r
-        assert "runtime_env.ring_dep_pool=[64, 128, 256, 512]" in r
+        assert env.ring_dep_pool == [64, 128, 256, 512]
+        env.validate()
+        r = repr(env)
+        assert "ring_task_window=[16, 32, 128, 256]" in r
+        assert "ring_dep_pool=[64, 128, 256, 512]" in r
 
-    def test_runtime_env_whole_object_assignment(self):
-        re = RuntimeEnv()
-        re.ring_heap = 1024  # scalar broadcasts to every ring
-        config = CallConfig()
-        config.runtime_env = re
-        assert config.runtime_env.ring_heap == [1024, 1024, 1024, 1024]
+    def test_runtime_env_copy_owns_its_arrays(self):
+        env = RuntimeEnv(ring_task_window=64, ring_heap=[1024, 2048, 3072, 4096], ring_dep_pool=128)
+        snapshot = RuntimeEnv(env)
+        env.ring_task_window = 128
+        env.ring_heap = 8192
+        env.ring_dep_pool = 256
+        assert snapshot.ring_task_window == [64] * 4
+        assert snapshot.ring_heap == [1024, 2048, 3072, 4096]
+        assert snapshot.ring_dep_pool == [128] * 4
 
-        re2 = RuntimeEnv()
-        re2.ring_heap = [1024, 2048, 3072, 4096]  # per-ring list
-        config.runtime_env = re2
-        assert config.runtime_env.ring_heap == [1024, 2048, 3072, 4096]
+    def test_worker_rejects_invalid_capacity_before_startup(self):
+        worker = Worker(level=2)
+        try:
+            with pytest.raises(ValueError):
+                worker.init(runtime_env=RuntimeEnv(ring_task_window=3))
+            assert worker._lifecycle is _Lifecycle.NEW
+        finally:
+            worker.close()
 
     def test_runtime_env_per_ring_length_validation(self):
-        config = CallConfig()
+        env = RuntimeEnv()
         with pytest.raises(ValueError):
-            config.runtime_env.ring_task_window = [16, 32, 64]  # must be exactly 4 entries
+            env.ring_task_window = [16, 32, 64]  # must be exactly 4 entries
 
     @pytest.mark.parametrize(
         ("field", "value"),
@@ -166,26 +178,26 @@ class TestCallConfig:
         ],
     )
     def test_runtime_env_validate_rejects(self, field, value):
-        config = CallConfig()
-        setattr(config.runtime_env, field, value)
+        env = RuntimeEnv()
+        setattr(env, field, value)
         with pytest.raises(ValueError):
-            config.validate()
+            env.validate()
 
     def test_runtime_env_per_ring_validate_rejects(self):
-        config = CallConfig()
-        config.runtime_env.ring_task_window = [16, 32, 48, 64]  # 48 not a power of 2
+        env = RuntimeEnv()
+        env.ring_task_window = [16, 32, 48, 64]  # 48 not a power of 2
         with pytest.raises(ValueError):
-            config.validate()
+            env.validate()
 
-        config = CallConfig()
-        config.runtime_env.ring_heap = [1024, 512, 2048, 4096]  # 512 below min 1024
+        env = RuntimeEnv()
+        env.ring_heap = [1024, 512, 2048, 4096]  # 512 below min 1024
         with pytest.raises(ValueError):
-            config.validate()
+            env.validate()
 
-        config = CallConfig()
-        config.runtime_env.ring_dep_pool = [4, 8, 2**31, 16]  # 2**31 above INT32_MAX
+        env = RuntimeEnv()
+        env.ring_dep_pool = [4, 8, 2**31, 16]  # 2**31 above INT32_MAX
         with pytest.raises(ValueError):
-            config.validate()
+            env.validate()
 
 
 # ============================================================================
@@ -377,7 +389,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             "    return &contract;\n"
             "}\n"
             "int simpler_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, const uint8_t *, size_t,\n"
-            "                 const uint8_t *, size_t, const CallConfig *, int, const void *, uint64_t) {\n"
+            "                 const uint8_t *, size_t, const RuntimeEnv *, int, const void *, uint64_t) {\n"
             "    auto *context = static_cast<Context *>(ctx);\n"
             "    ++program_inits; enter_init();\n"
             "    context->initialized = 1;\n"
@@ -416,7 +428,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             with source.open("a", encoding="utf-8") as output:
                 output.write(
                     "int simpler_kernel_mode_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, "
-                    "const uint8_t *, size_t, const uint8_t *, size_t, const CallConfig *cfg, uint64_t generation) {\n"
+                    "const uint8_t *, size_t, const uint8_t *, size_t, const RuntimeEnv *cfg, uint64_t generation) {\n"
                     "    auto *context = static_cast<Context *>(ctx);\n"
                     "    enter_init();\n"
                     "    if (cfg == nullptr || generation == 0 || context->initialized != 0) std::abort();\n"
@@ -2205,7 +2217,10 @@ class TestWorkerNativeChip:
         target = ChipCallable.build(signature=[], func_name="native_owner", binary=b"\0", children=[])
         handle = owner.register(target)
         try:
-            owner.init()
+            env = RuntimeEnv(ring_task_window=64)
+            owner.init(runtime_env=env)
+            env.ring_task_window = 128
+            assert owner._runtime_env is not None and owner._runtime_env.ring_task_window == [64] * 4
             native = owner._chip_worker
             assert native is not None
             assert isinstance(native, _ChipWorker)
@@ -2249,13 +2264,13 @@ class TestWorkerNativeChip:
             bins.dispatcher_path = Path("dispatcher.so")
             bins.sim_context_path = Path("sim.so")
             bins.sdma_warmup_path = Path("warmup.o")
-        config = CallConfig()
+        config = RuntimeEnv(ring_task_window=64)
         task_module._initialize_chip_runtime(
             fake,
             3,
             bins,
             log_level=30,
-            prewarm_config=config,
+            runtime_env=config,
             enable_sdma=True,
             collect_across_runs=True,
             workspace_budget_bytes=1234,
@@ -3914,9 +3929,6 @@ class TestMailboxConfigRoundtrip:
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
         cfg.enable_scope_stats = True
-        cfg.runtime_env.ring_task_window = [16, 32, 128, 256]
-        cfg.runtime_env.ring_heap = [1024, 2048, 4096, 8192]
-        cfg.runtime_env.ring_dep_pool = [64, 128, 256, 512]
         cfg.output_prefix = "/tmp/out"
 
         buf = bytearray(_OFF_CONFIG + _CFG_FMT.size)
@@ -3931,16 +3943,13 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
             cfg.calendar_pgo_mode,
-            *cfg.runtime_env.ring_task_window,
-            *cfg.runtime_env.ring_heap,
-            *cfg.runtime_env.ring_dep_pool,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1152
+        assert _CFG_FMT.size == 1056
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 24) == (cfg.core_swimlane_ring_size_mib,)
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.calendar_pgo_mode,)
-        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 32) == (16, 32, 128, 256)
+        assert buf[_OFF_CONFIG + 32 : _OFF_CONFIG + 41] == b"/tmp/out\0"
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_l0
@@ -3950,9 +3959,6 @@ class TestMailboxConfigRoundtrip:
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
         assert decoded.enable_scope_stats is True
-        assert decoded.runtime_env.ring_task_window == [16, 32, 128, 256]
-        assert decoded.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
-        assert decoded.runtime_env.ring_dep_pool == [64, 128, 256, 512]
         assert decoded.output_prefix == "/tmp/out"
         ranked = _read_config_from_mailbox(memoryview(buf), chip_rank=2, capture_index=7)
         assert ranked.output_prefix == "/tmp/out/rank2/d7"
@@ -3977,20 +3983,6 @@ class TestMailboxConfigRoundtrip:
         assert _level_capture_prefix("/tmp/out", unattached) == "/tmp/out"
         assert _level_capture_prefix("", attached) == ""
         assert _level_capture_prefix("/tmp/out", attached) == "/tmp/out/node4"
-
-    def test_chip_process_config_roundtrip_keeps_l0_size(self):
-        from simpler.chip_process import _pack_config, _unpack_config  # noqa: PLC0415
-
-        source = CallConfig()
-        source.enable_core_swimlane = True
-        source.core_swimlane_ring_size_mib = 128
-        source.calendar_pgo_mode = "graph_only"
-        source.output_prefix = "/tmp/out"
-        decoded = _unpack_config(_pack_config(source))
-        assert decoded is not None
-        assert decoded.enable_core_swimlane
-        assert decoded.core_swimlane_ring_size_mib == 128
-        assert decoded.calendar_pgo_mode == 1
 
     def test_rank_directory_covers_every_diagnostic(self):
         # rankN/dN separates one ChipWorker child's artifacts from its siblings',
@@ -4018,9 +4010,6 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
                 cfg.calendar_pgo_mode,
-                *cfg.runtime_env.ring_task_window,
-                *cfg.runtime_env.ring_heap,
-                *cfg.runtime_env.ring_dep_pool,
                 cfg.output_prefix.encode(),
             )
             return _read_config_from_mailbox(memoryview(buf), chip_rank=1, capture_index=0)
