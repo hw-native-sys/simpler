@@ -46,6 +46,37 @@ def check_projection(path, devices, *, binding, entry):
     return inspect_projection(path, devices, binding, entry)
 
 
+def check_index_publication(kernels, rounds, roles, key):
+    """Check the in-place writer and the first die-wide Scan rendezvous in one Run."""
+
+    def role(event):
+        return roles[event["device_id"], str(event["task_id"])]
+
+    device = key.device_ids[0]
+    writer = device, key.cores[7]
+    records = key.outputs["records"]
+    assert (records.device_id, records.core) != writer
+    assert len(key.targets) == 4
+    for row in key.targets:
+        assert len(row) == 32 and all((ep.device_id, ep.core) == writer for ep in row[-4:])
+    markers, publication, releases = [], [], []
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] == "block" and role(first) == 132 and (first["device_id"], first["core_id"]) == writer:
+            markers.append(first["monotonic_ns"])
+        if first["kind"] == "group" and role(first) == 132:
+            publication.append(barrier["last"]["monotonic_ns"])
+        if first["kind"] == "group" and role(first) == 138 and first["group_id"] == 4:
+            assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, range(30))
+            releases.append(min(e["monotonic_ns"] for e in barrier["releases"].values()))
+    # K shares the records at its fourth Group round and retires all replica writes at its fifth.
+    assert len(publication) == 5 and len(releases) == 2
+    shared, retired = sorted(publication)[-2:]
+    assert sum(shared <= marker <= retired for marker in markers) == 1, "missing delayed K writer rendezvous"
+    latest = max(end["monotonic_ns"] for begin, end in kernels.values() if role(begin) == 132)
+    assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
+
+
 def _layer_orders(binding, child):
     stages = binding.stages
     front = stages["front"]
@@ -168,6 +199,8 @@ def _layer(binding, path):
         }, (d, role)
     for d in devices:
         _ordered([(kernel, _bounds(actual[d, tasks[d][kernel]])) for kernel in (138, 134, 26)])
+    if binding.stages["key"].arguments.scalar(8):
+        check_index_publication(kernels, rounds, lookup, binding.stages["key"])
     expected = _layer_groups(binding, orders)
     observed = defaultdict(set)
     evidence = []

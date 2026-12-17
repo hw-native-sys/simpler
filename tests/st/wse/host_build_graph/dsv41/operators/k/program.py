@@ -177,7 +177,7 @@ def _kernel(compiler, name, signature, build_dir, pto_isa_root):
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", fused_k=False):
     compiler = Compiler(platform, k_postprocess=k_postprocess, fused_k=fused_k)
-    pipeline = _kernel(compiler, "pipeline.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 10, build_dir, pto_isa_root)
+    pipeline = _kernel(compiler, "pipeline.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 11, build_dir, pto_isa_root)
     return [(132, pipeline)]
 
 

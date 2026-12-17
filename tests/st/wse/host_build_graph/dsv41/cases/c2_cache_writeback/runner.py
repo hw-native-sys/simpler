@@ -98,6 +98,7 @@ def run_case(
             blocks = tuple(range(8)) if scan else application.CACHE_OWNERS
             observations.extend(verification.records(plan, scope, blocks, application.PROBE_BLOCK))
             for key in plan.keys:
+                assert key.arguments.scalar(8) == inputs.get("publish_delay_iters", 0)
                 assert key.members == scope[:8] and key.owner == scope[0]
                 assert [(e.child, e.core) for e in key.outputs["input_k64"]] == [(0, r) for r in range(8)]
             if scan is not None:

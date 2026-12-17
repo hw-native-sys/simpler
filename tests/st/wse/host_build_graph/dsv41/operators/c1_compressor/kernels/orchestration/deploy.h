@@ -86,7 +86,7 @@ inline void submit(const ChipTaskArgs &args) {
         const auto word = args.scalar<uint64_t>(Scalars - 3 + i / 9);
         const auto rank = unsigned((word >> (7 * (i % 9))) & 127);
         if (rank >= 80) throw std::invalid_argument("invalid C1 logical projection rank");
-        const uint64_t following = batches == 2 ? check_input(args.tensor(2 * Blocks + i).ref()) : 0;
+        const uint64_t second_input = batches == 2 ? check_input(args.tensor(2 * Blocks + i).ref()) : 0;
         uint64_t prefix = 0, home = 0;
         if (writers & (1u << i)) {
             const auto &dest = args.tensor(next++).ref();
@@ -98,7 +98,7 @@ inline void submit(const ChipTaskArgs &args) {
             prefix = dest.buffer.addr + 2 * dest.start_offset;
             home = pool.buffer.addr + pool.start_offset;
         }
-        b.add_scalar(rank, device, group, mode, batches, following, prefix, home);
+        b.add_scalar(rank, device, group, mode, batches, second_input, prefix, home);
         launch.placement.emplace_back(cores.core_at(i));
         launch.block_args.push_back(&b);
     }

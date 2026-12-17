@@ -29,7 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.common.topology import LI_GROUPS
 
 
 def make_inputs(case):
-    start = {"cross_page_two_batches": 251, "scan_top512": 1059}.get(case, 11)
+    start = {"cross_page_two_batches": 251, "delayed_index_writer": 251, "scan_top512": 1059}.get(case, 11)
     rng = np.random.default_rng(41083)
     split = np.array([0, 2, 1], "<u4")
     combined = np.array([1, 0, 2], "<u4")
@@ -66,8 +66,10 @@ def make_inputs(case):
         angles = rng.uniform(-1, 1, (4, 32))
         rotation = np.stack((np.cos(angles), np.sin(angles)), axis=-1).astype("<f4")
         batches.append(dict(start=start + offset, x=x, rotation=rotation))
-    if case == "scan_top512":
+    if case in ("scan_top512", "delayed_index_writer"):
         inputs["query"] = sample(2)
+    if case == "delayed_index_writer":
+        inputs["publish_delay_iters"] = 8_388_608
     return dict(inputs, compressor=compressor, key_parameters=key_parameters, batches=batches)
 
 

@@ -197,6 +197,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         rows=rows,
         quant_mode=indexer_qw.index_quant_mode(options),
     )
+    kin["publish_delay_iters"] = options.get("publish_delay_iters", 0)
     k = key.prepare(
         batch,
         dict(kin, index_cache=index.result, start=start, kernel_id=132, group_id=groups[1], prefix_rows=rows),
@@ -215,7 +216,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         batch, params, device_ids=devices, placement=front["hc"]["cores"], targets=k.prefix, group_id=groups[0]
     )
     for i, v in enumerate(k.prefix):
-        e = compressed.fields[i, "latent"]
+        e = compressed.fields[i, "k_prefix0" if ratio == 1 else "latent"]
         if e.address.identity != v.address.identity or e.address.base != v.base or e.nbytes != v.nbytes:
             raise ValueError("compressor latent differs from K input prefix")
     tasks = {f"c{ratio}_compress": compressed.arguments, "k_project": (k.arguments, TaskArgs(), TaskArgs(), TaskArgs())}

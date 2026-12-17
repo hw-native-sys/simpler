@@ -206,7 +206,7 @@ def test_k_orchestration_signatures():
         k.build(build_dir="build")
     post, pipeline = kernel.call_args_list
     assert post.args[2] == [k.D.IN] * 5 + [k.D.INOUT] * 5 + [k.D.SCALAR]
-    assert pipeline.args[2] == [k.D.INOUT, k.D.IN] + [k.D.SCALAR] * 10
+    assert pipeline.args[2] == [k.D.INOUT, k.D.IN] + [k.D.SCALAR] * 11
 
 
 def test_a5_pre_mix_rounds_between_k16_fragments():

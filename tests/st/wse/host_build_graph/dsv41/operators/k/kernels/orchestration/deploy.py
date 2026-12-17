@@ -284,6 +284,9 @@ def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, 
                     ):
                         raise ValueError("K in-place replica must reside on its receiving Core")
                     args.add_tensor(view.tensor, TensorArgType.INOUT)
+        delay = inputs.get("publish_delay_iters", 0)
+        if type(delay) is not int or not 0 <= delay <= 16_777_216 or (delay and pages is None):
+            raise ValueError("K publication delay requires in-place cache writes and 0 to 16777216 iterations")
         scalars = (
             8,
             rows,
@@ -293,6 +296,7 @@ def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, 
             inputs.get("kernel_id", 4),
             int(pages is not None),
             start,
+            delay,
             *pack_core_list(cores),
         )
     for value in scalars:

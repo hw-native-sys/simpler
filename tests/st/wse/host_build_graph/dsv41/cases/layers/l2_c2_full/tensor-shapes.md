@@ -98,6 +98,14 @@ and the completed Query and Window deliveries. Its last Group 2 round
 covers the final output writes before WO reads the sixteen BF16 outputs.
 WO through FFN accounts for 20 Tasks and 464 Blocks.
 
+K138 enters Group 4 on all 480 PEs before the first remote index read.
+Child 0 depends on K132. Other Devices can enter the barrier earlier.
+The delayed-writer regression holds Core 7 after K132 shares the records
+from Core 0. Its four PEs rendezvous locally before writing their replica.
+The trace must show K132 completing before the first Scan barrier release.
+The test also compares all split codes, scales and combined records against
+the four source rows at each of the eight physical destinations.
+
 Each child decodes 150 Scan Tensors and three physical row words from
 the [Scan contract](../../common/tensor-shapes.md#retrieval-scan-and-selection).
 The attention descriptor contains 80 workspace, Query, Window and page
@@ -246,7 +254,7 @@ and orchestration code lives in `kernels/orchestration`.
 
 | Component | Build and runtime behavior |
 | --------- | -------------------------- |
-| K | The single-core entry point in `operators/k/program.py` takes five input tensors, five read/write tensors and one scalar. The pipeline takes two tensors and ten scalars. |
+| K | The single-core entry point in `operators/k/program.py` takes five input tensors, five read/write tensors and one scalar. The pipeline takes two tensors and eleven scalars. |
 | Q and index cache | The Q postprocessing descriptor uses mode 3 for fused Q and preserves modes 0, 1 and 2. `require_index_cache_basis` checks the K cache layout. |
 | QA normalization and C2 compression | L2 passes `flash_norm=True` to the MLA front end and compressor to set `DSV41_LAYER_RMS_NORM_EPS` to `1e-20f`. Standalone operators default to `1e-6f`. |
 | Index quantization | For exponent 0, `encode_main_group` uses `TANDS` to preserve the sign bit before conversion. For exponent 255, it clears the group with `TEXPANDS` and returns. `TLOAD` and `TSTORE` transfer eight bytes per group. |
