@@ -2111,6 +2111,10 @@ public:
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         return retired_pinned_host_storage_.capacity();
     }
+    void shrink_retired_pinned() {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        retired_pinned_host_storage_.shrink_to_fit();
+    }
 };
 }  // namespace
 
@@ -2296,6 +2300,9 @@ TEST_F(NativeAdmissionTest, PinnedSchedulerHostUnpublishedFinalizeZeroAllocAndEx
         void *dev = nullptr;
         void *host = nullptr;
         ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev, &host, SchedulerStorageKind::Execution), 0);
+        ASSERT_EQ(runner.retired_pinned_count(), 0U);
+        ASSERT_GE(runner.retired_pinned_capacity(), 2U);
+        runner.shrink_retired_pinned();
         ASSERT_EQ(runner.retired_pinned_capacity(), 0U);
         ASSERT_EQ(control().live_host_allocations, 1U);
 
@@ -2328,6 +2335,90 @@ TEST_F(NativeAdmissionTest, PinnedSchedulerHostUnpublishedFinalizeZeroAllocAndEx
 
         external_ref.reset();
         ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostAllocAndFreeDoubleFaultRetainsForFinalizeRetry) {
+    auto reset_faults = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_rc = 0;
+    });
+
+    // Part 1: Initial acquire hits rtMallocHost failure returning non-null + rtFreeHost failure.
+    // Must not fall back to regular host memory; retains candidate for reclaim/finalize retry.
+    {
+        PinnedSchedulerRunner runner;
+        control().host_alloc_rc = -4405;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_rc = -4406;
+
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), -4406
+        );
+        EXPECT_EQ(dev0, nullptr);
+        EXPECT_EQ(host0, nullptr);
+        EXPECT_EQ(runner.slot_exec_host(0), nullptr);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        EXPECT_EQ(runner.reclaim_prepared(), -4406);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        EXPECT_EQ(runner.finalize(), -4406);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_free_rc = 0;
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // Part 2: Growth over an existing healthy pinned slot hits alloc + free double fault.
+    // Must keep the healthy slot untouched and retain the failed candidate for finalize retry.
+    {
+        PinnedSchedulerRunner runner;
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0
+        );
+        ASSERT_NE(runner.slot_exec_host(0), nullptr);
+        ASSERT_TRUE(runner.slot_exec_host(0)->is_pinned());
+        void *healthy_raw = runner.slot_exec_host(0)->pinned_storage;
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_alloc_rc = -4407;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_rc = -4408;
+
+        void *dev1 = nullptr;
+        void *host1 = nullptr;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(0, 1024, 128, &dev1, &host1, SchedulerStorageKind::Execution), -4408
+        );
+        EXPECT_EQ(dev1, nullptr);
+        EXPECT_EQ(host1, nullptr);
+        ASSERT_NE(runner.slot_exec_host(0), nullptr);
+        ASSERT_TRUE(runner.slot_exec_host(0)->is_pinned());
+        EXPECT_EQ(runner.slot_exec_host(0)->pinned_storage, healthy_raw);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        EXPECT_EQ(runner.finalize(), -4408);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+
+        control().host_free_rc = 0;
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
         EXPECT_EQ(control().live_host_allocations, 0U);
     }
 }

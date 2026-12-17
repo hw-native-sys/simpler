@@ -72,7 +72,16 @@ struct AlignedImageStorage {
         void *next = nullptr;
         const int rc = alloc_pinned(&next, needed);
         if (rc != 0 || next == nullptr) {
-            if (next != nullptr) (void)free_pinned(next);
+            if (next != nullptr) {
+                const int free_rc = free_pinned(next);
+                if (free_rc != 0) {
+                    storage.reset();
+                    capacity = 0;
+                    pinned_storage = next;
+                    pinned_capacity = needed;
+                    return free_rc;
+                }
+            }
             return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
         }
         storage.reset();

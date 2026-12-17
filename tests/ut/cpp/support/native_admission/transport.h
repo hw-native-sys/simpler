@@ -45,6 +45,8 @@ struct Control {
     bool allocation_failure_with_storage{false};
     std::vector<std::pair<void *, size_t>> allocated_device_blocks;
     int host_alloc_rc{0};
+    bool host_alloc_failure_with_storage{false};
+    int host_free_rc{0};
     size_t host_allocations{0};
     size_t live_host_allocations{0};
     void *selected_host_free{nullptr};

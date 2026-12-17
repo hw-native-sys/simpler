@@ -945,6 +945,191 @@ TEST_F(LaunchEntryArgs, MixedPinnedAndNonPinnedPrerequisitesPublishPartiallyFrom
     ASSERT_EQ(pinned_owner->release_pinned(free_pinned), 0);
 }
 
+TEST_F(LaunchEntryArgs, PinnedAllocFailureAndCleanupFailureRetainOwnershipForRetry) {
+    int live_allocations = 0;
+    int free_calls = 0;
+    int free_rc = -4322;
+    void *leaked_candidate = nullptr;
+
+    auto failing_alloc = [&](void **ptr, size_t bytes) -> int {
+        leaked_candidate = std::malloc(bytes);
+        if (leaked_candidate != nullptr) ++live_allocations;
+        *ptr = leaked_candidate;
+        return -4321;
+    };
+    auto ok_alloc = [&](void **ptr, size_t bytes) -> int {
+        *ptr = std::malloc(bytes);
+        if (*ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        ++live_allocations;
+        return 0;
+    };
+    auto free_pinned = [&](void *ptr) -> int {
+        ++free_calls;
+        if (free_rc != 0) return free_rc;
+        std::free(ptr);
+        --live_allocations;
+        return 0;
+    };
+
+    // Case 1: Empty cache hits alloc failure + free failure; candidate is retained in retired without reallocating.
+    {
+        std::shared_ptr<AlignedImageStorage> cache;
+        std::vector<std::shared_ptr<AlignedImageStorage>> retired;
+        retired.reserve(4);
+        const size_t cap_before = retired.capacity();
+        void *out = nullptr;
+        bool cleanup_failed = false;
+
+        EXPECT_EQ(
+            PreparedRunResources::acquire_pinned_image(
+                cache, retired, 128, 64, failing_alloc, free_pinned, &out, &cleanup_failed
+            ),
+            -4322
+        );
+        EXPECT_TRUE(cleanup_failed);
+        EXPECT_EQ(out, nullptr);
+        EXPECT_EQ(cache, nullptr);
+        ASSERT_EQ(retired.size(), 1U);
+        EXPECT_EQ(retired.capacity(), cap_before);
+        EXPECT_TRUE(retired[0]->is_pinned());
+        EXPECT_EQ(retired[0]->pinned_storage, leaked_candidate);
+        EXPECT_EQ(live_allocations, 1);
+        EXPECT_EQ(free_calls, 1);
+
+        free_rc = 0;
+        EXPECT_EQ(retired[0]->release_pinned(free_pinned), 0);
+        EXPECT_FALSE(retired[0]->is_pinned());
+        EXPECT_EQ(live_allocations, 0);
+        EXPECT_EQ(free_calls, 2);
+    }
+
+    // Case 2: Existing healthy pinned cache is preserved when growth hits alloc + cleanup double fault.
+    {
+        std::shared_ptr<AlignedImageStorage> cache;
+        std::vector<std::shared_ptr<AlignedImageStorage>> retired;
+        void *initial_out = nullptr;
+        bool cleanup_failed = true;
+        ASSERT_EQ(
+            PreparedRunResources::acquire_pinned_image(
+                cache, retired, 128, 64, ok_alloc, free_pinned, &initial_out, &cleanup_failed
+            ),
+            0
+        );
+        EXPECT_FALSE(cleanup_failed);
+        ASSERT_NE(cache, nullptr);
+        ASSERT_TRUE(cache->is_pinned());
+        void *healthy_raw = cache->pinned_storage;
+        EXPECT_EQ(live_allocations, 1);
+
+        free_rc = -4322;
+        void *grown_out = nullptr;
+        EXPECT_EQ(
+            PreparedRunResources::acquire_pinned_image(
+                cache, retired, 512, 64, failing_alloc, free_pinned, &grown_out, &cleanup_failed
+            ),
+            -4322
+        );
+        EXPECT_TRUE(cleanup_failed);
+        EXPECT_EQ(grown_out, nullptr);
+        ASSERT_TRUE(cache->is_pinned());
+        EXPECT_EQ(cache->pinned_storage, healthy_raw);
+        ASSERT_EQ(retired.size(), 1U);
+        EXPECT_TRUE(retired[0]->is_pinned());
+        EXPECT_EQ(retired[0]->pinned_storage, leaked_candidate);
+        EXPECT_EQ(live_allocations, 2);
+
+        free_rc = 0;
+        EXPECT_EQ(retired[0]->release_pinned(free_pinned), 0);
+        EXPECT_EQ(cache->release_pinned(free_pinned), 0);
+        EXPECT_EQ(live_allocations, 0);
+    }
+}
+
+TEST_F(LaunchEntryArgs, MixedPinnedAndNonPinnedPartialPublishFailureRetainsSubmittedPinnedOwner) {
+    int live_allocations = 0;
+    auto alloc_pinned = [&](void **ptr, size_t bytes) -> int {
+        *ptr = std::malloc(bytes);
+        if (*ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        ++live_allocations;
+        return 0;
+    };
+    auto free_pinned = [&](void *ptr) -> int {
+        std::free(ptr);
+        --live_allocations;
+        return 0;
+    };
+
+    std::shared_ptr<AlignedImageStorage> slot_owner;
+    std::vector<std::shared_ptr<AlignedImageStorage>> retired;
+    void *pinned_host = nullptr;
+    ASSERT_EQ(
+        PreparedRunResources::acquire_pinned_image(
+            slot_owner, retired, 256, 128, alloc_pinned, free_pinned, &pinned_host
+        ),
+        0
+    );
+    ASSERT_EQ(live_allocations, 1);
+    std::memset(pinned_host, 0x5a, 256);
+
+    std::array<unsigned char, 64> non_pinned_src{};
+    non_pinned_src.fill(0xa5);
+    std::array<unsigned char, 256> dst_pinned{};
+    std::array<unsigned char, 64> dst_non_pinned{};
+
+    const HostMetadataRegion regions[] = {
+        {dst_pinned.data(), pinned_host, dst_pinned.size()},
+        {dst_non_pinned.data(), non_pinned_src.data(), dst_non_pinned.size()},
+    };
+    RuntimeLaunchMetadata metadata;
+    {
+        const std::shared_ptr<const AlignedImageStorage> owners[] = {slot_owner};
+        ASSERT_EQ(metadata.prepare(regions, 2, true, nullptr, {}, owners, 1), 0);
+    }
+    EXPECT_EQ(metadata.non_pinned_size(), dst_non_pinned.size());
+
+    std::vector<std::byte> staging(metadata.non_pinned_size());
+    std::vector<std::shared_ptr<const AlignedImageStorage>> retained_pinned;
+    int copy_calls = 0;
+    auto copy = [&](void *dst, const void *src, size_t len) -> int {
+        ++copy_calls;
+        if (copy_calls == 1) {
+            EXPECT_EQ(src, pinned_host);
+            std::memcpy(dst, src, len);
+            return 0;
+        }
+        return -5555;
+    };
+    EXPECT_EQ(metadata.publish(staging.data(), staging.size(), copy, &retained_pinned), -5555);
+    EXPECT_EQ(copy_calls, 2);
+    ASSERT_EQ(retained_pinned.size(), 1U);
+    EXPECT_EQ(retained_pinned[0].get(), slot_owner.get());
+    EXPECT_GT(slot_owner.use_count(), 1);
+
+    // Next run must detach a distinct pinned buffer rather than overwriting the in-flight DMA source.
+    void *next_pinned_host = nullptr;
+    ASSERT_EQ(
+        PreparedRunResources::acquire_pinned_image(
+            slot_owner, retired, 256, 128, alloc_pinned, free_pinned, &next_pinned_host
+        ),
+        0
+    );
+    EXPECT_NE(next_pinned_host, pinned_host);
+    EXPECT_EQ(retired.size(), 1U);
+    EXPECT_EQ(live_allocations, 2);
+    std::memset(next_pinned_host, 0x99, 256);
+
+    const auto *retained_bytes = static_cast<const unsigned char *>(pinned_host);
+    for (size_t i = 0; i < 256; ++i)
+        EXPECT_EQ(retained_bytes[i], 0x5a);
+
+    retained_pinned.clear();
+    EXPECT_EQ(retired[0].use_count(), 1);
+    ASSERT_EQ(retired[0]->release_pinned(free_pinned), 0);
+    retired.clear();
+    ASSERT_EQ(slot_owner->release_pinned(free_pinned), 0);
+    EXPECT_EQ(live_allocations, 0);
+}
+
 TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCases) {
     auto make_h2d = [](uint64_t addr, uint32_t bytes, uint64_t buf_size = 0) {
         ChipTensor t{};

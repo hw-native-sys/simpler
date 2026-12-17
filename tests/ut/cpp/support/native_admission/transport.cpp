@@ -92,11 +92,11 @@ int rtMallocHost(void **ptr, uint64_t bytes, uint16_t) {
     auto &c = native_admission_transport::control();
     ++c.host_allocations;
     *ptr = nullptr;
-    if (c.host_alloc_rc != 0) return c.host_alloc_rc;
+    if (c.host_alloc_rc != 0 && !c.host_alloc_failure_with_storage) return c.host_alloc_rc;
     *ptr = std::malloc(bytes);
     if (*ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     ++c.live_host_allocations;
-    return 0;
+    return c.host_alloc_rc;
 }
 int rtFreeHost(void *ptr) {
     auto &c = native_admission_transport::control();
@@ -104,6 +104,7 @@ int rtFreeHost(void *ptr) {
         ++c.selected_host_free_attempts;
         if (c.selected_host_free_rc != 0) return c.selected_host_free_rc;
     }
+    if (ptr != nullptr && c.host_free_rc != 0) return c.host_free_rc;
     if (ptr != nullptr) --c.live_host_allocations;
     std::free(ptr);
     return 0;

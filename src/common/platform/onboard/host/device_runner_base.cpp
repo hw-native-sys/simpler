@@ -1632,6 +1632,7 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     int host_rc = -1;
+    bool cleanup_failed = false;
     if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel()) {
         host_rc = PreparedRunResources::acquire_pinned_image(
             bind.host, retired_pinned_host_storage_, bytes, alignment,
@@ -1641,8 +1642,16 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
             [](void *ptr) {
                 return static_cast<int>(rtFreeHost(ptr));
             },
-            &host
+            &host, &cleanup_failed
         );
+        if (host_rc != 0 && cleanup_failed) {
+            LOG_ERROR(
+                "scheduler-state storage: slot %u failed to free pinned candidate after allocation failure (%d); "
+                "retained for teardown retry",
+                pipeline_slot, host_rc
+            );
+            return host_rc;
+        }
     }
     if (host_rc != 0) {
         if (bind.host && bind.host->is_pinned()) {
