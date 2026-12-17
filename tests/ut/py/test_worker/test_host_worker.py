@@ -4319,6 +4319,37 @@ class TestRunHandle:
         assert events[-1] == "close"
         assert not worker._abandoned_run_handles
 
+    def test_mpi_route_loss_holds_host_pins_until_supervisor_exit(self):
+        worker, events = self._submission_failure_worker(failures=2)
+
+        def bad_graph(*_args):
+            raise ValueError("bad graph")
+
+        with pytest.raises(ValueError, match="bad graph"):
+            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+
+        (handle,) = worker._abandoned_run_handles
+        view = memoryview(bytearray(1))
+        handle._resources.mpi_host_views[cast(Any, "input")] = view
+
+        def close(*, startup_abort):
+            assert not startup_abort and events[-1] == "close"
+            raise RuntimeError("unconfirmed route")
+
+        launch = SimpleNamespace(close=close, supervisor_exited=False)
+        worker._owned_mpi_launch = cast(Any, launch)
+        with pytest.raises(RuntimeError, match="unconfirmed route"):
+            worker.close()
+        assert view.nbytes == 1
+        assert handle in worker._abandoned_run_handles
+
+        launch.supervisor_exited = True
+        with pytest.raises(RuntimeError, match="unconfirmed route"):
+            worker.close()
+        with pytest.raises(ValueError, match="released memoryview"):
+            _ = view.nbytes
+        assert not worker._abandoned_run_handles
+
     def test_unsettled_graph_cancellation_retains_host_mappings_until_tree_exit(self, monkeypatch):
         worker, events = self._submission_failure_worker(failures=2)
         active_runs: set[int] = set()

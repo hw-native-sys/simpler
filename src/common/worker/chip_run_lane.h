@@ -123,7 +123,7 @@ public:
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
         ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane,
-        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr, bool defer_launch = false
     );
 
     void drain();

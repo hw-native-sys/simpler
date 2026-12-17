@@ -958,6 +958,55 @@ def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch):
     launch.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("entry", "mount", "limit", "usage"),
+    [
+        ("0::", "", "memory.max", "memory.current"),
+        ("7:cpu,memory:", "memory/", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ],
+)
+def test_mpi_staging_respects_nested_memory_controller(monkeypatch, entry, mount, limit, usage):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    mib = 1024 * 1024
+    root = f"/sys/fs/cgroup/{mount}"
+    files = {
+        "/proc/meminfo": "MemAvailable: 67108864 kB",
+        "/proc/self/cgroup": f"4:pids:/other\n{entry}/job/rank",
+        root + limit: "max",
+        root + "job/" + limit: str(200 * mib),
+        root + "job/" + usage: str(100 * mib),
+        root + "job/rank/" + limit: str(160 * mib),
+        root + "job/rank/" + usage: str(20 * mib),
+    }
+
+    def read(path):
+        try:
+            return files[path.as_posix()]
+        except KeyError as exc:
+            raise FileNotFoundError from exc
+
+    with monkeypatch.context() as patch:
+        patch.setattr(limits.Path, "read_text", read)
+        assert limits.mpi_staging_limit(1, limits.MAX_FRAME_BYTES) == 6
+        files[root + "job/rank/" + usage] = str(110 * mib)
+        assert limits.mpi_staging_limit(1, limits.MAX_FRAME_BYTES) == 3
+
+
+def test_mpi_staging_grant_accounts_for_local_ranks_shared_memory_and_receipts(monkeypatch):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    budget = limits.MAX_FRAME_BYTES
+    monkeypatch.setattr(limits, "_available_host_bytes", lambda: 16 * budget)
+    shm = SimpleNamespace(f_bavail=7, f_frsize=budget)
+    monkeypatch.setattr(limits.os, "statvfs", lambda _path: shm, raising=False)
+    assert limits.mpi_staging_limit(2, budget) == 8
+    assert limits.mpi_staging_limit(2, budget, executor=True) == 3
+    assert limits.mpi_staging_limit(2, 2 * (limits.FRAME_HEADER_BYTES + 1)) == 2
+    shm.f_bavail = 1
+    assert limits.mpi_staging_limit(2, budget, executor=True) == 1
+
+
 @pytest.mark.parametrize("ips", ["192.0.2.1", [], [None, None], [1], ["invalid"], ["::1"]])
 @pytest.mark.parametrize("nested", [False, True])
 def test_l3_subworker_placement_requires_one_ipv4_or_none_per_worker(ips, nested):
@@ -1732,6 +1781,34 @@ def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monke
         failure.request.assert_not_called()
     worker.close.assert_called_once()
     reporter.finish.assert_called_once_with([])
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
+def test_l2_checks_queued_cancel_before_first_wait(monkeypatch, staged, queued):
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+
+    spec = MpiDirectTopology.from_dict(_topology_dict()).executors[0]
+    channel = runtime_mod._ExecutorFrameSocket(None, None, spec, 1, 1.0)
+    status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
+    future = encode_frame(FrameHeader(FrameType.TASK_STAGE, 1, 0, 19), b"future")
+    cancel = encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 0, 7), b"")
+    incoming = iter([(status, future)] * int(queued) + [(status, cancel)])
+    monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: next(incoming, None))
+    worker, run, signal = Mock(), Mock(), Mock()
+    worker._submit_cancellable_l2.return_value = run, signal
+    events = []
+    signal.side_effect = lambda: events.append("cancel")
+    run.wait.side_effect = lambda **_kwargs: events.append("wait")
+    options = {"staged_run": (run, signal), "activate": lambda: events.append("activate")} if staged else {}
+    channel.run_l2_task(worker, None, None, None, 7, stage_command=Mock(), **options)
+    if staged:
+        assert events == ["cancel", "activate", "wait"]
+    else:
+        assert worker._submit_cancellable_l2.call_args.kwargs == {"cancel_requested": True}
+        assert events == ["wait"]
+    if queued:
+        assert channel._receive_message() == future
 
 
 def test_heartbeat_failure_requests_cancellation_before_propagating():

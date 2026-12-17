@@ -127,6 +127,13 @@ bool valid_frame_type(uint32_t v) {
     case FrameType::SHUTDOWN:
     case FrameType::CANCEL_TASK:
     case FrameType::PEER_CANCEL:
+    case FrameType::TASK_STAGE:
+    case FrameType::TASK_STAGE_ACK:
+    case FrameType::TASK_PROGRESS:
+    case FrameType::TASK_LAUNCH:
+    case FrameType::TASK_PREPARE:
+    case FrameType::TASK_ACTIVATE:
+    case FrameType::TASK_CANCEL:
         return true;
     }
     return false;
@@ -753,17 +760,25 @@ std::vector<uint8_t> encode_completion(const CompletionPayload &payload) {
     return out;
 }
 
-CompletionPayload
-decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback) {
+CompletionPayload decode_completion(
+    const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback,
+    uint32_t *admissible_sets
+) {
     size_t offset = 0;
     CompletionPayload payload;
     payload.sequence = get_u64(data, size, offset);
     ensure(payload.sequence == expected_sequence, "remote_wire: completion sequence mismatch");
     payload.error_code = get_i32(data, size, offset);
     payload.error_message = get_string(data, size, offset, MAX_ERROR_BYTES, "completion.error_message");
+    uint32_t sets = 0;
+    if (admissible_sets && payload.error_code == 0) {
+        sets = get_u32(data, size, offset);
+        ensure(sets != 0, "remote_wire: missing MPI L2 capacity");
+    }
     const size_t expected = payload.error_code == 0 ? expected_host_writeback : 0;
     ensure(expected <= MAX_INLINE_PAYLOAD_BYTES && size - offset == expected, "remote_wire: invalid completion size");
     payload.host_writeback.assign(data + offset, data + size);
+    if (admissible_sets) *admissible_sets = sets;
     return payload;
 }
 

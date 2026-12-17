@@ -6570,6 +6570,7 @@ class Worker:
         if not (self._startup_timeout_s > 0 and math.isfinite(self._startup_timeout_s)):
             raise ValueError("Worker startup_timeout_s must be a positive finite number of seconds")
         # The parent allocates the mailbox before the child publishes its grant.
+        self._mpi_staging_grant = 0
         self._mailbox_granted_sets = _BOOTSTRAP_SETS
         # Per-startup bookkeeping consumed by the rollback path: PIDs the barrier
         # already reaped (must not be re-SIGKILLed — the PID may be reused) and
@@ -11199,7 +11200,11 @@ class Worker:
         assert dw is not None
         # A lease must be valid on every endpoint. Subsequent resource reports
         # can reduce admission without invalidating any outstanding leases.
-        common_grant = min(self._chip_run_resource_set_counts, default=_BOOTSTRAP_SETS)
+        grants = self._chip_run_resource_set_counts
+        if self.level == 3 and self._mpi_direct_session is not None:
+            if grant := self._mpi_direct_session.hub.staging_grant:
+                grants = [*grants, grant]
+        common_grant = min(grants, default=_BOOTSTRAP_SETS)
         dw.configure_pipeline_depth(common_grant)
 
         # Register chip workers as NEXT_LEVEL (L3). The child pid lets the C++
@@ -16919,7 +16924,7 @@ class Worker:
         self.submit(callable, args=args, config=config, **submit_options).wait()
 
     def _submit_cancellable_l2(
-        self, callable, args, config, *, cancel_requested: bool
+        self, callable, args, config, *, cancel_requested: bool, defer_launch: bool = False
     ) -> tuple[RunHandle, Callable[[], None]]:
         """Attach the cancellation flag before direct L2 submission can launch."""
         from _task_interface import _ChipRunCancelFlag  # noqa: PLC0415
@@ -16930,11 +16935,12 @@ class Worker:
         if cancel_requested:
             cancel.request()
         with self._operation_lease("submit"):
-            run = self._submit_locked(callable, args, config, peer_cancel=cancel)
+            options = {"defer_launch": True} if defer_launch else {}
+            run = self._submit_locked(callable, args, config, peer_cancel=cancel, **options)
         return run, cancel.request
 
     def _submit_locked(
-        self, callable, args, config, *, caller_stream: int | None = None, peer_cancel=None
+        self, callable, args, config, *, caller_stream: int | None = None, peer_cancel=None, defer_launch: bool = False
     ) -> RunHandle:
         cfg = config if config is not None else CallConfig()
 
@@ -16944,7 +16950,13 @@ class Worker:
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             return self._submit_l2_locked(
-                state.slot_id, args, cfg, caller_stream=caller_stream, original_handle=callable, peer_cancel=peer_cancel
+                state.slot_id,
+                args,
+                cfg,
+                caller_stream=caller_stream,
+                original_handle=callable,
+                peer_cancel=peer_cancel,
+                defer_launch=defer_launch,
             )
 
         while True:
@@ -17480,6 +17492,7 @@ class Worker:
         caller_stream: int | None = None,
         original_handle: CallableHandle | None = None,
         peer_cancel=None,
+        defer_launch: bool = False,
     ) -> RunHandle:
         """Submit through the existing lane admission and completion authority."""
         run_id, args, chip_args, values = self._prepare_l2_args(
@@ -17489,6 +17502,8 @@ class Worker:
         submit_options = {} if caller_stream is None else {"caller_stream": caller_stream}
         if peer_cancel is not None:
             submit_options["peer_cancel"] = peer_cancel
+        if defer_launch:
+            submit_options["defer_launch"] = True
         try:
             native = self._chip_worker._submit_chip_run_direct(callable_id, chip_args, cfg, **submit_options)
         except BaseException as error:
@@ -18289,8 +18304,10 @@ class Worker:
                 if flush_error is not None and result is None:
                     result = flush_error
             if teardown_tree:
-                self._teardown_ready_tree()
+                exit_error = self._teardown_ready_tree()
                 teardown_completed = True
+                if result is None:
+                    result = exit_error
             if not teardown_completed and result is None and deferred_run_error is not None:
                 result = deferred_run_error
         except BaseException as exc:  # noqa: BLE001
@@ -18775,7 +18792,7 @@ class Worker:
 
     def _teardown_worker_tree(  # noqa: PLR0912, PLR0915 -- one ordered driver for rollback and close resource classes
         self, *, startup_abort: bool, deadline: float | None = None
-    ) -> None:
+    ) -> BaseException | None:
         """Drive the one resource sequence used by startup rollback and close.
 
         Normal close enters after publishing CLOSED and draining leased ops.
@@ -18791,6 +18808,7 @@ class Worker:
         reap to a single poll.
         """
         errors: list[BaseException] = []
+        exit_error: BaseException | None = None
 
         def _step(fn) -> None:
             try:
@@ -18998,7 +19016,18 @@ class Worker:
                 errors.append(journal_err)
             launch = self._owned_mpi_launch
             if launch is not None and (self._worker is None or startup_abort):
-                _step(lambda: launch.close(startup_abort=startup_abort))
+                try:
+                    launch.close(startup_abort=startup_abort)
+                except RuntimeError as exc:
+                    # A missing route receipt remains an error. Once the native
+                    # worker and job have exited, finish retiring local pins
+                    # before surfacing it. A live supervisor still fences them.
+                    if not startup_abort and defer_host_buffers and launch.supervisor_exited:
+                        exit_error = exc
+                    else:
+                        errors.append(exc)
+                except BaseException as exc:  # noqa: BLE001 -- reap independent children before propagation
+                    errors.append(exc)
             # A failed native close must not strand the mpirun children: their
             # reaping and mailbox unlink run before the error propagates.
             self._cleanup_journal.add_once("child", "MPI L3 groups", self._close_mpirun_groups)
@@ -19098,6 +19127,7 @@ class Worker:
         self._pending_device_frees.clear()
         self._unpublished_mpi_allocations.clear()
         self._last_mpi_allocation_id.clear()
+        return exit_error
 
     def _retire_abandoned_domain_uses(self) -> None:
         """Settle retained domains whose native tree has been torn down."""
@@ -19122,8 +19152,8 @@ class Worker:
 
         _raise_first(retire_run, self._abandoned_run_handles)
 
-    def _teardown_ready_tree(self) -> None:
-        self._teardown_worker_tree(startup_abort=False)
+    def _teardown_ready_tree(self) -> BaseException | None:
+        exit_error = self._teardown_worker_tree(startup_abort=False)
         directory = getattr(self, "_device_group_directory", None)
         if directory is not None:
             directory.cleanup()
@@ -19134,6 +19164,7 @@ class Worker:
             error = self._cleanup_journal.drive({key})
             if error is not None:
                 raise error
+        return exit_error
 
     def __enter__(self) -> Worker:
         return self

@@ -92,6 +92,115 @@ TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
     EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
 }
 
+TEST(MpiDirectTransportHub, DeepPipelineGrantAndReceiptsArePerToken) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 8);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (8ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    transport.expect_hello_ready(true);
+    EXPECT_EQ(transport.task_pipeline_depth(), 8U);
+    for (uint64_t token = 11; token <= 17; ++token) {
+        ASSERT_TRUE(transport.try_submit_staging_frame(make_frame(remote_l3::FrameType::TASK_STAGE, token)));
+        hub->deliver(
+            MPI_RANK, MpiDirectTag::COMMAND_REPLY, make_frame(remote_l3::FrameType::TASK_STAGE_ACK, token, {1})
+        );
+    }
+    EXPECT_EQ(transport.poll_staging_reply(12), 1);
+    EXPECT_EQ(transport.poll_staging_reply(11), 1);
+    for (uint64_t token = 13; token <= 17; ++token)
+        EXPECT_EQ(transport.poll_staging_reply(token), 1);
+    EXPECT_EQ(transport.poll_staging_reply(12), 0);
+}
+
+TEST(MpiDirectTransportHub, StagingReceiptMustMatchOutstandingRequestAndIsBounded) {
+    using Type = remote_l3::FrameType;
+    for (const auto scenario : {"wrong-token", "wrong-phase", "timeout"}) {
+        auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+        hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 2);
+        constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING |
+                                  (2ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
+        hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features));
+        MpiDirectTransport transport(hub, WORKER_ID, 1.0, 0.005, true);
+        transport.expect_hello_ready(true);
+        ASSERT_TRUE(transport.try_submit_staging_frame(make_frame(Type::TASK_CANCEL, 11)));
+        if (std::string(scenario) == "timeout") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            EXPECT_THROW(transport.poll_staging_reply(11), std::runtime_error);
+        } else {
+            const auto ack = std::string(scenario) == "wrong-token" ? make_frame(Type::TASK_STAGE_ACK, 12, {3}) :
+                                                                      make_frame(Type::TASK_STAGE_ACK, 11, {1});
+            EXPECT_THROW(hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, ack), std::runtime_error);
+        }
+    }
+}
+
+TEST(MpiDirectTransportHub, RejectsUnrequestedOrUnrepresentablePipelineGrant) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    EXPECT_THROW(hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", UINT32_MAX), std::invalid_argument);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (5ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    EXPECT_THROW(transport.expect_hello_ready(true), std::runtime_error);
+}
+
+TEST(MpiDirectTransportHub, StagingFeatureAndPositiveGrantMustMatchRequest) {
+    for (uint32_t limit : {0U, 2U}) {
+        for (bool staging : {false, true}) {
+            for (uint64_t grant : {0U, 1U, 2U}) {
+                if ((limit != 0) == staging && staging == (grant != 0)) continue;
+                auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+                hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", limit);
+                auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | (grant << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
+                if (staging) features |= remote_l3::HELLO_FEATURE_TASK_STAGING;
+                hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features));
+                MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+                EXPECT_THROW(transport.expect_hello_ready(true), std::runtime_error);
+            }
+        }
+    }
+}
+
+TEST(MpiDirectTransportHub, SingleSlotStillReportsCapacity) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 1);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (4ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    transport.expect_hello_ready(true);
+    EXPECT_EQ(transport.task_pipeline_depth(), 1U);
+    EXPECT_TRUE(transport.reports_task_capacity());
+    EXPECT_EQ(hub->staging_grant(), 1U);
+}
+
+TEST(MpiDirectTransportHub, FoldsControllerAndHeterogeneousExecutorGrants) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 4);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING;
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features | (3ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT))
+    );
+    hub->register_route(WORKER_ID + 1, MPI_RANK + 1, SESSION_ID, "sim", 4);
+    hub->deliver(
+        MPI_RANK + 1, MpiDirectTag::LIFECYCLE,
+        make_hello(features | (8ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT), WORKER_ID + 1)
+    );
+    MpiDirectTransport first(hub, WORKER_ID, 1.0, 1.0, true);
+    MpiDirectTransport second(hub, WORKER_ID + 1, 1.0, 1.0, true);
+    first.expect_hello_ready(true);
+    second.expect_hello_ready(true);
+    EXPECT_EQ(first.task_pipeline_depth(), 3U);
+    EXPECT_EQ(second.task_pipeline_depth(), 4U);
+    EXPECT_EQ(hub->staging_grant(), 3U);
+}
+
 TEST(MpiDirectTransportHub, StagedL3HostArgsRequirePeerSupport) {
     MpiDirectTransport old_peer(ready_hub(), WORKER_ID, 1.0, 1.0);
     EXPECT_THROW(old_peer.expect_hello_ready(false, true), std::runtime_error);

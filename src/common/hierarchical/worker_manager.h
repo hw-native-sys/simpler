@@ -583,6 +583,7 @@ public:
      * An endpoint whose transport is not bounded reports no limit.
      */
     virtual size_t available_request_transport();
+    virtual size_t available_staging_transport() { return available_request_transport(); }
     virtual bool poll_progress(WorkerEndpointProgress &progress);
     virtual bool activate_progress(RunId run_id);
     virtual void request_progress_stop() noexcept;

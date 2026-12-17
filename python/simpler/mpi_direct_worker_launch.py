@@ -351,6 +351,11 @@ class _WorkerMpiLaunch:
         if progress is not None and proc.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
             raise RuntimeError(f"MPI Worker supervisor exited with status {proc.returncode}")
 
+    @property
+    def supervisor_exited(self) -> bool:
+        """Whether the owned job has crossed the local Host keepalive barrier."""
+        return self._proc is not None and self._proc.poll() is not None
+
     def close(self, *, startup_abort: bool) -> None:
         global _restart_required  # noqa: PLW0603 -- prevent reusing a process with outstanding MPI operations
         if self._closed:

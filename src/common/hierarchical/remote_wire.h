@@ -72,7 +72,16 @@ enum class FrameType : uint32_t {
     SHUTDOWN = 7,
     CANCEL_TASK = 8,
     PEER_CANCEL = 11,
+    TASK_STAGE = 12,
+    TASK_STAGE_ACK = 13,
+    TASK_LAUNCH = 14,
+    TASK_PREPARE = 15,
+    TASK_PROGRESS = 16,
+    TASK_ACTIVATE = 9,
+    TASK_CANCEL = 10,
 };
+
+enum class StageAck : uint8_t { VALIDATED = 1, PREPARED = 2, CANCELLED = 3, QUEUED = 4 };
 
 enum class ControlName : uint32_t {
     UNREGISTER_CALLABLE = 1,
@@ -125,6 +134,8 @@ inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
 inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
 inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
+inline constexpr uint64_t HELLO_FEATURE_TASK_STAGING = 1ULL << 3;
+inline constexpr unsigned HELLO_PIPELINE_DEPTH_SHIFT = 32;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -235,8 +246,10 @@ std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload);
 TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload);
-CompletionPayload
-decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0);
+CompletionPayload decode_completion(
+    const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0,
+    uint32_t *admissible_sets = nullptr
+);
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
 ControlPayload decode_control(const uint8_t *data, size_t size);

@@ -945,6 +945,53 @@ def _submit_progress_call(worker, handle):
     return worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_runtime, cancel):
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
+    control = ctypes.CDLL(str(runtime))
+    assert control.test_progress_init() == 0
+    binaries = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
+    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: binaries)
+    worker = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+    handle = worker.register(ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[]))
+    worker.init()
+
+    try:
+        first, _ = worker._submit_cancellable_l2(handle, TaskArgs(), CallConfig(), cancel_requested=False)
+        second, cancel_second = worker._submit_cancellable_l2(
+            handle, TaskArgs(), CallConfig(), cancel_requested=False, defer_launch=True
+        )
+        assert second._run_id is not None
+        native = worker._chip_run_for(second._run_id)
+        assert native is not None
+        assert native.preparation_disposition.name == "NATIVE_PREPARED"
+        assert control.test_progress_get(0) == 2
+        assert control.test_progress_get(1) == 1
+        if cancel:
+            control.test_progress_set(3, 1)
+            first.wait(timeout=5)
+            cancel_second()
+            native.activate()
+            with pytest.raises(RuntimeError, match="peer failed in the same run before launch"):
+                second.wait(timeout=5)
+            assert not native.launched and control.test_progress_get(1) == 1
+            assert not worker._accepted_run_handles
+            return
+        native.activate()
+        assert native.launched
+        assert control.test_progress_get(1) == 2
+        assert control.test_progress_get(40) == 1
+        assert control.test_progress_get(37) == 0
+        control.test_progress_set(3, 1)
+        first.wait(timeout=5)
+        second.wait(timeout=5)
+    finally:
+        control.test_progress_set(3, 1)
+        worker.close()
+
+
 class TestChipWorkerKernelSymbols:
     def test_domain_admission_refusal_preserves_base_teardown(self, kernel_symbol_runtime, tmp_path):
         lifecycle_log = tmp_path / "comm-lifecycle.log"

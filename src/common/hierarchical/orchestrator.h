@@ -210,6 +210,8 @@ public:
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);
     void request_parent_cancel(RunId run_id);
     void abandon_parent_cancel(RunId run_id);
+    // Caller holds the scheduler loop lock. Wake waiters without releasing leases.
+    void abandon_from_progress(RunId run_id, std::exception_ptr cause);
     void wait_run_accepted(RunId run_id);
     bool run_accepted(RunId run_id) const;
     void wait_run(RunId run_id);

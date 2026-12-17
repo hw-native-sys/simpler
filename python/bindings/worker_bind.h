@@ -319,7 +319,7 @@ inline void bind_worker(nb::module_ &m) {
         .def(nb::init<size_t>(), nb::arg("max_pending_frame_bytes"))
         .def(
             "register_route", &MpiDirectTransportHub::register_route, nb::arg("worker_id"), nb::arg("mpi_rank"),
-            nb::arg("session_id"), nb::arg("comm_profile")
+            nb::arg("session_id"), nb::arg("comm_profile"), nb::arg("staging_limit") = 0
         )
         .def(
             "poll_outbound",
@@ -371,6 +371,7 @@ inline void bind_worker(nb::module_ &m) {
                 return nb::make_tuple(snapshot.closed, snapshot.terminal_error, snapshot.unavailable_workers);
             }
         )
+        .def_prop_ro("staging_grant", &MpiDirectTransportHub::staging_grant)
         .def_prop_ro("pending_frame_bytes", &MpiDirectTransportHub::pending_frame_bytes)
         .def_prop_ro("terminal", &MpiDirectTransportHub::terminal)
         .def_prop_ro("all_routes_shutdown", &MpiDirectTransportHub::all_routes_shutdown)

@@ -1764,7 +1764,7 @@ ChipRun ChipRunLane::submit(
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
-    std::shared_ptr<ChipRunCancelFlag> peer_cancel
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -1784,6 +1784,7 @@ ChipRun ChipRunLane::submit(
         const auto front = state_->execution_at(0);
         if (!front) break;
         if (state_->execution_size() < slot_count && state_->permits_native_successor(*state_->execution_back())) break;
+        if (defer_launch) throw RunPreparationRefused("no native successor capacity");
         if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked) {
             // Retrying under this lock would spin: the capacity comes back on
             // a collector's writer, which this thread is holding the lane
@@ -1825,7 +1826,8 @@ ChipRun ChipRunLane::submit(
     run->caller_stream = caller_stream;
     run->owner = owner;
     run->pipeline_leased = false;
-    run->activated = true;
+    run->activated = !defer_launch;
+    run->prepare_at_front = defer_launch;
     run->owned_peer_cancel = std::move(peer_cancel);
     if (run->owned_peer_cancel) run->peer_cancel_request = &run->owned_peer_cancel->requested;
     state_->fifo.push_back(run);

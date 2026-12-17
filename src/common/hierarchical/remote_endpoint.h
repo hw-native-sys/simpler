@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <optional>
 #include <string>
@@ -45,6 +46,10 @@ public:
     virtual double command_timeout_s() const { return 30.0; }
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
     virtual bool supports_deferred_progress() const { return false; }
+    virtual uint32_t task_pipeline_depth() const { return 1; }
+    virtual bool reports_task_capacity() const { return false; }
+    virtual bool try_submit_staging_frame(const std::vector<uint8_t> &) { return false; }
+    virtual int32_t poll_staging_reply(uint64_t) { return 0; }
     virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
         submit_progress_frame(frame);
         return true;
@@ -261,6 +266,8 @@ public:
     const char *task_publication_blocker() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
+    bool activate_progress(RunId run_id) override;
+    size_t available_staging_transport() override;
     void request_progress_stop() noexcept override;
     void report_progress_error(const std::string &reason) noexcept override;
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) noexcept override;
@@ -320,11 +327,14 @@ private:
 
     struct PendingTask {
         bool occupied{false};
+        bool remote_owns_task{false};
+        bool launch_reported{false};
         bool peer_cancel_requested{false};
         bool peer_cancel_sent{false};
         WorkerDispatch dispatch{};
         RunId run_id{INVALID_RUN_ID};
         uint64_t sequence{0};
+        remote_l3::FrameType frame_type{remote_l3::FrameType::TASK};
         std::vector<uint8_t> payload;
         std::vector<uint8_t> frame;
         std::vector<HostWriteback> host_writebacks;
@@ -337,6 +347,16 @@ private:
     std::optional<PendingLeaseReply> pending_lease_reply_;
     static constexpr char kPendingLeaseTaskError[] =
         "RemoteL3Endpoint: reconcile the device lease before submitting a task";
+    struct StagedTask {
+        WorkerDispatch dispatch;
+        RunId run_id;
+        std::vector<uint8_t> payload;
+        std::vector<HostWriteback> host_writebacks;
+        enum class Phase { LOCAL, AWAITING_ACK, QUEUED, VALIDATED, PREPARED, LAUNCH_SENT, CANCEL_SENT };
+        Phase phase{Phase::LOCAL};
+        bool cancelled{false};
+    };
+    std::deque<StagedTask> staged_tasks_;
     bool control_active_{false};
     bool progress_stop_requested_{false};
     std::string progress_stop_reason_;
@@ -350,6 +370,7 @@ private:
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
     bool try_post_pending_task();
+    bool progress_staged_task(WorkerEndpointProgress &progress);
     remote_l3::ControlReplyPayload run_control(
         remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false,
         double timeout_s = -1.0
