@@ -27,8 +27,9 @@ The public outline is `input_window -> SWA -> output_ffn`.
 `input_window` invokes MLA, retaining its independent Q and KV branches.
 `output_ffn` calls WO input, WO projection, HC FFN, Gate and FFN in source order.
 By default the case observes four complete slots without combine. Explicit
-publication uses the existing independent FFN combine interface and requires
-real remote expert outputs. No intermediate payload is reconstructed on Host.
+publication schedules FFN Down, shared-GM publication and 80-Core Combine
+in a single Run. Combine gathers local and foreign inputs before computing the
+output. It requires real remote expert outputs. No intermediate payload is reconstructed on Host.
 
 Initial operands come from original deterministic seed generators. Set
 `DSV41_FIXTURES` to an external input cache. The test runner writes builds,

@@ -10,6 +10,7 @@
 """Observe the resident three-layer image and apply its original final checks."""
 
 import json
+import os
 import struct
 from dataclasses import replace
 from pathlib import Path
@@ -30,10 +31,35 @@ from ...common.layer_outputs import (
     verify_indexer,
 )
 from ...common.native_validation import read, verify_full_scan
-from ...common.task_barrier import check_layer
+from ...common.task_barrier import _bounds, _covers, _groups, _members, _ordered, check_layer
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
 from . import golden
+
+
+def _check_combine_trace(binding):
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1" or not binding.capture_prefix:
+        return
+    path = Path(f"{binding.capture_prefix}-ffn")
+    publications = _groups(path, entry=binding.combine_entries["publish"])
+    combines = _groups(path, entry=binding.combine_entries["combine"])
+    assert len(publications) == len(combines) == 1, "expected one grouped launch per stage"
+    published = next(iter(publications.values()))
+    combined = next(iter(combines.values()))
+    full = _members(binding.device_ids, range(30))
+    dense = _members(binding.device_ids, range(20))
+    assert _covers(published, full) and len(published) == len(full), "expected all 120 publication Cores"
+    assert _covers(combined, dense) and len(combined) == len(dense), "expected all 80 Combine Cores"
+    ffn = [
+        pair
+        for key, group in _groups(path).items()
+        if key not in publications and key not in combines
+        for pair in group
+    ]
+    assert ffn, "missing FFN producer tasks"
+    _ordered([("FFN", _bounds(ffn)), ("GM publication", _bounds(published)), ("Combine", _bounds(combined))])
+    for name in ("x", "pre_mix"):
+        assert [(ep.child, ep.core) for ep in binding.outputs[name]] == [(r % 4, r // 4) for r in range(80)]
 
 
 def fields(binding, expected):
@@ -178,7 +204,8 @@ def run_with_worker(
     checks = check(case, actual, expected)
     functional = {}
     for layer, child in binding.layers.items():
-        check_layer(child, layer, combine=True)
+        check_layer(child, layer)
+        _check_combine_trace(child)
         stage = {}
         if layer in (20, 24):
             stage["indexer"] = verify_indexer(child)
