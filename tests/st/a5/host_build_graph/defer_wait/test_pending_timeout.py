@@ -8,9 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Global supervision ends failed or unsatisfied asynchronous runs."""
 
-import json
-import re
-
 import pytest
 
 from tests.st.a5.host_build_graph.async_completion.helpers import (
@@ -20,6 +17,7 @@ from tests.st.a5.host_build_graph.async_completion.helpers import (
     Scenario,
     assert_observations,
     error_log_cursor,
+    failed_calendar_capture,
     failure_evidence,
     l3_case,
 )
@@ -69,23 +67,9 @@ def test_supervisor_bounds_returned_kernel_with_uncompleted_dependency(
         (tmp_path / "pending_completion_timeout.log").write_text(evidence)
         assert expected_error in evidence, evidence
         runner.close_after_expected_error()
-        captures = sorted(runner.capture.rglob("chip_swimlane_records.json"))
-        # A hardware abort can stop a lane before it publishes its current buffer.
-        if st_platform == "a5" and not captures:
-            # This single-device Worker issued exactly one invocation since the cursor.
-            slots = re.findall(
-                rf"A5 Calendar slot (\d+): runtime error {expected_code} \({expected_error}\), "
-                r"AICPU error 507018, AICore stream abort returned 0(?=\s|$)",
-                host_evidence,
-            )
-            assert len(set(slots)) == 1, f"missing or ambiguous AICore abort receipt\n{evidence}"
+        capture = failed_calendar_capture(runner.capture, st_platform, host_evidence, expected_code, expected_error)
+        if capture is None:
             return
-        assert len(captures) == 1, captures
-        capture = json.loads(captures[0].read_text())
-        collection = capture["metadata"]["collection"]
-        end = collection["execution_end"]
-        assert end["sequence"] > 0 and end["status"] == expected_code, end
-        assert collection["verdict"] in ("partial_cut_unknown", "partial_safe"), collection
         records = capture["aicore_tasks"]
         # NEVER records waiter task 0 and dependent consumer task 1 without a publisher.
         # Cooperative retirement publishes the returned-kernel trace.

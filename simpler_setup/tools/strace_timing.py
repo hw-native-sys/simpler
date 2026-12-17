@@ -387,11 +387,12 @@ def bucket_by_hid(invocations):
     return buckets
 
 
-# The spans one native run contributes to the overlap proof. All three already
-# exist in the `chip.run` tree; only `claim_release` was added for it.
+# Ordinary and joined submissions share the same per-invocation host spans.
 _PREPARE_SPAN = "chip.run.bind"
 _DEVICE_SPAN = "chip.run.runner_run"
 _RELEASE_SPAN = "chip.run.claim_release"
+_JOIN_SPAN = "chip.run.joined_launch"
+_BOUNDARY_SPAN = "chip.run.runner_run.device_boundaries"
 _NATIVE_REQUIRED_SPANS = (_PREPARE_SPAN, _DEVICE_SPAN, _RELEASE_SPAN)
 _PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "slot_id", "generation")
 
@@ -447,6 +448,43 @@ def _native_dispatches(spans):
     return dispatches
 
 
+def _check_joined_launch(predecessor, pred_spans, successor, succ_spans):
+    """Verify the enqueue edge and the two passive markers on the same device clock."""
+    join = _parsed_attrs(succ_spans[_JOIN_SPAN])
+    expected = {
+        "p_inv": pred_spans[_DEVICE_SPAN].inv,
+        "p_disp": predecessor.dispatch_id,
+        "p_slot": predecessor.slot_id,
+        "s_disp": successor.dispatch_id,
+        "s_slot": successor.slot_id,
+    }
+    if any(join.get(key) != value for key, value in expected.items()):
+        raise NativeOverlapError(f"joined launch does not identify the adjacent runs: {join}")
+    if _BOUNDARY_SPAN not in pred_spans or _BOUNDARY_SPAN not in succ_spans:
+        raise NativeOverlapError(f"missing joined device boundaries: sequence={successor.sequence}")
+    prior = _parsed_attrs(pred_spans[_BOUNDARY_SPAN])
+    current = _parsed_attrs(succ_spans[_BOUNDARY_SPAN])
+    end, start = prior.get("wo_end"), current.get("aic_start")
+    if (
+        prior.get("wo_rc") != 0
+        or current.get("aic_rc") != 0
+        or not isinstance(prior.get("dev_id"), int)
+        or prior["dev_id"] < 0
+        or prior["dev_id"] != current.get("dev_id")
+        or not isinstance(prior.get("ts_hz"), int)
+        or prior["ts_hz"] <= 0
+        or prior["ts_hz"] != current.get("ts_hz")
+        or not isinstance(end, int)
+        or not isinstance(start, int)
+        or min(end, start) <= 0
+    ):
+        raise NativeOverlapError(f"unavailable or incomparable joined device boundaries: {prior}, {current}")
+    if start < end:
+        raise NativeOverlapError(
+            f"joined device execution reordered: sequence={successor.sequence} aic_start={start} predecessor_end={end}"
+        )
+
+
 def assert_native_overlap(spans, *, require_hidden=False):
     """Prove native prepare overlap and FIFO launch ordering for adjacent runs.
 
@@ -455,7 +493,8 @@ def assert_native_overlap(spans, *, require_hidden=False):
     * ``bind(N+1)`` overlaps ``runner_run(N)`` — the intervals intersect, which
       is what makes the successor's preparation concurrent with the
       predecessor's device work.
-    * ``runner_run(N+1)`` does not start before ``claim_release(N)``.
+    * An ordinary launch follows ``claim_release(N)``. A joined enqueue can
+      precede release, but the successor's AICore must follow the whole operator.
 
     ``bind`` is the successor's own arena build and host orchestration and sits
     inside its prepare, so reading it is conservative: an overlap it reports is
@@ -502,7 +541,9 @@ def assert_native_overlap(spans, *, require_hidden=False):
                     f"preparation was not fully hidden: sequence={successor.sequence} prepare_end="
                     f"{succ_prepare_end} predecessor_device_end={pred_device_end}"
                 )
-            if succ_device.ts < pred_release.ts:
+            if _JOIN_SPAN in succ_spans:
+                _check_joined_launch(predecessor, pred_spans, successor, succ_spans)
+            elif succ_device.ts < pred_release.ts:
                 raise NativeOverlapError(
                     f"device execution reordered before the claim release: sequence={successor.sequence} "
                     f"device_start={succ_device.ts} predecessor_release={pred_release.ts}"

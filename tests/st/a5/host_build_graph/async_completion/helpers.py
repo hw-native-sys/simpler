@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import warnings
 from dataclasses import dataclass, replace
@@ -101,6 +102,29 @@ def failure_evidence(error, captured, cursor):
             stream.seek(cursor.get(path, 0))
             evidence.append(stream.read().decode(errors="replace"))
     return "\n".join(evidence)
+
+
+def failed_calendar_capture(directory, platform, host_evidence, expected_code, expected_error):
+    """Read one failed call after close, or prove that hardware aborted its producer."""
+    captures = list(directory.rglob("chip_swimlane_records.json"))
+    if platform == "a5" and not captures:
+        # The single-device worker issued exactly one invocation since the log cursor.
+        # A successful stream abort may discard its unpublished profiling buffer.
+        slots = re.findall(
+            rf"A5 Calendar slot (\d+): runtime error {expected_code} \({re.escape(expected_error)}\), "
+            r"AICPU error 507018, AICore stream abort returned 0(?=\s|$)",
+            host_evidence,
+        )
+        assert len(set(slots)) == 1, f"missing or ambiguous AICore abort receipt\n{host_evidence}"
+        return None
+    assert len(captures) == 1, captures
+    raw = json.loads(captures[0].read_text())
+    assert raw["metadata"]["scheduler_model"] == "calendar"
+    collection = raw["metadata"]["collection"]
+    end = collection["execution_end"]
+    assert end["sequence"] > 0 and end["status"] == expected_code, end
+    assert collection["verdict"] in ("partial_cut_unknown", "partial_safe"), collection
+    return raw
 
 
 def close_after_failure(worker):

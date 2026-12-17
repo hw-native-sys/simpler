@@ -1878,7 +1878,11 @@ class TestWorkerNativeChip:
             chip_run = worker._chip_run_for(run._run_id)
             assert chip_run is not None
             keepalive = run._keepalive
-            with pytest.raises(RuntimeError, match="wait_native_run_completion failed with code 507015"):
+            with pytest.raises(
+                RuntimeError,
+                match=r"wait_native_run_completion failed with code 507015 "
+                r"\(run_id=0 slot=0 generation=1 dispatch_id=0\)",
+            ):
                 run.wait()
             status, report = impl.workspace_report()
             assert status == "available" and report["live_blocked"] == (not carrier_destroyed)
