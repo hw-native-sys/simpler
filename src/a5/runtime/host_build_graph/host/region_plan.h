@@ -315,7 +315,6 @@ inline bool percounter_fold_dependency_tasks(
         std::vector<uint8_t> is_ctrl;
         std::vector<uint32_t> control_ids;
         std::vector<uint32_t> first_consumer;
-        std::vector<uint8_t> touches_ctrl;
     };
     struct FoldControlScratchLease {
         std::mutex &mu;
@@ -344,7 +343,6 @@ inline bool percounter_fold_dependency_tasks(
     auto &is_ctrl = fold_lease.item->is_ctrl;
     auto &control_ids = fold_lease.item->control_ids;
     auto &first_consumer = fold_lease.item->first_consumer;
-    auto &touches_ctrl = fold_lease.item->touches_ctrl;
     is_ctrl.assign(count, 0);
     control_ids.clear();
     for (size_t id = 0; id < count; ++id) {
@@ -354,7 +352,6 @@ inline bool percounter_fold_dependency_tasks(
         }
     }
     first_consumer.assign(count, kNoConsumer);
-    touches_ctrl.assign(is_ctrl.begin(), is_ctrl.end());
     for (size_t id = 0; id < count; ++id) {
         const auto &task = tasks[id];
         if (task.inline_completed) continue;
@@ -364,7 +361,6 @@ inline bool percounter_fold_dependency_tasks(
             const int32_t producer = task.fanin_ids[edge];
             if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
             if (!is_ctrl[static_cast<size_t>(producer)]) continue;
-            touches_ctrl[id] = 1;
             uint32_t &slot = first_consumer[static_cast<size_t>(producer)];
             if (slot == kNoConsumer) {
                 slot = consumer_id;
@@ -378,22 +374,21 @@ inline bool percounter_fold_dependency_tasks(
     });
     if (!any_foldable) return true;
 
-    // Only tasks that are control tasks or directly consume a control task can be
-    // read or modified by scheduler_fold_control_fanin; leave all other tasks'
-    // fanin rows unallocated so we avoid O(total_tasks) per-row heap allocations.
+    // Materialize the complete active fanin table so callers that swap `rows`
+    // into phase storage (e.g. build_graph_phase) keep valid pointers for every task.
     rows.resize(count);
     std::vector<bool> active(count), controls(count);
     for (size_t id = 0; id < count; ++id) {
         const auto &task = tasks[id];
         active[id] = !task.inline_completed;
         controls[id] = is_ctrl[id] != 0;
-        if (!active[id] || !touches_ctrl[id] || task.fanin_count == 0) continue;
+        if (!active[id] || task.fanin_count == 0) continue;
         rows[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
     }
     folded = scheduler_fold_control_fanin(rows, active, controls, CHIP_MAX_FANIN);
     if (folded.empty()) return true;
     for (size_t id = 0; id < count; ++id) {
-        if (!active[id] || !touches_ctrl[id]) continue;
+        if (!active[id]) continue;
         tasks[id].fanin_count = static_cast<int32_t>(rows[id].size());
         tasks[id].fanin_ids = rows[id].empty() ? nullptr : rows[id].data();
     }
