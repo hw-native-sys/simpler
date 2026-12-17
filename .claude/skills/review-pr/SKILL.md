@@ -111,8 +111,11 @@ Inspect existing context at the pinned revisions via `git show <sha>:<path>`
 and `git grep <pattern> <sha>`. A clean checkout at the exact SHA can supply
 that revision's files. Read large diffs by subsystem.
 
-Before delivery recheck a PR's head. If it moved, reconcile the new diff and
-rerun affected checks, or label the result with the reviewed head and its limits.
+Before delivery, refresh the PR discussion and recheck the head. Review new
+replies and resolutions even if the SHA is unchanged. If the head moved,
+reconcile the new diff and rerun affected checks, including those for resolved
+feedback. If that is impossible, identify the reviewed SHA and state which
+conclusions remain unverified at the latest head.
 
 Use [change breakdown](references/repository-checks.md#change-breakdown) to
 classify churn and flag the burden of reviewing and merging a large change.
@@ -149,6 +152,25 @@ Compare the resulting behavior with the stated goal in both directions.
 Capture unmet requirements and extra behavior or obligations in the
 [review checklist](references/review-report.md#implementation-and-evidence).
 Record independently observed quality improvements within the agreed scope.
+
+### Recheck resolved PR feedback
+
+For PRs, use the [feedback query](../../lib/github/fetch-comments.md#one-query-for-all-three)
+and paginate all threads, replies, review bodies, and conversation comments.
+Use all of `reviewThreads.nodes`. Skip the example's unresolved-only filter
+so threads with `isResolved: true` are included even when outdated. Trace
+related explanations and decisions across the discussion.
+
+For each closed concern, reconstruct the original trigger and check it against
+the latest verified PR head. Follow moved code and other affected paths.
+Determine whether the problem still exists, whether the response was justified,
+and whether a fix removes the root cause or only masks the symptom. Cite the
+current code, contract, or regression evidence. Keep the PR head distinct from
+an explicitly requested review range when they differ.
+
+Record each conclusion in the [review report](references/review-report.md#resolved-pr-feedback).
+Apply the usual finding and merge criteria to remaining problems regardless
+of thread status.
 
 ### Inspect the code and callers
 
@@ -238,6 +260,9 @@ skill and its required references. Use the findings and checkpoint as evidence.
   baseline comparison and each material conclusion use that evidence.
 - Verify the changed lines behind each finding, its concrete effect, and its
   severity. Apply the same check to findings from any independent reviewer.
+- Match every closed concern to its assessment at the verified PR head or
+  an explicit verification limit. Check that the report highlights each
+  explanation or deferral and gives the reviewer's independent judgment.
 - Audit the [narrative in the deliverable](references/review-report.md#background-and-goal)
   from the perspective of a reader encountering the change for the first time.
   Check that the reader can reconstruct why the work is needed and follow the
