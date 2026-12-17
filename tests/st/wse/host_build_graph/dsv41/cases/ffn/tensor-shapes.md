@@ -44,24 +44,26 @@ one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order.
 
 When a layer publishes its output, K136 follows K244 in the same graph.
-Rank `r` executes on child `r % 4`, Core `r // 4`. All four PEs join the
-dense HC QA Group before consumption and after their final pipe drain.
-Each Core receives a 600-byte SRAM table in the layer initialization batch.
+K244 drains the packed Down writes and synchronizes across all 120 Cores
+before returning. K136 rank `r` executes on child `r % 4`, Core `r // 4`.
+Each Combine Core receives a 600-byte SRAM table in the layer initialization batch.
 It names three routed `[8,64]` shards, shared shard `r // 2` of shape
 `[8,128]`, eight ordered Gate selections, the HC residual, HC coefficients
 and the caller's `[8,3,64]` EP returns. Gate roots hold a complete gathered
 selection table. HC produces identical coefficients at every AllReduce
 participant. Each receiver uses its local replicas when present.
 
-Each PE handles tokens `pe` and `pe + 4` in Gate Top-6 order. It reads local
-rows directly. For peer rows it uses the shared indexed transfer into its
-unpublished output row. A shared expert row supplies only half `r % 2`.
-The PE loads the shared tiles before reusing the row for the HC residual.
+K136 uses `gather_segments` to bring half `r % 2` of each shared row into
+a dedicated 1 KiB SRAM region on the consumer Core. Each PE gathers
+tokens `pe` and `pe + 4` and calls `pipe_sync()` before consuming those rows.
+For the routed sum and HC residual, each PE reads local rows directly
+and uses indexed transfers into its unpublished output row for peer rows.
 A Core without a local HC coefficient replica also needs a 96-byte row per
 PE until the residual computation finishes. Host EP returns occupy 3072
 bytes per Core. Resident returns keep their original views. The published
 outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on each
-of the 80 hidden owners.
+of the 80 hidden owners. K136 joins the dense HC QA Group once at exit,
+after draining those writes.
 
 The four H gathers read immutable Up shards and write separate expert fields.
 Together they cover all 480 PEs, as do the four Down publications. Each set of

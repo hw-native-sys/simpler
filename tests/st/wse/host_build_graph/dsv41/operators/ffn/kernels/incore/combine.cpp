@@ -14,6 +14,7 @@
 #include "sram_args.h"
 #include "../orchestration/layout.h"
 #include "../../../../common/exchange/indexed_rows.h"
+#include "../../../../common/exchange/segments.cpp"
 #include "../../../../common/linx_core_context.h"
 
 using namespace pto;
@@ -96,7 +97,7 @@ struct Receiver {
 };
 
 void combine_expert_residual(
-    const dsv41::ffn::CombineSources &sources, const Receiver &receiver, unsigned rank, unsigned pe, uint8_t *frame
+    const dsv41::ffn::CombineSources &sources, const Receiver &receiver, BF *shared_rows, unsigned pe, uint8_t *frame
 ) {
     using dsv41::ffn::OutputBytes;
     auto *pre_mix = reinterpret_cast<float *>(frame + dsv41::ffn::XBytes);
@@ -132,8 +133,7 @@ void combine_expert_residual(
             TADD(high, high, high_values);
         }
 
-        // The shared shard is [8,128]. Its two halves belong to consecutive logical hidden ranks.
-        auto *shared = receiver.row<BF>(sources.packed[local_experts], 2 * token + rank % 2, width, pending);
+        auto *shared = shared_rows + token * width;
         Vec shared_low, shared_high;
         load_bf16(shared_low, shared);
         load_bf16(shared_high, shared + tile_width);
@@ -162,12 +162,23 @@ extern "C" void kernel_entry(int64_t *args) {
         __builtin_trap();
     const auto &sources = *reinterpret_cast<const dsv41::ffn::CombineSources *>(table.address);
     const auto scratch = receiver.local(sources.coefficients) ? 0 : dsv41::ffn::CoefficientScratch;
-    if (frame.bytes != dsv41::ffn::OutputBytes + scratch) __builtin_trap();
+    if (frame.bytes != dsv41::ffn::CombineFrameBytes + scratch) __builtin_trap();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, args[4]);
+        auto *local = reinterpret_cast<uint8_t *>(frame.address);
+        constexpr unsigned row_bytes = width * sizeof(BF);
+        const unsigned landing = dsv41::ffn::OutputBytes + scratch;
+        const unsigned pe = get_pe_id();
+        const auto &shared = sources.packed[local_experts];
+        // K244 drains the packed Down writes and joins the full-die Group before returning.
+        // TODO(sync issue #33): Subscribe to the source owner when producer-level readiness is available.
+        const auto lane = peer::mixed_group(local, frame.bytes, 0, 1, &shared, device);
+        exchange::gather_segments(lane, pe, tokens, [&](unsigned token) {
+            return exchange::Segment{0, (2 * token + rank % 2) * row_bytes, landing + token * row_bytes, row_bytes};
+        });
+        // Gather segments and the weighted sum assign the same token rows to each PE.
         pipe_sync();
-        group.sync();
-        combine_expert_residual(sources, receiver, rank, get_pe_id(), reinterpret_cast<uint8_t *>(frame.address));
+        combine_expert_residual(sources, receiver, reinterpret_cast<BF *>(local + landing), pe, local);
         pipe_sync();
         group.sync();
     });

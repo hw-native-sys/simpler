@@ -93,7 +93,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             frame.ndims != 1 || table.ndims != 1 || !frame.is_contiguous || !table.is_contiguous ||
             frame.dtype != DataType::UINT8 || table.dtype != DataType::UINT8 ||
             table.nbytes() != sizeof(CombineSources) ||
-            (frame.nbytes() != OutputBytes && frame.nbytes() != OutputBytes + CoefficientScratch))
+            (frame.nbytes() != CombineFrameBytes && frame.nbytes() != CombineFrameBytes + CoefficientScratch))
             throw std::invalid_argument("Combine frame or source table");
         frame.manual_dep = table.manual_dep = true;
         tasks[core].add_inout(frame);

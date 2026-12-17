@@ -29,4 +29,6 @@ static_assert(sizeof(CombineSources) == 15 * sizeof(peer::Endpoint));
 inline constexpr unsigned XBytes = 8 * 4 * 64 * 2;
 inline constexpr unsigned OutputBytes = XBytes + 8 * 4 * sizeof(float);
 inline constexpr unsigned CoefficientScratch = 4 * 24 * sizeof(float);
+inline constexpr unsigned SharedScratch = 8 * 64 * 2;
+inline constexpr unsigned CombineFrameBytes = OutputBytes + SharedScratch;
 }  // namespace dsv41::ffn

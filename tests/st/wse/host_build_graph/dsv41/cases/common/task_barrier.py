@@ -24,6 +24,10 @@ def _members(devices, cores):
     return {(device, core, pe) for device in devices for core in cores for pe in range(4)}
 
 
+def _ffn_group_round_count(keep_down_shards):
+    return 5 + int(keep_down_shards)
+
+
 def _bounds(records):
     return min(start["monotonic_ns"] for start, _ in records), max(end["monotonic_ns"] for _, end in records)
 
@@ -97,7 +101,7 @@ def _layer_groups(binding, orders):
                 expected[134, device, index] = (_members((device,), paired), 2)
     extra = 2 * bool(binding.stages["front"]["hc"]["mask"])
     exchange = 2 * bool(binding.stages["wo_projection"]["exchange"])
-    keep = int(binding.stages["ffn"]["keep_down_shards"])
+    ffn_rounds = _ffn_group_round_count(binding.stages["ffn"]["keep_down_shards"])
     for kernel, group, count in (
         *(((104, 3, 4),) if "engram" in binding.bindings.records else ()),
         (201, 3, 3 + extra),
@@ -115,7 +119,7 @@ def _layer_groups(binding, orders):
         (234, 5, 9),
         (238, 5, 7),
         (238, 4, 5),
-        (244, 4, 5 + keep),
+        (244, 4, ffn_rounds),
     ):
         members = {(d, k, pe) for d in devices for k in orders[d][kernel] for pe in range(4)}
         if kernel == 238 and group == 5:
@@ -297,6 +301,18 @@ def _paged_graph(binding, layer, folder, child, combine):
     return {tid: (k, orders[k]) for k, tid in ids.items()}
 
 
+def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine):
+    assert keep_down_shards, "Combine requires K244 keep_down_shards"
+    expected = _ffn_group_round_count(keep_down_shards)
+    assert len(rounds) == expected, f"K244 expected {expected} complete Group rounds, got {len(rounds)}"
+    ordered = sorted(rounds, key=lambda barrier: barrier["last"]["epoch"])
+    members = _members(devices, range(30))
+    for epoch, barrier in enumerate(ordered, start=ordered[0]["last"]["epoch"]):
+        assert barrier["last"]["epoch"] == epoch, "K244 Group epochs must be consecutive"
+        assert {endpoint(event) for event in barrier["arrivals"].values()} == members, "K244 Group membership"
+    assert ordered[-1]["last"]["monotonic_ns"] <= first_combine, "Combine started before packed Down was ready"
+
+
 def _paged_layer(binding, layer, combine):
     if not binding.capture_prefix:
         assert os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1", "sync capture requires a layer trace prefix"
@@ -331,11 +347,26 @@ def _paged_layer(binding, layer, combine):
     assert actual == Counter(
         (d, k, c, pe) for d in tasks for k, cores in tasks[d].values() for c in cores for pe in range(4)
     )
+    packed_down_rounds = []
     for barrier in rounds:
         assert barrier["complete"]
         participants = barrier["arrivals"].values()
         roles = {tasks[a["device_id"]][str(a["task_id"])][0] for a in participants}
         assert len(roles) == 1
+        if roles == {244} and next(iter(participants))["kind"] == "group":
+            packed_down_rounds.append(barrier)
+    if combine:
+        first_combine = min(
+            begin["monotonic_ns"]
+            for begin, _ in kernels.values()
+            if tasks[begin["device_id"]][str(begin["task_id"])][0] == 136
+        )
+        _check_packed_down(
+            packed_down_rounds,
+            devices,
+            keep_down_shards=binding.stages["ffn"]["keep_down_shards"],
+            first_combine=first_combine,
+        )
 
 
 def check_layer(binding, layer, *, combine=False, replay=None):
