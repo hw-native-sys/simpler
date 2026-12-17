@@ -115,3 +115,6 @@ ep_dispatch_combine/
 ├── test_ep_dispatch_combine.py
 └── README.md
 ```
+
+On Linux, A3 and A3 simulation default to Direct MPI. Device-domain
+execution on A2 requires the CLI option --l2-transport mailbox.

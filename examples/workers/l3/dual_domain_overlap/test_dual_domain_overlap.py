@@ -8,15 +8,41 @@
 # -----------------------------------------------------------------------------------------------------------
 """ST for examples/workers/l3/dual_domain_overlap."""
 
+import sys
+
 import pytest
+
+from tests.st.worker.comm_domain import fabric
 
 from .main import run
 
 
-@pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim"])
+@pytest.mark.parametrize(
+    "mpi",
+    [
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.platforms(["a2a3sim", "a2a3"] if sys.platform == "linux" else ["a2a3"]),
+                pytest.mark.direct_mpi,
+            ],
+            id="mpi",
+        ),
+        pytest.param(
+            False,
+            marks=pytest.mark.platforms(["a2a3", "a5sim"] + (["a2a3sim"] if sys.platform != "linux" else [])),
+            id="mailbox",
+        ),
+    ],
+)
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(3)
 @pytest.mark.manual(["a2a3sim", "a5sim", "a2a3"])
-def test_dual_domain_overlap(st_platform, st_device_ids):
-    rc = run(st_platform, [int(d) for d in st_device_ids])
+def test_dual_domain_overlap(st_platform, st_device_ids, require_mpi, mpi):
+    if mpi:
+        require_mpi(native=True, default_mpich=True)
+        if st_platform == "a2a3":
+            fabric.require_a3_fabric(st_device_ids[0])
+    rc = run(st_platform, [int(d) for d in st_device_ids], l2_transport=None if mpi else "mailbox")
     assert rc == 0

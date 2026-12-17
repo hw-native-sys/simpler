@@ -8,16 +8,37 @@
 # -----------------------------------------------------------------------------------------------------------
 """Hardware ST for examples/workers/l3/device_copy_offset."""
 
+import sys
+
 import pytest
 
 from .main import run
 
 
 @pytest.mark.manual(["a5"])
-@pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
+@pytest.mark.parametrize(
+    "mpi",
+    [
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.platforms(["a2a3sim", "a2a3"] if sys.platform == "linux" else ["a2a3"]),
+                pytest.mark.direct_mpi,
+            ],
+            id="mpi",
+        ),
+        pytest.param(
+            False,
+            marks=pytest.mark.platforms(["a5sim", "a5"] + (["a2a3sim"] if sys.platform != "linux" else [])),
+            id="mailbox",
+        ),
+    ],
+)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.manual(["a2a3"])
-def test_device_copy_offset(st_platform, st_device_ids):
-    rc = run(st_platform, int(st_device_ids[0]))
+def test_device_copy_offset(st_platform, st_device_ids, require_mpi, mpi):
+    if mpi:
+        require_mpi(native=True, default_mpich=True)
+    rc = run(st_platform, int(st_device_ids[0]), l2_transport=None if mpi else "mailbox")
     assert rc == 0

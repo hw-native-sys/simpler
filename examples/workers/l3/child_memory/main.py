@@ -99,16 +99,14 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def run(platform: str, device_id: int) -> int:
+def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[child_memory] platform={platform} device={device_id}")
 
-    # --- 1. Worker(level=3, ...) — single chip, no Python sub-workers. We
-    # still need level=3 (not level=2) because orch.malloc + a device (DEVICE_MALLOC)
-    # task arg require the L3 Orchestrator to reach into the chip child via mailbox.
+    # L3 owns the child allocation and binds it to both chip tasks.
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],
@@ -126,8 +124,7 @@ def run(platform: str, device_id: int) -> int:
     f32 = DataType.FLOAT32
     a = w = f1 = f2 = got = None
     try:
-        # Born-shared input/output buffers (post-fork). The chip child maps each backing by name, so
-        # torch is used only here at the run boundary to fill the inputs and read the outputs.
+        # Use Worker-owned Host Buffers for input staging and output writeback.
         def _view(handle):
             shm = handle.shm
             assert shm is not None

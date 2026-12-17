@@ -40,7 +40,19 @@ def test_shared_classes_use_one_worker():
     second = _cls("Second")
     selected = {first: [_case("a")], second: [_case("b")]}
 
-    assert _standalone_worker_groups(selected) == {("host_build_graph", 3, False, None): [first, second]}
+    assert _standalone_worker_groups(selected) == {("host_build_graph", 3, False, None, "mailbox"): [first, second]}
+
+
+def test_mpi_scenes_share_only_with_the_same_transport_on_selected_platform(monkeypatch):
+    monkeypatch.setattr("sys.platform", "linux")
+    mpi = _cls("MPI")
+    mpi._st_mpi_platforms = ("a2a3sim",)
+    legacy = _cls("Legacy")
+    selected = {mpi: [_case("a")], legacy: [_case("b")]}
+    assert list(_standalone_worker_groups(selected, "a2a3sim").values()) == [[mpi], [legacy]]
+    assert list(_standalone_worker_groups(selected, "a2a3").values()) == [[mpi, legacy]]
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert list(_standalone_worker_groups(selected, "a2a3sim").values()) == [[mpi, legacy]]
 
 
 def test_runtime_and_level_still_separate_groups():
@@ -50,9 +62,9 @@ def test_runtime_and_level_still_separate_groups():
     selected = {hbg: [_case("a")], tmr: [_case("b")], level_two: [_case("c")]}
 
     assert _standalone_worker_groups(selected) == {
-        ("host_build_graph", 3, False, None): [hbg],
-        ("tensormap_and_ringbuffer", 3, False, None): [tmr],
-        ("host_build_graph", 2, False, None): [level_two],
+        ("host_build_graph", 3, False, None, "mailbox"): [hbg],
+        ("tensormap_and_ringbuffer", 3, False, None, "mailbox"): [tmr],
+        ("host_build_graph", 2, False, None, "mailbox"): [level_two],
     }
 
 
@@ -68,8 +80,8 @@ def test_classes_disagreeing_on_cross_run_retention_do_not_share_a_worker():
     selected = {retaining: [_case("across")], plain: [_case("single")]}
 
     assert _standalone_worker_groups(selected) == {
-        ("host_build_graph", 3, True, None): [retaining],
-        ("host_build_graph", 3, False, None): [plain],
+        ("host_build_graph", 3, True, None, "mailbox"): [retaining],
+        ("host_build_graph", 3, False, None, "mailbox"): [plain],
     }
 
 
@@ -80,7 +92,7 @@ def test_a_class_that_never_declared_retention_groups_as_not_retaining():
     bare._st_runtime = "host_build_graph"
     bare._st_level = 3
 
-    assert _standalone_worker_groups({bare: [_case("a")]}) == {("host_build_graph", 3, False, None): [bare]}
+    assert _standalone_worker_groups({bare: [_case("a")]}) == {("host_build_graph", 3, False, None, "mailbox"): [bare]}
 
 
 def test_building_a_worker_for_a_retention_mixed_group_is_refused_the_same_way():

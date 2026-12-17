@@ -32,13 +32,13 @@ from .main import run
     [
         "mailbox",
         pytest.param(
-            "mpi",
+            None,
             marks=[pytest.mark.direct_mpi, pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])],
         ),
     ],
 )
 def test_allreduce(st_platform, st_device_ids, transport, require_mpi):
-    if transport == "mpi":
+    if transport is None:
         require_mpi(native=True, default_mpich=True)
         if st_platform == "a2a3":
             fabric.require_a3_fabric(st_device_ids[0])

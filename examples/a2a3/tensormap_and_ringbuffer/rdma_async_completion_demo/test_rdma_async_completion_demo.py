@@ -146,7 +146,6 @@ def test_mpi_rdma(st_platform, st_device_ids, require_mpi):
         platform=st_platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=list(st_device_ids[:2]),
-        l2_transport="mpi",
     ) as worker:
         entries = scene._compile_l3_callables(st_platform)  # noqa: SLF001
         entries["rdma"] = worker.register(entries["rdma"])

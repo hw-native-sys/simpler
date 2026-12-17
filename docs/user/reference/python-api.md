@@ -37,7 +37,7 @@ The recognized placement and configuration keys are:
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A2/A3 device workers default to MPI for both runtimes. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
@@ -99,7 +99,16 @@ With no address list, SubWorkers run on their parent's host. For an automatic
 pool, set `num_sub_workers` and omit `workers` at registration and `worker` at
 submission to let the scheduler choose an available SubWorker.
 
-For explicit Direct MPI placement, pair each ID with an entry in `subworker_ips`.
+On Linux, a CPU-only L3 with either explicit `subworker_ids` or a positive
+`num_sub_workers` defaults to Direct MPI when `platform="a2a3"` or
+`"a2a3sim"` is explicitly selected. When transport and remote placement are omitted, both CPU-only forms
+without an explicit platform continue to use local mailbox SubWorkers.
+Direct MPI SubWorker Host staging and writeback each have a 1 MiB per-task
+limit. For larger local CPU-only arguments, select `l2_transport="mailbox"`
+when constructing the Worker. The MPI startup requirements and
+application-restart rules above also apply to CPU-only MPI pools.
+
+For explicit host placement, pair each ID with an entry in `subworker_ips`.
 A standalone L3 can do this with or without devices, including on `a5` and
 `a5sim` with `tensormap_and_ringbuffer`. It cannot combine the address list
 with `l2_transport="mailbox"`.
@@ -191,7 +200,7 @@ To use one L3 on the controller host for the same two devices, set
 `children` to `[{"device_ids": [0, 0], "device_ips": [None, "192.0.2.20"]}]`.
 
 On `a2a3` or `a2a3sim`, declared children can use `tensormap_and_ringbuffer`
-or `host_build_graph`. A standalone L3 with local devices starts Direct MPI
+or `host_build_graph`. On Linux, a standalone L3 with local devices starts Direct MPI
 in `init()` for either runtime. For example,
 `Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0])`
 uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.

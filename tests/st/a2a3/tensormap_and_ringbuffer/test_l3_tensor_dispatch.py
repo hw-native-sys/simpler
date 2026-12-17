@@ -11,9 +11,9 @@
 
 The L3 orch is a pure DAG builder over views: it names task args as Tensors built from handles
 (create_buffer + handle.ref), never touching data. torch is used only OUTSIDE run() to fill inputs
-and read the output. The owner writes a Tensor blob to the chip mailbox; the chip child materializes
-it back to Tensors (read_args_from_blob -> ImportRegistry -> materialize_task_args) and runs the
-kernel; the result lands in the shared output buffer with no per-run copy.
+and read the output. Direct MPI transmits task arguments to the chip rank, which maps the shared Host backing
+and runs the kernel. The mailbox compatibility path resolves the named backing in its child.
+The result lands in the shared output buffer with no per-run copy.
 """
 
 import pytest
@@ -46,7 +46,7 @@ def _one_task_orch(chip_handle, a_ref, b_ref, out_ref):
     return orch_fn
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestL3TensorDispatch(SceneTestCase):
     """A single chip task dispatched over the Tensor wire on one L3 worker."""
 

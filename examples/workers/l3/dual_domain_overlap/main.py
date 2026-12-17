@@ -46,8 +46,8 @@ from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
     ChipCallable,
-    ChipDomainContext,
     CommBufferSpec,
+    CommDomainHandle,
     CoreCallable,
     DataType,
     TaskArgs,
@@ -164,13 +164,14 @@ def _scratch_buffers() -> list[CommBufferSpec]:
     return [CommBufferSpec(name="scratch", dtype="float32", count=COUNT, nbytes=SCRATCH_NBYTES)]
 
 
-def _add_domain_scratch(args: TaskArgs, domain: ChipDomainContext) -> None:
-    args.add_tensor(Tensor(domain.buffers["scratch"], shapes=(COUNT,), dtype=_F32), TensorArgType.INOUT)
-    args.add_scalar(domain.domain_size)
-    args.add_scalar(domain.device_ctx)
+def _add_domain_scratch(args: TaskArgs, handle: CommDomainHandle, rank: int) -> None:
+    scratch = handle.member(rank).buffers["scratch"]
+    args.add_tensor(Tensor(scratch, shapes=(COUNT,), dtype=_F32), TensorArgType.INOUT)
+    args.add_scalar(len(handle.members))
+    args.add_domain_context(handle, rank)
 
 
-def run(platform: str, device_ids: list[int]) -> int:
+def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None) -> int:
     nranks = len(device_ids)
     assert nranks == 3
     print(f"[dual_domain_overlap] platform={platform} devices={device_ids}")
@@ -190,7 +191,7 @@ def run(platform: str, device_ids: list[int]) -> int:
 
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,
@@ -213,19 +214,18 @@ def run(platform: str, device_ids: list[int]) -> int:
                     buffers=_scratch_buffers(),
                 ) as handle:
                     args_list = []
-                    for worker_idx in worker_indices:
-                        domain = handle[worker_idx]
+                    for rank, worker_idx in enumerate(worker_indices):
+                        member = handle.member(rank)
                         print(
                             f"[dual_domain_overlap] {domain_name} chip {worker_idx}: "
-                            f"rank={domain.domain_rank}/{domain.domain_size} "
-                            f"scratch=0x{domain.buffers['scratch'].base:x} ctx=0x{domain.device_ctx:x}"
+                            f"rank={member.domain_rank}/{len(handle.members)}"
                         )
                         args = TaskArgs()
                         args.add_tensor(make_tensor_arg(worker, host_x[worker_idx]), TensorArgType.INPUT)
                         args.add_tensor(
                             make_tensor_arg(worker, reduce_out[domain_name][worker_idx]), TensorArgType.OUTPUT_EXISTING
                         )
-                        _add_domain_scratch(args, domain)
+                        _add_domain_scratch(args, handle, rank)
                         args_list.append(args)
                     orch.submit_next_level_group(allreduce_handle, args_list, cfg, workers=worker_indices)
 
@@ -283,8 +283,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-p", "--platform", required=True, choices=["a2a3sim", "a2a3"])
     parser.add_argument("-d", "--device", default="0-2", help="Device range, e.g. '0-2'. Three chips required.")
+    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
     cli = parser.parse_args()
-    return run(cli.platform, parse_device_range(cli.device))
+    return run(cli.platform, parse_device_range(cli.device), l2_transport=cli.l2_transport)
 
 
 if __name__ == "__main__":

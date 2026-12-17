@@ -89,7 +89,7 @@ def _make_args(nranks):
     return TaskArgsBuilder(*specs)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
 class TestBroadcastP2(SceneTestCase):
     CALLABLE = _CALLABLE
     CASES = [
@@ -111,7 +111,7 @@ class TestBroadcastP2(SceneTestCase):
             getattr(args, f"out_{r}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
 class TestBroadcastP4(SceneTestCase):
     CALLABLE = _CALLABLE
     CASES = [
