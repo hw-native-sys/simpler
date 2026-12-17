@@ -80,7 +80,7 @@ def index_transform_operand(options):
 def index_cache_basis(options):
     """Version the on-device representation, independently of page placement."""
     if index_quant_mode(options) == 2:
-        return "rope-mxfp4-rne-v1"
+        return "rope-mxfp4-fused-k-v1" if options.get("index_ratio") == 2 else "rope-mxfp4-rne-v1"
     return "normalized-hadamard-fp4-v1:" + hashlib.sha256(hadamard(options).tobytes()).hexdigest()
 
 
@@ -93,7 +93,7 @@ def linked_inputs(inputs, front, options):
     return dict(inputs, qr_source=front["qr_source"], weight_source=front["weight_source"], options=options)
 
 
-def make_qw_inputs(inputs, cores):
+def make_qw_inputs(inputs, cores, *, fused_q=False):
     """Adapt the eight-token Q/W model operands or the standalone logical fixture."""
     chained = "qr_source" in inputs
     if chained != ("weight_source" in inputs):
@@ -134,6 +134,7 @@ def make_qw_inputs(inputs, cores):
         sine=sine,
         cosine=cosine,
         hadamard_transpose=index_transform_operand(options),
+        fused_q=fused_q,
     )
     if chained:
         q["qr_source"] = inputs["qr_source"]

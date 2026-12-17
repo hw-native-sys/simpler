@@ -30,10 +30,19 @@ def build(
         build_dir=root,
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
+        recipes_bf16=True,
+        compensated_projection=True,
+        flash_norm=True,
     )
     programs["compressor"] = compressor.build(platform, build_dir=root / "compressor", pto_isa_root=pto_isa_root)
     programs["index_project"] = add_qw(
-        platform, build_dir=root / "index_project", pto_isa_root=pto_isa_root, with_k=True, k_postprocess=k_postprocess
+        platform,
+        build_dir=root / "index_project",
+        pto_isa_root=pto_isa_root,
+        with_k=True,
+        k_postprocess=k_postprocess,
+        fused_q=True,
+        fused_k=True,
     )
     programs["retrieval"] = retrieval.build_program(root / "retrieval", pto_isa_root=pto_isa_root)
     programs["attention"] = attention.build_program(root / "attention", pto_isa_root=pto_isa_root)

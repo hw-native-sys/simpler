@@ -19,11 +19,14 @@ __all__ = ["program", "golden", "cases"]
 
 def example(case, run, compare):
     inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    # Match the 80 WSE owner reductions, as in L24. A5 uses the dense Recipes path.
+    expected = golden.reference(inputs, wse_mhc=True, wse_wo=True)
     actual = run(inputs)
     for name, value in expected.items():
         if name in ("weights", "c2_state") or "_weight_" in name:
             compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
+        elif name == "attention_out":
+            compare(actual[name], value, atol=0.01, rtol=1 / 128, max_nrms=0.008)
         elif name == "engram_y" or name.endswith("_result"):
             compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
         else:

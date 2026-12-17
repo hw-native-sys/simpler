@@ -11,6 +11,7 @@
 
 import numpy as np
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import index_keys
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_midpoints import midpoint_row
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (
@@ -20,8 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection im
     scan_qw_outputs,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (
-    index_key_projection,
-    index_key_records,
+    fused_key_projection,
     updated_cache,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import check_selection as check_retrieval
@@ -37,7 +37,7 @@ def make_inputs(case):
     if case == "scan_top512":
         split, combined, main = (rng.permutation(5).astype("<u4") for _ in range(3))
     pool = rng.integers(0, 256, (128 * len(main), 320), "u1")
-    keys, scales = index_keys(41083, start // 2, {})
+    keys, scales = index_keys(41083, start // 2, {"index_ratio": 2})
     inputs = dict(main=main, split=split, combined=combined, pool=pool, keys=keys, scales=scales)
     if case == "key_midpoints":
         weight = np.zeros((128, 512), "<f4")
@@ -85,9 +85,9 @@ def reference(inputs):
             normalized = norm(pooled, compressor["gamma"])
             compressor["state"] = state
         history = (inputs["split"], inputs["combined"], *inputs["key_parameters"], data["rotation"], keys, scales)
-        records = index_key_records(normalized, *inputs["key_parameters"], data["rotation"], {})
+        roped = fused_key_projection(normalized, *inputs["key_parameters"], data["rotation"])
+        records = fp4_pack(roped, "k")
         if direct_key_input:
-            roped = index_key_projection(normalized, *inputs["key_parameters"], data["rotation"], {})
             expected_rope = np.broadcast_to(inputs["key_parameters"][1], (4, 128))
             np.testing.assert_array_equal(roped, expected_rope)
             expected[f"key_rope_{batch}"] = roped[None]
@@ -108,7 +108,7 @@ def reference(inputs):
     for name in ("split_k", "split_s", "combined_k"):
         expected[name] = np.broadcast_to(caches[name], (8, *caches[name].shape))
     if "query" in inputs:
-        expected.update(scan_qw_outputs(inputs["query"]))
+        expected.update(scan_qw_outputs(inputs["query"], fused_q=True))
     return expected
 
 

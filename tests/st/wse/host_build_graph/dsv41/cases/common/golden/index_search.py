@@ -94,5 +94,6 @@ def main_cache_encoding(row):
     ordered = [0, 2, 4, 6, 1, 3, 5, 7]
     codes = np.asarray(ordered, dtype="u1")[np.argmin(dist[:, :, ordered], axis=2)]
     codes |= np.signbit(data).astype("u1") << 3
-    codes[em == 0] = 0
+    # MXFP4 retains the RoPE sign even in a group of signed zeros.
+    codes[em == 0] &= 8
     return (codes[:, ::2] | (codes[:, 1::2] << 4)).tobytes() + scales.tobytes()

@@ -36,6 +36,7 @@ def build_backbone(
     build_dir,
     pto_isa_root=None,
     publish_layer_output=False,
+    flash_norm=False,
     recipes_dispatch=False,
     recipes_bf16=False,
     compensated_projection=False,
@@ -45,7 +46,7 @@ def build_backbone(
     programs = {}
     for name, module, flags in (
         ("engram", engram_program, {}),
-        ("front", mla_program, {}),
+        ("front", mla_program, {"flash_norm": flash_norm}),
         ("wo_input", input_program, {}),
         ("wo_projection", projection_program, {}),
         ("hc_ffn", hc_program, {}),

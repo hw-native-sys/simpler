@@ -90,7 +90,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
     )
     try:
         inputs = golden.make_inputs(case)
-        expected = golden.reference(inputs)
+        expected = golden.reference(inputs, wse_mhc=True, wse_wo=True)
         program = application.program
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
@@ -152,7 +152,11 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         if failures:
             raise AssertionError(json.dumps(failures, indent=2))
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
-        export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
+        export_root = Path(
+            os.environ["DSV41_NATIVE_EXPORT_ROOT"]
+            if case == "l2_c2_full" and "DSV41_NATIVE_EXPORT_ROOT" in os.environ
+            else work / "producer"
+        )
         export_layer(
             binding,
             export_root,

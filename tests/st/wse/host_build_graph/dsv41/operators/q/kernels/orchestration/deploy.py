@@ -112,7 +112,7 @@ def pack_initial_states(inputs, cores):
             q,
             k,
             p.heads,
-            inputs["quant_mode"],
+            3 if inputs.get("fused_q", False) else inputs["quant_mode"],
             len(qt),
             len(bt),
             len(posts),
@@ -125,7 +125,7 @@ def pack_initial_states(inputs, cores):
         destination[64 + 64 * k : 64 + 64 * k + 64 * k // 32] = 127
         destination[stride + 64 : stride + 64 + q * 64 * 128 * 2] = 0
         record_bytes = np.full(128 + q * p.heads * 68, GUARD, np.uint8)
-        rotates = inputs["mode"] and any(begin % 128 for _, (begin, _) in bt)
+        rotates = inputs["mode"] and (posts if inputs.get("fused_q") else any(begin % 128 for _, (begin, _) in bt))
         transforms = inputs["mode"] and posts and inputs["quant_mode"] != 2
         initial = dict(
             header=header,
@@ -201,7 +201,20 @@ def _placement(inputs, memories):
     return cores, count, owners, logical_rank
 
 
-def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x50000000, arena_offset=0x10000):  # noqa: PLR0912
+def _validate_fused_q(inputs):
+    fused_q = bool(inputs.get("fused_q", False))
+    if fused_q and (
+        inputs["quant_mode"] != 2
+        or inputs.get("auxiliary_routes", True)
+        or any(task.rows != (0, 8) for task in inputs["plan"].qb_tasks)
+    ):
+        raise ValueError("fused C2 Q requires eight complete rows without Hadamard")
+    if fused_q and inputs["phase_stride"] < 64 + inputs["plan"].query_count * inputs["plan"].heads * 128 * 4:
+        raise ValueError("fused C2 Q requires phase_stride large enough for compact FP32 rows")
+    return fused_q
+
+
+def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x50000000, arena_offset=0x10000):  # noqa: PLR0912, PLR0915
     if inputs["quant_mode"] not in (0, 1, 2):
         raise ValueError("unknown Q quantization profile")
     raw_source = inputs.get("qr_source")
@@ -225,6 +238,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         qr_source = validate_source(
             memories, raw_source, inputs["plan"].query_count, members=range(cores), device_ids=devices
         )
+    fused_q = _validate_fused_q(inputs)
     if type(arena_offset) is not int or arena_offset < 0 or arena_offset % 64:
         raise ValueError("Q private arena offset must be nonnegative and 64-byte aligned")
     occupied = {}
@@ -335,6 +349,18 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         by_receiver = {rank: [] for rank in range(cores)}
         for segment in plan.segments:
             if not segment.count:
+                continue
+            if phase == 1 and fused_q:
+                # Plan offsets count BF16 bytes. Compact FP32 [8,32,128]
+                # fits the same space as padded BF16 [8,64,128].
+                by_receiver[segment.receiver].append(
+                    (
+                        ranks[segment.source],
+                        phase * inputs["phase_stride"] + 64 + 2 * segment.source_offset,
+                        phase * inputs["phase_stride"] + 64 + 2 * segment.destination_offset,
+                        2 * segment.count,
+                    )
+                )
                 continue
             for logical, physical, size in landing_spans(
                 inputs["plan"], phase, segment.destination_offset, segment.count

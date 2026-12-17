@@ -14,6 +14,10 @@
 #include "../../../../common/mx_quant.h"
 #include "../../../../common/linx_core_context.h"
 #include "../orchestration/layout.h"
+#ifndef DSV41_LAYER_RMS_NORM_EPS
+#define DSV41_LAYER_RMS_NORM_EPS 1e-6f
+#endif
+
 namespace {
 using namespace pto;
 using BF = __bf16;
@@ -58,7 +62,7 @@ void rms_inverse(unsigned pe, BF *qa, Scalar &inverse) {
     Scalar width;
     TEXPANDS(width, 1280.f);
     TDIV(mean, sum, width);
-    TADDS(shifted, mean, 1e-6f);
+    TADDS(shifted, mean, DSV41_LAYER_RMS_NORM_EPS);
     TSQRT(root, shifted);
     TRECIP(inverse, root);
 }

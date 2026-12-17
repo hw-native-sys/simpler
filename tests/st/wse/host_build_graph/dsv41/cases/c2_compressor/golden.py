@@ -12,6 +12,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection im
     compressor_outputs,
 )
 
+CASES = ("fixed_batch", "two_batches", "even_start")
+
 
 def make_inputs(case):
     inputs = compressor_inputs(case, 2)

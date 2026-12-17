@@ -52,7 +52,7 @@ class Binding:
                 rank: Endpoint(
                     address, FIELDS[name][1], rank % 4, self.cores[rank % 4][rank // 4], self.device_ids[rank % 4]
                 )
-                for rank, address in owners.items()
+                for rank, address in sorted(owners.items())
             }
             for name, owners in self.outputs.items()
         }

@@ -31,6 +31,11 @@ extern "C" void frontend_entry4threads(int64_t *args) {
         const auto &a = *reinterpret_cast<const Offsets *>(offsets);
         const auto stage = args[2];
         const Header &h = *ptr<Header>(local + a.header);
+#ifdef DSV41_C2_FUSED_Q
+        if (h.mode == 1 && h.quant_mode != 3) __builtin_trap();
+#else
+        if (h.mode == 1 && h.quant_mode > 2) __builtin_trap();
+#endif
         const Task *tasks = ptr<Task>(local + a.tasks);
         uint8_t *source = ptr<uint8_t>(local + a.source);
         uint8_t *destination = ptr<uint8_t>(local + a.destination);
@@ -60,9 +65,18 @@ extern "C" void frontend_entry4threads(int64_t *args) {
         if (stage == 2 && h.mode == 1) {
             // H and normalization are explicit input values. The scalar factor occupies
             // sine's padded row 8 and is control metadata, not a tensor reduction.
+#ifndef DSV41_C2_FUSED_Q
             float norm = h.quant_mode == 2 || !h.post_tasks ? 1.f : ptr<float>(local + a.sine)[8 * 64];
+#endif
             for (int i = 0; i < h.post_tasks; ++i) {
                 int q = tasks[h.qr_tasks + h.qb_tasks + i].row_begin;
+#ifdef DSV41_C2_FUSED_Q
+                auto *input = ptr<float>(local + a.destination + h.phase_stride + 64) + q * h.heads * 128;
+                auto *output = ptr<uint8_t>(local + a.records) + 64 + q * h.heads * 68;
+                dsv41_q_path::quantize_fused_q(
+                    output, input, h.heads, ptr<float>(local + a.sine) + 64 * q, ptr<float>(local + a.cosine) + 64 * q
+                );
+#else
                 auto *input = reinterpret_cast<__bf16 *>(destination + h.phase_stride + 64 + q * 64 * 128 * 2);
                 auto *output = ptr<uint8_t>(local + a.records) + 64 + q * h.heads * 68;
                 if (h.quant_mode == 2) dsv41_q_path::quantize_roped_q(output, input, h.heads);
@@ -72,6 +86,7 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                     dsv41_q_path::hadamard_quant_q<false>(
                         output, input, ptr<__bf16>(local + a.hadamard), h.heads, norm
                     );
+#endif
             }
         }
     });
