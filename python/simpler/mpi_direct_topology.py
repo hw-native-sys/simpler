@@ -274,13 +274,6 @@ def build_l4_mpi_topology(
     controller_platform = _l4_controller_platform(
         default_platform, {node["platform"] for node in (*executors, *host_workers)}
     )
-    if controller_platform in ("a5", "a5sim") and (
-        host_workers
-        or num_sub_workers
-        or subworkers
-        or any(node.get("num_sub_workers") or node.get("subworker_ids") is not None for node in executors)
-    ):
-        raise ValueError("A5 Direct MPI L4 deployments do not support Python SubWorkers")
     if host_workers and not any(node["device_ids"] for node in executors):
         raise ValueError("L4 Host subworkers require a compute child with devices")
     for slot, (sub_id, ip) in enumerate(subworkers, start=len(executors)):
