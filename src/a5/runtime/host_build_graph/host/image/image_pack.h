@@ -81,11 +81,8 @@ inline uint64_t pack(
     auto &tasks = reinterpret_cast<SharedMemoryHeader *>(out)->tasks;
     tasks.task_storage = nullptr;
     tasks.task_states = nullptr;
-    copy(to.storage, from.storage, used.submitted_tasks * sizeof(ChipTaskStorage));
     copy(to.task_states, from.task_states, used.submitted_tasks * sizeof(std::atomic<ChipTaskState>));
     copy(to.fanin_pool, from.fanin_pool, used.fanin_elems * sizeof(int32_t));
-    copy(to.tensor_pool, from.tensor_pool, used.tensor_elems * sizeof(simpler::hbg::Tensor));
-    std::memset(out + to.scalar_pool, 0, static_cast<size_t>(to.end - to.scalar_pool));
     const auto *input = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
     const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
@@ -94,40 +91,77 @@ inline uint64_t pack(
     auto *fanins = reinterpret_cast<int32_t *>(out + to.fanin_pool);
     auto *arguments = reinterpret_cast<DispatchPayload *>(out + to.scalar_pool);
     auto *boundary = reinterpret_cast<uint64_t *>(arguments + used.submitted_tasks);
-    for (uint64_t i = 0; i < used.submitted_tasks; ++i) {
-        const auto &src = input[i].payload;
-        auto &dst = storage[i].payload;
-        const bool graph = input[i].slot.task_kind == TaskKind::GRAPH;
-        const auto *input_tensors = src.tensor_data();
-        const auto *input_scalars = src.scalar_data();
-        const auto *input_fanins = src.fanin_data();
-        auto *task_tensors = src.tensor_count == 0 ? nullptr : tensors + (input_tensors - source_tensors);
-        auto *task_scalars = graph ? boundary : arguments[i].args + src.tensor_count;
-        dst.bind_regions(
-            task_tensors, task_scalars, src.fanin_count == 0 ? nullptr : fanins + (input_fanins - source_fanins)
-        );
-        if (src.scalar_count != 0)
-            std::memcpy(task_scalars, input_scalars, static_cast<size_t>(src.scalar_count) * sizeof(uint64_t));
-        if (graph) boundary += src.scalar_count;
-        else
-            for (int32_t j = 0; j < src.tensor_count; ++j)
-                arguments[i].args[j] =
-                    device_base + static_cast<uint64_t>(reinterpret_cast<char *>(&task_tensors[j]) - out);
-        storage[i].task.packed_buffer_base = reinterpret_cast<void *>(
-            sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_base), heap)
-        );
-        storage[i].task.packed_buffer_end = reinterpret_cast<void *>(
-            sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_end), heap)
-        );
-        storage[i].task.graph_execution_address =
-            graph ? sm_layout::rebased_heap_addr(storage[i].task.graph_execution_address, heap) : 0;
-        if (!graph) storage[i].task.graph_execution_bytes = 0;
-        dst.predicate.addr = sm_layout::rebased_heap_addr(dst.predicate.addr, heap);
+
+    // Block-copy and patch ChipTaskStorage + DispatchPayload in L1-sized tiles so
+    // each payload and argument vector is touched once instead of twice across L2.
+    constexpr uint64_t kTaskTile = 64;
+    for (uint64_t base = 0; base < used.submitted_tasks; base += kTaskTile) {
+        const uint64_t end = base + kTaskTile < used.submitted_tasks ? base + kTaskTile : used.submitted_tasks;
+        std::memcpy(storage + base, input + base, static_cast<size_t>((end - base) * sizeof(ChipTaskStorage)));
+        for (uint64_t i = base; i < end; ++i) {
+            const auto &src = input[i].payload;
+            auto &dst = storage[i].payload;
+            const bool graph = input[i].slot.task_kind == TaskKind::GRAPH;
+            const auto *input_tensors = src.tensor_data();
+            const auto *input_scalars = src.scalar_data();
+            const auto *input_fanins = src.fanin_data();
+            auto *task_tensors = src.tensor_count == 0 ? nullptr : tensors + (input_tensors - source_tensors);
+            auto *task_scalars = graph ? boundary : arguments[i].args + src.tensor_count;
+            dst.bind_regions(
+                task_tensors, task_scalars, src.fanin_count == 0 ? nullptr : fanins + (input_fanins - source_fanins)
+            );
+            if (src.scalar_count != 0)
+                std::memcpy(task_scalars, input_scalars, static_cast<size_t>(src.scalar_count) * sizeof(uint64_t));
+            if (graph) {
+                std::memset(&arguments[i], 0, sizeof(DispatchPayload));
+                boundary += src.scalar_count;
+            } else {
+                const uint64_t tensor_dev_base =
+                    src.tensor_count == 0 ?
+                        0 :
+                        device_base + static_cast<uint64_t>(reinterpret_cast<char *>(task_tensors) - out);
+                for (int32_t j = 0; j < src.tensor_count; ++j)
+                    arguments[i].args[j] = tensor_dev_base + static_cast<uint64_t>(j) * sizeof(simpler::hbg::Tensor);
+                const size_t used_args = static_cast<size_t>(src.tensor_count) + static_cast<size_t>(src.scalar_count);
+                std::memset(arguments[i].args + used_args, 0, sizeof(DispatchPayload) - used_args * sizeof(uint64_t));
+            }
+            storage[i].task.packed_buffer_base = reinterpret_cast<void *>(
+                sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_base), heap)
+            );
+            storage[i].task.packed_buffer_end = reinterpret_cast<void *>(
+                sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_end), heap)
+            );
+            storage[i].task.graph_execution_address =
+                graph ? sm_layout::rebased_heap_addr(storage[i].task.graph_execution_address, heap) : 0;
+            if (!graph) storage[i].task.graph_execution_bytes = 0;
+            dst.predicate.addr = sm_layout::rebased_heap_addr(dst.predicate.addr, heap);
+        }
     }
-    for (uint64_t i = 0; i < used.tensor_elems; ++i) {
-        const TaskId owner = tensors[i].owner_task_id;
-        always_assert(!owner.is_valid() || owner.is_global());
-        tensors[i].buffer.addr = sm_layout::rebased_heap_addr(tensors[i].buffer.addr, heap);
+    const auto *written_end = reinterpret_cast<const char *>(boundary);
+    const auto *pool_end = out + to.end;
+    if (written_end < pool_end) {
+        std::memset(reinterpret_cast<char *>(boundary), 0, static_cast<size_t>(pool_end - written_end));
+    }
+
+    // Tile tensor copy + heap rebase in L1-friendly 8 KB chunks (64 * 128B).
+    constexpr uint64_t kTensorTile = 64;
+    for (uint64_t base = 0; base < used.tensor_elems; base += kTensorTile) {
+        const uint64_t end = base + kTensorTile < used.tensor_elems ? base + kTensorTile : used.tensor_elems;
+        if (end < used.tensor_elems) {
+            __builtin_prefetch(source_tensors + end, 0, 0);
+            __builtin_prefetch(tensors + end, 1, 1);
+        }
+        std::memcpy(
+            tensors + base, source_tensors + base, static_cast<size_t>((end - base) * sizeof(simpler::hbg::Tensor))
+        );
+        for (uint64_t i = base; i < end; ++i) {
+            const TaskId owner = tensors[i].owner_task_id;
+            always_assert(!owner.is_valid() || owner.is_global());
+            const uint64_t addr = tensors[i].buffer.addr;
+            if (addr >= HEAP_VIRTUAL_BASE) {
+                tensors[i].buffer.addr = sm_layout::rebased_heap_addr(addr, heap);
+            }
+        }
     }
     return to.end;
 }

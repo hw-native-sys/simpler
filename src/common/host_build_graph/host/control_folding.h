@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -28,35 +27,81 @@ inline std::vector<int64_t> scheduler_fold_control_fanin(
     size_t max_fanin
 ) {
     const size_t count = fanin.size();
-    std::vector<bool> queued(count, false);
+    std::vector<uint8_t> queued(count, 0);
     std::deque<uint32_t> pending;
     for (size_t ref = 0; ref < count; ++ref) {
         if (!active[ref] || !controls[ref]) continue;
-        queued[ref] = true;
+        queued[ref] = 1;
         pending.push_back(static_cast<uint32_t>(ref));
     }
     if (pending.empty()) return {};
-    std::vector<std::set<uint32_t>> consumers(count);
+
+    // Track only control producers with O(1) deduped consumer count + consumer ID XOR.
+    // A per-call epoch stamp deduplicates repeated edges in any fanin row so duplicate
+    // edges never corrupt consumer_count or cancel out consumer_xor. When consumer_count
+    // equals 1, consumer_xor holds that sole active consumer ID in O(1) time.
+    std::vector<uint32_t> ctrl_slot(count, UINT32_MAX);
+    uint32_t ctrl_count = 0;
     for (size_t ref = 0; ref < count; ++ref) {
-        if (!active[ref]) continue;
-        for (const TaskRef producer : fanin[ref])
-            consumers[producer].insert(static_cast<uint32_t>(ref));
+        if (controls[ref]) ctrl_slot[ref] = ctrl_count++;
     }
+    std::vector<uint32_t> consumer_count(ctrl_count, 0);
+    std::vector<uint32_t> consumer_xor(ctrl_count, 0);
+    std::vector<uint32_t> seen_mark(ctrl_count, 0);
+    uint32_t mark_epoch = 0;
+
+    const auto next_mark_epoch = [&]() -> uint32_t {
+        if (++mark_epoch == 0) {
+            std::fill(seen_mark.begin(), seen_mark.end(), 0U);
+            mark_epoch = 1;
+        }
+        return mark_epoch;
+    };
+    const auto add_row_consumers = [&](uint32_t consumer_id, const std::vector<TaskRef> &row) {
+        if (row.empty()) return;
+        const uint32_t epoch = next_mark_epoch();
+        for (const TaskRef producer : row) {
+            const uint32_t cs = ctrl_slot[static_cast<size_t>(producer)];
+            if (cs == UINT32_MAX || seen_mark[cs] == epoch) continue;
+            seen_mark[cs] = epoch;
+            ++consumer_count[cs];
+            consumer_xor[cs] ^= consumer_id;
+        }
+    };
+    const auto remove_row_consumers = [&](uint32_t consumer_id, const std::vector<TaskRef> &row) {
+        if (row.empty()) return;
+        const uint32_t epoch = next_mark_epoch();
+        for (const TaskRef producer : row) {
+            const uint32_t cs = ctrl_slot[static_cast<size_t>(producer)];
+            if (cs == UINT32_MAX || seen_mark[cs] == epoch) continue;
+            seen_mark[cs] = epoch;
+            --consumer_count[cs];
+            consumer_xor[cs] ^= consumer_id;
+        }
+    };
+
+    for (size_t ref = 0; ref < count; ++ref) {
+        if (!active[ref] || fanin[ref].empty()) continue;
+        add_row_consumers(static_cast<uint32_t>(ref), fanin[ref]);
+    }
+
     std::vector<int64_t> folded;
     const auto enqueue = [&](uint32_t ref) {
         if (active[ref] && controls[ref] && !queued[ref]) {
-            queued[ref] = true;
+            queued[ref] = 1;
             pending.push_back(ref);
         }
     };
     while (!pending.empty()) {
         const uint32_t ref = pending.front();
         pending.pop_front();
-        queued[ref] = false;
-        if (!active[ref] || consumers[ref].size() > 1) continue;
-        const uint32_t consumer = consumers[ref].empty() ? UINT32_MAX : *consumers[ref].begin();
+        queued[ref] = 0;
+        const uint32_t ref_cs = ctrl_slot[ref];
+        if (!active[ref] || ref_cs == UINT32_MAX || consumer_count[ref_cs] > 1) continue;
+        const uint32_t consumer = consumer_count[ref_cs] == 0 ? UINT32_MAX : consumer_xor[ref_cs];
         std::vector<TaskRef> merged;
         if (consumer != UINT32_MAX) {
+            merged.reserve(fanin[consumer].size() + fanin[ref].size());
             for (const TaskRef producer : fanin[consumer])
                 if (producer != static_cast<TaskRef>(ref)) merged.push_back(producer);
             merged.insert(merged.end(), fanin[ref].begin(), fanin[ref].end());
@@ -65,15 +110,12 @@ inline std::vector<int64_t> scheduler_fold_control_fanin(
             if (merged.size() > max_fanin) continue;
         }
         std::vector<TaskRef> affected = fanin[ref];
-        for (const TaskRef producer : fanin[ref])
-            consumers[producer].erase(ref);
+        remove_row_consumers(ref, fanin[ref]);
         if (consumer != UINT32_MAX) {
             affected.insert(affected.end(), fanin[consumer].begin(), fanin[consumer].end());
-            for (const TaskRef producer : fanin[consumer])
-                consumers[producer].erase(consumer);
+            remove_row_consumers(consumer, fanin[consumer]);
             fanin[consumer] = std::move(merged);
-            for (const TaskRef producer : fanin[consumer])
-                consumers[producer].insert(consumer);
+            add_row_consumers(consumer, fanin[consumer]);
             enqueue(consumer);
         }
         active[ref] = false;

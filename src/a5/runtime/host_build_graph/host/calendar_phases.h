@@ -142,6 +142,27 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
     return true;
 }
 
+inline void
+filter_local_fanins(const TaskInput &task, const std::vector<int32_t> &local_ids, std::vector<int32_t> &row) {
+    if (task.fanin_count == 0) return;
+    constexpr int32_t kStackCap = 128;
+    if (task.fanin_count <= kStackCap) {
+        int32_t buf[kStackCap];
+        int32_t kept = 0;
+        for (int32_t e = 0; e < task.fanin_count; ++e) {
+            const int32_t local = local_ids[task.fanin_ids[e]];
+            if (local >= 0) buf[kept++] = local;
+        }
+        if (kept > 0) row.assign(buf, buf + kept);
+        return;
+    }
+    row.reserve(static_cast<size_t>(task.fanin_count));
+    for (int32_t e = 0; e < task.fanin_count; ++e) {
+        const int32_t local = local_ids[task.fanin_ids[e]];
+        if (local >= 0) row.push_back(local);
+    }
+}
+
 inline void append_ordinary_phase(
     const std::vector<TaskInput> &outer, std::vector<uint32_t> ids, std::vector<int32_t> &local_ids,
     std::vector<CalendarPhase> &phases, bool phase_exit_sync
@@ -155,10 +176,7 @@ inline void append_ordinary_phase(
     for (uint32_t id : phase.task_ids) {
         const auto &task = outer[id];
         auto &row = phase.fanins.emplace_back();
-        for (int32_t e = 0; e < task.fanin_count; ++e) {
-            const int32_t local = local_ids[task.fanin_ids[e]];
-            if (local >= 0) row.push_back(local);
-        }
+        filter_local_fanins(task, local_ids, row);
         local_ids[id] = static_cast<int32_t>(phase.tasks.size());
         phase.tasks.push_back(task);
     }
@@ -176,6 +194,48 @@ inline bool plan_calendar_phases(
 ) {
     using namespace calendar_phase_detail;
     if (out == nullptr || !valid_outer(outer, graph)) return false;
+
+    if (graph.invocation_count == 0) {
+        size_t active_count = 0;
+        for (const auto &task : outer)
+            active_count += !task.inline_completed ? 1U : 0U;
+        if (active_count == 0) {
+            out->clear();
+            return true;
+        }
+        std::vector<CalendarPhase> phases(1);
+        auto &phase = phases.front();
+        phase.phase_exit_sync = false;
+        if (active_count == outer.size()) {
+            phase.task_ids.resize(active_count);
+            phase.tasks = outer;
+            phase.fanins.resize(active_count);
+            for (size_t id = 0; id < active_count; ++id) {
+                phase.task_ids[id] = static_cast<uint32_t>(id);
+                const auto &task = outer[id];
+                if (task.fanin_count > 0) {
+                    phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
+                }
+            }
+        } else {
+            std::vector<int32_t> local_ids(outer.size(), -1);
+            phase.task_ids.reserve(active_count);
+            phase.tasks.reserve(active_count);
+            phase.fanins.reserve(active_count);
+            for (size_t id = 0; id < outer.size(); ++id) {
+                const auto &task = outer[id];
+                if (task.inline_completed) continue;
+                auto &row = phase.fanins.emplace_back();
+                filter_local_fanins(task, local_ids, row);
+                local_ids[id] = static_cast<int32_t>(phase.tasks.size());
+                phase.task_ids.push_back(static_cast<uint32_t>(id));
+                phase.tasks.push_back(task);
+            }
+        }
+        bind_fanins(phase);
+        *out = std::move(phases);
+        return true;
+    }
 
     std::vector<CalendarPhase> phases;
     std::vector<int32_t> local_ids(outer.size(), -1);

@@ -24,6 +24,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "common/device_phase.h"
@@ -294,6 +296,63 @@ struct TaskInput {
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
+// Fixed-slot scratch pool: returning a lease moves into an existing slot without
+// allocating, so destruction is strictly noexcept even under memory pressure.
+template <typename T, size_t kMaxSlots = 8>
+struct BoundedScratchPool {
+    std::mutex mu;
+    std::array<std::unique_ptr<T>, kMaxSlots> slots;
+
+    std::unique_ptr<T> acquire() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (slot) return std::move(slot);
+            }
+        }
+        return std::make_unique<T>();
+    }
+
+    void release(std::unique_ptr<T> item) noexcept {
+        if (!item) return;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (!slot) {
+                    slot = std::move(item);
+                    return;
+                }
+            }
+        }
+        item.reset();
+    }
+};
+
+template <typename T, size_t kMaxSlots = 8>
+struct BoundedScratchLease {
+    BoundedScratchPool<T, kMaxSlots> &pool;
+    std::unique_ptr<T> item;
+
+    explicit BoundedScratchLease(BoundedScratchPool<T, kMaxSlots> &p) :
+        pool(p),
+        item(p.acquire()) {}
+    ~BoundedScratchLease() noexcept { pool.release(std::move(item)); }
+    BoundedScratchLease(const BoundedScratchLease &) = delete;
+    BoundedScratchLease &operator=(const BoundedScratchLease &) = delete;
+};
+
+inline uint32_t advance_seen_epoch_base(std::vector<uint32_t> &seen, uint32_t &seen_base, size_t count) {
+    if (count == 0) return seen_base;
+    const uint32_t step = static_cast<uint32_t>(count);
+    if (seen.size() < count || count >= UINT32_MAX || seen_base > UINT32_MAX - step - 1U) {
+        seen.assign(std::max(seen.size(), count), 0U);
+        seen_base = 0;
+    }
+    const uint32_t run_base = seen_base;
+    seen_base += step;
+    return run_base;
+}
+
 inline bool percounter_fold_dependency_tasks(
     std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
 ) {
@@ -304,26 +363,69 @@ inline bool percounter_fold_dependency_tasks(
     };
     if (std::none_of(tasks.begin(), tasks.end(), is_control)) return true;
 
+    // Validate edges and check whether any control task has <= 1 distinct active
+    // consumer before materializing per-task fanin rows. If every control task is
+    // shared by >= 2 consumers (e.g., phase-fence barriers), no task can fold.
+    constexpr uint32_t kNoConsumer = UINT32_MAX;
+    constexpr uint32_t kMultiConsumer = UINT32_MAX - 1;
+    struct FoldControlScratch {
+        std::vector<uint8_t> is_ctrl;
+        std::vector<uint32_t> control_ids;
+        std::vector<uint32_t> first_consumer;
+    };
+    static BoundedScratchPool<FoldControlScratch> fold_scratch_pool;
+    BoundedScratchLease<FoldControlScratch> fold_lease(fold_scratch_pool);
+    auto &is_ctrl = fold_lease.item->is_ctrl;
+    auto &control_ids = fold_lease.item->control_ids;
+    auto &first_consumer = fold_lease.item->first_consumer;
+    is_ctrl.assign(count, 0);
+    control_ids.clear();
+    for (size_t id = 0; id < count; ++id) {
+        if (is_control(tasks[id])) {
+            is_ctrl[id] = 1;
+            control_ids.push_back(static_cast<uint32_t>(id));
+        }
+    }
+    first_consumer.assign(count, kNoConsumer);
+    for (size_t id = 0; id < count; ++id) {
+        const auto &task = tasks[id];
+        if (task.inline_completed) continue;
+        if (task.fanin_count < 0 || (task.fanin_count > 0 && task.fanin_ids == nullptr)) return false;
+        const auto consumer_id = static_cast<uint32_t>(id);
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const int32_t producer = task.fanin_ids[edge];
+            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+            if (!is_ctrl[static_cast<size_t>(producer)]) continue;
+            uint32_t &slot = first_consumer[static_cast<size_t>(producer)];
+            if (slot == kNoConsumer) {
+                slot = consumer_id;
+            } else if (slot != consumer_id) {
+                slot = kMultiConsumer;
+            }
+        }
+    }
+    const bool any_foldable = std::any_of(control_ids.begin(), control_ids.end(), [&](uint32_t id) {
+        return first_consumer[id] != kMultiConsumer;
+    });
+    if (!any_foldable) return true;
+
+    // Materialize the complete active fanin table so callers that swap `rows`
+    // into phase storage (e.g. build_graph_phase) keep valid pointers for every task.
     rows.resize(count);
     std::vector<bool> active(count), controls(count);
     for (size_t id = 0; id < count; ++id) {
         const auto &task = tasks[id];
         active[id] = !task.inline_completed;
-        controls[id] = is_control(task);
-        if (!active[id]) continue;
-        if (task.fanin_count < 0 || (task.fanin_count > 0 && task.fanin_ids == nullptr)) return false;
-        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-            const int32_t producer = task.fanin_ids[edge];
-            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-            rows[id].push_back(producer);
-        }
+        controls[id] = is_ctrl[id] != 0;
+        if (!active[id] || task.fanin_count == 0) continue;
+        rows[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
     }
     folded = scheduler_fold_control_fanin(rows, active, controls, CHIP_MAX_FANIN);
     if (folded.empty()) return true;
     for (size_t id = 0; id < count; ++id) {
         if (!active[id]) continue;
         tasks[id].fanin_count = static_cast<int32_t>(rows[id].size());
-        tasks[id].fanin_ids = rows[id].data();
+        tasks[id].fanin_ids = rows[id].empty() ? nullptr : rows[id].data();
     }
     for (const int64_t id : folded)
         tasks[id].inline_completed = true;
@@ -359,7 +461,7 @@ inline bool build_tables(
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    std::vector<bool> consumed(tasks.size(), false);
+    std::vector<uint8_t> consumed(tasks.size(), 0);
     for (size_t id = 0; id < tasks.size(); ++id) {
         const auto &task = tasks[id];
         if (task.inline_completed) continue;
@@ -367,7 +469,7 @@ inline bool build_tables(
         for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
             const int32_t producer = task.fanin_ids[edge];
             if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-            consumed[producer] = true;
+            consumed[producer] = 1;
         }
     }
     if (graph.invocation_count == 0)

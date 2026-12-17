@@ -49,11 +49,26 @@ inline PhaseGroupStatus exchange_phase_status(
     const CalendarPhaseGroup &group, uint64_t shape, size_t tasks, size_t slots, bool ready, bool selected,
     uint64_t membership
 ) {
-    const std::vector<uint64_t> local{group.group_id, shape, tasks, slots, ready, selected, membership};
-    const auto peers = gather_phase_values(group, local);
+    constexpr size_t kLocalWords = 7;
+    const std::array<uint64_t, kLocalWords> local{group.group_id, shape, tasks, slots, ready, selected, membership};
+    if (group.size < 2 || group.rank >= group.size || group.allgather == nullptr ||
+        local.size() > SIZE_MAX / sizeof(uint64_t) / group.size)
+        throw std::runtime_error("invalid calendar phase exchange");
+    std::array<uint64_t, kLocalWords * 16> stack_peers;
+    std::vector<uint64_t> heap_peers;
+    uint64_t *peers = stack_peers.data();
+    const size_t total = local.size() * group.size;
+    if (group.size > 16) {
+        heap_peers.resize(total);
+        peers = heap_peers.data();
+    }
+    if (group.allgather(
+            group.context, local.data(), local.size() * sizeof(uint64_t), peers, total * sizeof(uint64_t)
+        ) != 0)
+        throw std::runtime_error("calendar phase exchange failed");
     PhaseGroupStatus result;
     for (uint32_t r = 0; r < group.size; ++r) {
-        const auto *peer = peers.data() + r * local.size();
+        const auto *peer = peers + r * local.size();
         result.compatible &= std::equal(local.begin(), local.begin() + 4, peer);
         result.ready &= peer[4] != 0;
         result.selected &= peer[5] != 0 && peer[6] == membership;
@@ -69,20 +84,36 @@ inline uint64_t phase_group_shape(
     const std::vector<TaskInput> &outer, const std::vector<uint32_t> &initial,
     const std::vector<uint32_t> &dependency_phases, const std::vector<uint32_t> &slots
 ) {
-    std::vector<uint64_t> words{outer.size(), slots.size()};
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 1099511628211ULL;
+    };
+    mix(outer.size());
+    mix(slots.size());
     for (size_t id = 0; id < outer.size(); ++id) {
         const auto &task = outer[id];
-        words.insert(
-            words.end(), {initial[id], dependency_phases[id], task.active_mask, static_cast<uint64_t>(task.block_num),
-                          static_cast<uint64_t>(task.subtask_count), static_cast<uint64_t>(task.graph_invocation + 1),
-                          task.sync_start, task.may_defer, task.phase_anchor, task.inline_completed, task.has_predicate,
-                          static_cast<uint64_t>(task.fanin_count)}
-        );
+        mix(initial[id]);
+        mix(dependency_phases[id]);
+        mix(task.active_mask);
+        mix(static_cast<uint64_t>(task.block_num));
+        mix(static_cast<uint64_t>(task.subtask_count));
+        mix(static_cast<uint64_t>(task.graph_invocation) + 1ULL);
+        mix(task.sync_start);
+        mix(task.may_defer);
+        mix(task.phase_anchor);
+        mix(task.inline_completed);
+        mix(task.has_predicate);
+        mix(static_cast<uint64_t>(task.fanin_count));
         for (int32_t e = 0; e < task.fanin_count; ++e)
-            words.push_back(static_cast<uint64_t>(task.fanin_ids[e]));
+            mix(static_cast<uint64_t>(task.fanin_ids[e]));
     }
-    words.insert(words.end(), slots.begin(), slots.end());
-    return calendar_fingerprint(words.data(), words.size() * sizeof(uint64_t));
+    for (uint32_t sl : slots)
+        mix(sl);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
 }
 
 inline bool valid_group_membership(

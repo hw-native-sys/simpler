@@ -5508,5 +5508,401 @@ TEST(CalendarPhases, BootstrapPrefixAndSegmentBytesWrittenMatchActualAcrossPrefi
     }
 }
 
+TEST(CalendarPhases, SharedControlBarrierSkipsFoldingWhileValidatingEdgesAndChainedControlsFold) {
+    // Shared phase-fence barrier with 2 consumers cannot fold; tasks stay unchanged.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_TRUE(folded.empty());
+        EXPECT_TRUE(folded_rows.empty());
+        EXPECT_FALSE(tasks[1].inline_completed);
+    }
+    // Invalid edge is still rejected even when every control task has >= 2 consumers.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1, 3}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        EXPECT_FALSE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+    }
+    // Chained control tasks fold cleanly into the single downstream compute consumer.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded.size(), 2U);
+        EXPECT_TRUE(tasks[1].inline_completed);
+        EXPECT_TRUE(tasks[2].inline_completed);
+        ASSERT_EQ(tasks[3].fanin_count, 1);
+        EXPECT_EQ(tasks[3].fanin_ids[0], 0);
+    }
+}
+
+TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) {
+    // All-active 0-Graph fast path (active_count == outer.size()).
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {0, 1}, {1, 2}};
+        auto tasks = cube_tasks(fanins);
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        EXPECT_FALSE(phases[0].phase_exit_sync);
+        EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0, 1, 2, 3}));
+        ASSERT_EQ(phases[0].tasks.size(), 4U);
+        ASSERT_EQ(phases[0].fanins.size(), 4U);
+        for (size_t i = 0; i < 4U; ++i) {
+            EXPECT_EQ(phases[0].fanins[i], fanins[i]);
+            EXPECT_EQ(phases[0].tasks[i].fanin_count, static_cast<int32_t>(phases[0].fanins[i].size()));
+            EXPECT_EQ(phases[0].tasks[i].fanin_ids, phases[0].fanins[i].empty() ? nullptr : phases[0].fanins[i].data());
+        }
+    }
+
+    // Mix of inline_completed alloc tasks and ordinary tasks with fanin filtering.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {}, {0, 1}, {0, 1, 2}};
+        auto tasks = cube_tasks(fanins);
+        tasks[0].inline_completed = true;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        EXPECT_FALSE(phases[0].phase_exit_sync);
+        EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{1, 2, 3}));
+        EXPECT_TRUE(phases[0].fanins[0].empty());
+        EXPECT_EQ(phases[0].fanins[1], (std::vector<int32_t>{0}));
+        EXPECT_EQ(phases[0].fanins[2], (std::vector<int32_t>{0, 1}));
+        // All inline_completed produces zero phases.
+        for (auto &t : tasks)
+            t.inline_completed = true;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        EXPECT_TRUE(phases.empty());
+    }
+
+    // Boundary large-fanin 0-Graph cases: fanin_count == 128 (== kStackCap) and
+    // fanin_count == 129 (> kStackCap, exercising filter_local_fanins heap fallback)
+    // with a subset of producers marked inline_completed.
+    {
+        constexpr int32_t kNumProducers = 129;
+        constexpr int32_t kTask128 = kNumProducers;
+        constexpr int32_t kTask129 = kNumProducers + 1;
+        std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(kTask129 + 1));
+        for (int32_t p = 0; p < 128; ++p)
+            fanins[static_cast<size_t>(kTask128)].push_back(p);
+        for (int32_t p = 0; p < 129; ++p)
+            fanins[static_cast<size_t>(kTask129)].push_back(p);
+
+        auto tasks = cube_tasks(fanins);
+        std::vector<int32_t> expected_local(static_cast<size_t>(kNumProducers), -1);
+        std::vector<uint32_t> expected_task_ids;
+        int32_t next_local = 0;
+        for (int32_t p = 0; p < kNumProducers; ++p) {
+            if (p % 16 == 0 && p < 128) {
+                tasks[static_cast<size_t>(p)].inline_completed = true;
+            } else {
+                expected_local[static_cast<size_t>(p)] = next_local++;
+                expected_task_ids.push_back(static_cast<uint32_t>(p));
+            }
+        }
+        const size_t idx_128 = expected_task_ids.size();
+        expected_task_ids.push_back(static_cast<uint32_t>(kTask128));
+        const size_t idx_129 = expected_task_ids.size();
+        expected_task_ids.push_back(static_cast<uint32_t>(kTask129));
+
+        std::vector<int32_t> expected_fanins_128;
+        for (int32_t p = 0; p < 128; ++p)
+            if (expected_local[static_cast<size_t>(p)] >= 0) expected_fanins_128.push_back(expected_local[p]);
+        std::vector<int32_t> expected_fanins_129 = expected_fanins_128;
+        expected_fanins_129.push_back(expected_local[128]);
+        ASSERT_EQ(expected_fanins_128.size(), 120U);
+        ASSERT_EQ(expected_fanins_129.size(), 121U);
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        EXPECT_FALSE(phases[0].phase_exit_sync);
+        EXPECT_EQ(phases[0].task_ids, expected_task_ids);
+        ASSERT_EQ(phases[0].tasks.size(), expected_task_ids.size());
+        ASSERT_EQ(phases[0].fanins.size(), expected_task_ids.size());
+
+        EXPECT_EQ(phases[0].fanins[idx_128], expected_fanins_128);
+        EXPECT_EQ(phases[0].tasks[idx_128].fanin_count, static_cast<int32_t>(expected_fanins_128.size()));
+        EXPECT_EQ(phases[0].tasks[idx_128].fanin_ids, phases[0].fanins[idx_128].data());
+        for (size_t j = 0; j < expected_fanins_128.size(); ++j)
+            EXPECT_EQ(phases[0].tasks[idx_128].fanin_ids[j], expected_fanins_128[j]);
+
+        EXPECT_EQ(phases[0].fanins[idx_129], expected_fanins_129);
+        EXPECT_EQ(phases[0].tasks[idx_129].fanin_count, static_cast<int32_t>(expected_fanins_129.size()));
+        EXPECT_EQ(phases[0].tasks[idx_129].fanin_ids, phases[0].fanins[idx_129].data());
+        for (size_t j = 0; j < expected_fanins_129.size(); ++j)
+            EXPECT_EQ(phases[0].tasks[idx_129].fanin_ids[j], expected_fanins_129[j]);
+    }
+}
+
+TEST(CalendarPhases, ControlFoldingLinearConsumerTrackingMatchesAllEdgeCases) {
+    // 1. Mixed shared-control P feeding N=8 single-consumer controls C_1..C_N -> compute K_1..K_N,
+    //    plus an unrelated active task U whose fanin row must remain valid after folding.
+    {
+        // 0: compute root, 1: shared control P, 2..9: C_1..C_8, 10..17: K_1..K_8, 18: unrelated U -> {0}
+        constexpr int kN = 8;
+        std::vector<std::vector<int32_t>> fanins(19);
+        fanins[1] = {0};
+        for (int i = 0; i < kN; ++i) {
+            fanins[2 + i] = {1};
+            fanins[10 + i] = {2 + i};
+        }
+        fanins[18] = {0};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        for (int i = 0; i < kN; ++i) {
+            tasks[2 + i].core_type_index = 1;
+            tasks[2 + i].active_mask = 0;
+        }
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded, (std::vector<int64_t>{2, 3, 4, 5, 6, 7, 8, 9}));
+        EXPECT_FALSE(tasks[1].inline_completed);
+        for (int i = 0; i < kN; ++i) {
+            EXPECT_TRUE(tasks[2 + i].inline_completed);
+            ASSERT_EQ(tasks[10 + i].fanin_count, 1);
+            EXPECT_EQ(tasks[10 + i].fanin_ids[0], 1);
+            EXPECT_EQ(folded_rows[10 + i], (std::vector<int32_t>{1}));
+        }
+        // Unrelated active task U's row was materialized and stays intact.
+        ASSERT_EQ(tasks[18].fanin_count, 1);
+        EXPECT_EQ(tasks[18].fanin_ids[0], 0);
+        EXPECT_EQ(folded_rows[18], (std::vector<int32_t>{0}));
+    }
+
+    // 2. Shared control P becomes single-consumer after downstream C folds into K,
+    //    so P is re-enqueued and folded in exact order {C, P}.
+    {
+        // 0: compute, 1: shared control P -> {0}, 2: control C -> {1}, 3: compute K -> {1, 2}
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1, 2}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded, (std::vector<int64_t>{2, 1}));
+        EXPECT_TRUE(tasks[1].inline_completed);
+        EXPECT_TRUE(tasks[2].inline_completed);
+        ASSERT_EQ(tasks[3].fanin_count, 1);
+        EXPECT_EQ(tasks[3].fanin_ids[0], 0);
+        EXPECT_EQ(folded_rows[3], (std::vector<int32_t>{0}));
+    }
+
+    // 3. Duplicate edges in an input fanin row do not corrupt deduped consumer count/XOR.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0, 0}, {1, 1}};
+        std::vector<bool> active{true, true, true};
+        std::vector<bool> controls{false, true, false};
+        const auto folded = scheduler_fold_control_fanin(fanins, active, controls, CHIP_MAX_FANIN);
+        EXPECT_EQ(folded, (std::vector<int64_t>{1}));
+        EXPECT_EQ(fanins[2], (std::vector<int32_t>{0}));
+    }
+
+    // 4. Merge cap boundary: merged fanin == 128 folds; merged fanin == 129 stays unfolded.
+    for (int extra : {0, 1}) {
+        // 0..(127 + extra): compute producers (128 + extra producers)
+        // ctrl: depends on 0..63 (64 producers)
+        // sink: depends on ctrl + 64..(127 + extra) -> merged size = 64 + (64 + extra) = 128 + extra
+        const int num_prods = 128 + extra;
+        const int ctrl = num_prods;
+        const int sink = num_prods + 1;
+        std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(sink + 1));
+        for (int p = 0; p < 64; ++p)
+            fanins[static_cast<size_t>(ctrl)].push_back(p);
+        fanins[static_cast<size_t>(sink)].push_back(ctrl);
+        for (int p = 64; p < num_prods; ++p)
+            fanins[static_cast<size_t>(sink)].push_back(p);
+        auto tasks = cube_tasks(fanins);
+        tasks[static_cast<size_t>(ctrl)].core_type_index = 1;
+        tasks[static_cast<size_t>(ctrl)].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        if (extra == 0) {
+            EXPECT_EQ(folded, (std::vector<int64_t>{ctrl}));
+            EXPECT_TRUE(tasks[static_cast<size_t>(ctrl)].inline_completed);
+            EXPECT_EQ(tasks[static_cast<size_t>(sink)].fanin_count, 128);
+            EXPECT_EQ(folded_rows[static_cast<size_t>(sink)].size(), 128U);
+        } else {
+            EXPECT_TRUE(folded.empty());
+            EXPECT_FALSE(tasks[static_cast<size_t>(ctrl)].inline_completed);
+            EXPECT_EQ(tasks[static_cast<size_t>(sink)].fanin_count, 66);
+        }
+    }
+}
+
+TEST(CalendarPhases, BoundedScratchPoolReusesSlotsAndDropsOverflowWithoutThrowing) {
+    struct DummyScratch {
+        int tag{0};
+    };
+    BoundedScratchPool<DummyScratch, 4> pool;
+    const DummyScratch *first_ptr = nullptr;
+    {
+        BoundedScratchLease<DummyScratch, 4> lease(pool);
+        ASSERT_NE(lease.item, nullptr);
+        lease.item->tag = 42;
+        first_ptr = lease.item.get();
+    }
+    {
+        BoundedScratchLease<DummyScratch, 4> reused(pool);
+        EXPECT_EQ(reused.item.get(), first_ptr);
+        EXPECT_EQ(reused.item->tag, 42);
+    }
+    // Acquire 6 concurrent leases (> 4 slots) and release all; pool stays bounded at 4.
+    std::vector<std::unique_ptr<BoundedScratchLease<DummyScratch, 4>>> leases;
+    for (int i = 0; i < 6; ++i)
+        leases.push_back(std::make_unique<BoundedScratchLease<DummyScratch, 4>>(pool));
+    leases.clear();
+    size_t occupied = 0;
+    for (const auto &slot : pool.slots)
+        if (slot) ++occupied;
+    EXPECT_EQ(occupied, 4U);
+
+    // Multi-threaded acquire/release stress: 16 threads x 100 iterations on a 4-slot pool.
+    {
+        constexpr int kThreads = 16;
+        constexpr int kIters = 100;
+        std::atomic<int> completed{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int iter = 0; iter < kIters; ++iter) {
+                    BoundedScratchLease<DummyScratch, 4> lease(pool);
+                    ASSERT_NE(lease.item, nullptr);
+                    lease.item->tag = t * kIters + iter;
+                    EXPECT_EQ(lease.item->tag, t * kIters + iter);
+                }
+                completed.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto &w : workers)
+            w.join();
+        EXPECT_EQ(completed.load(std::memory_order_relaxed), kThreads);
+        size_t post_occupied = 0;
+        for (const auto &slot : pool.slots)
+            if (slot) ++post_occupied;
+        EXPECT_LE(post_occupied, 4U);
+        EXPECT_GT(post_occupied, 0U);
+    }
+}
+
+TEST(CalendarPhases, ExchangePhaseStatusHandlesMoreThan16RanksOnHeapFallback) {
+    using namespace calendar_phase_detail;
+    constexpr uint32_t kRanks = 20;
+    constexpr size_t kWords = 7;
+    struct Exchange {
+        std::vector<uint64_t> peers;
+        uint32_t calls{0};
+    } exchange;
+    exchange.peers.resize(kRanks * kWords);
+    for (uint32_t r = 0; r < kRanks; ++r) {
+        auto *row = exchange.peers.data() + r * kWords;
+        row[0] = 77;
+        row[1] = 1234;
+        row[2] = 16;
+        row[3] = 3;
+        row[4] = 1;
+        row[5] = 1;
+        row[6] = 555;
+    }
+    const CalendarPhaseGroup group{
+        77, 0, kRanks, &exchange, [](void *context, const void *local, size_t bytes, void *peers, size_t peer_bytes) {
+            auto &state = *static_cast<Exchange *>(context);
+            ++state.calls;
+            if (peer_bytes != state.peers.size() * sizeof(uint64_t) || bytes != kWords * sizeof(uint64_t) ||
+                std::memcmp(local, state.peers.data(), bytes) != 0)
+                return -1;
+            std::memcpy(peers, state.peers.data(), peer_bytes);
+            return 0;
+        }
+    };
+    auto status = exchange_phase_status(group, 1234, 16, 3, true, true, 555);
+    EXPECT_TRUE(status.compatible);
+    EXPECT_TRUE(status.ready);
+    EXPECT_TRUE(status.selected);
+
+    // Mismatch on rank 19 (past the 16-rank stack buffer) must be detected.
+    exchange.peers[19 * kWords + 6] = 999;
+    status = exchange_phase_status(group, 1234, 16, 3, true, true, 555);
+    EXPECT_TRUE(status.compatible);
+    EXPECT_TRUE(status.ready);
+    EXPECT_FALSE(status.selected);
+
+    exchange.peers[19 * kWords + 6] = 555;
+    exchange.peers[19 * kWords + 1] = 4321;
+    status = exchange_phase_status(group, 1234, 16, 3, true, true, 555);
+    EXPECT_FALSE(status.compatible);
+    EXPECT_TRUE(status.ready);
+    EXPECT_TRUE(status.selected);
+    EXPECT_EQ(exchange.calls, 3U);
+}
+
+TEST(CalendarPhases, AdvanceSeenEpochBaseHandlesMonotonicityResizeAndWraparound) {
+    std::vector<uint32_t> seen;
+    uint32_t seen_base = 0;
+
+    const uint32_t base0 = advance_seen_epoch_base(seen, seen_base, 4);
+    EXPECT_EQ(base0, 0U);
+    EXPECT_EQ(seen_base, 4U);
+    EXPECT_EQ(seen, (std::vector<uint32_t>{0, 0, 0, 0}));
+    seen[0] = base0 + 1U;
+    seen[2] = base0 + 4U;
+
+    // Cross-bind monotonicity: same-or-smaller count advances base without clearing `seen`.
+    const uint32_t base1 = advance_seen_epoch_base(seen, seen_base, 3);
+    EXPECT_EQ(base1, 4U);
+    EXPECT_EQ(seen_base, 7U);
+    EXPECT_EQ(seen[0], 1U);
+    EXPECT_EQ(seen[2], 4U);
+    EXPECT_GT(base1 + 1U, seen[2]);
+
+    // Growing count resizes and zeroes `seen` and resets `seen_base`.
+    const uint32_t base2 = advance_seen_epoch_base(seen, seen_base, 6);
+    EXPECT_EQ(base2, 0U);
+    EXPECT_EQ(seen_base, 6U);
+    EXPECT_EQ(seen, (std::vector<uint32_t>{0, 0, 0, 0, 0, 0}));
+
+    // Just below UINT32_MAX wraparound: advances monotonically without overflowing.
+    seen[1] = 42U;
+    seen_base = UINT32_MAX - 6U;
+    const uint32_t base3 = advance_seen_epoch_base(seen, seen_base, 5);
+    EXPECT_EQ(base3, UINT32_MAX - 6U);
+    EXPECT_EQ(seen_base, UINT32_MAX - 1U);
+    EXPECT_EQ(seen[1], 42U);
+
+    // Wraparound: clears `seen` and resets `seen_base` to 0.
+    seen[0] = UINT32_MAX - 1U;
+    const uint32_t base4 = advance_seen_epoch_base(seen, seen_base, 5);
+    EXPECT_EQ(base4, 0U);
+    EXPECT_EQ(seen_base, 5U);
+    EXPECT_EQ(seen, (std::vector<uint32_t>{0, 0, 0, 0, 0, 0}));
+
+    // Zero count is a no-op.
+    const uint32_t base5 = advance_seen_epoch_base(seen, seen_base, 0);
+    EXPECT_EQ(base5, 5U);
+    EXPECT_EQ(seen_base, 5U);
+}
+
 }  // namespace
 }  // namespace simpler::percounter
