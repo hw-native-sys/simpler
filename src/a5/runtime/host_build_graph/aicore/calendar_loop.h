@@ -569,11 +569,10 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
     return percounter_calendar_wait_threshold(cfg, address, static_cast<uint32_t>(target), retry_cycles);
 }
 
-inline __aicore__ bool percounter_calendar_wait_exit(
+static __attribute__((noinline)) __aicore__ bool percounter_calendar_wait_nonempty_exit(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint32_t count,
-    uint32_t boundary = 0
+    uint32_t boundary
 ) {
-    if (count == 0) return true;
     const auto *waits = percounter_calendar_table<CalendarWait>(image, bytes, offset, count);
     if (waits == nullptr) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
@@ -590,6 +589,13 @@ inline __aicore__ bool percounter_calendar_wait_exit(
         }
     }
     return true;
+}
+
+inline __aicore__ bool percounter_calendar_wait_exit(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint32_t count,
+    uint32_t boundary = 0
+) {
+    return count == 0 || percounter_calendar_wait_nonempty_exit(cfg, image, bytes, offset, count, boundary);
 }
 
 // Mode 0 synchronizes same-type cores. Mode 2 relays between pure and MIX waves.

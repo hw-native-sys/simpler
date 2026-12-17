@@ -615,10 +615,6 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
     return init_rc;
 }
 
-bool AicpuExecutor::service_args_dump(int32_t thread_idx) {
-    return args_dump_services_ != nullptr && args_dump_services_[thread_idx].step();
-}
-
 int32_t AicpuExecutor::run(Runtime *runtime) {
     int32_t affinity_exec_idx = platform_aicpu_affinity_thread_idx();
     int32_t thread_idx = (affinity_exec_idx >= 0) ? affinity_exec_idx : (thread_idx_++);
