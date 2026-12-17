@@ -16,6 +16,27 @@ Lead with the verdict and the evidence or trade-offs driving it. Name the
 reviewed base and head and summarize coverage of **Quality**, **Spec**, and
 **Standards**, including material evidence limits.
 
+### Resolved PR feedback
+
+Include this section immediately after **Summary** whenever a PR is supplied,
+even on approval. Link each closed concern, summarize the original issue, and
+cite evidence for whether it still applies at the verified PR head. For each
+fix, explain how it addresses the root cause or what gap remains.
+
+**Highlight each closure by explanation or deferral**, even when you agree.
+This includes concerns dismissed as a non-issue, deemed outside scope, or
+left for later. Give both perspectives for each item.
+
+- **Reason given at the time.** Attribute and link the original explanation
+  and any agreed follow-up. Say when no reason was recorded.
+- **Reviewer assessment.** State whether you agree and why, citing the
+  current behavior or contract. Explain any residual risk, whether it can
+  wait, and how it affects the verdict. Link any corresponding finding.
+
+If the discussion or evidence is incomplete, identify the gap and mark the
+affected assessment **Not verified**. Report no closed concerns only after
+checking the full discussion.
+
 ### Background and goal
 
 Explain what the affected component does and where it sits in the larger
