@@ -415,8 +415,23 @@ Progress reports use the active command sequence on the reply tag.
 Each device reports launch independently, including devices without a
 successor. Completion also confirms acceptance for a fast task. Progress
 and staging receipts leave the ordered completion deadline unchanged.
+An executor that negotiated staging may report the current launch even
+when the controller limits the route to one slot. Only a validated head
+can report promotion. A cancelled head may have one promotion in flight
+for an already posted command. The hub preserves the order between
+staging receipts and promotions on the reply tag. A promotion before
+validation or after cancellation confirmation fails the route.
+After posting a cancellation the controller waits
+for its receipt before staging another successor, while continuing to poll
+the active task. Unknown, duplicate and out-of-order tokens fail
+the endpoint.
+
 Before early launch the executor checks for an already queued cancellation
-of the same token. It consumes commands and acknowledges retirement in order.
+of the same token. A queued activation hands the decision to the ordered
+handler, which checks for peer cancellation by command sequence before
+launch. A deferred launch consumes its authorization, so a second
+LAUNCH for the same token is invalid. The executor consumes commands
+and acknowledges retirement in order.
 
 A successor can use `TASK_STAGE` with inline arguments or already imported
 Host FDs. A first-use FD needs an ordered import acknowledgement before
@@ -428,7 +443,8 @@ queue. Independent Workers can still advance.
 Staging requires a negotiated grant above one. Invalid command phases,
 tokens and payload lengths fail the endpoint. If successor processing
 fails during execution, the executor requests cancellation and waits for
-the active run to drain. The controller retains unconfirmed run resources
+up to the configured session timeout for the active run to drain.
+The controller retains unconfirmed run resources
 until teardown.
 
 ## COMPLETION Payload
@@ -952,9 +968,11 @@ model.
 A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
 L2 task's sequence on the command request tag. Before submission or ordered
 activation, the executor checks queued cancellations and buffers successor
-frames in FIFO order. It forwards cancellation to its native run and replies
-through the task's ordinary
-`COMPLETION`. Completion or a cancellation request alone carries no Fabric
+frames in FIFO order. It forwards cancellation to its native run. When the
+lane confirms cancellation before launch and the run retires safely, the
+executor sends one failed `COMPLETION` without output and keeps the command
+lane open. Unconfirmed retirement fails the endpoint without acknowledging
+the task. Completion or a cancellation request alone carries no Fabric
 reclamation proof. A global domain owner releases its window only after
 every participant confirms unmap.
 

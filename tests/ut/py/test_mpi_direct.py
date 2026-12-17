@@ -2106,7 +2106,7 @@ def test_executor_cleanup_closes_worker_when_channel_close_fails(monkeypatch):
     topology = MpiDirectTopology.from_dict(_topology_dict())
     channel = Mock(close=Mock(side_effect=RuntimeError("heartbeat failed")))
     worker = Mock()
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", lambda *_args, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="heartbeat failed"):
@@ -2122,7 +2122,7 @@ def test_executor_reports_release_failures_before_returning_nonzero(monkeypatch,
     channel = Mock(shutdown_observed=True)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
 
     def loop(*_args, cleanup_errors, cancellation):
         if loop_release_fails:
@@ -2141,7 +2141,7 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     channel = Mock(shutdown_observed=False)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=ValueError("bad frame")))
     with pytest.raises(ValueError, match="bad frame"):
         runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)

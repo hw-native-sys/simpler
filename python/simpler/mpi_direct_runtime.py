@@ -71,7 +71,7 @@ class _CommandLoopOptions(TypedDict, total=False):
     forward_mapped_host: bool
     task_scope: Callable[[Any], contextlib.AbstractContextManager[Any]]
     poll_staging: bool
-    launch_cancelled: Callable[[int], bool]
+    defer_early_launch: Callable[[int], bool]
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
     run_task: Callable[..., None]
@@ -724,8 +724,8 @@ class _ExecutorFrameSocket:
         self._decode_request(int(status.Get_tag()), raw)
         return raw
 
-    def launch_cancelled(self, token: int) -> bool:
-        """Look ahead without consuming any successor's command or cancellation receipt."""
+    def defer_early_launch(self, token: int) -> bool:
+        """Leave cancellation and ordered activation on the request FIFO."""
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
 
         if self._failure is not None and self._failure.requested.is_set():
@@ -745,8 +745,16 @@ class _ExecutorFrameSocket:
                 if frame.payload or frame.header.flags:
                     raise RuntimeError("invalid MPI staging cancellation")
                 return True
-            if frame.header.frame_type in (FrameType.TASK_ACTIVATE, FrameType.TASK, FrameType.CONTROL):
-                return False
+            if frame.header.frame_type == FrameType.TASK_ACTIVATE:
+                if frame.header.flags or not frame.header.sequence or frame.payload != struct.pack("<Q", token):
+                    raise RuntimeError("invalid MPI activation during launch handoff")
+                # The ordered handler checks PEER_CANCEL using the new sequence before activation.
+                return True
+            if frame.header.frame_type == FrameType.CONTROL:
+                # A control can occupy the ordered lane before ACTIVATE.
+                return True
+            if frame.header.frame_type == FrameType.TASK:
+                raise RuntimeError("MPI task bypassed its staged predecessor")
 
     def _peer_cancel_requested(self, sequence: int, stage_command=None, *, before_submit: bool = False) -> bool:
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
@@ -852,6 +860,12 @@ class _ExecutorFrameSocket:
         except BaseException as exc:
             if not _confirmed_run_failure(run, native, exc):
                 raise _L2EndpointFailure("L2 run retirement unconfirmed") from exc
+            # Job failure also signals the native cancellation flag. A retired
+            # run cannot make a failed command channel safe to acknowledge.
+            if self._failure is not None and self._failure.requested.is_set():
+                raise _L2EndpointFailure(_RUNTIME_FAILURE) from exc
+            if self._health_error is not None:
+                raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
             raise
 
     def _receive_message(self) -> bytes:
@@ -1148,11 +1162,17 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     from .remote_l3_session import _run_command_loop  # noqa: PLC0415
 
     cancellation = SessionCancellation() if spec.level == 3 else None
-    options: dict[str, Any] = {"failure": failure} if failure is not None else {}
-    if parent_progress is not None:
-        options.update(parent_progress=parent_progress, session_timeout_s=topology.session_timeout_s)
     channel = _ExecutorFrameSocket(
-        MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, cancellation, **options
+        MPI,
+        world,
+        spec,
+        session_id,
+        topology.heartbeat_interval_s,
+        reporter,
+        cancellation,
+        failure=failure,
+        parent_progress=parent_progress,
+        session_timeout_s=topology.session_timeout_s,
     )
     siblings = tuple(child for child in topology.children_of(spec.parent_rank) if child.level != 0)
     manifest = {
@@ -1195,7 +1215,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
             if _supports_l2_staging(topology, spec):
                 manifest["staging_grant"] = worker._mpi_staging_grant  # noqa: SLF001
                 kwargs["poll_staging"] = True
-                kwargs["launch_cancelled"] = channel.launch_cancelled
+                kwargs["defer_early_launch"] = channel.defer_early_launch
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001

@@ -16,6 +16,7 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <functional>
 #include <utility>
 
@@ -26,6 +27,13 @@
 class ChipWorker;
 struct ChipRunLaneState;
 struct ChipRunState;
+
+// The lane observed a peer cancellation before launch. Callers must still
+// verify retirement before acknowledging the command.
+class ChipRunCancelledBeforeLaunch : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // A leased submission failed to allocate before the FIFO acquired it. No device borrow or preparation began.
 class UnadmittedAllocationError : public std::bad_alloc {

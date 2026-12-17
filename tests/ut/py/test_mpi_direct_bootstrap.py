@@ -192,7 +192,7 @@ def test_executor_forwards_bootstrap_registry_and_completion(monkeypatch):
         captured["kwargs"] = kwargs
 
     monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
     inner, dispatch = {"inner": 1}, {"dispatch": 1}
     assert (
         runtime._run_executor(
@@ -321,7 +321,7 @@ def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=lambda *a, **k: None)
     )
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
 
     def exit_rank(code):
         raise SystemExit(code)

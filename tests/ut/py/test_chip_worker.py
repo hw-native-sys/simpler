@@ -27,7 +27,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _task_interface import CallConfig, RuntimeEnv, _ChipWorker  # pyright: ignore[reportMissingImports]
+from _task_interface import (  # pyright: ignore[reportMissingImports]
+    CallConfig,
+    RuntimeEnv,
+    _ChipRunCancelledBeforeLaunch,
+    _ChipWorker,
+)
 from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
@@ -1026,8 +1031,9 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
             first.wait(timeout=5)
             cancel_second()
             native.activate()
-            with pytest.raises(RuntimeError, match="peer failed in the same run before launch"):
+            with pytest.raises(_ChipRunCancelledBeforeLaunch, match="peer failed in the same run before launch"):
                 second.wait(timeout=5)
+            assert not native._owner_recovery_required
             assert not native.launched and control.test_progress_get(1) == 1
             assert not worker._accepted_run_handles
             return
