@@ -677,13 +677,14 @@ tree, and the root span already carries the identity that tells two runs apart.
 | -------- | --------- |
 | successor's preparation | `chip.run.bind` — its arena build + host orchestration |
 | predecessor's device work | `chip.run.runner_run` |
-| when a successor may launch | `chip.run.claim_release` |
+| exclusive launch order | `chip.run.claim_release` |
+| joined enqueue and device order | `chip.run.joined_launch` and `chip.run.runner_run.device_boundaries` |
 | which run each belongs to | root `chip.run` attrs, joined by `(pid, inv)` |
 
-Only `claim_release` was added for this: it wraps `release_native_run` inside
-finalize, the point a successor's launch becomes admissible, and no other span
-marks that boundary. `node.post_fence_retirement` covers the L3 orchestrator's
-`release_run` tail for the same reason.
+The Host interval `runner_run` starts at submission. For an exclusive
+launch, the predecessor must first enter `claim_release` at retirement or
+finalization. A joined launch can enqueue earlier because it places a wait on
+the predecessor's device boundary.
 
 The root carries `run_id`, `dispatch_id`, `slot_id`, `generation` and the
 runner address `ctx`. The overlap check groups a worker's runs by `(pid, ctx)`.
@@ -698,10 +699,13 @@ mixed sources of order within a worker.
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-For adjacent runs on one worker, the command requires `bind(N+1)` to
-**overlap** `runner_run(N)` — the intervals intersect — and `runner_run(N+1)` not
-to start before `claim_release(N)`. It exits nonzero on a missing identity, a
-missing span, or an ordering violation.
+For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
+For a joined launch the check matches the predecessor invocation, both slots
+and both dispatch IDs. It then compares the predecessor's `wo_end` with the
+successor's `aic_start` on the same device and counter frequency. Equal
+ticks are allowed at the clock's resolution. Missing or invalid readings
+and a start earlier than the predecessor's end fail the check. Without a
+join marker, `runner_run(N+1)` must start at or after `claim_release(N)`.
 
 Reading `bind` rather than the whole prepare is deliberate: `bind` sits inside
 prepare, so an overlap it reports is one the prepare certainly had. It stays

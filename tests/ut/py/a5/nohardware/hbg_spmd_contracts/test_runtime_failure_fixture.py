@@ -16,11 +16,17 @@ import os
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+from simpler_setup.tools.hbg.task_id import TaskId
+from tests.st.a5.host_build_graph.async_completion import test_condition_boundaries as boundaries
+from tests.st.a5.host_build_graph.async_completion.helpers import Scenario, failed_calendar_capture
 
 
 @pytest.fixture(scope="module")
@@ -34,6 +40,70 @@ def native(request):
         patch.setitem(sys.modules, spec.name, module)
         spec.loader.exec_module(module)
         yield module
+
+
+def test_missing_swimlane_requires_matching_hardware_abort(tmp_path, monkeypatch, capfd):
+    receipt = (
+        "A5 Calendar slot 0: runtime error -102 (ASYNC_WAIT_OVERFLOW), "
+        "AICPU error 507018, AICore stream abort returned 0"
+    )
+    runner = MagicMock(capture=tmp_path)
+    runner.submit.return_value.wait.side_effect = RuntimeError(receipt)
+    monkeypatch.setattr(boundaries, "CounterRunner", lambda *_: nullcontext(runner))
+    with pytest.warns(RuntimeWarning, match="Graph consumer execution unverified"):
+        boundaries.test_capacity_overflow_is_not_success("a5", [0], tmp_path, capfd, Scenario.GRAPH, 2)
+    assert "Graph consumer execution unverified" in (tmp_path / "overflow.log").read_text()
+    for log in (
+        "",
+        receipt[:-1] + "1",
+        receipt.replace("-102", "-100"),
+        receipt + "\n" + receipt.replace("slot 0", "slot 1"),
+    ):
+        with pytest.raises(AssertionError, match="abort receipt"):
+            failed_calendar_capture(tmp_path, "a5", log, -102, "ASYNC_WAIT_OVERFLOW")
+    with pytest.raises(AssertionError):
+        failed_calendar_capture(tmp_path, "a5sim", receipt, -102, "ASYNC_WAIT_OVERFLOW")
+
+
+@pytest.mark.parametrize("stream", ["aicore", "calendar"])
+@pytest.mark.parametrize("consumer", [TaskId.make_sub_task(0, 2).raw, TaskId.make_global(3).raw])
+def test_overflow_rejects_consumer_despite_zero_host_records(monkeypatch, tmp_path, capfd, stream, consumer):
+    runner = MagicMock(slots=6, records=torch.zeros(12, 32), capture=tmp_path)
+    runner.submit.return_value.wait.side_effect = RuntimeError("ASYNC_WAIT_OVERFLOW")
+    monkeypatch.setattr(boundaries, "CounterRunner", lambda *_: nullcontext(runner))
+    raw = {
+        "metadata": {
+            "scheduler_model": "calendar",
+            "collection": {"execution_end": {"sequence": 2, "status": -102}, "verdict": "partial_cut_unknown"},
+        },
+        "aicpu_lifecycle_records": [{"graph_shell_id": 0}, {"graph_shell_id": 2}],
+        "aicore_tasks": [[8, consumer, 1, 10, 20, 0, 0, 1]] if stream == "aicore" else [],
+        "calendar_task_events": {
+            "dropped": 0,
+            "unmatched_deferred_updates": 0,
+            "records": [{"kind": "kernel_end", "task_id": consumer}] if stream == "calendar" else [],
+        },
+    }
+    (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(raw))
+    with pytest.raises(AssertionError, match="Graph consumer"):
+        boundaries.test_capacity_overflow_is_not_success("a5sim", [0], tmp_path, capfd, Scenario.GRAPH, 2)
+
+
+def test_abort_proof_requires_matching_borrow_identity(native, monkeypatch, tmp_path):
+    log = tmp_path / f"host.{os.getpid()}.log"
+    log.write_text(
+        "A5 Calendar slot 0: runtime error -100 (SCHEDULER_TIMEOUT), "
+        "AICPU error 507018, AICore stream abort returned 0\n"
+        "name=chip.run.borrow_release ts=38 dur=0 ctx=0x20 borrow=1 gen=2 disp=0 slot=0 run=0 proof=0 keep=1\n"
+    )
+    monkeypatch.setattr(native._task_interface, "_native_host_log_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(native._task_interface, "_flush_host_log", lambda timeout: True)
+    monkeypatch.setattr(native._task_interface, "_host_log_pending_records", lambda: 0)
+    monkeypatch.setattr(native._task_interface, "_host_log_dropped_records", lambda: 0)
+    error = "wait_native_run_completion failed with code 507018 (run_id=0 slot=0 generation=2 dispatch_id=0)"
+    assert native._confirm_abort_retained_buffers(tmp_path, [], {}, error) == 0
+    with pytest.raises(AssertionError):
+        native._confirm_abort_retained_buffers(tmp_path, [], {}, error.replace("generation=2", "generation=3"))
 
 
 def test_failed_completion_proof_prints_owned_borrow_release(native, monkeypatch, tmp_path, capsys):

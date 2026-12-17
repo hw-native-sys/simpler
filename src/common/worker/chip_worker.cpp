@@ -1968,7 +1968,9 @@ void ChipWorker::wait_native_run_completion(const ChipWorkerNativeRun &run) {
         throw_native_run_lease_error(run, lease.status, "wait_native_run_completion");
     const int rc = wait_run_completion_fn_(device_ctx_, lease.entry->storage.data());
     if (rc != 0) {
-        throw std::runtime_error("wait_native_run_completion failed with code " + std::to_string(rc));
+        throw std::runtime_error(
+            "wait_native_run_completion failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
+        );
     }
     note_native_run_completion(*lease.entry, 0, false);
 }

@@ -756,8 +756,8 @@ def _wait_for_one_launched_frame(worker, timeout):
 
 
 # AICore rows place the cycle interval at [3:5], scheduler rows at [2:4].
-# Each row has one trailing reserved column.
-_STREAM_WIDTHS = {"aicore_tasks": 7, "scheduler_tasks": 5}
+# AICore rows end in receive_to_start_cycles. Scheduler rows end in finish_time.
+_STREAM_WIDTHS = {"aicore_tasks": 6, "scheduler_tasks": 4}
 
 
 def _record_rows(artifact, stream, where):
@@ -875,7 +875,9 @@ def _assert_per_run_artifacts(artifacts, found_paths, *, expected_level):
             assert rows, f"{where} published no {stream} records, so that stream's ownership is unchecked"
             start = 3 if stream == "aicore_tasks" else 2
             for row in rows:
-                assert row[-1] == 0, (where, stream, row)
+                if stream == "aicore_tasks":
+                    receive = row[5]
+                    assert type(receive) is int and 0 <= receive < row[start], (where, stream, row)
                 assert end["start_cycle"] <= row[start] <= row[start + 1] <= end["end_cycle"], (
                     f"{where} published a {stream} record outside its execution interval: {row}, {end}"
                 )
