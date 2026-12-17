@@ -165,24 +165,6 @@ struct CalendarWaitChains {
     }
 };
 
-inline bool calendar_event_order(const std::vector<std::vector<size_t>> &parents, std::vector<size_t> &order) {
-    std::vector<std::vector<size_t>> successors(parents.size());
-    std::vector<size_t> pending(parents.size());
-    order.reserve(parents.size());
-    for (size_t node = 0; node < parents.size(); ++node) {
-        pending[node] = parents[node].size();
-        if (pending[node] == 0) order.push_back(node);
-        for (const size_t parent : parents[node])
-            successors[parent].push_back(node);
-    }
-    for (size_t i = 0; i < order.size(); ++i) {
-        const size_t node = order[i];
-        for (const size_t successor : successors[node])
-            if (--pending[successor] == 0) order.push_back(successor);
-    }
-    return order.size() == parents.size();
-}
-
 inline void plan_fused_fanin_credits(
     const std::vector<TaskInput> &tasks, const std::vector<std::vector<uint32_t>> &pollers,
     const std::vector<size_t> &first_gate, size_t no_gate, CalendarWaitPlan &plan,
@@ -254,108 +236,178 @@ inline void plan_fused_fanin_credits(
     }
 }
 
-inline bool plan_calendar_waits(
-    const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
-    size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
-) {
-    const size_t row_count = rows.size();
-    if (indexes.size() < 2 || indexes.front() != 0 || indexes.back() != row_count ||
-        !std::is_sorted(indexes.begin(), indexes.end()))
-        return false;
-    const size_t gate_base = row_count;
-    const size_t done_base = gate_base + row_count + join_count;
-    const size_t task_count = tasks.size();
-    const size_t cohort_base = done_base + task_count;
-    const size_t event_count = cohort_base + task_count;
-    const size_t worker_count = indexes.size() - 1;
-    constexpr size_t max_prefix_bytes = 64 * 1024 * 1024;
-    const bool use_prefixes = event_count <= max_prefix_bytes / sizeof(uint32_t) / worker_count;
-    std::vector<uint64_t> covered;
-    if (!calendar_transitive_waits(tasks, covered)) return false;
-    const CalendarWaitChains chains(tasks);
-    const auto needs_done = [&](size_t task, size_t pred) {
-        if (!barrier_inputs.empty()) {
-            const auto &inputs = barrier_inputs[task];
-            if (std::find(inputs.begin(), inputs.end(), static_cast<int32_t>(pred)) != inputs.end()) return false;
-        }
-        if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
-        const size_t distance = task - pred;
-        return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
-    };
+// Rows have one gate. Their successors, in event-ID order, are the next
+// gate on the lane, the task's DONE and the next row's optional cohort.
+// Only joins and task events need explicit lists of outgoing edges.
+struct CalendarWaitEvents {
+    const std::vector<CalendarRow> &rows;
+    const size_t gate_base;
+    const size_t done_base;
+    const size_t cohort_base;
+    const size_t count;
+    std::vector<uint32_t> row_workers;
+    std::vector<size_t> join_tasks;
+    std::vector<uint32_t> gate_counts;
+    bool has_controls{false};
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> ranks;
 
-    std::vector<std::vector<size_t>> parents(use_prefixes ? event_count : 0);
-    std::vector<uint32_t> row_workers(use_prefixes ? row_count : 0);
-    std::vector<std::vector<uint32_t>> last_rows(use_prefixes ? task_count : 0);
-    std::vector<size_t> gate_tasks(row_count + join_count, task_count);
-    const auto gate_of = [&](size_t row) -> size_t {
-        return gate_base + (rows[row].local_join == CALENDAR_NO_JOIN ? row : row_count + rows[row].local_join);
-    };
-    for (size_t worker = 0; worker < worker_count; ++worker) {
-        const size_t begin = indexes[worker];
-        for (size_t row = begin; row < indexes[worker + 1]; ++row) {
-            const auto id = percounter_order_task_id(rows[row].entry);
-            if (id < 0 || static_cast<size_t>(id) >= task_count ||
-                (rows[row].local_join != CALENDAR_NO_JOIN && rows[row].local_join >= join_count))
-                return false;
-            const auto task = static_cast<size_t>(id);
-            const size_t gate = gate_of(row);
-            auto &owner = gate_tasks[gate - gate_base];
-            if (owner != task_count && owner != task) return false;
-            owner = task;
-            if (!use_prefixes) continue;
+    CalendarWaitEvents(const std::vector<CalendarRow> &rows, size_t join_count, size_t tasks) :
+        rows(rows),
+        gate_base(rows.size()),
+        done_base(2 * rows.size() + join_count),
+        cohort_base(done_base + tasks),
+        count(cohort_base + tasks),
+        join_tasks(join_count, tasks),
+        gate_counts(tasks) {}
 
-            row_workers[row] = static_cast<uint32_t>(worker);
-            auto &last = last_rows[task];
-            if (!last.empty() && row_workers[last.back()] == worker) {
-                last.back() = static_cast<uint32_t>(row);
-            } else {
-                last.push_back(static_cast<uint32_t>(row));
-            }
-            parents[done_base + task].push_back(row);
-            parents[row].push_back(gate);
-            if (row != begin) {
-                const size_t previous = row - 1;
-                parents[gate].push_back(previous);
-                if (tasks[task].sync_start) parents[cohort_base + task].push_back(previous);
-            }
-        }
+    size_t gate_of(size_t row) const {
+        const auto join = rows[row].local_join;
+        return gate_base + (join == CALENDAR_NO_JOIN ? row : rows.size() + join);
     }
 
-    result.task_fanins.resize(task_count);
-    result.row_waits.assign(row_count, false);
-    result.summarized_fanins.resize(task_count);
-    result.row_assignments.resize(row_count);
-    result.row_input_owners.assign(row_count, CALENDAR_NO_INPUT_OWNER);
-    result.fused_fanin_credits.clear();
-    if (!use_prefixes) {
-        for (size_t task = 0; task < task_count; ++task) {
-            const auto &input = tasks[task];
-            for (int32_t i = 0; i < input.fanin_count; ++i) {
-                const auto pred = input.fanin_ids[i];
-                if (needs_done(task, pred)) result.task_fanins[task].push_back(pred);
+    bool index_rows(const std::vector<TaskInput> &tasks) {
+        for (const auto &row : rows) {
+            const auto task = static_cast<size_t>(percounter_order_task_id(row.entry));
+            if (task >= tasks.size()) return false;
+            if (row.local_join != CALENDAR_NO_JOIN) {
+                if (row.local_join >= join_tasks.size()) return false;
+                auto &owner = join_tasks[row.local_join];
+                if (owner == task) continue;
+                if (owner != tasks.size()) return false;
+                owner = task;
             }
+            ++gate_counts[task];
+            has_controls |= tasks[task].active_mask == 0;
         }
-        for (size_t row = 0; row < row_count; ++row)
-            result.row_waits[row] = !result.task_fanins[gate_tasks[gate_of(row) - gate_base]].empty();
         return true;
     }
 
-    for (size_t gate = gate_base; gate < done_base; ++gate) {
-        const size_t task = gate_tasks[gate - gate_base];
-        if (task == task_count) continue;
-        const auto &input = tasks[task];
-        if (input.sync_start) parents[gate].push_back(cohort_base + task);
-        for (int32_t edge = 0; edge < input.fanin_count; ++edge) {
-            const auto pred = static_cast<size_t>(input.fanin_ids[edge]);
-            if (!tasks[pred].inline_completed) parents[gate].push_back(done_base + pred);
-        }
+    size_t gate_task(size_t gate) const {
+        const auto index = gate - gate_base;
+        if (index >= rows.size()) return join_tasks[index - rows.size()];
+        const auto &row = rows[index];
+        return row.local_join == CALENDAR_NO_JOIN ? static_cast<size_t>(percounter_order_task_id(row.entry)) :
+                                                    gate_counts.size();
     }
 
-    std::vector<size_t> event_order;
-    if (!calendar_event_order(parents, event_order)) return false;
-    std::vector<size_t> ranks(event_order.size());
-    for (size_t i = 0; i < event_order.size(); ++i)
-        ranks[event_order[i]] = i;
+    // The prefix budget bounds every event ID to 24 bits.
+    bool build_order(const std::vector<TaskInput> &tasks, const std::vector<uint32_t> &indexes) {
+        const size_t task_count = tasks.size();
+        std::vector<uint32_t> pending(count);
+        std::vector<uint32_t> first_join_row(join_tasks.size(), UINT32_MAX), next_join_row(rows.size());
+        row_workers.resize(rows.size());
+        for (size_t worker = indexes.size() - 1; worker-- > 0;) {
+            for (uint32_t row = indexes[worker + 1]; row-- > indexes[worker];) {
+                const auto task = percounter_order_task_id(rows[row].entry);
+                const auto gate = gate_of(row);
+                row_workers[row] = static_cast<uint32_t>(worker);
+                ++pending[done_base + task];
+                if (row != indexes[worker]) {
+                    ++pending[gate];
+                    if (tasks[task].sync_start) ++pending[cohort_base + task];
+                }
+                const auto join = rows[row].local_join;
+                if (join != CALENDAR_NO_JOIN) {
+                    next_join_row[row] = first_join_row[join];
+                    first_join_row[join] = row;
+                }
+            }
+        }
+
+        // DONE and cohort successors occupy contiguous ranges in gate order.
+        std::vector<size_t> offsets(2 * task_count + 1);
+        for (size_t task = 0; task < task_count; ++task) {
+            const auto &input = tasks[task];
+            for (int32_t edge = 0; edge < input.fanin_count; ++edge) {
+                const auto pred = input.fanin_ids[edge];
+                if (!tasks[pred].inline_completed) offsets[pred + 1] += gate_counts[task];
+            }
+            if (input.sync_start) offsets[task_count + task + 1] = gate_counts[task];
+        }
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        auto cursor = offsets;
+        std::vector<uint32_t> successors(offsets.back());
+
+        size_t unused = 0;
+        order.reserve(count);
+        for (size_t gate = gate_base; gate < done_base; ++gate) {
+            const auto task = gate_task(gate);
+            if (task == task_count) {
+                ++unused;
+                continue;
+            }
+            const auto &input = tasks[task];
+            if (input.sync_start) {
+                successors[cursor[task_count + task]++] = gate;
+                ++pending[gate];
+            }
+            for (int32_t edge = 0; edge < input.fanin_count; ++edge) {
+                const auto pred = input.fanin_ids[edge];
+                if (tasks[pred].inline_completed) continue;
+                successors[cursor[pred]++] = gate;
+                ++pending[gate];
+            }
+            if (!pending[gate]) order.push_back(gate);
+        }
+        for (size_t event = done_base; event < count; ++event)
+            if (!pending[event]) order.push_back(event);
+
+        const auto release = [&](size_t event) {
+            if (--pending[event] == 0) order.push_back(event);
+        };
+        // FIFO order and ascending successors determine poller and owner ties.
+        for (size_t i = 0; i < order.size(); ++i) {
+            const auto node = order[i];
+            // A dequeued event has no outstanding edges. Its count slot holds its final rank.
+            pending[node] = static_cast<uint32_t>(i);
+            if (node < gate_base) {
+                const auto task = percounter_order_task_id(rows[node].entry);
+                if (node + 1 < indexes[row_workers[node] + 1]) {
+                    const auto next = percounter_order_task_id(rows[node + 1].entry);
+                    release(gate_of(node + 1));
+                    release(done_base + task);
+                    if (tasks[next].sync_start) release(cohort_base + next);
+                } else {
+                    release(done_base + task);
+                }
+            } else if (node < gate_base + rows.size()) {
+                order.push_back(node - gate_base);
+            } else if (node < done_base) {
+                for (auto row = first_join_row[node - gate_base - rows.size()]; row != UINT32_MAX;
+                     row = next_join_row[row])
+                    order.push_back(row);
+            } else {
+                const size_t index = node - done_base;
+                for (size_t j = offsets[index]; j < offsets[index + 1]; ++j)
+                    release(successors[j]);
+            }
+        }
+        // Unused gates have neither parents nor successors.
+        if (order.size() + unused != count) return false;
+        ranks.swap(pending);
+        return true;
+    }
+};
+
+template <typename NeedsDone>
+inline void plan_control_waits(
+    const std::vector<TaskInput> &tasks, const std::vector<uint32_t> &indexes, const CalendarWaitEvents &events,
+    const NeedsDone &needs_done, CalendarWaitPlan &result, std::vector<bool> &gate_waits
+) {
+    const auto task_count = tasks.size();
+    const auto &ranks = events.ranks;
+    const auto &row_workers = events.row_workers;
+    const size_t worker_count = indexes.size() - 1;
+    const auto done_base = events.done_base;
+    std::vector<std::vector<uint32_t>> last_rows(task_count);
+    for (uint32_t row = 0; row < events.rows.size(); ++row) {
+        const auto task = percounter_order_task_id(events.rows[row].entry);
+        if (tasks[task].active_mask != 0) continue;
+        auto &last = last_rows[task];
+        if (!last.empty() && row_workers[last.back()] == row_workers[row]) last.back() = row;
+        else last.push_back(row);
+    }
     std::vector<std::vector<size_t>> ordered_inputs(task_count);
     std::vector<std::vector<bool>> kept(task_count);
     for (size_t task = 0; task < task_count; ++task) {
@@ -367,6 +419,15 @@ inline bool plan_calendar_waits(
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return ranks[done_base + input.fanin_ids[a]] > ranks[done_base + input.fanin_ids[b]];
         });
+        order.erase(
+            std::remove_if(
+                order.begin(), order.end(),
+                [&](size_t edge) {
+                    return !needs_done(task, input.fanin_ids[edge]);
+                }
+            ),
+            order.end()
+        );
     }
 
     // The resource proof can only discharge dependency-only producers.
@@ -384,8 +445,8 @@ inline bool plan_calendar_waits(
         control_bits[task] = uint64_t{1} << control_count++;
     }
 
-    std::vector<uint64_t> known_controls(compact_proof ? parents.size() : 0, 0);
-    std::vector<uint32_t> prefixes(compact_proof ? 0 : parents.size() * worker_count, 0);
+    std::vector<uint64_t> known_controls(compact_proof ? events.count : 0, 0);
+    std::vector<uint32_t> prefixes(compact_proof ? 0 : events.count * worker_count, 0);
     const auto prefix = [&](size_t node) {
         return prefixes.data() + node * worker_count;
     };
@@ -400,32 +461,21 @@ inline bool plan_calendar_waits(
             dst[worker] = std::max(dst[worker], src[worker]);
     };
 
-    std::vector<bool> gate_waits(gate_tasks.size(), false);
-    for (const size_t node : event_order) {
-        if (node < gate_base || node >= done_base) {
-            for (const size_t parent : parents[node])
-                merge(node, parent);
-            if (node < gate_base) {
-                if (compact_proof) {
-                    const auto task = static_cast<size_t>(percounter_order_task_id(rows[node].entry));
-                    known_controls[node] |= control_bits[task];
-                } else {
-                    prefix(node)[row_workers[node]] = static_cast<uint32_t>(node + 1);
-                }
-            }
+    for (const size_t node : events.order) {
+        if (node >= done_base) continue;
+        if (node < events.gate_base) {
+            const auto task = percounter_order_task_id(events.rows[node].entry);
+            merge(node, events.gate_of(node));
+            if (compact_proof) known_controls[node] |= control_bits[task];
+            else prefix(node)[row_workers[node]] = static_cast<uint32_t>(node + 1);
+            merge(done_base + task, node);
+            // A cohort validates progress but carries no proof of retirement.
+            if (node + 1 < indexes[row_workers[node] + 1]) merge(events.gate_of(node + 1), node);
             continue;
         }
-
-        const size_t id = gate_tasks[node - gate_base];
-        if (id == task_count) continue;
-        // The cohort edges validate progress if blocks wait inside their
-        // kernels. Only the local gate's prefix is guaranteed before entry.
-        for (const size_t parent : parents[node]) {
-            if (parent < gate_base) merge(node, parent);
-        }
+        const auto id = events.gate_task(node);
         for (const size_t edge : ordered_inputs[id]) {
             const auto pred = static_cast<size_t>(tasks[id].fanin_ids[edge]);
-            if (!needs_done(id, pred)) continue;
             const auto &required = last_rows[pred];
             // A deferred row can retire before its completion is published.
             if (tasks[pred].active_mask == 0 && !required.empty()) {
@@ -436,7 +486,7 @@ inline bool plan_calendar_waits(
                 if (retired) continue;
             }
             kept[id][edge] = true;
-            gate_waits[node - gate_base] = true;
+            gate_waits[node - events.gate_base] = true;
             merge(node, done_base + pred);
         }
     }
@@ -446,13 +496,72 @@ inline bool plan_calendar_waits(
             if (kept[task][edge]) result.task_fanins[task].push_back(tasks[task].fanin_ids[edge]);
         }
     }
-    std::vector<size_t> first_gate(task_count, parents.size());
+}
+
+inline bool plan_calendar_waits(
+    const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
+    size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
+) {
+    const size_t row_count = rows.size();
+    if (indexes.size() < 2 || indexes.front() != 0 || indexes.back() != row_count ||
+        !std::is_sorted(indexes.begin(), indexes.end()))
+        return false;
+    const size_t task_count = tasks.size();
+    CalendarWaitEvents events(rows, join_count, task_count);
+    const size_t worker_count = indexes.size() - 1;
+    constexpr size_t max_prefix_bytes = 64 * 1024 * 1024;
+    const bool use_prefixes = events.count <= max_prefix_bytes / sizeof(uint32_t) / worker_count;
+    std::vector<uint64_t> covered;
+    if (!calendar_transitive_waits(tasks, covered)) return false;
+    const CalendarWaitChains chains(tasks);
+    const auto needs_done = [&](size_t task, size_t pred) {
+        if (!barrier_inputs.empty()) {
+            const auto &inputs = barrier_inputs[task];
+            if (std::find(inputs.begin(), inputs.end(), static_cast<int32_t>(pred)) != inputs.end()) return false;
+        }
+        if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
+        const size_t distance = task - pred;
+        return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
+    };
+
+    if (!events.index_rows(tasks)) return false;
+
+    result.task_fanins.resize(task_count);
+    result.row_waits.assign(row_count, false);
+    result.summarized_fanins.resize(task_count);
+    result.row_assignments.resize(row_count);
+    result.row_input_owners.assign(row_count, CALENDAR_NO_INPUT_OWNER);
+    result.fused_fanin_credits.clear();
+    if (use_prefixes && !events.build_order(tasks, indexes)) return false;
+    std::vector<bool> gate_waits;
+    if (use_prefixes && events.has_controls) {
+        gate_waits.resize(row_count + join_count);
+        plan_control_waits(tasks, indexes, events, needs_done, result, gate_waits);
+    } else {
+        // Without control retirement proofs all gates of a task have the same DONE inputs.
+        for (size_t task = 0; task < task_count; ++task) {
+            if (use_prefixes && !events.gate_counts[task]) continue;
+            const auto &input = tasks[task];
+            for (int32_t i = 0; i < input.fanin_count; ++i) {
+                const auto pred = input.fanin_ids[i];
+                if (needs_done(task, pred)) result.task_fanins[task].push_back(pred);
+            }
+        }
+        if (!use_prefixes) {
+            for (size_t row = 0; row < row_count; ++row)
+                result.row_waits[row] = !result.task_fanins[percounter_order_task_id(rows[row].entry)].empty();
+            return true;
+        }
+    }
+    const auto &ranks = events.ranks;
+    const auto &row_workers = events.row_workers;
+    std::vector<size_t> first_gate(task_count, events.count);
     std::vector<size_t> observed(task_count, worker_count);
     for (size_t worker = 0; worker < worker_count; ++worker) {
         for (size_t row = indexes[worker]; row < indexes[worker + 1]; ++row) {
-            const size_t gate = gate_of(row);
-            if (!gate_waits[gate - gate_base]) continue;
-            const auto task = gate_tasks[gate - gate_base];
+            const size_t gate = events.gate_of(row);
+            const auto task = percounter_order_task_id(rows[row].entry);
+            if (events.has_controls ? !gate_waits[gate - events.gate_base] : result.task_fanins[task].empty()) continue;
             const auto &shape = tasks[task];
             const auto &inputs = result.task_fanins[task];
             // A prior ordinary row only retires after observing its inputs.
@@ -466,7 +575,7 @@ inline bool plan_calendar_waits(
                     observed[parent] = worker;
             }
             result.row_waits[row] = true;
-            first_gate[task] = std::min(first_gate[task], ranks[gate]);
+            first_gate[task] = std::min<size_t>(first_gate[task], ranks[gate]);
         }
     }
 
@@ -498,7 +607,7 @@ inline bool plan_calendar_waits(
             };
         }
     }
-    plan_fused_fanin_credits(tasks, pollers, first_gate, parents.size(), result, barrier_inputs);
+    plan_fused_fanin_credits(tasks, pollers, first_gate, events.count, result, barrier_inputs);
     // Calendar workers are the AIC lanes followed by adjacent pairs of AIV
     // lanes. A second block of the same ordinary task can acquire the first
     // block's DONE or fan-in observation through the cluster's release token.
@@ -512,20 +621,22 @@ inline bool plan_calendar_waits(
                !shape.has_predicate && shape.active_mask != 0 && rows[row].local_join == CALENDAR_NO_JOIN &&
                (result.task_fanins[task].size() == 1 || result.summarized_fanins[task]);
     };
+    // A saved row below the current lane pair belongs to an earlier cluster.
     for (size_t worker = cluster_count; worker < worker_count; worker += 2) {
         for (uint32_t row = indexes[worker]; row < indexes[worker + 1]; ++row) {
             if (!candidate(row)) continue;
             const auto task = percounter_order_task_id(rows[row].entry);
-            if (first_lane_row[task] == CALENDAR_NO_INPUT_OWNER) first_lane_row[task] = row;
+            auto &first = first_lane_row[task];
+            if (first == CALENDAR_NO_INPUT_OWNER || first < indexes[worker]) first = row;
         }
         for (uint32_t row = indexes[worker + 1]; row < indexes[worker + 2]; ++row) {
             if (!candidate(row)) continue;
             const auto task = percounter_order_task_id(rows[row].entry);
             auto &other = first_lane_row[task];
-            if (other == CALENDAR_NO_INPUT_OWNER) continue;
+            if (other == CALENDAR_NO_INPUT_OWNER || other < indexes[worker]) continue;
             // This extra edge follows the existing topological order, so
             // it also composes with the edges from summarized fan-in helpers.
-            const uint32_t owner = ranks[gate_of(other)] < ranks[gate_of(row)] ? other : row;
+            const uint32_t owner = ranks[events.gate_of(other)] < ranks[events.gate_of(row)] ? other : row;
             const uint32_t follower = owner == row ? other : row;
             // A helper must keep running its original resolver loop.
             if (result.row_assignments[follower].count == 0) {
@@ -533,10 +644,6 @@ inline bool plan_calendar_waits(
                 result.row_input_owners[follower] = owner;
             }
             other = CALENDAR_NO_INPUT_OWNER;
-        }
-        for (uint32_t row = indexes[worker]; row < indexes[worker + 1]; ++row) {
-            const auto task = percounter_order_task_id(rows[row].entry);
-            first_lane_row[task] = CALENDAR_NO_INPUT_OWNER;
         }
     }
     return true;
