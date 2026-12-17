@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import select
 import signal
 import socket
 import struct
@@ -52,10 +53,13 @@ from simpler.task_interface import (
     RemoteAddressSpace,
     RemoteTensorRef,
     TaskArgs,
+    TaskCompletion,
     TensorArgType,
     _remote_sidecar_for,
 )
 from simpler.worker import RemoteCallable, Worker, _Lifecycle
+
+from examples.workers.l4.direct_mpi_tasks.main import task_args, transfer
 
 
 def _topology_dict(*, second_host: str = "host-a") -> dict:
@@ -925,10 +929,12 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
     launch.assert_not_called()
 
 
-def test_standalone_subworker_placement_preserves_ids_across_host_groups():
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_standalone_subworker_placement_preserves_ids_across_host_groups(platform):
     local, peer = "192.0.2.10", "192.0.2.20"
     with Worker(
         level=3,
+        platform=platform,
         controller_host=local,
         device_ids=[4, 4],
         device_ips=[peer, None],
@@ -946,6 +952,7 @@ def test_standalone_subworker_placement_preserves_ids_across_host_groups():
         ]
         assert topology.hosts == (local,) * 4 + (peer,) * 2
         assert [s.subworker_id for s in topology.children_of(0) if s.level == 0] == [15, 0, 8]
+        assert all(s.platform == platform for s in topology.executors)
 
 
 def test_l4_explicit_subworker_ids_can_overlap_compute_and_nested_ids():
@@ -1154,11 +1161,40 @@ def test_a5_tmr_keeps_mailbox_by_default(platform):
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_mpi_subworkers_keep_parent_platform_and_placement(platform):
+    local, peer = "192.0.2.10", "192.0.2.20"
+    data = _topology_dict()
+    child = data["executor_ranks"][0]
+    child.update(host=peer, platform=platform, subworker_ids=[0, 1], subworker_ips=[None, local])
+    data.update(controller_host=local, controller_platform=platform, executor_ranks=[child], num_sub_workers=1)
+    remote_cpu = {
+        "worker_id": 1,
+        "level": 0,
+        "parent_rank": 0,
+        "host": peer,
+        "platform": platform,
+        "runtime": "python",
+    }
+    expanded, _ = expand_l4_mpi_topology(data, host_workers=[remote_cpu])
+    topology = MpiDirectTopology.from_dict(expanded)
+
+    l3, remote, automatic = topology.children_of(0)
+    device, first, second = topology.children_of(l3.rank)
+    assert (l3.worker_id, device.worker_id) == (0, 0)
+    assert [(s.public_worker_id, s.host) for s in (remote, automatic)] == [(1, peer), (2, local)]
+    assert [(s.public_worker_id, s.host) for s in (first, second)] == [(0, peer), (1, local)]
+    for spec in (remote, automatic, first, second):
+        assert (spec.role, spec.platform, spec.runtime) == ("SUB", platform, "python")
+    assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
 def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
     with Worker(
         level=3,
         platform=platform,
         controller_host="192.0.2.10",
+        num_sub_workers=2,
         device_ids=[4, 4, 5],
         device_ips=[None, "192.0.2.20", None],
     ) as worker:
@@ -1169,6 +1205,10 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
             (2, "192.0.2.10", (5,)),
         ]
         assert all(s.platform == platform and s.comm_profile == "sim" for s in specs)
+        assert [(s.worker_id, s.host, s.platform) for s in worker._mpi_subworker_specs] == [
+            (3, "192.0.2.10", platform),
+            (4, "192.0.2.10", platform),
+        ]
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
@@ -1176,7 +1216,7 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
     ("options", "message"),
     [
         ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
-        ({"num_sub_workers": 1}, "Python SubWorkers"),
+        ({"runtime": "host_build_graph", "num_sub_workers": 1}, "tensormap_and_ringbuffer"),
         ({"comm_profile": "a3-fabric-v1"}, "comm_profile"),
     ],
 )
@@ -1581,13 +1621,13 @@ def _increment_subworker_host_value(args):
     struct.pack_into("<q", args[0].buffer, 0, value + 2)
 
 
-def _subworker_host_copy_case(*, nested):
+def _subworker_host_copy_case(*, nested, platform):
     config = (
         {"level": 4, "deployment": {"children": [{"subworker_ids": [15], "subworker_ips": [None]}]}}
         if nested
-        else {"level": 3, "platform": "a2a3sim", "l2_transport": "mpi"}
+        else {"level": 3, "l2_transport": "mpi"}
     )
-    with Worker(subworker_ids=[0], subworker_ips=[None], **config) as worker:
+    with Worker(platform=platform, subworker_ids=[0], subworker_ips=[None], **config) as worker:
         update = worker.register(_update_subworker_host_views, workers=[0])
         if nested:
             increment = worker.register(_increment_subworker_host_value)
@@ -1634,6 +1674,37 @@ def _subworker_host_copy_case(*, nested):
         finally:
             worker.release_buffer(oversize)
             worker.release_buffer(host)
+
+
+def _a5_subworker_pool_case(directory):
+    root = Path(directory)
+    gate, entered = root / "gate", root / "entered"
+    os.mkfifo(gate)
+    os.mkfifo(entered)
+    with (
+        Worker(level=3, platform="a5sim", num_sub_workers=2, l2_transport="mpi") as worker,
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+        os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
+    ):
+        handle = worker.register(transfer)
+        worker.init()
+
+        def graph(orch, _args, _config):
+            blocked, fast = TaskCompletion(), TaskCompletion()
+            slow_args = dict(result=str(root / "slow"), value=3, gate=str(gate), entered=str(entered))
+            orch.submit_sub(handle, task_args(slow_args), completion=blocked)
+            try:
+                assert select.select([started], [], [], 5)[0] and started.read(1) == b"x"
+                orch.submit_sub(handle, task_args(dict(result=str(root / "fast"), value=7)), completion=fast)
+                assert fast.wait(5)
+                assert not blocked.done
+            finally:
+                release.write(b"x")
+            assert blocked.wait(5)
+
+        worker.run(graph)
+        assert (root / "fast").read_text() == "7"
+        assert (root / "slow").read_text() == "3"
 
 
 def _exit_after_subworker_update(args):
@@ -1687,10 +1758,18 @@ def _run_mpi_subworker_case(expression):
 
 
 @pytest.mark.direct_mpi
-@pytest.mark.parametrize("nested", [False, True], ids=["l3", "l4"])
-def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, require_mpi):
+@pytest.mark.parametrize(
+    ("nested", "platform"), [(False, "a2a3sim"), (False, "a5sim"), (True, "a2a3")], ids=["l3", "l3-a5sim", "l4"]
+)
+def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, platform, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r})")
+    _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r}, platform={platform!r})")
+
+
+@pytest.mark.direct_mpi
+def test_a5_mpi_subworker_pool_dispatches_to_the_idle_rank(tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_a5_subworker_pool_case({str(tmp_path)!r})")
 
 
 @pytest.mark.direct_mpi
