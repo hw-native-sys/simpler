@@ -55,8 +55,22 @@ def test_worker_rejects_non_boolean_disable_pgo(disable_pgo):
     ],
 )
 def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
-    with pytest.raises(ValueError, match="requires an A5 host_build_graph Worker at level 2 or 3"):
+    with pytest.raises(ValueError, match="requires an A5 host_build_graph or percounter Worker at level 2 or 3"):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_percounter_accepts_worker_and_callable_pgo_opt_out(level):
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+    for disabled in (False, True):
+        worker = Worker(level=level, platform="a5sim", runtime="percounter", disable_pgo=disabled)
+        try:
+            default = worker.register(target)
+            opt_out = worker.register(target, disable_pgo=True)
+            assert default.hashid != opt_out.hashid
+            assert worker.register(target, disable_pgo=True).hashid == opt_out.hashid
+        finally:
+            worker.close()
 
 
 def test_register_validates_callable_pgo_option():

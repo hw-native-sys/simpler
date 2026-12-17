@@ -84,10 +84,13 @@ foreach(SRC_FILE ${ALL_SOURCES})
     list(APPEND ALL_AIC_OBJECTS ${OBJ_AIC})
     list(APPEND ALL_AIV_OBJECTS ${OBJ_AIV})
 
-    # HBG's Cube calendar dispatch requires direct control flow.
+    # Cube calendar dispatch requires direct control flow, including when the runtime links shared sources.
     set(AIC_SOURCE_FLAGS "")
-    if(SRC_NAME STREQUAL "task_profiled" AND SRC_FILE MATCHES "/host_build_graph/aicore/")
-        list(APPEND AIC_SOURCE_FLAGS "-fno-jump-tables")
+    if(SRC_NAME STREQUAL "task_profiled")
+        get_filename_component(real_source "${SRC_FILE}" REALPATH)
+        if(real_source MATCHES "/(host_build_graph|percounter)/aicore/")
+            list(APPEND AIC_SOURCE_FLAGS "-fno-jump-tables")
+        endif()
     endif()
 
     # Each object's header set is whatever ccec reports it read. DEPENDS on the

@@ -3492,7 +3492,8 @@ int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const
 
 template <class RuntimeType>
 static void bind_runtime_input_cache_proofs(RuntimeType &runtime, const std::vector<CoreInputCacheProof> &proofs) {
-    if constexpr (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
+    constexpr std::string_view name{SIMPLER_RUNTIME_NAME};
+    if constexpr (name == "host_build_graph" || name == "percounter") {
         bind_registered_input_cache_proofs(runtime, proofs);
     }
 }
