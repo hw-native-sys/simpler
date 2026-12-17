@@ -4729,10 +4729,8 @@ int DeviceRunnerBase::queue_run_entry(
     PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        int rc = publish_for_launch(
-            prepared.kernel_args, prepared.streams.aicpu, sink,
-            /*allow_resident_skip=*/prepared.caller_stream == nullptr
-        );
+        prepared.kernel_args.set_allow_resident_skip(prepared.caller_stream == nullptr);
+        int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
         }

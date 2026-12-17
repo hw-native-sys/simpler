@@ -82,17 +82,11 @@ int query_stream_pair_error(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
     return query_stream_error(aicore_stream, "AICore");
 }
 
-int publish_for_launch(
-    KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink, bool allow_resident_skip
-) {
+int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink) {
     if (kernel_args.runtime_args_published()) return 0;
-    const int rc = kernel_args.publish_runtime_args(aicpu_stream, sink, allow_resident_skip);
+    const int rc = kernel_args.publish_runtime_args(aicpu_stream, sink);
     if (rc != 0) LOG_ERROR("publish_for_launch: launch metadata publication failed: %d", rc);
     return rc;
-}
-
-int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink) {
-    return publish_for_launch(kernel_args, aicpu_stream, sink, true);
 }
 
 static int release_upload_source(void *&source) {
@@ -301,7 +295,7 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     return 0;
 }
 
-int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink, bool allow_resident_skip) {
+int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink) {
     if (runtime_args_state_ != RuntimeArgsState::Prepared || stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot_ == nullptr || slot_->shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (plan_.supported && !entry_args_prepared_) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -403,7 +397,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
                 sink.mark_submitted();
                 return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
             },
-            &published_pinned_owners_, stream, allow_resident_skip
+            &published_pinned_owners_, stream, allow_resident_skip_
         );
     }
     runtime_image_.clear();

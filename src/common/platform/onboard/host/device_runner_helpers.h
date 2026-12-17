@@ -203,7 +203,8 @@ struct KernelArgsHelper {
      * in-flight uses. The sink records each attempt before the RTS call.
      * An error leaves the run unpublished and forbids retry or kernel submission.
      */
-    int publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink, bool allow_resident_skip = true);
+    void set_allow_resident_skip(bool allow) { allow_resident_skip_ = allow; }
+    int publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink);
     void mark_resident_synced(rtStream_t stream) {
         if (auto s = published_scheduler_storage_.lock()) s->mark_resident_synced(stream);
     }
@@ -287,6 +288,7 @@ struct KernelArgsHelper {
         runtime_launch_image_.clear();
         launch_payload_ = nullptr;
         launch_payload_bytes_ = 0;
+        allow_resident_skip_ = true;
     }
 
     /**
@@ -342,6 +344,7 @@ private:
 
     void *launch_payload_{nullptr};
     size_t launch_payload_bytes_{0};
+    bool allow_resident_skip_{true};
 };
 
 /**
@@ -355,9 +358,6 @@ private:
  * An already-published run is an idempotent no-op.
  */
 int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink);
-int publish_for_launch(
-    KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink, bool allow_resident_skip
-);
 
 /**
  * Reserve shared worker state and initialize its reports once.
