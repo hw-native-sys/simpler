@@ -98,6 +98,12 @@ def scan_geometry(start, ratio):
     return _geometry(_scan_blocks(start, ratio), ratio, rescan=False)
 
 
+def scan_workspace_bytes(stripe, padded, capacity, local_k, local_b):
+    extent = received_offset if stripe else workspace_bytes
+    size = extent(padded, capacity, local_k, local_b)
+    return size + (align(SELECTION * 4) if stripe < 10 else 0)
+
+
 def _geometry(blocks, ratio, *, rescan):
     if rescan:
         blocks = min(blocks, CAND_POOL - 1)
@@ -313,14 +319,10 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
         for stripe, owner in enumerate(group):
             child, core = placement[token, stripe]
             base = memories[child].get_base_addr(coreid=core) + workspace_offset
-            extent = received_offset if stripe else workspace_bytes
-            size = extent(padded, capacity, local_k, local_b)
-            publish_fa = mode is RetrievalMode.C1 and stripe < 10
-            if publish_fa:
-                size += align(SELECTION * 4)
+            size = scan_workspace_bytes(stripe, padded, capacity, local_k, local_b)
             arena = Endpoint(base, size, child, core, device_ids[child])
             arenas[token, stripe] = arena
-            if publish_fa:
+            if stripe < 10:
                 selection_fa[token, stripe // 5, stripe % 5] = arena.slice(size - align(SELECTION * 4), SELECTION * 4)
             if isinstance(cand_pool, dict):
                 source = cand_pool[owner]
@@ -450,8 +452,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
                 payload = np.ascontiguousarray(inputs["read_only_cache"][name]).tobytes()
                 for endpoint in replicas.values():
                     upload(worker, endpoint.address, payload)
-    if scan.selection_fa:
-        outputs["selection_fa"] = scan.selection_fa
+    outputs["selection_fa"] = scan.selection_fa
     peer_bindings = []
     publications = []
     for replicas in sources_by_name.values():
@@ -548,7 +549,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
                     query_stride,
                     capacity,
                     device_ids[child],
-                    scan.mode is RetrievalMode.C1,
+                    scan.mode is RetrievalMode.C2,
                     cand_pool is not None,
                 )
                 metadata[16:31] = [arenas[token, s].address.base + summary_offset(padded, capacity) for s in range(15)]

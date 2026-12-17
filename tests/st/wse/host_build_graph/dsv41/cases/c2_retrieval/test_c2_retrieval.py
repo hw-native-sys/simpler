@@ -22,6 +22,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     verify_full_scan,
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode, deploy
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -107,7 +108,8 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
             deployment = deploy(
                 worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
             )
-            assert "selection_fa" not in deployment.outputs
+            selections = deployment.outputs["selection_fa"]
+            assert set(selections) == {(token, stripe // 5, stripe % 5) for token in range(8) for stripe in range(10)}
             assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)
             handles = program.register(worker, deployment)
             previous = {}
@@ -130,6 +132,14 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                         owner: read(worker, endpoint, bf16=is_bf16, shape=(1, 32) if name == "scan_weights" else None)
                         for owner, endpoint in endpoints.items()
                     }
+                for (token, half, lane), endpoint in selections.items():
+                    owner = LI_GROUPS[token][5 * half + lane]
+                    child, core = divmod(owner, 30)
+                    assert (endpoint.child, endpoint.core, endpoint.device_id) == (child, core, devices[child])
+                    np.testing.assert_array_equal(
+                        read(worker, endpoint), views["selected_positions"][LI_GROUPS[token][0]]
+                    )
+                evidence[-1]["selection_replicas"] = len(selections)
                 if previous:
                     for name, fields in views.items():
                         for owner, value in fields.items():

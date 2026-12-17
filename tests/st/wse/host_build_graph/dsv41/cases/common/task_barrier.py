@@ -173,7 +173,6 @@ def check_layer(binding, layer, *, combine=False):
                 delivery,
                 _key(Path(binding.capture_prefix + "-key"), devices, True),
                 stage("retrieval", full),
-                stage("selection_to_attention", attention),
                 stage("attention", attention),
             ]
         )

@@ -19,9 +19,7 @@ from simpler.task_interface import DataType
 from .....common import host_binding, indexer_qw, tensor_transfer
 from .....common.c1_cache import bind_index_cache, bind_main_cache
 from .....common.deployment import LI_GROUPS, SOURCE_REVISION, require_die
-from .....common.exchange import native as exchange
 from .....common.index_scan_inputs import SELECTION
-from .....common.peer_binding import Region
 from .....operators.c2_compressor import program as compressor
 from .....operators.c2_compressor.kernels.orchestration import layout as compressor_layout
 from .....operators.k import program as index_key
@@ -29,6 +27,7 @@ from .....operators.retrieval.kernels.orchestration import layout as scan_layout
 from .....operators.retrieval.kernels.orchestration.deploy import (
     RetrievalMode,
     scan_geometry,
+    scan_workspace_bytes,
 )
 from .....operators.retrieval.kernels.orchestration.deploy import (
     deploy as retrieve,
@@ -64,27 +63,6 @@ CACHE_OFFSETS = dict(
 )
 
 
-def _gather_selection(binding, regions, receivers, memories):
-    plan = exchange.prepare_regions(
-        binding.worker,
-        regions,
-        receivers,
-        memories,
-        members=len(receivers),
-        global_offset=binding.next_global_offset,
-        device_ids=binding.device_ids,
-        local_barriers=True,
-    )
-    binding.next_global_offset = plan.next_global_offset
-    handles = binding.built["retrieval"].exchange.register(binding.worker, plan.counts)
-    config = binding.config_for("selection_to_attention")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
-        registrations=tuple(handles.values()),
-    )
-    binding.stages["selection_to_attention"] = plan
-
-
 def _cache_sizes(inputs):
     sp, cp = inputs["index"]["history"][:2]
     sparse = inputs["attention"]
@@ -113,9 +91,9 @@ def _c2_frames(binding, inputs, child, core):
                 yield name, CACHE_OFFSETS[name], size
     opts = inputs["options"]
     padded, capacity, local_k, local_b = scan_geometry(opts["index_start"], opts["index_ratio"])
-    # Stripe zero keeps the received rows and the selection header.
-    extent = scan_layout.workspace_bytes if core in (0, 3) else scan_layout.received_offset
-    scan = extent(padded, capacity, local_k, local_b)
+    row, column = divmod(core, 6)
+    stripe = 5 * (column % 3) + row
+    scan = scan_workspace_bytes(stripe, padded, capacity, local_k, local_b)
     scan = scan_layout.align(scan + sizes["split_pages"]) + sizes["combined_pages"]
     yield "retrieval", OFFSETS["retrieval"], scan
     if core % 3 != 2:
@@ -209,16 +187,27 @@ def _publish_key(binding, projection, latent, pages, options):
 
 
 def _attention(binding, inputs, front, scan, main, memories):
-    bindings, workspaces, regions, receivers = {}, {}, [], []
+    bindings, workspaces = {}, {}
+    selections = scan.outputs["selection_fa"]
     table = np.asarray(inputs["attention"]["table"], "<u4")
     live = [(f"front.{name}[{owner}]", e) for name, members in front.outputs.items() for owner, e in members.items()]
     live.extend((f"selected[{owner}]", e) for owner, e in scan.output_addresses["selected_positions"].items())
+    live.extend((f"selection_fa{key}", endpoint) for key, endpoint in selections.items())
     writes = []
     for token in range(8):
         for half in range(2):
             for lane in range(5):
-                _, core = placement(token, half, lane, binding.device_ids)
+                key = token, half, lane
+                device, core = placement(*key, binding.device_ids)
                 child = token // 2
+                selection = selections[key]
+                if (selection.child, selection.core, selection.device_id, selection.nbytes) != (
+                    child,
+                    core,
+                    device,
+                    SELECTION * 4,
+                ):
+                    raise ValueError("L2 attention requires a complete selection_fa header on its own Core")
                 writes.append(
                     (
                         f"attention[{token},{half},{lane}]",
@@ -233,10 +222,6 @@ def _attention(binding, inputs, front, scan, main, memories):
                 )
     host_binding.validate(memories, binding.device_ids, live=live, writes=writes)
     for token, group in enumerate(LI_GROUPS):
-        source = scan.output_addresses["selected_positions"][group[0]]
-        origin = memories[source.child].get_base_addr(coreid=source.core)
-        region = Region(len(receivers), source.address.base - origin.base, source)
-        regions.append(region)
         child = token // 2
         for half in range(2):
             for lane in range(5):
@@ -265,24 +250,18 @@ def _attention(binding, inputs, front, scan, main, memories):
                     fields[name] = address.tensor(shapes=values.shape, dtype=dtype)
                     upload(binding.worker, address, values)
                     cursor += (values.nbytes + 63) // 64 * 64
-                selection = tensor_transfer.Endpoint(
-                    base + cursor, SELECTION * 4, child, core, binding.device_ids[child]
-                )
-                spans = ((region.member, region.offset, 0, selection.nbytes),)
-                receivers.append((len(receivers), selection, selection, spans))
                 fields.update(
                     query=front.outputs["query"][owner].tensor(shapes=(32, 512), dtype=DataType.BFLOAT16),
                     query_compact=True,
                     chained=True,
                     has_selection=2,
                     window=front.outputs["window"][owner].tensor(shapes=(256, 544)),
-                    selection=selection.tensor(shapes=(SELECTION,), dtype=DataType.INT32),
+                    selection=selections[key].tensor(shapes=(SELECTION,), dtype=DataType.INT32),
                     cache=main["pool"]["home_tensors"][child],
                     cache_rows=main["pool"]["shape"][0],
                     page_count=len(table),
                 )
                 bindings[key] = fields
-    _gather_selection(binding, regions, receivers, memories)
     attention = bind_chained(
         binding.worker,
         bindings,
