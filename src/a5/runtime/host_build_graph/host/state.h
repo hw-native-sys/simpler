@@ -557,7 +557,7 @@ inline int publish_calendar_state(
                 std::any_of(phase.tasks.begin(), phase.tasks.end(), calendar_sample_cohort))
                 sample->sample_group = phase_group->group_id;
             sample->key = std::move(key);
-            sample->copy_phase(phase);
+            sample->phase = phase.copy_for_training();
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
             entry.sample = true;

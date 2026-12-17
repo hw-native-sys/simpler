@@ -36,20 +36,53 @@ struct CalendarPhase {
     bool phase_exit_sync{false};
     std::vector<uint32_t> task_ids;
     std::vector<TaskInput> tasks;
-    // Each TaskInput points into its row. Moving the phase transfers ownership
-    // without relocating these buffers.
-    std::vector<std::vector<int32_t>> fanins;
+
+    struct FaninView {
+        const int32_t *ids;
+        size_t count;
+
+        const int32_t *begin() const { return ids; }
+        const int32_t *end() const { return count == 0 ? ids : ids + count; }
+        size_t size() const { return count; }
+        bool empty() const { return count == 0; }
+        int32_t front() const { return *ids; }
+    };
+
+    FaninView fanins(size_t id) const {
+        const auto &task = tasks[id];
+        return {task.fanin_ids, static_cast<size_t>(task.fanin_count)};
+    }
+
+    // The task counts delimit consecutive rows. Moving a phase preserves the
+    // buffer and all TaskInput::fanin_ids pointers into it.
+    void set_fanins(std::vector<int32_t> data) {
+        fanin_data_ = std::move(data);
+        size_t begin = 0;
+        for (auto &task : tasks) {
+            debug_assert(task.fanin_count >= 0 && static_cast<size_t>(task.fanin_count) <= fanin_data_.size() - begin);
+            task.fanin_ids = task.fanin_count == 0 ? nullptr : fanin_data_.data() + begin;
+            begin += task.fanin_count;
+        }
+        debug_assert(begin == fanin_data_.size());
+    }
+
+    // Training retains the original phase protocol and IDs after bind.
+    CalendarPhase copy_for_training() const {
+        CalendarPhase result;
+        result.invocation = invocation;
+        result.phase_exit_sync = phase_exit_sync;
+        result.task_ids = task_ids;
+        result.allow_cross_group_handoffs = allow_cross_group_handoffs;
+        result.tasks = tasks;
+        result.set_fanins(fanin_data_);
+        return result;
+    }
+
+private:
+    std::vector<int32_t> fanin_data_;
 };
 
 namespace calendar_phase_detail {
-
-inline void bind_fanins(CalendarPhase &phase) {
-    for (size_t id = 0; id < phase.tasks.size(); ++id) {
-        const auto &row = phase.fanins[id];
-        phase.tasks[id].fanin_count = static_cast<int32_t>(row.size());
-        phase.tasks[id].fanin_ids = row.empty() ? nullptr : row.data();
-    }
-}
 
 inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInput &graph) {
     if (outer.size() > INT32_MAX || graph.invocation_count > outer.size() ||
@@ -92,7 +125,6 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
     phase.phase_exit_sync = true;
     phase.task_ids.reserve(count);
     phase.tasks.reserve(count);
-    phase.fanins.reserve(count);
     for (size_t id = 0; id < count; ++id) {
         const int32_t begin = body.fanin_offsets[id];
         const int32_t end = body.fanin_offsets[id + 1];
@@ -127,18 +159,26 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
         phase.task_ids.push_back(static_cast<uint32_t>(id));
+        task.fanin_count = end - begin;
+        task.fanin_ids = begin == end ? nullptr : body.fanin_indices.data() + begin;
         phase.tasks.push_back(task);
-        phase.fanins.emplace_back(body.fanin_indices.begin() + begin, body.fanin_indices.begin() + end);
     }
-    bind_fanins(phase);
     if (std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
             return task.active_mask != 0;
         })) {
         std::vector<std::vector<int32_t>> folded_fanins;
         std::vector<int64_t> folded;
         if (!percounter_fold_dependency_tasks(phase.tasks, folded_fanins, folded)) return false;
-        if (!folded.empty()) phase.fanins.swap(folded_fanins);
+        if (!folded.empty()) {
+            std::vector<int32_t> fanins;
+            fanins.reserve(body.fanin_indices.size());
+            for (const auto &row : folded_fanins)
+                fanins.insert(fanins.end(), row.begin(), row.end());
+            phase.set_fanins(std::move(fanins));
+            return true;
+        }
     }
+    phase.set_fanins(body.fanin_indices);
     return true;
 }
 
@@ -151,20 +191,25 @@ inline void append_ordinary_phase(
     phase.phase_exit_sync = phase_exit_sync;
     phase.task_ids = std::move(ids);
     phase.tasks.reserve(phase.task_ids.size());
-    phase.fanins.reserve(phase.task_ids.size());
+    size_t edge_limit = 0;
+    for (uint32_t id : phase.task_ids)
+        edge_limit += static_cast<size_t>(outer[id].fanin_count);
+    std::vector<int32_t> fanins;
+    fanins.reserve(edge_limit);
     for (uint32_t id : phase.task_ids) {
         const auto &task = outer[id];
-        auto &row = phase.fanins.emplace_back();
+        const size_t begin = fanins.size();
         for (int32_t e = 0; e < task.fanin_count; ++e) {
             const int32_t local = local_ids[task.fanin_ids[e]];
-            if (local >= 0) row.push_back(local);
+            if (local >= 0) fanins.push_back(local);
         }
         local_ids[id] = static_cast<int32_t>(phase.tasks.size());
         phase.tasks.push_back(task);
+        phase.tasks.back().fanin_count = static_cast<int32_t>(fanins.size() - begin);
     }
     for (uint32_t id : phase.task_ids)
         local_ids[id] = -1;
-    bind_fanins(phase);
+    phase.set_fanins(std::move(fanins));
 }
 
 }  // namespace calendar_phase_detail
