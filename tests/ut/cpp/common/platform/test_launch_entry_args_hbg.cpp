@@ -365,6 +365,104 @@ TEST_F(LaunchEntryArgs, OwnedImageSnapshotSurvivesDetachMoveAndClear) {
     EXPECT_TRUE(retained.expired());
 }
 
+TEST_F(LaunchEntryArgs, PinnedPrerequisiteRegionsPublishDirectlyRetireAndAbandonSafely) {
+    int alloc_calls = 0;
+    int free_calls = 0;
+    std::vector<void *> live_ptrs;
+    auto alloc_pinned = [&](void **out, size_t bytes) -> int {
+        ++alloc_calls;
+        void *p = std::malloc(bytes);
+        if (!p) return PTO_RUNTIME_ERR_INTERNAL;
+        live_ptrs.push_back(p);
+        *out = p;
+        return 0;
+    };
+    auto free_pinned = [&](void *ptr) -> int {
+        ++free_calls;
+        auto it = std::find(live_ptrs.begin(), live_ptrs.end(), ptr);
+        if (it != live_ptrs.end()) live_ptrs.erase(it);
+        std::free(ptr);
+        return 0;
+    };
+
+    std::shared_ptr<AlignedImageStorage> cache;
+    std::vector<std::shared_ptr<AlignedImageStorage>> retired;
+    void *host = nullptr;
+    ASSERT_EQ(
+        PreparedRunResources::acquire_pinned_image(cache, retired, 256, 128, alloc_pinned, free_pinned, &host), 0
+    );
+    ASSERT_EQ(alloc_calls, 1);
+    ASSERT_TRUE(cache->is_pinned());
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(host) % 128U, 0U);
+    auto *bytes = static_cast<unsigned char *>(host);
+    std::memset(bytes, 0x3c, 256);
+
+    // Same-size acquire when use_count == 1 reuses the pinned block with zero alloc/free.
+    void *reused_host = nullptr;
+    ASSERT_EQ(
+        PreparedRunResources::acquire_pinned_image(cache, retired, 256, 128, alloc_pinned, free_pinned, &reused_host), 0
+    );
+    EXPECT_EQ(reused_host, host);
+    EXPECT_EQ(alloc_calls, 1);
+    EXPECT_EQ(free_calls, 0);
+
+    // Prepare with borrowed pinned storage: non_pinned_size() is 0 and publish() reads directly.
+    std::array<unsigned char, 128> target{};
+    const HostMetadataRegion regions[] = {{target.data(), bytes + 64, 128}};
+    RuntimeLaunchMetadata metadata;
+    {
+        const std::shared_ptr<const AlignedImageStorage> owners[] = {cache};
+        ASSERT_EQ(metadata.prepare(regions, 1, true, nullptr, {}, owners, 1), 0);
+    }
+    EXPECT_EQ(metadata.non_pinned_size(), 0U);
+    EXPECT_EQ(cache.use_count(), 2);
+
+    // Acquiring while in-flight/prepared detaches to a new pinned generation and retires the old one.
+    void *next_host = nullptr;
+    ASSERT_EQ(
+        PreparedRunResources::acquire_pinned_image(cache, retired, 256, 128, alloc_pinned, free_pinned, &next_host), 0
+    );
+    EXPECT_NE(next_host, host);
+    EXPECT_EQ(alloc_calls, 2);
+    EXPECT_EQ(free_calls, 0);
+    ASSERT_EQ(retired.size(), 1U);
+    std::memset(next_host, 0xee, 256);
+
+    // Direct pinned publish needs zero staging buffer (pinned == nullptr, capacity == 0)
+    // and passes the original pinned address directly to the DMA copy callback.
+    std::vector<std::shared_ptr<const AlignedImageStorage>> published_owners;
+    const void *observed_src = nullptr;
+    auto copy = [&](void *dst, const void *src, size_t len) {
+        observed_src = src;
+        std::memcpy(dst, src, len);
+        return 0;
+    };
+    ASSERT_EQ(metadata.publish(nullptr, 0, copy, &published_owners), 0);
+    EXPECT_EQ(observed_src, static_cast<const void *>(bytes + 64));
+    ASSERT_EQ(published_owners.size(), 1U);
+    EXPECT_EQ(retired[0].use_count(), 2);
+    for (unsigned char v : target)
+        EXPECT_EQ(v, 0x3c);
+
+    // After proven completion releases published_owners, retired generation can be freed on valid context.
+    published_owners.clear();
+    EXPECT_EQ(retired[0].use_count(), 1);
+    ASSERT_EQ(retired[0]->release_pinned(free_pinned), 0);
+    retired.clear();
+    EXPECT_EQ(free_calls, 1);
+
+    // Abandonment disarms pinned storage without calling free_pinned (proven-completion guard).
+    void *abandoned_raw = cache->pinned_storage;
+    cache->abandon_pinned();
+    EXPECT_FALSE(cache->is_pinned());
+    EXPECT_EQ(free_calls, 1);
+    cache.reset();
+    EXPECT_EQ(free_calls, 1);
+    // Clean up test's malloc backing so ASan/LSan stays clean.
+    free_pinned(abandoned_raw);
+    EXPECT_TRUE(live_ptrs.empty());
+}
+
 TEST_F(LaunchEntryArgs, InvalidImageOwnerPreservesThePreviousSnapshot) {
     auto owner = std::make_shared<RuntimeImageStorage>();
     void *source = nullptr;
@@ -507,6 +605,49 @@ TEST_F(LaunchEntryArgs, FinalPacketRetainsTheCompactedImageWithoutRelocation) {
             EXPECT_TRUE(retained.expired());
         }
     }
+}
+
+TEST_F(LaunchEntryArgs, BorrowedPrerequisiteRegionsPublishAndDetachWithoutCopying) {
+    auto owner = std::make_shared<AlignedImageStorage>();
+    void *host = nullptr;
+    ASSERT_EQ(PreparedRunResources::acquire_image(owner, 256, 128, &host), 0);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(host) % 128U, 0U);
+    auto *bytes = static_cast<unsigned char *>(host);
+    std::memset(bytes, 0x5a, 256);
+
+    uint64_t external = 0x1122334455667788ULL;
+    std::array<unsigned char, 128> target_a{};
+    uint64_t target_b = 0;
+    const HostMetadataRegion regions[] = {
+        {target_a.data(), bytes + 64, 128},
+        {&target_b, &external, sizeof(external)},
+    };
+    RuntimeLaunchMetadata metadata;
+    {
+        const std::shared_ptr<const AlignedImageStorage> owners[] = {owner};
+        ASSERT_EQ(metadata.prepare(regions, 2, true, nullptr, {}, owners, 1), 0);
+    }
+    EXPECT_EQ(owner.use_count(), 2);
+
+    // Mutating external source does not affect the copied external region.
+    external = 0xdeadbeefULL;
+    // Acquiring on the same cache detaches because metadata retains the previous generation.
+    std::weak_ptr<const AlignedImageStorage> retained = owner;
+    void *next_host = nullptr;
+    ASSERT_EQ(PreparedRunResources::acquire_image(owner, 256, 128, &next_host), 0);
+    EXPECT_NE(next_host, host);
+    std::memset(next_host, 0xcc, 256);
+
+    std::vector<std::byte> pinned(metadata.size());
+    auto copy = [](void *dst, const void *src, size_t len) {
+        std::memcpy(dst, src, len);
+        return 0;
+    };
+    ASSERT_EQ(metadata.publish(pinned.data(), pinned.size(), copy), 0);
+    for (unsigned char v : target_a)
+        EXPECT_EQ(v, 0x5a);
+    EXPECT_EQ(target_b, 0x1122334455667788ULL);
+    EXPECT_TRUE(retained.expired());
 }
 
 TEST_F(LaunchEntryArgs, PacketLayoutRejectsOverflowWithoutReplacingThePreviousLayout) {

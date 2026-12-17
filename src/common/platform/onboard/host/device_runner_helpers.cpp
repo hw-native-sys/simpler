@@ -82,11 +82,17 @@ int query_stream_pair_error(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
     return query_stream_error(aicore_stream, "AICore");
 }
 
-int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink) {
+int publish_for_launch(
+    KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink, bool allow_resident_skip
+) {
     if (kernel_args.runtime_args_published()) return 0;
-    const int rc = kernel_args.publish_runtime_args(aicpu_stream, sink);
+    const int rc = kernel_args.publish_runtime_args(aicpu_stream, sink, allow_resident_skip);
     if (rc != 0) LOG_ERROR("publish_for_launch: launch metadata publication failed: %d", rc);
     return rc;
+}
+
+int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink) {
+    return publish_for_launch(kernel_args, aicpu_stream, sink, true);
 }
 
 static int release_upload_source(void *&source) {
@@ -154,7 +160,8 @@ int KernelArgsHelper::prepare_runtime_args(
     release_run_view();
     allocator_ = &allocator;
 
-    const int reserve_rc = reserve_slot_runtime_args(host_runtime, allocator, slot, slot.staged_launch_metadata.size());
+    const int reserve_rc =
+        reserve_slot_runtime_args(host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size());
     if (reserve_rc != 0) return reserve_rc;
     const size_t publish_bytes = runtime_device_copy_size(host_runtime);
     runtime_image_.prepare(host_runtime, publish_bytes);
@@ -294,7 +301,7 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     return 0;
 }
 
-int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink) {
+int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink, bool allow_resident_skip) {
     if (runtime_args_state_ != RuntimeArgsState::Prepared || stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot_ == nullptr || slot_->shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (plan_.supported && !entry_args_prepared_) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -380,7 +387,10 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     }
     runtime_args_state_ = RuntimeArgsState::Empty;
     int rc = 0;
+    auto sched_storage = launch_metadata_.device_scheduler_storage();
+    published_scheduler_storage_ = sched_storage;
     if (const auto *source = std::exchange(snapshot_source_, nullptr)) {
+        if (sched_storage) sched_storage->clear_resident();
         rc = launch_metadata_.visit_snapshot_regions([&](void *target, const void *, size_t length, size_t offset) {
             sink.mark_submitted();
             return rtMemcpyAsync(target, length, source + offset, length, RT_MEMCPY_DEVICE_TO_DEVICE, stream);
@@ -392,7 +402,8 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
             [stream, &sink](void *target, const void *metadata, size_t length) {
                 sink.mark_submitted();
                 return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
-            }
+            },
+            &published_pinned_owners_, stream, allow_resident_skip
         );
     }
     runtime_image_.clear();

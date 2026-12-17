@@ -398,14 +398,16 @@ private:
     bool aicpu_topology_query_pending_{false};
     rtStream_t aicpu_topology_query_stream_{nullptr};
     void clear_aicpu_topology_cache();
-    // Device-side occupancy and the merged Host topology are immutable during
-    // one DeviceRunner attach/reset lifetime. Cache successful probes only;
-    // allowed CPU selection still runs per call because the requested active
-    // count may change. Recovery, reset, and finalize clear both values.
+    // Device-side occupancy, merged Host topology, and the derived AICPU launch
+    // plan are immutable during one DeviceRunner attach/reset lifetime. Cache
+    // successful probes and plan selection only; recovery, reset, and finalize
+    // clear all three values.
     bool aicpu_device_occupancy_cached_{false};
     simpler::a5::AicpuDeviceOccupancy aicpu_device_occupancy_{};
     bool aicpu_topology_cached_{false};
     simpler::a5::AicpuTopology aicpu_topology_{};
+    bool aicpu_launch_plan_cached_{false};
+    simpler::a5::AicpuLaunchPlan aicpu_launch_plan_{};
 
     int init_pmu(int num_cores, int num_threads, int device_id, KernelArgsHelper &kernel_args);
     int init_scope_stats(int num_threads, int device_id, KernelArgsHelper &kernel_args);

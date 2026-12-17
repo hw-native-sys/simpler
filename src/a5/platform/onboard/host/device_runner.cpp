@@ -343,6 +343,8 @@ void DeviceRunner::clear_aicpu_topology_cache() {
     aicpu_device_occupancy_ = {};
     aicpu_topology_cached_ = false;
     aicpu_topology_ = {};
+    aicpu_launch_plan_cached_ = false;
+    aicpu_launch_plan_ = {};
 }
 
 void DeviceRunner::configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) {
@@ -495,27 +497,35 @@ int DeviceRunner::prepare_execution(
     // Convention: indices 0..active-2 are scheduler slots and the last slot
     // is the orchestrator. The reachable pool must fit both roles.
     {
-        simpler::a5::AicpuTopology topology;
         runtime.set_aicpu_allowed_cpu_count(0);
-        const rtStream_t control_stream =
-            execution_mode_latch().is_kernel() ?
-                static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu)) :
-                stream_aicpu_;
-        if (query_aicpu_topology(topology, control_stream) != 0) {
-            LOG_ERROR("AICPU topology probe failed; affinity gate will not launch");
-            return PTO_RUNTIME_ERR_INTERNAL;
+        if (!aicpu_topology_cached_) {
+            simpler::a5::AicpuTopology probed;
+            const rtStream_t control_stream =
+                execution_mode_latch().is_kernel() ?
+                    static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu)) :
+                    stream_aicpu_;
+            if (query_aicpu_topology(probed, control_stream) != 0) {
+                LOG_ERROR("AICPU topology probe failed; affinity gate will not launch");
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
         }
-        simpler::a5::AicpuLaunchPlan launch_plan;
-        std::string plan_error;
-        if (!simpler::a5::build_aicpu_launch_plan(topology, launch_plan, plan_error)) {
-            LOG_ERROR(
-                "cannot build AICPU launch plan: soc=%s scenario=%s occupy=0x%llx reason=%s",
-                topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
-                simpler::a5::aicpu_scenario_name(topology.scenario_type),
-                static_cast<unsigned long long>(topology.device_occupancy.occupy), plan_error.c_str()
-            );
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const auto &topology = aicpu_topology_;
+        if (!aicpu_launch_plan_cached_) {
+            simpler::a5::AicpuLaunchPlan built;
+            std::string plan_error;
+            if (!simpler::a5::build_aicpu_launch_plan(topology, built, plan_error)) {
+                LOG_ERROR(
+                    "cannot build AICPU launch plan: soc=%s scenario=%s occupy=0x%llx reason=%s",
+                    topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
+                    simpler::a5::aicpu_scenario_name(topology.scenario_type),
+                    static_cast<unsigned long long>(topology.device_occupancy.occupy), plan_error.c_str()
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            aicpu_launch_plan_ = std::move(built);
+            aicpu_launch_plan_cached_ = true;
         }
+        const auto &launch_plan = aicpu_launch_plan_;
         const auto &allowed = launch_plan.allowed_cpus;
         const int active_aicpu_num = launch_plan.effective_active_count;
         execution->launch_aicpu_num = active_aicpu_num;
@@ -531,41 +541,47 @@ int DeviceRunner::prepare_execution(
                 allowed_cpus[i] = allowed[i];
             runtime.set_aicpu_allowed_cpu_count(static_cast<int32_t>(allowed.size()));
             runtime.set_aicpu_launch_count(launch_plan.launch_count);
-            std::string dump;
-            for (size_t i = 0; i < allowed.size(); ++i) {
-                if (i) dump += ", ";
-                dump += std::to_string(allowed[i]);
-                if (i + 1 == allowed.size()) dump += "(orch)";
+            const bool info_enabled = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
+            if (launch_plan.warn_cpu_topology_unavailable || launch_plan.warn_stable_reachable_below_default ||
+                info_enabled) {
+                std::string dump;
+                for (size_t i = 0; i < allowed.size(); ++i) {
+                    if (i) dump += ", ";
+                    dump += std::to_string(allowed[i]);
+                    if (i + 1 == allowed.size()) dump += "(orch)";
+                }
+                if (launch_plan.warn_cpu_topology_unavailable) {
+                    LOG_WARN(
+                        "AICPU CPU_TOPO unavailable; using %s: soc=%s occupy=0x%llx "
+                        "stable_reachable=%d effective=%d affinity=[%s]%s",
+                        simpler::a5::aicpu_topology_source_name(topology.source),
+                        topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
+                        static_cast<unsigned long long>(topology.device_occupancy.occupy),
+                        launch_plan.stable_reachable_count, active_aicpu_num, dump.c_str(),
+                        topology.source == simpler::a5::AicpuTopologySource::kOccupyFallback ?
+                            "; physical/SMT/cluster/die placement is unknown" :
+                            ""
+                    );
+                }
+                if (launch_plan.warn_stable_reachable_below_default) {
+                    LOG_WARN(
+                        "AICPU stable reachable CPUs below active capacity: soc=%s scenario=%s occupy=0x%llx "
+                        "stable_reachable=%d capacity=%d effective=%d affinity=[%s]",
+                        topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
+                        simpler::a5::aicpu_scenario_name(topology.scenario_type),
+                        static_cast<unsigned long long>(topology.device_occupancy.occupy),
+                        launch_plan.stable_reachable_count, PLATFORM_DEFAULT_AICPU_THREAD_NUM, active_aicpu_num,
+                        dump.c_str()
+                    );
+                }
+                if (info_enabled) {
+                    LOG_INFO(
+                        "AICPU ALLOWED_CPUS = [%s] (scenario=%s active=%d launch=%d user_cpus=%zu)", dump.c_str(),
+                        simpler::a5::aicpu_scenario_name(topology.scenario_type), active_aicpu_num,
+                        launch_plan.launch_count, topology.os_schedulable_cpus.size()
+                    );
+                }
             }
-            if (launch_plan.warn_cpu_topology_unavailable) {
-                LOG_WARN(
-                    "AICPU CPU_TOPO unavailable; using %s: soc=%s occupy=0x%llx "
-                    "stable_reachable=%d effective=%d affinity=[%s]%s",
-                    simpler::a5::aicpu_topology_source_name(topology.source),
-                    topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
-                    static_cast<unsigned long long>(topology.device_occupancy.occupy),
-                    launch_plan.stable_reachable_count, active_aicpu_num, dump.c_str(),
-                    topology.source == simpler::a5::AicpuTopologySource::kOccupyFallback ?
-                        "; physical/SMT/cluster/die placement is unknown" :
-                        ""
-                );
-            }
-            if (launch_plan.warn_stable_reachable_below_default) {
-                LOG_WARN(
-                    "AICPU stable reachable CPUs below active capacity: soc=%s scenario=%s occupy=0x%llx "
-                    "stable_reachable=%d capacity=%d effective=%d affinity=[%s]",
-                    topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
-                    simpler::a5::aicpu_scenario_name(topology.scenario_type),
-                    static_cast<unsigned long long>(topology.device_occupancy.occupy),
-                    launch_plan.stable_reachable_count, PLATFORM_DEFAULT_AICPU_THREAD_NUM, active_aicpu_num,
-                    dump.c_str()
-                );
-            }
-            LOG_INFO(
-                "AICPU ALLOWED_CPUS = [%s] (scenario=%s active=%d launch=%d user_cpus=%zu)", dump.c_str(),
-                simpler::a5::aicpu_scenario_name(topology.scenario_type), active_aicpu_num, launch_plan.launch_count,
-                topology.os_schedulable_cpus.size()
-            );
         }
     }
 
@@ -612,8 +628,10 @@ int DeviceRunner::prepare_execution(
             }
             if (rc == 0 && prepublish_sink.submitted()) {
                 rc = aclrtSynchronizeStreamWithTimeout(stream_aicpu_, timeout_config_.stream_sync_timeout_ms);
+                if (rc == 0) execution->kernel_args.mark_resident_synced(stream_aicpu_);
             }
             if (rc != 0) {
+                execution->kernel_args.clear_resident();
                 if (prepublish_sink.submitted()) {
                     // An H2D copy was submitted without a stream-drain proof; enter
                     // partial-launch device recovery so admission stops and rollback

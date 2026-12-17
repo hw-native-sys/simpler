@@ -173,6 +173,8 @@ struct KernelArgsHelper {
         runtime_launch_image_(std::move(other.runtime_launch_image_)),
         execution_image_package_(std::move(other.execution_image_package_)),
         execution_image_owner_(std::move(other.execution_image_owner_)),
+        published_pinned_owners_(std::move(other.published_pinned_owners_)),
+        published_scheduler_storage_(std::move(other.published_scheduler_storage_)),
         launch_payload_(nullptr),
         launch_payload_bytes_(std::exchange(other.launch_payload_bytes_, 0)) {
         launch_payload_ = std::exchange(other.launch_payload_, nullptr);
@@ -201,7 +203,13 @@ struct KernelArgsHelper {
      * in-flight uses. The sink records each attempt before the RTS call.
      * An error leaves the run unpublished and forbids retry or kernel submission.
      */
-    int publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink);
+    int publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink, bool allow_resident_skip = true);
+    void mark_resident_synced(rtStream_t stream) {
+        if (auto s = published_scheduler_storage_.lock()) s->mark_resident_synced(stream);
+    }
+    void clear_resident() {
+        if (auto s = published_scheduler_storage_.lock()) s->clear_resident();
+    }
 
     // A non-null destination alone may still contain a previous run's bytes.
     // This verdict covers the Runtime descriptor and staged launch metadata,
@@ -266,6 +274,8 @@ struct KernelArgsHelper {
         snapshot_source_ = nullptr;
         std::vector<std::byte>().swap(execution_image_package_);
         execution_image_owner_.reset();
+        published_pinned_owners_.clear();
+        published_scheduler_storage_.reset();
         runtime_args_state_ = RuntimeArgsState::Empty;
         args.runtime_args = nullptr;
         args.runtime_descriptor_bytes = 0;
@@ -327,6 +337,8 @@ private:
     // The retained submission slot is also used by models after that run ends.
     std::vector<std::byte> execution_image_package_;
     std::shared_ptr<const RuntimeImageStorage> execution_image_owner_;
+    std::vector<std::shared_ptr<const AlignedImageStorage>> published_pinned_owners_;
+    std::weak_ptr<RetainedSchedulerStorage> published_scheduler_storage_;
 
     void *launch_payload_{nullptr};
     size_t launch_payload_bytes_{0};
@@ -343,6 +355,9 @@ private:
  * An already-published run is an idempotent no-op.
  */
 int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink);
+int publish_for_launch(
+    KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink, bool allow_resident_skip
+);
 
 /**
  * Reserve shared worker state and initialize its reports once.

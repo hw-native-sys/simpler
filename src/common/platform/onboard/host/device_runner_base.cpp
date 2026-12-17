@@ -1514,7 +1514,20 @@ int DeviceRunnerBase::stage_launch_metadata(
             }
         }
     }
-    return slot.staged_launch_metadata.prepare(regions, count, true, owner, std::move(image_owner));
+    std::array<std::shared_ptr<const AlignedImageStorage>, 2> prerequisite_owners{};
+    size_t prerequisite_owner_count = 0;
+    std::shared_ptr<RetainedSchedulerStorage> device_scheduler_storage;
+    if (regions != nullptr && pipeline_slot < scheduler_state_storage_.size()) {
+        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        const auto &sched = scheduler_state_storage_[pipeline_slot];
+        if (sched.execution.host) prerequisite_owners[prerequisite_owner_count++] = sched.execution.host;
+        if (sched.profiling.host) prerequisite_owners[prerequisite_owner_count++] = sched.profiling.host;
+        device_scheduler_storage = sched.execution.device;
+    }
+    return slot.staged_launch_metadata.prepare(
+        regions, count, true, owner, std::move(image_owner), prerequisite_owners.data(), prerequisite_owner_count,
+        std::move(device_scheduler_storage)
+    );
 }
 
 void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
@@ -1607,7 +1620,28 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     auto &slot = scheduler_state_storage_[pipeline_slot];
     auto &bind = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
     void *host = nullptr;
-    if (device_out == nullptr || host_out == nullptr || bind.host.acquire(bytes, alignment, &host) != 0) return -1;
+    if (device_out == nullptr || host_out == nullptr) return -1;
+    int host_rc = -1;
+    if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel()) {
+        host_rc = PreparedRunResources::acquire_pinned_image(
+            bind.host, retired_pinned_host_storage_, bytes, alignment,
+            [](void **ptr, size_t raw_bytes) {
+                return static_cast<int>(rtMallocHost(ptr, raw_bytes, 0));
+            },
+            [](void *ptr) {
+                return static_cast<int>(rtFreeHost(ptr));
+            },
+            &host
+        );
+    }
+    if (host_rc != 0) {
+        if (bind.host && bind.host->is_pinned()) {
+            retired_pinned_host_storage_.push_back(bind.host);
+            bind.host.reset();
+        }
+        host_rc = PreparedRunResources::acquire_image(bind.host, bytes, alignment, &host);
+    }
+    if (host_rc != 0) return -1;
     std::shared_ptr<RetainedSchedulerStorage> reported_storage;
     const bool private_generation = own_sample || kind == SchedulerStorageKind::Profiling;
     auto &storage = private_generation ? reported_storage : shared_scheduler_state_;
@@ -1682,11 +1716,45 @@ void DeviceRunnerBase::drain_calendar_feedback() {
 }
 
 int DeviceRunnerBase::release_scheduler_state_storage() {
-    if (!shared_scheduler_state_) return 0;
-    if (shared_scheduler_state_.use_count() != 1) return PTO_RUNTIME_ERR_INVALID_STATE;
-    return shared_scheduler_state_->release([this](void *ptr) {
-        return mem_alloc_.free(ptr);
-    });
+    int first_error = 0;
+    {
+        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        for (auto &bind : scheduler_state_storage_) {
+            bind.execution.device.reset();
+            bind.profiling.device.reset();
+            if (bind.execution.host && bind.execution.host->is_pinned() && bind.execution.host.use_count() == 1) {
+                const int rc = bind.execution.host->release_pinned([](void *ptr) {
+                    return static_cast<int>(rtFreeHost(ptr));
+                });
+                if (rc != 0 && first_error == 0) first_error = rc;
+                if (rc == 0) bind.execution.host.reset();
+            }
+        }
+        for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
+            if (it->use_count() > 1) {
+                ++it;
+                continue;
+            }
+            const int rc = (*it)->release_pinned([](void *ptr) {
+                return static_cast<int>(rtFreeHost(ptr));
+            });
+            if (rc != 0) {
+                if (first_error == 0) first_error = rc;
+                ++it;
+            } else {
+                it = retired_pinned_host_storage_.erase(it);
+            }
+        }
+    }
+    if (shared_scheduler_state_) {
+        if (shared_scheduler_state_.use_count() != 1)
+            return first_error != 0 ? first_error : PTO_RUNTIME_ERR_INVALID_STATE;
+        const int rc = shared_scheduler_state_->release([this](void *ptr) {
+            return mem_alloc_.free(ptr);
+        });
+        if (rc != 0 && first_error == 0) first_error = rc;
+    }
+    return first_error;
 }
 
 void DeviceRunnerBase::abandon_scheduler_state_storage() {
@@ -1694,6 +1762,12 @@ void DeviceRunnerBase::abandon_scheduler_state_storage() {
     for (auto &entry : retired_prepared_schedulers_)
         entry->abandon();
     retired_prepared_schedulers_.clear();
+    for (auto &bind : scheduler_state_storage_) {
+        if (bind.execution.host) bind.execution.host->abandon_pinned();
+    }
+    for (auto &entry : retired_pinned_host_storage_)
+        entry->abandon_pinned();
+    retired_pinned_host_storage_.clear();
 }
 
 int DeviceRunnerBase::acquire_sm_mirror(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out) {
@@ -1709,25 +1783,28 @@ int DeviceRunnerBase::acquire_run_image_staging(
     if (addr_out == nullptr) return -1;
     *addr_out = nullptr;
     if (pipeline_slot >= run_image_stagings_.size() || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
-    if (image_reference_count != 0 && alignment <= HBG_IMAGE_ALIGNMENT) {
-        if (pipeline_slot >= submission_storage_.size()) return -1;
+    if (bytes != 0 && pipeline_slot < submission_storage_.size()) {
         const size_t graph_bytes = submission_storage_[pipeline_slot]->args.graph_section_bytes;
         RuntimeImagePacketLayout layout{};
-        if (!RuntimeImagePacketLayout::make(
+        if (RuntimeImagePacketLayout::make(
                 RUNTIME_LAUNCH_DESCRIPTOR_BYTES, graph_bytes, bytes, image_reference_count, layout
-            ))
-            return -1;
-        void *base = nullptr;
-        if (PreparedRunResources::acquire_image(
-                run_image_stagings_[pipeline_slot], layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &base
-            ) != 0)
-            return -1;
-        auto &owner = *run_image_stagings_[pipeline_slot];
-        owner.packet_base = static_cast<std::byte *>(base);
-        owner.packet_layout = layout;
-        owner.image_bytes = bytes;
-        *addr_out = owner.packet_base + layout.data_offset;
-        return 0;
+            )) {
+            const size_t packet_align = std::max<size_t>(HBG_IMAGE_ALIGNMENT, alignment);
+            const size_t data_pad = (alignment - (layout.data_offset % alignment)) % alignment;
+            if (data_pad <= SIZE_MAX - layout.packet_bytes) {
+                void *base = nullptr;
+                if (PreparedRunResources::acquire_image(
+                        run_image_stagings_[pipeline_slot], layout.packet_bytes + data_pad, packet_align, &base
+                    ) != 0)
+                    return -1;
+                auto &owner = *run_image_stagings_[pipeline_slot];
+                owner.packet_base = static_cast<std::byte *>(base) + data_pad;
+                owner.packet_layout = layout;
+                owner.image_bytes = bytes;
+                *addr_out = owner.packet_base + layout.data_offset;
+                return 0;
+            }
+        }
     }
     return PreparedRunResources::acquire_image(run_image_stagings_[pipeline_slot], bytes, alignment, addr_out) == 0 ?
                0 :
@@ -3636,8 +3713,21 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     // A failed bind may still hold its selected generation before publication.
-    for (auto &bind : scheduler_state_storage_)
+    for (auto &bind : scheduler_state_storage_) {
+        if (bind.execution.host && bind.execution.host->is_pinned()) {
+            if (abandon_device_resources) {
+                bind.execution.host->abandon_pinned();
+            } else {
+                retired_pinned_host_storage_.push_back(std::move(bind.execution.host));
+            }
+        }
         bind = {};
+    }
+    if (abandon_device_resources) {
+        for (auto &entry : retired_pinned_host_storage_)
+            entry->abandon_pinned();
+        retired_pinned_host_storage_.clear();
+    }
     if (abandon_device_resources) {
         for (auto &bank : retired_prepared_regions_)
             bank.abandon_after_device_failure();
@@ -3962,6 +4052,8 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         capture(storage_rc);
         kernel_cleanup_failed = kernel_cleanup_failed || (execution_mode_latch().is_kernel() && storage_rc != 0);
     }
+    // Reclaim any retired pinned host staging whose last owner lived in unpublished slot metadata.
+    if (!abandon_device_resources) capture(reclaim_prepared_storage());
     // Keep failed device frees reachable for retry; allocator-wide teardown
     // must not bypass these owners.
     if (rc != 0 && !abandon_device_resources) return rc;
@@ -4637,7 +4729,10 @@ int DeviceRunnerBase::queue_run_entry(
     PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
+        int rc = publish_for_launch(
+            prepared.kernel_args, prepared.streams.aicpu, sink,
+            /*allow_resident_skip=*/prepared.caller_stream == nullptr
+        );
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
         }
@@ -5060,6 +5155,21 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
             ++it;
         } else {
             it = retired_prepared_schedulers_.erase(it);
+        }
+    }
+    for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
+        if (it->use_count() > 1) {
+            ++it;
+            continue;
+        }
+        const int rc = (*it)->release_pinned([](void *ptr) {
+            return static_cast<int>(rtFreeHost(ptr));
+        });
+        if (rc != 0) {
+            if (first_error == 0) first_error = rc;
+            ++it;
+        } else {
+            it = retired_pinned_host_storage_.erase(it);
         }
     }
     for (auto it = retired_prepared_regions_.begin(); it != retired_prepared_regions_.end();) {

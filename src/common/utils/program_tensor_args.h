@@ -75,18 +75,62 @@ inline int validate_program_tensor_transfers(
     const auto writes = [signature, sig_count](int index) {
         return signature == nullptr || index >= sig_count || signature[index] != ArgDirection::IN;
     };
-    for (int i = 0; i < args->tensor_count(); ++i) {
+    struct H2dSpan {
+        uint64_t start;
+        uint64_t end;
+        int index;
+        bool is_writer;
+    };
+    H2dSpan stack_spans[256];
+    std::vector<H2dSpan> heap_spans;
+    H2dSpan *spans = stack_spans;
+    size_t span_count = 0;
+    const int n_tensors = args->tensor_count();
+    if (n_tensors > 256) {
+        heap_spans.resize(static_cast<size_t>(n_tensors));
+        spans = heap_spans.data();
+    }
+    for (int i = 0; i < n_tensors; ++i) {
         const auto &a = args->tensor(i);
-        if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0 || a.nbytes() == 0) continue;
-        for (int j = 0; j < i; ++j) {
-            const auto &b = args->tensor(j);
-            if (b.transfer != TensorTransfer::H2D || b.buffer.addr == 0 || b.nbytes() == 0) continue;
-            if ((writes(i) || writes(j)) && a.buffer.addr < b.buffer.addr + b.nbytes() &&
-                b.buffer.addr < a.buffer.addr + a.nbytes()) {
+        if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0) continue;
+        const uint64_t bytes = a.nbytes();
+        if (bytes == 0) continue;
+        spans[span_count++] = {a.buffer.addr, a.buffer.addr + bytes, i, writes(i)};
+    }
+    if (span_count > 1) {
+        std::sort(spans, spans + span_count, [](const H2dSpan &lhs, const H2dSpan &rhs) {
+            if (lhs.start != rhs.start) return lhs.start < rhs.start;
+            return lhs.index < rhs.index;
+        });
+        uint64_t max_end_any = spans[0].end;
+        int max_any_idx = spans[0].index;
+        uint64_t max_end_writer = spans[0].is_writer ? spans[0].end : 0;
+        int max_writer_idx = spans[0].is_writer ? spans[0].index : -1;
+        for (size_t k = 1; k < span_count; ++k) {
+            const H2dSpan &cur = spans[k];
+            if (cur.is_writer && cur.start < max_end_any) {
+                const int lo = std::min(max_any_idx, cur.index);
+                const int hi = std::max(max_any_idx, cur.index);
                 LOG_ERROR(
-                    "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage", j, i
+                    "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage", lo, hi
                 );
                 return PTO_RUNTIME_ERR_UNSUPPORTED;
+            }
+            if (!cur.is_writer && max_writer_idx >= 0 && cur.start < max_end_writer) {
+                const int lo = std::min(max_writer_idx, cur.index);
+                const int hi = std::max(max_writer_idx, cur.index);
+                LOG_ERROR(
+                    "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage", lo, hi
+                );
+                return PTO_RUNTIME_ERR_UNSUPPORTED;
+            }
+            if (cur.end > max_end_any) {
+                max_end_any = cur.end;
+                max_any_idx = cur.index;
+            }
+            if (cur.is_writer && cur.end > max_end_writer) {
+                max_end_writer = cur.end;
+                max_writer_idx = cur.index;
             }
         }
     }

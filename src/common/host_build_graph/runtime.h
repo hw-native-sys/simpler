@@ -378,6 +378,9 @@ private:
             HostPhaseKind phase;
             std::string attributes;
             std::vector<uint8_t> storage;
+            uint64_t resident_content_id{0};
+            uint64_t resident_base_id{0};
+            std::vector<std::pair<size_t, size_t>> dirty_ranges;
         };
         struct RunImagePublication {
             void *device_target;
@@ -429,10 +432,12 @@ public:
     }
     void add_pending_metadata(
         void *target, const void *source, size_t bytes, HostPhaseKind phase, std::string attributes,
-        std::vector<uint8_t> storage = {}
+        std::vector<uint8_t> storage = {}, uint64_t resident_content_id = 0, uint64_t resident_base_id = 0,
+        std::vector<std::pair<size_t, size_t>> dirty_ranges = {}
     ) {
         host_.pending_publication_.prerequisites.push_back(
-            {target, source, bytes, phase, std::move(attributes), std::move(storage)}
+            {target, source, bytes, phase, std::move(attributes), std::move(storage), resident_content_id,
+             resident_base_id, std::move(dirty_ranges)}
         );
     }
     void retain_pending_resource(std::shared_ptr<const void> resource) {

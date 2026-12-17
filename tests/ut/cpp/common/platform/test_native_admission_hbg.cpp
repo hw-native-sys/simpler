@@ -89,6 +89,32 @@ TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
     EXPECT_EQ(runner.stage_launch_metadata(0, nullptr, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
 }
 
+TEST_F(NativeAdmissionTest, ZeroReferenceAlignedImageStagesInPlaceAndDetachesWhenRetained) {
+    Runner runner;
+    alignas(128) unsigned char target[128]{};
+    void *owned = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &owned, 0), 0);
+    ASSERT_NE(owned, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(owned) % 128U, 0U);
+    std::memset(owned, 0x6b, 128);
+
+    HostMetadataRegion region{target, owned, 128, true};
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    auto &metadata = runner.result_storage().args.staged_launch_metadata;
+    EXPECT_EQ(metadata.execution_image().host_source, owned);
+    ASSERT_NE(metadata.execution_image_owner(), nullptr);
+
+    void *next = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &next, 0), 0);
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(next) % 128U, 0U);
+    EXPECT_NE(next, owned);
+    std::memset(next, 0x2c, 128);
+    const auto *snapshot = static_cast<const unsigned char *>(metadata.execution_image().host_source);
+    for (size_t i = 0; i < 128; ++i)
+        EXPECT_EQ(snapshot[i], 0x6b);
+}
+
 TEST_F(NativeAdmissionTest, RetainedImageIsCopiedAfterSlotAcquiresAnotherPacket) {
     Runner runner;
     unsigned char target[64]{};
