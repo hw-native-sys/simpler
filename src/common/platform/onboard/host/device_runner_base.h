@@ -3292,6 +3292,7 @@ protected:
     bool has_live_prepared_owners_locked() const;
     void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
     void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
+    int reclaim_pinned_host_storage_locked(bool include_active_slots);
     int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 

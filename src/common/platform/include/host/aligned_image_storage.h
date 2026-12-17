@@ -33,6 +33,7 @@ struct AlignedImageStorage {
         *out = nullptr;
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        if (pinned_storage != nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
         const size_t needed = bytes + alignment - 1;
         if (capacity < needed) {
             std::unique_ptr<std::byte[]> next(new (std::nothrow) std::byte[needed]);
@@ -56,8 +57,8 @@ struct AlignedImageStorage {
         return 0;
     }
 
-    template <typename AllocPinned>
-    int acquire_pinned(size_t bytes, size_t alignment, AllocPinned alloc_pinned, void **out) {
+    template <typename AllocPinned, typename FreePinned>
+    int acquire_pinned(size_t bytes, size_t alignment, AllocPinned alloc_pinned, FreePinned free_pinned, void **out) {
         if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         *out = nullptr;
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
@@ -70,7 +71,10 @@ struct AlignedImageStorage {
         }
         void *next = nullptr;
         const int rc = alloc_pinned(&next, needed);
-        if (rc != 0 || next == nullptr) return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
+        if (rc != 0 || next == nullptr) {
+            if (next != nullptr) (void)free_pinned(next);
+            return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
+        }
         storage.reset();
         capacity = 0;
         pinned_storage = next;

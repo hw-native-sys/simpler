@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "common/unified_log.h"
 #include "task_args.h"
 #include "worker/runtime_c_api.h"
@@ -37,6 +39,9 @@ inline int validate_program_tensor_transfers(
     const ChipStorageTaskArgs *args, bool host_orchestration = false, const ArgDirection *signature = nullptr,
     int sig_count = 0
 ) {
+    if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > CHIP_MAX_TENSOR_ARGS) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     for (int i = 0; i < args->tensor_count(); ++i) {
         const auto &t = args->tensor(i);
         const char *reason = tensor_transfer_error(t.address_space, t.transfer);
@@ -81,15 +86,9 @@ inline int validate_program_tensor_transfers(
         int index;
         bool is_writer;
     };
-    H2dSpan stack_spans[256];
-    std::vector<H2dSpan> heap_spans;
-    H2dSpan *spans = stack_spans;
+    H2dSpan spans[CHIP_MAX_TENSOR_ARGS];
     size_t span_count = 0;
     const int n_tensors = args->tensor_count();
-    if (n_tensors > 256) {
-        heap_spans.resize(static_cast<size_t>(n_tensors));
-        spans = heap_spans.data();
-    }
     for (int i = 0; i < n_tensors; ++i) {
         const auto &a = args->tensor(i);
         if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0) continue;

@@ -20,8 +20,10 @@
 #include "host/runtime_image_storage.h"
 #include "runtime_c_api.h"
 
-// One invocation's metadata values. DMA sources belong to the slot; publication
-// copies into that pinned storage before any asynchronous reader is queued.
+// One invocation's metadata values. Ordinary DMA sources belong to the slot's
+// upload buffer and are copied there on publication before any asynchronous
+// reader is queued; platform-owned pinned prerequisite generations may instead
+// be DMA'd directly without copying and are kept alive via `retained_pinned`.
 class RuntimeLaunchMetadata {
 public:
     RuntimeLaunchMetadata() = default;

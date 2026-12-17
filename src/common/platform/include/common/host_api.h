@@ -193,11 +193,13 @@ struct HostApiOps {
     // uninitialized with no meaning carried between binds. `addr_out` receives a
     // pointer aligned to `alignment` (a power of two) with at least `bytes`
     // behind it. Returns 0 on success.
-    // A nonzero image_reference_count describes an inline RTS image. Platforms
-    // may reserve its final packet around the returned image; callers write only
-    // the requested bytes. After stage_launch_metadata succeeds, these bytes are
-    // sealed: writers must reacquire staging for another preparation. Simulation
-    // and raw-image transports retain plain staging.
+    // A nonzero image_reference_count describes an inline RTS image with patched
+    // references. Platforms may reserve the final packet around the returned
+    // image for both nonzero and zero image_reference_count (for example, A5
+    // 128B-aligned images); callers write only the requested bytes. After
+    // stage_launch_metadata succeeds, these bytes are sealed: writers must
+    // reacquire staging for another preparation. Simulation and raw-image
+    // transports retain plain staging.
     int (*acquire_run_image_staging)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
         size_t image_reference_count
@@ -301,9 +303,13 @@ struct HostApiOps {
     void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, std::shared_ptr<void> plan);
     // Replaces this slot's pending launch metadata with owned immutable values.
     // Ordinary caller buffers are copied. A platform-owned final-packet image
-    // acquired above may instead transfer shared ownership and is then sealed.
-    // An empty batch clears a previous unpublished batch. No device work is
-    // submitted here; the onboard launch owns publication and source lifetime.
+    // acquired above, as well as platform-owned scheduler state host generations
+    // acquired via acquire_scheduler_state_storage or
+    // acquire_calendar_sample_storage, may instead transfer shared ownership and
+    // are then sealed: callers must reacquire storage rather than mutating the
+    // previous pointer after staging. An empty batch clears a previous
+    // unpublished batch. No device work is submitted here; the onboard launch
+    // owns publication and source lifetime.
     int (*stage_launch_metadata)(
         void *runner_ctx, uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count
     );

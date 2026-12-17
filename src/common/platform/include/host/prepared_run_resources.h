@@ -181,7 +181,7 @@ public:
         }
         if (cache && cache->is_pinned()) retired.reserve(retired.size() + 1);
         auto next = std::make_shared<AlignedImageStorage>();
-        const int rc = next->acquire_pinned(bytes, alignment, alloc_pinned, out);
+        const int rc = next->acquire_pinned(bytes, alignment, alloc_pinned, free_pinned, out);
         if (rc != 0) return rc;
         if (cache && cache->is_pinned()) {
             if (cache.use_count() != 1 || cache->release_pinned(free_pinned) != 0) {

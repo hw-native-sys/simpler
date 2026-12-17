@@ -514,6 +514,17 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
             if (reservation.owner != nullptr) return false;
         }
     }
+    {
+        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        if (!retired_pinned_host_storage_.empty()) return false;
+        for (const SchedulerBindStorage &bind : scheduler_state_storage_) {
+            if ((bind.execution.host && bind.execution.host->is_pinned()) ||
+                (bind.profiling.host && bind.profiling.host->is_pinned()) || bind.execution.device ||
+                bind.profiling.device) {
+                return false;
+            }
+        }
+    }
     for (const std::shared_ptr<ArenaBank> &bank : arena_banks_) {
         if (bank != nullptr && (bank->gm_heap->arena.is_committed() || bank->gm_sm->arena.is_committed() ||
                                 bank->runtime_pool->arena.is_committed())) {
@@ -1618,6 +1629,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     auto &bind = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
     void *host = nullptr;
     if (device_out == nullptr || host_out == nullptr) return -1;
+    if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     int host_rc = -1;
     if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel()) {
         host_rc = PreparedRunResources::acquire_pinned_image(
@@ -1633,8 +1646,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     }
     if (host_rc != 0) {
         if (bind.host && bind.host->is_pinned()) {
-            retired_pinned_host_storage_.push_back(bind.host);
-            bind.host.reset();
+            retired_pinned_host_storage_.reserve(retired_pinned_host_storage_.size() + 1);
+            retired_pinned_host_storage_.push_back(std::move(bind.host));
         }
         host_rc = PreparedRunResources::acquire_image(bind.host, bytes, alignment, &host);
     }
@@ -1712,6 +1725,42 @@ void DeviceRunnerBase::drain_calendar_feedback() {
     if (calendar_feedback_.valid()) calendar_feedback_.wait();
 }
 
+int DeviceRunnerBase::reclaim_pinned_host_storage_locked(bool include_active_slots) {
+    int first_error = 0;
+    auto free_pinned = [](void *ptr) {
+        return static_cast<int>(rtFreeHost(ptr));
+    };
+    if (include_active_slots) {
+        auto release_slot_host = [&](std::shared_ptr<AlignedImageStorage> &host) {
+            if (!host || !host->is_pinned() || host.use_count() != 1) return;
+            const int rc = host->release_pinned(free_pinned);
+            if (rc != 0) {
+                if (first_error == 0) first_error = rc;
+            } else {
+                host.reset();
+            }
+        };
+        for (auto &bind : scheduler_state_storage_) {
+            release_slot_host(bind.execution.host);
+            release_slot_host(bind.profiling.host);
+        }
+    }
+    for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
+        if (it->use_count() > 1) {
+            ++it;
+            continue;
+        }
+        const int rc = (*it)->release_pinned(free_pinned);
+        if (rc != 0) {
+            if (first_error == 0) first_error = rc;
+            ++it;
+        } else {
+            it = retired_pinned_host_storage_.erase(it);
+        }
+    }
+    return first_error;
+}
+
 int DeviceRunnerBase::release_scheduler_state_storage() {
     int first_error = 0;
     {
@@ -1719,29 +1768,10 @@ int DeviceRunnerBase::release_scheduler_state_storage() {
         for (auto &bind : scheduler_state_storage_) {
             bind.execution.device.reset();
             bind.profiling.device.reset();
-            if (bind.execution.host && bind.execution.host->is_pinned() && bind.execution.host.use_count() == 1) {
-                const int rc = bind.execution.host->release_pinned([](void *ptr) {
-                    return static_cast<int>(rtFreeHost(ptr));
-                });
-                if (rc != 0 && first_error == 0) first_error = rc;
-                if (rc == 0) bind.execution.host.reset();
-            }
+            if (bind.execution.host && !bind.execution.host->is_pinned()) bind.execution.host.reset();
+            if (bind.profiling.host && !bind.profiling.host->is_pinned()) bind.profiling.host.reset();
         }
-        for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
-            if (it->use_count() > 1) {
-                ++it;
-                continue;
-            }
-            const int rc = (*it)->release_pinned([](void *ptr) {
-                return static_cast<int>(rtFreeHost(ptr));
-            });
-            if (rc != 0) {
-                if (first_error == 0) first_error = rc;
-                ++it;
-            } else {
-                it = retired_pinned_host_storage_.erase(it);
-            }
-        }
+        first_error = reclaim_pinned_host_storage_locked(/*include_active_slots=*/true);
     }
     if (shared_scheduler_state_) {
         if (shared_scheduler_state_.use_count() != 1)
@@ -1755,12 +1785,18 @@ int DeviceRunnerBase::release_scheduler_state_storage() {
 }
 
 void DeviceRunnerBase::abandon_scheduler_state_storage() {
+    std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     if (shared_scheduler_state_) shared_scheduler_state_->abandon();
     for (auto &entry : retired_prepared_schedulers_)
         entry->abandon();
     retired_prepared_schedulers_.clear();
     for (auto &bind : scheduler_state_storage_) {
+        bind.execution.device.reset();
+        bind.profiling.device.reset();
         if (bind.execution.host) bind.execution.host->abandon_pinned();
+        if (bind.profiling.host) bind.profiling.host->abandon_pinned();
+        bind.execution.host.reset();
+        bind.profiling.host.reset();
     }
     for (auto &entry : retired_pinned_host_storage_)
         entry->abandon_pinned();
@@ -3710,20 +3746,28 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     // A failed bind may still hold its selected generation before publication.
-    for (auto &bind : scheduler_state_storage_) {
-        if (bind.execution.host && bind.execution.host->is_pinned()) {
+    // Leave live pinned host generations in place inside scheduler_state_storage_
+    // on the healthy path so teardown never grows retired_pinned_host_storage_.
+    {
+        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        for (auto &bind : scheduler_state_storage_) {
+            bind.execution.device.reset();
+            bind.profiling.device.reset();
             if (abandon_device_resources) {
-                bind.execution.host->abandon_pinned();
+                if (bind.execution.host) bind.execution.host->abandon_pinned();
+                if (bind.profiling.host) bind.profiling.host->abandon_pinned();
+                bind.execution.host.reset();
+                bind.profiling.host.reset();
             } else {
-                retired_pinned_host_storage_.push_back(std::move(bind.execution.host));
+                if (bind.execution.host && !bind.execution.host->is_pinned()) bind.execution.host.reset();
+                if (bind.profiling.host && !bind.profiling.host->is_pinned()) bind.profiling.host.reset();
             }
         }
-        bind = {};
-    }
-    if (abandon_device_resources) {
-        for (auto &entry : retired_pinned_host_storage_)
-            entry->abandon_pinned();
-        retired_pinned_host_storage_.clear();
+        if (abandon_device_resources) {
+            for (auto &entry : retired_pinned_host_storage_)
+                entry->abandon_pinned();
+            retired_pinned_host_storage_.clear();
+        }
     }
     if (abandon_device_resources) {
         for (auto &bank : retired_prepared_regions_)
@@ -4049,8 +4093,21 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         capture(storage_rc);
         kernel_cleanup_failed = kernel_cleanup_failed || (execution_mode_latch().is_kernel() && storage_rc != 0);
     }
-    // Reclaim any retired pinned host staging whose last owner lived in unpublished slot metadata.
-    if (!abandon_device_resources) capture(reclaim_prepared_storage());
+    // Reclaim any pinned host staging whose last owner lived in unpublished slot metadata.
+    if (!abandon_device_resources) {
+        capture(reclaim_prepared_storage());
+        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        capture(reclaim_pinned_host_storage_locked(/*include_active_slots=*/true));
+        bool has_live_pinned_host = !retired_pinned_host_storage_.empty();
+        for (const auto &bind : scheduler_state_storage_) {
+            if ((bind.execution.host && bind.execution.host->is_pinned()) ||
+                (bind.profiling.host && bind.profiling.host->is_pinned())) {
+                has_live_pinned_host = true;
+                break;
+            }
+        }
+        if (has_live_pinned_host) capture(PTO_RUNTIME_ERR_INVALID_STATE);
+    }
     // Keep failed device frees reachable for retry; allocator-wide teardown
     // must not bypass these owners.
     if (rc != 0 && !abandon_device_resources) return rc;
@@ -5151,21 +5208,8 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
             it = retired_prepared_schedulers_.erase(it);
         }
     }
-    for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
-        if (it->use_count() > 1) {
-            ++it;
-            continue;
-        }
-        const int rc = (*it)->release_pinned([](void *ptr) {
-            return static_cast<int>(rtFreeHost(ptr));
-        });
-        if (rc != 0) {
-            if (first_error == 0) first_error = rc;
-            ++it;
-        } else {
-            it = retired_pinned_host_storage_.erase(it);
-        }
-    }
+    const int pinned_rc = reclaim_pinned_host_storage_locked(/*include_active_slots=*/false);
+    if (pinned_rc != 0 && first_error == 0) first_error = pinned_rc;
     for (auto it = retired_prepared_regions_.begin(); it != retired_prepared_regions_.end();) {
         if (it->in_use()) {
             ++it;
