@@ -84,9 +84,7 @@ def prepare_c2(layer, inputs, scan, main):
     abi, batch = layer.bindings, layer.batch
     abi.bind_home(batch, main["pool"]["home_tensors"], writer_children=())
     abi.bind_operands(batch, main["pages"]["pending"].values())
-    fields = dict(
-        inputs["attention"], front=front, scan=scan, main_cache=main, table=main["table"], fixed_receivers=False
-    )
+    fields = dict(inputs["attention"], front=front, scan=scan, main_cache=main, table=main["table"])
     attended = paged.prepare(batch, fields, device_ids=layer.device_ids, group_id=2, placement=None)
     layer.stages["attention"] = attended
     abi.add("attention", attended.task_args_by_device)

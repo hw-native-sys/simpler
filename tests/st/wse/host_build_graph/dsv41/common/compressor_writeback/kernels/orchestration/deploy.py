@@ -21,6 +21,7 @@ from .....operators.c2_compressor.kernels.orchestration import deploy as c2
 from .....operators.k.kernels.orchestration import deploy as key
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration.layout import partition
+from .....operators.sparse_attn.kernels.orchestration import deploy as sparse
 from .... import fixed_global_regions as storage
 from .... import host_binding, indexer_qw, indexer_runtime
 from ....deployment import LI_GROUPS, allocate_frames, require_die
@@ -141,6 +142,7 @@ def _prepare_scan(batch, inputs, scope, cache):
         rows=rows,
         merges=tuple(row[0] for row in slots),
         cache_sites=frozenset(cache.index["split_k"]["owner_placement"].values()),
+        receivers=sparse.placement_rows(scope_owners=scope),
     )
 
     def active(views):

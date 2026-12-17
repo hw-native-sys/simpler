@@ -85,13 +85,12 @@ def _coupled(token, universe, scan, scoring, lanes, roots, primary, endpoints):
     def changes(site):
         summary = sum(6 * n for place, (_, _, _, n) in zip(scoring, scan["parts"], strict=True) if place != site)
         returned = 4 * (scan["count"] + 1) * (site != terminal)
-        ids = sum(4 * n for i, n in enumerate(widths, 1) if {lanes[i], lanes[i + 5]}.isdisjoint({site, terminal}))
-        return summary + returned + ids
+        return summary + returned
 
     rows = [_one(f"t{token}.merge", merge, {x: changes(x) for x in universe})]
     for i, src in primary.items():
         n = widths[i - 1]
-        costs = {x: 320 * n * (1 + (x != lanes[i]) + (x != lanes[i + 5])) + 4 * n * (x not in roots) for x in universe}
+        costs = {x: 320 * n * (1 + (x != lanes[i]) + (x != lanes[i + 5])) for x in universe}
         rows.append(_one(f"t{token}.lane{i}", src, costs))
     for half, endpoint in enumerate(endpoints):
         owners = lanes[5 * half : 5 * half + 5]
@@ -164,18 +163,17 @@ class Domain:
                         + 2240 * (n > 0 and site not in operands)
                     )
             self.scan.append(dict(shard=f"t{t}.s{s}", chosen=chosen, cost=costs))
-        self._heads(t, scan, heads, readers, roots)
+        self._heads(t, heads)
         ends = binding.stages["attention"].output_endpoints[2 * t : 2 * t + 2]
         self.coupled.extend(_coupled(t, self.slots, scan, physical, heads, roots, readers, ends))
 
-    def _heads(self, t, scan, heads, readers, roots):
+    def _heads(self, t, heads):
         front = self.binding.stages["front"].outputs
         windows = {_site(e) for e in front["window"].values()}
         rows = len({int(x) for x in self.visible[t] if x >= 0})
         for block, chosen in enumerate(heads):
             h, lane = divmod(block, 5)
             queries = {_site(front["query"][rank]) for rank in FA_GROUPS[2 * t + h]}
-            count = min(128, max(0, scan["count"] - 128 * (lane - 1))) if lane else 0
             costs = {}
             for site in self.slots:
                 if self.attention_request is not None and site != chosen:
@@ -183,8 +181,7 @@ class Domain:
                 else:
                     query = 32768 * (site not in queries)
                     window = 544 * rows * (not lane and site not in windows)
-                    ids = 4 * count * (readers.get(lane) == chosen and site not in roots)
-                    costs[site] = query + window + ids
+                    costs[site] = query + window
             self.partial.append(dict(shard=f"t{t}.h{h}.l{lane}", chosen=chosen, cost=costs))
 
     def finish(self):

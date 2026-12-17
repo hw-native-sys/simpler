@@ -30,6 +30,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     measure_initialization,
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
+from tests.st.wse.host_build_graph.dsv41.common.topology import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program, launch, prepare
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -121,7 +122,8 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                     worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
                 )
             check_scan_headers(worker, deployment, bound_inputs, prepared)
-            assert "selection_fa" not in deployment.outputs
+            replicas = deployment.outputs["selection_fa"]
+            assert len(replicas) == 80
             assert not deployment.fixed_writes
             assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)
             handle = worker.register(program)
@@ -161,6 +163,12 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                         owner: read(worker, endpoint, bf16=is_bf16, shape=(1, 32) if name == "scan_weights" else None)
                         for owner, endpoint in endpoints.items()
                     }
+                for (token, half, lane), endpoint in replicas.items():
+                    owner = LI_GROUPS[token][5 * half + lane]
+                    assert (endpoint.child, endpoint.core) == divmod(owner, 30)
+                    np.testing.assert_array_equal(
+                        read(worker, endpoint), views["selected_positions"][LI_GROUPS[token][0]]
+                    )
                 if previous:
                     for name, fields in views.items():
                         for owner, value in fields.items():

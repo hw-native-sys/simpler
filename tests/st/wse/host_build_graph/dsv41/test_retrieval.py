@@ -94,8 +94,6 @@ def check_outputs(worker, deployment, golden, inputs, device, cores):
             for stripe, owner in enumerate(group[:10]):
                 replica = deployment.selection_fa[token, stripe // 5, stripe % 5]
                 np.testing.assert_array_equal(read(replica, owner), views["selected_positions"][group[0]])
-    else:
-        assert not deployment.selection_fa
 
 
 @pytest.mark.parametrize(

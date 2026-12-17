@@ -155,8 +155,8 @@ def _layer_groups(binding, orders):
             token = 2 * child + index
             blocks = orders[device][138][15 * index : 15 * index + 15]
             n = binding.scan_audit["scan_rounds"][token]
-            if n:
-                expected[138, device, index] = (_members((device,), blocks), n)
+            assert n >= 2
+            expected[138, device, index] = (_members((device,), blocks), n)
             paired = binding.scan_audit["paired_cores"][token]
             if paired:
                 expected[134, device, index] = (_members((device,), paired), 2)
@@ -249,22 +249,35 @@ def _layer(binding, path):
             assert str(event["task_id"]) == tasks[event["device_id"]][kernel]
             release = barrier["releases"][rank]
             assert endpoint(event) == endpoint(release) and event["task_id"] == release["task_id"]
-        evidence.append(
-            dict(
-                kernel=kernel,
-                group=group,
-                device=key[1],
-                generation=sample["group_generation"],
-                epoch=sample["epoch"],
-                arrivals=len(barrier["arrivals"]),
-                releases=len(barrier["releases"]),
-            )
+        record = dict(
+            kernel=kernel,
+            group=group,
+            device=key[1],
+            generation=sample["group_generation"],
+            epoch=sample["epoch"],
+            arrivals=len(barrier["arrivals"]),
+            releases=len(barrier["releases"]),
         )
+        evidence.append(record)
         observed[key].add(sample["epoch"])
     assert observed.keys() == expected.keys(), set(observed) ^ set(expected)
     for key, epochs in observed.items():
         assert len(epochs) == expected[key][1] and max(epochs) - min(epochs) + 1 == len(epochs), (key, epochs)
+    selection_publication = []
+    for child, device in enumerate(devices):
+        for index in range(2):
+            token = 2 * child + index
+            rounds = binding.scan_audit["scan_rounds"][token]
+            records = sorted(
+                (row for row in evidence if row["kernel"] == 138 and row["device"] == device and row["group"] == index),
+                key=lambda row: row["epoch"],
+            )
+            assert rounds >= 2 and len(records) == rounds
+            for record in records[-2:]:
+                assert record["arrivals"] == 60 and record["releases"] == 60
+                selection_publication.append(dict(record, token=token))
     report = dict(tasks=tasks, groups=evidence, dispatches=list(headers.values()))
+    report["selection_publication"] = selection_publication
     (path / "checked_groups.json").write_text(json.dumps(report, indent=2) + "\n")
     return path.name, _bounds(kernels.values())
 

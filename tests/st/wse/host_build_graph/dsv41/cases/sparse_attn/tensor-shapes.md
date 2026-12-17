@@ -79,10 +79,12 @@ therefore ends at byte 262848. Each role appends a 128-byte sink and,
 where the valid positions are static, a 512-byte FP32 mask. Window lanes
 also retain visibility and any remote row list. Active primaries have
 two 40-byte Endpoints. Reuse inputs append the actual record capacity
-and a four-byte count where the selection length is dynamic. L2 temporary
-records and remote IDs occupy disjoint slices of the partial-output area
-before PV. Shared reads complete the KV assembly before PV overwrites
-these slices. The remapped `hybrid640` test leaves 326 KiB per Core for
+and a four-byte count where the selection length is dynamic. L2 reads
+selected IDs from the local Scan header and stages decoded KV records in
+the partial-output area before PV. Reuse inputs may stage a remote ID
+prefix there while retaining the records in their appended range.
+Shared reads complete the KV assembly before PV overwrites these slices.
+The remapped `hybrid640` test leaves 326 KiB per Core for
 the entire frame, including standalone inputs.
 Keep input and workspace ownership until every consumer completes.
 

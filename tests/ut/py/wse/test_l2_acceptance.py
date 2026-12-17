@@ -17,7 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.edge_placement import Doma
 from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import Segment, match_uploads, reconcile
 from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _assign
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _attention_layout
 
 DEVICES = (6, 4, 7, 5)
 Q = tuple(tuple((11 * i + 2 + c) % 30 for i in range(30)) for c in range(4))
@@ -55,14 +55,13 @@ def _domain(request):
         )
         records[t, 14] = endpoint(*sites[14])
         receivers = plan.receivers[child][10 * index : 10 * (index + 1)]
-        cores, roots, primary = _assign(
-            t, {plan.slots[t][0], plan.merges[t]}, n, {(0, i) for i in range(4)}, receivers, fixed=plan.fixed_receivers
-        )
+        cores, primary = _attention_layout(receivers, child, n, {(child, i) for i in range(4)})
+        roots = (0, 0)
         outputs.extend(endpoint(child, cores[5 * h + root]) for h, root in enumerate(roots))
         readers = {lane: cores[5 * half + lane] for lane, half in primary.items()}
         stripes = [core for _, core in sites]
         domain.add(t, scan, stripes, cores, readers)
-        _placement_cost(scan, stripes, cores, domain.attention_request, readers, pinned=domain.scan_request is not None)
+        _placement_cost(scan, stripes, pinned=domain.scan_request is not None)
     return domain
 
 

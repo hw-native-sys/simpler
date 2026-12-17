@@ -90,6 +90,16 @@ def _sources(batch, front, devices, name, shape, dtype):
     return sources
 
 
+def _attention_layout(row, child, count, page_sites):
+    """Keep FA rows in their requested order and choose each primary by page locality."""
+    assigned = tuple(row)
+    primary = {
+        lane: int((child, assigned[lane]) not in page_sites and (child, assigned[5 + lane]) in page_sites)
+        for lane in range(1, (count + 127) // 128 + 1)
+    }
+    return assigned, primary
+
+
 def _window(visible, remote):
     if not remote:
         return visible, np.empty(0, "<i4")
@@ -112,32 +122,26 @@ def _plan(batch, inputs, devices, cores):
     visible = np.asarray(inputs["visible"])
     if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
         raise ValueError("Window slots must be -1 or row indices in the producer's 256 records")
-    rows, sizes = [[] for _ in devices], [[] for _ in devices]
+    sizes = [[] for _ in devices]
     roles = [0] * len(devices)
     plans = {}
+    selection = scan.outputs["selection_fa"]
     for t in range(8):
         child = t // 2
-        selection = scan.selection[t]
         f = scan.frames[t, 0]
-        if set(selection) != {f.merge, f.root} or any(
-            (view.child, view.core) != site or view.nbytes != 4 * (f.count + 1) for site, view in selection.items()
-        ):
-            raise ValueError("attention needs the exact Scan selection header on its producer")
         cache_slots(table, slots, 0, f.visible)
         first = 10 * (t % 2)
-        assigned, roots, primary = _assign(
-            t, selection, f.count, sites, cores[child][first : first + 10], fixed=inputs["fixed_receivers"]
-        )
-        rows[child].extend(assigned)
+        assigned, primary = _attention_layout(cores[child][first : first + 10], child, f.count, sites)
         for h in (0, 1):
-            root = roots[h]
-            roles[child] |= root << (20 + 3 * (2 * (t % 2) + h))
             group = FA_GROUPS[2 * t + h]
             for lane in range(5):
                 key = t, h, lane
                 core = assigned[5 * h + lane]
                 site = child, core
                 owner = 30 * child + core
+                ep = selection[key]
+                if (ep.child, ep.core, ep.device_id, ep.nbytes) != (child, core, devices[child], 2052):
+                    raise ValueError("attention needs the exact local Scan selection header")
                 query = q[site] if owner in group else q[divmod(group[0], 30)]
                 start = 128 * (lane - 1) if lane else 0
                 count = max(0, min(128, f.count - start)) if lane else 128
@@ -148,34 +152,24 @@ def _plan(batch, inputs, devices, cores):
                         roles[child] |= h << (32 + 4 * (t % 2) + lane - 1)
                 remote = lane == 0 and site not in window
                 slots_in_lane, unique = _window(visible[t].astype("<i4"), remote) if lane == 0 else (None, ())
-                local_id = reader and site in selection
-                role = (
-                    (t % 2)
-                    | h << 1
-                    | reader << 2
-                    | root << 3
-                    | remote << 6
-                    | local_id << 7
-                    | start << 8
-                    | f.visible << 18
-                )
+                role = (t % 2) | h << 1 | reader << 2 | remote << 6 | reader << 7 | start << 8 | f.visible << 18
                 words = (f.visible + 127) // 128 if reader else 0
-                extra = (WORKSPACE_BYTES if lane == root else GATHERED_O) + SINK_BYTES + MASK_BYTES
+                extra = (GATHERED_O if lane else WORKSPACE_BYTES) + SINK_BYTES + MASK_BYTES
                 size = extra + (512 + 4 * len(unique) if not lane else PAIR_BYTES if reader else 0)
                 sizes[child].append(size)
                 plans[key] = dict(
                     size=size,
-                    root=root,
+                    root=0,
                     extra=extra,
                     query=query.tensor,
                     metadata=(1, 1, 2, words, slots, count, role, len(unique)),
                     window=window.get(site, window[divmod(group[0], 30)]).tensor if not lane else None,
                     visible=slots_in_lane,
                     unique=unique,
-                    source=selection[site if local_id else f.root] if reader else None,
+                    source=ep.slice(0, 4 * (f.count + 1)) if reader else None,
                     rank=sites.get(site),
                 )
-    return plans, tuple(map(tuple, rows)), sizes, tuple(roles)
+    return plans, cores, sizes, tuple(roles)
 
 
 def _pages(batch, memory, cleanup, plan, child, core, table, pages, initialized):
@@ -250,10 +244,14 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
         # The partial-output interval is already a runtime write, including this earlier receive phase.
         directory = field(extra, (PAIR_BYTES,))
         initialized.append(directory)
+        source = plan["source"]
         prepare_sram_peers(
             batch,
             name=f"attention.pair[{t},{h},{lane}]",
-            sources=(plan["source"], records),
+            sources=(
+                batch.view(source.tensor(), address=source.address, child=child, core=core),
+                records,
+            ),
             targets=(directory,),
         )
     return PagedFields(rows, frames, cleanup, workspaces, plans, roles, main["pool"]["home_tensors"])

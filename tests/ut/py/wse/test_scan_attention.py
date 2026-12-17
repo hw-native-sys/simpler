@@ -41,7 +41,10 @@ from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads, ini
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.cache import PoolUpload
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _assign, _window
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import (
+    _attention_layout,
+    _window,
+)
 
 
 @pytest.mark.parametrize("stage", ["q", "scan", "attention"])
@@ -134,19 +137,14 @@ def test_score_and_pair_assignment(v, fixed):
             fragments,
             {(0, x) for x in range(8)},
             pinned=fixed,
-            receivers=tuple((child, x) for x in row),
-            fixed_receivers=fixed,
         )
         assert set(sites) == set(slots)
         if fixed:
             assert sites == slots
-        selection = {merge, slots[0]}
-        cores, roots, primary = _assign(t, selection, min(512, v), {(0, x) for x in range(4)}, row, fixed=fixed)
-        if fixed:
-            assert tuple(cores) == row
+        cores, primary = _attention_layout(row, child, min(512, v), {(child, x) for x in range(4)})
+        roots = (0, 0)
         for h in (0, 1):
             assert cores[5 * h + roots[h]] == row[5 * h]
-            assert set(cores[5 * h : 5 * h + 5]) == set(row[5 * h : 5 * h + 5])
         readers = {lane: cores[5 * h + lane] for lane, h in primary.items()}
         assert set(readers) == set(range(1, 1 + min(4, (v + 127) // 128)))
         scan = dict(
@@ -155,12 +153,10 @@ def test_score_and_pair_assignment(v, fixed):
             count=min(v, 512),
             parts=parts,
         )
-        _placement_cost(scan, [x for _, x in sites], cores, row if fixed else None, readers, pinned=fixed)
+        _placement_cost(scan, [x for _, x in sites], pinned=fixed)
         if not fixed and 0 < v < 8:
             assert sites[14] == slots[0] == merge
-            assert roots == (1, 0) and readers == {1: slots[0][1]}
-            with pytest.raises(AssertionError):
-                _placement_cost(scan, [x for _, x in sites], cores, None, {1: cores[6]}, pinned=False)
+            assert roots == (0, 0) and readers == {1: cores[1]}
 
 
 def test_window_repeated_slots_and_holes():
@@ -171,8 +167,6 @@ def test_window_repeated_slots_and_holes():
     np.testing.assert_array_equal(unique, [37, 255, 0])
     np.testing.assert_array_equal(visible, [0, -1, 0, 1, 2, -1, 1])
     np.testing.assert_array_equal(unique[visible[visible >= 0]], original[original >= 0])
-    with pytest.raises(ValueError, match="local Device"):
-        _assign(0, {(1, 5)}, 1, set(), tuple(range(10)), fixed=False)
 
 
 class Owner:

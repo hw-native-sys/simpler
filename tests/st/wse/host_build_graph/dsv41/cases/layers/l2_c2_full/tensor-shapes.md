@@ -117,14 +117,12 @@ Bits 0–19 select paired Blocks, 20–31 select four reduction lanes and
 For the original short history, tokens 0–7 have 1, 1, 2, 2, 3, 3, 4 and
 4 valid IDs. K138 scores these positions and publishes the actual sorted
 IDs at the eight original physical roots. The selection owner can also
-read the first segment for attention. K134 resolves each selected ID
-through its local page prefix, reads one 320-byte physical record and
-writes it to both halves. Empty segments read no IDs or records. A
-remote primary gathers only its own valid ID interval. Groups 0 and 1
-synchronize the active pairs on each Device after Scan retires. Each token
-half reduces on its own five Cores in rank order 0 through 4. Local Groups
-8 through 11 each execute 19 rounds. All 320 FA PEs join Group 2 once
-for output publication.
+read the first segment for attention. K134 reads each selected ID from
+the local `selection_fa` header, resolves it through the local page
+prefix, reads one 320-byte physical record and writes it to both halves.
+Empty segments read no IDs or records. Groups 0 and 1 synchronize the
+active pairs on each Device after Scan retires. Group 2 covers all 320 FA
+PEs, including empty lanes. Mathematical rank order remains 0 through 4.
 See [attention storage](../../sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
 
 K138 uses the current selection length for every tile in its six radix
