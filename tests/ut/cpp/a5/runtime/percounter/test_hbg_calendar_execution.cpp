@@ -2265,6 +2265,52 @@ TEST_F(CalendarDeferTest, WaitingCalendarLaneOffersToCohortUntilItsInputIsReady)
     EXPECT_EQ(p.group.completed, 0U);
 }
 
+TEST_F(CalendarDeferTest, RemoteCubeCompletionAdvancesHomeClusterProgressExactlyOnce) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow home_row, helper_row;
+        CalendarDispatch dispatch;
+        CalendarBlockClaim claim;
+        uint32_t claim_offset;
+    } program{};
+    DispatchPayload arguments{};
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) { ++args[0]; });
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.helper_row.block_count = 1;
+    program.helper_row.dispatch_and_barriers = offsetof(Program, dispatch);
+    program.home_row = program.helper_row;
+    program.home_row.dispatch_and_barriers |= CALENDAR_CUBE_PROGRESS;
+    program.claim_offset = offsetof(Program, claim);
+
+    CalendarLane home_range{};
+    home_range.rows_offset = offsetof(Program, home_row);
+    home_range.business_end = home_range.row_count = 1;
+    home_range.claim_offsets_offset = offsetof(Program, claim_offset);
+    auto helper_range = home_range;
+    helper_range.rows_offset = offsetof(Program, helper_row);
+    const auto *image = reinterpret_cast<const uint8_t *>(&program);
+    PercounterSsbufRegion home_ssbuf{}, helper_ssbuf{};
+    producer.cluster_lane = 0;
+    producer.cluster_count = 2;
+    producer.bind_ssbuf(&home_ssbuf);
+    LaneConfig helper = producer;
+    helper.cluster_index = 1;
+    helper.bind_ssbuf(&helper_ssbuf);
+
+    ASSERT_TRUE(percounter_calendar_help_range(helper, image, sizeof(program), helper_range));
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(static_cast<uint32_t>(home_ssbuf.cube_progress), 0U);
+    CalendarSyncState boundaries{};
+    ASSERT_TRUE((percounter_calendar_execute_lane<false, false, true, true>(
+        producer, image, sizeof(program), home_range, boundaries
+    )));
+    EXPECT_EQ(static_cast<uint32_t>(home_ssbuf.cube_progress), 1U);
+    EXPECT_EQ(static_cast<uint32_t>(helper_ssbuf.cube_progress), 0U);
+    EXPECT_EQ(arguments.args[0], 1);
+    EXPECT_EQ(done, 1U);
+}
+
 TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
     struct Program {
         CalendarRangeHeader header;

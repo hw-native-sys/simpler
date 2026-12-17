@@ -2659,9 +2659,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             );
         };
         bool completion_signaled = false;
-        const auto publish_completion = [&](bool at_kernel_return) __aicore__ {
-            ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
-            percounter_calendar_add(done_add_cmd);
+        const auto signal_home_progress = [&]() __aicore__ {
 #if defined(__CCE_AICORE__) && defined(__DAV_CUBE__)
             if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) && (row->mix_delta & CALENDAR_ROW_COLLECT))
                 set_intra_block(PIPE_FIX, CALENDAR_CUBE_TO_VECTOR);
@@ -2671,6 +2669,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 if (cube && (dispatch_and_barriers & CALENDAR_CUBE_PROGRESS) != 0)
                     percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, sequence_base + row_ordinal);
             }
+        };
+        const auto publish_completion = [&](bool at_kernel_return) __aicore__ {
+            ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
+            percounter_calendar_add(done_add_cmd);
+            signal_home_progress();
             const uint64_t issued = percounter_task_event_clock<compact_l2>(cfg);
             if constexpr (TaskProfileCompilation<>::enabled) {
                 if (compact_l2 || cfg.profile_level == 2) {
@@ -2734,6 +2737,10 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 }
 #endif
                 if (!credited) publish_completion(true);
+                else if constexpr (ClaimedRows) {
+                    // The helper issued DONE. Only the home lane can release its own cluster's waiters.
+                    signal_home_progress();
+                }
                 credited = true;
                 // Keep the L2 stores out of the interval from kernel return
                 // to the hardware signal. The ordinary tail acquires it below.
