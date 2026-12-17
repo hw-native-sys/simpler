@@ -457,6 +457,8 @@ inline int publish_calendar_state(
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
+        bool has_plan_eviction_gen = false;
+        uint64_t plan_eviction_gen = 0;
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -518,6 +520,10 @@ inline int publish_calendar_state(
             if (log_cache_events) event.key_id = calendar_key_id(key);
             std::unique_lock<std::mutex> lock(cache->mutex);
             if (const auto *found = cache->plans.find_and_touch(key); found != nullptr) {
+                if (!has_plan_eviction_gen) {
+                    plan_eviction_gen = cache->plan_eviction_generation;
+                    has_plan_eviction_gen = true;
+                }
                 entry.plan = found->plan;
                 event.status = "HIT";
                 continue;
@@ -566,7 +572,8 @@ inline int publish_calendar_state(
         }
         if (!build_cached_range_calendar_shared(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &cached_calendar,
-                &owned_calendar, api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
+                &owned_calendar, api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get(),
+                has_plan_eviction_gen ? &plan_eviction_gen : nullptr
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -872,9 +879,10 @@ inline int publish_calendar_state(
             fusion_counts[3], fusion_counts[4]
         );
         if (collect_sample) {
+            always_assert(!cached_calendar);
             runtime->on_pending_execution_complete(
                 [sample_owner = std::move(sample_owner), training = std::move(training),
-                 offsets = std::move(calendar.sample_offsets), timings_base = device_base + calendar_offset,
+                 offsets = std::move(owned_calendar.sample_offsets), timings_base = device_base + calendar_offset,
                  completed = device_base + layout.control_offset +
                              offsetof(PercounterControl, calendar_sample_complete)](const HostApi &run_api) {
                     uint32_t ready = 0;

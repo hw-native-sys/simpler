@@ -1451,5 +1451,83 @@ TEST_F(RangeCalendarCacheTest, ConcurrentReuseDoesNotResurrectOrPinRolledBackOrR
     ASSERT_NO_FATAL_FAILURE(run_interleaving(true, true));
 }
 
+TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsRangeImageWriteback) {
+    // Use an OUTER partition of capacity 1 and simulate a bind A selecting published plan P,
+    // pausing before lock-free assembly while background training publishes Q and evicts P,
+    // and then resuming build_cached_range_calendar_shared(). A must succeed for its current
+    // run without resurrecting the evicted plan P into range_images.
+    auto shared_cache = std::make_shared<CalendarCache>();
+    shared_cache->plans.set_max_entries(CalendarKeyKind::OUTER, 1);
+
+    const uint64_t sig_id = shared_cache->intern_outer_signature({9501});
+    const CalendarKey key_p{static_cast<uint64_t>(CalendarKeyKind::OUTER), sig_id, 0};
+    const CalendarKey key_q{static_cast<uint64_t>(CalendarKeyKind::OUTER), sig_id, 1};
+
+    std::weak_ptr<const CalendarPlan> plan_p_weak;
+    {
+        auto plan_p = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan_p.get(), {.stable_mix_blocks = true}));
+        plan_p_weak = plan_p;
+        uint64_t selected_eviction_gen = 0;
+        {
+            const std::scoped_lock lock(shared_cache->mutex);
+            shared_cache->plans.try_emplace(key_p, SampledCalendar{plan_p, {}});
+            const auto *found = shared_cache->plans.find_and_touch(key_p);
+            ASSERT_NE(found, nullptr);
+            selected_eviction_gen = shared_cache->plan_eviction_generation;
+        }
+
+        // Bind A holds its local ref to plan_p and pauses before range-image assembly while
+        // thread B finishes training key_q and evicts key_p from the 1-slot OUTER partition.
+        HostApiOps ops{};
+        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+            std::memcpy(dest, src, bytes);
+            return 0;
+        };
+        const HostApi api(nullptr, 0, 0, &ops);
+        {
+            auto plan_q = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(
+                build_static_calendar(phases[0].tasks, clusters, {}, plan_q.get(), {.stable_mix_blocks = true})
+            );
+            CalendarTraining training;
+            training.cache = shared_cache;
+            training.key = key_q;
+            training.baseline = plan_q;
+            training.cluster_count = clusters;
+            training.owns_training = true;
+            training.copy_phase(phases[0]);
+            {
+                const std::scoped_lock lock(shared_cache->mutex);
+                shared_cache->training.insert_or_assign(key_q, plan_q);
+            }
+            std::vector<CalendarTiming> records(plan_q->logical_row_by_packed.size());
+            for (size_t i = 0; i < records.size(); ++i) {
+                records[i].start = 100;
+                records[i].end = 200;
+            }
+            training.finish(api, records.data());
+        }
+        EXPECT_EQ(shared_cache->plans.count(key_p), 0U);
+        EXPECT_EQ(shared_cache->plans.count(key_q), 1U);
+
+        // Bind A resumes lock-free assembly with the eviction generation captured at plan hit.
+        const uint32_t count = phases[0].tasks.size();
+        const std::vector<RangeCalendarInput> a_inputs{{&phases[0], plan_p, false, true}};
+        RangeCalendarImage reference, owned;
+        std::shared_ptr<const RangeCalendarImage> cached;
+        ASSERT_TRUE(build_range_calendar(a_inputs, {}, count, clusters, &reference, nullptr));
+        ASSERT_TRUE(build_cached_range_calendar_shared(
+            a_inputs, {}, count, clusters, &cached, &owned, nullptr, shared_cache.get(), &selected_eviction_gen
+        ));
+        ASSERT_NE(cached, nullptr);
+        EXPECT_TRUE(owned.bytes.empty());
+        expect_same_image(reference, *cached);
+        EXPECT_TRUE(shared_cache->range_images.empty());
+    }
+    EXPECT_TRUE(shared_cache->range_images.empty());
+    EXPECT_TRUE(plan_p_weak.expired());
+}
+
 }  // namespace
 }  // namespace simpler::percounter

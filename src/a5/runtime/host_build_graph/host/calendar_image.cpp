@@ -840,11 +840,12 @@ bool build_range_calendar(
 bool build_cached_range_calendar_shared(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
+    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
+    const uint64_t *expected_plan_eviction_generation
 ) {
     if (out_cached == nullptr || out_owned == nullptr) return false;
     out_cached->reset();
-    if (cache == nullptr) {
+    if (cache == nullptr || inputs.empty()) {
         return build_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks);
     }
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
@@ -853,9 +854,10 @@ bool build_cached_range_calendar_shared(
     // and non-cacheable phases (ephemeral or borrowed in-flight REUSE plans)
     // must not populate range_images; skip full-image admission while still
     // retaining cacheable phase templates in the separate bounded template pool.
-    const bool cache_full_image = std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
-        return input.cacheable && !input.sample;
-    });
+    const bool cache_full_image =
+        !inputs.empty() && std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+            return input.cacheable && !input.sample;
+        });
     if (!cache_full_image) {
         if (!has_graph) {
             return build_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks);
@@ -885,8 +887,11 @@ bool build_cached_range_calendar_shared(
         return true;
     }
     std::shared_ptr<const CachedRangeCalendar> recent;
+    uint64_t snapshot_eviction_gen = 0;
     {
         const std::scoped_lock lock(cache->mutex);
+        snapshot_eviction_gen = expected_plan_eviction_generation != nullptr ? *expected_plan_eviction_generation :
+                                                                               cache->plan_eviction_generation;
         if (!cache->range_images.empty()) recent = cache->range_images.front();
     }
     CalendarKey key;
@@ -937,14 +942,16 @@ bool build_cached_range_calendar_shared(
     *out_cached = entry->image;
     {
         const std::scoped_lock lock(cache->mutex);
-        if (!reusable_templates.empty()) retain_phase_templates(cache->phase_templates, reusable_templates);
-        auto &images = cache->range_images;
-        if (!find_range_image(images, entry->key)) {
-            if (images.size() == CalendarCache::max_range_images) {
-                hit = std::move(images.back());
-                images.pop_back();
+        if (cache->plan_eviction_generation == snapshot_eviction_gen) {
+            if (!reusable_templates.empty()) retain_phase_templates(cache->phase_templates, reusable_templates);
+            auto &images = cache->range_images;
+            if (!find_range_image(images, entry->key)) {
+                if (images.size() == CalendarCache::max_range_images) {
+                    hit = std::move(images.back());
+                    images.pop_back();
+                }
+                images.insert(images.begin(), std::move(entry));
             }
-            images.insert(images.begin(), std::move(entry));
         }
     }
     return true;

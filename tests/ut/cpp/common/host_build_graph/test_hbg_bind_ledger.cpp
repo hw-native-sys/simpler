@@ -67,6 +67,7 @@
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/wire_types.h"
 #include "calendar_cache.h"
+#include "calendar_image.h"
 
 namespace {
 const simpler::percounter::PercounterControl *calendar_control(const Runtime &runtime) {
@@ -2568,6 +2569,300 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     EXPECT_EQ(cache->ordinary_phase_placements.size(), 0u);
     EXPECT_TRUE(cache->range_images.empty());
     EXPECT_EQ(cache->phase_templates.size(), 1u);
+}
+
+TEST_F(HbgCalendarStorageTest, EmptyInvocationBypassesFullRangeImageCache) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+
+    auto cache = std::make_shared<simpler::percounter::CalendarCache>();
+    std::vector<std::shared_ptr<const simpler::percounter::CachedRangeCalendar>> warm_entries;
+    warm_entries.reserve(simpler::percounter::CalendarCache::max_range_images);
+    for (size_t i = 0; i < simpler::percounter::CalendarCache::max_range_images; ++i) {
+        auto entry = std::make_shared<simpler::percounter::CachedRangeCalendar>();
+        entry->key = {0x9000u + static_cast<uint64_t>(i)};
+        entry->image = std::make_shared<simpler::percounter::RangeCalendarImage>();
+        warm_entries.push_back(entry);
+        cache->range_images.push_back(entry);
+    }
+    probe.cache = cache;
+
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {empty_orch_entry, empty_orch_bind};
+
+    for (CalendarPgoMode mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly}) {
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            CalendarFeedbackMode::Background, mode
+        );
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+
+        ASSERT_EQ(cache->range_images.size(), warm_entries.size());
+        for (size_t i = 0; i < warm_entries.size(); ++i) {
+            EXPECT_EQ(cache->range_images[i], warm_entries[i]);
+        }
+        EXPECT_TRUE(cache->phase_templates.empty());
+    }
+}
+
+void parameterized_graph_two_task_orch_entry(const ChipTaskArgs & /*args*/) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    const simpler::hbg::GraphCalendarHint hint{2, 77, 1};
+    auto graph = orch.graph_begin(0x701, boundary, hint);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+
+    CoreTaskArgs producer;
+    producer.add_input(graph.params->tensor(0).ref());
+    producer.add_scalar(11);
+    MixedKernels prod_kernels{};
+    prod_kernels.aic_kernel_id = 0;
+    const TaskId prod_id = orch.submit_task(prod_kernels, producer).task_id();
+    ASSERT_TRUE(prod_id.is_valid());
+
+    CoreTaskArgs consumer;
+    consumer.add_input(graph.params->tensor(0).ref());
+    consumer.add_scalar(22);
+    consumer.set_dependencies(&prod_id, 1);
+    MixedKernels cons_kernels{};
+    cons_kernels.aiv0_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(cons_kernels, consumer).task_id().is_valid());
+
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+TEST_F(HbgCalendarStorageTest, ParameterizedGraphCachedImageRebindsDeviceBaseAndNotifications) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+        uint64_t notify_base{0x50000000ULL};
+        uint32_t storage_bank{0};
+        alignas(128) std::array<std::byte, 4 * 1024 * 1024> bank0{};
+        alignas(128) std::array<std::byte, 4 * 1024 * 1024> bank1{};
+        alignas(128) std::array<std::byte, 4 * 1024 * 1024> bank2{};
+        std::vector<uint64_t> last_notifications;
+    };
+    auto probe = std::make_unique<Probe>();
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+    ops.acquire_scheduler_state_storage = [](void *ctx, uint32_t slot, size_t bytes, size_t alignment, void **dev,
+                                             void **host, SchedulerStorageKind kind) -> int {
+        auto &p = *static_cast<Probe *>(ctx);
+        if (kind != SchedulerStorageKind::Execution) {
+            return fake_acquire_scheduler_state_storage(ctx, slot, bytes, alignment, dev, host, kind);
+        }
+        std::byte *buf = p.storage_bank == 0 ? p.bank0.data() : (p.storage_bank == 1 ? p.bank1.data() : p.bank2.data());
+        if (bytes > p.bank0.size()) return -1;
+        *dev = buf;
+        *host = buf;
+        return 0;
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t, void **dev, void **host,
+                                             std::shared_ptr<void> *owner) -> int {
+        auto &p = *static_cast<Probe *>(ctx);
+        if (bytes > p.bank0.size()) return -1;
+        *dev = p.bank0.data();
+        *host = p.bank0.data();
+        *owner = p.cache;
+        return 0;
+    };
+    ops.acquire_scheduler_notifications = [](void *ctx, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
+                                             SchedulerDoneNotifications *out) -> int {
+        auto &p = *static_cast<Probe *>(ctx);
+        const int rc = scheduler_test::acquire_notifications(purpose, count, out);
+        if (rc != 0) return rc;
+        for (size_t i = 0; i < out->addresses.size(); ++i)
+            out->addresses[i] = p.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
+        p.last_notifications = out->addresses;
+        return 0;
+    };
+
+    api_ = HostApi(
+        probe.get(), 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+        CalendarFeedbackMode::Background, CalendarPgoMode::Default
+    );
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {parameterized_graph_two_task_orch_entry, capture_orch_bind};
+
+    // Round 0: warm and train so the Graph plan is published into cache->plans.
+    {
+        probe->storage_bank = 0;
+        probe->notify_base = 0x50000000ULL;
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_TRUE(runtime.pending_publication().on_execution_complete);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        const uint8_t *image = calendar_image_bytes(runtime, control);
+        ASSERT_NE(image, nullptr);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, image, sizeof(header));
+        ASSERT_NE(header.sample_index_offset, 0u);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+                timings[r].defer_register = 0;
+                timings[r].defer_completion = 0;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe->cache);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->plans.size(), 1u);
+
+    // Round 1 (cacheable first build -> populates range_images) & Round 2 (shared range_images hit),
+    // with distinct device storage bases and distinct notification leases.
+    struct BoundSnapshot {
+        uint64_t device_base{0};
+        uint64_t progress_notify{0};
+        std::vector<uint64_t> replica_bases;
+        std::vector<uint64_t> wait_addrs;
+        std::vector<uint32_t> inline_wait_offsets;
+        std::vector<uint64_t> lease_notifications;
+    };
+    BoundSnapshot snapshots[2];
+    std::shared_ptr<const simpler::percounter::RangeCalendarImage> cached_img;
+    for (int round = 0; round < 2; ++round) {
+        probe->storage_bank = static_cast<uint32_t>(round + 1);
+        probe->notify_base = round == 0 ? 0x60000000ULL : 0x70000000ULL;
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_EQ(cache->range_images.size(), 1u);
+        if (round == 0) {
+            cached_img = cache->range_images.front()->image;
+            ASSERT_NE(cached_img, nullptr);
+        } else {
+            EXPECT_EQ(cache->range_images.front()->image, cached_img);
+        }
+
+        const uint8_t *uploaded = calendar_image_bytes(runtime, control);
+        ASSERT_NE(uploaded, nullptr);
+        simpler::percounter::CalendarRangeHeader uploaded_hdr{};
+        std::memcpy(&uploaded_hdr, uploaded, sizeof(uploaded_hdr));
+        const auto cached_hdr = cached_img->load<simpler::percounter::CalendarRangeHeader>(0);
+        EXPECT_EQ(cached_hdr.progress_notify, 0ULL);
+
+        auto &snap = snapshots[round];
+        snap.device_base = runtime.dev.scheduler_bootstrap.worker_context_base;
+        snap.progress_notify = uploaded_hdr.progress_notify;
+        snap.lease_notifications = probe->last_notifications;
+        EXPECT_EQ(
+            snap.progress_notify,
+            probe->last_notifications.at(cached_img->completion.slot_count + cached_img->fanin_slot_count)
+        );
+
+        // Verify Graph body CalendarDispatchPatch::argument_replica_base directly in uploaded bytes
+        // while confirming the immutable cached source keeps argument_replica_base == 0.
+        const uint32_t outer_tasks = 1;  // single Graph shell task
+        const uint32_t total_tasks = static_cast<uint32_t>(cached_img->completion.tasks.size());
+        ASSERT_EQ(total_tasks, outer_tasks + 2u);
+        for (uint32_t id = outer_tasks; id < total_tasks; ++id) {
+            const uint32_t off = uploaded_hdr.patch_offset + id * sizeof(simpler::percounter::CalendarDispatchPatch);
+            simpler::percounter::CalendarDispatchPatch uploaded_patch{};
+            std::memcpy(&uploaded_patch, uploaded + off, sizeof(uploaded_patch));
+            const auto cached_patch = cached_img->load<simpler::percounter::CalendarDispatchPatch>(off);
+            EXPECT_EQ(cached_patch.argument_replica_base, 0ULL);
+            EXPECT_NE(uploaded_patch.argument_replica_base, 0ULL);
+            EXPECT_GT(uploaded_patch.argument_replica_base, snap.device_base);
+            snap.replica_bases.push_back(uploaded_patch.argument_replica_base);
+        }
+
+        // Verify wait notification addresses and inline wait replica offsets in uploaded bytes vs cached zeroed source.
+        for (const auto &wp : cached_img->waits) {
+            simpler::percounter::CalendarWait uploaded_wait{};
+            std::memcpy(&uploaded_wait, uploaded + wp.offset, sizeof(uploaded_wait));
+            const auto cached_wait = cached_img->load<simpler::percounter::CalendarWait>(wp.offset);
+            EXPECT_EQ(cached_wait.read_cmd, 0ULL);
+            EXPECT_NE(uploaded_wait.read_cmd, 0ULL);
+            EXPECT_EQ((uploaded_wait.read_cmd & ~0x3FULL) >= probe->notify_base, true);
+            snap.wait_addrs.push_back(uploaded_wait.read_cmd);
+        }
+        for (const auto &dp : cached_img->dispatches) {
+            simpler::percounter::CalendarDispatch base_d{};
+            std::memcpy(&base_d, uploaded + dp.offset, sizeof(base_d));
+            if (base_d.waits_offset == dp.offset + offsetof(simpler::percounter::CalendarDispatch, inline_wait)) {
+                snap.inline_wait_offsets.push_back(base_d.waits_offset);
+                for (uint32_t rep = 1; rep < simpler::percounter::CALENDAR_DISPATCH_REPLICAS; ++rep) {
+                    const uint32_t rep_off = dp.offset + rep * dp.replica_stride;
+                    simpler::percounter::CalendarDispatch rep_d{};
+                    std::memcpy(&rep_d, uploaded + rep_off, sizeof(rep_d));
+                    EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset + rep * dp.replica_stride);
+                }
+            }
+        }
+
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+
+    ASSERT_NE(snapshots[0].device_base, snapshots[1].device_base);
+    ASSERT_NE(snapshots[0].progress_notify, snapshots[1].progress_notify);
+    ASSERT_EQ(snapshots[0].replica_bases.size(), 2u);
+    ASSERT_EQ(snapshots[1].replica_bases.size(), 2u);
+    for (size_t i = 0; i < snapshots[0].replica_bases.size(); ++i) {
+        EXPECT_NE(snapshots[0].replica_bases[i], snapshots[1].replica_bases[i]);
+        EXPECT_EQ(
+            snapshots[0].replica_bases[i] - snapshots[0].device_base,
+            snapshots[1].replica_bases[i] - snapshots[1].device_base
+        );
+    }
+    ASSERT_FALSE(snapshots[0].wait_addrs.empty());
+    ASSERT_EQ(snapshots[0].wait_addrs.size(), snapshots[1].wait_addrs.size());
+    for (size_t i = 0; i < snapshots[0].wait_addrs.size(); ++i) {
+        EXPECT_NE(snapshots[0].wait_addrs[i], snapshots[1].wait_addrs[i]);
+    }
+    EXPECT_FALSE(snapshots[0].inline_wait_offsets.empty());
 }
 
 TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDisabledSkipsAllCaching) {

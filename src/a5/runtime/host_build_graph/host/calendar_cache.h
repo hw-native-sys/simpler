@@ -737,8 +737,13 @@ struct CalendarCache {
     // rolled-back or replaced training plans.
     PhaseTemplatePool phase_templates;
 
+    // Incremented under mutex whenever any cached plan is evicted, replaced, or rolled back.
+    // Allows lock-free range-image assembly to detect concurrent plan eviction before writeback.
+    uint64_t plan_eviction_generation{0};
+
     // Caller holds mutex.
     void erase_cached_for_plan(const CalendarPlan *plan) {
+        ++plan_eviction_generation;
         phase_templates.erase(
             std::remove_if(
                 phase_templates.begin(), phase_templates.end(),
