@@ -324,6 +324,27 @@ def test_launcher_rank_fallback_and_native_disagreement(monkeypatch):
         runtime_mod._launcher_rank()
 
 
+def _add_interface(sys_class: Path, name: str, state: str = "up"):
+    interface = sys_class / "net" / name
+    interface.mkdir(parents=True)
+    (interface / "operstate").write_text(state + "\n")
+
+
+def _check_mpi_init_devices(expected: str | None, platform: str = "a5"):
+    configured = os.environ.get("UCX_NET_DEVICES")
+
+    def init_thread(*, required):
+        assert os.environ.get("UCX_NET_DEVICES") == expected
+        return required
+
+    mpi = Mock(THREAD_SERIALIZED=2, Init_thread=init_thread)
+    mpi.Is_initialized.return_value = False
+    mpi.COMM_WORLD.Get_rank.return_value = 0
+    mpi.COMM_WORLD.Get_size.return_value = 1
+    runtime_mod._init_mpi(mpi, 0, 1, platform=platform)
+    assert os.environ.get("UCX_NET_DEVICES") == configured
+
+
 @pytest.mark.parametrize(
     ("platform", "configured", "has_ipourma", "expected"),
     [
@@ -341,33 +362,87 @@ def test_mpi_init_selects_local_ucx_devices(monkeypatch, tmp_path, platform, con
     if has_ipourma:
         interfaces.update(ipourma0="unknown", ipourma9="up")
     for name, state in interfaces.items():
-        interface = tmp_path / "net" / name
-        interface.mkdir(parents=True)
-        (interface / "operstate").write_text(state + "\n")
+        _add_interface(tmp_path, name, state)
     (tmp_path / "infiniband/mlx5_0/ports/1").mkdir(parents=True)
     if configured is None:
         monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
     else:
         monkeypatch.setenv("UCX_NET_DEVICES", configured)
 
-    def init_thread(*, required):
-        assert os.environ.get("UCX_NET_DEVICES") == expected
-        return required
-
-    mpi = Mock(THREAD_SERIALIZED=2, Init_thread=init_thread)
-    mpi.Is_initialized.return_value = False
-    mpi.COMM_WORLD.Get_rank.return_value = 0
-    mpi.COMM_WORLD.Get_size.return_value = 1
-    runtime_mod._init_mpi(mpi, 0, 1, platform=platform)
-    assert os.environ.get("UCX_NET_DEVICES") == configured
+    _check_mpi_init_devices(expected, platform)
 
 
-def test_failed_mpi_init_does_not_export_controller_devices(monkeypatch):
+@pytest.fixture
+def a5_sys_class(monkeypatch, tmp_path):
     monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
-    monkeypatch.setattr(runtime_mod, "_a5_ucx_net_devices", lambda: "eth1,lo")
-    mpi = Mock()
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", tmp_path)
+    _add_interface(tmp_path, "ipourma0")
+    return tmp_path
+
+
+@pytest.mark.parametrize("incomplete", ["net/eth2", "infiniband/mlx5_0"])
+def test_mpi_init_keeps_ucx_discovery_for_incomplete_sysfs(a5_sys_class, incomplete):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    (a5_sys_class / incomplete).mkdir(parents=True)
+    _check_mpi_init_devices(None)
+
+
+def test_mpi_init_ignores_net_class_attributes_for_ucx(a5_sys_class):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    _add_interface(a5_sys_class / "devices", "bond0")
+    net = a5_sys_class / "net"
+    (net / "bond0").symlink_to(a5_sys_class / "devices/net/bond0", target_is_directory=True)
+    (net / "bonding_masters").write_text("bond0\n")
+    _check_mpi_init_devices("bond0,lo")
+
+
+def test_mpi_init_keeps_ucx_discovery_for_dangling_interface(a5_sys_class):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    (a5_sys_class / "net/eth2").symlink_to(a5_sys_class / "devices/net/eth2", target_is_directory=True)
+    _check_mpi_init_devices(None)
+
+
+@pytest.mark.parametrize("name", ["eth,backup", "all"])
+def test_mpi_init_keeps_ucx_discovery_for_special_names(a5_sys_class, name):
+    _add_interface(a5_sys_class, name)
+    _check_mpi_init_devices(None)
+
+
+def test_mpi_init_keeps_ucx_discovery_without_remaining_devices(a5_sys_class):
+    _add_interface(a5_sys_class, "eth0", "down")
+    _check_mpi_init_devices(None)
+
+
+@pytest.mark.parametrize("ports", [1, 2])
+def test_mpi_init_counts_rdma_ports_towards_ucx_device_limit(a5_sys_class, ports):
+    names = [f"eth{i:02}" for i in range(63)]
+    for name in names:
+        _add_interface(a5_sys_class, name)
+    for port in range(1, ports + 1):
+        (a5_sys_class / f"infiniband/mlx5_0/ports/{port}").mkdir(parents=True)
+    _check_mpi_init_devices(",".join([*names, "mlx5_0:1"]) if ports == 1 else None)
+
+
+def test_mpi_init_discovers_ucx_devices_per_host(a5_sys_class, monkeypatch):
+    _add_interface(a5_sys_class, "eth0")
+    _check_mpi_init_devices("eth0")
+
+    remote = a5_sys_class / "remote"
+    _add_interface(remote, "ipourma0")
+    _add_interface(remote, "eth2")
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", remote)
+    _check_mpi_init_devices("eth2")
+
+
+def test_failed_mpi_init_does_not_export_controller_devices(a5_sys_class, monkeypatch):
+    _add_interface(a5_sys_class, "eth1")
+
+    def init_thread(*, required):
+        assert os.environ.get("UCX_NET_DEVICES") == "eth1"
+        raise RuntimeError("MPI init failed")
+
+    mpi = Mock(Init_thread=init_thread)
     mpi.Is_initialized.return_value = False
-    mpi.Init_thread.side_effect = RuntimeError("MPI init failed")
     monkeypatch.setattr(worker_launch_mod, "_mpi", None)
     with pytest.raises(RuntimeError, match="MPI init failed"):
         worker_launch_mod._init_singleton_mpi(mpi, "a5")

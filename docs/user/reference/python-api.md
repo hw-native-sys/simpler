@@ -54,12 +54,22 @@ else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`
 To run one local L2 and one remote L2 under the same L3, pass
 `device_ips=[None, "192.0.2.20"]` alongside two device IDs.
 
-On A5 and A5Sim, Direct MPI excludes `ipourma*` network interfaces by
-default to shorten the MPICH port name. Each rank selects devices on its
-own host when MPI first initializes. If your hosts communicate over
-IPoURMA, set `UCX_NET_DEVICES` to a reachable interface on each host before
-starting the first MPI Worker. Setting `UCX_NET_DEVICES=all` restores UCX
-discovery and can exceed mpi4py's port name limit on hosts with many interfaces.
+On A5 and A5Sim, each Direct MPI rank checks its own host when MPI first
+initializes. If the host has `ipourma*` interfaces and `UCX_NET_DEVICES` is
+unset, Simpler shortens the MPICH port name by excluding those interfaces.
+It includes other interfaces unless their state is `down`, plus native RDMA
+ports when present. Simpler leaves discovery to UCX if it cannot read the
+full list from sysfs, the list is empty or exceeds 64 entries, or an entry
+contains a comma or equals `all`.
+
+The controller shares one MPI initialization across Workers, even across
+platforms. If your hosts communicate over IPoURMA, set `UCX_NET_DEVICES`
+to a reachable interface on each host before starting the first MPI Worker.
+Setting `UCX_NET_DEVICES=all` restores UCX discovery. On hosts with many
+addresses, the port name can still exceed mpi4py's limit after filtering.
+If the controller's `MPI.Open_port()` fails, restart the application before
+starting another MPI Worker. For an oversized port name, set `UCX_NET_DEVICES`
+to a reachable interface before restarting.
 See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
 
 ### SubWorker IDs and placement
