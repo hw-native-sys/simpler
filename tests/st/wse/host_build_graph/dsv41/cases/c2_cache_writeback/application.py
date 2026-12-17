@@ -30,7 +30,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestrati
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("single_page", "cross_page_two_batches", "key_midpoints", "scan_top512")
+cases = ("single_page", "cross_page_two_batches", "key_midpoints", "scan_top512", "delayed_index_writer")
 final_checks = {"selection": golden.check_selection}
 
 CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
@@ -96,12 +96,12 @@ def build_spec(platform, work, *, pin=None, k_postprocess="single_pe_sram"):
     )
 
 
-def _scan(worker, query, programs, work, memories, main, index, start, config, scope_owners):
+def _scan(worker, inputs, programs, work, memories, main, index, config, scope_owners, *, publish_key=None):
     device_ids = index["split_k"]["device_ids"]
     built = programs["indexer"]
     projection = indexer_qw.prepare(
         worker,
-        indexer_qw.make_qw_inputs(query, 120),
+        indexer_qw.make_qw_inputs(inputs["query"], 120),
         built=built,
         scope_owners=scope_owners,
         global_offset=320 * 1024**2,
@@ -115,7 +115,9 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
     delivery_handles = built.exchange.register(worker, delivery.counts, kernel_id=indexer_qw.QW_IDS["gather"])
     consumer = retrieve(
         worker,
-        dict(scan, main_cache=main, index_cache=index, start=start, ratio=2, observe_scores=True),
+        dict(
+            scan, main_cache=main, index_cache=index, start=inputs["batches"][0]["start"], ratio=2, observe_scores=True
+        ),
         mode=RetrievalMode.C2,
         device_ids=device_ids,
         workspace_offset=40 * 1024**2,
@@ -123,10 +125,16 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
     )
     handles = programs["scan"].register(worker, consumer)
 
+    projection_config = _named_config(config, "scan")
+    scan_config = _named_config(config, "retrieve") if publish_key is not None else projection_config
+
     def launch(orch, _args, _config):
-        ready = projection.launch_into(orch, reg, config)
-        inputs_ready = delivery.launch(orch, delivery_handles, config, dependencies=ready)
-        consumer.launch(orch, handles, config, dependencies=inputs_ready)
+        ready = projection.launch_into(orch, reg, projection_config)
+        inputs_ready = delivery.launch(orch, delivery_handles, projection_config, dependencies=ready)
+        if publish_key is not None:
+            # This single Run orders Scan by the final cache writes, including both codes and scales.
+            inputs_ready = publish_key(orch, inputs_ready)
+        consumer.launch(orch, handles, scan_config, dependencies=inputs_ready)
 
     completion = worker.submit(launch)
     reg.retire(completion)
@@ -235,6 +243,28 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
         done.wait(timeout=600)
         latents.append(_latent_source(produced, done, scope_owners[:8]))
     outputs, runs = {}, []
+    delay = inputs.get("publish_delay_iters", 0)
+    if delay and (len(batches) != 1 or "query" not in inputs):
+        raise ValueError("delayed_index_writer expects a single batch with a query")
+    scan_report = None
+
+    def scan(publish_key=None):
+        scan_outputs, report = _scan(
+            worker,
+            inputs,
+            programs,
+            work,
+            memories,
+            main,
+            index,
+            config,
+            scope_owners,
+            publish_key=publish_key,
+        )
+        outputs.update(scan_outputs)
+        return report
+
+    k_members = tuple(scope_owners[b] for b in inputs.get("k_members", range(8)))
     for batch, data in enumerate(batches):
         key_inputs = k.index_key_arguments(
             (*inputs["key_parameters"], data["rotation"]), indexer_qw.index_transform_operand({}), rows=4
@@ -252,25 +282,32 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
                 kernel_id=indexer_qw.KERNEL_IDS["k"],
                 gather_kernel_id=indexer_qw.QW_IDS["gather"],
                 observe_input=True,
-                k_members=scope_owners[:8],
+                k_members=k_members,
+                k_owner=scope_owners[inputs["k_owner"]] if "k_owner" in inputs else k_members[0],
+                publish_delay_iters=delay,
             ),
             memories=memories,
+            placement=inputs.get("k_placement"),
             workspace_offset=batch * 256 * 1024,
             global_offset=(128 + batch * 64) * 1024**2,
             device_ids=device_ids,
         )
         delivery, writeback = key.register_transport(worker, build_dir=work / "build-index-transfer", pto_isa_root=pin)
 
-        def launch(orch, _args, _config):
-            key.launch(
+        def publish_key(orch, dependencies):
+            return key.launch(
                 orch,
                 k_handles,
                 _named_config(config, f"batch_{batch}/prepare"),
+                dependencies=dependencies,
                 delivery_handles=delivery,
                 writeback_handles=writeback,
             )
 
-        worker.submit(launch).wait(timeout=600)
+        if delay:
+            scan_report = scan(publish_key)
+        else:
+            worker.submit(lambda orch, _args, _config: publish_key(orch, ())).wait(timeout=600)
         outputs[f"records_{batch}"] = dict(endpoints=(key.outputs["records"],), dtype="u1", shape=(4, 68))
         outputs[f"k_input_{batch}"] = dict(endpoints=key.outputs["input_k64"], dtype="bf16", shape=(128, 64))
         if not latents:
@@ -297,21 +334,8 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
         runs.append(dict(batch=batch, index=key, latest=plan))
     outputs.update(c1_cache.cache_outputs(main, index, page_tables=False))
     outputs["compressed_pool"] = dict(outputs["compressed_pool"], owners=(0,))
-    scan_report = None
-    if "query" in inputs:
-        scan_outputs, scan_report = _scan(
-            worker,
-            inputs["query"],
-            programs,
-            work,
-            memories,
-            main,
-            index,
-            batches[0]["start"],
-            _named_config(config, "scan"),
-            scope_owners,
-        )
-        outputs.update(scan_outputs)
+    if "query" in inputs and not delay:
+        scan_report = scan()
     return outputs, runs, scan_report
 
 

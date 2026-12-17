@@ -11,10 +11,10 @@
 #include "../../../../common/core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 11 * a.scalar<unsigned>(0) + 7 + dsv41::CoreListWords};
+    return {.expected_arg_count = 11 * a.scalar<unsigned>(0) + 8 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 7);
+    const dsv41::CoreList cores(a, 8);
     const unsigned count = a.scalar<unsigned>(0), pipeline = a.scalar<unsigned>(1), rows = a.scalar<unsigned>(2),
                    mode = a.scalar<unsigned>(3), owner = a.scalar<unsigned>(4);
     if (!count || count > 8) __builtin_trap();
@@ -37,7 +37,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
                 blocks[rank].add_input(a.tensor(rank * 11 + field).ref());
             else blocks[rank].add_inout(a.tensor(rank * 11 + field).ref());
         }
-        if (pipeline) blocks[rank].add_scalar(rows, owner, rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6));
+        if (pipeline)
+            blocks[rank].add_scalar(
+                rows, owner, rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6), a.scalar<uint64_t>(7)
+            );
         else blocks[rank].add_scalar(mode);
         launch.placement.emplace_back(cores.core_at(rank));
         launch.block_args.push_back(&blocks[rank]);

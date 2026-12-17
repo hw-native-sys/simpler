@@ -38,7 +38,7 @@ def execute(engine, logical):
     torch = engine.torch
     w = engine.tensor(logical["wk"], torch.bfloat16)
     actual = {}
-    for batch, (x_arr, _) in enumerate(logical["batches"]):
+    for batch, x_arr in enumerate(logical["batches"]):
         suffix = f"_{batch}" if len(logical["batches"]) > 1 else ""
         x = engine.tensor(x_arr, torch.bfloat16)
         proj = engine.npu.npu_fused_matmul(x, w.T, fused_op_type="16cast32")
@@ -54,7 +54,7 @@ def input_sha256(logical):
         arr = np.ascontiguousarray(logical[name])
         digest.update(json.dumps([name, arr.dtype.str, list(arr.shape)], separators=(",", ":")).encode("ascii") + b"\n")
         digest.update(memoryview(arr).cast("B"))
-    for idx, (x, _) in enumerate(logical["batches"]):
+    for idx, x in enumerate(logical["batches"]):
         arr = np.ascontiguousarray(x)
         digest.update(
             json.dumps([f"x_{idx}", arr.dtype.str, list(arr.shape)], separators=(",", ":")).encode("ascii") + b"\n"

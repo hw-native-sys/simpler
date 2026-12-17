@@ -12,6 +12,13 @@ The default path quantizes BF16 RoPE directly using E2M1 nearest-even.
 | `cross_page_two_batches` | Token starts 251 and 259, compressed positions 125–132, carry and both K inputs |
 | `key_midpoints` | Direct normalized input, exact RoPE, FP4 ties and adjacent BF16 values |
 | `scan_top512` | Start 1059, 120 local Q and weight views, every live score and the ordered Top-512 |
+| `delayed_index_writer` | Q and weights precede K on child 0, Cores 8–15. Rank 3 on Core 11 delays publication to cache Cores 0–7. Scan depends on the completed writeback in the same Run. |
+
+The delayed case checks the actual record and replica endpoints, all split
+codes and scales, and the resulting scan scores and selections. Synchronization
+capture checks the last writeback return against the first Retrieval launch.
+The [L2 regression](../layers/l2_c2_full/tensor-shapes.md) separately exercises
+the host wait between Runs.
 
 The double batch retains a separate first-batch latent. The two-batch
 Compressor writes both main-cache updates and provides the final latent.

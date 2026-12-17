@@ -52,11 +52,24 @@ __attribute__((noinline)) void project_shard(BF16 *x, BF16 *weight, float *outpu
 constexpr unsigned ChunksPerPe = ColsPerPe / ChunkCols;
 constexpr unsigned rotation(unsigned pe) { return pe * (ComputeCores / Pes); }
 
+constexpr unsigned projection_owner(unsigned row, unsigned pe, unsigned chunk) {
+    return (row * ChunksPerPe + chunk + rotation(pe)) % ComputeCores;
+}
+
+static_assert([] {
+    unsigned segments = 0;
+    for (unsigned row = 0; row < Rows; ++row)
+        for (unsigned pe = 0; pe < Pes; ++pe)
+            for (unsigned chunk = 0; chunk < ChunksPerPe; ++chunk)
+                segments += projection_owner(row, pe, chunk) != row;
+    return segments == 126;
+}());
+
 void gather_projection(const peer::Group &lane, unsigned pe) {
     const unsigned row = lane.rank();
     exchange::gather_segments(lane, pe, row < Rows ? ChunksPerPe * Pes : 0, [=](unsigned index) {
         const unsigned chunk = index / Pes;
-        const unsigned owner = (row * ChunksPerPe + chunk + rotation(pe)) % ComputeCores;
+        const unsigned owner = projection_owner(row, pe, chunk);
         const unsigned col = pe * ColsPerPe + chunk * ChunkCols;
         const unsigned offset = layout::PARTIAL + (row * Channels + col) * sizeof(float);
         return exchange::Segment{owner, offset, offset, owner == row ? 0u : 128u};
@@ -134,21 +147,6 @@ __attribute__((noinline)) void write_main_row(
     }
 }
 
-constexpr unsigned QueryShards = 128, QueryRowBytes = 17, LatentRowBytes = Channels * sizeof(BF16);
-
-void gather_index_q_c1(peer::Group lane, unsigned pe) {
-    exchange::gather_segments(lane, pe, Rows * QueryShards, [](unsigned index) {
-        const unsigned shard = index / Rows, row = index % Rows;
-        const unsigned from = layout::Q_SOURCE + (shard / ComputeCores * Rows + row) * QueryRowBytes;
-        const unsigned to = layout::Q_GATHER + (row * QueryShards + shard) * QueryRowBytes;
-        return exchange::Segment{shard % ComputeCores, from, to, QueryRowBytes};
-    });
-    exchange::gather_segments(lane, pe, Rows * Pes, [&](unsigned index) {
-        const unsigned row = index / Pes;
-        const unsigned offset = layout::LATENT + index * (LatentRowBytes / Pes);
-        return exchange::Segment{row, offset, offset, row == lane.rank() ? 0u : LatentRowBytes / Pes};
-    });
-}
 }  // namespace
 }  // namespace dsv41::compressor_wkv
 using namespace dsv41::compressor_wkv;
@@ -161,6 +159,7 @@ extern "C" void compress_wkv_c1_k64(int64_t *args) {
     const unsigned rank = args[4], device = args[5], phase = args[6], pe = get_pe_id();
     const bool collect = args[7], main_cache = args[8];
     const uint64_t start = args[9];
+    if (phase > 2) __builtin_trap();
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
     auto *partial = reinterpret_cast<float *>(base + layout::PARTIAL);
@@ -187,21 +186,10 @@ extern "C" void compress_wkv_c1_k64(int64_t *args) {
                     rmsnorm_shard(
                         partial + rank * 512 + pe * 128,
                         reinterpret_cast<float *>(constants + layout::GAMMA) + pe * 128,
-                        reinterpret_cast<BF16 *>(base + layout::LATENT) + rank * 512 + pe * 128
+                        reinterpret_cast<BF16 *>(base + layout::LATENT) + pe * 128
                     );
             });
-        if (collect) {
-            const unsigned shards = 1 + (rank + ComputeCores < QueryShards);
-            lane.publish_striped(base + layout::Q_SOURCE, shards * Rows * QueryRowBytes, pe);
-            if (rank < 8) lane.publish(base + layout::LATENT + rank * 1024 + pe * 256, 256);
-        }
-    } else if (phase == 3 && collect) {
-        gather_index_q_c1(lane, pe);
     }
 }
 
-extern "C" void gather_index_q_c1(int64_t *args) { compress_wkv_c1_k64(args); }
-extern "C" void kernel_entry(int64_t *args) {
-    if (args[6] == 3) gather_index_q_c1(args);
-    else compress_wkv_c1_k64(args);
-}
+extern "C" void kernel_entry(int64_t *args) { compress_wkv_c1_k64(args); }

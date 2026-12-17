@@ -63,6 +63,7 @@ class Binding:
     quant_mode: int
     observe_input: bool
     traffic: dict
+    publish_delay_iters: int = 0
 
     @property
     def placement(self):
@@ -234,6 +235,9 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
     mode = inputs.get("quant_mode", 0)
     if mode not in ((0, 1, 2) if pipeline else (0, 1)):
         raise ValueError("invalid K quantization mode")
+    publish_delay_iters = inputs.get("publish_delay_iters", 0)
+    if type(publish_delay_iters) is not int or publish_delay_iters < 0:
+        raise ValueError("K publish_delay_iters must be a non-negative integer")
     required = dict(gamma=((128,), "<u2"), sine=((rows, 64), "<f4"), cosine=((rows, 64), "<f4"), ht=((128, 128), "<u2"))
     if not pipeline:
         required["reduced"] = ((3, 128), "<f4")
@@ -435,6 +439,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         members.index(owner),
         inputs.get("kernel_id", 4) if pipeline else 0,
         int(cache is not None),
+        publish_delay_iters,
         *pack_core_list(cores),
     ):
         args.add_scalar(scalar)
@@ -456,4 +461,5 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         mode,
         observe_input,
         traffic,
+        publish_delay_iters,
     )
