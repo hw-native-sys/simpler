@@ -804,42 +804,28 @@ static uint32_t bank_for_region(const RegionBanks &banks, std::size_t region_ind
     }
 }
 
-/**
- * The facts `RunResourceGrowth` decides against, from this runner's own state.
- *
- * Every answer below is a lookup; none of them is a policy. The reservations
- * are snapshotted once on construction, so one trim reads one consistent view
- * of what the endpoint holds rather than re-locking per slot.
- */
+// Snapshot occupied slots and banks once at the start of each trim,
+// whether requested directly or triggered by allocation pressure.
 class DeviceRunnerBase::RunResourceEndpointView final : public RunResourceEndpoint {
 public:
     explicit RunResourceEndpointView(DeviceRunnerBase *runner) :
-        runner_(runner),
-        granted_(runner->granted_run_resource_sets_),
-        reservations_(granted_),
-        announces_(granted_) {
-        reserved_ = runner_->snapshot_native_run_reservations(reservations_.data(), reservations_.size());
-        for (std::size_t i = 0; i < granted_; ++i) {
-            const uint32_t bank = static_cast<uint32_t>(i);
-            announces_[i] = ArenaRegionAnnounce{runner_, RegionBanks{bank, bank, bank}};
+        runner_(runner) {}
+
+    std::size_t begin_trim() override {
+        runner_->workspace_.detach_idle_execution_inputs();
+        rows_.assign(runner_->granted_run_resource_sets_, {});
+        std::lock_guard<std::mutex> lk(runner_->native_run_mu_);
+        for (const auto &reservation : runner_->native_run_reservations_) {
+            if (reservation.owner == nullptr) continue;
+            rows_[reservation.pipeline_slot].slot_reserved = true;
+            rows_[reservation.arena_bank].bank_reserved = true;
         }
+        return rows_.size();
     }
 
-    std::size_t run_resource_sets() const override { return granted_; }
+    bool slot_reserved(uint32_t slot) const override { return rows_[slot].slot_reserved; }
 
-    bool slot_reserved(uint32_t slot) const override {
-        for (std::size_t i = 0; i < reserved_; ++i) {
-            if (reservations_[i].pipeline_slot == slot) return true;
-        }
-        return false;
-    }
-
-    bool bank_reserved(uint32_t slot) const override {
-        for (std::size_t i = 0; i < reserved_; ++i) {
-            if (reservations_[i].arena_bank == slot) return true;
-        }
-        return false;
-    }
+    bool bank_reserved(uint32_t bank) const override { return rows_[bank].bank_reserved; }
 
     bool plan_live(uint32_t slot) const override {
         return runner_->auto_admission_.plan(slot).phase != AutoAdmissionState::Phase::None;
@@ -854,13 +840,14 @@ public:
     std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) override {
         constexpr std::size_t kRegionCount = static_cast<std::size_t>(WorkspaceManager::ArenaRegion::kCount);
         if (out == nullptr || capacity < kRegionCount) return 0;
-        if (slot >= granted_ || runner_->arena_banks_[slot] == nullptr) return 0;
+        if (slot >= rows_.size() || runner_->arena_banks_[slot] == nullptr) return 0;
         ArenaBank &bank = *runner_->arena_banks_[slot];
         auto region_gave_up = [](void *ctx, std::size_t region_index, ArenaRegionDisposition what, void *base) {
             auto *a = static_cast<ArenaRegionAnnounce *>(ctx);
             a->runner->note_arena_region_disposition(bank_for_region(a->banks, region_index), what, base);
         };
-        void *announce_ctx = &announces_[slot];
+        rows_[slot].announce = {runner_, RegionBanks{slot, slot, slot}};
+        void *announce_ctx = &rows_[slot].announce;
         out[0] = ArenaRegionRequest{
             &bank.gm_heap->arena, &bank.gm_heap->cached_size, 0, "gm_heap", nullptr, nullptr, region_gave_up,
             announce_ctx
@@ -889,22 +876,18 @@ public:
 
     void withdraw_run_resource_proof(uint32_t slot) override { runner_->clear_run_resource_proof(slot); }
 
-    void trim_idle_scratch() override { runner_->workspace_.detach_idle_execution_inputs(); }
-
     int reclaim_obsolete() override { return runner_->reclaim_workspace_obsolete(); }
 
 private:
-    DeviceRunnerBase *runner_;
-    std::size_t granted_;
-    std::vector<NativeRunReservationRow> reservations_;
-    std::vector<ArenaRegionAnnounce> announces_;
-    std::size_t reserved_{0};
-};
+    struct TrimRow {
+        bool slot_reserved{false};
+        bool bank_reserved{false};
+        ArenaRegionAnnounce announce{};
+    };
 
-bool DeviceRunnerBase::growth_still_blocked(uint32_t pipeline_slot, AutoAdmissionState::Phase phase) {
-    RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view).still_blocked(pipeline_slot, phase);
-}
+    DeviceRunnerBase *runner_;
+    std::vector<TrimRow> rows_;
+};
 
 int DeviceRunnerBase::claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase) {
     if (!auto_admission_.enabled()) return 0;
