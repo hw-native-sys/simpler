@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "host_build_graph/host/tensormap.h"
+#include "host_build_graph/host/dep_compute.h"
 #include "host_build_graph/task_id.h"
 
 namespace {
@@ -430,4 +431,153 @@ TEST(HbgTensorMapOverlap, FastPathsMatchReferenceAcross1DAndMultiDimViews) {
             }
         }
     }
+}
+
+TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDepCompute) {
+    // M1 counterexample 1: shape=[0,4], stride=[4,1], buffer.size=4 -> NO_OVERLAP (empty view).
+    // M1 counterexample 2: shape=[1,4], stride=[8,1], buffer.size=4 -> OTHER (len-1 non-standard stride).
+    const uint32_t s_empty[] = {0, 4};
+    const uint32_t st_empty[] = {4, 1};
+    auto t_empty = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(0x9000), s_empty, st_empty, 2, DataType::INT8, false, 0
+    );
+    t_empty.buffer.size = 4;
+    ChipTensorMapEntry e_empty{};
+    e_empty.copy_from_tensor(t_empty);
+    EXPECT_EQ(e_empty.check_overlap(t_empty), OverlapStatus::NO_OVERLAP);
+    EXPECT_EQ(e_empty.check_overlap(t_empty), reference_check_overlap(e_empty, t_empty));
+
+    const uint32_t s_len1[] = {1, 4};
+    const uint32_t st_len1[] = {8, 1};
+    auto t_len1 = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(0xA000), s_len1, st_len1, 2, DataType::INT8, false, 0
+    );
+    t_len1.buffer.size = 4;
+    ChipTensorMapEntry e_len1{};
+    e_len1.copy_from_tensor(t_len1);
+    EXPECT_EQ(e_len1.check_overlap(t_len1), OverlapStatus::OTHER);
+    EXPECT_EQ(e_len1.check_overlap(t_len1), reference_check_overlap(e_len1, t_len1));
+
+    // Verify INPUT fanin via dep_compute (empty view must add 0 fanin edges) and
+    // INOUT entry retention (len-1 non-standard stride must NOT retire prior writer entry).
+    ChipTensorMap tm;
+    ASSERT_TRUE(tm.init(64, 64, 64));
+    tm.insert(t_empty, TaskId::make_global(1));
+    tm.insert(t_len1, TaskId::make_global(2));
+    ASSERT_EQ(tm.current_used(), 2);
+
+    // INPUT on empty [0,4]: lookup_input_fast and compute_task_fanin must produce 0 fanins.
+    {
+        std::vector<TaskId> deps;
+        tm.lookup_input_fast(
+            t_empty,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(deps.empty());
+
+        TensorRef refs[1];
+        refs[0] = &t_empty;
+        TensorArgType tags[1] = {TensorArgType::INPUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+        std::vector<TaskId> dep_ids;
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [&](TaskId pid) {
+            dep_ids.push_back(pid);
+            return true;
+        }));
+        EXPECT_TRUE(dep_ids.empty());
+    }
+
+    // INOUT on [1,4] stride=[8,1]: returns OTHER, emits producer 2, and retains entry in TensorMap.
+    {
+        TensorRef refs[1];
+        refs[0] = &t_len1;
+        TensorArgType tags[1] = {TensorArgType::INOUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+        std::vector<TaskId> dep_ids;
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [&](TaskId pid) {
+            dep_ids.push_back(pid);
+            return true;
+        }));
+        ASSERT_EQ(dep_ids.size(), 1U);
+        EXPECT_EQ(dep_ids[0], TaskId::make_global(2));
+        EXPECT_EQ(tm.current_used(), 2);
+    }
+
+    // Direct lookup_input_fast on non-empty contiguous views + already_seen skip.
+    {
+        const uint32_t s1[] = {16};
+        auto t_ok = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xB000), s1, 1, DataType::FLOAT32);
+        tm.insert(t_ok, TaskId::make_global(3));
+        std::vector<TaskId> seen_deps;
+        tm.lookup_input_fast(
+            t_ok,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        ASSERT_EQ(seen_deps.size(), 1U);
+        EXPECT_EQ(seen_deps[0], TaskId::make_global(3));
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_ok,
+            [](TaskId pid) {
+                return pid == TaskId::make_global(3);
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+    }
+
+#if SIMPLER_TENSORMAP_PROFILING
+    // M5: verify Level-4 TensorMap profiling counts match with dep-graph recording off vs on.
+    {
+        const uint32_t s1[] = {8};
+        auto t_prof = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xC000), s1, 1, DataType::FLOAT32);
+        tm.insert(t_prof, TaskId::make_global(5));
+        TensorRef refs[1];
+        refs[0] = &t_prof;
+        TensorArgType tags[1] = {TensorArgType::INPUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+
+        // chip_tensormap_get_profiling() reads and resets the global counters.
+        (void)chip_tensormap_get_profiling();
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [](TaskId) {
+            return true;
+        }));
+        const auto prof_plain = chip_tensormap_get_profiling();
+        EXPECT_EQ(prof_plain.lookup_count, 1ULL);
+        EXPECT_EQ(prof_plain.overlap_hits, 1ULL);
+        EXPECT_GE(prof_plain.lookup_chain_total, 1ULL);
+
+        struct DummyAnnotate {
+            void creator(int32_t, const simpler::hbg::Tensor &, TaskId) const {}
+            void tensormap(int32_t, const simpler::hbg::Tensor &, const ChipTensorMapEntry &, OverlapStatus) const {}
+        };
+        EXPECT_TRUE(compute_task_fanin(
+            di, tm, false,
+            [](TaskId) {
+                return true;
+            },
+            DummyAnnotate{}
+        ));
+        const auto prof_annotated = chip_tensormap_get_profiling();
+        EXPECT_EQ(prof_plain.lookup_count, prof_annotated.lookup_count);
+        EXPECT_EQ(prof_plain.overlap_hits, prof_annotated.overlap_hits);
+        EXPECT_EQ(prof_plain.lookup_chain_total, prof_annotated.lookup_chain_total);
+    }
+#endif
 }

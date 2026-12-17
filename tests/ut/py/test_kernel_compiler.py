@@ -275,3 +275,16 @@ def test_compile_cache_token_preserves_every_incore_toolchain_token(monkeypatch)
     token = compiler.compile_cache_token("host_build_graph", ["aiv", "aic"])
 
     assert token["incore"] == {"variants": [tokens["aic"], tokens["aiv"]]}
+
+
+def test_hbg_orchestration_flags_keep_assertions_enabled_without_ndebug():
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    compiler = kernel_compiler.KernelCompiler("a5sim")
+    toolchain = compiler._orchestration_toolchain("host_build_graph")
+    flags = compiler._orchestration_runtime_compile_flags(toolchain, "host_build_graph")
+
+    assert "-Os" in flags
+    assert "-O3" not in flags
+    assert "-DNDEBUG" not in flags
+    assert "-DSIMPLER_HBG_INLINE_ORCH_CONTEXT=1" not in flags

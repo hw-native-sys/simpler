@@ -213,30 +213,29 @@ struct alignas(64) ChipTensorMapEntry {
             return OverlapStatus::OTHER;
         }
 
-        // Fast path: identical contiguous zero-offset full-buffer views (common case
-        // in HBG orchestration). Check cache-line-1 shapes first before touching line 2.
+        // Fast path: identical non-empty strictly row-major zero-offset full-buffer views
+        // (common case in HBG orchestration). Requires every dim > 0, exact standard row-major
+        // strides (so length-1 dims with arbitrary strides fall through to L2), and a
+        // non-overflowing element product matching buffer.size.
         if (start_offset == 0 && input.start_offset == 0 && is_contiguous && input.is_contiguous &&
-            input.dtype == dtype && input.ndims == ndims && ndims > 0) {
-            bool same_shape = true;
-            for (uint32_t i = 0; i < ndims; ++i) {
-                if (input.shapes[i] != shapes[i]) {
-                    same_shape = false;
+            input.dtype == dtype && input.ndims == ndims && ndims > 0 && extent_elem_cache != 0 &&
+            input.extent_elem_cache == extent_elem_cache) {
+            bool strict_row_major = true;
+            uint64_t expected_stride = 1;
+            for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
+                const uint32_t dim = shapes[i];
+                if (dim == 0 || input.shapes[i] != dim || strides[i] != expected_stride ||
+                    input.strides[i] != expected_stride || expected_stride > UINT64_MAX / dim) {
+                    strict_row_major = false;
                     break;
                 }
+                expected_stride *= dim;
             }
-            if (same_shape && input.extent_elem_cache == extent_elem_cache && strides[ndims - 1] == 1) {
-                bool same_stride = true;
-                for (uint32_t i = 0; i < ndims; ++i) {
-                    if (input.strides[i] != strides[i]) {
-                        same_stride = false;
-                        break;
-                    }
-                }
-                if (same_stride && extent_elem_cache != 0) {
-                    const uint64_t elem_size = get_element_size(dtype);
-                    if (elem_size != 0 && extent_elem_cache * elem_size == input.buffer.size) {
-                        return OverlapStatus::COVERED;
-                    }
+            if (strict_row_major && expected_stride == extent_elem_cache) {
+                const uint64_t elem_size = get_element_size(dtype);
+                if (elem_size != 0 && expected_stride <= input.buffer.size / elem_size &&
+                    expected_stride * elem_size == input.buffer.size) {
+                    return OverlapStatus::COVERED;
                 }
             }
         }
@@ -586,6 +585,13 @@ struct ChipTensorMap {
      */
     template <typename AlreadySeenFn, typename Fn>
     void lookup_input_fast(const simpler::hbg::Tensor &tensor, AlreadySeenFn &&already_seen, Fn &&on_match) {
+#if SIMPLER_TENSORMAP_PROFILING
+        lookup(tensor, [&](ChipTensorMapEntry &entry, OverlapStatus) -> bool {
+            if (already_seen(entry.producer_task_id)) return true;
+            return on_match(entry);
+        });
+        return;
+#endif
         uint32_t bucket_index = hash(tensor.buffer.addr);
         ChipTensorMapEntry *cur_entry = buckets[bucket_index];
         if (cur_entry == nullptr) return;
@@ -593,14 +599,25 @@ struct ChipTensorMap {
         const bool in_contig = tensor.is_contiguous;
         const uint64_t in_begin = tensor.start_offset;
         uint64_t in_end = in_begin;
-        if (in_contig) {
+        bool in_exact = false;
+        if (in_contig && tensor.ndims > 0) {
             uint64_t n = 1;
+            bool ok = true;
             const uint32_t nd = tensor.ndims;
-            for (uint32_t i = 0; i < nd; ++i)
-                n *= tensor.shapes[i];
-            in_end = in_begin + n;
+            for (uint32_t i = 0; i < nd; ++i) {
+                const uint32_t dim = tensor.shapes[i];
+                if (dim == 0 || n > UINT64_MAX / dim) {
+                    ok = false;
+                    break;
+                }
+                n *= dim;
+            }
+            if (ok && n <= UINT64_MAX - in_begin) {
+                in_end = in_begin + n;
+                in_exact = true;
+            }
         }
-        const bool in_l1_exact = in_contig && (in_end > in_begin) && (tensor.ndims > 0);
+        const bool in_l1_exact = in_exact;
 
         while (cur_entry != nullptr) {
             ChipTensorMapEntry *next_entry = cur_entry->next_in_bucket;
@@ -616,10 +633,17 @@ struct ChipTensorMap {
                         } else {
                             const uint64_t ent_begin = cur_entry->start_offset;
                             uint64_t ent_n = 1;
+                            bool ent_ok = true;
                             const uint32_t nd = cur_entry->ndims;
-                            for (uint32_t i = 0; i < nd; ++i)
-                                ent_n *= cur_entry->shapes[i];
-                            if (ent_n != 0) {
+                            for (uint32_t i = 0; i < nd; ++i) {
+                                const uint32_t dim = cur_entry->shapes[i];
+                                if (dim == 0 || ent_n > UINT64_MAX / dim) {
+                                    ent_ok = false;
+                                    break;
+                                }
+                                ent_n *= dim;
+                            }
+                            if (ent_ok && ent_n <= UINT64_MAX - ent_begin) {
                                 const uint64_t ent_end = ent_begin + ent_n;
                                 overlaps = (in_end > ent_begin) && (ent_end > in_begin);
                             } else {

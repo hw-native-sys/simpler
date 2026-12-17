@@ -34,7 +34,6 @@
 #include <cstddef>
 #include <limits>
 #include <new>
-#include <chrono>
 #include <utility>
 
 #include "assert_compat.h"
@@ -311,6 +310,17 @@ struct PreparedTask {
     ChipTaskSlotState *slot_state = nullptr;
 };
 
+static inline void append_output_to_layout(OutputLayout &layout, int32_t index, const TensorCreateInfo &info) {
+    layout.offsets[index] = layout.total_output_size;
+    layout.buffer_sizes[index] = CHIP_ALIGN_UP(info.buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
+    layout.total_output_size += layout.buffer_sizes[index];
+}
+
+static inline void set_slot_task_attrs(OrchestratorState *orch, ChipTaskSlotState *slot_state, TaskAttrs task_attrs) {
+    slot_state->task_attrs = task_attrs;
+    if (task_attrs.allow_early_resolve()) orch->any_early_resolve = true;
+}
+
 namespace simpler::hbg {
 void calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
     layout.total_output_size = 0;
@@ -318,9 +328,7 @@ void calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
         if (args.tag(i) != TensorArgType::OUTPUT) {
             continue;
         }
-        layout.offsets[i] = layout.total_output_size;
-        layout.buffer_sizes[i] = CHIP_ALIGN_UP(args.tensor(i).create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
-        layout.total_output_size += layout.buffer_sizes[i];
+        append_output_to_layout(layout, i, args.tensor(i).create_info());
     }
 }
 }  // namespace simpler::hbg
@@ -384,9 +392,9 @@ static bool prepare_task(
 
     out->payload->prefetch(args.tensor_count(), args.scalar_count());
 
-    // prepare_task does NO payload writes: all payload content (tensors/scalars +
-    // early-dispatch fields) is initialized in TaskPayload::init, the
-    // single payload-init point, which runs before Orch-side wiring publish.
+    // prepare_task does NO payload writes: ordinary/dummy payloads are initialized
+    // in TaskPayload::init before wiring publish (hidden-alloc tasks initialize
+    // their output-only payloads directly in alloc_tensors).
 
     // Fields already zeroed by the reset_for_reuse() above:
     //   wake_list_head=nullptr, next_in_wake_list=nullptr,
@@ -396,8 +404,7 @@ static bool prepare_task(
     out->slot_state->total_required_subtasks = static_cast<int16_t>(total_required_subtasks);
     out->slot_state->logical_block_num = block_num;
     out->slot_state->active_mask = active_mask;
-    out->slot_state->task_attrs = task_attrs;
-    if (task_attrs.allow_early_resolve()) orch->any_early_resolve = true;
+    set_slot_task_attrs(orch, out->slot_state, task_attrs);
     out->slot_state->may_defer = args.launch_spec.may_defer();
     if (args.launch_spec.phase_anchor()) orch->phase_anchors.push_back(out->alloc_result.task_id);
     out->slot_state->task_kind = active_mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL;
@@ -730,7 +737,7 @@ static TaskOutputTensors submit_task_common(
     task.packed_buffer_base = prepared.alloc_result.packed_base;
     task.packed_buffer_end = prepared.alloc_result.packed_end;
 
-    payload.init(args, result, prepared.alloc_result, const_cast<OutputLayout &>(layout));
+    payload.init(args, result, prepared.alloc_result, layout);
     payload.predicate = resolved_predicate;
     ORCH_STEP_LAP(g_orch_args_ns);
 
@@ -811,10 +818,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
         for (int32_t i = 0; i < tc; ++i) {
             const TensorArgType tag = tags[i];
             if (tag == TensorArgType::OUTPUT) {
-                pre_layout.offsets[i] = pre_layout.total_output_size;
-                pre_layout.buffer_sizes[i] =
-                    CHIP_ALIGN_UP(tensors[i].create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
-                pre_layout.total_output_size += pre_layout.buffer_sizes[i];
+                append_output_to_layout(pre_layout, i, tensors[i].create_info());
             } else {
                 const auto &t = tensors[i].ref();
                 if (__builtin_expect(t.address_space != AddressSpace::DEVICE, 0)) {
@@ -979,9 +983,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
                 );
                 return TaskOutputTensors{};
             }
-            layout.offsets[i] = layout.total_output_size;
-            layout.buffer_sizes[i] = CHIP_ALIGN_UP(tensors[i].create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
-            layout.total_output_size += layout.buffer_sizes[i];
+            append_output_to_layout(layout, i, tensors[i].create_info());
         }
     }
     if (__builtin_expect(tc <= 0, 0)) {
@@ -1052,8 +1054,9 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     slot_state.total_required_subtasks = 0;
     slot_state.logical_block_num = block_num;
     slot_state.active_mask = LaneMask{};
-    slot_state.task_attrs = TaskAttrs{};
-    slot_state.task_attrs.set_early_resolve(true);
+    TaskAttrs alloc_attrs{};
+    alloc_attrs.set_early_resolve(true);
+    set_slot_task_attrs(orch, &slot_state, alloc_attrs);
     slot_state.may_defer = args.launch_spec.may_defer();
     if (__builtin_expect(args.launch_spec.phase_anchor(), 0)) orch->phase_anchors.push_back(alloc_result.task_id);
     slot_state.task_kind = TaskKind::DUMMY;

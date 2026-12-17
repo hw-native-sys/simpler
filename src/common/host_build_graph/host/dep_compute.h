@@ -136,6 +136,7 @@ template <typename Emit, typename Annotate = NoDepAnnotate, typename AlreadySeen
         }
 
         bool fatal = false;
+#if !SIMPLER_TENSORMAP_PROFILING
         if constexpr (std::is_same_v<Annotate, NoDepAnnotate>) {
             if (ptype == TensorArgType::INPUT) {
                 tensor_map.lookup_input_fast(*tensor, already_seen, [&](ChipTensorMapEntry &entry) -> bool {
@@ -157,7 +158,9 @@ template <typename Emit, typename Annotate = NoDepAnnotate, typename AlreadySeen
                     return true;
                 });
             }
-        } else {
+        } else
+#endif
+        {
             tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
                 if (!emit(entry.producer_task_id)) {
                     fatal = true;

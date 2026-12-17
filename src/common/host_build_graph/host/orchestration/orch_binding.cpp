@@ -19,20 +19,20 @@
  */
 #include "host_build_graph/common.h"
 
+namespace {
 // Plain global (not thread_local) to avoid glibc TLSDESC stale-resolution
 // crash (BZ #32412) when the orchestration SO is dlclose'd/re-dlopen'd
 // between execution rounds. All orchestrator threads bind the same context
 // value, so per-thread storage is unnecessary.
-extern "C" {
-__attribute__((visibility("hidden"))) OrchContext *g_hbg_current_orch_context = nullptr;
-}
+OrchContext *g_current_orch_context = nullptr;
+}  // namespace
 
 extern "C" __attribute__((visibility("default"))) void framework_bind_orch_context(OrchContext *ctx) {
-    g_hbg_current_orch_context = ctx;
+    g_current_orch_context = ctx;
 }
 
 // Keep the accessor local to this .so so orchestration helpers do not
 // accidentally bind to a same-named symbol in the loading binary.
 extern "C" __attribute__((visibility("hidden"))) OrchContext *framework_current_orch_context() {
-    return g_hbg_current_orch_context;
+    return g_current_orch_context;
 }

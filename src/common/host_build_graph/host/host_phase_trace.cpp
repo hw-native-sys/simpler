@@ -289,9 +289,8 @@ host_phase_record(uint64_t start_ns, uint64_t end_ns, uint32_t kind, uint64_t pa
     if (!s.active.load(std::memory_order_acquire) || kind >= kHostPhaseKindCount || end_ns < start_ns) {
         return;
     }
-    // ORCH_PHASE_END calls this on every submit-level operation, so the load
-    // above stays the whole cost when tracing is off. Admission then re-checks
-    // under the in-flight claim, which is what actually closes the boundary.
+    // ORCH_PHASE_END checks host_phase_trace_is_active() inline before calling
+    // here; this acquire load + RecordAdmission closes the disable boundary.
     uint32_t claimed_generation = 0;
     ProducerLane *lane = producer_lane(s, claimed_generation);
     if (lane == nullptr) {

@@ -89,14 +89,7 @@ static_assert(offsetof(OrchContext, ops) == 0, "OrchContext ops layout drift");
 // Inline Convenience Wrappers (call through ops table)
 // =============================================================================
 
-#if defined(SIMPLER_HBG_INLINE_ORCH_CONTEXT)
-extern "C" {
-extern __attribute__((visibility("hidden"))) OrchContext *g_hbg_current_orch_context;
-}
-static inline __attribute__((always_inline)) OrchContext *current_orch_context() { return g_hbg_current_orch_context; }
-#else
 static inline OrchContext *current_orch_context() { return framework_current_orch_context(); }
-#endif
 
 // Where the previous submission on this thread left off, so the generated code's own
 // work between two submissions can be named rather than showing as an unattributed gap.

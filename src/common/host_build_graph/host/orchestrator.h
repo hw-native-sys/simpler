@@ -205,7 +205,6 @@ struct OrchestrationScratch {
     std::unique_ptr<uint32_t[]> fanin_seen_epoch;
     size_t fanin_seen_capacity{0};
     uint32_t fanin_seen_current_epoch{0};
-    std::shared_ptr<void> bound_calendar_cache;
 
     void swap_storage(OrchestratorState &orch) noexcept {
         std::swap(tensor_map, orch.tensor_map);

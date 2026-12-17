@@ -474,7 +474,7 @@ class KernelCompiler:
             # routines; -Os shrinks .text ~2.5x to reduce L1I/L2 instruction-cache misses
             # while keeping -O2-level register/scalar optimizations and faster compiles.
             flags = ["-Os" if flag == "-O3" else flag for flag in flags]
-            flags = [*flags, "-fvisibility-inlines-hidden", "-DNDEBUG", "-DSIMPLER_HBG_INLINE_ORCH_CONTEXT=1"]
+            flags = [*flags, "-fvisibility-inlines-hidden"]
         return flags
 
     @staticmethod

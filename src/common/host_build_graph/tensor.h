@@ -326,11 +326,11 @@ struct alignas(64) Tensor : TensorData {
         result.init_geometry_from(*this);
         result.ndims = new_ndims;
         result.manual_dep = in_manual_dep;
-        // Single reverse pass: write new shapes, accumulate row-major stride, track numel.
-        uint32_t s = 1;
+        // Single reverse pass: write new shapes, accumulate row-major stride, track numel in 64-bit.
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(new_ndims) - 1; i >= 0; --i) {
             result.shapes[i] = new_shapes[i];
-            result.strides[i] = s;
+            result.strides[i] = static_cast<uint32_t>(s);
             s *= new_shapes[i];
         }
         result.is_contiguous = true;

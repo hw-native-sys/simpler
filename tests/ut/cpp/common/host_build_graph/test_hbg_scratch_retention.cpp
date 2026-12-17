@@ -176,3 +176,71 @@ TEST_F(HbgScratchRetentionTest, StorageOutlivesTheRunWithoutRetainingItsState) {
     storage.swap_storage(next);
     EXPECT_EQ(next.tensor_map.entry_pool, nullptr);
 }
+
+TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedOnSubmit) {
+    // Low-dim uninitialized-tail TensorData copy contract (valid dims only) + 2^32 reshape extent.
+    simpler::hbg::Tensor low_dim;
+    const uint32_t s1[] = {8};
+    low_dim.init_external(gm_heap.data(), 32, s1, 1, DataType::FLOAT32, 0);
+
+    const uint32_t big_init[] = {16, 16, 16, 1024, 1024};
+    simpler::hbg::Tensor big_base;
+    big_base.init_external(reinterpret_cast<void *>(0x100000000ULL), uint64_t{1} << 32, big_init, 5, DataType::INT8, 0);
+    const uint32_t big_reshaped_shape[] = {16, 16, 16, 1024, 1024};
+    auto big_reshaped = big_base.reshape(big_reshaped_shape, 5);
+    EXPECT_EQ(big_reshaped.extent_elem_cache, uint64_t{1} << 32);
+    EXPECT_EQ(big_reshaped.numel(), uint64_t{1} << 32);
+
+    orch.begin_scope();
+    CoreTaskArgs args;
+    args.add_input(low_dim);
+    args.add_input(big_reshaped);
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    const auto submitted = orch.submit_task(kernels, args);
+    ASSERT_TRUE(submitted.task_id().is_valid());
+    orch.end_scope();
+
+    const auto &payload = sm_handle->header->tasks.storage_at(submitted.task_id().local_id()).payload;
+    ASSERT_EQ(payload.tensor_count, 2);
+    EXPECT_EQ(payload.tensor_data()[0].ndims, 1U);
+    EXPECT_EQ(payload.tensor_data()[0].shapes[0], 8U);
+    EXPECT_EQ(payload.tensor_data()[0].extent_elem_cache, 8ULL);
+    EXPECT_EQ(payload.tensor_data()[1].ndims, 5U);
+    EXPECT_EQ(payload.tensor_data()[1].extent_elem_cache, uint64_t{1} << 32);
+    EXPECT_EQ(payload.tensor_data()[1].numel(), uint64_t{1} << 32);
+}
+
+TEST_F(HbgScratchRetentionTest, FullFaninRowAcceptsDuplicateProducerAndRejects129thDistinct) {
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    orch.begin_scope();
+    std::vector<TaskId> producers;
+    producers.reserve(CHIP_MAX_FANIN + 1);
+    for (int i = 0; i < CHIP_MAX_FANIN + 1; ++i) {
+        CoreTaskArgs p_args;
+        const auto res = orch.submit_task(kernels, p_args);
+        ASSERT_TRUE(res.task_id().is_valid());
+        producers.push_back(res.task_id());
+    }
+
+    // 128 distinct producers + 1 duplicate of producer[0] must succeed with fanin_count == 128.
+    {
+        CoreTaskArgs ok_args;
+        std::vector<TaskId> deps(producers.begin(), producers.begin() + CHIP_MAX_FANIN);
+        deps.push_back(producers[0]);
+        ok_args.set_dependencies(deps.data(), static_cast<int32_t>(deps.size()));
+        const auto res = orch.submit_task(kernels, ok_args);
+        ASSERT_TRUE(res.task_id().is_valid());
+        EXPECT_FALSE(orch.is_fatal());
+        EXPECT_EQ(sm_handle->header->tasks.storage_at(res.task_id().local_id()).payload.fanin_count, CHIP_MAX_FANIN);
+    }
+
+    // 129 distinct producers must fail with fanin overflow.
+    {
+        CoreTaskArgs bad_args;
+        bad_args.set_dependencies(producers.data(), static_cast<int32_t>(producers.size()));
+        (void)orch.submit_task(kernels, bad_args);
+        EXPECT_TRUE(orch.is_fatal());
+    }
+}
