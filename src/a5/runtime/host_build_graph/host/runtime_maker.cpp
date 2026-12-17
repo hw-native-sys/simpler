@@ -170,6 +170,7 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     return 0;
 }
 
+extern "C" int runtime_calendar_group_supported_impl() { return 1; }
 extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
 
 extern "C" int
@@ -697,7 +698,7 @@ void release_scheduler_state(Runtime *runtime) {
 using simpler::percounter::HostPreparePlan;
 
 int create_scheduler_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, HostPreparePlan &plan,
     const sm_layout::HeapRebase &heap
 ) {
     const int32_t total_tasks = plan.total_tasks;
@@ -1030,6 +1031,13 @@ int32_t run_host_orchestration(
         LOG_ERROR("host-orch: worker_count %d yields no clusters", runtime->get_worker_count());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    orchestrator.calendar_supported = true;
+    if (const auto *group = api->calendar_phase_group();
+        group != nullptr && (group->capabilities & (CALENDAR_GROUP_CONTROLLED | CALENDAR_GROUP_STORAGE)) ==
+                                (CALENDAR_GROUP_CONTROLLED | CALENDAR_GROUP_STORAGE)) {
+        orchestrator.calendar_rank = group->rank;
+        orchestrator.calendar_size = group->size;
+    }
     orch_bind_ops(&orch_ctx);
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
@@ -1207,6 +1215,7 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.phase_anchors = std::move(orchestrator.phase_anchors);
+    plan.calendar_contract = std::move(orchestrator.calendar);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1362,6 +1371,12 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         // The orch .so has its own framework_bind_orch_context and the context
         // pointer it sets (orchestration/common.cpp is compiled into it); resolve it
         // now so the per-run bind can set it before the .so's inline rt_submit_* run.
+        auto check_abi = reinterpret_cast<OrchCheckAbi>(dlsym(handle, "framework_check_orch_abi"));
+        if (!check_abi || !check_abi(ORCH_ABI_VERSION, sizeof(OrchOps), ORCH_CALENDAR_CAPABILITIES)) {
+            LOG_ERROR("host-orch: incompatible orchestration ABI or Calendar capabilities");
+            dlclose(handle);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         void *bind_sym = dlsym(handle, "framework_bind_orch_context");
         void *finish_sym = dlsym(handle, "framework_finish_orch");
         if (bind_sym == nullptr || finish_sym == nullptr) {

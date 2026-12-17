@@ -1255,7 +1255,7 @@ TEST_F(RangeCalendarCacheTest, ExpiredAndReplacedPlanTemplatesArePurgedFromPool)
         training.owns_training = true;
         std::vector<CalendarPhase> race_phases;
         ASSERT_TRUE(plan_calendar_phases(race_tasks, {}, &race_phases));
-        training.copy_outer_graph(race_tasks, {}, race_phases);
+        ASSERT_TRUE(training.copy_outer_graph(race_tasks, {}, {}, race_phases));
         shared_cache->outer_training.insert_or_assign(outer_hash, OuterTrainingSeed{2, 1, {baseline}});
         // Make task 2 much longer than tasks 0 and 1 so longest-output-first beats cold order.
         const std::array<uint64_t, 3> durations{100, 100, 5000};
@@ -1729,7 +1729,7 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsRangeImageWriteback) {
             training.owns_training = true;
             std::vector<CalendarPhase> flat;
             ASSERT_TRUE(plan_calendar_phases(phases[0].tasks, {}, &flat));
-            training.copy_outer_graph(phases[0].tasks, {}, flat);
+            ASSERT_TRUE(training.copy_outer_graph(phases[0].tasks, phases[0].contract, {}, flat));
             {
                 const std::scoped_lock lock(shared_cache->mutex);
                 shared_cache->outer_training.insert_or_assign(key_q, OuterTrainingSeed{1, 1, {plan_q}});

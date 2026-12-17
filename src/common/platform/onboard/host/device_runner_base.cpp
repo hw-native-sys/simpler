@@ -1681,6 +1681,19 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     if (device_out == nullptr || host_out == nullptr) return -1;
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    // A sample always allocates a fresh device block including alignment slack.
+    // Decline before changing either of the baseline execution bindings.
+    const size_t sample_bytes = bytes + (alignment - 1);
+    if (own_sample) {
+        if (sample_bytes > calendar_sample_limit - calendar_sample_bytes_) {
+            LOG_INFO(
+                "A5 Calendar memory sample_bytes=%zu sample_peak=%zu sample_limit=%zu rejected=%zu",
+                calendar_sample_bytes_, calendar_sample_peak_, calendar_sample_limit, sample_bytes
+            );
+            return -1;
+        }
+        calendar_samples_.reserve(calendar_samples_.size() + 1);
+    }
     auto free_pinned_host = [](void *ptr) {
         return static_cast<int>(rtFreeHost(ptr));
     };
@@ -1742,15 +1755,17 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     std::shared_ptr<RetainedSchedulerStorage> reported_storage;
     const bool private_generation = own_sample || kind == SchedulerStorageKind::Profiling;
     auto &storage = private_generation ? reported_storage : shared_scheduler_state_;
-    if (private_generation) retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
+    if (!own_sample && private_generation)
+        retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
+    int sample_rc = 0;
     const RetainedSchedulerStorage::Status status = PreparedRunResources::acquire_scheduler(
         storage, retired_prepared_schedulers_, bytes, alignment,
-        [this](size_t raw_bytes) -> void * {
+        [this, own_sample, &sample_rc](size_t raw_bytes) -> void * {
             // The tracking slot is taken before the device allocation, so the
             // bookkeeping that follows a successful one cannot fail or throw
             // and leave an untracked block behind.
             MemoryAllocator::Reservation reservation = mem_alloc_.begin_reservation();
-            return reservation.commit_alloc(raw_bytes);
+            return reservation.commit_alloc(raw_bytes, own_sample ? &sample_rc : nullptr);
         },
         [this](void *ptr) {
             return mem_alloc_.free(ptr);
@@ -1758,9 +1773,25 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         device_out
     );
     if (status == RetainedSchedulerStorage::Status::Ok) {
+        if (own_sample) {
+            calendar_samples_.push_back({storage, sample_bytes});
+            calendar_sample_bytes_ += sample_bytes;
+            calendar_sample_peak_ = std::max(calendar_sample_peak_, calendar_sample_bytes_);
+            LOG_INFO(
+                "A5 Calendar memory sample_bytes=%zu sample_peak=%zu sample_limit=%zu acquired=%zu status=%d",
+                calendar_sample_bytes_, calendar_sample_peak_, calendar_sample_limit, sample_bytes, sample_rc
+            );
+            // The allocator can return storage with an error. Keep that block
+            // charged for checked reclaim without exposing it to the caller.
+            if (sample_rc != 0) {
+                *device_out = nullptr;
+                return -1;
+            }
+            *sample_owner = storage;
+        } else if (private_generation) {
+            retired_prepared_schedulers_.push_back(storage);
+        }
         saved_unpinned.reset();
-        if (private_generation) retired_prepared_schedulers_.push_back(storage);
-        if (own_sample) *sample_owner = storage;
         bind.device = storage;
         *host_out = host;
         // A failed free leaves the superseded block tracked until teardown.
@@ -1878,6 +1909,10 @@ void DeviceRunnerBase::abandon_scheduler_state_storage() {
     for (auto &entry : retired_prepared_schedulers_)
         entry->abandon();
     retired_prepared_schedulers_.clear();
+    for (auto &sample : calendar_samples_)
+        sample.storage->abandon();
+    calendar_samples_.clear();
+    calendar_sample_bytes_ = 0;
     for (auto &bind : scheduler_state_storage_) {
         bind.execution.device.reset();
         bind.profiling.device.reset();
@@ -3458,7 +3493,9 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
     if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};
-    auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
+    auto &state = is_calendar_cache                            ? it->second.calendar_cache :
+                  kind == CallableHostStateKind::CalendarGroup ? it->second.calendar_group :
+                                                                 it->second.graph_config_structures;
     if (state == nullptr) state = factory();
     return state;
 }
@@ -4195,6 +4232,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         capture(reclaim_prepared_storage());
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
         capture(reclaim_pinned_host_storage_locked(/*include_active_slots=*/true));
+        if (!calendar_samples_.empty()) capture(PTO_RUNTIME_ERR_INVALID_STATE);
         bool has_live_pinned_host = !retired_pinned_host_storage_.empty();
         for (const auto &bind : scheduler_state_storage_) {
             if ((bind.execution.host && bind.execution.host->is_pinned()) ||
@@ -5289,20 +5327,23 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
             it = retired_submission_storage_.erase(it);
         }
     }
-    for (auto it = retired_prepared_schedulers_.begin(); it != retired_prepared_schedulers_.end();) {
-        if (it->use_count() > 1) {
-            ++it;
-            continue;
-        }
-        const int rc = (*it)->release_preserving_failure([this](void *ptr) {
+    const auto release_scheduler = [&](const std::shared_ptr<RetainedSchedulerStorage> &storage) {
+        if (storage.use_count() > 1) return false;
+        const int rc = storage->release_preserving_failure([this](void *ptr) {
             return mem_alloc_.free(ptr);
         });
-        if (rc != 0) {
-            if (first_error == 0) first_error = rc;
-            ++it;
-        } else {
-            it = retired_prepared_schedulers_.erase(it);
-        }
+        if (rc != 0 && first_error == 0) first_error = rc;
+        return rc == 0;
+    };
+    for (auto it = retired_prepared_schedulers_.begin(); it != retired_prepared_schedulers_.end();) {
+        if (release_scheduler(*it)) it = retired_prepared_schedulers_.erase(it);
+        else ++it;
+    }
+    for (auto it = calendar_samples_.begin(); it != calendar_samples_.end();) {
+        if (release_scheduler(it->storage)) {
+            calendar_sample_bytes_ -= it->bytes;
+            it = calendar_samples_.erase(it);
+        } else ++it;
     }
     // Match retired_submission_storage_ and c_api_shared.cpp's reclaim contract:
     // keep failed pinned frees retained for retry and report first_error rather

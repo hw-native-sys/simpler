@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <list>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,6 +33,7 @@
 
 #include "calendar_lane_refinement.h"
 #include "calendar_phases.h"
+#include "calendar_memory.h"
 #include "calendar_protocol_score.h"
 #include "calendar_template.h"
 #include "common/host_api.h"
@@ -57,6 +59,66 @@ inline std::atomic<uint64_t> &calendar_dfx_reference_build_counter() {
 inline std::atomic<uint64_t> &calendar_dfx_reference_compare_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
+}
+
+using CalendarKey = std::vector<uint64_t>;
+
+// Match the communication proof against the actual task structure even when
+// the caller reuses a bucket with different addresses or scalar arguments.
+template <class Emit>
+inline void visit_calendar_key(
+    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata,
+    Emit emit
+) {
+    emit(static_cast<uint64_t>(runtime.get_worker_count()));
+    emit(tasks.size());
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        const auto &task = tasks[id];
+        emit(task.active_mask);
+        emit(static_cast<uint64_t>(task.block_num));
+        emit(static_cast<uint64_t>(task.subtask_count));
+        emit(task.sync_start);
+        emit(task.inline_completed);
+        emit(static_cast<uint64_t>(task.fanin_count));
+        emit(static_cast<uint64_t>(task.graph_invocation));
+        emit(task.has_predicate);
+        emit(task.barrier_resources_available);
+        emit(task.may_defer);
+        emit(task.phase_anchor);
+        emit(static_cast<uint64_t>(task.timing_slot));
+        for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
+            if ((task.active_mask & (1U << lane)) != 0) emit(metadata[id].kernel_ids[lane]);
+        }
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge)
+            emit(task.fanin_ids[edge]);
+        emit(static_cast<uint64_t>(task.resource_count));
+        for (int32_t e = 0; e < task.resource_count; ++e)
+            emit(task.resource_ids[e]);
+        emit(task.port_count);
+        for (uint32_t i = 0; i < task.port_count; ++i) {
+            const auto &p = task.ports[i];
+            emit(p.round);
+            emit(static_cast<uint32_t>(p.role));
+            emit(p.first_block);
+            emit(p.block_count);
+            emit(p.contribution);
+            emit(p.window);
+            emit(p.participants);
+            emit(p.peers);
+            emit(p.predecessor);
+        }
+    }
+}
+
+inline CalendarKey make_calendar_key(
+    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
+) {
+    CalendarKey key;
+    key.reserve(2 + tasks.size() * 16);
+    visit_calendar_key(runtime, tasks, metadata, [&](uint64_t v) {
+        key.push_back(v);
+    });
+    return key;
 }
 
 struct CalendarDfxDifference {
@@ -128,6 +190,16 @@ inline uint64_t calendar_fingerprint(const void *data, size_t bytes) {
     return graph_hash_bytes(1469598103934665603ULL, data, bytes);
 }
 
+struct CalendarStructure {
+    explicit CalendarStructure(CalendarKey key) :
+        words(std::move(key)),
+        fingerprint(calendar_fingerprint(words.data(), words.size() * sizeof(uint64_t))) {}
+    CalendarKey words;
+    uint64_t fingerprint;
+    CalendarBudget::Lease charge;
+};
+using CalendarStructurePtr = std::shared_ptr<const CalendarStructure>;
+
 // Collision-free sub-Graph calendar identity: config_id is interned per Callable
 // via Graph Hash (graph_id + Config::hash()) and disambiguated by Config type
 // and Config::operator==; calendar_hash is the caller-supplied GraphSubmitOptions bucket.
@@ -184,6 +256,13 @@ public:
     }
 
     size_t count(const Key &key) const { return index_.count(&key); }
+
+    template <class Predicate>
+    const Value *find_if(Predicate predicate) const {
+        for (const auto &[key, value] : entries_)
+            if (predicate(key, value)) return &value;
+        return nullptr;
+    }
 
     const Value *find(const Key &key) const {
         const auto it = index_.find(&key);
@@ -255,6 +334,11 @@ public:
         index_.erase(it);
         entries_.erase(entry);
         return true;
+    }
+
+    bool evict_oldest() {
+        if (entries_.empty()) return false;
+        return erase(entries_.back().first);
     }
 
     void clear() {
@@ -453,6 +537,7 @@ struct CachedRangeCalendar {
         bool operator!=(const RangeImageKey &other) const { return !(*this == other); }
     };
     struct PhaseTemplate {
+        CalendarBudget::Lease charge;
         PhaseTemplateKey key;
         std::weak_ptr<const CalendarPlan> owner_plan;
         range_calendar_detail::PreparedRangeTemplate prepared;
@@ -467,17 +552,68 @@ struct CachedRangeCalendar {
 
 using CachedPhaseTemplate = CachedRangeCalendar::PhaseTemplate;
 
+struct CalendarGroupVersion;
+struct CalendarGroupPlan;
+
+// A controlled bucket keeps phase boundaries fixed. Its immutable reference
+// applies to both the seed and every plan selected from its samples.
+struct CalendarGroupBucket {
+    CalendarBudget::Lease charge;
+    CalendarStructurePtr structure;
+    CalendarDfxReference reference_structure;
+    std::vector<std::shared_ptr<CalendarGroupPlan>> phases;
+    uint32_t clusters{0};
+    uint32_t samples{0};
+};
+
+struct CalendarOuterKey {
+    uint64_t hash, structure_id;
+    bool operator==(const CalendarOuterKey &other) const {
+        return hash == other.hash && structure_id == other.structure_id;
+    }
+};
+struct CalendarOuterKeyHash {
+    size_t operator()(const CalendarOuterKey &key) const { return key.hash ^ key.structure_id; }
+};
+
 struct CalendarCache {
+    std::shared_ptr<CalendarBudget> budget{CalendarBudget::worker()};
+    std::weak_ptr<const CalendarStructure> recent_structure;
+    std::vector<uint8_t> probe_buffer;
+    static constexpr size_t DEFAULT_MAX_GROUP_VERSIONS = 128;
+    BoundedLruMap<uint64_t, std::shared_ptr<CalendarGroupVersion>> group_versions{DEFAULT_MAX_GROUP_VERSIONS};
     static constexpr size_t max_range_images = 8;
     static constexpr size_t max_phase_templates = 256;
     static constexpr size_t DEFAULT_MAX_OUTER = 128;
     static constexpr size_t DEFAULT_MAX_GRAPH_BUCKET = 512;
+    using GroupBucket = std::shared_ptr<const CalendarGroupBucket>;
+    BoundedLruMap<CalendarOuterKey, GroupBucket, CalendarOuterKeyHash> controlled_outer{DEFAULT_MAX_OUTER};
+    BoundedLruMap<GraphBucketKey, GroupBucket, GraphBucketKeyHash> controlled_graphs{DEFAULT_MAX_GRAPH_BUCKET};
     using PhaseTemplatePool = std::vector<std::shared_ptr<const CachedPhaseTemplate>>;
 
     std::mutex mutex;
     std::vector<std::shared_ptr<const CachedRangeCalendar>> range_images;
     PhaseTemplatePool phase_templates;
     uint64_t next_training_token{1};
+
+    // Oversize requests are one-shot. Under pressure drop reconstructible
+    // artifacts first, then least-recently-used proof and scope ownership.
+    CalendarBudget::Lease admit(size_t bytes) {
+        if (bytes > budget->limit) return {};
+        auto lease = CalendarBudget::acquire(budget, bytes);
+        if (lease) return lease;
+        const std::scoped_lock lock(mutex);
+        do {
+            if (!range_images.empty()) range_images.pop_back();
+            else if (!phase_templates.empty()) phase_templates.pop_back();
+            else if (!group_versions.evict_oldest() && !controlled_graphs.evict_oldest() &&
+                     !controlled_outer.evict_oldest())
+                return {};
+            ++plan_eviction_generation;
+            lease = CalendarBudget::acquire(budget, bytes);
+        } while (!lease);
+        return lease;
+    }
 
     // Level 1: Top-level orchestration scope keyed solely by CallConfig.outer_calendar_hash.
     BoundedLruMap<uint64_t, OuterCalendarEntry> outer_calendars{DEFAULT_MAX_OUTER};
@@ -490,6 +626,10 @@ struct CalendarCache {
     // Caller holds mutex. A null pointer means a cold bucket. An empty
     // reference in an existing bucket means it was recorded without DFX.
     const CalendarDfxReference *outer_reference(uint64_t hash) const {
+        const auto *controlled = controlled_outer.find_if([hash](const auto &key, const auto &) {
+            return key.hash == hash;
+        });
+        if (controlled && !(*controlled)->reference_structure) return &(*controlled)->reference_structure;
         if (const auto *entry = outer_calendars.find(hash); entry && entry->plan) return &entry->reference_structure;
         const auto pending = outer_training.find(hash);
         if (pending != outer_training.end() &&
@@ -499,15 +639,17 @@ struct CalendarCache {
                 }
             ))
             return &pending->second.reference_structure;
-        return nullptr;
+        return controlled ? &(*controlled)->reference_structure : nullptr;
     }
 
     const CalendarDfxReference *graph_reference(const GraphBucketKey &key) const {
+        const auto *controlled = controlled_graphs.find(key);
+        if (controlled && !(*controlled)->reference_structure) return &(*controlled)->reference_structure;
         if (const auto *entry = graph_plans.find(key)) return &entry->reference_structure;
         const auto pending = graph_training.find(key);
         if (pending != graph_training.end() && !pending->second.plan.expired())
             return &pending->second.reference_structure;
-        return nullptr;
+        return controlled ? &(*controlled)->reference_structure : nullptr;
     }
 
     // Incremented under mutex whenever any cached plan is evicted, replaced, or rolled back.
@@ -552,7 +694,7 @@ struct CalendarCache {
     }
 
     // Caller holds mutex.
-    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry entry) {
+    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry &&entry) {
         return graph_plans
             .try_emplace_with_evict(
                 key,
@@ -641,6 +783,8 @@ inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase 
     dest.task_ids = source.task_ids;
     dest.tasks = source.tasks;
     dest.fanins = source.fanins;
+    dest.contract = source.contract;
+    bind_calendar_contract(dest.tasks, dest.contract);
     calendar_phase_detail::bind_fanins(dest);
 }
 
@@ -658,7 +802,7 @@ inline bool read_sampled_phase_costs(
     }
     std::vector<uint64_t> cohort_entries;
     if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {
-            return task.sync_start;
+            return task.sync_start && !task.port_count;
         })) {
         calendar_detail::Shape shape;
         if (!calendar_detail::describe(tasks, cluster_count, {}, &shape) ||
@@ -670,7 +814,9 @@ inline bool read_sampled_phase_costs(
         cohort_entries.resize(tasks.size());
         for (size_t i = 0; i < records.size(); ++i) {
             const auto task = percounter_order_task_id(baseline.rows[i].entry);
-            if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
+            // Communication blocks may publish useful work before the last block enters.
+            if (tasks[task].sync_start && !tasks[task].port_count)
+                cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
         }
     }
     std::vector<CalendarRowCost> costs(order.size(), CalendarRowCost{0, 0});
@@ -743,11 +889,27 @@ inline void report_ideal_phase_candidates(
     );
 }
 
+struct CalendarVariant {
+    const char *name;
+    CalendarPlacementOptions placement;
+};
+inline constexpr CalendarVariant calendar_variants[] = {
+    {"submission", {}},
+    {"wait_aware", ranked_calendar_options()},
+    {"backfill", ranked_calendar_options(20000, true)},
+    {"vector_2", ranked_calendar_options(20000, true, 2)},
+    {"vector_4", ranked_calendar_options(20000, true, 4)},
+    {"vector_8", ranked_calendar_options(20000, true, 8)},
+    {"vector_16", ranked_calendar_options(20000, true, 16)},
+    {"vector_4_early", ranked_calendar_options(0, false, 4)},
+    {"vector_8_early", ranked_calendar_options(0, false, 8)},
+};
+
 inline bool optimize_sampled_phase(
     const CalendarPhase &phase, uint32_t cluster_count, const std::shared_ptr<const CalendarPlan> &baseline,
     const std::vector<CalendarRowCost> &costs, const std::vector<CalendarTiming> *measured_records,
     bool cache_prepared_prefix, uint64_t log_key_id, std::chrono::steady_clock::time_point training_start,
-    PhaseOptimizationResult *out
+    PhaseOptimizationResult *out, const std::vector<std::vector<CalendarRowCost>> *group_samples = nullptr
 ) {
     using namespace range_calendar_detail;
     const auto &tasks = phase.tasks;
@@ -761,20 +923,28 @@ inline bool optimize_sampled_phase(
         LOG_WARN("A5 calendar: could not evaluate the sampled placement");
         return false;
     }
-    struct Variant {
-        const char *name;
-        CalendarPlacementOptions placement;
-    };
-    constexpr Variant variants[] = {
-        {"submission", {}},
-        {"wait_aware", ranked_calendar_options()},
-        {"backfill", ranked_calendar_options(20000, true)},
-        {"vector_2", ranked_calendar_options(20000, true, 2)},
-        {"vector_4", ranked_calendar_options(20000, true, 4)},
-        {"vector_8", ranked_calendar_options(20000, true, 8)},
-        {"vector_16", ranked_calendar_options(20000, true, 16)},
-        {"vector_4_early", ranked_calendar_options(0, false, 4)},
-        {"vector_8_early", ranked_calendar_options(0, false, 8)},
+    // A combined estimate can hide a regression on an individual observation.
+    std::vector<uint64_t> sample_baselines;
+    if (group_samples) {
+        for (const auto &sample : *group_samples) {
+            uint64_t cycles = 0;
+            if (!evaluate_calendar_protocol(
+                    phase, cluster_count, *baseline, sample, calendar_event_costs, &cycles, true
+                ))
+                return false;
+            sample_baselines.push_back(cycles);
+        }
+    }
+    const auto passes_samples = [&](const CalendarPlan &plan, const PreparedOrdinaryCalendar &prepared) {
+        for (size_t i = 0; i < sample_baselines.size(); ++i) {
+            uint64_t cycles = 0;
+            if (!evaluate_calendar_protocol(
+                    phase, cluster_count, plan, (*group_samples)[i], calendar_event_costs, &cycles, true, &prepared
+                ) ||
+                cycles > sample_baselines[i])
+                return false;
+        }
+        return true;
     };
     std::vector<CalendarRowCost> planning_costs;
     if (!calendar_placement_costs(tasks, cluster_count, costs, calendar_priority_costs, &planning_costs)) return false;
@@ -792,16 +962,19 @@ inline bool optimize_sampled_phase(
         if (!score(*candidate, &predicted, &prepared)) return;
         LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
         if (report_ideal) ideal_candidates.emplace_back(name, candidate);
-        if (predicted >= selected_cycles) return;
+        if (predicted >= selected_cycles || !passes_samples(*candidate, prepared)) return;
         selected_candidate = candidate;
         if (cache_prepared_prefix)
             selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
         selected_cycles = predicted;
         selected_variant = name;
     };
-    for (const auto &variant : variants) {
+    CalendarResourceIndex resource_index;
+    if (!calendar_resource_index(tasks, &resource_index)) return false;
+    for (const auto &variant : calendar_variants) {
         auto candidate = std::make_shared<CalendarPlan>();
         auto options = variant.placement;
+        options.resource_index = &resource_index;
         options.side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
         options.stable_mix_blocks = true;
         const auto &weights = options.ranking == CalendarPriority::WORK_AND_WAIT ? planning_costs : costs;
@@ -816,7 +989,11 @@ inline bool optimize_sampled_phase(
             )) {
             auto candidate = std::make_shared<CalendarPlan>(std::move(refinement.plan));
             PreparedOrdinaryCalendar prepared;
-            if (!cache_prepared_prefix || prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) {
+            if (group_samples) {
+                // Score lane refinements against the same baseline as every group candidate.
+                consider("measured_vector_lanes", candidate);
+            } else if (!cache_prepared_prefix ||
+                       prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) {
                 selected_candidate = std::move(candidate);
                 if (cache_prepared_prefix)
                     selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
@@ -851,6 +1028,7 @@ inline bool optimize_sampled_phase(
 
 // Background training state for one sub-Graph (config_id, calendar_hash) bucket.
 struct GraphCalendarTraining {
+    std::function<void(std::vector<CalendarRowCost>, std::vector<CalendarTiming>)> record_group_observation;
     std::shared_ptr<CalendarCache> cache;
     GraphBucketKey key{};
     std::shared_ptr<const CalendarPlan> baseline;
@@ -884,6 +1062,10 @@ struct GraphCalendarTraining {
         if (!read_sampled_phase_costs(
                 api, device_timings, phase, *baseline, cluster_count, &records, &costs, &deferred_rows
             )) {
+            return;
+        }
+        if (record_group_observation) {
+            record_group_observation(std::move(costs), std::move(records));
             return;
         }
         const uint64_t log_key = graph_bucket_log_id(key);
@@ -937,6 +1119,7 @@ struct OuterCalendarTraining {
     std::vector<CalendarPhase> initial_phases;
     std::vector<TaskInput> outer_tasks;
     std::vector<std::vector<int32_t>> outer_fanins;
+    simpler::hbg::CalendarContract outer_contract;
     std::vector<GraphInvocationInput> invocations;
 
     ~OuterCalendarTraining() {
@@ -952,20 +1135,10 @@ struct OuterCalendarTraining {
         }
     }
 
-    void copy_outer_graph(
-        const std::vector<TaskInput> &inputs, const GraphPlanInput &graph, const std::vector<CalendarPhase> &phases
+    [[nodiscard]] bool copy_outer_graph(
+        const std::vector<TaskInput> &inputs, const simpler::hbg::CalendarContract &contract,
+        const GraphPlanInput &graph, const std::vector<CalendarPhase> &phases
     ) {
-        outer_tasks = inputs;
-        outer_fanins.resize(inputs.size());
-        for (size_t t = 0; t < inputs.size(); ++t) {
-            if (inputs[t].fanin_count > 0 && inputs[t].fanin_ids != nullptr) {
-                outer_fanins[t].assign(inputs[t].fanin_ids, inputs[t].fanin_ids + inputs[t].fanin_count);
-                outer_tasks[t].fanin_ids = outer_fanins[t].data();
-            } else {
-                outer_tasks[t].fanin_count = 0;
-                outer_tasks[t].fanin_ids = nullptr;
-            }
-        }
         if (graph.invocation_count != 0 && graph.invocations != nullptr) {
             invocations.assign(graph.invocations, graph.invocations + graph.invocation_count);
         }
@@ -981,6 +1154,17 @@ struct OuterCalendarTraining {
                 copy_calendar_phase_deep(phases[p], initial_phases[p]);
             }
         }
+        // Only cross-phase placement needs the outer task IDs and dependencies after prepare.
+        if (ordinary_phase_indices.size() < 2) return true;
+        outer_tasks = inputs;
+        outer_contract = contract;
+        outer_fanins.resize(inputs.size());
+        for (size_t t = 0; t < inputs.size(); ++t) {
+            const auto &task = inputs[t];
+            if (task.fanin_count > 0) outer_fanins[t].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
+            outer_tasks[t].fanin_ids = task.fanin_count > 0 ? outer_fanins[t].data() : nullptr;
+        }
+        return bind_calendar_contract(outer_tasks, outer_contract);
     }
 
     void finish(

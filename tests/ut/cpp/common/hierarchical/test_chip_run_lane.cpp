@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "call_config.h"
+#include "calendar_group.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
 #include "task_args.h"
@@ -713,6 +714,72 @@ TEST(ChipRunLaneTest, BlockingSuccessorCannotObserveFrameworkPredecessorAfterCom
     g_completion_wait_rc = 0;
     EXPECT_THROW(lane.close(), std::runtime_error);
     EXPECT_TRUE(worker.native_runs_.empty());
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, ParkedCalendarFrontRequestsOnlyRetiredOutputDelivery) {
+    ChipWorker worker;
+    prime_worker(worker);
+    g_supports_successor = false;
+    ChipRunLane lane(worker);
+    static int32_t output[2];
+    output[0] = output[1] = 0;
+    auto args = device_args();
+    auto &host = args.tensor(0);
+    host.buffer.addr = reinterpret_cast<uintptr_t>(output);
+    host.buffer.size = sizeof(output);
+    host.shapes[0] = 2;
+    host.address_space = AddressSpace::HOST;
+    host.transfer = TensorTransfer::D2H;
+    args.add_scalar(41);
+    worker.finalize_run_fn_ = [](void *ctx, void *storage, int deliver) {
+        const auto slot = slot_of(storage);
+        const auto rc = finalize_run(ctx, storage, deliver);
+        if (slot == 0 && deliver && !rc) output[0] = 41;
+        return rc;
+    };
+    worker.prepare_calendar_fn_ = [](void *ctx, void *storage, int32_t cid, const void *args, const CallConfig *cfg,
+                                     const NativeRunDescriptor *desc, const CalendarPhaseGroup *group) -> int {
+        if (output[0] == 0) return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+        *group->prepared = {group->attempt, 1, 0, 0};
+        return prepare_run(ctx, storage, cid, args, cfg, desc);
+    };
+    CalendarStoragePool pool;
+    CalendarAttempt attempt({1, {0, 1}, 42, 1, {{1, 1, 1, 0, true, 1}}, true}, pool);
+    ASSERT_TRUE(attempt.reserve());
+    auto local = attempt.member(0);
+    auto peer = attempt.member(1);
+    auto first = lane.submit(1, args, CallConfig{}, {0, 0, 101}, 101, 101);
+    auto second = lane.submit(1, {}, CallConfig{}, {1, 0, 102}, 102, 102, nullptr, 0, false, {}, &local);
+    second.prepare_front();
+    EXPECT_FALSE(first.calendar_reclaim_required());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    ASSERT_FALSE(second.done());
+    EXPECT_TRUE(first.execution_ended());
+    EXPECT_TRUE(first.calendar_reclaim_required());
+    EXPECT_EQ(output[0], 0);
+    EXPECT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::VALIDATED_ONLY);
+    // Deliver on behalf of the child loop while the caller still holds A.
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(output[0], 41);
+    EXPECT_FALSE(first.calendar_reclaim_required());
+    EXPECT_FALSE(second.done());
+    ASSERT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    attempt.prepared(0, local);
+    EXPECT_FALSE(attempt.authorize(0, local));
+    EXPECT_FALSE(second.launched());
+    peer.bind_template(1, peer.attempt);
+    attempt.prepared(1, peer);
+    ASSERT_TRUE(attempt.authorize(0, local));
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(local.consume());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "launch1"), 1);
+    g_complete[1] = true;
+    ASSERT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    attempt.retire(true);
     worker.finalize();
 }
 

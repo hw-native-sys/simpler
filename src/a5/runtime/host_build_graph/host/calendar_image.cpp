@@ -161,8 +161,8 @@ void retain_phase_templates(
 bool prepare_range_templates(
     const std::vector<RangeCalendarInput> &inputs, uint32_t clusters, const RangeImages &previous_images,
     const CalendarCache::PhaseTemplatePool &previous_templates, CachedRangeCalendar::Templates &templates,
-    PhaseTemplatesByInput &by_input,
-    std::vector<std::shared_ptr<const CachedPhaseTemplate>> *reusable_templates = nullptr
+    PhaseTemplatesByInput &by_input, const std::shared_ptr<CalendarBudget> &budget,
+    std::vector<std::shared_ptr<const CachedPhaseTemplate>> *reusable_templates
 ) {
     by_input.clear();
     by_input.reserve(inputs.size());
@@ -172,7 +172,7 @@ bool prepare_range_templates(
         recorded_reusable.reserve(inputs.size());
     }
     const auto record_reusable = [&](const std::shared_ptr<const CachedPhaseTemplate> &tmpl) {
-        if (reusable_templates == nullptr || tmpl == nullptr) return;
+        if (reusable_templates == nullptr || tmpl == nullptr || (budget && !tmpl->charge)) return;
         if (recorded_reusable.insert(tmpl.get()).second) reusable_templates->push_back(tmpl);
     };
     for (const auto &input : inputs) {
@@ -217,6 +217,13 @@ bool prepare_range_templates(
             candidate->key = entry->first;
             candidate->owner_plan = input.plan;
             if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared)) return false;
+            if (budget && input.cacheable) {
+                const auto &t = candidate->prepared;
+                candidate->charge = CalendarBudget::acquire(
+                    budget,
+                    sizeof(*candidate) + calendar_memory::storage(t.layout) + calendar_memory::storage(t.execution_rows)
+                );
+            }
             entry->second = std::move(candidate);
         }
         if (input.cacheable) record_reusable(entry->second);
@@ -835,6 +842,7 @@ bool build_cached_range_calendar_shared(
     if (!cache || inputs.empty() || (!has_graph && !cache_full_image)) {
         return assemble_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks, nullptr);
     }
+    const auto budget = inputs.front().controlled ? cache->budget : nullptr;
     if (!cache_full_image) {
         RangeImages previous_images;
         CalendarCache::PhaseTemplatePool previous_templates;
@@ -850,7 +858,7 @@ bool build_cached_range_calendar_shared(
         std::vector<std::shared_ptr<const CachedPhaseTemplate>> reusable_templates;
         PhaseTemplatesByInput phase_templates;
         if (!prepare_range_templates(
-                inputs, clusters, previous_images, previous_templates, local_templates, phase_templates,
+                inputs, clusters, previous_images, previous_templates, local_templates, phase_templates, budget,
                 &reusable_templates
             ) ||
             !assemble_range_calendar(
@@ -913,7 +921,7 @@ bool build_cached_range_calendar_shared(
     const PhaseTemplatesByInput *prepared_ptr = nullptr;
     if (has_graph) {
         if (!prepare_range_templates(
-                inputs, clusters, previous_images, previous_templates, entry->templates, phase_templates,
+                inputs, clusters, previous_images, previous_templates, entry->templates, phase_templates, budget,
                 &reusable_templates
             ))
             return false;
@@ -923,6 +931,23 @@ bool build_cached_range_calendar_shared(
     if (!assemble_range_calendar(inputs, graphs, outer_count, clusters, built.get(), pmu_outer_tasks, prepared_ptr))
         return false;
     entry->image = std::move(built);
+    if (budget) {
+        using calendar_memory::storage;
+        const auto &image = *entry->image;
+        const size_t bytes = sizeof(*entry) + storage(entry->key.phase_plan_uids) + storage(entry->plans) +
+                             entry->templates.size() * sizeof(CachedRangeCalendar::Templates::value_type) +
+                             sizeof(image) + storage(image.bytes) + storage(image.waits) + storage(image.dispatches) +
+                             storage(image.extras) + storage(image.sample_offsets) + storage(image.fused_fanins) +
+                             storage(image.barrier_only_completion) + storage(image.completion.tasks);
+        auto charge = CalendarBudget::acquire(budget, bytes);
+        if (!charge || std::any_of(entry->templates.begin(), entry->templates.end(), [](const auto &item) {
+                return !item.second->charge;
+            })) {
+            *out_cached = std::move(entry->image);
+            return true;
+        }
+        entry->image = CalendarBudget::pin(std::move(entry->image), std::move(charge));
+    }
     *out_cached = entry->image;
     {
         const std::scoped_lock lock(cache->mutex);

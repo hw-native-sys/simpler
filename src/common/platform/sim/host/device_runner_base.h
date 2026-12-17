@@ -1166,6 +1166,8 @@ protected:
         bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
         std::shared_ptr<void> graph_config_structures;
+        // Exact group registration survives opt-out. It cannot supply PGO plans.
+        std::shared_ptr<void> calendar_group;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by

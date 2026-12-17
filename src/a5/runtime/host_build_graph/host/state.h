@@ -43,6 +43,7 @@
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
+#include "calendar_group_plan.h"
 #include "calendar_phase_placement.h"
 #include "graph_template.h"
 #include "region_plan.h"
@@ -58,15 +59,9 @@ inline void log_unsupported(int32_t total_tasks, const char *reason, int64_t tas
     );
 }
 
-struct CalendarGraphImage {
-    const std::byte *image;
-    uint32_t bytes;
-};
-
 /** The bind's Graph templates and invocations, gathered from the task table. */
 struct GraphInputs {
     std::vector<HostGraphTemplate> templates;
-    std::vector<CalendarGraphImage> graphs;
     std::vector<GraphInvocationInput> invocations;
     GraphLayoutInput layout{};
     uint64_t body_blocks{0};
@@ -125,7 +120,6 @@ inline TemplateResult gather_graph_inputs(
                         return TemplateResult{TemplateStatus::MALFORMED, "a body kernel is unregistered", i};
                 }
             }
-            out->graphs.push_back({view.section + graph_image_offset, recorded_graph.graph.total_bytes});
             out->section = view.section;
             out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
@@ -220,9 +214,11 @@ inline int checked_urma_bindings_layout(
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
+    calendar_group::Binding parked_calendar;
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
+    simpler::hbg::CalendarContract calendar_contract;
 };
 
 // The scheduler reads the packed task records while it binds counters.
@@ -248,7 +244,7 @@ struct CalendarTaskImage {
 
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, HostPreparePlan &plan,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const sm_layout::HeapRebase &heap
 ) {
@@ -343,6 +339,10 @@ inline int publish_calendar_state(
         LOG_ERROR("A5 HBG calendar: invalid dependency-only task fanin");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (!bind_calendar_contract(inputs, plan.calendar_contract)) {
+        LOG_ERROR("A5 calendar: invalid resource or communication endpoint after folding");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     if (!folded.empty()) LOG_TIMING("A5 HBG calendar: folded %zu dependency-only tasks", folded.size());
 
     const int32_t worker_count = runtime->get_worker_count();
@@ -378,9 +378,11 @@ inline int publish_calendar_state(
         phase.allow_cross_group_handoffs = !simulated;
     const auto callable_id = runtime->get_active_callable_id();
     const bool dfx_enabled = is_calendar_dfx_enabled();
+    const auto *phase_group = api->calendar_phase_group();
+    const bool controlled = phase_group != nullptr;
     {
         STRACE("chip.run.bind.calendar.plan");
-        const auto pgo_mode = api->calendar_pgo_mode();
+        auto pgo_mode = api->calendar_pgo_mode();
         // All modes share published plans and in-flight seeds. Worker and
         // Callable opt-outs return no cache. The mode only governs misses.
         cache = std::static_pointer_cast<CalendarCache>(
@@ -389,7 +391,7 @@ inline int publish_calendar_state(
         const bool train_outer = pgo_mode == CalendarPgoMode::Default;
         const bool train_graph = pgo_mode != CalendarPgoMode::Disabled;
         const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
-        const bool can_publish_outer = !train_outer || feedback_enabled;
+        const bool can_publish_outer = controlled || !train_outer || feedback_enabled;
         if (cache) {
             outer_hash_opt = api->outer_calendar_hash();
             if (!outer_hash_opt.has_value()) {
@@ -406,6 +408,7 @@ inline int publish_calendar_state(
             const uint64_t outer_hash = *outer_hash_opt;
             const std::scoped_lock lock(cache->mutex);
             const auto *reference = cache->outer_reference(outer_hash);
+            // Controlled static plans are reusable even without feedback.
             if (!reference && (!can_publish_outer || phases.empty())) return true;
             if (reference && !*reference) {
                 LOG_ERROR(
@@ -445,336 +448,411 @@ inline int publish_calendar_state(
             !dfx_enabled || ((!cache || validate_outer()) && (graph.invocations.empty() || validate_graphs()));
         if (!valid) return PTO_RUNTIME_ERR_INTERNAL;
 
-        // Resolve top-level outer calendar plan (including Graph phase skeleton & cross-phase placement).
-        bool outer_ready_from_cache = false;
-        bool outer_pure_graph_cold = false;
         uint64_t outer_plan_uid = 0;
-        // Capture the generation under the first plan lookup lock. A later eviction
-        // must not let this bind put a stale plan back into either image cache.
         std::optional<uint64_t> selected_generation;
-        // Static plans have no completion callback. Publish the immutable seed
-        // under the lookup lock, including during standalone prepare.
-        const auto publish_static_outer = [&](const std::shared_ptr<OuterCalendarPlan> &plan) {
-            if (cache->outer_training.count(*outer_hash_opt) != 0 ||
-                !cache->publish_outer(*outer_hash_opt, {plan, std::move(pending_outer_dfx_reference)}))
-                return false;
-            outer_plan_uid = plan->plan_uid;
-            selected_generation = cache->plan_eviction_generation;
-            return true;
-        };
-        std::vector<std::shared_ptr<const CalendarPlan>> outer_selected_plans;
-        if (cache && !phases.empty()) {
-            const uint64_t outer_hash = *outer_hash_opt;
-            const bool has_ordinary = std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
-                return phase.invocation < 0;
-            });
-            if (!has_ordinary) {
-                const auto current_graph_slots = extract_outer_graph_slots(phases, graph_plan);
-                const std::scoped_lock lock(cache->mutex);
-                if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
-                    found != nullptr && found->plan != nullptr) {
-                    if (found->plan->placed_phase_count != phases.size() || !found->plan->ordinary_plans.empty() ||
-                        found->plan->graph_slots != current_graph_slots) {
-                        LOG_ERROR(
-                            "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
-                            " Graph phase skeleton mismatch (expected %u phases, got %zu)",
-                            outer_hash, found->plan->placed_phase_count, phases.size()
-                        );
-                        return PTO_RUNTIME_ERR_INTERNAL;
-                    }
-                    if (log_cache_events) {
-                        outer_event = CalendarEvent{"HIT", outer_calendar_plan_id(*found->plan), 0, outer_hash};
-                    }
-                    outer_ready_from_cache = true;
-                    outer_plan_uid = found->plan->plan_uid;
-                    selected_generation = cache->plan_eviction_generation;
-                } else {
-                    auto skeleton = std::make_shared<OuterCalendarPlan>();
-                    skeleton->initial_phase_count = static_cast<uint32_t>(phases.size());
-                    skeleton->placed_phase_count = static_cast<uint32_t>(phases.size());
-                    skeleton->graph_slots = current_graph_slots;
-                    if (log_cache_events) {
-                        outer_event = CalendarEvent{"MISS", outer_calendar_plan_id(*skeleton), 0, outer_hash};
-                    }
-                    outer_pure_graph_cold = true;
-                    if (!train_outer) {
-                        publish_static_outer(skeleton);
-                    } else if (feedback_enabled) {
-                        pending_skeleton = {std::move(skeleton), std::move(pending_outer_dfx_reference)};
-                    }
-                }
-            } else {
-                std::shared_ptr<const OuterCalendarPlan> hit_plan;
-                {
+        if (plan.parked_calendar.attempt) {
+            if (!controlled || !plan.parked_calendar.resume(*phase_group, phases, range_inputs, graph_training))
+                return PTO_RUNTIME_ERR_INTERNAL;
+        } else if (controlled) {
+            calendar_group::PlanInputs buckets;
+            buckets.cache_enabled = cache != nullptr;
+            if (!cache) {
+                pgo_mode = CalendarPgoMode::Disabled;
+                cache = std::static_pointer_cast<CalendarCache>(api->acquire_callable_host_state(
+                    callable_id, CallableHostStateKind::CalendarGroup, make_calendar_cache
+                ));
+            }
+            buckets.outer_hash = outer_hash_opt.value_or(0);
+            buckets.outer_reference = std::move(pending_outer_dfx_reference);
+            buckets.graph_references = std::move(graph_references);
+            if (!cache || !buckets.bind_graphs(graph.invocations, calendar_hints) ||
+                !calendar_group::prepare(
+                    *phase_group, *cache, calendar_group::snapshot(*cache, *runtime, inputs, task_metadata), pgo_mode,
+                    feedback_enabled, cluster_count, phases, range_inputs, graph_training, buckets
+                )) {
+                LOG_ERROR(
+                    "A5 Calendar UNPROVEN: group contract or version mismatch domain=%" PRIu64 " attempt=%" PRIu64
+                    " rank=%u",
+                    phase_group->group_id, phase_group->attempt, phase_group->rank
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+        } else {
+            // Resolve top-level outer calendar plan (including Graph phase skeleton & cross-phase placement).
+            bool outer_ready_from_cache = false;
+            bool outer_pure_graph_cold = false;
+            // Capture the generation under the first plan lookup lock. A later eviction
+            // must not let this bind put a stale plan back into either image cache.
+            // Static plans have no completion callback. Publish the immutable seed
+            // under the lookup lock, including during standalone prepare.
+            const auto publish_static_outer = [&](const std::shared_ptr<OuterCalendarPlan> &plan) {
+                if (cache->outer_training.count(*outer_hash_opt) != 0 ||
+                    !cache->publish_outer(*outer_hash_opt, {plan, std::move(pending_outer_dfx_reference)}))
+                    return false;
+                outer_plan_uid = plan->plan_uid;
+                selected_generation = cache->plan_eviction_generation;
+                return true;
+            };
+            std::vector<std::shared_ptr<const CalendarPlan>> outer_selected_plans;
+            if (cache && !phases.empty()) {
+                const uint64_t outer_hash = *outer_hash_opt;
+                const bool has_ordinary = std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
+                    return phase.invocation < 0;
+                });
+                if (!has_ordinary) {
+                    const auto current_graph_slots = extract_outer_graph_slots(phases, graph_plan);
                     const std::scoped_lock lock(cache->mutex);
                     if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
                         found != nullptr && found->plan != nullptr) {
-                        hit_plan = found->plan;
+                        if (found->plan->placed_phase_count != phases.size() || !found->plan->ordinary_plans.empty() ||
+                            found->plan->graph_slots != current_graph_slots) {
+                            LOG_ERROR(
+                                "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
+                                " Graph phase skeleton mismatch (expected %u phases, got %zu)",
+                                outer_hash, found->plan->placed_phase_count, phases.size()
+                            );
+                            return PTO_RUNTIME_ERR_INTERNAL;
+                        }
+                        if (log_cache_events) {
+                            outer_event = CalendarEvent{"HIT", outer_calendar_plan_id(*found->plan), 0, outer_hash};
+                        }
+                        outer_ready_from_cache = true;
+                        outer_plan_uid = found->plan->plan_uid;
                         selected_generation = cache->plan_eviction_generation;
-                    } else if (const auto pending = cache->outer_training.find(outer_hash);
-                               pending != cache->outer_training.end() &&
-                               pending->second.initial_phase_count == phases.size()) {
-                        // Publication can retire the training entry as soon as this lock is released.
-                        const auto &seeds = pending->second.ordinary_seeds;
-                        outer_selected_plans.reserve(seeds.size());
-                        for (const auto &weak_seed : seeds) {
-                            auto seed = weak_seed.lock();
-                            if (!seed) {
-                                outer_selected_plans.clear();
-                                break;
-                            }
-                            outer_selected_plans.push_back(std::move(seed));
+                    } else {
+                        auto skeleton = std::make_shared<OuterCalendarPlan>();
+                        skeleton->initial_phase_count = static_cast<uint32_t>(phases.size());
+                        skeleton->placed_phase_count = static_cast<uint32_t>(phases.size());
+                        skeleton->graph_slots = current_graph_slots;
+                        if (log_cache_events) {
+                            outer_event = CalendarEvent{"MISS", outer_calendar_plan_id(*skeleton), 0, outer_hash};
+                        }
+                        outer_pure_graph_cold = true;
+                        if (!train_outer) {
+                            publish_static_outer(skeleton);
+                        } else if (feedback_enabled) {
+                            pending_skeleton = {std::move(skeleton), std::move(pending_outer_dfx_reference)};
                         }
                     }
-                }
-                if (hit_plan != nullptr) {
-                    if (hit_plan->initial_phase_count != phases.size() ||
-                        (!hit_plan->positions.empty() && hit_plan->positions.size() != inputs.size())) {
-                        LOG_ERROR(
-                            "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
-                            " phase skeleton mismatch (expected %u initial phases, got %zu)",
-                            outer_hash, hit_plan->initial_phase_count, phases.size()
-                        );
-                        return PTO_RUNTIME_ERR_INTERNAL;
+                } else {
+                    std::shared_ptr<const OuterCalendarPlan> hit_plan;
+                    {
+                        const std::scoped_lock lock(cache->mutex);
+                        if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
+                            found != nullptr && found->plan != nullptr) {
+                            hit_plan = found->plan;
+                            selected_generation = cache->plan_eviction_generation;
+                        } else if (const auto pending = cache->outer_training.find(outer_hash);
+                                   pending != cache->outer_training.end() &&
+                                   pending->second.initial_phase_count == phases.size()) {
+                            // Publication can retire the training entry as soon as this lock is released.
+                            const auto &seeds = pending->second.ordinary_seeds;
+                            outer_selected_plans.reserve(seeds.size());
+                            for (const auto &weak_seed : seeds) {
+                                auto seed = weak_seed.lock();
+                                if (!seed) {
+                                    outer_selected_plans.clear();
+                                    break;
+                                }
+                                outer_selected_plans.push_back(std::move(seed));
+                            }
+                        }
                     }
-                    calendar_phase_detail::apply_ordinary_placement(inputs, hit_plan->positions, phases);
-                    if (phases.size() != hit_plan->placed_phase_count ||
-                        hit_plan->graph_slots != extract_outer_graph_slots(phases, graph_plan)) {
-                        LOG_ERROR(
-                            "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
-                            " placed phase skeleton mismatch (expected %u placed phases, got %zu)",
-                            outer_hash, hit_plan->placed_phase_count, phases.size()
-                        );
-                        return PTO_RUNTIME_ERR_INTERNAL;
-                    }
-                    outer_selected_plans = hit_plan->ordinary_plans;
-                    outer_ready_from_cache = true;
-                    outer_plan_uid = hit_plan->plan_uid;
-                    if (log_cache_events) {
-                        outer_event = CalendarEvent{
-                            "HIT", outer_calendar_plan_id(*hit_plan), outer_calendar_ordinary_rows(*hit_plan),
-                            outer_hash
-                        };
+                    if (hit_plan != nullptr) {
+                        if (hit_plan->initial_phase_count != phases.size() ||
+                            (!hit_plan->positions.empty() && hit_plan->positions.size() != inputs.size())) {
+                            LOG_ERROR(
+                                "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
+                                " phase skeleton mismatch (expected %u initial phases, got %zu)",
+                                outer_hash, hit_plan->initial_phase_count, phases.size()
+                            );
+                            return PTO_RUNTIME_ERR_INTERNAL;
+                        }
+                        if (!calendar_phase_detail::apply_ordinary_placement(inputs, hit_plan->positions, phases))
+                            return PTO_RUNTIME_ERR_INTERNAL;
+                        if (phases.size() != hit_plan->placed_phase_count ||
+                            hit_plan->graph_slots != extract_outer_graph_slots(phases, graph_plan)) {
+                            LOG_ERROR(
+                                "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
+                                " placed phase skeleton mismatch (expected %u placed phases, got %zu)",
+                                outer_hash, hit_plan->placed_phase_count, phases.size()
+                            );
+                            return PTO_RUNTIME_ERR_INTERNAL;
+                        }
+                        outer_selected_plans = hit_plan->ordinary_plans;
+                        outer_ready_from_cache = true;
+                        outer_plan_uid = hit_plan->plan_uid;
+                        if (log_cache_events) {
+                            outer_event = CalendarEvent{
+                                "HIT", outer_calendar_plan_id(*hit_plan), outer_calendar_ordinary_rows(*hit_plan),
+                                outer_hash
+                            };
+                        }
                     }
                 }
             }
-        }
 
-        std::vector<size_t> ordinary_phase_positions;
-        for (size_t p = 0; p < phases.size(); ++p) {
-            if (phases[p].invocation < 0) ordinary_phase_positions.push_back(p);
-        }
+            std::vector<size_t> ordinary_phase_positions;
+            for (size_t p = 0; p < phases.size(); ++p) {
+                if (phases[p].invocation < 0) ordinary_phase_positions.push_back(p);
+            }
 
-        range_inputs.resize(phases.size());
-        graph_training.resize(phases.size());
-        if (log_cache_events) calendar_events.resize(phases.size());
-        for (size_t p = 0; p < phases.size(); ++p) {
-            range_inputs[p].phase = &phases[p];
-        }
+            range_inputs.resize(phases.size());
+            graph_training.resize(phases.size());
+            if (log_cache_events) calendar_events.resize(phases.size());
+            for (size_t p = 0; p < phases.size(); ++p) {
+                range_inputs[p].phase = &phases[p];
+            }
 
-        bool phase_build_ok = true;
-        if (!ordinary_phase_positions.empty()) {
-            if (!cache) {
-                for (size_t idx : ordinary_phase_positions) {
-                    auto initial = std::make_shared<CalendarPlan>();
-                    if (!build_static_calendar(
-                            phases[idx].tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
-                        )) {
-                        phase_build_ok = false;
-                        break;
-                    }
-                    range_inputs[idx].plan = std::move(initial);
-                    range_inputs[idx].cacheable = false;
-                }
-            } else if (outer_ready_from_cache) {
-                if (outer_selected_plans.size() != ordinary_phase_positions.size()) {
-                    LOG_ERROR(
-                        "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
-                        " ordinary phase count mismatch (expected %zu, got %zu)",
-                        *outer_hash_opt, outer_selected_plans.size(), ordinary_phase_positions.size()
-                    );
-                    return PTO_RUNTIME_ERR_INTERNAL;
-                }
-                for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
-                    range_inputs[ordinary_phase_positions[s]].plan = outer_selected_plans[s];
-                }
-            } else {
-                const uint64_t outer_hash = *outer_hash_opt;
-                if (outer_selected_plans.size() == ordinary_phase_positions.size()) {
-                    uint64_t seed_id = 0;
-                    size_t seed_rows = 0;
-                    for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
-                        auto &entry = range_inputs[ordinary_phase_positions[s]];
-                        entry.plan = std::move(outer_selected_plans[s]);
-                        entry.cacheable = false;
-                        if (log_cache_events) {
-                            const uint64_t pid = calendar_plan_id(*entry.plan);
-                            seed_id = s == 0 ? pid : graph_hash_bytes(seed_id, &pid, sizeof(pid));
-                            seed_rows += entry.plan->logical_row_by_packed.size();
-                        }
-                    }
-                    if (log_cache_events) {
-                        outer_event = CalendarEvent{"REUSE", seed_id, seed_rows, outer_hash};
-                    }
-                } else {
-                    STRACE("chip.run.bind.calendar.outer_seed");
-                    const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
-                    std::vector<std::shared_ptr<const CalendarPlan>> seeds;
-                    seeds.reserve(ordinary_phase_positions.size());
-                    uint64_t seed_id = 0;
-                    size_t seed_rows = 0;
-                    for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
-                        const size_t idx = ordinary_phase_positions[s];
-                        const auto &phase = phases[idx];
+            bool phase_build_ok = true;
+            if (!ordinary_phase_positions.empty()) {
+                if (!cache) {
+                    for (size_t idx : ordinary_phase_positions) {
                         auto initial = std::make_shared<CalendarPlan>();
                         if (!build_static_calendar(
-                                phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                                phases[idx].tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
                             )) {
                             phase_build_ok = false;
                             break;
                         }
-                        if (whole_calendar) {
-                            using namespace range_calendar_detail;
-                            auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-                            if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) {
+                        range_inputs[idx].plan = std::move(initial);
+                        range_inputs[idx].cacheable = false;
+                    }
+                } else if (outer_ready_from_cache) {
+                    if (outer_selected_plans.size() != ordinary_phase_positions.size()) {
+                        LOG_ERROR(
+                            "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
+                            " ordinary phase count mismatch (expected %zu, got %zu)",
+                            *outer_hash_opt, outer_selected_plans.size(), ordinary_phase_positions.size()
+                        );
+                        return PTO_RUNTIME_ERR_INTERNAL;
+                    }
+                    for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
+                        range_inputs[ordinary_phase_positions[s]].plan = outer_selected_plans[s];
+                    }
+                } else {
+                    const uint64_t outer_hash = *outer_hash_opt;
+                    if (outer_selected_plans.size() == ordinary_phase_positions.size()) {
+                        uint64_t seed_id = 0;
+                        size_t seed_rows = 0;
+                        for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
+                            auto &entry = range_inputs[ordinary_phase_positions[s]];
+                            entry.plan = std::move(outer_selected_plans[s]);
+                            entry.cacheable = false;
+                            if (log_cache_events) {
+                                const uint64_t pid = calendar_plan_id(*entry.plan);
+                                seed_id = s == 0 ? pid : graph_hash_bytes(seed_id, &pid, sizeof(pid));
+                                seed_rows += entry.plan->logical_row_by_packed.size();
+                            }
+                        }
+                        if (log_cache_events) {
+                            outer_event = CalendarEvent{"REUSE", seed_id, seed_rows, outer_hash};
+                        }
+                    } else {
+                        STRACE("chip.run.bind.calendar.outer_seed");
+                        const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
+                        std::vector<std::shared_ptr<const CalendarPlan>> seeds;
+                        seeds.reserve(ordinary_phase_positions.size());
+                        uint64_t seed_id = 0;
+                        size_t seed_rows = 0;
+                        for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
+                            const size_t idx = ordinary_phase_positions[s];
+                            const auto &phase = phases[idx];
+                            auto initial = std::make_shared<CalendarPlan>();
+                            if (!build_static_calendar(
+                                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                                )) {
                                 phase_build_ok = false;
                                 break;
                             }
-                            initial->prepared = std::move(prepared);
-                        }
-                        if (log_cache_events && train_outer) {
-                            const uint64_t pid = calendar_plan_id(*initial);
-                            seed_id = s == 0 ? pid : graph_hash_bytes(seed_id, &pid, sizeof(pid));
-                            seed_rows += initial->logical_row_by_packed.size();
-                        }
-                        range_inputs[idx].plan = initial;
-                        range_inputs[idx].cacheable = can_publish_outer;
-                        range_inputs[idx].sample = train_outer && feedback_enabled;
-                        seeds.push_back(std::move(initial));
-                    }
-                    if (phase_build_ok) {
-                        if (log_cache_events && train_outer) {
-                            outer_event = CalendarEvent{"MISS", seed_id, seed_rows, outer_hash};
-                        }
-                        if (!train_outer) {
-                            auto plan = std::make_shared<OuterCalendarPlan>();
-                            plan->initial_phase_count = plan->placed_phase_count = static_cast<uint32_t>(phases.size());
-                            plan->graph_slots = extract_outer_graph_slots(phases, graph_plan);
-                            plan->ordinary_plans = std::move(seeds);
-                            if (log_cache_events) {
-                                outer_event = CalendarEvent{
-                                    "MISS", outer_calendar_plan_id(*plan), outer_calendar_ordinary_rows(*plan),
-                                    outer_hash
-                                };
-                            }
-                            const std::scoped_lock lock(cache->mutex);
-                            if (!publish_static_outer(plan)) {
-                                // A concurrent bind won this bucket. Never retain templates for our private seeds.
-                                for (size_t idx : ordinary_phase_positions)
-                                    range_inputs[idx].cacheable = false;
-                            }
-                        } else if (feedback_enabled) {
-                            outer_training = std::make_shared<OuterCalendarTraining>();
-                            outer_training->cache = cache;
-                            outer_training->outer_hash = outer_hash;
-                            outer_training->cluster_count = cluster_count;
-                            outer_training->whole_calendar = whole_calendar;
-                            outer_training->baselines = seeds;
-                            outer_training->copy_outer_graph(inputs, graph_plan, phases);
-                            outer_training->reference_structure = pending_outer_dfx_reference;
-                            {
-                                const std::scoped_lock lock(cache->mutex);
-                                const uint64_t token = cache->next_training_token++;
-                                outer_training->training_token = token;
-                                OuterTrainingSeed inflight;
-                                inflight.token = token;
-                                inflight.initial_phase_count = static_cast<uint32_t>(phases.size());
-                                inflight.ordinary_seeds.reserve(seeds.size());
-                                for (const auto &seed : seeds) {
-                                    inflight.ordinary_seeds.push_back(seed);
+                            if (whole_calendar) {
+                                using namespace range_calendar_detail;
+                                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
+                                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) {
+                                    phase_build_ok = false;
+                                    break;
                                 }
-                                inflight.reference_structure = std::move(pending_outer_dfx_reference);
-                                cache->outer_training.insert_or_assign(outer_hash, std::move(inflight));
-                                outer_training->owns_training = true;
+                                initial->prepared = std::move(prepared);
+                            }
+                            if (log_cache_events && train_outer) {
+                                const uint64_t pid = calendar_plan_id(*initial);
+                                seed_id = s == 0 ? pid : graph_hash_bytes(seed_id, &pid, sizeof(pid));
+                                seed_rows += initial->logical_row_by_packed.size();
+                            }
+                            range_inputs[idx].plan = initial;
+                            range_inputs[idx].cacheable = can_publish_outer;
+                            range_inputs[idx].sample = train_outer && feedback_enabled;
+                            seeds.push_back(std::move(initial));
+                        }
+                        if (phase_build_ok) {
+                            if (log_cache_events && train_outer) {
+                                outer_event = CalendarEvent{"MISS", seed_id, seed_rows, outer_hash};
+                            }
+                            if (!train_outer) {
+                                auto plan = std::make_shared<OuterCalendarPlan>();
+                                plan->initial_phase_count = plan->placed_phase_count =
+                                    static_cast<uint32_t>(phases.size());
+                                plan->graph_slots = extract_outer_graph_slots(phases, graph_plan);
+                                plan->ordinary_plans = std::move(seeds);
+                                if (log_cache_events) {
+                                    outer_event = CalendarEvent{
+                                        "MISS", outer_calendar_plan_id(*plan), outer_calendar_ordinary_rows(*plan),
+                                        outer_hash
+                                    };
+                                }
+                                const std::scoped_lock lock(cache->mutex);
+                                if (!publish_static_outer(plan)) {
+                                    // A concurrent bind won this bucket. Never retain templates for our private seeds.
+                                    for (size_t idx : ordinary_phase_positions)
+                                        range_inputs[idx].cacheable = false;
+                                }
+                            } else if (feedback_enabled) {
+                                outer_training = std::make_shared<OuterCalendarTraining>();
+                                outer_training->cache = cache;
+                                outer_training->outer_hash = outer_hash;
+                                outer_training->cluster_count = cluster_count;
+                                outer_training->whole_calendar = whole_calendar;
+                                outer_training->baselines = seeds;
+                                if (!outer_training->copy_outer_graph(
+                                        inputs, plan.calendar_contract, graph_plan, phases
+                                    ))
+                                    return PTO_RUNTIME_ERR_INTERNAL;
+                                outer_training->reference_structure = pending_outer_dfx_reference;
+                                {
+                                    const std::scoped_lock lock(cache->mutex);
+                                    const uint64_t token = cache->next_training_token++;
+                                    outer_training->training_token = token;
+                                    OuterTrainingSeed inflight;
+                                    inflight.token = token;
+                                    inflight.initial_phase_count = static_cast<uint32_t>(phases.size());
+                                    inflight.ordinary_seeds.reserve(seeds.size());
+                                    for (const auto &seed : seeds) {
+                                        inflight.ordinary_seeds.push_back(seed);
+                                    }
+                                    inflight.reference_structure = std::move(pending_outer_dfx_reference);
+                                    cache->outer_training.insert_or_assign(outer_hash, std::move(inflight));
+                                    outer_training->owns_training = true;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // The last equivalent Graph invocation supplies the timing sample.
-        // Earlier invocations in the bind share its immutable seed plan.
-        for (size_t p = phases.size(); phase_build_ok && p != 0; --p) {
-            const auto n = p - 1;
-            const auto &phase = phases[n];
-            if (phase.invocation < 0) continue;
-            auto &entry = range_inputs[n];
-            if (!cache) {
-                auto initial = std::make_shared<CalendarPlan>();
-                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                    break;
-                entry.plan = std::move(initial);
-                entry.cacheable = false;
-                continue;
-            }
-            const auto &invocation = graph.invocations[phase.invocation];
-            const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
-            if (hint == calendar_hints.end() || hint->second.config_id == 0) {
-                LOG_ERROR(
-                    "A5 HBG calendar: Graph shell=%" PRId64 " is missing Callable Config or calendar_hash metadata",
-                    invocation.shell_task_id
-                );
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
-            const GraphBucketKey key{hint->second.config_id, hint->second.calendar_hash};
-            const auto record_event = [&](const char *status) {
-                if (log_cache_events) calendar_events[n] = {status, 0, 0, graph_bucket_log_id(key)};
-            };
-            std::unique_lock<std::mutex> lock(cache->mutex);
-            if (const auto *found = cache->graph_plans.find_and_touch(key); found != nullptr) {
-                entry.plan = found->plan;
-                if (!selected_generation) selected_generation = cache->plan_eviction_generation;
-                if (outer_pure_graph_cold && !can_publish_outer) entry.cacheable = false;
-                record_event("HIT");
-                continue;
-            }
-            if (const auto pending = cache->graph_training.find(key); pending != cache->graph_training.end()) {
-                entry.plan = pending->second.plan.lock();
-                if (entry.plan) {
-                    record_event("REUSE");
+            // The last equivalent Graph invocation supplies the timing sample.
+            // Earlier invocations in the bind share its immutable seed plan.
+            for (size_t p = phases.size(); phase_build_ok && p != 0; --p) {
+                const auto n = p - 1;
+                const auto &phase = phases[n];
+                if (phase.invocation < 0) continue;
+                auto &entry = range_inputs[n];
+                if (!cache) {
+                    auto initial = std::make_shared<CalendarPlan>();
+                    if (!build_static_calendar(
+                            phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                        ))
+                        break;
+                    entry.plan = std::move(initial);
                     entry.cacheable = false;
                     continue;
                 }
+                const auto &invocation = graph.invocations[phase.invocation];
+                const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
+                if (hint == calendar_hints.end() || hint->second.config_id == 0) {
+                    LOG_ERROR(
+                        "A5 HBG calendar: Graph shell=%" PRId64 " is missing Callable Config or calendar_hash metadata",
+                        invocation.shell_task_id
+                    );
+                    return PTO_RUNTIME_ERR_INTERNAL;
+                }
+                const GraphBucketKey key{hint->second.config_id, hint->second.calendar_hash};
+                const auto record_event = [&](const char *status) {
+                    if (log_cache_events) calendar_events[n] = {status, 0, 0, graph_bucket_log_id(key)};
+                };
+                std::unique_lock<std::mutex> lock(cache->mutex);
+                if (const auto *found = cache->graph_plans.find_and_touch(key); found != nullptr) {
+                    entry.plan = found->plan;
+                    if (!selected_generation) selected_generation = cache->plan_eviction_generation;
+                    if (outer_pure_graph_cold && !can_publish_outer) entry.cacheable = false;
+                    record_event("HIT");
+                    continue;
+                }
+                if (const auto pending = cache->graph_training.find(key); pending != cache->graph_training.end()) {
+                    entry.plan = pending->second.plan.lock();
+                    if (entry.plan) {
+                        record_event("REUSE");
+                        entry.cacheable = false;
+                        continue;
+                    }
+                }
+                STRACE("chip.run.bind.calendar.graph_seed");
+                auto initial = std::make_shared<CalendarPlan>();
+                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+                    break;
+                record_event("MISS");
+                entry.plan = initial;
+                if (!train_graph) {
+                    // Earlier invocations of the same bucket in this bind can now hit.
+                    entry.cacheable = cache->publish_graph(
+                        key, {initial, dfx_enabled ? graph_references.at(key.config_id) : nullptr}
+                    );
+                    if (!selected_generation) selected_generation = cache->plan_eviction_generation;
+                    continue;
+                }
+                if (!feedback_enabled) {
+                    entry.cacheable = false;
+                    continue;
+                }
+                const auto sample = std::make_shared<GraphCalendarTraining>();
+                sample->cache = cache;
+                sample->key = key;
+                sample->baseline = initial;
+                sample->cluster_count = cluster_count;
+                sample->copy_phase(phase);
+                if (dfx_enabled) sample->reference_structure = graph_references.at(key.config_id);
+                cache->graph_training.insert_or_assign(key, GraphTrainingSeed{initial, sample->reference_structure});
+                sample->owns_training = true;
+                entry.sample = true;
+                graph_training[n] = sample;
             }
-            STRACE("chip.run.bind.calendar.graph_seed");
-            auto initial = std::make_shared<CalendarPlan>();
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                break;
-            record_event("MISS");
-            entry.plan = initial;
-            if (!train_graph) {
-                // Earlier invocations of the same bucket in this bind can now hit.
-                entry.cacheable =
-                    cache->publish_graph(key, {initial, dfx_enabled ? graph_references.at(key.config_id) : nullptr});
-                if (!selected_generation) selected_generation = cache->plan_eviction_generation;
-                continue;
+        }
+        // A controlled publication owns each phase plan. The first UID and
+        // the ordered phase UIDs identify the complete immutable image.
+        if (controlled && !range_inputs.empty() && range_inputs.front().plan) {
+            outer_plan_uid = range_inputs.front().plan->plan_uid;
+        }
+        if (controlled && log_cache_events) {
+            const bool cold = phase_group->prepared->identity == phase_group->attempt;
+            const auto &result = *phase_group->prepared;
+            bool train = false;
+            if (!cold) {
+                for (size_t i = 0; i < CALENDAR_MAX_PUBLICATIONS; ++i) {
+                    const auto &proof = phase_group->publications[i];
+                    if (proof.identity == result.identity) train = proof.train;
+                }
             }
-            if (!feedback_enabled) {
-                entry.cacheable = false;
-                continue;
+            LOG_INFO(
+                "A5 Calendar group=%" PRIu64 " attempt=%" PRIu64 " rank=%u identity=%" PRIu64 " version=%" PRIu64 " %s",
+                phase_group->group_id, phase_group->attempt, phase_group->rank, result.identity, result.version,
+                cold  ? "COLD" :
+                train ? "TRAIN" :
+                        "HIT"
+            );
+            for (size_t i = 0; i < range_inputs.size(); ++i) {
+                const auto &in = range_inputs[i];
+                size_t real = 0, resource = 0, ports = 0;
+                for (const auto &task : in.phase->tasks) {
+                    real += task.fanin_count;
+                    resource += task.resource_count;
+                    ports += task.port_count;
+                }
+                LOG_INFO(
+                    "A5 Calendar attempt=%" PRIu64 " rank=%u phase=%zu plan=%016" PRIx64
+                    " tasks=%zu real=%zu resources=%zu ports=%zu rows=%zu status=%s sample=%u",
+                    phase_group->attempt, phase_group->rank, i, calendar_plan_id(*in.plan), in.phase->tasks.size(),
+                    real, resource, ports, in.plan->rows.size(), in.status, unsigned(in.sample)
+                );
             }
-            const auto sample = std::make_shared<GraphCalendarTraining>();
-            sample->cache = cache;
-            sample->key = key;
-            sample->baseline = initial;
-            sample->cluster_count = cluster_count;
-            sample->copy_phase(phase);
-            if (dfx_enabled) sample->reference_structure = graph_references.at(key.config_id);
-            cache->graph_training.insert_or_assign(key, GraphTrainingSeed{initial, sample->reference_structure});
-            sample->owns_training = true;
-            entry.sample = true;
-            graph_training[n] = sample;
         }
         STRACE("chip.run.bind.calendar.assemble");
         if (!build_cached_range_calendar_shared(
@@ -895,8 +973,10 @@ inline int publish_calendar_state(
             device_state = sample_device;
             host_base = sample_host;
         } else {
-            outer_training.reset();
-            graph_training.clear();
+            if (!controlled) {
+                outer_training.reset();
+                graph_training.clear();
+            }
             collect_sample = false;
         }
     }
@@ -918,7 +998,10 @@ inline int publish_calendar_state(
     const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
-    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
+    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+        if (controlled) plan.parked_calendar.park(*phase_group, std::move(range_inputs), std::move(graph_training));
+        return lease_rc;
+    }
     if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
         a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
         LOG_ERROR(

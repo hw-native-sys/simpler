@@ -377,6 +377,8 @@ void ChipWorker::init(
         run_fn_ = module->required<SimplerRunFn>("simpler_run");
         prepare_caller_run_fn_ = module->optional<SimplerPrepareRunFn>("simpler_prepare_caller_run");
         prepare_run_fn_ = module->required<SimplerPrepareRunFn>("simpler_prepare_run");
+        prepare_calendar_fn_ =
+            module->optional<decltype(prepare_calendar_fn_)>("simpler_prepare_run_with_calendar_group");
         launch_run_fn_ = module->required<SimplerNativeRunFn>("simpler_launch_run");
         validate_execution_context_fn_ =
             module->optional<ValidateExecutionContextFn>("simpler_validate_execution_context");
@@ -1052,6 +1054,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     register_callable_v2_fn_ = nullptr;
     run_fn_ = nullptr;
     prepare_run_fn_ = nullptr;
+    prepare_calendar_fn_ = nullptr;
     prepare_caller_run_fn_ = nullptr;
     launch_run_fn_ = nullptr;
     validate_execution_context_fn_ = nullptr;
@@ -1305,11 +1308,11 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
     bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun &waiting_attempt
+    ChipWorkerNativeRun &waiting_attempt, const CalendarPhaseGroup *calendar
 ) {
     return prepare_native_run_on_slot(
         callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        pipeline_leased, provenance, prepare, &waiting_attempt
+        pipeline_leased, provenance, prepare, &waiting_attempt, calendar
     );
 }
 
@@ -1414,7 +1417,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
     uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
     int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun *waiting_attempt
+    ChipWorkerNativeRun *waiting_attempt, const CalendarPhaseGroup *calendar
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -1432,6 +1435,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     } catch (const std::invalid_argument &e) {
         throw RunPreparationRefused(e.what());
     }
+    if (calendar && !prepare_calendar_fn_) throw RunPreparationRefused("Calendar group prepare unavailable");
     if (args == nullptr) {
         throw RunPreparationRefused("prepare_native_run requires task args");
     }
@@ -1533,7 +1537,9 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
-    const int rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
+    const int rc =
+        calendar ? prepare_calendar_fn_(device_ctx_, run_storage, callable_id, args, &config, &descriptor, calendar) :
+                   prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
     if (rc != 0) {
         const bool released = consume_released_preparation(run_storage, prepared->storage.size(), device_ctx_);
         if (rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE) {
@@ -1576,11 +1582,12 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
-    NativeRunProvenance provenance
+    NativeRunProvenance provenance, CalendarPermit *calendar
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     return run_lane_->submit(
-        callable_id, args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, activated, provenance
+        callable_id, args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, activated, provenance,
+        calendar
     );
 }
 

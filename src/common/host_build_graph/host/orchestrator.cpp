@@ -801,6 +801,117 @@ static TaskOutputTensors submit_task_common(
     return result;
 }
 
+namespace {
+// IDs are non-negative local task indices. Keep tiny lists allocation-free
+// and bound the work for arbitrary fan-in by four stable byte passes.
+void canonicalize_resource_ids(std::vector<int32_t> &ids, std::vector<int32_t> &scratch) {
+    if (ids.size() <= 32) {
+        std::sort(ids.begin(), ids.end());
+        return;
+    }
+    scratch.resize(ids.size());
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        std::array<size_t, 256> offsets{};
+        for (auto id : ids)
+            ++offsets[(id >> shift) & 255];
+        size_t offset = 0;
+        for (auto &bucket : offsets) {
+            const auto count = bucket;
+            bucket = offset;
+            offset += count;
+        }
+        for (auto id : ids)
+            scratch[offsets[(id >> shift) & 255]++] = id;
+        ids.swap(scratch);
+    }
+}
+
+bool calendar_endpoint(OrchestratorState &orch, TaskId task) {
+    if (!task.is_global()) return false;
+    const int32_t id = task.local_id();
+    return id >= 0 && task == TaskId::make_global(id) && id < orch.task_allocator.active_count() &&
+           orch.sm_header->tasks.get_slot_state_by_task_id(id).task_kind == TaskKind::KERNEL;
+}
+}  // namespace
+
+TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
+    const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
+) {
+    if (is_fatal()) return {};
+    if (!count) return submit_task(kernels, args);
+    if (!calendar_supported || active_graph_recording(this) || !deps ||
+        count > static_cast<uint32_t>(task_allocator.capacity())) {
+        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource submission (%u)", count);
+        return {};
+    }
+
+    // Validate and allocate before minting the recipient. No pointer into caller
+    // storage survives submit, even when task submission grows the mirror.
+    std::vector<int32_t> ids;
+    ids.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!calendar_endpoint(*this, deps[i])) {
+            report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource predecessor %u", i);
+            return {};
+        }
+        ids.push_back(deps[i].local_id());
+    }
+    std::vector<int32_t> scratch;
+    if (count > 32) scratch.reserve(count);
+    auto &records = calendar.resources;
+    if (records.size() == records.capacity()) records.reserve(1 + 2 * records.size());
+    auto output = submit_task(kernels, args);
+    if (is_fatal() || !output.task_id().is_valid()) return output;
+
+    // Tensor inference can introduce real dependencies during submit. Completion
+    // dominates admission, and must retain its original lifetime and wait row.
+    const auto id = output.task_id().local_id();
+    // The current epoch already marks every true predecessor. Extending
+    // that set also removes repeated resource declarations in one pass.
+    ids.erase(
+        std::remove_if(
+            ids.begin(), ids.end(),
+            [&](int32_t predecessor) {
+                auto &seen = fanin_seen_epoch[predecessor];
+                if (seen == fanin_seen_current_epoch) return true;
+                seen = fanin_seen_current_epoch;
+                return false;
+            }
+        ),
+        ids.end()
+    );
+    canonicalize_resource_ids(ids, scratch);
+    if (!ids.empty()) records.push_back({id, std::move(ids)});
+    return output;
+}
+
+void OrchestratorState::register_communication(TaskId task, const CalendarPort *ports, uint32_t count) {
+    if (is_fatal()) return;
+    auto &records = calendar.communication;
+    if (!calendar_supported || active_graph_recording(this) || !calendar_size || calendar_size > 64 ||
+        calendar_rank >= calendar_size || !ports || !count || count > TaskId::GLOBAL_TASK_MAX_NUM ||
+        !calendar_endpoint(*this, task) || (!records.empty() && records.back().task >= task.local_id())) {
+        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar communication binding");
+        return;
+    }
+    const auto &slot = sm_header->tasks.get_slot_state_by_task_id(task.local_id());
+    const auto blocks = static_cast<uint32_t>(slot.logical_block_num);
+    const uint64_t members = UINT64_MAX >> (64 - calendar_size);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &p = ports[i];
+        if (!p.round || p.predecessor >= p.round || !p.window || !p.block_count || p.first_block >= blocks ||
+            p.block_count > blocks - p.first_block || p.role < CalendarPortRole::Publish ||
+            p.role > CalendarPortRole::Receive || (p.participants & ~members) ||
+            !(p.participants & (uint64_t{1} << calendar_rank)) || !p.peers || (p.peers & ~p.participants) ||
+            slot.task_attrs.has_predicate() ||
+            (p.role == CalendarPortRole::FusedPublish && blocks > 1 && !slot.task_attrs.requires_sync_start())) {
+            report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar communication port %u", i);
+            return;
+        }
+    }
+    records.push_back({task.local_id(), {ports, ports + count}});
+}
+
 TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
     auto *orch = this;
     if (orch->is_fatal()) {

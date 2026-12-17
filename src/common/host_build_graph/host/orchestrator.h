@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include "host_build_graph/host/calendar_contract.h"
+
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -116,6 +118,10 @@ struct OrchestratorState final {
     // Host-only, like everything else here.
     GraphHostState *graph_host_state{nullptr};
     std::vector<int32_t> phase_anchors;
+    bool calendar_supported{false};
+    uint32_t calendar_rank{0};
+    uint32_t calendar_size{0};
+    simpler::hbg::CalendarContract calendar;
 
     // === ARGUMENT POOLS (host-only) ===
     // The mirror's three argument pools and the next free element in each. A submit
@@ -176,6 +182,10 @@ struct OrchestratorState final {
     bool report_fatal_owned(int32_t error_code, const char *func, const char *fmt, ...);
     void begin_scope(ScopeMode mode = ScopeMode::AUTO);
     void end_scope();
+    TaskOutputTensors submit_task_with_resource_deps(
+        const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *predecessors, uint32_t count
+    );
+    void register_communication(TaskId task, const CalendarPort *ports, uint32_t count);
     TaskOutputTensors submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
     TaskOutputTensors submit_dummy_task(const CoreTaskArgs &args);
     TaskOutputTensors alloc_tensors(const CoreTaskArgs &args);

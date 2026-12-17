@@ -11,19 +11,10 @@
 
 #pragma once
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__linux__)
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-#include <ctime>
-#else
-#include <chrono>
-#endif
+#include "../utils/shared_word.h"
 
 namespace mpi_group_mailbox {
 
@@ -61,52 +52,9 @@ inline constexpr size_t OFF_LAUNCHER_EXIT_STATUS = 92;
 inline constexpr size_t OFF_LAUNCHER_EXITED = 96;
 inline constexpr size_t RESERVED_OFFSET = 100;
 
-// The request-state word doubles as a shared futex: the mailbox is mapped by
-// more than one process, so the wake must not use FUTEX_PRIVATE_FLAG. Both
-// helpers may return spuriously; callers re-check the word.
-inline void wake_word(int32_t *addr) {
-#if defined(__linux__)
-    (void)::syscall(SYS_futex, addr, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
-#else
-    (void)addr;
-#endif
-}
-
-enum class WaitWordResult : int32_t {
-    NO_WAIT = 0,
-    VALUE_MISMATCH = 1,
-    WOKEN = 2,
-    TIMED_OUT = 3,
-    INTERRUPTED = 4,
-    ERROR = 5,
-};
-
-// Blocks until the word at `addr` differs from `expected`, a wake arrives, or
-// `timeout_s` elapses. Non-Linux builds have no futex and poll the word until
-// the timeout instead.
-inline WaitWordResult wait_word(int32_t *addr, int32_t expected, double timeout_s) {
-    if (!(timeout_s > 0.0)) return WaitWordResult::NO_WAIT;
-#if defined(__linux__)
-    struct timespec ts;
-    const int64_t timeout_ns = static_cast<int64_t>(timeout_s * 1e9);
-    ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000);
-    ts.tv_nsec = static_cast<long>(timeout_ns % 1000000000);
-    long rc = ::syscall(SYS_futex, addr, FUTEX_WAIT, expected, &ts, nullptr, 0);
-    if (rc == 0) return WaitWordResult::WOKEN;
-    if (errno == EAGAIN) return WaitWordResult::VALUE_MISMATCH;
-    if (errno == ETIMEDOUT) return WaitWordResult::TIMED_OUT;
-    if (errno == EINTR) return WaitWordResult::INTERRUPTED;
-    return WaitWordResult::ERROR;
-#else
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_s);
-    int32_t value = expected;
-    while (std::chrono::steady_clock::now() < deadline) {
-        __atomic_load(addr, &value, __ATOMIC_ACQUIRE);
-        if (value != expected) return WaitWordResult::VALUE_MISMATCH;
-    }
-    return WaitWordResult::TIMED_OUT;
-#endif
-}
+using simpler::ipc::wait_word;
+using simpler::ipc::WaitWordResult;
+using simpler::ipc::wake_word;
 
 enum class GroupState : int32_t {
     INITIALIZING = 0,

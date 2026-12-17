@@ -30,6 +30,7 @@
 
 #include "host/chip_swimlane_runs.h"
 #include "common/strace.h"
+#include "calendar_permit.h"
 
 struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
@@ -55,6 +56,37 @@ struct ChipRunState {
     bool prepare_at_front{false};
     bool held_enqueued{false};
     bool activated{false};
+    CalendarPermit *calendar{nullptr};
+    // The shared mailbox can be reused. Keep the exact native binding private
+    // until launch, including a joined launch that falls back to the front.
+    std::unique_ptr<CalendarPermit> binding;
+    std::unique_ptr<CalendarExchange> exchange;
+    bool permit_consumed{false};
+
+    bool bound_to_calendar() const { return binding && calendar && calendar->same_binding(*binding); }
+
+    void require_launch_permit() {
+        if (!calendar) return;
+        const bool valid = bound_to_calendar() && (permit_consumed || calendar->consume());
+        if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
+            char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+            std::snprintf(
+                attrs, sizeof(attrs),
+                "attempt=%llu rank=%u identity=%llu permit=%s mappings=%u sync_points=%u waits=%u",
+                static_cast<unsigned long long>(calendar->attempt), calendar->rank,
+                static_cast<unsigned long long>(calendar->template_id),
+                !valid          ? "rejected" :
+                permit_consumed ? "retained" :
+                                  "consumed",
+                static_cast<unsigned>(calendar->mappings), calendar->sync_points, calendar->waits
+            );
+            STRACE_HOST_SPAN_AT_A("chip.calendar_permit", STRACE_NOW_NS(), 0, 0, attrs);
+        }
+        if (!valid) throw std::runtime_error("Calendar launch missing this member's permit");
+        // Native credit refusal and joined decline both leave the same run
+        // prepared. The permission remains owned exclusively by this run.
+        permit_consumed = true;
+    }
     bool crossed_launch_fence{false};
     bool depth_one_fallback{false};
     // Its prepare asked to wait: the device resources it needs are held by a
@@ -160,6 +192,7 @@ struct ChipRunLaneState {
 
     /** The right to be inside a runtime credit entry. Outlives the worker. */
     CreditCallGate credit_gate;
+    CalendarExchange::MappingCache calendar_mapping;
 
     /**
      * Read the credit generation, or 0 when there is nothing to read.
@@ -376,12 +409,29 @@ struct ChipRunLaneState {
     }
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
+        CalendarPreparedPlan result{};
+        CalendarPhaseGroup group{};
+        if (run->calendar) {
+            if (!run->bound_to_calendar()) throw std::runtime_error("Calendar member changed before prepare");
+            if (!run->exchange) run->exchange = std::make_unique<CalendarExchange>(*run->calendar, calendar_mapping);
+            group = run->exchange->descriptor(result);
+        }
         run->native_run = worker->prepare_native_run_for_lane(
             run->callable_id, &run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
             run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
-            run->waiting_attempt
+            run->waiting_attempt, run->calendar ? &group : nullptr
         );
+        if (run->calendar) {
+            run->binding->bind_template(result.version, result.identity);
+            run->binding->samples = result.samples;
+            run->binding->flags = result.flags;
+            run->calendar->bind_template(result.version, result.identity);
+            run->calendar->samples = result.samples;
+            run->calendar->flags = result.flags;
+            run->exchange->report(*run->calendar);
+            run->exchange.reset();
+        }
         run->waiting_attempt = {};
         run->phase = ChipRunState::Phase::PREPARED;
         run->disposition = ChipRunPreparationDisposition::NATIVE_PREPARED;
@@ -703,6 +753,7 @@ struct ChipRunLaneState {
         try {
             if (cancel_before_launch(run)) return;
             if (launch_observer) return;
+            run->require_launch_permit();
             if (run->held_enqueued) {
                 worker->release_native_run_held(run->native_run);
             } else if (worker->launch_native_run(run->native_run, run->caller_stream, &run->observes_shared_streams) ==
@@ -936,6 +987,7 @@ struct ChipRunLaneState {
             const uint64_t generation_before = credit_generation();
             try {
                 if (cancel_before_launch(successor)) return;
+                successor->require_launch_permit();
                 joined = worker->launch_native_run_joined(
                     successor->native_run, predecessor->native_run, successor->caller_stream,
                     &successor->observes_shared_streams
@@ -1578,6 +1630,10 @@ void ChipRun::activate() {
     }
     lane_->require_reclamation_allowed();
     lane_->worker->validate_execution_context();
+    if (run_->calendar && ((!run_->permit_consumed &&
+                            __atomic_load_n(&run_->calendar->permit, __ATOMIC_ACQUIRE) != run_->binding->attempt) ||
+                           !run_->bound_to_calendar()))
+        throw std::runtime_error("Calendar activation requires a matching COMMIT");
     run_->activated = true;
     lane_->launch_ready_prefix();
     // Activating a queued run is what launches it, and its launch is what lets the run behind it
@@ -1640,6 +1696,15 @@ bool ChipRun::launched() const {
     lane_->validate_process();
     std::lock_guard<std::mutex> lk(lane_->mu);
     return run_->crossed_launch_fence;
+}
+
+bool ChipRun::calendar_reclaim_required() const {
+    if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    if (lane_->completed.empty() || lane_->completed.front() != run_) return false;
+    const auto front = lane_->execution_at(0);
+    return front && front->calendar && !front->activated && front->waiting_attempt;
 }
 
 bool ChipRun::execution_ended() const {
@@ -1719,9 +1784,12 @@ ChipRunLane::~ChipRunLane() {
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
-    NativeRunProvenance provenance
+    NativeRunProvenance provenance, CalendarPermit *calendar
 ) {
     state_->validate_process();
+    if (calendar && (activated || !calendar->attempt || !calendar->generation || !calendar->domain ||
+                     calendar->rank >= calendar->size || calendar->size < 2 || calendar->permit))
+        throw RunPreparationRefused("invalid Calendar admission or preactivation");
     std::lock_guard<std::mutex> lk(state_->mu);
     try {
         state_->require_usable();
@@ -1768,6 +1836,8 @@ ChipRun ChipRunLane::submit(
         run->accepted_value = accepted_value;
         run->pipeline_leased = true;
         run->activated = activated;
+        run->calendar = calendar;
+        if (calendar) run->binding = std::make_unique<CalendarPermit>(*calendar);
         state_->generations[lease.slot_id] = lease.generation;
         auto position = std::upper_bound(
             state_->fifo.begin(), state_->fifo.end(), dispatch_id,

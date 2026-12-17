@@ -947,7 +947,9 @@ std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
     if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};
-    auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
+    auto &state = is_calendar_cache                            ? it->second.calendar_cache :
+                  kind == CallableHostStateKind::CalendarGroup ? it->second.calendar_group :
+                                                                 it->second.graph_config_structures;
     if (state == nullptr) state = factory();
     return state;
 }

@@ -50,6 +50,7 @@
 #include "comm_teardown_error.h"
 #undef private
 #include "chip_run_lane.h"
+#include "calendar_permit.h"
 
 #include <gtest/gtest.h>
 
@@ -2986,3 +2987,74 @@ TEST(ChipRunLaneGate, LateFailureOfActiveFrontCancelsWholeHeldChain) {
 }
 
 }  // namespace
+
+TEST(ChipRunLaneJoinedLaunchTest, CalendarLaunchRequiresOwnPermitAtBothBoundaries) {
+    for (bool joined : {false, true}) {
+        ChipWorker worker;
+        prime_worker(worker);
+        worker.prepare_calendar_fn_ = [](void *ctx, void *runtime, int32_t id, const void *args, const CallConfig *cfg,
+                                         const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group) {
+            EXPECT_EQ(group->attempt, 7u);
+            *group->prepared = {23, 5, 0, 0};
+            return prepare_run(ctx, runtime, id, args, cfg, descriptor);
+        };
+        ChipRunLane lane(worker);
+        ChipRun predecessor;
+        if (joined) predecessor = submit(lane, 30, 0, true, host_args());
+        CalendarPermit permit{};
+        permit.domain = 3;
+        permit.generation = 4;
+        permit.attempt = 7;
+        permit.previous_plan = 5;
+        permit.coordinator = getpid();
+        permit.mapping_id = permit.attempt;
+        permit.rank = 1;
+        permit.size = 2;
+        permit.requested_samples = 1;
+        permit.storage_identity = 9;
+        permit.expected_identity = 23;
+        CalendarExchange owner(permit, true);
+        auto current =
+            lane.submit(1, host_args(), {}, {joined ? 1u : 0u, 0, 2}, 31, 31, nullptr, 0, false, {}, &permit);
+        current.prepare_front();
+        ASSERT_EQ(current.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+        EXPECT_EQ(permit.template_id, 23u);
+        EXPECT_THROW(current.activate(), std::runtime_error);
+        EXPECT_FALSE(current.launched());
+        permit.permit = 7;
+        const auto authorized = permit;
+        const auto reject_changed_binding = [&] {
+            EXPECT_THROW(current.activate(), std::runtime_error);
+            EXPECT_FALSE(current.launched());
+            EXPECT_EQ(permit.permit, 7u);
+            permit = authorized;
+        };
+        ++permit.mapping_id;
+        reject_changed_binding();
+        ++permit.coordinator;
+        reject_changed_binding();
+        ++permit.expected_identity;
+        reject_changed_binding();
+        ++permit.previous_plan;
+        reject_changed_binding();
+        ++permit.template_id;
+        reject_changed_binding();
+        ++permit.plan;
+        reject_changed_binding();
+        ++permit.storage_identity;
+        reject_changed_binding();
+        ++permit.generation;
+        reject_changed_binding();
+        --permit.rank;
+        reject_changed_binding();
+        current.activate();
+        EXPECT_TRUE(current.launched());
+        EXPECT_EQ(permit.permit, 0u);
+        EXPECT_EQ(g_events.back(), joined ? "joined1behind0" : "launch0");
+        g_complete[0] = g_complete[1] = true;
+        if (joined) EXPECT_TRUE(predecessor.wait_until(ChipRun::Deadline::max()));
+        EXPECT_TRUE(current.wait_until(ChipRun::Deadline::max()));
+        lane.close();
+        worker.finalize();
+    }
+}

@@ -114,11 +114,12 @@ void Scheduler::start(const Config &cfg) {
     {
         // run()'s observed generation restarts at zero, so any advance here
         // arms the first round.
-        std::lock_guard<std::mutex> lk(completion_mu_);
-        ++wake_generation_;
+        std::lock_guard<std::mutex> lk(wake_->mutex);
+        ++wake_->generation;
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
+    storage_deadline_.reset();
     dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
@@ -140,10 +141,10 @@ void Scheduler::request_stop() {
     dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
-        std::lock_guard<std::mutex> lk(completion_mu_);
-        ++wake_generation_;
+        std::lock_guard<std::mutex> lk(wake_->mutex);
+        ++wake_->generation;
     }
-    completion_cv_.notify_all();
+    wake_->cv.notify_all();
 }
 
 void Scheduler::stop() {
@@ -161,6 +162,7 @@ void Scheduler::stop() {
 void Scheduler::worker_done(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
     bool failure_reported = is_failure(completion.outcome);
+    if (failure_reported && s.calendar) s.calendar->cancel(completion.outcome == EndpointOutcome::ENDPOINT_FAILURE);
     if (failure_reported && cfg_.on_task_failed_cb) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }
@@ -245,6 +247,18 @@ void Scheduler::worker_done(WorkerCompletion completion) {
                 terminal.error_message.clear();
             }
         }
+        if (s.calendar) {
+            if (!s.calendar->committed() && terminal.outcome == EndpointOutcome::SUCCESS) {
+                terminal.outcome = EndpointOutcome::TASK_FAILURE;
+                terminal.error_message = "Calendar group terminated without COMMIT";
+            }
+            // A successful group terminal includes every child drain, transfer and reset.
+            // No device work can have begun on an aborted attempt.
+            s.calendar->retire(
+                terminal.outcome == EndpointOutcome::SUCCESS ||
+                (!s.calendar->committed() && terminal.outcome != EndpointOutcome::ENDPOINT_FAILURE)
+            );
+        }
         completion = std::move(terminal);
     }
 
@@ -260,19 +274,13 @@ void Scheduler::worker_done(WorkerCompletion completion) {
     }
 
     {
-        std::lock_guard<std::mutex> lk(completion_mu_);
+        std::lock_guard<std::mutex> lk(wake_->mutex);
         completion_queue_.push(std::move(completion));
     }
-    completion_cv_.notify_one();
+    wake_->cv.notify_one();
 }
 
-void Scheduler::notify_ready() {
-    {
-        std::lock_guard<std::mutex> lk(completion_mu_);
-        ++wake_generation_;
-    }
-    completion_cv_.notify_one();
-}
+void Scheduler::notify_ready() { wake_->signal(); }
 
 // =============================================================================
 // Scheduler loop
@@ -292,25 +300,27 @@ void Scheduler::run() {
     while (true) {
         bool wake_advanced = false;
         {
-            std::unique_lock<std::mutex> lk(completion_mu_);
+            std::unique_lock<std::mutex> lk(wake_->mutex);
             auto ready = [this, &observed_wake_generation] {
-                return !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
+                return !completion_queue_.empty() || wake_->generation != observed_wake_generation;
             };
             if (!cfg_.manager->any_busy()) {
                 auto stall_deadline = reservation_stall_deadline();
+                if (storage_deadline_ && (!stall_deadline || *storage_deadline_ < *stall_deadline))
+                    stall_deadline = storage_deadline_;
                 if (cfg_.transport_progress) {
                     // Local readiness wakes the CV directly. An idle MPI peer has no local wake source.
                     const auto mpi_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
                     if (!stall_deadline || mpi_deadline < *stall_deadline) stall_deadline = mpi_deadline;
                 }
                 if (stall_deadline.has_value()) {
-                    completion_cv_.wait_until(lk, *stall_deadline, ready);
+                    wake_->cv.wait_until(lk, *stall_deadline, ready);
                 } else {
-                    completion_cv_.wait(lk, ready);
+                    wake_->cv.wait(lk, ready);
                 }
             }
-            wake_advanced = wake_generation_ != observed_wake_generation;
-            observed_wake_generation = wake_generation_;
+            wake_advanced = wake_->generation != observed_wake_generation;
+            observed_wake_generation = wake_->generation;
         }
 
 #if SIMPLER_HOST_STRACE
@@ -336,7 +346,7 @@ void Scheduler::run() {
         while (true) {
             WorkerCompletion completion;
             {
-                std::lock_guard<std::mutex> lk(completion_mu_);
+                std::lock_guard<std::mutex> lk(wake_->mutex);
                 if (completion_queue_.empty()) break;
                 completion = std::move(completion_queue_.front());
                 completion_queue_.pop();
@@ -383,7 +393,7 @@ void Scheduler::run() {
                 while (true) {
                     WorkerCompletion completion;
                     {
-                        std::lock_guard<std::mutex> lk(completion_mu_);
+                        std::lock_guard<std::mutex> lk(wake_->mutex);
                         if (completion_queue_.empty()) break;
                         completion = std::move(completion_queue_.front());
                         completion_queue_.pop();
@@ -520,6 +530,7 @@ void Scheduler::try_consume(TaskSlot slot) {
 // endpoint completion.
 void Scheduler::dispatch_ready(bool scan_preparable) {
     dispatch_round_count_.fetch_add(1, std::memory_order_relaxed);
+    storage_deadline_.reset();
     std::optional<RunId> run_snapshot;
     if (cfg_.active_run_cb) {
         RunId active_run = cfg_.active_run_cb();
@@ -856,15 +867,40 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
         if (!cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot)) return {};
 
         PreparedGroupVectors prepared = prepare_group_vectors(s, group_size, GroupMemberState::RUNNING);
+        auto calendar = s.calendar;
+        std::string reservation_failure;
+        if (calendar) {
+            try {
+                if (!calendar->reserve(std::chrono::steady_clock::now(), wake_)) {
+                    // Release advances our wake generation even when the owner
+                    // runs on another scheduler. Only the failure deadline remains.
+                    const auto deadline = calendar->deadline();
+                    if (!storage_deadline_ || deadline < *storage_deadline_) storage_deadline_ = deadline;
+                    cfg_.enqueue_ready_cb(slot);
+                    return result;
+                }
+            } catch (const std::exception &e) {
+                reservation_failure = e.what();
+                calendar->retire(true);
+            }
+        }
         if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
         {
             std::lock_guard<std::mutex> lk(s.group_mu);
-            if (!claim_for_dispatch(s)) continue;
+            if (!claim_for_dispatch(s)) {
+                if (calendar) calendar->retire(true);
+                continue;
+            }
             commit_group_vectors_locked(s, prepared);
             reset_group_state_locked(s, GroupMemberState::RUNNING);
             // Hold even an inline peer until all members have staged their inputs.
             if (bytes) staged_bytes_.fetch_add(bytes);
             if (s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
+        }
+        if (!reservation_failure.empty()) {
+            for (int32_t i = 0; i < group_size; ++i)
+                worker_done({slot, i, EndpointOutcome::TASK_FAILURE, reservation_failure});
+            continue;
         }
         bool cohort_group = group_size >= 2;
         for (int32_t i = 0; i < group_size && cohort_group; ++i) {
@@ -873,7 +909,7 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
         for (int32_t i = 0; i < group_size; ++i) {
             dispatch_claimed(
                 workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false,
-                /*active_prepare=*/cohort_group
+                /*active_prepare=*/calendar || cohort_group
             );
         }
     }

@@ -464,7 +464,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 11
+_TASK_PROTOCOL_VERSION = 13
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -499,8 +499,9 @@ _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
 _OFF_ENTRY_PREPARE_ORDERED = _OFF_ENTRY_PEER_CANCEL_REQUESTED + 4
 _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS = _OFF_ENTRY_PREPARE_ORDERED + 4
-_ENTRY_BYTES = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
 _HELD_ENQUEUED = 2  # Child acknowledgement on the separate enqueue grant word.
+_OFF_ENTRY_CALENDAR = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 8
+_ENTRY_BYTES = _OFF_ENTRY_CALENDAR + MAILBOX_RUN_ENTRY_OFFSETS["calendar_bytes"]
 # Mirrors MAILBOX_OFF_SHUTDOWN / MAILBOX_SHUTDOWN_REQUESTED: termination is a
 # sticky one-way word on the control frame, not a MailboxState. _OFF_STATE has
 # three writers (parent CONTROL_REQUEST, child CONTROL_DONE, C++
@@ -653,6 +654,7 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_OBSERVATION_REQUESTED,
             MAILBOX_RUN_ENTRY_OFFSETS["observation_requested"],
         ),
+        "entry.calendar": (_OFF_ENTRY_CALENDAR, MAILBOX_RUN_ENTRY_OFFSETS["calendar"]),
         "entry.peer_cancel_requested": (
             _OFF_ENTRY_PEER_CANCEL_REQUESTED,
             MAILBOX_RUN_ENTRY_OFFSETS["peer_cancel_requested"],
@@ -4095,6 +4097,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     and self.chip_run.done()
                 )
 
+            def native_options(self):
+                options = self.provenance._asdict()
+                if struct.unpack_from("=Q", self.entry_buf, _OFF_ENTRY_CALENDAR)[0]:
+                    options["calendar_addr"] = self.entry_addr + _OFF_ENTRY_CALENDAR
+                return options
+
         staged_runs: dict[int, _StagedRun] = {}
         # Keep run objects alive after frame handback while peers coordinate native CCU cleanup.
         terminal_staged_runs: list[_StagedRun] = []
@@ -4249,7 +4257,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     staged.entry_addr + _OFF_ENTRY_ACCEPTED,
                     _TASK_ACCEPTED,
                     False,
-                    **staged.provenance._asdict(),
+                    **staged.native_options(),
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
@@ -4767,14 +4775,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             continue
                     if not staged.chip_run.launched:
                         continue
-                    idle_delivery = not live_execution and not pending_activation
-                    if not requested and not (staged.ended_published and (idle_delivery or pressure)):
-                        continue
-                    # A running observation stays pending. Continue servicing
-                    # future frames; native progress owns its completion timeout.
-                    # Only physical END enters the strong observer here.
                     if not staged.ended_published:
                         continue
+                    idle_delivery = not live_execution and not pending_activation
+                    if not (requested or idle_delivery or pressure):
+                        # Calendar activation requires every rank to prepare. An ended
+                        # call can retain the last counter until HOST output delivery.
+                        if live_execution or not staged.chip_run._calendar_reclaim_required:
+                            continue
                     # Native preparation or launch above can take longer than a
                     # parent publication. Service any frame that arrived since
                     # the scan before entering the stream-wide observer, which

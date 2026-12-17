@@ -67,12 +67,15 @@ TEST(MailboxRegistration, RunEntryPacksIdentityAfterTheTwoGenerationWords) {
     EXPECT_EQ(offsetof(MailboxRunEntry, protocol), 32u);
     EXPECT_EQ(offsetof(MailboxRunEntry, error_text), 96u);
     EXPECT_EQ(offsetof(MailboxRunEntry, peer_cancel_requested), 360u);
-    EXPECT_EQ(MAILBOX_RUN_ENTRY_STRIDE, 384u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, prepare_ordered), 364u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, enqueue_before_success), 368u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, calendar), 376u);
+    EXPECT_EQ(MAILBOX_RUN_ENTRY_STRIDE, 512u);
 }
 
 TEST(MailboxRegistration, AGrantPastTheMappedRegionIsRefusedBeforeAnyWrite) {
     // One set mapped, two claimed: the second set's entry starts inside the last
-    // 384 bytes of nothing.
+    // 512 bytes of nothing.
     std::vector<char> region = canary_region(mailbox_size(1));
     EXPECT_THROW(
         { LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, /*granted_sets=*/2); },
