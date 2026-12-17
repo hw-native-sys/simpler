@@ -165,9 +165,11 @@ mechanism.
 
 ## Host packet storage
 
-For onboard A3 image references, staging reserves the complete launch packet
-using the staged Graph section length, descriptor layout, image length and
-reference count. The runtime compacts directly into its aligned image range.
+For onboard HBG runs, staging reserves the complete launch packet using the
+staged Graph section length, descriptor layout, image length, required image
+alignment, and reference count (covering both nonzero image references on A2/A3
+and zero-reference aligned images such as A5's 128-byte images via packet-base
+padding). The runtime compacts directly into its aligned image range.
 Successful metadata staging seals the owned image; no caller may rewrite its
 const prepared source before submission. A later prepare reacquires writable
 staging. Ordinary caller-owned metadata is still snapshotted by copying.
@@ -175,8 +177,8 @@ Publication fills the prefix, descriptor, binding and reference table and keeps
 the allocation alive in `KernelArgsHelper` until the run view is released.
 Neither execution entry signature nor the RTS packet layout changes.
 
-The internal HostApi staging request carries the actual reference count. A5,
-WSE and simulator paths retain their ordinary staging behavior when it is zero.
+The internal HostApi staging request carries the actual reference count. WSE
+and simulator paths retain their ordinary staging behavior.
 If the final layout does not match the reserved layout, publication constructs
 an ordinary packet and copies the image. An allocation retained by prepared
 resources or a launch helper is detached on the next staging acquire, including
