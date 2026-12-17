@@ -165,10 +165,10 @@ struct alignas(64) Tensor : TensorData {
         // Single reverse pass: write shapes, accumulate row-major stride, and
         // track numel — `s` ends as prod(shapes) which is also extent_elem
         // for a contiguous view.
-        uint32_t s = 1;
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
             shapes[i] = in_shapes[i];
-            strides[i] = s;
+            strides[i] = static_cast<uint32_t>(s);
             s *= in_shapes[i];
         }
         extent_elem_cache = s;

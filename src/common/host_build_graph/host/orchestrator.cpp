@@ -150,6 +150,7 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
     orch->tensor_map = std::move(retained_map);
     orch->fanin_seen_epoch = std::move(retained_seen);
     orch->fanin_seen_capacity = retained_capacity;
+    orch->fanin_seen_current_epoch = retained_epoch;
 
     always_assert(max_tasks > 0);
 
@@ -671,8 +672,8 @@ static TaskOutputTensors submit_task_common(
             if (__builtin_expect(static_cast<uint32_t>(prod_local) < active_tasks_u, 1)) {
                 const uint32_t slot = static_cast<uint32_t>(prod_local);
                 if (fanin_seen[slot] == fanin_epoch) return true;
-                fanin_seen[slot] = fanin_epoch;
                 if (__builtin_expect(payload.fanin_count < CHIP_MAX_FANIN, 1)) {
+                    fanin_seen[slot] = fanin_epoch;
                     fanin_slots[payload.fanin_count++] = prod_local;
                     return true;
                 }

@@ -232,8 +232,7 @@ struct alignas(64) ChipTensorMapEntry {
                         break;
                     }
                 }
-                if (same_stride) {
-                    if (extent_elem_cache == 0) return OverlapStatus::NO_OVERLAP;
+                if (same_stride && extent_elem_cache != 0) {
                     const uint64_t elem_size = get_element_size(dtype);
                     if (elem_size != 0 && extent_elem_cache * elem_size == input.buffer.size) {
                         return OverlapStatus::COVERED;
