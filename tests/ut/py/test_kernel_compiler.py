@@ -287,36 +287,62 @@ def test_hbg_orchestration_flags_keep_assertions_enabled_without_ndebug():
     flags = compiler._orchestration_runtime_compile_flags(toolchain, "host_build_graph")
 
     assert "-Os" in flags
+    assert "-fvisibility-inlines-hidden" in flags
     assert "-O3" not in flags
     assert "-DNDEBUG" not in flags
     assert "-DSIMPLER_HBG_INLINE_ORCH_CONTEXT=1" not in flags
 
+    tmr_toolchain = compiler._orchestration_toolchain("tensormap_and_ringbuffer")
+    tmr_flags = compiler._orchestration_runtime_compile_flags(tmr_toolchain, "tensormap_and_ringbuffer")
+    assert "-O3" in tmr_flags
+    assert "-Os" not in tmr_flags
+    assert "-fvisibility-inlines-hidden" not in tmr_flags
 
-def test_hbg_orchestration_so_enforces_tensor_debug_asserts(tmp_path):
+
+def test_hbg_orchestration_so_enforces_tensor_debug_asserts(tmp_path, monkeypatch):
+    import os  # noqa: PLC0415
+
     from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    monkeypatch.setattr(kernel_compiler.KernelCompiler, "_sanitizers", "")
 
     src = tmp_path / "tensor_assert_probe.cpp"
     src.write_text(
         """
 #include <cstdint>
+#include <cstdio>
 #include "host_build_graph/tensor.h"
 
-extern "C" void trigger_invalid_slice() {
+extern "C" int trigger_invalid_slice() {
     uint32_t buf[8] = {};
     const uint32_t shape[] = {8};
     auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
-    volatile auto bad = t.slice(0, 0, 4, 0).extent_elem_cache;
-    (void)bad;
+    try {
+        volatile auto bad = t.slice(0, 0, 4, 0).extent_elem_cache;
+        (void)bad;
+    } catch (const AssertionError &e) {
+        std::fputs(e.condition(), stderr); std::fputc(10, stderr);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
 }
 
-extern "C" void trigger_oob_view() {
+extern "C" int trigger_oob_view() {
     uint32_t buf[8] = {};
     const uint32_t shape[] = {8};
     const uint32_t vshape[] = {4};
     const uint32_t voff[] = {6};
     auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
-    volatile auto bad = t.view(vshape, voff).extent_elem_cache;
-    (void)bad;
+    try {
+        volatile auto bad = t.view(vshape, voff).extent_elem_cache;
+        (void)bad;
+    } catch (const AssertionError &e) {
+        std::fputs(e.condition(), stderr); std::fputc(10, stderr);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
 }
 """
     )
@@ -326,6 +352,7 @@ extern "C" void trigger_oob_view() {
     so_path = tmp_path / "tensor_assert_probe.so"
     so_path.write_bytes(so_bytes)
 
+    child_env = {**os.environ, "PATH": ""}
     for symbol, expected_cond in [
         ("trigger_invalid_slice", "step >= 1"),
         ("trigger_oob_view", "view_offsets"),
@@ -334,15 +361,16 @@ extern "C" void trigger_oob_view() {
             [
                 sys.executable,
                 "-c",
-                f"import ctypes; lib = ctypes.CDLL({str(so_path)!r}); lib.{symbol}()",
+                (
+                    f"import ctypes, sys; lib = ctypes.CDLL({str(so_path)!r}); "
+                    f"lib.{symbol}.restype = ctypes.c_int; sys.exit(lib.{symbol}())"
+                ),
             ],
+            env=child_env,
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
-        assert proc.returncode != 0, f"{symbol} unexpectedly succeeded under HBG orch flags"
-        combined = proc.stdout + proc.stderr
-        assert expected_cond in combined or "Assertion" in combined, (
-            f"{symbol} failed without expected assertion diagnostic:\n{combined}"
-        )
+        assert proc.returncode == 1, f"{symbol} exited {proc.returncode} (expected 1):\n{proc.stderr}"
+        assert expected_cond in proc.stderr, f"{symbol} failed without expected assertion diagnostic:\n{proc.stderr}"

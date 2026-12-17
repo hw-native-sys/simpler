@@ -1027,6 +1027,10 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     TaskDescriptor &task = storage.task;
     TaskPayload &payload = storage.payload;
 
+    debug_assert(
+        static_cast<uint64_t>(orch->tensor_pool_cursor) + tc <=
+        static_cast<uint64_t>(orch->task_allocator.capacity()) * MAX_TENSOR_ARGS
+    );
     simpler::hbg::Tensor *const dst_tensors = orch->tensor_pool + orch->tensor_pool_cursor;
     payload.bind_regions(
         dst_tensors, orch->scalar_pool + orch->scalar_pool_cursor, orch->fanin_pool + orch->fanin_pool_cursor
