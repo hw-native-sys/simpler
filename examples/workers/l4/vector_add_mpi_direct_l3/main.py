@@ -27,7 +27,6 @@ from simpler.task_interface import (
     ArgDirection,
     CallConfig,
     ChipCallable,
-    CoreCallable,
     DataType,
     RemoteTensorRef,
     TaskArgs,
@@ -35,9 +34,7 @@ from simpler.task_interface import (
 )
 from simpler.worker import RemoteCallable
 
-from simpler_setup.elf_parser import extract_text_section
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 
 CONTROLLER_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:controller"
 REMOTE_ORCH_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:remote_l3_vector_orch"
@@ -67,37 +64,30 @@ def remote_l3_vector_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
     chip_args.add_tensor(args.tensor(1), TensorArgType.INPUT)
     chip_args.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
     _REMOTE_KEEPALIVE[:] = [chip_args]
-    orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)
+    orch.submit_next_level(chip_handle, chip_args, cfg, worker=args.scalar(4))
 
 
-def _build_chip_callable(platform: str, runtime: str) -> ChipCallable:
-    root = Path(__file__).resolve().parents[4]
-    kernels = root / "examples" / "workers" / "l3" / "multi_chip_dispatch" / "kernels"
-    compiler = KernelCompiler(platform=platform)
-    kernel = compiler.compile_incore(
-        source_path=str(kernels / "aiv" / "vector_add_kernel.cpp"),
-        core_type="aiv",
-        pto_isa_root=ensure_pto_isa_root(),
-        extra_include_dirs=compiler.get_orchestration_include_dirs(runtime),
-    )
-    orchestration = compiler.compile_orchestration(
-        runtime_name=runtime,
-        source_path=str(kernels / "orchestration" / "vector_add_orch.cpp"),
-    )
-    return ChipCallable.build(
-        signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-        func_name="vector_add_orchestration",
-        binary=orchestration,
-        children=[
-            (
-                0,
-                CoreCallable.build(
-                    signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-                    binary=kernel if platform.endswith("sim") else extract_text_section(kernel),
-                ),
-            )
+def _build_chip_callable(platform: str, runtime: str, *, cache_only: bool = False) -> ChipCallable:
+    kernels = Path(__file__).resolve().parents[2] / "l3" / "multi_chip_dispatch" / "kernels"
+    signature = [ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT]
+    spec = {
+        "orchestration": {
+            "source": str(kernels / "orchestration" / "vector_add_orch.cpp"),
+            "function_name": "vector_add_orchestration",
+            "config_name": "vector_add_orchestration_config",
+            "signature": signature,
+        },
+        "incores": [
+            {
+                "func_id": 0,
+                "source": str(kernels / "aiv" / "vector_add_kernel.cpp"),
+                "core_type": "aiv",
+                "signature": signature,
+            }
         ],
-    )
+    }
+    key = l3_compile_cache_key("vector_add_mpi_direct_l3", "_build_chip_callable", "vector_add", platform, runtime)
+    return compile_chip_callable_spec(spec, platform, runtime, key, cache_only=cache_only)
 
 
 def _array(value: float) -> Any:
@@ -111,6 +101,7 @@ def _task_args(handles, digest: bytes) -> TaskArgs:
         args.add_tensor(RemoteTensorRef(handle, shape=(ELEMENTS,), dtype=DataType.FLOAT32), direction)
     for offset in range(0, len(digest), 8):
         args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little", signed=False))
+    args.add_scalar(0)  # L2 worker on the selected L3
     return args
 
 

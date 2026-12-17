@@ -35,7 +35,13 @@ from .mpi_direct_runtime import (
     _make_hub,
     _native_progress_type,
 )
-from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology, supports_direct_mpi
+from .mpi_direct_topology import (
+    MpiDirectTopology,
+    _normalize_device_ips,
+    build_l3_mpi_topology,
+    direct_mpi_comm_profile,
+    supports_direct_mpi,
+)
 
 _T = TypeVar("_T")
 _mpi: Any = None
@@ -209,8 +215,7 @@ class _WorkerMpiLaunch:
                 "automatic MPI launch requires A2/A3 with a tensor-map or host-built graph runtime "
                 "or A5 with tensormap_and_ringbuffer"
             )
-        # Only real A3 ranks advertise a Fabric backend. Ordinary device tasks need no global domain.
-        profile = "a3-fabric-v1" if platform == "a2a3" else "sim"
+        profile = direct_mpi_comm_profile(platform)
         if config.get("comm_profile", profile) != profile:
             raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
         deployment = build_l3_mpi_topology(

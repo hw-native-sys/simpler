@@ -28,6 +28,11 @@ def supports_direct_mpi(platform: str, runtime: str) -> bool:
     return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
 
 
+def direct_mpi_comm_profile(platform: str) -> str:
+    """Only physical A2/A3 placements advertise the A3 Fabric backend."""
+    return "a3-fabric-v1" if platform == "a2a3" else "sim"
+
+
 def supports_mpi_l2_host_none(platform: str, runtime: str) -> bool:
     return platform in ("a2a3", "a2a3sim") and runtime == "host_build_graph"
 
@@ -179,6 +184,15 @@ def expand_l4_mpi_topology(
     }, rank_map
 
 
+def _l4_controller_platform(default: str, child_platforms: set[str]) -> str:
+    if not child_platforms.intersection(("a5", "a5sim")):
+        return default
+    if len(child_platforms) != 1:
+        raise ValueError("all children of an A5 L4 deployment must share one platform")
+    (platform,) = child_platforms
+    return platform
+
+
 def build_l4_mpi_topology(
     deployment: Mapping[str, Any],
     *,
@@ -219,8 +233,14 @@ def build_l4_mpi_topology(
             host = root
         role = child.get("role", "worker")
         child_platform = child.get("platform", default_platform)
-        if child_platform not in ("a2a3", "a2a3sim") or (platform and child_platform != platform):
-            raise ValueError("automatic L4 launch requires an A2/A3 L3 matching the parent platform")
+        if platform and child_platform != platform:
+            raise ValueError("L4 deployment children must match the parent platform")
+        runtime = child.get("runtime", "tensormap_and_ringbuffer")
+        if not supports_direct_mpi(child_platform, runtime):
+            raise ValueError(
+                "automatic L4 launch requires A2/A3 with a tensor-map or host-built graph runtime "
+                "or A5 with tensormap_and_ringbuffer"
+            )
         if role == "subworker":
             if child.keys() - {"role", "host", "platform"}:
                 raise ValueError("a Host subworker cannot own devices or children")
@@ -236,9 +256,6 @@ def build_l4_mpi_topology(
             or not (devices or child_subworkers or child.get("subworker_ids") is not None)
         ):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
-        runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_direct_mpi(child_platform, runtime):
-            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map or host-built graph L3")
         executors.append(
             {
                 **{key: value for key, value in child.items() if key != "role"},
@@ -248,20 +265,30 @@ def build_l4_mpi_topology(
                 "platform": child_platform,
                 "runtime": runtime,
                 "device_ids": list(devices),
-                "comm_profile": "sim" if child_platform == "a2a3sim" else "a3-fabric-v1",
+                "comm_profile": direct_mpi_comm_profile(child_platform),
             }
         )
     if subworkers and (host_workers or num_sub_workers):
         raise ValueError("subworker_ids cannot be combined with role='subworker' or num_sub_workers on the same L4")
+    controller_platform = _l4_controller_platform(
+        default_platform, {node["platform"] for node in (*executors, *host_workers)}
+    )
+    if controller_platform in ("a5", "a5sim") and (
+        host_workers
+        or num_sub_workers
+        or subworkers
+        or any(node.get("num_sub_workers") or node.get("subworker_ids") is not None for node in executors)
+    ):
+        raise ValueError("A5 Direct MPI L4 deployments do not support Python SubWorkers")
     if host_workers and not any(node["device_ids"] for node in executors):
         raise ValueError("L4 Host subworkers require a compute child with devices")
     for slot, (sub_id, ip) in enumerate(subworkers, start=len(executors)):
         host = root if ip is None or _is_loopback_host(ip) else ip
-        host_workers.append(_cpu_rank(host, 0, slot, default_platform, sub_id))
+        host_workers.append(_cpu_rank(host, 0, slot, controller_platform, sub_id))
     expanded, _ = expand_l4_mpi_topology(
         {
             "controller_host": root,
-            "controller_platform": default_platform,
+            "controller_platform": controller_platform,
             "executor_ranks": executors,
             "num_sub_workers": _subworker_count(num_sub_workers),
         },
