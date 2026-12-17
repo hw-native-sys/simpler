@@ -53,6 +53,13 @@ The recognized placement and configuration keys are:
 else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`.
 To run one local L2 and one remote L2 under the same L3, pass
 `device_ips=[None, "192.0.2.20"]` alongside two device IDs.
+
+On A5 and A5Sim, Direct MPI excludes `ipourma*` network interfaces by
+default to shorten the MPICH port name. Each rank selects devices on its
+own host when MPI first initializes. If your hosts communicate over
+IPoURMA, set `UCX_NET_DEVICES` to a reachable interface on each host before
+starting the first MPI Worker. Setting `UCX_NET_DEVICES=all` restores UCX
+discovery and can exceed mpi4py's port name limit on hosts with many interfaces.
 See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
 
 ### SubWorker IDs and placement

@@ -120,10 +120,10 @@ def _finalize_mpi() -> None:
             _mpi.Finalize()
 
 
-def _init_singleton_mpi(mpi) -> None:
+def _init_singleton_mpi(mpi, platform: str) -> None:
     global _mpi, _thread_multiple  # noqa: PLW0603 -- a process has one MPI singleton lifetime
     if _mpi is None:
-        _init_mpi(mpi, 0, 1, concurrent=True)
+        _init_mpi(mpi, 0, 1, platform=platform, concurrent=True)
         _thread_multiple = mpi.Query_thread() >= mpi.THREAD_MULTIPLE
         _mpi = mpi
         atexit.register(_finalize_mpi)
@@ -275,7 +275,7 @@ class _WorkerMpiLaunch:
         global _restart_required  # noqa: PLW0603 -- a timed-out native rendezvous can outlive this Worker
         with _mpi_lock:
             mpi = _check_mpi_launch()
-            _init_singleton_mpi(mpi)
+            _init_singleton_mpi(mpi, self.topology.controller_platform)
             _active_sessions.add(self.session_id)
             self._owns_mpi = True
         control = self._spawn()
