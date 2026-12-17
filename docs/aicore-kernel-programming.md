@@ -408,27 +408,24 @@ the lane split explicitly with `setEntryOffset` computed inline from
 ## 4. The AICore loader runs a linked `.text`
 
 simpler loads a kernel by copying the **literal `.text` section bytes** and
-jumping to offset 0. To make those bytes self-contained,
-[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) links
-each compiled object with `ld.lld` (`-e kernel_entry`) before
-[`elf_parser.extract_text_section`](../simpler_setup/elf_parser.py) takes the
-payload. Linking is what:
+jumping to offset 0. On A2/A3 and A5,
+[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) uses
+`-ffunction-sections` to give `kernel_entry` its own input section. It passes
+`-e kernel_entry` to `ld.lld` to set the ELF entry address. A linker script
+places `.text.kernel_entry` before the remaining code in the output `.text`.
+Symbol ordering alone can leave other code ahead of the entry in large images.
 
-- applies ELF relocations (`.rela.text`), and
-- folds out-of-line template instantiations (`.text._Z*` COMDAT groups) into
-  the single output `.text`.
+The linker applies ELF relocations (`.rela.text`) and folds out-of-line
+template instantiations (`.text._Z*` COMDAT groups) into the same `.text`.
+The image is position-independent. Changing `--image-base` leaves the emitted
+`.text` bytes unchanged, so the loader can place them anywhere.
 
-The linked image is position-independent — `--image-base` does not change the
-emitted `.text` — so the loader can place it anywhere.
-
-`extract_text_section` still refuses an image that carries either, and also one
-whose `kernel_entry` is not at the start of `.text` (the loader would enter the
-wrong function). Reaching one of those now means the **link** left the image
-incomplete — an undefined symbol kept as a relocation, or out-of-line code the
-linker placed ahead of the entry point — not that a kernel merely needs
-inlining. The alternative, loading a binary whose `BL`/`B` targets are left as
-`imm26 = 0`, branches to garbage on device: CANN 507018 watchdog timeouts or
-silently-wrong partial output (issue #900, PR #830 / issue #831).
+[`extract_text_section`](../simpler_setup/elf_parser.py) rejects unresolved
+text relocations, code or allocated read-only data outside `.text`, and a
+`kernel_entry` away from the start of `.text`. An offset entry would send
+the loader to the wrong function. Unresolved `BL`/`B` instructions with
+`imm26 = 0` can cause CANN 507018 watchdog timeouts or silently incorrect
+partial output (issue #900, PR #830 / issue #831).
 
 What linking does and does not rescue:
 

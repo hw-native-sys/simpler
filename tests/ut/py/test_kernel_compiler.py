@@ -192,11 +192,14 @@ def test_sim_target_flag_matches_platform_in_command_and_cache(
 
     monkeypatch.setattr(kernel_compiler.sys, "platform", host_platform)
     assert compiler.compile_incore(str(source), core_type=core_type, pto_isa_root=str(tmp_path)) == b"compiled"
-    cache_flags = compiler.incore_compile_cache_token(core_type)["flags"]
+    token = compiler.incore_compile_cache_token(core_type)
+    assert token["linker"] is None
+    cache_flags = token["flags"]
     assert isinstance(cache_flags, list)
     command_flags = captured["cmd"][1 : 1 + len(cache_flags)]
 
     assert command_flags == cache_flags
+    assert "-ffunction-sections" not in cache_flags
     assert cache_flags.count(expected_target) == 1
     assert other_target not in cache_flags
     assert ("-Wl,-U,_pto_cpu_sim_cancel_requested" in cache_flags) == (
@@ -239,6 +242,51 @@ def test_incore_cache_includes_rdma_backend_by_architecture(monkeypatch, platfor
     assert f"-DPTO_RDMA_BACKEND_{other_backend}_SUPPORTED" not in default["flags"]
     monkeypatch.setattr(kernel_compiler, "read_pto_isa_pin", lambda: "b" * 40)
     assert compiler.incore_compile_cache_token("aiv") != default
+
+
+@pytest.mark.parametrize("platform", ["a5", "a2a3"])
+@pytest.mark.parametrize("link_fails", [False, True])
+def test_incore_linker_orders_entry_and_cleans_up(monkeypatch, tmp_path, platform, link_fails):
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    compiler = kernel_compiler.KernelCompiler.__new__(kernel_compiler.KernelCompiler)
+    compiler.platform = platform
+    compiler.project_root = tmp_path
+    compiler.ccec = SimpleNamespace(cxx_path="ccec", linker_path="ld.lld", get_compile_flags=lambda **_: [])
+    monkeypatch.setattr(kernel_compiler, "_executable_cache_identity", lambda path: path)
+    token = compiler.incore_compile_cache_token("aiv")
+    flags = token["flags"]
+    assert isinstance(flags, list)
+    assert "-ffunction-sections" in flags
+    linker = token["linker"]
+    assert isinstance(linker, dict)
+    scripts = []
+
+    def run(cmd, *args, **kwargs):
+        output = Path(cmd[cmd.index("-o") + 1])
+        if cmd[0] == "ccec":
+            assert cmd[1 : 1 + len(flags)] == flags
+            output.write_bytes(b"object")
+            return
+        assert cmd[:3] == ["ld.lld", "-e", "kernel_entry"]
+        script = Path(cmd[cmd.index("-T") + 1])
+        scripts.append(script)
+        assert script.read_text() == linker["script"]
+        if link_fails:
+            raise RuntimeError("link failed")
+        output.write_bytes(b"linked")
+
+    monkeypatch.setattr(compiler, "_run_subprocess", run)
+    source = tmp_path / "kernel.cpp"
+    source.touch()
+    if link_fails:
+        with pytest.raises(RuntimeError, match="link failed"):
+            compiler.compile_incore(str(source), pto_isa_root=str(tmp_path))
+    else:
+        assert compiler.compile_incore(str(source), pto_isa_root=str(tmp_path), build_dir=str(tmp_path)) == b"linked"
+    (script,) = scripts
+    assert not script.exists()
+    assert compiler.incore_compile_cache_token("aiv") == token
 
 
 def test_compiler_subprocess_runs_from_checkout_root(monkeypatch):
