@@ -770,6 +770,8 @@ The scoped skip audit preserves these existing exceptions:
 
 | Existing condition | Coverage treatment |
 | ------------------ | ------------------ |
+| Direct MPI Fabric scenes on a confirmed A2 in the A2/A3 pool | Only `Direct MPI device domains require A3 Fabric on both allocated devices` is exempt. An unknown model or failed probe fails the test. |
+| MPI Host SDMA on a pair with zero Host mapping capability on either chip | Only `Host SDMA unsupported on the allocated devices` is exempt on A2/A3. The skipped case supplies no transfer receipt. |
 | Early-enqueue classes' unused `test_run` placeholder | Explicit auxiliary test and exact skip reason; actual sequence tests remain required. |
 | HBG unpublished-dlopen validation runs only on sim | Exact skip exception on its onboard architecture. |
 | A2/A3 HBG graph-execution AICore SO-reload probe runs only on sim | Exact reason on A2/A3; reported as skipped, never qualified. |

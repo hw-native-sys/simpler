@@ -14,6 +14,9 @@ submission internals see [orchestrator.md](orchestrator.md).
 
 ## 1. API
 
+This example uses a mailbox Worker with chip-local contexts. For Direct MPI
+Fabric use the domain-rank API in [Unified creation and reuse](#unified-creation-and-reuse).
+
 ```python
 with orch.allocate_domain(
     name="default",                       # local label (peers need not agree)
@@ -49,6 +52,27 @@ L4 members are `(node_worker_id, chip_worker_id)` pairs. Order defines domain
 rank. `member(rank).buffers[name]` provides the same logical Buffer and `.tensor(...)`
 interface at both levels. `local_context(rank)` requires a mapping on the current node.
 Legacy `handle[chip_id]` keeps chip-id semantics.
+
+On A3 hardware with Direct MPI, an L3 Device domain without workspaces uses Fabric across
+local and remote L2 ranks. Pass `args.add_domain_context(handle, rank)` so
+the target L2 resolves its own context. A temporary domain retires when its
+Run drains. For a retained Fabric domain, enter `with handle.request():`
+outside the Runs that use it. Each member must acknowledge unmap before
+any member releases its window.
+
+On A3 TMR, Host-source windows (including peer SDMA) and Device-source
+RDMA workspaces use the native communicator on the L3 host. All members
+of such a domain must reside there. Other L2 ranks in the same Worker
+can reside on remote hosts. Direct MPI returns all slice references in
+one reply per L2, so these domains accept up to 4,096 buffers per rank.
+
+| L3 path | What L3 holds | Task context and staging |
+| ------- | ------------- | ------------------------ |
+| Mailbox Device | A `VMM_WINDOW` descriptor | L3 binds the scalar locally. The chip resolves the shared Host Buffer and copies to the device. |
+| Native Direct MPI Device with RDMA | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies travel over MPI in chunks of up to 1 MiB. |
+| Direct MPI Fabric Device | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
+| Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for peer SDMA. |
+
 For L3 member metadata, `node_worker_id=-1` denotes the creator's own node.
 
 Handle attributes and context/buffer mappings are read-only metadata by contract;
@@ -56,14 +80,25 @@ reassigning them is unsupported. Configure domains through allocation arguments
 and end ownership through `release()`. Buffer contents remain writable.
 
 ```python
-# In each run that uses the retained domain:
-domain = orch.get_or_allocate_domain(
-    name="tp", members=members, window_size=4096,
-    buffers=[CommBufferSpec("payload", "float32", 1024, 4096)],
-    retain_after_run=True,
-)
-payload = domain.member(0).buffers["payload"]
-tensor = payload.tensor([1024], DataType.FLOAT32)
+# Retained L3 Fabric domain on an initialized Worker.
+def allocate(orch, args, cfg):
+    orch.allocate_domain(
+        name="tp", members=members, window_size=4096,
+        buffers=[CommBufferSpec("payload", "float32", 1024, 4096)],
+        retain_after_run=True,
+    )
+
+def stage(orch, args, cfg):
+    domain = orch.get_domain("tp")
+    orch.copy_to_domain(domain, 0, bytes(4096), buffer="payload")
+
+worker.run(allocate)
+domain = worker.live_domains["tp"]
+try:
+    with domain.request():
+        worker.run(stage)
+finally:
+    domain.release()
 ```
 
 `allocate_domain` rejects a live name. `get_or_allocate_domain` returns the
@@ -109,9 +144,10 @@ independent worker-tree cleanup continues.
 
 `copy_to_domain` and `copy_from_domain` on Device-source domains use domain rank and the same named-buffer
 bounds checks. They synchronously stage data without issuing an implicit run/DAG
-fence. L3 staging precedes task submission and reuses ordinary VMM Buffer
-copies and must stay inside the declared slices, including when `buffer=None`.
-L4 retains the existing bounded whole-window copy path. `buffer_range(name)`
+fence. L3 staging precedes task submission and must stay inside the
+declared slices, including when `buffer=None`. Native domains stage through
+ordinary Buffer copies. Fabric domains use the global copy path.
+L4 permits bounded whole-window copies. `buffer_range(name)`
 returns the slice's window offset and byte size. `requested_window_size` preserves the request;
 `mapping_size` reports the backend's actual mapping extent. Complete buffer definitions remain available.
 
@@ -139,15 +175,18 @@ continues; child exit alone does not prove device reclamation.
 
 ### `ChipDomainContext` (one per participating chip, via `handle[chip_idx]`)
 
+This view requires a local context. For Fabric, use `handle.member(rank)`
+and bind the context with `args.add_domain_context(handle, rank)`.
+
 | Field | Meaning |
 | ----- | ------- |
 | `name` | the domain's local label |
 | `domain_rank` | this chip's dense rank within the subset (`workers.index(chip_idx)`) |
 | `domain_size` | number of ranks in the subset |
-| `device_ctx` | pointer to the device-side `CommContext` (pass as a kernel scalar) |
+| `device_ctx` | device-side `CommContext` address for this chip. Use `args.add_domain_context(handle, rank)` for MPI tasks |
 | `local_window_base` | base device address of this rank's window |
 | `actual_window_size` | window size actually allocated |
-| `buffers` | `{buffer_name: Buffer}` for each `CommBufferSpec` (device `VMM_WINDOW`, owned by this chip) |
+| `buffers` | `{buffer_name: Buffer}` for each `CommBufferSpec`, with the transport-specific representation described above |
 
 For Device-source domains, `device_ctx` exposes the local window base. The
 default domain also exposes imported peer windows. On A5, URMA and RDMA domains
@@ -408,15 +447,17 @@ neither a failed wait nor child-process exit proves physical reclamation.
 
 ## 3. Lazy base communicator (created once, cached)
 
-`Worker.init()` does **no** comm work. The first `allocate_domain(...)` lazily
-fires `CTRL_COMM_INIT` to every chip in parallel, which runs the base HCCL
-`comm_init` (RootInfo handshake + membership). This base communicator is
-**cached** (`_comm_base_ready`), and the native chip runtime caches the
-communicator. Each chip child's serve loop records the handle returned by a
-successful `CTRL_COMM_INIT` and passes it explicitly to allocation/release
-controls on its native chip binding. Failed initialization leaves the loop's
-previous handle unchanged. Native
-finalization retains ownership of communicator teardown.
+The first native domain allocation initializes the base communicator in
+parallel. Mailbox sends `CTRL_COMM_INIT` to every local chip. Direct MPI
+sends `INIT_CHIP_COMM` to all L2 ranks on the L3 host, including local
+ranks outside the requested subset. The native runtime uses the resulting
+base ranks for the RootInfo handshake and maps the requested subset to
+domain ranks in member order.
+
+L3 caches readiness in `_comm_base_ready`. Each chip keeps the handle from
+a successful initialization for allocation and release. Failed initialization
+leaves the previous handle unchanged. Native finalization owns teardown.
+Fabric domains use the separate global `COMM_INIT` protocol.
 
 Simulator communication paths use a private directory per startup token and
 owner process group. Worker teardown scans only those owned directories after
@@ -426,8 +467,7 @@ directories. Failed cleanup remains tracked for retry.
 Onboard communicators use the
 [leased generation lifecycle](#file-handshake-retirement-on-onboard-backends).
 
-Consequently, when a `Worker` runs multiple times, or `allocate_domain` is
-called many times:
+For repeated native domain allocations on one Worker, the following rules apply.
 
 - the **base communicator is created once** and reused — it is *not* rebuilt
   per `run` or per domain;
@@ -1018,16 +1058,22 @@ targets beyond that prefix fail.
 
 ## 5. Staging host data into a window
 
-To preload host data (rather than have a kernel write the window), use
-`orch.copy_to`:
+The `handle[chip_idx]` examples below apply to mailbox and native domains
+with local chip contexts. For Direct MPI Fabric, stage by domain rank with
+`orch.copy_to_domain(handle, rank, data, buffer="input")` before submission.
+For a local context, use `orch.copy_to` with the named Device slice.
 
 ```python
 orch.copy_to(handle[chip_idx].buffers["input"], src_buffer)
 ```
 
-`copy_to(dst_handle, src)` is **synchronous** (control-mailbox round-trip +
-synchronous `rtMemcpy` H2D): when it returns, the bytes are in that rank's
-window. `dst` is the window's `VMM_WINDOW` Buffer; `src` is a host `Buffer`. Both ends cross
+`copy_to(dst_handle, src)` is **synchronous**. With Direct MPI the Host mapping
+stays pinned across the ordered chunks and their replies. Each chip resolves
+its own reference and performs the device transfer.
+
+With mailbox (control-mailbox round-trip +
+synchronous `rtMemcpy` H2D), the bytes are in that rank's
+window. `dst` is the window's `VMM_WINDOW` Buffer. `src` is a host `Buffer`. Both ends cross
 the fork as buffer descriptors, and the chip child resolves each one through the same
 map-once-by-identity path a task argument takes, then DMAs straight out of the
 backing — no intermediate copy, and no host address ever leaves this process:

@@ -186,6 +186,7 @@ class _RemoteBufferEntry:
     # describes it; ``_import_wire_buffer`` builds one at IMPORT_BUFFER and it is stored here.
     wire: Buffer | None = None
     borrowed_domain: tuple[int, int] | None = None
+    native_slice: bool = False
     export_leases: dict[int, BufferExport] = field(default_factory=dict)
     last_export_token: int = 0
 
@@ -926,9 +927,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 entry.close()
                 buffers.pop(key)
 
-    def register_domain_buffers(command: GlobalDomainCommand, backings: tuple[Buffer, ...]) -> bytes:
+    def register_domain_buffers(
+        domain_id: int, generation: int, backings: tuple[Buffer, ...], *, native: bool = False
+    ) -> bytes:
         nonlocal next_buffer_id
-        domain_key = (command.domain_id, command.generation)
+        domain_key = (domain_id, generation)
         registered = {
             entry.wire_buffer().identity: key for key, entry in buffers.items() if entry.borrowed_domain == domain_key
         }
@@ -936,14 +939,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         for backing in backings:
             key = registered.get(backing.identity)
             if key is None:
-                key = _buffer_key(next_buffer_id, command.generation)
+                key = _buffer_key(next_buffer_id, generation)
                 next_buffer_id += 1
                 buffers[key] = _RemoteBufferEntry(
                     backing,
                     backing.nbytes,
-                    command.generation,
+                    generation,
                     RemoteAddressSpace.REMOTE_DEVICE,
                     borrowed_domain=domain_key,
+                    native_slice=native,
                 )
             references.append((buffer_reference(backing).to_descriptor(), *key))
         return encode_domain_buffer_refs(references)
@@ -1251,6 +1255,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     if task_admission_closed and control.control_name not in (
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
+                        ControlName.RELEASE_CHIP_DOMAIN,
                         ControlName.LEASE_L2_DEVICE_BUFFER,
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
@@ -1522,7 +1527,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise KeyError("COPY_TO_REMOTE names unknown buffer")
                         if entry.released:
                             raise ValueError("COPY_TO_REMOTE names released buffer")
-                        if entry.borrowed_domain is not None:
+                        if entry.borrowed_domain is not None and not entry.native_slice:
                             raise ValueError("COPY_TO_REMOTE requires copy_to_domain for a borrowed device slice")
                         if len(data) != size:
                             raise ValueError("COPY_TO_REMOTE payload size mismatch")
@@ -1549,7 +1554,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise KeyError("COPY_FROM_REMOTE names unknown buffer")
                         if entry.released:
                             raise ValueError("COPY_FROM_REMOTE names released buffer")
-                        if entry.borrowed_domain is not None:
+                        if entry.borrowed_domain is not None and not entry.native_slice:
                             raise ValueError("COPY_FROM_REMOTE requires copy_from_domain for a borrowed device slice")
                         if offset + size > entry.nbytes:
                             raise ValueError("COPY_FROM_REMOTE range exceeds buffer")
@@ -1744,6 +1749,19 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             control.control_version,
                             encode_comm_init_result(result),
                         )
+                    elif control.control_name in (
+                        ControlName.INIT_CHIP_COMM,
+                        ControlName.ALLOC_CHIP_DOMAIN,
+                        ControlName.RELEASE_CHIP_DOMAIN,
+                    ):
+                        if not manifest.get("local_mpi_chip"):
+                            raise ValueError("native communication requires a co-located MPI L2")
+                        result = inner_worker._mpi_native_domain_control(  # noqa: SLF001
+                            control.control_name, control.command_bytes, register_domain_buffers, revoke_domain_buffers
+                        )
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
+                        )
                     elif control.control_name == ControlName.ALLOC_DOMAIN:
                         command = decode_domain_command(control.command_bytes)
                         if not any(
@@ -1795,7 +1813,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                     header.sequence,
                                     control.control_name,
                                     control.control_version,
-                                    register_domain_buffers(command, backings),
+                                    register_domain_buffers(command.domain_id, command.generation, backings),
                                 )
                             except BaseException:
                                 revoke_domain_buffers(command.domain_id, command.generation)
@@ -1978,6 +1996,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         staging_drained = drain_staged()
                         if (
                             inner_worker._global_node_domains  # noqa: SLF001
+                            or inner_worker._mpi_native_contexts  # noqa: SLF001
                             or inner_worker._buffer_exports  # noqa: SLF001
                             or any(entry.export_leases for entry in buffers.values())
                         ):

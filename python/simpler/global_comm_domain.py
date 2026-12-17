@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 GLOBAL_DOMAIN_VERSION = 2
 GLOBAL_DOMAIN_MAX_RANKS = 64
 GLOBAL_DOMAIN_MAX_BUFFERS = 64
+GLOBAL_DOMAIN_MAX_BUFFER_REFS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS
 GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS = GLOBAL_DOMAIN_MAX_RANKS
 GLOBAL_DOMAIN_MAX_ATTACHMENTS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS
 GLOBAL_DOMAIN_HANDLE_BYTES = 256
@@ -821,7 +822,7 @@ def decode_descriptor_table(data: bytes) -> tuple[GlobalDomainDescriptor, ...]:
 
 def encode_domain_buffer_refs(references: Sequence[tuple[BufferDescriptor, int, int]]) -> bytes:
     """Encode committed backings in the command's node-member and buffer order."""
-    if len(references) > GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS:
+    if len(references) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
         raise ValueError("global domain Buffer reference count exceeds maximum")
     return b"".join(
         _encode_buffer_descriptor_wire(descriptor) + struct.pack("<QQ", reference_id, generation)
@@ -830,9 +831,8 @@ def encode_domain_buffer_refs(references: Sequence[tuple[BufferDescriptor, int, 
 
 
 def decode_domain_buffer_refs(data: bytes) -> tuple[tuple[BufferDescriptor, int, int], ...]:
-    if len(data) % GLOBAL_DOMAIN_BUFFER_REF_BYTES or len(data) > (
-        GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS * GLOBAL_DOMAIN_BUFFER_REF_BYTES
-    ):
+    count, remainder = divmod(len(data), GLOBAL_DOMAIN_BUFFER_REF_BYTES)
+    if remainder or count > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
         raise ValueError("global domain Buffer reference reply size is invalid")
     return tuple(
         (

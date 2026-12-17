@@ -53,7 +53,9 @@ from simpler.mpi_direct_topology import (
 )
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
 from simpler.task_interface import (
+    AddressSpace,
     ChipCallable,
+    CommBufferSpec,
     DataType,
     RemoteAddressSpace,
     RemoteTensorRef,
@@ -132,12 +134,13 @@ def test_mpi_prerequisites_require_mpirun_on_path(launcher, monkeypatch, require
     ],
 )
 def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
+    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
     from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
 
     monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
     # Exercise both CANN layouts and prefer the process architecture.
     arch_dir = "aarch64-linux" if model == "Ascend910B4-1" else "x86_64-linux"
-    monkeypatch.setattr(scene.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
+    monkeypatch.setattr(fabric.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
     configs = tmp_path / arch_dir / "data" / "platform_config"
     configs.mkdir(parents=True)
     if family is not None:
@@ -148,13 +151,13 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     calls = Mock()
     calls.attach_mock(require_mpi, "require_mpi")
     calls.attach_mock(probe, "probe")
-    monkeypatch.setattr(scene, "subprocess", SimpleNamespace(run=probe))
+    monkeypatch.setattr(fabric, "subprocess", SimpleNamespace(run=probe))
     monkeypatch.setattr(scene, "_run_nested_deferred_notify", run_nested)
     if outcome == "pass":
         scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
         run_nested.assert_called_once_with(tmp_path, "a2a3", "127.0.0.1", [4, 5])
     elif outcome == "skip":
-        with pytest.raises(pytest.skip.Exception, match=scene._A2_NESTED_FABRIC_SKIP):
+        with pytest.raises(pytest.skip.Exception, match=fabric.A2_FABRIC_SKIP):
             scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
     else:
         with pytest.raises(pytest.fail.Exception, match=outcome):
@@ -164,7 +167,7 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     assert calls.mock_calls == [
         call.require_mpi(native=True, default_mpich=True),
         call.probe(
-            [sys.executable, "-c", scene._DEVICE_SOC_PROBE, "4"],
+            [sys.executable, "-c", fabric._DEVICE_SOC_PROBE, "4"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -1106,9 +1109,76 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
         ]
         domain = worker._domain_config((0, 1, 2), 4096, (), True)
         assert [(device, rank) for _, _, device, rank, _, _ in domain.topology[1]] == [(4, 7), (4, 9), (5, 11)]
+        assert not worker._domain_config((1, 0), 4096, (), False).retain_after_run
+        assert worker._native_comm_workers() == {0: 4, 2: 5}
+        for options in ({"memory_source": AddressSpace.HOST}, {"workspace_engines": ("rdma",)}):
+            assert worker._domain_config((2, 0), 4096, (), True, **options).members == (2, 0)
+            with pytest.raises(ValueError, match="on the L3 host"):
+                worker._domain_config((0, 1), 4096, (), True, **options)
     finally:
         worker.close()
     launch.assert_not_called()
+
+
+def test_mpi_fabric_scenes_reject_a2_before_worker_start(monkeypatch):
+    from examples.workers.l3.allreduce import test_allreduce as allreduce  # noqa: PLC0415
+    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
+    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+
+    monkeypatch.setattr(allreduce, "run", Mock(side_effect=AssertionError("ran Fabric on A2")))
+    monkeypatch.setattr(scene, "Worker", Mock(side_effect=AssertionError("started a Fabric worker on A2")))
+    monkeypatch.setattr(fabric, "require_a3_fabric", lambda _: pytest.skip("A2"))
+    with pytest.raises(pytest.skip.Exception, match="A2"):
+        allreduce.test_allreduce("a2a3", [4, 5], "mpi", Mock())
+    with pytest.raises(pytest.skip.Exception, match="A2"):
+        scene.test_deferred_notify_producer_failure("a2a3", [4, 5], None, monkeypatch, None, Mock(), False)
+
+
+def test_native_domain_context_checks_target_and_revokes_on_release(monkeypatch):
+    from simpler import worker as worker_mod  # noqa: PLC0415
+
+    def release(_chip, _name, _base, *, revoke):
+        revoke(7)
+        return None, None
+
+    monkeypatch.setattr(worker_mod, "_allocate_native_windows", lambda *_: (7, 1, 1234, ()))
+    monkeypatch.setattr(worker_mod, "_release_native_windows", release)
+    with Worker(level=2, device_id=0) as chip, monkeypatch.context() as patch:
+        patch.setattr(chip, "_chip_worker", Mock())
+        binding = SimpleNamespace(owner_instance_id=b"owner-id", domain_id=7, generation=1, domain_rank=1)
+        payload = worker_mod._MPI_DOMAIN_REQUEST.pack(binding.owner_instance_id, b"request", b"reply")
+        revoke = Mock()
+        chip._mpi_native_domain_control(wire.ControlName.ALLOC_CHIP_DOMAIN, payload, Mock(), revoke)
+        assert chip._resolve_domain_context_scalar(binding, 0) == 1234
+        binding.domain_rank = 0
+        with pytest.raises(ValueError, match="rank does not belong"):
+            chip._resolve_domain_context_scalar(binding, 0)
+        chip._mpi_native_domain_control(wire.ControlName.RELEASE_CHIP_DOMAIN, b"release", Mock(), revoke)
+        revoke.assert_called_once_with(7, 1)
+        binding.domain_rank = 1
+        with pytest.raises(ValueError, match="no committed grant"):
+            chip._resolve_domain_context_scalar(binding, 0)
+
+
+def test_allreduce_golden_rejects_one_nan():
+    import torch  # noqa: PLC0415
+
+    from examples.workers.l3.allreduce import main as demo  # noqa: PLC0415
+
+    outputs = [torch.tensor(demo.expected_output(2)) for _ in range(2)]
+    assert demo.check_outputs(outputs)
+    outputs[1][0] = torch.nan
+    assert not demo.check_outputs(outputs)
+
+
+def test_native_mpi_domain_checks_per_rank_reply_capacity_before_allocation():
+    buffers = [CommBufferSpec(f"b{i}", "uint8", 64, 64) for i in range(4097)]
+    size = len(buffers) * 64
+    with Worker(level=3, device_ids=[0, 1], l2_transport="mpi") as worker:
+        config = worker._domain_config((1, 0), size, buffers[:-1], True, memory_source=AddressSpace.HOST)
+        assert len(config.buffers) == 4096
+        with pytest.raises(ValueError, match="4096"):
+            worker._domain_config((1, 0), size, buffers, True, memory_source=AddressSpace.HOST)
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])

@@ -9,14 +9,8 @@
 """Run the deferred notification scene across local and remote L2 workers."""
 
 import json
-import os
-import platform as host_platform
-import re
-import subprocess
-import sys
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
 import torch
@@ -29,6 +23,7 @@ from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
+from tests.st.worker.comm_domain import fabric
 from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify as local_scene
 from tests.st.worker.comm_domain.failed_notify.test_failed_notify import build_callable as build_fault_callable
 
@@ -95,8 +90,14 @@ def _network_worker(platform, device_ids, peer, remote_device_ids, network1_mpi)
 @pytest.mark.device_count(2)
 @pytest.mark.manual(["a2a3"])
 @pytest.mark.direct_mpi
-def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, monkeypatch, capfd, require_mpi):
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.parametrize("retained", [True, False], ids=["retained", "run"])
+def test_deferred_notify_producer_failure(
+    st_platform, st_device_ids, tmp_path, monkeypatch, capfd, require_mpi, retained
+):
     require_mpi(native=True, default_mpich=True)
+    if st_platform == "a2a3":
+        fabric.require_a3_fabric(st_device_ids[0])
     worker = Worker(
         level=3,
         platform=st_platform,
@@ -104,7 +105,7 @@ def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, 
         device_ids=st_device_ids,
         remote_session_timeout_s=30,
     )
-    _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd)
+    _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd, retained=retained)
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -131,7 +132,7 @@ def test_deferred_notify_remote_producer_failure(
     _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd)
 
 
-def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd):
+def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd, *, retained=True):
     domains = []
     output = [torch.full((16,), 0x55555555, dtype=torch.int32).share_memory_() for _ in range(2)]
     handle = worker.register(build_fault_callable(platform, tmp_path))
@@ -145,11 +146,14 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
                 members=[0, 1],
                 window_size=4096,
                 buffers=[CommBufferSpec("signals", "uint32", 32, 128)],
-                retain_after_run=True,
+                retain_after_run=retained,
             )
         )
 
     def exchange(orch, _args, cfg):
+        if not retained:
+            allocate(orch, _args, cfg)
+        domain = domains[0]
         tasks = []
         for rank in range(2):
             orch.copy_to_domain(domain, rank, bytes(128), buffer="signals")
@@ -171,34 +175,47 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
         try:
             result = control(node, command, payload, **options)
         except RuntimeError as error:
-            release_steps.append((command, str(error)))
+            release_steps.append((node, command, str(error)))
             raise
-        release_steps.append((command, None))
+        release_steps.append((node, command, None))
         return result
 
     monkeypatch.setattr(worker, "_global_domain_control", record_reclamation)
     reclamation_unknown = False
     try:
         worker.init()
-        worker.run(allocate)
-        domain = domains[0]
+        if retained:
+            worker.run(allocate)
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="finalize_native_run failed with code -106"):
-            with domain.request():
+        # CANN can surface an AICPU exception before the kernel status.
+        # Require both device diagnostics below even when the Host sees 507018.
+        status = "-106" if platform.endswith("sim") else "(?:-106|507018)"
+        with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
+            if retained:
+                with domains[0].request():
+                    worker.run(exchange, config=config)
+            else:
                 worker.run(exchange, config=config)
+        domain = domains[0]
         elapsed = time.monotonic() - started
         assert all(torch.all(tensor == 0x55555555) for tensor in output)
         assert domain.released, "failed run did not retire its communication domain"
         reclamation_unknown = not domain.freed
+        assert len(release_steps) == (2 if reclamation_unknown else 4), release_steps
+        assert {(node, command) for node, command, _ in release_steps[:2]} == {
+            (node, ControlName.UNMAP_DOMAIN) for node in (0, 1)
+        }
         if reclamation_unknown:
-            assert [command for command, _ in release_steps] == [ControlName.UNMAP_DOMAIN] * 2, release_steps
-            failures = [message for _, message in release_steps if message is not None]
+            failures = [message for _, _, message in release_steps if message is not None]
             assert failures and all(
                 " control sequence=" in message and ("unconfirmed" in message or "confirmed quiescence" in message)
                 for message in failures
             ), failures
         else:
-            assert release_steps == [(ControlName.UNMAP_DOMAIN, None)] * 2 + [(ControlName.RELEASE_DOMAIN, None)] * 2
+            assert all(error is None for _, _, error in release_steps), release_steps
+            assert {(node, command) for node, command, _ in release_steps[2:]} == {
+                (node, ControlName.RELEASE_DOMAIN) for node in (0, 1)
+            }
     finally:
         try:
             worker.close()
@@ -206,7 +223,8 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
             if not reclamation_unknown:
                 raise
     captured = capfd.readouterr()
-    assert "runtime_status=-108" in captured.out + captured.err, captured.out + captured.err
+    evidence = captured.out + captured.err
+    assert "runtime_status=-106" in evidence and "runtime_status=-108" in evidence, evidence
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
         for line in captured.out.splitlines()
@@ -214,8 +232,11 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
     ]
     l2_reports = [report for report in reports if report["role"] == "L2"]
     assert len(l2_reports) == 2 and all(report["command"] == "observed" for report in l2_reports), reports
+    assert {report["worker_id"] for report in l2_reports} == {0, 1}, reports
     if reclamation_unknown:
         assert any(report["cleanup"] == "failed" for report in l2_reports), reports
+    else:
+        assert all(report["cleanup"] == "succeeded" for report in l2_reports), reports
     print(f"Peer cancellation retired the run in {elapsed:.3f}s; domain release confirmed={not reclamation_unknown}")
 
 
@@ -388,92 +409,16 @@ def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=No
     ]
 
 
-# Fabric V2 coverage on the mixed pool requires an A3 allocation.
-_A2_NESTED_FABRIC_SKIP = "Nested Deferred Notify requires A3 Fabric on both allocated devices"
-
-_DEVICE_SOC_PROBE = """
-import ctypes
-import json
-import sys
-
-acl = ctypes.CDLL("libascendcl.so")
-acl.aclInit.argtypes = [ctypes.c_char_p]
-acl.aclrtSetDevice.argtypes = [ctypes.c_int32]
-acl.aclrtResetDevice.argtypes = [ctypes.c_int32]
-acl.aclrtGetSocName.restype = ctypes.c_char_p
-
-def check(code, operation):
-    if code:
-        raise RuntimeError(f"{operation} failed with code {code}")
-
-check(acl.aclInit(None), "aclInit")
-device = int(sys.argv[1])
-try:
-    check(acl.aclrtSetDevice(device), f"aclrtSetDevice({device})")
-    try:
-        soc = acl.aclrtGetSocName()
-        if not soc:
-            raise RuntimeError(f"aclrtGetSocName returned no model for device {device}")
-    finally:
-        check(acl.aclrtResetDevice(device), f"aclrtResetDevice({device})")
-finally:
-    check(acl.aclFinalize(), "aclFinalize")
-print(json.dumps(soc.decode()))
-"""
-
-
-def _check_nested_fabric_host(device):
-    # CI allocates two same-model devices on one host. ACL caches the SoC
-    # process-wide, so bind one allocated device and query the host once.
-    result = subprocess.run(
-        [sys.executable, "-c", _DEVICE_SOC_PROBE, str(device)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if result.returncode:
-        pytest.fail(f"SoC probe failed on allocated device {device}: {result.stderr}")
-    try:
-        model = json.loads(result.stdout)
-    except ValueError:
-        pytest.fail(f"Invalid SoC probe output on allocated device {device}: {result.stdout!r}")
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", model):
-        pytest.fail(f"Invalid SoC model on allocated device {device}: {model!r}")
-
-    cann_root = os.environ.get("ASCEND_HOME_PATH")
-    if not cann_root:
-        pytest.fail("ASCEND_HOME_PATH is required to resolve the SoC platform configuration")
-    arch_dirs = (
-        ("x86_64-linux", "aarch64-linux") if host_platform.machine() == "x86_64" else ("aarch64-linux", "x86_64-linux")
-    )
-    for arch_dir in arch_dirs:
-        config = Path(cann_root) / arch_dir / "data" / "platform_config" / f"{model}.ini"
-        if config.is_file():
-            break
-    else:
-        pytest.fail(f"No CANN platform configuration for SoC {model!r} under {cann_root}")
-    families = []
-    for line in config.read_text(encoding="utf-8").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.strip() == "Short_SoC_version":
-            families.append(value.strip())
-    if families == ["Ascend910B"]:
-        pytest.skip(_A2_NESTED_FABRIC_SKIP)
-    if families != ["Ascend910_93"]:
-        pytest.fail(f"Unrecognized Short_SoC_version in {config}: {families!r}")
-
-
 @scene_level(SceneTestLevel.NODE)
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-@pytest.mark.coverage_skip(reason=_A2_NESTED_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
 def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path, require_mpi):
     require_mpi(native=True, default_mpich=True)
     if st_platform == "a2a3":
-        _check_nested_fabric_host(st_device_ids[0])
+        fabric.require_a3_fabric(st_device_ids[0])
     _run_nested_deferred_notify(tmp_path, st_platform, "127.0.0.1", st_device_ids)
 
 

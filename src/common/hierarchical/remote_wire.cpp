@@ -154,6 +154,9 @@ bool valid_control_name(uint32_t v) {
     case ControlName::IMPORT_BUFFER:
     case ControlName::RELEASE_IMPORT:
     case ControlName::COMM_INIT:
+    case ControlName::INIT_CHIP_COMM:
+    case ControlName::ALLOC_CHIP_DOMAIN:
+    case ControlName::RELEASE_CHIP_DOMAIN:
     case ControlName::ALLOC_DOMAIN:
     case ControlName::RELEASE_DOMAIN:
     case ControlName::UNMAP_DOMAIN:

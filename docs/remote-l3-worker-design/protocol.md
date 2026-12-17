@@ -414,6 +414,14 @@ Required remote controls:
 - `IMPORT_BUFFER`
 - `RELEASE_IMPORT`
 
+Co-located Direct MPI chip controls use L3-owned shared memory for native
+domain requests and results. L2 borrows the mappings while serving a command.
+
+- `INIT_CHIP_COMM` (40) initializes the local base communicator.
+- `ALLOC_CHIP_DOMAIN` (41) allocates member windows and returns slice references.
+- `RELEASE_CHIP_DOMAIN` (42) revokes the references before backend release.
+  If the reply is lost, L3 checks the release status in that request's mapping.
+
 Required Global CommDomain controls:
 
 - `COMM_INIT`
