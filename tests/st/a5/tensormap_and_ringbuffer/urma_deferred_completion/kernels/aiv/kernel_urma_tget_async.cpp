@@ -108,6 +108,17 @@ inline __aicore__ bool submit_descriptor_transfer(
                 return false;
             // Both siblings have registered A before either can enter native B.
             if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+
+            auto empty_local = global_data(local, 0);
+            auto empty_remote = global_data(remote, 0);
+            const auto empty =
+                Put ? pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(empty_remote, empty_local, session, peer) :
+                      pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(empty_local, empty_remote, session, peer);
+            if (empty.handle || !simpler::urma::wait_native_event(ctx, session, empty)) return false;
+            if (lane == 1) {
+                session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::Final;
+                session.submitMode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
+            }
         }
 
         pto::comm::AsyncEvent event;
@@ -142,6 +153,8 @@ inline __aicore__ bool submit_descriptor_transfer(
                 event.urmaTargetCqePerJetty[0] != ctx.completion_entries[before].expected_value + 1U ||
                 !simpler::urma::wait_native_event(ctx, session, event))
                 return false;
+            session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
+            session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
         }
     }
     uint32_t expected_row = 0;

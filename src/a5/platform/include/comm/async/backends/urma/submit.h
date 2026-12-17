@@ -169,11 +169,9 @@ inline __aicore__ pto::comm::AsyncEvent post_urma_gather(
 }
 #endif
 
-inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
+inline __aicore__ bool owns_queue_group(const pto::comm::AsyncSession &session) {
     if (!session.valid || session.engine != pto::comm::DmaEngine::URMA ||
-        !can_access_submission_workspace(session.contextGm) ||
-        session.submitMode != pto::comm::AsyncSubmitMode::IMMEDIATE || session.rt.urma.pendingStateMask != 0 ||
-        session.cfg.urma.cqePolicy != pto::comm::urma::UrmaCqePolicy::OneCqe) {
+        !can_access_submission_workspace(session.contextGm)) {
         return false;
     }
     // Building a session claims a new epoch and would invalidate the caller's staged work.
@@ -189,6 +187,12 @@ inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
     return owner != nullptr && session.rt.urma.sessionEpoch != 0 && owner->activeEpoch == session.rt.urma.sessionEpoch;
 }
 
+inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
+    return owns_queue_group(session) && session.submitMode == pto::comm::AsyncSubmitMode::IMMEDIATE &&
+           session.rt.urma.pendingStateMask == 0 &&
+           session.cfg.urma.cqePolicy == pto::comm::urma::UrmaCqePolicy::OneCqe;
+}
+
 // ISA Wait on ExternalPoller rows observes published tails. Drive each active
 // row through the runtime's normal consumer before asking ISA to observe it.
 template <typename Poll>
@@ -196,8 +200,9 @@ inline __aicore__ bool
 wait_native_rows(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event, Poll poll) {
     using comm::async::CompletionPollState;
     namespace isa = pto::comm::urma;
-    if (!can_submit(session) || event.postFailed || event.engine != session.engine || !event.handle ||
-        event.urmaJettyBase != session.qpIdxBase || event.urmaJettyCount != session.cfg.urma.qpCount ||
+    if (!owns_queue_group(session) || event.postFailed || event.engine != session.engine) return false;
+    if (!event.handle) return event.urmaJettyCount == 0 && event.urmaActiveSlotMask == 0;
+    if (event.urmaJettyBase != session.qpIdxBase || event.urmaJettyCount != session.cfg.urma.qpCount ||
         !event.urmaActiveSlotMask || (event.urmaActiveSlotMask >> event.urmaJettyCount) != 0)
         return false;
     const uint32_t peer = static_cast<uint32_t>(event.handle >> isa::kUrmaHandleRankShift);
@@ -209,11 +214,15 @@ wait_native_rows(const pto::comm::AsyncSession &session, const pto::comm::AsyncE
         uint32_t row = 0;
         if (!queue_row_for(session.contextGm, peer, session.qpIdxBase + slot, row)) return false;
         const auto &cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr)[row];
-        if (cq.cqConsumer != isa::UrmaCqConsumer::ExternalPoller) return false;
-        const auto token = comm::async::urma::event_token(
-            row, event.urmaTargetBbPerJetty[slot], event.urmaTargetCqePerJetty[slot],
-            reinterpret_cast<uint64_t>(session.contextGm)
-        );
+        const auto &sq = reinterpret_cast<const __gm__ UrmaWQCtx *>(info->sqPtr)[row];
+        const uint32_t bb = event.urmaTargetBbPerJetty[slot];
+        const uint32_t cqe = event.urmaTargetCqePerJetty[slot];
+        // The session policy can change after posting. Only published targets have a completion to wait for.
+        if (cq.cqConsumer != isa::UrmaCqConsumer::ExternalPoller ||
+            !comm::async::urma::has_reached(sq.bbProducer, bb) ||
+            !comm::async::urma::has_reached(sq.submittedWqeCount, cqe))
+            return false;
+        const auto token = comm::async::urma::event_token(row, bb, cqe, reinterpret_cast<uint64_t>(session.contextGm));
         while (true) {
             const auto state = poll(token).state;
             if (state == CompletionPollState::READY) break;
@@ -372,6 +381,11 @@ inline __aicore__ bool submit_single_peer_put(
         runtime.set_error(RequestError::INVALID);
         return false;
     }
+    const auto *tmpl = Ops::checked_template(session, info, desc.dst.data(), bytes);
+    if (!tmpl) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
     if (!runtime.reserve(1)) {
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
@@ -380,7 +394,7 @@ inline __aicore__ bool submit_single_peer_put(
     // within one ring of the next post using the tails validated above.
     reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr)[row].completedBb = position.completed_bb;
     reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr)[row].completedCqe = position.completed_cqe;
-    Ops::post(session, info, row, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
+    Ops::post(session, info, row, *tmpl, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
     const bool registered = runtime.register_target({desc.workspace, row, position.head + 1, position.submitted + 1});
     return runtime.finish() && registered;
 }
@@ -393,15 +407,23 @@ struct DevicePutOps {
         return pto::comm::urma::detail::GetUrmaQueueStages(session, info, stages);
     }
 
+    using SqeTemplate = pto::comm::urma::detail::UrmaSqeTemplate;
+
+    template <typename Dst>
+    static inline __aicore__ const SqeTemplate *
+    checked_template(const pto::comm::AsyncSession &session, __gm__ UrmaInfo *info, Dst dst, uint64_t bytes) {
+        namespace isa = pto::comm::urma::detail;
+        const auto &tmpl = isa::ResolveUrmaSqeTemplate(session, info, session.destRankId, session.qpIdxBase);
+        return isa::UrmaTemplateCoversRemote(tmpl, reinterpret_cast<__gm__ uint8_t *>(dst), bytes) ? &tmpl : nullptr;
+    }
+
     template <typename Dst, typename Src>
     static inline __aicore__ void post(
-        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *info, uint32_t row, Dst dst, Src src, uint32_t bytes,
-        UrmaQueuePosition position
+        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *info, uint32_t row, const SqeTemplate &tmpl, Dst dst,
+        Src src, uint32_t bytes, UrmaQueuePosition position
     ) {
         using namespace pto::comm::urma;
         auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row;
-        const auto &tmpl =
-            pto::comm::urma::detail::ResolveUrmaSqeTemplate(session, info, session.destRankId, session.qpIdxBase);
         pto::comm::urma::detail::FillTransferWqeAt(
             wq, tmpl, reinterpret_cast<__gm__ uint8_t *>(dst), reinterpret_cast<__gm__ uint8_t *>(src), bytes,
             UrmaOpcode::WRITE, position.head, session

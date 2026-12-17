@@ -6,19 +6,39 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Production RDMA owner and bootstrap with substituted external ACL/PTO providers; no device."""
+"""A2/A3 RDMA host header dependencies, resource ownership and bootstrap without a device."""
 
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from tests.ut.py.a2a3.rdma_host_build import host_compile_command
 
 ROOT = Path(__file__).resolve().parents[5]
 
 pytestmark = [pytest.mark.requires_toolkit, pytest.mark.platforms(["a2a3"])]
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_rdma_host_compiles_with_isa_provider_headers(tmp_path, runtime):
+    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+    isa = Path(ensure_pto_isa_root())
+    host = host_compile_command(tmp_path, runtime, cann, isa)
+    deps = tmp_path / "comm_hccl.d"
+    # Include system headers in the dependency file even on hosts with development packages installed.
+    subprocess.run(
+        [*shlex.split(host["command"]), "-MD", "-MF", str(deps)],
+        cwd=host["directory"],
+        check=True,
+        timeout=120,
+    )
+    headers = shlex.split(deps.read_text().replace("\\\n", " "))
+    assert str(isa / "pkg_inc/pto/comm/async/rdma/backends/in_die/in_die_hccp_defs.hpp") in headers
+    assert not [path for path in headers if path.endswith(("/hccp.h", "/hccp_common.h", "/infiniband/verbs.h"))]
 
 
 @pytest.fixture(scope="module")

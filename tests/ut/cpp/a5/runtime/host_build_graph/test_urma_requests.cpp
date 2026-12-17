@@ -40,8 +40,15 @@ struct TestPutOps {
         return info->gatherQueueStageCapacity == 2;
     }
 
+    static const UrmaInfo *
+    checked_template(const pto::comm::AsyncSession &, UrmaInfo *info, pto::TestAddress<uint8_t> dst, uint64_t bytes) {
+        constexpr uint64_t base = 0x10000;
+        constexpr uint64_t length = pto::comm::urma::kUrmaMaxWqeTransferBytes;
+        return dst.bytes - base <= length - bytes ? info : nullptr;
+    }
+
     static void post(
-        const pto::comm::AsyncSession &, UrmaInfo *info, uint32_t row, pto::TestAddress<uint8_t> dst,
+        const pto::comm::AsyncSession &, UrmaInfo *info, uint32_t row, const UrmaInfo &, pto::TestAddress<uint8_t> dst,
         pto::TestAddress<uint8_t> src, uint32_t bytes, simpler::urma::UrmaQueuePosition position
     ) {
         auto &trace = *reinterpret_cast<PutTrace *>(info->gatherRuntimeBase);
@@ -229,6 +236,24 @@ TEST_P(HbgUrmaPut, DirectPutKeepsIsaCompletionCursorsWithinOneLap) {
     EXPECT_LE(sq.submittedWqeCount - cq.completedCqe, cq.depth);
 }
 
+TEST_P(HbgUrmaRequest, EmptyNativeWaitHasNoPeerAndDoesNotRetireEarlierWork) {
+    AsyncSession session;
+    ASSERT_TRUE(make_session(session, 1));
+    ASSERT_TRUE(send(16, domain, &session));
+    queues.set_cqe(row, 0, true);
+    TestEvent event;
+    event.handle = 0;
+    event.urmaJettyCount = event.urmaActiveSlotMask = 0;
+    event.urmaJettyBase = session.qpIdxBase;
+    EXPECT_TRUE(simpler::urma::wait_native_event(ctx, session, event));
+    EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_NONE);
+    EXPECT_EQ(image.group.count, 1u);
+    EXPECT_EQ(queues.sq_tail[row], 0u);
+    EXPECT_EQ(queues.cq_tail[row], 0u);
+    event.postFailed = true;
+    EXPECT_FALSE(simpler::urma::wait_native_event(ctx, session, event));
+}
+
 TEST_P(HbgUrmaPut, NativeWaitUsesTheBoundRowOwner) {
     AsyncSession session;
     ASSERT_TRUE(make_session(session, 1));
@@ -240,6 +265,8 @@ TEST_P(HbgUrmaPut, NativeWaitUsesTheBoundRowOwner) {
     event.wait_result = true;
     queues.cq[row].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
     queues.set_cqe(row, 0, true);
+    queues.sq[row].bbProducer = queues.sq[row].submittedWqeCount = 1;
+    session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::Final;
     owners[row].value = UrmaRowOwner::inspecting;
     EXPECT_FALSE(simpler::urma::wait_native_event(ctx, session, event));
     EXPECT_EQ(queues.cq_tail[row], 0u);
@@ -250,6 +277,20 @@ TEST_P(HbgUrmaPut, NativeWaitUsesTheBoundRowOwner) {
     EXPECT_EQ(queues.cq_tail[row], 1u);
     EXPECT_EQ(event.wait_calls, 1u);
     EXPECT_EQ(image.group.count, 0u);
+}
+
+TEST_P(HbgUrmaPut, DirectPutChecksTheWholeRemoteRangeBeforeReservation) {
+    use_single_queue();
+    dst_address += limit - 16;
+    ASSERT_TRUE(send<TestPutOps>(16, domain));
+    EXPECT_EQ(queues.sq_doorbell[row], 1u);
+    queues.sq_tail[row] = queues.cq_tail[row] = 1;
+    ++dst_address;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(queues.sq_doorbell[row], 1u);
+    EXPECT_EQ(queues.sq[row].completedBb, 0u);
+    EXPECT_EQ(queues.cq[row].completedCqe, 0u);
+    EXPECT_EQ(trace.posts, 1u);
 }
 
 TEST_P(HbgUrmaPut, DirectPutRejectsNullAddressesBeforePosting) {

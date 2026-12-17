@@ -26,8 +26,10 @@ directions. It does not exercise simultaneous transfers across domains.
 The native-wait and multi-peer cases build a `pto::comm::AsyncSession` on
 each AIV. They check that each deferred entry identifies the domain workspace
 and the queue row for its peer. The native-wait case checks that A and B
-have consecutive CQ sequence numbers on one jetty. Before the scheduler can
-see A, each lane calls `simpler::urma::wait_native_event` on B. The helper
+have consecutive CQ sequence numbers on one jetty. Between A and B each
+lane waits on a zero-byte native transfer. Lane 0 posts B with immediate
+`OneCqe`, and lane 1 publishes B with `DEFER_AND_SUBMIT` and `Final`.
+Before the scheduler can see A, each lane calls `simpler::urma::wait_native_event` on B. The helper
 polls that lane's row through B, then asks ISA to observe the published
 tails for both requests.
 
