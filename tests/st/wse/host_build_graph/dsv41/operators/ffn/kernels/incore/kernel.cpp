@@ -338,11 +338,12 @@ static void publish_rows(const Expert *experts, unsigned pe, unsigned capacity) 
             lane, pe, rows, e.prefix, reinterpret_cast<uint8_t *>(e.local), reinterpret_cast<uint8_t *>(e.output), 0
         );
         if (e.lane == 0 && rows + pe < capacity) {
-            Tile<Location::Vec, BF, 1, 256, BLayout::RowMajor, 1, 256> zero;
+            using ZeroTile = VecTileM16<BF, 16, 16>;
+            ZeroTile zero;
             TEXPANDS(zero, static_cast<BF>(0.f));
             for (unsigned r = rows + pe; r < capacity; r += 4) {
-                for (unsigned column = 0; column < 5120; column += 256) {
-                    global_tensor<BF, RowMajor<1, 5120>> dst(e.output + r * 5120 + column);
+                for (unsigned column = 0; column < 5120; column += ZeroTile::Rows * ZeroTile::Cols) {
+                    global_tensor<BF, RowMajor<ZeroTile::Rows, ZeroTile::Cols>> dst(e.output + r * 5120 + column);
                     TSTORE(dst, zero);
                 }
             }

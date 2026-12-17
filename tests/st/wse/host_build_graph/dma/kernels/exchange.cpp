@@ -41,7 +41,7 @@ template <int Rows, int Stride>
 void consume(float *src, float *out) {
     using Src = pto::global_tensor<const float, pto::RowMajor<Rows, 16, Stride>>;
     using Dst = pto::global_tensor<float, pto::RowMajor<Rows, 16>>;
-    using Tile = pto::Tile<pto::Location::Vec, float, Rows, 16>;
+    using Tile = pto::VecTileM16<float, Rows, 16>;
     Src source(src);
     Dst destination(out);
     Tile values;

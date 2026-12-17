@@ -18,7 +18,7 @@ owners. Logical ranks determine shard order and accumulation order.
 | Hash and lookup | INT32 windows [8,4], INT64 multipliers [4], INT32 buckets [3,8] and resident rows yield INT32 row IDs [8,24] | Owners 0 through 3 each handle two consecutive tokens. Each PE computes two heads per order and binary searches the sorted local table. Each row holds 256 E4M3 bytes and 8 E8M0 scale bytes. |
 | Gather | MXFP8 codes [8,6144] and scales [8,192] | Each of 80 Cores gathers a full packet. PE p reads source p's two 6336-byte rows in 99 tiles of 128 bytes. |
 | WKV | MXFP8 [8,6144] times [6144,25600] produces BF16 [8,25600] | Each owner stores [6144,320] codes and [320,192] scales. PE p computes two N32 tiles of K for stream p. PEs 0 and 2 also produce the low and high halves of V. The 48 K128 panels accumulate in FP32 before BF16 RNE conversion. |
-| Gate | BF16 X and K [8,4,5120], V [8,5120], FP32 gate weight [4,5120], boolean mask [8] produce BF16 Y [8,4,5120] | Each PE owns one stream. Owner p reduces lane p in ascending rank order. Two GMOV instructions distribute the actual V halves from PEs 0 and 2. |
+| Gate | BF16 X and K [8,4,5120], V [8,5120], FP32 gate weight [4,5120], boolean mask [8] produce BF16 Y [8,4,5120] | Each PE owns one stream. Owner p reduces lane p in ascending rank order. PEs 0 and 2 use masked `TMOV` to write the low and high halves of V, respectively, to separate `SharedTile` registers. All four PEs read both halves with `TMOV`. |
 
 Each group of 32 channels has one E8M0 scale. Each lookup owner receives
 only the unique rows its two tokens need. The device recomputes all IDs.

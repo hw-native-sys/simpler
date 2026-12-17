@@ -23,7 +23,7 @@ template <int OutputStride = 4>
 inline void add(int64_t source, int64_t destination, float increment) {
     using Input = pto::global_tensor<const float, pto::RowMajor<2, 4>>;
     using Output = pto::global_tensor<float, pto::RowMajor<2, 4, OutputStride>>;
-    using Tile = pto::Tile<pto::Location::Vec, float, 2, 4>;
+    using Tile = pto::VecTileM16<float, 2, 4>;
     float *src = data(source);
     float *dst = data(destination);
     Input input(src);

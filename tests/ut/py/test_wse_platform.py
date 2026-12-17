@@ -182,7 +182,7 @@ def test_wse_target_keeps_peer_semantics_on_reused_thread(tmp_path, core_type):
 static_assert(pto::CPU_SIM_TARGET == pto::CpuSimTarget::Linx);
 extern "C" void kernel_entry(float *out) {
     const float values[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    pto::Tile<pto::Location::Vec, float, 1, 10> input, result;
+    pto::VecTileM16<float, 1, 10> input, result;
     pto::global_tensor<const float, pto::RowMajor<1, 10>> src(values);
     pto::global_tensor<float, pto::RowMajor<1, 10>> dst(out);
     pto::TLOAD(input, src);

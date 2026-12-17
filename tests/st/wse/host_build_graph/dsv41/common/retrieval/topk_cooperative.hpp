@@ -76,10 +76,8 @@ inline void suffix_cumsum(int32_t *hist) {
     }
 }
 
-// Functional baseline: publish one core-local GM control word. The fixed
-// model's GMOV reads the peer at this PE's physical tile address; PE0's extra
-// cumsum changes its allocation history, so equal logical sources need not
-// have equal addresses. A rendezvous alone cannot repair that mismatch.
+// Only PE0 computes the threshold and remaining count for this radix round.
+// The block barrier makes the packed control word visible to all four PEs.
 template <int C, class Block>
 inline int broadcast_control(int value, Scratch<C> &s, int pe, const Block &block) {
     if (pe == 0) *reinterpret_cast<volatile int32_t *>(&s.control[0][0]) = value;

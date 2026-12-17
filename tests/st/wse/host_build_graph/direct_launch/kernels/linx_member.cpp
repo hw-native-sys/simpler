@@ -25,7 +25,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const int row = 2 * get_block_idx(args) + (get_pe_id() - 2);
     pto::global_tensor<const float, pto::RowMajor<1, width>> seed(reinterpret_cast<const float *>(args[4]));
     pto::global_tensor<float, pto::RowMajor<1, width>> result(out + row * width);
-    pto::Tile<pto::Location::Vec, float, 1, width> input, output;
+    pto::VecTileM16<float, 1, width> input, output;
     pto::TLOAD(input, seed);
     pto::TADDS(output, input, static_cast<float>(100 * get_core_id() + pto::get_thread_idx()));
     pto::TSTORE(result, output);
