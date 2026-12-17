@@ -369,6 +369,8 @@ struct WorkerCompletion {
      * transfers ownership of the entry and its final capacity report.
      */
     uint32_t admissible_run_resource_sets{0};
+    // Route loss wakes waiters but cannot return the run's physical lease.
+    bool execution_unconfirmed{false};
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.

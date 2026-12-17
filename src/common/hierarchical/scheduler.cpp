@@ -126,6 +126,10 @@ void Scheduler::stop_dispatch_for_close() {
     // Finish any queue-to-endpoint handoff. Keep progressing existing work
     // and control replies until the owner has recovered child Host mappings.
     std::lock_guard<std::mutex> lk(loop_mu_);
+    stop_dispatch_from_progress();
+}
+
+void Scheduler::stop_dispatch_from_progress() {
     auto expected = DispatchMode::RUNNING;
     dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release);
 }

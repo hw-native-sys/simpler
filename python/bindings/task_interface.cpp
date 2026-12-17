@@ -4350,17 +4350,20 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel) {
+               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch) {
                 return self.submit_chip_run(
                     callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
-                    std::move(peer_cancel)
+                    std::move(peer_cancel), defer_launch
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
-            nb::arg("peer_cancel").none() = nb::none(), nb::call_guard<nb::gil_scoped_release>(),
+            nb::arg("peer_cancel").none() = nb::none(), nb::arg("defer_launch") = false,
+            nb::call_guard<nb::gil_scoped_release>(),
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
-            "successor; otherwise this call drains its predecessor before admitting. With caller_stream, "
+            "successor. With defer_launch=True, unavailable successor capacity raises RunPreparationRefused instead "
+            "of draining the predecessor. Activate a deferred run explicitly or abandon it. With defer_launch=False, "
+            "the lane drains the predecessor when required for admission. With caller_stream, "
             "success means both kernels and the caller exit wait are enqueued; launch failures throw. "
             "The caller keeps its stream and buffers alive through retirement. Host copy-back still requires wait."
         )

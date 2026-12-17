@@ -21,6 +21,7 @@ FrameHeader:
   version
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
+    TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
   session_id
   worker_id
   sequence
@@ -137,6 +138,14 @@ and compatible protocol and feature sets.
 `READY` is a scheduling barrier. A session that can answer liveness probes but
 has not completed prestart reports a non-ready state and must not receive TASK
 frames.
+
+For standalone A3 Direct MPI L2 routes, bit 3 of the HELLO feature flags
+advertises task staging. Bits 32–63 carry the unsigned resource grant,
+including the running task. The controller caps it by its own per-route
+budget. A grant of one permits serial execution. A negotiated positive
+grant enables capacity reporting on successful completions. A staging route
+requires both the capability bit and a positive grant. Both fields must be
+zero on routes that did not request staging.
 
 ## TASK Payload
 
@@ -313,6 +322,35 @@ Rules:
   next-level worker. For remote workers, ownership is resolved through the
   remote sidecar, not through a local pointer alone.
 
+## Direct MPI L2 staging
+
+The controller sends staging frames on the command request tag. Their
+header sequence is the dispatch token, except for `TASK_ACTIVATE`, which
+uses the next ordered command sequence. Tokens belong to a single route.
+Progress reports use the active command sequence on the reply tag.
+
+| Frame | Value | Payload and ordering |
+| ----- | ----- | -------------------- |
+| `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, and 4 means queued for promotion. |
+| `TASK_PROGRESS` | 16 | Empty for actual native launch of the active task. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
+| `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
+| `TASK_LAUNCH` | 14 | Empty. Authorize early submission of the natively prepared head in device order. No separate reply. |
+| `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
+| `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
+
+Each device reports launch independently, including devices without a
+successor. Completion also confirms acceptance for a fast task. Progress
+and staging receipts leave the ordered completion deadline unchanged.
+Before early launch the executor checks for an already queued cancellation
+of the same token. It consumes commands and acknowledges retirement in order.
+
+Staging requires a negotiated grant above one. Invalid command phases,
+tokens and payload lengths fail the endpoint. If successor processing
+fails during execution, the executor requests cancellation and waits for
+the active run to drain. The controller retains unconfirmed run resources
+until teardown.
+
 ## COMPLETION Payload
 
 ```text
@@ -320,6 +358,7 @@ sequence
 error_code
 error_message_len
 error_message bytes
+admissible_sets (uint32, negotiated success only)
 host_writeback bytes (success only)
 ```
 
@@ -328,13 +367,17 @@ Rules:
 - `sequence` must match the request being waited on.
 - `error_code=0` means task success.
 - The fixed header is 16 bytes: little-endian `uint64` sequence, `int32` error
-  code, and `uint32` error-message length. A successful reply may append Host
-  writeback bytes after the message. The tail concatenates the views marked
+  code, and `uint32` error-message length. When capacity reporting is
+  negotiated, success carries a positive little-endian `uint32` count of
+  admissible run resource sets immediately after the message. Optional
+  Host writeback follows this field or, on other routes, the message.
+  The tail concatenates the views marked
   `HOST_INLINE_WRITEBACK` in the original TASK tensor order. There is no
   separate tail length field. The receiver requires exactly the sum of those
   views' `nbytes`, bounded by the 1 MiB inline limit, before copying any output.
-  An empty success reply is 16 bytes. A success with an empty message and a
-  four-byte writeback is 20 bytes.
+  With an empty message and no writeback, success is 20 bytes with
+  capacity reporting and 16 bytes otherwise. A four-byte writeback
+  increases those sizes to 24 and 20 bytes respectively.
 - Non-zero error means task failure. The parent marks the slot failed/poisoned
   and does not dispatch downstream consumers. Error replies carry no writeback.
 - `error_message` is bounded UTF-8. It should include remote host,
@@ -817,8 +860,10 @@ import release, and domain lifetime consistent with the local one-mailbox
 model.
 
 A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
-L2 task's sequence on the command request tag. The executor forwards the
-request to its native run and replies through the task's ordinary
+L2 task's sequence on the command request tag. Before submission or ordered
+activation, the executor checks queued cancellations and buffers successor
+frames in FIFO order. It forwards cancellation to its native run and replies
+through the task's ordinary
 `COMPLETION`. Completion or a cancellation request alone carries no Fabric
 reclamation proof. A global domain owner releases its window only after
 every participant confirms unmap.

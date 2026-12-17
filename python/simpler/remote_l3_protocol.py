@@ -63,6 +63,8 @@ FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
 HELLO_FEATURE_REMOTE_CHIP = 1 << 0
 FEATURE_TASK_CANCEL = 1 << 1
 HELLO_FEATURE_L3_HOST_ARGS = 1 << 2
+HELLO_FEATURE_TASK_STAGING = 1 << 3
+HELLO_PIPELINE_DEPTH_SHIFT = 32
 MAGIC = b"SLR3"
 
 
@@ -76,6 +78,20 @@ class FrameType(enum.IntEnum):
     SHUTDOWN = 7
     CANCEL_TASK = 8
     PEER_CANCEL = 11
+    TASK_STAGE = 12
+    TASK_STAGE_ACK = 13
+    TASK_LAUNCH = 14
+    TASK_PREPARE = 15
+    TASK_PROGRESS = 16
+    TASK_ACTIVATE = 9
+    TASK_CANCEL = 10
+
+
+class StageAck(enum.IntEnum):
+    VALIDATED = 1
+    PREPARED = 2
+    CANCELLED = 3
+    QUEUED = 4
 
 
 class ControlName(enum.IntEnum):
@@ -649,13 +665,16 @@ def decode_task_payload(data: bytes) -> TaskPayloadWire:
     return TaskPayloadWire(digest, cfg, args)
 
 
-def encode_completion(sequence: int, error_code: int, error_message: str, host_writeback: bytes = b"") -> bytes:
+def encode_completion(
+    sequence: int, error_code: int, error_message: str, host_writeback: bytes = b"", *, admissible_sets: int = 0
+) -> bytes:
     data = error_message.encode("utf-8")
     if len(data) > MAX_ERROR_BYTES:
         raise ValueError("remote_wire: completion error message too long")
     if host_writeback and (error_code or len(host_writeback) > MAX_INLINE_PAYLOAD_BYTES):
         raise ValueError("remote_wire: invalid completion writeback")
-    return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data + host_writeback
+    report = struct.pack("<I", admissible_sets) if admissible_sets else b""
+    return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data + report + host_writeback
 
 
 def decode_control(data: bytes) -> ControlPayload:

@@ -468,6 +468,10 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
 void Orchestrator::abandon_parent_cancel(RunId run_id) {
     std::unique_lock<std::mutex> scheduler;
     if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    abandon_from_progress(run_id, nullptr);
+}
+
+void Orchestrator::abandon_from_progress(RunId run_id, std::exception_ptr cause) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     const auto failed = runs_.find(run_id);
     if (failed == runs_.end() || cancel_cleanup_failed_) return;
@@ -476,7 +480,7 @@ void Orchestrator::abandon_parent_cancel(RunId run_id) {
         std::lock_guard<std::mutex> run_lk(failed->second->completion_mu);
         if (is_terminal(failed->second->phase.load(std::memory_order_acquire))) return;
         failed->second->cancel_cleanup_failed = true;
-        first_error = failed->second->first_error;
+        first_error = failed->second->first_error ? failed->second->first_error : cause;
     }
     // A nonterminal predecessor can no longer return its leases. Wake every
     // admitted waiter without publishing a terminal fence or releasing resources.
@@ -489,6 +493,16 @@ void Orchestrator::abandon_parent_cancel(RunId run_id) {
         if (!run.first_error) run.first_error = first_error;
         run.cancel_cleanup_failed = true;
         run.parent_cancel_requested.store(true, std::memory_order_release);
+        // A graph callback may itself be waiting for a task. Only slots with
+        // outstanding physical members are still guaranteed to belong to us.
+        if (cause) {
+            for (const auto &task : run.physical_tasks) {
+                if (std::find(task.ended_members.begin(), task.ended_members.end(), 0) == task.ended_members.end())
+                    continue;
+                auto *state = allocator_->slot_state(task.slot);
+                if (state && state->completion) state->completion->fail(run.first_error);
+            }
+        }
         run.completion_cv.notify_all();
     }
     runs_cv_.notify_all();

@@ -242,8 +242,11 @@ The smallest direct chip grant bounds the parent's FIFO and lease pool.
 Resource reports can tighten or widen admission within that bound at
 physical retirement. See [automatic admission](task-flow.md#automatic-run-admission).
 
-A nested Worker follows its own runtime grant. Remote endpoints accept
-one task at a time and advance their framed transport incrementally.
+A nested Worker follows its own runtime grant. Remote endpoints have one
+ordered command lane. Standalone A2/A3 Direct MPI L2 endpoints with a TMR
+or HBG grant above one can also stage up to `grant - 1` successors.
+The scheduler tracks capacity by logical worker ID and uses the minimum
+across devices. See [Direct MPI L2 staging](remote-l3-worker-design/protocol.md#direct-mpi-l2-staging).
 
 ### 3.1 Single-set progress path
 

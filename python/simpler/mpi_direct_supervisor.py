@@ -39,6 +39,7 @@ from .mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate
 from .mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 
 _EXPORTED_ENV_VARS = (
+    "SIMPLER_MPI_L2_TRACE",
     "PATH",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",

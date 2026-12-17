@@ -137,6 +137,8 @@ public:
 
     void start(const Config &cfg);
     void stop_dispatch_for_close();
+    // Scheduler progress already owns loop_mu_.
+    void stop_dispatch_from_progress();
     void request_stop();
     void stop();
 

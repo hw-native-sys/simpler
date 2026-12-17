@@ -252,6 +252,17 @@ void Worker::init() {
     manager_.start(
         &allocator_,
         [this](WorkerCompletion completion) {
+            if (completion.execution_unconfirmed) {
+                // Route shutdown is a local event. Retain the run, ring slots
+                // and Python keepalives for whole-tree teardown.
+                const auto run = allocator_.slot_state(completion.task_slot)->run_id;
+                scheduler_.stop_dispatch_from_progress();
+                orchestrator_.abandon_from_progress(
+                    run, std::make_exception_ptr(std::runtime_error(completion.error_message))
+                );
+                manager_.request_peer_cancel(run);
+                return;
+            }
             // Terminal-only host/remote endpoints retain their existing quiesced
             // completion fallback. Local device ENDED arrives earlier, separately.
             // A terminal-only endpoint also returns physical credit here.

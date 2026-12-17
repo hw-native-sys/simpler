@@ -1197,6 +1197,23 @@ TEST_F(OrchestratorFixture, ParentCancelRetriesInterruptedReleaseAfterGraphClose
     orch.release_run(run_id);
 }
 
+TEST_F(OrchestratorFixture, LostRouteFailsTaskAndRunWaitersWithoutPublishingPhysicalEnd) {
+    auto completion = std::make_shared<TaskCompletion>();
+    auto task =
+        orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0, {}, {}, completion);
+    orch.close_run_submission(run_id);
+    const auto queued = orch.begin_run();
+    orch.close_run_submission(queued);
+    orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost staging receipt")));
+    EXPECT_THROW((void)completion->wait(0.0), std::runtime_error);
+    EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
+    EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
+    EXPECT_THROW(orch.begin_run(), ParentCancelCleanupFailed);
+    EXPECT_NE(S(task.task_slot).state.load(), TaskState::CONSUMED);
+}
+
 TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingTheRun) {
     auto producer = orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0);
     auto consumer = orch.submit_next_level(C(78), single_tensor_args(0x7700, TensorArgType::INPUT), cfg, 0);

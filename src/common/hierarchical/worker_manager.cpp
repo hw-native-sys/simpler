@@ -898,7 +898,7 @@ bool WorkerThread::can_stage() const {
     //
     // Queried outside lane_mu_: progress() takes the endpoint's locks and then
     // the lane's, so holding the lane lock across this call would invert that.
-    return endpoint_->available_request_transport() > 0;
+    return endpoint_->available_staging_transport() > 0;
 }
 
 bool WorkerThread::can_dispatch() const {
@@ -1133,7 +1133,7 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
     }
 #endif
     WorkerCompletion completion = progress.completion;
-    if (accepted_dispatch_ids_.erase(dispatch.dispatch_id) == 0) {
+    if (accepted_dispatch_ids_.erase(dispatch.dispatch_id) == 0 && !completion.execution_unconfirmed) {
         // This advances only the run-level waiter after a terminal endpoint
         // result. It does not manufacture the per-frame launch marker: that
         // sticky word is published exclusively by the native launch path.

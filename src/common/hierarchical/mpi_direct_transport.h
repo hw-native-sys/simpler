@@ -52,7 +52,10 @@ public:
     explicit MpiDirectTransportHub(size_t max_pending_frame_bytes);
     void enable_scheduler_progress() { scheduler_progress_ = true; }
 
-    void register_route(int32_t worker_id, int32_t mpi_rank, uint64_t session_id, const std::string &comm_profile);
+    void register_route(
+        int32_t worker_id, int32_t mpi_rank, uint64_t session_id, const std::string &comm_profile,
+        uint32_t staging_limit = 0
+    );
     std::optional<MpiDirectOutboundFrame> poll_outbound(double timeout_s);
     void complete_outbound(uint64_t ticket);
     void deliver(int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame);
@@ -60,6 +63,7 @@ public:
     void fail(const std::string &message);
     void close();
 
+    uint32_t staging_grant() const;
     size_t pending_frame_bytes() const;
     bool terminal() const;
     bool all_routes_shutdown() const;
@@ -69,12 +73,20 @@ public:
 private:
     friend class MpiDirectTransport;
 
+    struct StagingReceipt {
+        remote_l3::FrameType request;
+        std::chrono::steady_clock::time_point deadline;
+        uint8_t disposition{0};
+    };
+
     struct Route {
         int32_t worker_id{-1};
         int32_t mpi_rank{-1};
         uint64_t session_id{0};
         std::string comm_profile;
+        uint32_t staging_limit{0};
         std::deque<std::vector<uint8_t>> replies;
+        std::unordered_map<uint64_t, StagingReceipt> staging_replies;
         std::deque<std::vector<uint8_t>> lifecycle;
         std::set<uint64_t> expired_control_replies;
         std::chrono::steady_clock::time_point last_health{};
@@ -84,12 +96,17 @@ private:
     };
 
     void cancel_route(int32_t worker_id, const std::string &message);
-    bool enqueue(int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s);
+    bool enqueue(
+        int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s,
+        double staging_timeout_s = 0.0
+    );
     std::optional<std::vector<uint8_t>> receive(
         int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s,
         bool discard_late_control_reply = false, bool keep_pending = false
     );
-    void expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false, bool l3_host_args = false);
+    int32_t poll_staging_reply(int32_t worker_id, uint64_t token);
+    uint64_t
+    expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false, bool l3_host_args = false);
     void throw_if_terminal_locked() const;
     void throw_if_route_terminal_locked(const Route &route) const;
     void fail_locked(const std::string &message);
@@ -126,6 +143,10 @@ public:
     double command_timeout_s() const override { return runtime_timeout_s_; }
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool supports_deferred_progress() const override { return deferred_progress_; }
+    uint32_t task_pipeline_depth() const override { return task_pipeline_depth_; }
+    bool reports_task_capacity() const override { return reports_task_capacity_; }
+    bool try_submit_staging_frame(const std::vector<uint8_t> &frame) override;
+    int32_t poll_staging_reply(uint64_t token) override;
     bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool try_submit_peer_cancel(const std::vector<uint8_t> &frame) override;
     void request_task_cancel(const remote_l3::FrameHeader &header) override;
@@ -138,6 +159,8 @@ private:
     double attach_timeout_s_{0.0};
     double runtime_timeout_s_{0.0};
     bool deferred_progress_{false};
+    uint32_t task_pipeline_depth_{1};
+    bool reports_task_capacity_{false};
     std::chrono::steady_clock::time_point progress_deadline_{};
     std::optional<std::chrono::steady_clock::time_point> credit_deadline_;
     std::vector<uint8_t> deferred_cancel_;
