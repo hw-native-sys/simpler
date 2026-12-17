@@ -12,6 +12,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <vector>
 
 #include "common/unified_log.h"
 #include "task_args.h"
@@ -86,7 +88,9 @@ inline int validate_program_tensor_transfers(
         int index;
         bool is_writer;
     };
-    H2dSpan spans[CHIP_MAX_TENSOR_ARGS];
+    constexpr size_t kInlineH2dSpans = 16;
+    std::array<H2dSpan, kInlineH2dSpans> inline_spans{};
+    std::vector<H2dSpan> heap_spans;
     size_t span_count = 0;
     const int n_tensors = args->tensor_count();
     for (int i = 0; i < n_tensors; ++i) {
@@ -94,9 +98,20 @@ inline int validate_program_tensor_transfers(
         if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0) continue;
         const uint64_t bytes = a.nbytes();
         if (bytes == 0) continue;
-        spans[span_count++] = {a.buffer.addr, a.buffer.addr + bytes, i, writes(i)};
+        const H2dSpan span{a.buffer.addr, a.buffer.addr + bytes, i, writes(i)};
+        if (heap_spans.empty()) {
+            if (span_count < kInlineH2dSpans) {
+                inline_spans[span_count++] = span;
+                continue;
+            }
+            heap_spans.reserve(kInlineH2dSpans * 2);
+            heap_spans.assign(inline_spans.begin(), inline_spans.end());
+        }
+        heap_spans.push_back(span);
+        ++span_count;
     }
     if (span_count > 1) {
+        H2dSpan *spans = heap_spans.empty() ? inline_spans.data() : heap_spans.data();
         std::sort(spans, spans + span_count, [](const H2dSpan &lhs, const H2dSpan &rhs) {
             if (lhs.start != rhs.start) return lhs.start < rhs.start;
             return lhs.index < rhs.index;

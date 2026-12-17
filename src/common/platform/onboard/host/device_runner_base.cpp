@@ -5246,6 +5246,9 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
             it = retired_prepared_schedulers_.erase(it);
         }
     }
+    // Match retired_submission_storage_ and c_api_shared.cpp's reclaim contract:
+    // keep failed pinned frees retained for retry and report first_error rather
+    // than silently dropping an unfreed host-DMA allocation on later prepares.
     const int pinned_rc = reclaim_pinned_host_storage_locked(/*include_active_slots=*/false);
     if (pinned_rc != 0 && first_error == 0) first_error = pinned_rc;
     for (auto it = retired_prepared_regions_.begin(); it != retired_prepared_regions_.end();) {

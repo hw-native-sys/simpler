@@ -1233,10 +1233,25 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 4), 0);
     }
 
-    // 9. Full-capacity CHIP_MAX_TENSOR_ARGS (256) tensors in reverse order: clean vs single overlap.
+    // 9. Inline-buffer boundary (16 inline vs 17 spilled to dynamic vector): clean vs writer overlap.
+    for (int count : {16, 17}) {
+        ChipStorageTaskArgs args;
+        std::vector<ArgDirection> sig(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const uint64_t addr = 0x4000ULL + static_cast<uint64_t>(count - i) * 128ULL;
+            args.add_tensor(make_h2d(addr, 64));
+            sig[static_cast<size_t>(i)] = (i % 2 == 0) ? ArgDirection::IN : ArgDirection::OUT;
+        }
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig.data(), count), 0);
+        // Overlap with index 1 (OUT writer) so both even and odd counts exercise writer-overlap rejection.
+        args.tensor(count - 1).buffer.addr = args.tensor(1).buffer.addr + 16;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig.data(), count), PTO_RUNTIME_ERR_UNSUPPORTED);
+    }
+
+    // 10. Full-capacity CHIP_MAX_TENSOR_ARGS (256) tensors in reverse order: clean vs single overlap.
     {
         ChipStorageTaskArgs args;
-        std::array<ArgDirection, CHIP_MAX_TENSOR_ARGS> sig{};
+        std::vector<ArgDirection> sig(CHIP_MAX_TENSOR_ARGS);
         for (int i = 0; i < CHIP_MAX_TENSOR_ARGS; ++i) {
             const uint64_t addr = 0x10000ULL + static_cast<uint64_t>(CHIP_MAX_TENSOR_ARGS - i) * 128ULL;
             args.add_tensor(make_h2d(addr, 64));
