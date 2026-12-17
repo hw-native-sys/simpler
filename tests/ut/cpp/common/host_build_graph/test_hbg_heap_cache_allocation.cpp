@@ -96,20 +96,20 @@ TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEnt
         EXPECT_EQ(reinterpret_cast<uint64_t>(sink.task.packed_buffer_base), HEAP_VIRTUAL_BASE);
     };
 
-    // The key is the last allocation on a hit. A miss ends with the offset vector and
-    // shared snapshot. Measure both paths without hard-coding allocation sizes.
+    // Warm thread-local scratch and populate the cache. Steady-state hits perform zero
+    // allocations; warm misses end with key construction, offset vector, and shared snapshot.
     constexpr uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks;
     bind(budget, false);
-    const size_t miss = allocations.count;
     bind(budget, true);
-    const size_t hit = allocations.count;
-    ASSERT_GT(hit, 0u);
-    ASSERT_GT(miss, hit + 1);
-    for (size_t fail_at : {hit, miss - 1, miss}) {
-        SCOPED_TRACE(fail_at);
-        EXPECT_NO_THROW(bind(budget + 1, false, fail_at));
-        bind(budget, true);
-    }
+    EXPECT_EQ(allocations.count, 0u);
     bind(budget + 1, false);
-    bind(budget + 1, true);
+    const size_t miss = allocations.count;
+    ASSERT_GE(miss, 3u);
+    for (size_t fail_at : {miss - 2, miss - 1, miss}) {
+        SCOPED_TRACE(fail_at);
+        EXPECT_NO_THROW(bind(budget + 2, false, fail_at));
+        bind(budget + 1, true);
+    }
+    bind(budget + 2, false);
+    bind(budget + 2, true);
 }
