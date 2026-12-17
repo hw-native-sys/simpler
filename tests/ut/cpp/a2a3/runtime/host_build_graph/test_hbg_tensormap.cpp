@@ -434,8 +434,8 @@ TEST(HbgTensorMapOverlap, FastPathsMatchReferenceAcross1DAndMultiDimViews) {
 }
 
 TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDepCompute) {
-    // M1 counterexample 1: shape=[0,4], stride=[4,1], buffer.size=4 -> NO_OVERLAP (empty view).
-    // M1 counterexample 2: shape=[1,4], stride=[8,1], buffer.size=4 -> OTHER (len-1 non-standard stride).
+    // Empty view (shape=[0,4], stride=[4,1], buffer.size=4) must report NO_OVERLAP.
+    // Singleton dim with non-standard stride (shape=[1,4], stride=[8,1], buffer.size=4) must report OTHER.
     const uint32_t s_empty[] = {0, 4};
     const uint32_t st_empty[] = {4, 1};
     auto t_empty = simpler::hbg::make_tensor_strided(
@@ -543,7 +543,7 @@ TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDep
     }
 
 #if SIMPLER_TENSORMAP_PROFILING
-    // M5: verify Level-4 TensorMap profiling counts match with dep-graph recording off vs on.
+    // Verify Level-4 TensorMap profiling counts match with dep-graph recording off vs on.
     {
         const uint32_t s1[] = {8};
         auto t_prof = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xC000), s1, 1, DataType::FLOAT32);

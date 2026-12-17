@@ -290,7 +290,6 @@ def test_hbg_orchestration_flags_keep_assertions_enabled_without_ndebug():
     assert "-fvisibility-inlines-hidden" in flags
     assert "-O3" not in flags
     assert "-DNDEBUG" not in flags
-    assert "-DSIMPLER_HBG_INLINE_ORCH_CONTEXT=1" not in flags
 
     tmr_toolchain = compiler._orchestration_toolchain("tensormap_and_ringbuffer")
     tmr_flags = compiler._orchestration_runtime_compile_flags(tmr_toolchain, "tensormap_and_ringbuffer")

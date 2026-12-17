@@ -21,7 +21,6 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <limits>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -167,8 +166,8 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
 
     // Polling: no fanin-spill pool — producer ids are inline on the payload.
     // The epoch table's pointer and capacity are only ever assigned together
-    // from a successful allocation, so a grow that succeeds leaves the pair
-    // non-null with the memset below in range.
+    // from a successful value-initialized allocation, so any retained table is
+    // non-null and its full capacity is valid if epoch wraparound clears it.
     const auto slots = static_cast<size_t>(max_tasks);
     if (slots > orch->fanin_seen_capacity) {
         std::unique_ptr<uint32_t[]> grown(new (std::nothrow) uint32_t[slots]());
@@ -578,25 +577,42 @@ resolve_dispatch_predicate(OrchestratorState *orch, const CoreTaskPredicate &pre
 
 // Shared body for submit_task / submit_dummy_task. Caller has already validated
 // args.has_error(), decided active_mask (empty for dummy), and resolved the per-slot
-// kernel_ids (all INVALID_KERNEL_ID for dummy). Performs tensormap sync, fanin
-// computation (explicit_deps + auto), output registration, slot init, and
-// Orch-side wiring/ready publication.
-
+// kernel_ids (all INVALID_KERNEL_ID for dummy). Performs device-arg validation,
+// output layout, tensormap sync, fanin computation (explicit_deps + auto), output
+// registration, slot init, and Orch-side wiring/ready publication.
 static TaskOutputTensors submit_task_common(
     OrchestratorState *orch, const CoreTaskArgs &args, LaneMask active_mask, TaskAttrs task_attrs,
-    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id,
-    const OutputLayout *precomputed_layout = nullptr, bool has_registrable_outputs = true
+    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id
 ) {
     ORCH_STEP_START();
     ORCH_PHASE_START();
     TaskOutputTensors result;
+    OutputLayout layout;
+    layout.total_output_size = 0;
+    bool has_registrable_outputs = false;
+    const int32_t tc = args.tensor_count();
+    const auto *tags = args.tag_data();
+    const auto *tensors = args.tensor_data();
+    for (int32_t i = 0; i < tc; ++i) {
+        const TensorArgType tag = tags[i];
+        if (tag == TensorArgType::OUTPUT) {
+            append_output_to_layout(layout, i, tensors[i].create_info());
+        } else {
+            const auto &t = tensors[i].ref();
+            if (__builtin_expect(t.address_space != AddressSpace::DEVICE, 0)) {
+                orch->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
+                    "device task argument %d is HOST; pass a separate HOST/H2D or DEVICE/NONE argument", i
+                );
+                return result;
+            }
+            if (is_registrable_output_arg(tag, t)) {
+                has_registrable_outputs = true;
+            }
+        }
+    }
     DispatchPredicate resolved_predicate{};
     if (!resolve_dispatch_predicate(orch, args.predicate(), &resolved_predicate)) return result;
-    OutputLayout local_layout;
-    if (precomputed_layout == nullptr) {
-        calculate_output_layout(args, local_layout);
-    }
-    const OutputLayout &layout = precomputed_layout != nullptr ? *precomputed_layout : local_layout;
     PreparedTask prepared;
     if (!prepare_task(orch, args, layout.total_output_size, active_mask, task_attrs, &prepared)) {
         return result;
@@ -790,32 +806,9 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
     }
-    OutputLayout pre_layout;
-    pre_layout.total_output_size = 0;
-    bool has_registrable = false;
-    const bool arg_has_error = args.has_error();
-    if (!arg_has_error) {
-        const int32_t tc = args.tensor_count();
-        const auto *tags = args.tag_data();
-        const auto *tensors = args.tensor_data();
-        for (int32_t i = 0; i < tc; ++i) {
-            const TensorArgType tag = tags[i];
-            if (tag == TensorArgType::OUTPUT) {
-                append_output_to_layout(pre_layout, i, tensors[i].create_info());
-            } else {
-                const auto &t = tensors[i].ref();
-                if (__builtin_expect(t.address_space != AddressSpace::DEVICE, 0)) {
-                    orch->report_fatal(
-                        SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
-                        "device task argument %d is HOST; pass a separate HOST/H2D or DEVICE/NONE argument", i
-                    );
-                    return {};
-                }
-                if ((tag == TensorArgType::INOUT || tag == TensorArgType::OUTPUT_EXISTING) && !t.manual_dep) {
-                    has_registrable = true;
-                }
-            }
-        }
+    const bool recording = active_graph_recording(orch) != nullptr;
+    if (__builtin_expect(recording, 0)) {
+        if (!require_device_arguments(orch, args)) return {};
     }
 
     // Validate Arg construction (errors recorded by add_input/add_output/etc.)
@@ -887,7 +880,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
         task_attrs.set_predicate();
     }
 
-    if (active_graph_recording(orch) != nullptr) {
+    if (__builtin_expect(recording, 0)) {
         return graph_record_submit_sub_task(
             orch, args, active_mask, task_attrs, normalized.aic_kernel_id, normalized.aiv0_kernel_id,
             normalized.aiv1_kernel_id
@@ -896,7 +889,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
 
     return submit_task_common(
         orch, args, active_mask, task_attrs, normalized.aic_kernel_id, normalized.aiv0_kernel_id,
-        normalized.aiv1_kernel_id, &pre_layout, has_registrable
+        normalized.aiv1_kernel_id
     );
 }
 
@@ -910,7 +903,10 @@ TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args)
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
     }
-    if (!require_device_arguments(this, args)) return {};
+    const bool recording = active_graph_recording(orch) != nullptr;
+    if (__builtin_expect(recording, 0)) {
+        if (!require_device_arguments(orch, args)) return {};
+    }
 
     if (args.has_error()) {
         LOG_ERROR("========================================");
@@ -929,7 +925,7 @@ TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args)
     task_attrs.set_early_resolve(args.allow_early_resolve());
     task_attrs.set_timing_slot(args.task_timing_slot());
 
-    if (active_graph_recording(orch) != nullptr) {
+    if (__builtin_expect(recording, 0)) {
         return graph_record_submit_sub_task(
             orch, args, LaneMask{}, task_attrs, INVALID_KERNEL_ID, INVALID_KERNEL_ID, INVALID_KERNEL_ID
         );
@@ -947,6 +943,45 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     }
     const int32_t tc = args.tensor_count();
     const bool arg_err = args.has_error();
+    if (__builtin_expect(active_graph_recording(orch) != nullptr, 0)) {
+        if (!require_device_arguments(orch, args)) return {};
+        if (tc <= 0) {
+            report_fatal(
+                SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors requires at least one TensorCreateInfo"
+            );
+            return TaskOutputTensors{};
+        }
+        if (args.scalar_count() != 0) {
+            report_fatal(
+                SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
+            );
+            return TaskOutputTensors{};
+        }
+        for (int32_t i = 0; i < tc; ++i) {
+            if (args.tag(i) != TensorArgType::OUTPUT) {
+                report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "alloc_tensors only accepts output TensorCreateInfo args"
+                );
+                return TaskOutputTensors{};
+            }
+        }
+        if (arg_err) {
+            report_fatal(
+                SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s",
+                args.error_msg() ? args.error_msg() : "alloc_tensors failed to construct output-only Arg"
+            );
+            return TaskOutputTensors{};
+        }
+        TaskAttrs alloc_attrs;
+        alloc_attrs.set_early_resolve(true);
+        return graph_record_submit_sub_task(
+            orch, args, LaneMask{}, alloc_attrs, INVALID_KERNEL_ID, INVALID_KERNEL_ID, INVALID_KERNEL_ID
+        );
+    }
+
+    ORCH_STEP_START();
+    ORCH_PHASE_START();
+
     OutputLayout layout;
     layout.total_output_size = 0;
     if (!arg_err) {
@@ -993,17 +1028,6 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
             args.error_msg() ? args.error_msg() : "alloc_tensors failed to construct output-only Arg"
         );
         return TaskOutputTensors{};
-    }
-
-    ORCH_STEP_START();
-    ORCH_PHASE_START();
-
-    if (__builtin_expect(active_graph_recording(orch) != nullptr, 0)) {
-        TaskAttrs alloc_attrs;
-        alloc_attrs.set_early_resolve(true);
-        return graph_record_submit_sub_task(
-            orch, args, LaneMask{}, alloc_attrs, INVALID_KERNEL_ID, INVALID_KERNEL_ID, INVALID_KERNEL_ID
-        );
     }
 
     always_assert(orch->scope_stack_top >= 0 && "Cannot submit task outside a scope");

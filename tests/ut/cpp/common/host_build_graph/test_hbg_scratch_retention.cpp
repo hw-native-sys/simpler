@@ -254,7 +254,7 @@ TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedOnSubmit)
 }
 
 TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedInGraphRecording) {
-    // M2 parity: verify Graph recording + image packing preserve low-dim metadata
+    // Verify Graph recording and image packing preserve low-dim metadata
     // (with clean packed tail) and 2^32 reshaped extent identically to direct submit.
     std::vector<std::byte> graph_staging(256 * 1024, std::byte{0});
     GraphImageArena arena{};
@@ -333,7 +333,7 @@ TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedInGraphRe
 }
 
 TEST_F(HbgScratchRetentionTest, FailedFaninSeenGrowthPreservesRetainedEpoch) {
-    // S3: if growing fanin_seen_epoch fails during init(), the previously retained
+    // If growing fanin_seen_epoch fails during init(), the previously retained
     // table and epoch must survive so a subsequent smaller init() advances past
     // existing marks rather than resetting the epoch and dropping dependencies.
     auto *orig_seen = orch.fanin_seen_epoch.get();

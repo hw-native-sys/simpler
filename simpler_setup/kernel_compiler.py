@@ -470,11 +470,8 @@ class KernelCompiler:
     ) -> list[str]:
         flags = self._orchestration_compile_flags(toolchain)
         if getattr(toolchain, "is_host", False) and runtime_name == "host_build_graph":
-            # Generated host_build_graph orchestration functions are large straight-line
-            # routines; -Os with -fvisibility-inlines-hidden shrinks .text ~1.5x-1.9x
-            # (e.g. 319,772 B -> 164,780 B, -48.5% on deepseek_v41_full_model) to reduce
-            # L1I/L2 instruction-cache misses while keeping -O2-level scalar optimizations
-            # and faster compiles (without -DNDEBUG so debug_assert stays active).
+            # Keep generated host_build_graph orchestration .so code compact for L1I/L2
+            # with -Os and -fvisibility-inlines-hidden; omit -DNDEBUG so debug_assert stays active.
             flags = ["-Os" if flag == "-O3" else flag for flag in flags]
             flags = [*flags, "-fvisibility-inlines-hidden"]
         return flags

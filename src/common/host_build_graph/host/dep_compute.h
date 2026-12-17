@@ -180,6 +180,10 @@ template <typename Emit, typename Annotate = NoDepAnnotate, typename AlreadySeen
     return true;
 }
 
+inline bool is_registrable_output_arg(TensorArgType tag, const simpler::hbg::Tensor &tensor) {
+    return (tag == TensorArgType::INOUT || tag == TensorArgType::OUTPUT_EXISTING) && !tensor.manual_dep;
+}
+
 /**
  * Register a task's outputs in the tensormap (STEP 4 in submit_task).
  *
@@ -194,11 +198,11 @@ register_task_outputs(const DepInputs &inputs, TaskId task_id, ChipTensorMap &te
         return;
     }
     for (int32_t i = 0; i < inputs.tensor_count; i++) {
-        TensorArgType ptype = inputs.arg_types[i];
-        if (ptype == TensorArgType::INOUT || ptype == TensorArgType::OUTPUT_EXISTING) {
-            const simpler::hbg::Tensor *tensor = &inputs.tensors[i].ref();
-            if (!tensor->manual_dep) {
-                tensor_map.insert(*tensor, task_id);
+        const TensorArgType ptype = inputs.arg_types[i];
+        if (ptype != TensorArgType::OUTPUT) {
+            const simpler::hbg::Tensor &tensor = inputs.tensors[i].ref();
+            if (is_registrable_output_arg(ptype, tensor)) {
+                tensor_map.insert(tensor, task_id);
             }
         }
     }
@@ -218,11 +222,9 @@ inline int32_t count_registrable_outputs(const DepInputs &inputs, bool in_manual
     }
     int32_t needed = 0;
     for (int32_t i = 0; i < inputs.tensor_count; i++) {
-        TensorArgType ptype = inputs.arg_types[i];
-        if (ptype == TensorArgType::INOUT || ptype == TensorArgType::OUTPUT_EXISTING) {
-            if (!inputs.tensors[i].ref().manual_dep) {
-                needed++;
-            }
+        const TensorArgType ptype = inputs.arg_types[i];
+        if (ptype != TensorArgType::OUTPUT && is_registrable_output_arg(ptype, inputs.tensors[i].ref())) {
+            needed++;
         }
     }
     return needed;
