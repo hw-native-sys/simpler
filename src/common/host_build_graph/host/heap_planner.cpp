@@ -790,7 +790,6 @@ bool plan_and_rewrite_host_heap(
                 FlatHeapBuffer execution{};
                 execution.vaddr = address;
                 execution.vsize = desc.graph_execution_bytes;
-                execution.owner_task = i;
                 execution.pinned = true;
                 if (!push_buffer(execution)) return false;
             }
@@ -844,16 +843,18 @@ bool plan_and_rewrite_host_heap(
                     continue;
                 }
                 if (end > base && addr >= base && addr < end) {
-                    if (!overflow_addrs) {
-                        if (stack_addr_count < 16) {
-                            stack_addrs[stack_addr_count++] = addr;
+                    if (t.owner_task_id.is_global() && t.owner_task_id.local_id() == i) {
+                        if (!overflow_addrs) {
+                            if (stack_addr_count < 16) {
+                                stack_addrs[stack_addr_count++] = addr;
+                            } else {
+                                addresses.assign(stack_addrs, stack_addrs + 16);
+                                addresses.push_back(addr);
+                                overflow_addrs = true;
+                            }
                         } else {
-                            addresses.assign(stack_addrs, stack_addrs + 16);
                             addresses.push_back(addr);
-                            overflow_addrs = true;
                         }
-                    } else {
-                        addresses.push_back(addr);
                     }
                     if (local_out_count < MAX_TENSOR_ARGS) local_out_indices[local_out_count++] = j;
                     else resolved_all_in_pass1 = false;
@@ -928,10 +929,10 @@ bool plan_and_rewrite_host_heap(
                     size_t a_count = overflow_addrs ? addresses.size() : static_cast<size_t>(stack_addr_count);
                     std::sort(a_begin, a_begin + a_count);
                     a_count = static_cast<size_t>(std::unique(a_begin, a_begin + a_count) - a_begin);
-                    if (a_begin[0] > base) {
+                    if (a_begin[0] != base) {
                         FlatHeapBuffer buf{};
                         buf.vaddr = base;
-                        buf.vsize = a_begin[0] - base;
+                        buf.vsize = end - base;
                         buf.owner_task = i;
                         buf.has_fallback_owner_user = active;
                         if (active) {
@@ -939,15 +940,16 @@ bool plan_and_rewrite_host_heap(
                             ++total_user_entries;
                         }
                         if (!push_buffer(buf)) return false;
-                    }
-                    for (size_t a = 0; a < a_count; ++a) {
-                        const uint64_t start = a_begin[a];
-                        const uint64_t next = (a + 1 < a_count) ? a_begin[a + 1] : end;
-                        FlatHeapBuffer buf{};
-                        buf.vaddr = start;
-                        buf.vsize = next - start;
-                        buf.owner_task = i;
-                        if (!push_buffer(buf)) return false;
+                    } else {
+                        for (size_t a = 0; a < a_count; ++a) {
+                            const uint64_t start = a_begin[a];
+                            const uint64_t next = (a + 1 < a_count) ? a_begin[a + 1] : end;
+                            FlatHeapBuffer buf{};
+                            buf.vaddr = start;
+                            buf.vsize = next - start;
+                            buf.owner_task = i;
+                            if (!push_buffer(buf)) return false;
+                        }
                     }
                 }
             }
@@ -1025,13 +1027,19 @@ bool plan_and_rewrite_host_heap(
                         buf.vsize = end - base;
                         buf.owner_task = i;
                         buf.pinned = true;
+                        buf.has_fallback_owner_user = active;
+                        if (active) {
+                            buf.user_count = 1;
+                            ++total_user_entries;
+                        }
                         if (!push_buffer(buf)) return false;
                     }
                 } else {
                     addresses.clear();
                     for (int32_t j = 0; j < tcount; ++j) {
                         const auto &t = tensors[j];
-                        if (t.buffer.addr >= base && t.buffer.addr < end && t.buffer.size > 0) {
+                        if (t.buffer.size > 0 && t.owner_task_id.is_global() && t.owner_task_id.local_id() == i &&
+                            t.buffer.addr >= base && t.buffer.addr < end) {
                             addresses.push_back(t.buffer.addr);
                         }
                     }
@@ -1055,10 +1063,10 @@ bool plan_and_rewrite_host_heap(
                     } else {
                         std::sort(addresses.begin(), addresses.end());
                         addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-                        if (addresses.front() > base) {
+                        if (addresses.front() != base) {
                             FlatHeapBuffer buf{};
                             buf.vaddr = base;
-                            buf.vsize = addresses.front() - base;
+                            buf.vsize = end - base;
                             buf.owner_task = i;
                             buf.has_fallback_owner_user = active;
                             if (active) {
@@ -1066,15 +1074,16 @@ bool plan_and_rewrite_host_heap(
                                 ++total_user_entries;
                             }
                             if (!push_buffer(buf)) return false;
-                        }
-                        for (size_t a = 0; a < addresses.size(); ++a) {
-                            const uint64_t start = addresses[a];
-                            const uint64_t next = (a + 1 < addresses.size()) ? addresses[a + 1] : end;
-                            FlatHeapBuffer buf{};
-                            buf.vaddr = start;
-                            buf.vsize = next - start;
-                            buf.owner_task = i;
-                            if (!push_buffer(buf)) return false;
+                        } else {
+                            for (size_t a = 0; a < addresses.size(); ++a) {
+                                const uint64_t start = addresses[a];
+                                const uint64_t next = (a + 1 < addresses.size()) ? addresses[a + 1] : end;
+                                FlatHeapBuffer buf{};
+                                buf.vaddr = start;
+                                buf.vsize = next - start;
+                                buf.owner_task = i;
+                                if (!push_buffer(buf)) return false;
+                            }
                         }
                     }
                 }
