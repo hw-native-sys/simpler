@@ -1,0 +1,13 @@
+{
+  "coresPerCard": 36,
+  "pesPerCore": 4,
+  "tileSlotsPerCore": 256,
+  "tileMiBPerCore": 2,
+  "localMiBPerCore": 100,
+  "reservedKiBPerCore": 256,
+  "syncMiBPerDevice": 1,
+  "kernelSyncKiB": 512,
+  "calendarSyncKiB": 512,
+  "gmCapacityPerCard": { "value": 64, "unit": "GB" },
+  "reticles": 4
+}
