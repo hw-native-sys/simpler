@@ -350,9 +350,21 @@ public:
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
     const ExecutionModeLatch &execution_mode_latch() const { return execution_mode_latch_; }
 
+    // Publish capacities only after successful initialization.
+    void complete_program_init(const RuntimeEnv &env) {
+        runtime_env_ = env;
+        program_initialized_ = true;
+    }
+    void initialize_kernel_capacity(const RuntimeEnv &env, const PipelineContract &contract) {
+        runtime_env_ = env;
+        kernel_contract_ = contract;
+    }
+    const PipelineContract &kernel_contract() const { return kernel_contract_; }
+    const RuntimeEnv &runtime_env() const { return runtime_env_; }
+
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
-    void set_program_initialized(bool initialized) { program_initialized_ = initialized; }
+    void clear_program_initialized() { program_initialized_ = false; }
     const char *initialization_error() const {
         return initialization_error_.empty() ? nullptr : initialization_error_.c_str();
     }
@@ -1428,7 +1440,9 @@ public:
      * @param api               Context-bound platform device-memory hooks.
      * @param orch_args         const ChipStorageTaskArgs* for this run (void* to
      *                          keep task_interface headers out of this header).
-     * @param ring_task_window  Per-ring overrides (trb); ignored by hbg.
+     * @param ring_task_window  Worker task windows. HBG uses the first entry.
+     * @param ring_heap         Worker heap sizes in bytes. HBG uses the first entry.
+     * @param ring_dep_pool     Dependency pool sizes for TMR rings. HBG ignores them.
      * @return 0 on success, non-zero on failure (unregistered id, a callable
      *         whose registration block is gone, or the underlying
      *         bind_callable_to_runtime_impl rc).
@@ -3103,6 +3117,8 @@ protected:
     // and is never published.
     TeardownProof teardown_proof_{TeardownProof::NotAttempted};
     ExecutionModeLatch execution_mode_latch_;
+    RuntimeEnv runtime_env_{};
+    PipelineContract kernel_contract_{};
     bool program_initialized_{false};
     KernelExecutionState kernel_exec_state_;
     Runtime kernel_runtime_;

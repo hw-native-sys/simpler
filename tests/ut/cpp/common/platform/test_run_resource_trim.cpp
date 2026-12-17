@@ -285,11 +285,8 @@ public:
         return 0;
     }
 
-    /**
-     * The prewarm path: a bank committed outside any run plan, so every request
-     * belongs to the context rather than to a run.
-     */
-    int prewarm_arena(std::size_t bank, const std::size_t (&sizes)[kRegionCount]) {
+    // A bank committed outside any run plan belongs to the context.
+    int commit_context_arena(std::size_t bank, const std::size_t (&sizes)[kRegionCount]) {
         plan_run_ = nullptr;
         std::array<ArenaRegionRequest, kRegionCount> requests = bank_requests(bank, sizes);
         const BankArenaSetupOutcome outcome =
@@ -900,20 +897,16 @@ TEST(RunResourceGrowthTrim, ABankWithOneLiveRegionKeepsEveryRegion) {
     EXPECT_TRUE(e.ledger.owns(sm));
 }
 
-// A runtime that commits its pooled arena at prewarm holds backing that was
-// never any run's, with its device image already uploaded into it. It is
-// unreferenced from the moment it is published, so idleness alone would offer
-// it — and freeing it would take the context's own storage.
-TEST(RunResourceGrowthTrim, APrewarmedBankIsNotAnIdleSet) {
+TEST(RunResourceGrowthTrim, AContextOwnedBankIsNotAnIdleSet) {
     Endpoint e(4, /*capacity=*/60);
     const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    ASSERT_EQ(e.prewarm_arena(2, thirty), 0);
-    void *prewarmed = e.region_backing(2, kHeap);
-    ASSERT_NE(prewarmed, nullptr);
+    ASSERT_EQ(e.commit_context_arena(2, thirty), 0);
+    void *backing = e.region_backing(2, kHeap);
+    ASSERT_NE(backing, nullptr);
 
-    EXPECT_FALSE(e.ledger.idle_backing(prewarmed));
+    EXPECT_FALSE(e.ledger.idle_backing(backing));
     EXPECT_EQ(e.trim(1), 0u);
-    EXPECT_TRUE(e.ledger.owns(prewarmed));
+    EXPECT_TRUE(e.ledger.owns(backing));
     EXPECT_TRUE(e.backend.released.empty());
 }
 

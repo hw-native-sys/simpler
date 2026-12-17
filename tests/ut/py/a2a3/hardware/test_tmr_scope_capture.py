@@ -23,6 +23,7 @@ from simpler_setup.tools.tmr.scope_stats_plot import process
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
+    RuntimeEnv,
     _binaries,
     _CallerContexts,
     _load,
@@ -194,10 +195,11 @@ def _run(device, root, replays, image=None):
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
     aicpu, aicore, dispatcher = _binaries(arch, _RUNTIME)
+    env = RuntimeEnv()
     config = CallConfig(enable_scope_stats=1, output_prefix=str(root).encode())
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )

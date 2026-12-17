@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include "native_run_context.h"
+#include "host/kernel_pipeline_contract.h"
 #include "task_args.h"
 #include "common/support/native_run_execution_peer.h"
 #include "support/calendar_notification_lease.h"
@@ -782,9 +783,15 @@ int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t byt
     }
     return rc;
 }
+static void latch_test_kernel(DeviceRunnerBase &runner) {
+    PipelineContract contract{};
+    assert(build_kernel_pipeline_contract_impl(&runner.runtime_env(), &contract) == 0);
+    assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+    runner.initialize_kernel_capacity(runner.runtime_env(), contract);
+}
 static void initialize_borrowed_context(DeviceRunnerBase &runner) {
     current_rts_context = &tokens[61];
-    assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+    latch_test_kernel(runner);
     KernelContextOps ops;
     ops.get_current_device = [](void *, int *out) noexcept {
         *out = 0;
@@ -818,6 +825,14 @@ static DfxRunConfig requested_native_result() {
 }
 class CpuTransportRunner : public DeviceRunner {
 public:
+    CpuTransportRunner() {
+        const bool tmr = std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0;
+        for (int ring = 0; ring < (tmr ? RUNTIME_ENV_RING_COUNT : 1); ++ring) {
+            runtime_env_.ring_task_window[ring] = 4;
+            runtime_env_.ring_heap[ring] = 1024;
+            if (tmr) runtime_env_.ring_dep_pool[ring] = 4;
+        }
+    }
     int acquire_scheduler_notifications(
         uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
     ) override {
@@ -863,7 +878,7 @@ public:
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
             return;
         }
-        assert(execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+        latch_test_kernel(*this);
         current_rts_context = &tokens[61];
         KernelContextOps ops;
         ops.context = this;
@@ -1215,11 +1230,6 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::memset(original, 0, get_runtime_size());
     std::memset(successor, 0, get_runtime_size());
     CallConfig config;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
     const std::string prefix = directory.string();
     assert(prefix.size() < sizeof(config.output_prefix));
     std::memcpy(config.output_prefix, prefix.c_str(), prefix.size() + 1);
@@ -1325,11 +1335,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "observer scenario=%s mode=%u prepare_rc=%d\n", scenario.c_str(), mode, prepare_rc);
@@ -1526,11 +1531,6 @@ static void check_owned_unknown_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "owned-close scenario=%s prepare_rc=%d\n", scenario.c_str(), prepare_rc);
@@ -2338,11 +2338,6 @@ static void check_standalone_collector_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     assert(simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor) == 0);
     // Inject the close failure after private worker initialization completes.
@@ -2647,11 +2642,6 @@ static int check_capture_submission(bool borrowed, int fault) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     if (!borrowed) {
         const auto before = std::make_tuple(submits, syncs, copies, allocation_attempts);

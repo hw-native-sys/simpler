@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ._parent_cancel import SessionCancellation
+from ._runtime_env import unpack_runtime_env
 from .global_comm_domain import (
     GlobalDomainCommand,
     GlobalDomainPhase,
@@ -597,7 +598,7 @@ def _run_group_session(  # noqa: PLR0912, PLR0915 -- startup, ordered dispatch, 
         nonlocal processor_thread
         assert inner_worker is not None
         worker = inner_worker
-        worker.init(_startup_deadline=startup_deadline)
+        worker.init(runtime_env=unpack_runtime_env(manifest.get("runtime_env")), _startup_deadline=startup_deadline)
         exchange = MpiGlobalDomainExchange(
             domain_comm,
             group_worker_ids=worker_ids,

@@ -7,35 +7,16 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""L2 Worker API demo — per-task ring sizing via ``CallConfig.runtime_env``.
+"""Size TMR rings at L2 Worker initialization.
 
-Runs the same vector_add kernel several times on one L2 Worker, each time with
-a different ``CallConfig.runtime_env`` (ring buffer sizing) — covering both the
-scalar form (one value broadcast to every ring) and the per-ring form (each
-scope-depth ring sized independently). Ring sizing is a per-run knob carried on
-``CallConfig`` — the only place ring sizing lives, and each
-``worker.run`` binds its ring buffers from the config it was handed.
-
-    Each runtime_env field takes EITHER a scalar (broadcast to every ring) OR a
-    4-entry list (one per scope-depth ring 0..3; a 0 entry falls through). Unset
-    (0) falls back to the env var / compile default.
-        ring_task_window    power of 2 in [4, INT32_MAX]
-        ring_heap           bytes per ring, >= 1024
-        ring_dep_pool       4 .. INT32_MAX
-    Precedence per resource and ring:
-      per-ring CallConfig entry > per-ring env > scalar env > default.
-
-See ../vector_add/main.py for the full L2 lifecycle walk-through; this example
-reuses that kernel verbatim and only varies the per-run ring configuration.
-
-Run:
-    python examples/workers/l2/per_task_runtime_env/main.py -p a2a3sim -d 0
+Each Worker runs vector_add twice with its own fixed ring sizing.
+A scalar sizes all four rings equally. A four-entry list selects sizes
+by scope depth. Omitted fields and zero entries use runtime defaults.
 """
 
 import argparse
 import os
 import sys
-from typing import Optional
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
@@ -46,6 +27,7 @@ from simpler.task_interface import (
     ChipCallable,
     CoreCallable,
     DataType,
+    RuntimeEnv,
     TaskArgs,
     Tensor,
     TensorArgType,
@@ -64,13 +46,6 @@ N_COLS = 128
 N_ELEMS = N_ROWS * N_COLS
 NBYTES = N_ELEMS * 4  # float32
 
-# RuntimeEnv keys a config dict may carry. Each takes a scalar (broadcast to
-# every ring) or a 4-entry list (one value per scope-depth ring).
-RING_FIELDS = ("ring_task_window", "ring_heap", "ring_dep_pool")
-
-# (label, runtime_env dict or None). None => no override; falls back to the
-# compile-time default. Same kernel + same inputs run
-# under every sizing, so all of them produce identical (correct) output.
 RING_CONFIGS = [
     # Scalar form: one value broadcast to every ring.
     ("scalar_small", {"ring_task_window": 16, "ring_heap": 1 * 1024 * 1024, "ring_dep_pool": 64}),
@@ -87,7 +62,7 @@ RING_CONFIGS = [
             "ring_dep_pool": [256, 128, 64, 64],
         },
     ),
-    ("env_or_default", None),
+    ("defaults", {}),
 ]
 
 
@@ -136,23 +111,9 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def _make_config(ring: Optional[dict]) -> CallConfig:
-    """Build a CallConfig, attaching this run's ring sizing under runtime_env.
-
-    Sets whichever of the scalar / per-ring keys the dict carries; the same
-    helper serves both the scalar and per-ring configs above.
-    """
-    cfg = CallConfig()
-    if ring is not None:
-        for key in RING_FIELDS:
-            if key in ring:
-                setattr(cfg.runtime_env, key, ring[key])
-    return cfg
-
-
-def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> None:
+def _run_one(worker: Worker, chip_handle, label: str, seed: int) -> None:
     """One malloc → copy → run(config) → readback → verify cycle."""
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     host_a = torch.randn(N_ROWS, N_COLS, dtype=torch.float32)
     host_b = torch.randn(N_ROWS, N_COLS, dtype=torch.float32)
     expected = host_a + host_b
@@ -170,9 +131,7 @@ def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> N
     args.add_tensor(Tensor(b_h, shapes=(N_ROWS, N_COLS), dtype=DataType.FLOAT32), TensorArgType.INPUT)
     args.add_tensor(Tensor(out_h, shapes=(N_ROWS, N_COLS), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
 
-    config = _make_config(ring)
-    print(f"[per_task_runtime_env] run '{label}': runtime_env={config.runtime_env!r}")
-    worker.run(chip_handle, args, config)
+    worker.run(chip_handle, args, CallConfig())
 
     worker.copy_from(host_out, out_h)
     memory.free(a_h)
@@ -180,30 +139,27 @@ def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> N
     memory.free(out_h)
 
     assert torch.allclose(host_out, expected, rtol=1e-5, atol=1e-5), f"{label} result mismatch"
-    print(f"[per_task_runtime_env] '{label}' golden check PASSED")
+    print(f"[worker_runtime_env] '{label}' golden check PASSED")
 
 
 def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
-    )
-
-    print(f"[per_task_runtime_env] compiling kernels for {platform}...")
     chip_callable = build_chip_callable(platform)
-    chip_handle = worker.register(chip_callable)
-
-    print(f"[per_task_runtime_env] init worker (device={device_id})...")
-    worker.init()
-    try:
-        for label, ring in RING_CONFIGS:
-            _run_one(worker, chip_handle, label, ring)
-    finally:
-        worker.close()
-    print("[per_task_runtime_env] all ring configurations PASSED ✅")
+    for label, ring in RING_CONFIGS:
+        worker = Worker(
+            level=2,
+            platform=platform,
+            runtime="tensormap_and_ringbuffer",
+            device_id=device_id,
+        )
+        try:
+            chip_handle = worker.register(chip_callable)
+            worker.init(runtime_env=RuntimeEnv(**ring))
+            for seed in (42, 43):
+                _run_one(worker, chip_handle, label, seed)
+        finally:
+            worker.close()
+    print("[worker_runtime_env] all ring configurations PASSED ✅")
     return 0
 
 

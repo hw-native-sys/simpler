@@ -23,43 +23,7 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from time import monotonic
 
-_CONFIG_FIELDS = (
-    "enable_chip_swimlane",
-    "enable_core_swimlane",
-    "core_swimlane_ring_size_mib",
-    "calendar_pgo_mode",
-    "enable_dump_args",
-    "enable_pmu",
-    "enable_dep_gen",
-    "enable_scope_stats",
-    "output_prefix",
-)
-_RUNTIME_FIELDS = ("ring_task_window", "ring_heap", "ring_dep_pool")
-
-
-def _pack_config(config):
-    if config is None:
-        return None
-    config.validate()
-    return (
-        {name: getattr(config, name) for name in _CONFIG_FIELDS},
-        {name: list(getattr(config.runtime_env, name)) for name in _RUNTIME_FIELDS},
-    )
-
-
-def _unpack_config(packed):
-    if packed is None:
-        return None
-    from .task_interface import CallConfig  # noqa: PLC0415
-
-    config = CallConfig()
-    fields, runtime_fields = packed
-    for name, value in fields.items():
-        setattr(config, name, value)
-    for name, value in runtime_fields.items():
-        setattr(config.runtime_env, name, value)
-    config.validate()
-    return config
+from ._runtime_env import pack_runtime_env, unpack_runtime_env
 
 
 def _spawn_file_actions(pass_fds: set[int], cleanup: contextlib.ExitStack) -> list[tuple[int, ...]]:
@@ -170,7 +134,7 @@ def launch_chip(worker, index, device_id, snapshots, log_level, deadline) -> int
         aicore=worker._device_endpoint_identities[(index, DEVICE_AICORE)][0],
         platform=str(worker._config["platform"]),
         runtime=str(worker._config["runtime"]),
-        prewarm_config=_pack_config(worker._prewarm_config),
+        runtime_env=pack_runtime_env(worker._runtime_env),
         enable_sdma=bool(worker._config.get("enable_sdma", False)),
         log_level=log_level,
         host_log_directory=_bind_host_log_session_directory(),
@@ -266,7 +230,7 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             log_level=data["log_level"],
             platform=data["platform"],
             runtime=data["runtime"],
-            prewarm_config=_unpack_config(data["prewarm_config"]),
+            runtime_env=unpack_runtime_env(data["runtime_env"]),
             enable_sdma=data["enable_sdma"],
             chip_rank=data["chip_rank"],
             collect_across_runs=data["collect_across_runs"],

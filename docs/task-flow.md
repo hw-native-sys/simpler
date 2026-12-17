@@ -35,7 +35,7 @@ Every task flowing through any level carries exactly three pieces of data:
 | ------ | ---- | ---------- |
 | `CallableHandle` / `CallableIdentity` | hash digest + kind + namespace | What the target worker should execute; targets resolve the digest to a local slot |
 | `TaskArgs` | user builder class | Self-describing Tensor views + scalars + per-tensor tags (IN/OUT/INOUT/etc.) |
-| `CallConfig` | small POD | Per-run diagnostics, Calendar PGO mode and ring sizing |
+| `CallConfig` | small POD | Per-run diagnostics and Calendar PGO mode |
 
 Everything else in the engine is either plumbing (slots, ring, tensormap,
 scheduler) or target-local executable state resolved from the callable digest.
@@ -208,10 +208,12 @@ struct CallConfig {
     int32_t enable_scope_stats = 0;
     int32_t core_swimlane_ring_size_mib = 0;
     int32_t calendar_pgo_mode = 0;
-    RuntimeEnv runtime_env;      // three arrays of four uint64_t overrides
     char    output_prefix[1024] = {};
 };
 ```
+
+The 1,056-byte `CallConfig` starts with eight integers followed by
+`output_prefix` at byte 32. The worker receives `RuntimeEnv` once at startup.
 
 Propagated by value throughout:
 

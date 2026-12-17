@@ -10,9 +10,8 @@
  */
 
 /**
- * CallConfig — per-NEXT_LEVEL-task config. Carries per-task runtime-environment overrides
- * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a per-ring array) plus the six parallel
- * diagnostics sub-features under the profiling umbrella: `enable_chip_swimlane` (swimlane), `enable_core_swimlane`
+ * CallConfig carries per-task tracing and calendar options. Diagnostics
+ * include `enable_chip_swimlane` (swimlane), `enable_core_swimlane`
  * (onboard hardware capture), `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All six
  * require `output_prefix` because they each write sibling artifacts into that directory
  * (`chip_swimlane_records.json` / `core_swimlane/` / `args_dump/` / `pmu.csv` / `deps.json` /
@@ -54,9 +53,9 @@ inline constexpr int RUNTIME_ENV_FIELD_GROUPS = 3;  // ring_task_window, ring_he
 inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS * RUNTIME_ENV_RING_COUNT;
 
 #pragma pack(push, 1)
-// Per-task ring sizes. The platform determines the active AICPU threads.
+// Worker ring capacities are copied at initialization. The platform determines the active AICPU threads.
 // TMR consumes all rings. A2/A3 and A5 HBG use ring_task_window[0] and ring_heap[0];
-// ring_heap[0] fixes the context heap capacity on first prepare (0 = 256 MiB).
+// ring_heap[0] sets the context heap capacity (0 = 256 MiB). WSE uses only ring_task_window[0].
 //
 // Each resource is a per-scope-depth-ring array (index 0..3). A 0 entry is
 // unset and falls through to the next precedence tier: per-ring entry >
@@ -116,7 +115,6 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
     int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
     int32_t calendar_pgo_mode = 0;            // 0 = default, 1 = graph_only, 2 = disabled
-    RuntimeEnv runtime_env;                   // per-task ring sizing
     char output_prefix[1024] = {};
 
     bool diagnostics_any() const noexcept {
@@ -148,8 +146,7 @@ struct alignas(uint64_t) CallConfig {
         }
     }
 
-    // Throws if any diagnostic flag is enabled but `output_prefix` is empty,
-    // or if a ring sizing override violates the ring buffer's constraints.
+    // Throws if a diagnostic flag is enabled but `output_prefix` is empty.
     // Called at every submit/run entry point so the failure surfaces as close
     // to the user's call site as possible (no IPC round-trip).
     void validate() const {
@@ -162,14 +159,10 @@ struct alignas(uint64_t) CallConfig {
         }
         validate_core_swimlane_ring_size_mib(core_swimlane_ring_size_mib);
         validate_calendar_pgo_mode(calendar_pgo_mode);
-        runtime_env.validate();
     }
 };
 #pragma pack(pop)
-static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv wire layout drift");
-static_assert(
-    sizeof(CallConfig) == 8 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
-    "CallConfig wire layout drift"
-);
+static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv layout drift");
+static_assert(sizeof(CallConfig) == 8 * sizeof(int32_t) + 1024, "CallConfig wire layout drift");
 static_assert(alignof(RuntimeEnv) == alignof(uint64_t) && alignof(CallConfig) == alignof(uint64_t));
-static_assert(offsetof(CallConfig, runtime_env) == 8 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, output_prefix) == 8 * sizeof(int32_t));

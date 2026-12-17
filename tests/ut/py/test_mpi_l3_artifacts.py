@@ -193,7 +193,8 @@ def session_harness(monkeypatch, tmp_path):
             self.initialized = False
             state.worker = self
 
-        def init(self, *, _startup_deadline):
+        def init(self, *, runtime_env, _startup_deadline):
+            self.runtime_env = runtime_env
             assert threading.current_thread() is threading.main_thread()
             self.startup_deadline = _startup_deadline
             events.append("init")
@@ -334,6 +335,7 @@ def test_parent_manifest_contains_descriptors_and_rank_specific_hooks(monkeypatc
     artifact, _payload = _archive(tmp_path)
     hook = api.NodeStartupHook("user_module:prepare", {"local_device": 0})
     worker = Worker(level=4, num_sub_workers=0)
+    worker._runtime_env = worker_mod.RuntimeEnv(ring_task_window=64)
     worker.add_mpirun_worker_group(_spec(startup_artifacts=(artifact,), startup_hooks_by_rank=(hook, None)))
     mailbox = _Mailbox([])
     worker._worker = MagicMock()
@@ -351,6 +353,8 @@ def test_parent_manifest_contains_descriptors_and_rank_specific_hooks(monkeypatc
         assert manifest["startup_artifacts"] == [artifact.to_manifest()]
         assert manifest["rank_manifests"][0]["startup_hook"] == hook.to_manifest()
         assert manifest["rank_manifests"][1]["startup_hook"] is None
+        for rank in manifest["rank_manifests"]:
+            assert rank["runtime_env"]["ring_task_window"] == [64] * 4
         assert "payload" not in manifest["startup_artifacts"][0]
         assert "cache_root" not in json.dumps(manifest)
     finally:
@@ -438,6 +442,12 @@ def test_manifest_rejects_aggregate_artifacts_before_broadcast(monkeypatch, tmp_
         with pytest.raises(RuntimeError, match="artifact.*(count|total).*limit"):
             mpi_l3_session._load_group_manifest_from_rank0(comm, str(manifest_path))
     assert root.envelope is not None and root.envelope[0] is False
+
+
+def test_group_session_delivers_rank_runtime_capacities(session_harness):
+    session_harness.manifest["runtime_env"] = {"ring_task_window": [8, 16, 32, 64]}
+    assert session_harness.run() == 0
+    assert session_harness.worker.runtime_env.ring_task_window == [8, 16, 32, 64]
 
 
 def test_archive_is_active_before_real_dispatcher_import(session_harness, tmp_path, monkeypatch):

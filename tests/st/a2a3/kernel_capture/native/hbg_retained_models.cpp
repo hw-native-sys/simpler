@@ -99,11 +99,12 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "native-context");
     CallConfig config{};
-    if (shared_heap) config.runtime_env.ring_heap[0] = 128 * 1024;
+    RuntimeEnv capacity{};
+    if (shared_heap) capacity.ring_heap[0] = 128 * 1024;
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 1
+            &capacity, 1
         ),
         "kernel-init"
     );

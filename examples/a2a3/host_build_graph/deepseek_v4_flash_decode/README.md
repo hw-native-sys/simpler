@@ -16,7 +16,7 @@ device can execute what the host built. It is deliberately not a numerics test.
 ## What differs from the TMR case
 
 The shared driver explicitly configures a 2 GiB HBG heap per device context
-through `CallConfig.runtime_env.ring_heap`. HBG uses entry 0 of this setting.
+at `Worker.init(runtime_env=RuntimeEnv(ring_heap=2 << 30))`. HBG reads entry 0.
 The allocation has a fixed capacity and base; the task image and scheduler
 storage consume additional memory. A graph exceeding this capacity is rejected
 before device submission rather than growing the heap. This case-specific

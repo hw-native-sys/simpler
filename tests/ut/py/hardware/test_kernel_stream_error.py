@@ -954,6 +954,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
     from tests.ut.py.hardware.test_kernel_mode_c_api import (  # noqa: PLC0415
         CallConfig,
         NativeRunDescriptor,
+        RuntimeEnv,
         _binaries,
         _load,
         _native_run_storage,
@@ -977,11 +978,12 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
         assert lib.aclrtMemset(backing, size, 0, size) == 0
     ctx = lib.create_device_context()
     assert ctx
+    env = RuntimeEnv()
     config = CallConfig()
     aicpu, aicore, dispatcher = _binaries("a5", "host_build_graph")
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )
@@ -1217,6 +1219,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     from tests.ut.py.hardware.test_kernel_mode_c_api import (  # noqa: PLC0415
         CallConfig,
         NativeRunDescriptor,
+        RuntimeEnv,
         _binaries,
         _load,
         _native_run_storage,
@@ -1257,11 +1260,12 @@ def _probe(arch, runtime, error_origin, device, failure, output):
         lib.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         assert lib.aclrtMalloc(ctypes.byref(device_tensor), 4, 0) == 0
         assert lib.aclrtMemset(device_tensor, 4, 0, 4) == 0
+    env = RuntimeEnv()
     config = CallConfig()
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )

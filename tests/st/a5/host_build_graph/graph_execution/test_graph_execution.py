@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType, RuntimeEnv, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
@@ -67,25 +67,23 @@ class TestGraphExecutionHostBuildGraphA5(SceneTestCase):
         ],
     }
 
+    # The seed, largest Graph and all arguments fit in 448 KiB.
+    # Separate output ranges for all three Graphs would exceed it.
     CASES = [
         {
+            "config": {"runtime_env": {"ring_heap": 448 * 1024}},
             "name": "record_then_replay_1d",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim"],
             "params": {"shape": (128 * 128,)},
         },
         {
+            "config": {"runtime_env": {"ring_heap": 448 * 1024}},
             "name": "record_then_replay_2d",
             "platforms": ["a5sim", "a5"],
             "params": {"shape": (128 * 128, 1)},
         },
     ]
-
-    def _build_config(self, config_dict, **kwargs):
-        # The seed, largest Graph, and all execution arguments fit in 448 KiB.
-        # The separate output ranges for all three Graphs exceed it.
-        config = {"runtime_env": {"ring_heap": 448 * 1024}, **config_dict}
-        return super()._build_config(config, **kwargs)
 
     def generate_args(self, params):
         shape = params["shape"]
@@ -123,7 +121,9 @@ def test_failed_graph_bind_keeps_orchestration_trace(
     callable_obj = compile_chip_callable_spec(
         invalid, st_platform, "host_build_graph", (__name__, "unregistered_graph_child", st_platform)
     )
-    worker = workload._create_worker(st_platform, int(st_device_ids[0]))
+    worker = workload._create_worker(
+        st_platform, int(st_device_ids[0]), runtime_env=RuntimeEnv(**workload.CASES[1]["config"]["runtime_env"])
+    )
     try:
         with pytest.raises(RuntimeError):
             workload._run_and_validate_l2(worker, callable_obj, workload.CASES[1], skip_golden=True)

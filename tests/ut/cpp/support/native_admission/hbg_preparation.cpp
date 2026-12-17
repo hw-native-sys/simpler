@@ -17,10 +17,10 @@ namespace native_admission_test {
 namespace {
 OrchContext *current_orchestrator = nullptr;
 OrchContext *other_orchestrator = nullptr;
-void record_entry(const ChipTaskArgs &args, OrchContext *&binding) {
+void record_entry(const ChipTaskArgs &args, OrchContext *&binding, uint32_t output_bytes) {
     ++callbacks;
     auto &orch = *binding->orchestrator;
-    uint32_t shape[] = {16};
+    uint32_t shape[] = {output_bytes};
     GraphTaskArgs boundary;
     boundary.add_input(args.tensor(0).ref());
     auto graph = orch.graph_begin(0x521, boundary);
@@ -37,9 +37,9 @@ void record_entry(const ChipTaskArgs &args, OrchContext *&binding) {
     if (auto hook = std::exchange(callback_hook, {})) hook();
     if (refuse_after_callback) control().ceiling = control().bytes;
 }
-void entry(const ChipTaskArgs &args) { record_entry(args, current_orchestrator); }
+void entry(const ChipTaskArgs &args) { record_entry(args, current_orchestrator, 16); }
 void bind(OrchContext *ctx) { current_orchestrator = ctx; }
-void other_entry(const ChipTaskArgs &args) { record_entry(args, other_orchestrator); }
+void other_entry(const ChipTaskArgs &args) { record_entry(args, other_orchestrator, args.tensor(0).ref().shapes[0]); }
 void other_bind(OrchContext *ctx) { other_orchestrator = ctx; }
 struct EntryPoints {
     void (*entry)(const ChipTaskArgs &);

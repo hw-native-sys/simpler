@@ -186,7 +186,7 @@ uses the local transport by default. To select Direct MPI, construct it with
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
-| `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
+| `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
 ### Borrowed device context and caller ordering
@@ -498,12 +498,11 @@ input/output view. `DataType` carries the element types.
 
 ### Invocation workspace capacity
 
-HBG separates its fixed-capacity GM heap from its growable execution arena.
-`runtime_env.ring_heap[0]` selects the heap capacity; zero selects 256 MiB.
-The first successful allocation fixes the heap capacity and address for that
-context. Later calls must request the same capacity, and preparation rejects a
-graph whose heap requirement exceeds it. Configure sufficient capacity before
-the first allocation; increasing it later requires a new context.
+On A2/A3 and A5, HBG separates its fixed-capacity GM heap from its growable
+execution arena. [RuntimeEnv](#runtimeenv) sets the heap capacity at worker
+initialization. Preparation allocates the heap on demand under memory
+admission and rejects any graph whose heap requirement exceeds the capacity.
+The first successful allocation fixes the heap address for that context.
 
 The execution arena can grow when a later graph needs more storage. An empty
 first HBG call does not require a nonempty warmup before submitting a larger
@@ -564,6 +563,35 @@ Use the returned Buffer for all views. The optional `access` grant defaults to
 address manually or submit with an unconfirmed release. See the
 [native ownership contract](../../buffer-abi.md#native-storage-owners).
 
+## `RuntimeEnv`
+
+Pass capacity settings once when initializing a worker.
+
+```python
+from simpler import RuntimeEnv
+
+capacity = RuntimeEnv(ring_task_window=[128, 64, 32, 16], ring_heap=8 << 20, ring_dep_pool=256)
+worker.init(runtime_env=capacity)
+```
+
+Each field takes a scalar broadcast to four rings or a sequence of four integers.
+Zero and omitted entries select runtime defaults. The worker validates every
+entry at initialization, including those a backend ignores. A nonzero task
+window must be a power of two from 4 through `INT32_MAX`. A nonzero heap must
+be at least 1,024 bytes and a nonzero dependency pool must be from 4 through
+`INT32_MAX`. Backends may impose additional limits. Later edits to the Python
+object leave that worker unchanged. Create a new worker to change its capacity.
+
+An automatically launched worker tree passes these settings to chip descendants.
+For an independently launched Direct MPI job, configure capacity in the
+device-owning `executor_ranks` entries before launch.
+
+| Runtime | Task window | Heap | Dependency pool |
+| ------- | ----------- | ---- | --------------- |
+| TMR | `ring_task_window` per ring | `ring_heap` bytes per ring | `ring_dep_pool` per ring |
+| HBG on A2/A3 and A5 | `ring_task_window[0]` | `ring_heap[0]` bytes, default 256 MiB | Ignored |
+| HBG on WSE | `ring_task_window[0]` | Measured from the graph | Ignored |
+
 ## `CallConfig`
 
 `CallConfig()` defaults are fine for an ordinary run. The runtime selects the
@@ -577,10 +605,9 @@ AICPU thread count from the device topology and workload.
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
-| `runtime_env` | — | TRB uses `ring_task_window`, `ring_heap`, and `ring_dep_pool`. HBG uses `ring_task_window[0]` for graph task capacity; its graph heap is sized after orchestration |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
-on without `output_prefix`, or if a ring override breaks the ring's constraints.
+on without `output_prefix`.
 
 ## `simpler.trace`
 

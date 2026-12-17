@@ -466,7 +466,7 @@ def test_invocation_views_ignore_host_swimlane_markers():
             [
                 _span_record(pid=61, tid=610, inv=3, name="chip.run", ts=1_000, dur=500),
                 _span_record(pid=61, tid=610, inv=3, name="chip.run.bind", ts=1_100, dur=50, depth=1),
-                _span_record(pid=61, tid=610, inv=4, name="chip.prewarm.build", ts=1_200, dur=75),
+                _span_record(pid=61, tid=610, inv=4, name="chip.unknown.stage", ts=1_200, dur=75),
             ]
         )
     )
@@ -492,7 +492,7 @@ def test_invocation_views_ignore_host_swimlane_markers():
     assert [span.name for span in invocation_spans(mixed)] == [
         "chip.run",
         "chip.run.bind",
-        "chip.prewarm.build",
+        "chip.unknown.stage",
     ]
     assert to_chrome_trace(old_invocations, bucket_by_hid(old_invocations)) == to_chrome_trace(
         mixed_invocations, bucket_by_hid(mixed_invocations)

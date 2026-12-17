@@ -458,7 +458,6 @@ def run_supervisor(
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
     external_controller: tuple[socket.socket, int] | None = None,
-    external_prewarm_config: tuple | list | None = None,
     expand_l2: bool = True,
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
@@ -507,8 +506,6 @@ def run_supervisor(
             manifest = topology.runtime_manifest(session_id)
             if control is not None:
                 manifest["external_controller"] = True
-                if external_prewarm_config is not None:
-                    manifest["prewarm_config"] = external_prewarm_config
             manifest["bootstrap"] = startup_payloads is not None
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
             if coordinate_failure:
@@ -587,14 +584,11 @@ def main(argv: list[str] | None = None) -> int:
 def _run_external_controller(fd: int, topology_path: str, session_id: int, python_executable: str) -> int:
     with socket.socket(fileno=fd) as control:
         try:
-            with open(topology_path, encoding="utf-8") as deployment:
-                prewarm_config = json.load(deployment).get("prewarm_config")
             return run_supervisor(
                 topology_path,
                 "",
                 python_executable=python_executable or None,
                 external_controller=(control, session_id),
-                external_prewarm_config=prewarm_config,
             )
         except Exception as exc:  # noqa: BLE001 -- forward the supervisor error over the private socket
             with contextlib.suppress(OSError):

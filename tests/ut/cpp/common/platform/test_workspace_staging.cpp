@@ -39,8 +39,6 @@ TEST(WorkspaceStaging, ManagementAloneAndManagementWithALimitAreDifferentPlans) 
     WorkspaceStagingRequest with_limit;
     ASSERT_EQ(with_limit.record(kLimit, /*installed=*/false), 0);
     EXPECT_EQ(with_limit.plan(), WorkspaceStagingRequest::Install::ManageWithLimit);
-    // The install reads exactly what was asked for, so the prewarm that
-    // follows it allocates under that limit and not under a default.
     EXPECT_EQ(with_limit.limit_bytes(), kLimit);
 }
 

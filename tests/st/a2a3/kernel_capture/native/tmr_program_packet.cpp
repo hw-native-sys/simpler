@@ -69,15 +69,16 @@ int main(int argc, char **argv) {
     require(ctx != nullptr, "program-context");
     check(simpler_set_run_resource_grant_ctx(ctx, 2), "program-grant-two");
     CallConfig config{};
+    RuntimeEnv capacity{};
     for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 64;
-        config.runtime_env.ring_heap[ring] = 1ULL << 20;
-        config.runtime_env.ring_dep_pool[ring] = 256;
+        capacity.ring_task_window[ring] = 64;
+        capacity.ring_heap[ring] = 1ULL << 20;
+        capacity.ring_dep_pool[ring] = 256;
     }
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 0, nullptr, 0
+            &capacity, 0, nullptr, 0
         ),
         "program-init"
     );

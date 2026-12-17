@@ -74,12 +74,12 @@ in scheduler storage. AICPU assembles the executable lane calendars there
 before START. Ordered runs reuse that allocation while it fits. Runs whose
 scheduler state must be read back for profiling retain separate device storage.
 
-A2/A3 and A5 HBG use `CallConfig.runtime_env.ring_heap[0]` as the context heap capacity in
+A2/A3 and A5 HBG use `RuntimeEnv.ring_heap[0]` as the context heap capacity in
 bytes (a Python scalar broadcasts to all entries; HBG ignores entries 1–3).
-Zero selects 256 MiB, matching the existing TMR per-ring default. The first
-successful allocation during prepare fixes both capacity and base, with no eager
-warmup required. Supply the same capacity on subsequent prepares; changing it
-requires a new context. After orchestration, the aligned required span must fit
+Zero selects 256 MiB, matching the TMR per-ring default. Worker initialization
+validates and snapshots capacity. Preparation allocates storage on demand
+under memory admission and fixes the heap base. Changing capacity requires
+a new worker. After orchestration, the aligned required span must fit
 this capacity or prepare reports required/configured bytes and fails before
 submission. There is no automatic growth. Small workloads should configure a
 smaller capacity: fixed reservation can use more memory than demand-sized heaps.

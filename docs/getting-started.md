@@ -194,17 +194,19 @@ Reach for the high-level `Worker` first. Public registration returns a
 
 For `host_build_graph`, the graph task table defaults to
 `CHIP_DEFAULT_GRAPH_TASKS=16384` in `src/common/host_build_graph/runtime_types.h`.
-Override it per run through `CallConfig.runtime_env.ring_task_window[0]`.
-In Python, assign the whole property because its getter returns a list copy:
+Set graph capacity when initializing the worker. All its runs use that capacity.
 
 ```python
-cfg = CallConfig()
-cfg.runtime_env.ring_task_window = [32768, 0, 0, 0]
-worker.run(handle, orch_args, cfg)
+from simpler import RuntimeEnv
+
+worker.init(runtime_env=RuntimeEnv(ring_task_window=32768))
 ```
 
-HBG sizes and commits its graph heap after orchestration; `ring_heap` and
-`ring_dep_pool` are TRB settings, not HBG capacity controls.
+HBG reads the first task window. On A2/A3 and A5 it also reads the first
+`ring_heap` entry in bytes, with 256 MiB as the default. WSE sizes the heap
+from the measured graph. TMR accepts a scalar or four entries per field for
+`ring_task_window`, `ring_heap` and `ring_dep_pool`. A new capacity requires
+a new worker.
 
 An HBG orchestration entry takes up to `CHIP_MAX_TENSOR_ARGS=256` tensors and
 `CHIP_MAX_SCALAR_ARGS=128` scalars, both in
@@ -229,7 +231,7 @@ class TestVectorExample(SceneTestCase):
 
 The runtime selects the AICPU thread count from the device topology and workload.
 Programmatic users select the runtime when constructing `Worker` and may pass a
-`CallConfig` to `worker.run()` for the same per-run overrides.
+`CallConfig` to `worker.run()` for per-run diagnostics and Calendar PGO.
 
 Device selection is done via CLI flag:
 

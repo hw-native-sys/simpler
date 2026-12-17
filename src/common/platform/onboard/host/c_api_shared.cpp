@@ -550,6 +550,10 @@ host_phase_pool_finish(void *runner_ctx, uint32_t pipeline_slot, uint64_t submit
     static_cast<DeviceRunnerBase *>(runner_ctx)->host_phase_pool_finish(pipeline_slot, submitted_tasks, invocation_id);
 }
 
+static const PipelineContract *active_pipeline_contract(const DeviceRunnerBase &runner) {
+    return runner.execution_mode_latch().is_kernel() ? &runner.kernel_contract() : get_pipeline_contract();
+}
+
 static int setup_static_arena_wrapper(
     void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
     size_t runtime_arena_size
@@ -557,12 +561,11 @@ static int setup_static_arena_wrapper(
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         auto *runner = static_cast<DeviceRunnerBase *>(runner_ctx);
-        const PipelineContract *contract = get_pipeline_contract();
-        const PipelineResource *heap =
-            contract != nullptr ? find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP) : nullptr;
+        const PipelineContract *contract = active_pipeline_contract(*runner);
+        if (contract == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        const PipelineResource *heap = find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP);
         const bool pooled_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
-        const PipelineResource *image =
-            contract != nullptr ? find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE) : nullptr;
+        const PipelineResource *image = find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE);
         const bool shared_runtime_arena = image != nullptr && image->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
         return runner->setup_static_arena(
             pipeline_slot, banks, pooled_heap, gm_heap_size, gm_sm_size, runtime_arena_size, shared_runtime_arena
@@ -628,13 +631,6 @@ static void mark_prebuilt_runtime_arena_cached_wrapper(
             );
     } catch (...) {}
 }
-
-// Weak no-op default lives in device_runner_base.cpp; tensormap_and_ringbuffer
-// links a strong override that builds + caches the prebuilt runtime-arena.
-// simpler_init calls it directly for the fork-constant ring sizing.
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
 
 // One immutable function table is shared by all runners. Each HostApi value
 // binds it to a specific runner and immutable per-run slot/bank selection.
@@ -997,7 +993,7 @@ int finalize_device(DeviceContextHandle ctx) {
     }
     if (runner->execution_mode_latch().is_kernel() && runner->native_runs_outstanding())
         return PTO_RUNTIME_ERR_INVALID_STATE;
-    runner->set_program_initialized(false);
+    runner->clear_program_initialized();
     if (runner->native_runs_outstanding() && runner->execution_mode_latch().latched_mode() == SIMPLER_MODE_PROGRAM &&
         (!runner->can_accept_run() || runner->terminal_reset_confirmed())) {
         runner->set_teardown_proof(TeardownProof::Unresolved);
@@ -1056,17 +1052,15 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
+    if (const int status = validate_program_init_capacity(env); status != 0) return status;
 
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
 
-    // Latching the identity is the first thing this entry does, so a context
-    // that already belongs to kernel mode is refused before any process- or
-    // runner-state mutation below. Latching PROGRAM is idempotent, which is
-    // what lets an init -> finalize -> init sequence on the same device run
-    // again.
+    // Reject a kernel context before mutating runner or process state.
     const int latch_rc = runner->execution_mode_latch().latch(SIMPLER_MODE_PROGRAM);
     if (latch_rc != 0) {
         LOG_ERROR("simpler_init: refused — this context already belongs to kernel mode");
@@ -1090,15 +1084,14 @@ int simpler_init(
         );
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    runner->set_program_initialized(false);
     runner->clear_initialization_error();
 
     // Admitted, so the proof is already spent: every step from here on is a
     // post-consume one, and each exit records that this context is no longer
     // proved.
     //
-    // Workspace ownership and its optional limit precede the eager prewarm's
-    // device allocations. Borrowed init installs the same ledger separately.
+    // Install workspace ownership and its optional limit before allocating
+    // device resources. Borrowed init installs the same ledger separately.
     ContextInstallSteps install_steps;
     install_steps.ctx = runner;
     install_steps.install_workspace = [](void *c) {
@@ -1187,29 +1180,7 @@ int simpler_init(
         return rc;
     }
 
-    // Prebuilt runtime-arena prewarm: the device is up, so build + cache the
-    // arena for the fork-constant ring sizing now. trb provides a strong
-    // prewarm_config_impl; other runtimes link the weak no-op. Only the ring
-    // sizing is read.
-    if (prewarm_config != NULL) {
-        try {
-            // Prewarm publishes backing owned by the context.
-            DeviceRunnerBase::PrepareWorkspaceScope prewarm_workspace;
-            const HostApi prewarm_api(runner, 0, 0, &g_host_api_ops);
-            rc = prewarm_config_impl(
-                &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
-                prewarm_config->runtime_env.ring_dep_pool
-            );
-        } catch (...) {
-            runner->mark_teardown_unresolved();
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        if (rc != 0) {
-            runner->mark_teardown_unresolved();
-            return rc;
-        }
-    }
-    runner->set_program_initialized(true);
+    runner->complete_program_init(env);
     return 0;
 }
 
@@ -1699,49 +1670,17 @@ static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept 
     } catch (...) {}
 }
 
-/**
- * Whether the loaded runtime declares its pooled arena regions per run.
- *
- * The declaration is what makes a per-slot bank meaningful: a `DELIVERED`
- * arena at a depth above one has one copy per run and every slot selects its
- * own, while a shared one has a single copy every slot selects. So this is the
- * statement a selected bank must agree with, read from the contract the loaded
- * runtime publishes rather than from any copy of it.
- */
-static const PipelineResource *declared_arena_resource(const PipelineContract *contract) {
-    if (contract == nullptr) return nullptr;
+static bool declares_per_run_arena(const PipelineContract &contract) {
     // The pooled heap has its own lease. Check the bank selected for the
     // remaining arena storage when the heap is supplied by that pool.
-    const PipelineResource *arena = find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP);
+    const PipelineResource *arena = find_pipeline_resource(contract, PTO_PIPELINE_GM_HEAP);
     if (arena != nullptr && arena->resource_class == PTO_PIPELINE_POOLED_SCRATCH) arena = nullptr;
     if (arena == nullptr) {
-        arena = find_pipeline_resource(*contract, PTO_PIPELINE_GM_SM);
+        arena = find_pipeline_resource(contract, PTO_PIPELINE_GM_SM);
         if (arena != nullptr && arena->resource_class == PTO_PIPELINE_POOLED_SCRATCH) arena = nullptr;
     }
-    if (arena == nullptr) arena = find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE);
-    return arena;
-}
-
-static bool declares_per_run_arena() {
-    const PipelineContract *contract = get_pipeline_contract();
-    const PipelineResource *arena = declared_arena_resource(contract);
-    if (arena == nullptr) return false;
-    return pipeline_resource_copy_count(*contract, *arena) > 1;
-}
-
-/**
- * The contract that governs this preparation.
- *
- * Kernel mode has its own declaration for resource-set capacity and layout;
- * shared heap lifetime is carried by each preparation's lease in either mode.
- */
-static PipelineContract active_pipeline_contract(DeviceRunnerBase &runner, const CallConfig &config) {
-    if (runner.execution_mode_latch().is_kernel()) {
-        PipelineContract kernel{};
-        if (build_kernel_pipeline_contract_impl(&config, &kernel) == 0) return kernel;
-    }
-    const PipelineContract *program = get_pipeline_contract();
-    return program != nullptr ? *program : PipelineContract{};
+    if (arena == nullptr) arena = find_pipeline_resource(contract, PTO_PIPELINE_RUNTIME_IMAGE);
+    return arena != nullptr && pipeline_resource_copy_count(contract, *arena) > 1;
 }
 
 /**
@@ -1761,23 +1700,21 @@ static PipelineContract active_pipeline_contract(DeviceRunnerBase &runner, const
  * The reservation table is copied under its mutex and formatted after release.
  * The arena lookups take no such lock and allocate nothing.
  */
-static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shares_arena_bank) {
+static void
+emit_overlap_storage_marks(OnboardNativeRunContext *state, const PipelineContract &contract, bool shares_arena_bank) {
     if (!simpler::host_trace::enabled() || state == nullptr || state->runner == nullptr) return;
     DeviceRunnerBase *runner = state->runner;
     // Sized to the grant, so the snapshot covers every set a run could hold.
     std::vector<DeviceRunnerBase::NativeRunReservationRow> rows(runner->run_resource_grant());
     const size_t live = runner->snapshot_native_run_reservations(rows.data(), rows.size());
 
-    const PipelineContract *contract = get_pipeline_contract();
-    const PipelineResource *heap =
-        contract == nullptr ? nullptr : find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP);
-    const PipelineResource *image =
-        contract == nullptr ? nullptr : find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE);
+    const PipelineResource *heap = find_pipeline_resource(contract, PTO_PIPELINE_GM_HEAP);
+    const PipelineResource *image = find_pipeline_resource(contract, PTO_PIPELINE_RUNTIME_IMAGE);
 
     char attrs[512];
     int at = std::snprintf(
         attrs, sizeof(attrs), "shares=%d decl_depth=%u heap_class=%d image_class=%d live=%zu",
-        shares_arena_bank ? 1 : 0, contract == nullptr ? 0u : contract->pipeline_depth,
+        shares_arena_bank ? 1 : 0, contract.pipeline_depth,
         heap == nullptr ? -1 : static_cast<int>(heap->resource_class),
         image == nullptr ? -1 : static_cast<int>(image->resource_class), live
     );
@@ -2053,8 +1990,13 @@ static int prepare_native_run(
         // HostApi the bind receives, `setup_static_arena` — reads one value with
         // one provenance. A descriptor that disagreed is reported and not used.
         NativeRunDescriptor resolved = *descriptor;
-        const PipelineContract contract = active_pipeline_contract(*runner, *config);
-        const RegionBanks region_banks = pipeline_resource_banks_for_slot(contract, resolved.pipeline_slot);
+        const RuntimeEnv &env = runner->runtime_env();
+        const PipelineContract *contract = active_pipeline_contract(*runner);
+        if (contract == nullptr) {
+            publish_released_preparation(runtime, ctx);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        const RegionBanks region_banks = pipeline_resource_banks_for_slot(*contract, resolved.pipeline_slot);
         resolved.arena_bank = region_banks.image;
         if (resolved.arena_bank != descriptor->arena_bank) {
             LOG_ERROR(
@@ -2166,7 +2108,7 @@ static int prepare_native_run(
             // default answer says so.
             const bool shares_arena_bank =
                 runner->arena_bank_shared_with_other_run(state, state->descriptor.arena_bank);
-            emit_overlap_storage_marks(state, shares_arena_bank);
+            emit_overlap_storage_marks(state, *contract, shares_arena_bank);
             // A run whose arena is declared per-run must not be holding a bank
             // another live run holds. The declaration and the selection are made
             // by different sides — the runtime declares the resource class, the
@@ -2176,7 +2118,7 @@ static int prepare_native_run(
             // bind rewrites the regions the executing run reads, which produces
             // a wrong result rather than a failure. Refused as incompatible, so
             // the successor prepares after its predecessor's fence.
-            if (shares_arena_bank && declares_per_run_arena()) {
+            if (shares_arena_bank && declares_per_run_arena(*contract)) {
                 LOG_ERROR(
                     "simpler_prepare_run: slot %u selected arena bank %u, which a live run already holds, while "
                     "this "
@@ -2189,8 +2131,7 @@ static int prepare_native_run(
             if (shares_arena_bank) {
                 STRACE("chip.run.bind.compatibility");
                 compatibility_rc = prepared_run_config_compatible_impl(
-                    &state->host_api, config->runtime_env.ring_task_window, config->runtime_env.ring_heap,
-                    config->runtime_env.ring_dep_pool
+                    &state->host_api, env.ring_task_window, env.ring_heap, env.ring_dep_pool
                 );
             }
             if (compatibility_rc <= 0) {
@@ -2199,12 +2140,11 @@ static int prepare_native_run(
                 // kept distinct from a probe that failed to answer at all.
                 // Without this the two are indistinguishable from outside: a
                 // pipeline that silently never overlaps looks the same whether
-                // the runtime_env disagrees or the feature is broken.
+                // the cached backing is absent or the probe failed.
                 if (compatibility_rc == 0) {
                     LOG_INFO(
-                        "simpler_prepare_run: shared-arena layout differs from the active run; preparing at depth "
-                        "one "
-                        "after its fence (%s)",
+                        "simpler_prepare_run: shared arena unavailable for concurrent preparation; preparing after "
+                        "the active run's fence (%s)",
                         state->trace_attrs
                     );
                     compatibility_rc = PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
@@ -2248,8 +2188,8 @@ static int prepare_native_run(
         {
             STRACE("chip.run.bind");
             rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, state->config.runtime_env.ring_task_window,
-                state->config.runtime_env.ring_heap, state->config.runtime_env.ring_dep_pool
+                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
+                env.ring_dep_pool
             );
         }
         if (rc != 0) {
@@ -3841,20 +3781,21 @@ int simpler_kernel_mode_supported(DeviceContextHandle) { return 0; }
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *config, uint64_t context_generation
+    const RuntimeEnv *runtime_env, uint64_t context_generation
 ) {
     int rc = validate_kernel_init_args(
         ctx, device_id, aicpu_binary, aicpu_size, aicore_binary, aicore_size, dispatcher_binary, dispatcher_size,
-        config, context_generation
+        runtime_env, context_generation
     );
     if (rc != 0) return rc;
 
     // Validate the runtime's resource topology before the irreversible latch.
-    // TMR resolves scratch sizes from config; HBG's per-run graph sizes are
+    // TMR resolves scratch sizes from worker capacities; HBG's per-run graph sizes are
     // determined later by host orchestration, on the common bind path.
+    const RuntimeEnv env = *runtime_env;
+    PipelineContract contract{};
     try {
-        PipelineContract contract{};
-        const int contract_rc = build_kernel_pipeline_contract_impl(config, &contract);
+        const int contract_rc = build_kernel_pipeline_contract_impl(&env, &contract);
         if (contract_rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
             LOG_ERROR("simpler_kernel_mode_init: kernel mode is not supported by this host runtime");
             return contract_rc;
@@ -3902,6 +3843,7 @@ int simpler_kernel_mode_init(
         runner->kernel_execution_state().poison(rc);
         return rc;
     }
+    runner->initialize_kernel_capacity(env, contract);
     return 0;
 }
 

@@ -88,11 +88,8 @@ static_assert(
 );
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
-    // Orchestration runs on the device, so this run's own content is confined to
-    // its task args. The three pooled regions are built and uploaded once per
-    // callable sizing and then served from the prebuilt-arena cache
-    // (build_and_cache_prebuilt_arena runs only on a miss), so a run reuses the
-    // instance the previous run left behind.
+    // Each run supplies its task arguments. The worker owns the three scratch
+    // regions and caches a host image built for their fixed layout.
     //
     // One shared scratch serves any number of runs because the AICPU stream is a
     // FIFO and that order is transitive: a run ordered behind the run ahead of
@@ -137,11 +134,9 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
  * caller streams. Host submissions may overlap, but the device uses the
  * pooled regions one operator at a time.
  *
- * The bind cannot rewrite those regions beside a live run either:
- * `prepared_run_config_compatible_impl` below answers yes only on a
- * prebuilt-arena-cache hit, where the bind writes no device byte, and the only
- * code that builds or uploads the arena image runs on a miss, which the
- * platform refuses while a predecessor holds the bank.
+ * While a predecessor holds the bank, the platform requires a cache hit
+ * through prepared_run_config_compatible_impl. A hit stages the immutable
+ * host image and leaves device publication to the ordered launch.
  */
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
@@ -181,26 +176,8 @@ static std::string format_ring_array(const T (&values)[CHIP_MAX_RING_DEPTH]) {
     return out;
 }
 
-// The ring sizes were once settable process-wide through PTO2_RING_TASK_WINDOW /
-// PTO2_RING_HEAP / PTO2_RING_DEP_POOL. They are per task now, through
-// CallConfig.runtime_env, and nothing reads those names. Exporting one is
-// therefore a silent misconfiguration -- the run takes the compile-time default
-// and the requested sizing appears nowhere -- so it is reported once per bind.
-static void warn_on_retired_ring_env() {
-    static constexpr const char *kRetired[] = {"PTO2_RING_TASK_WINDOW", "PTO2_RING_HEAP", "PTO2_RING_DEP_POOL"};
-    for (const char *name : kRetired) {
-        if (std::getenv(name) != nullptr) {
-            LOG_WARN("%s is no longer read; size the rings per task via CallConfig.runtime_env", name);
-        }
-    }
-}
-
-// ring_task_window / ring_heap / ring_dep_pool point into the #pragma pack(1)
-// RuntimeEnv wire struct (call_config.h), so their uint64_t entries are only
-// byte-aligned — runtime_env sits at offset 28 in CallConfig (after 7 int32_t),
-// i.e. 4-byte but not 8-byte aligned. Reading them as `base[idx]` is an
-// unaligned 8-byte load: UB, and fatal under UBSan (-fsanitize=alignment). Copy
-// the bytes out instead. A null base means "no per-task overrides" -> 0 (unset).
+// Bind can receive packed arrays. Copy each entry without assuming alignment.
+// Null arrays and zero entries select the compiled defaults.
 static uint64_t read_ring_override(const uint64_t *base, int idx) {
     if (base == nullptr) {
         return 0;
@@ -210,11 +187,7 @@ static uint64_t read_ring_override(const uint64_t *base, int idx) {
     return value;
 }
 
-// Each of ring_task_window / ring_heap / ring_dep_pool is a per-ring array of
-// CHIP_MAX_RING_DEPTH entries (0 = unset). A per-ring entry wins over the
-// compile-time default, and there is nothing between them: sizing is per task.
-// A "size all rings the same" request arrives already broadcast to every entry
-// by the caller.
+// Worker capacities are already expanded to one entry per ring.
 static bool resolve_ring_config(
     const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool,
     uint64_t eff_task_window_sizes[CHIP_MAX_RING_DEPTH], uint64_t eff_heap_sizes[CHIP_MAX_RING_DEPTH],
@@ -226,8 +199,6 @@ static bool resolve_ring_config(
         eff_heap_sizes[r] = CHIP_HEAP_SIZE;
         dep_pool_values[r] = CHIP_DEP_LIST_POOL_SIZE;
     }
-
-    warn_on_retired_ring_env();
 
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         const uint64_t task_window_override = read_ring_override(ring_task_window, r);
@@ -345,19 +316,14 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     return 0;
 }
 
-// Effective ring sizing for one (callable_id, config): the input half of the
-// arena description. Resolved once per config from per-task overrides + env +
-// compile-time defaults; depends on nothing that varies per run.
+// Worker capacities after applying the compiled defaults.
 struct ArenaSizingConfig {
     uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
     uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
     int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH];
 };
 
-// The three device regions one bind commits, in bytes. Derived from ring
-// sizing alone, so a config resolves to the same three numbers whichever entry
-// asks: the program path hands them to setup_static_arena, kernel-mode init
-// declares them as its resource requirements.
+// Both worker modes derive the same storage requirements without allocating.
 struct ArenaStaticSizes {
     uint64_t total_heap;
     uint64_t sm_size;
@@ -434,9 +400,7 @@ extern "C" int prepared_run_config_compatible_impl(
                0;
 }
 
-// per-(cid,config): resolve the cache-key sizing knobs. Pure host parsing over
-// per-task overrides and compile-time defaults. Derived
-// allocation sizes are computed only on cache miss.
+// The cache key describes the worker's fixed layout.
 static bool resolve_arena_sizing(
     const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool, ArenaSizingConfig *out
 ) {
@@ -500,21 +464,24 @@ static bool derive_arena_static_sizes(const ArenaSizingConfig &sizing, ArenaStat
     return true;
 }
 
-extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
-    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-
-    // The same two steps the program bind path runs, so both entries accept the
-    // same configs and request the same three sizes.
+static bool resolve_worker_arena_sizes(const RuntimeEnv *runtime_env, ArenaStaticSizes *sizes) {
+    if (runtime_env == nullptr) return false;
     ArenaSizingConfig sizing;
-    if (!resolve_arena_sizing(
-            config->runtime_env.ring_task_window, config->runtime_env.ring_heap, config->runtime_env.ring_dep_pool,
-            &sizing
-        )) {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
+    return resolve_arena_sizing(
+               runtime_env->ring_task_window, runtime_env->ring_heap, runtime_env->ring_dep_pool, &sizing
+           ) &&
+           derive_arena_static_sizes(sizing, sizes);
+}
+
+extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
     ArenaStaticSizes sizes;
-    if (!derive_arena_static_sizes(sizing, &sizes)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return resolve_worker_arena_sizes(runtime_env, &sizes) ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    ArenaStaticSizes sizes;
+    if (!resolve_worker_arena_sizes(runtime_env, &sizes)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 
     // TASK_ARGS covers this runtime's current per-run host argument storage and
     // nothing else. A full device publication needs more than this — banked
@@ -640,12 +607,8 @@ static void apply_orch_sched_env_flags(Runtime *runtime) {
     );
 }
 
-// per-(cid,config): reserve and acquire the static device pools. GM heap, shared memory
-// shared memory, and the prebuilt runtime arena all live in one backing
-// allocation; setup_static_arena reserves the three regions and commits in one
-// shot, at the sizes derive_arena_static_sizes already resolved. Idempotent
-// across runs — the pools are owned by DeviceRunner and freed in
-// DeviceRunner::finalize().
+// Acquire the worker's scratch regions on demand. DeviceRunner retains them
+// across runs and releases them at finalization.
 static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &sizes, StaticArenaPtrs *out) {
     int64_t t_setup_start = _now_ms();
     if (const int rc = api->setup_static_arena(sizes.total_heap, sizes.sm_size, sizes.runtime_image_size); rc != 0) {
@@ -681,10 +644,8 @@ static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &size
     return 0;
 }
 
-// per-(cid,config): build the prebuilt runtime-arena image on host. Pure host
-// work — touches no device memory, only `host_arena` (owned by the caller so
-// the image outlives this call until the upload) and the device *addresses* in
-// `ptrs` (stored, never dereferenced).
+// Build the image in host storage, embedding device addresses without
+// dereferencing them.
 //
 // We pre-compute every byte the AICPU's runtime arena would otherwise have to
 // write at boot: layout offsets, sub-structure init data, and pointers back to
@@ -692,10 +653,8 @@ static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &size
 // + sm_handle->init (SM reset) + a handful of device-only field fixups.
 //
 // The layout is stashed inside the image (rt->prebuilt_layout) so the AICPU can
-// recover every arena-internal offset after the rtMemcpy. Returns the layout
-// via `out_layout`; the runtime-arena device base travels separately on the
-// host Runtime (set on the cache-hit path), since the AICPU needs that pointer
-// *before* it can dereference the image.
+// recover every arena-internal offset. The runtime passes the device base
+// separately so the AICPU can locate the image.
 static bool build_runtime_image(
     const ArenaSizingConfig &sizing, const ArenaStaticSizes &sizes, const StaticArenaPtrs &ptrs,
     DeviceArena *host_arena, RuntimeArenaLayout *out_layout
@@ -794,45 +753,33 @@ static void store_prebuilt_runtime_image(
     );
 }
 
-// The image is arg-independent. The platform stages or initializes it for a run;
-// explicit prewarm publishes immediately. Cache callbacks are best-effort, so the current
-// bind receives fresh addresses and layout without requiring a cache round-trip.
+// Stage the image for this launch before caching it. Cache callbacks are
+// best-effort, so the bind uses the fresh addresses and layout directly.
 static int build_and_cache_prebuilt_arena(
-    const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs *out_ptrs = nullptr,
-    RuntimeArenaLayout *out_layout = nullptr, bool for_launch = false
+    const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs &ptrs, RuntimeArenaLayout &layout
 ) {
     ArenaStaticSizes sizes;
     if (!derive_arena_static_sizes(sizing, &sizes)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    StaticArenaPtrs ptrs;
     if (const int rc = ensure_static_arenas(api, sizes, &ptrs); rc != 0) {
         return rc;
     }
 
-    DeviceArena host_arena;  // libc malloc backend; owns the image until upload
-    RuntimeArenaLayout layout;
+    DeviceArena host_arena;
     if (!build_runtime_image(sizing, sizes, ptrs, &host_arena, &layout)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    const int rc_upload =
-        for_launch ? stage_runtime_image(api, ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size) :
-                     api->copy_to_device(ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size);
-    if (rc_upload != 0) {
-        LOG_ERROR("Prebuilt runtime arena publication failed (rc=%d)", rc_upload);
-        return for_launch ? rc_upload : PTO_RUNTIME_ERR_INTERNAL;
+    const int rc = stage_runtime_image(api, ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size);
+    if (rc != 0) {
+        LOG_ERROR("Prebuilt runtime arena publication failed (rc=%d)", rc);
+        return rc;
     }
 
     PrebuiltRuntimeArenaCacheProbe probe = make_prebuilt_runtime_arena_cache_probe(sizing);
     store_prebuilt_runtime_image(api, probe, ptrs, layout, host_arena);
-    if (out_ptrs != nullptr) {
-        *out_ptrs = ptrs;
-    }
-    if (out_layout != nullptr) {
-        *out_layout = layout;
-    }
     return 0;
 }
 
@@ -853,10 +800,8 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
  * design: register/run invokes this every call, while the prep
  * half runs only once per callable_id.
  *
- * Orchestrates the three lifecycles behind the bind: per-config arena sizing
- * (resolve_arena_sizing) + per-run args (copy_in_device_args) + the prebuilt
- * runtime-arena image (build_and_cache_prebuilt_arena on a cache miss, then
- * bind_cached_runtime_image wires the pointers onto the runtime).
+ * Bind each run's arguments and stage the worker's runtime image. A cache
+ * miss also acquires the scratch regions and builds their initial image.
  *
  * @param runtime    Pointer to pre-constructed Runtime
  * @param orch_args  Separated tensor/scalar arguments for this run
@@ -934,11 +879,10 @@ extern "C" int bind_callable_to_runtime_impl(
             return cache_rc;
         }
         if (cache_rc != 0) {
-            // Both cache paths snapshot their own image for launch. A later
-            // cache hit does not depend on this run ever being launched.
+            // The cache entry remains usable even if this launch is cancelled.
             StaticArenaPtrs ptrs;
             RuntimeArenaLayout layout;
-            if (const int rc = build_and_cache_prebuilt_arena(api, sizing, &ptrs, &layout, true); rc != 0) {
+            if (const int rc = build_and_cache_prebuilt_arena(api, sizing, ptrs, layout); rc != 0) {
                 return rc;
             }
             runtime->set_orch_args(device_args);
@@ -960,37 +904,10 @@ extern "C" int bind_callable_to_runtime_impl(
 }
 
 /**
- * Eagerly populate the prebuilt runtime-arena cache for a run config, so the
- * first bind_callable_to_runtime_impl with the same sizing hits the cache and
- * skips the (~800ms) build + upload. Config-only: no callable, no per-run args
- * — the arena image depends solely on the ring sizing. Requires the device to
- * be initialized (pooled-arena device_malloc + rtMemcpy need a live context).
- *
- * @return 0 on success, -1 on failure
- */
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-) {
-    if (api == nullptr) {
-        LOG_ERROR("HostApi pointer is null");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    ArenaSizingConfig sizing;
-    if (!resolve_arena_sizing(ring_task_window, ring_heap, ring_dep_pool, &sizing)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    STRACE("chip.prewarm.build");
-    return build_and_cache_prebuilt_arena(api, sizing);
-}
-
-/**
  * Publish the device write a run's bind prepared. Nothing to do for this runtime.
  *
- * Bind snapshots the complete arena image through stage_launch_metadata while
- * its local or cached host source is valid. The platform owns that snapshot and
- * publishes it on the ordered launch stream before the descriptor and entry.
+ * Bind calls stage_launch_metadata while the host image is valid. The
+ * platform reuses initialized storage or publishes the staged copy in order.
  */
 extern "C" int publish_run_image_impl(Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 

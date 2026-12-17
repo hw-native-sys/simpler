@@ -57,7 +57,7 @@ def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
         "refusal-budget-balanced",
         "refused-prepare-released",
         "refusal-keeps-live-callable",
-        "readmit-small-capture",
+        "readmit-capture",
         "workspace-reclaimed",
     ):
         assert f"stage={stage} rc=0" in stdout

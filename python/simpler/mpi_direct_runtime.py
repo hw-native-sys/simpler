@@ -30,6 +30,7 @@ from stat import S_ISDIR
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
+from ._runtime_env import unpack_runtime_env
 from .buffer_export import _ExternalExportsActive
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
@@ -1257,6 +1258,10 @@ def _close_executor_resources(worker, hook_state):
         raise error
 
 
+def _init_executor(worker, spec: MpiDirectExecutorSpec, deadline) -> None:
+    worker.init(runtime_env=unpack_runtime_env(spec.runtime_env), _startup_deadline=deadline)
+
+
 def _prepare_executor(worker, spec, record, deadline, state=None):
     from .remote_l3_protocol import CallableKind  # noqa: PLC0415
     from .remote_l3_session import (  # noqa: PLC0415
@@ -1289,7 +1294,7 @@ def _prepare_executor(worker, spec, record, deadline, state=None):
     )
     state[0] = hook
     _validate_node_hook_completion(hook)
-    worker.init(_startup_deadline=deadline)
+    _init_executor(worker, spec, deadline)
     return dispatch, inner, hook
 
 
@@ -1519,7 +1524,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             if data.get("bootstrap"):
                 startup_state = _prepare_executor(worker, spec, startup_record, deadline, hook_state)
             elif not external_controller:
-                worker.init(_startup_deadline=deadline)
+                _init_executor(worker, spec, deadline)
     except BaseException as exc:
         startup_error = exc
 
@@ -1553,14 +1558,11 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
         if external_controller and failure is not None:
             failure.start()
         if external_controller and not cpu_subworker:
-            from .chip_process import _unpack_config  # noqa: PLC0415
-
-            assert worker is not None
+            assert worker is not None and spec is not None
             try:
                 if failure is not None and failure.requested.is_set():
                     raise RuntimeError(_RUNTIME_FAILURE)
-                prewarm = _unpack_config(data.get("prewarm_config")) if spec is not None and spec.level == 2 else None
-                worker.init(prewarm_config=prewarm, _startup_deadline=deadline)
+                _init_executor(worker, spec, deadline)
             except BaseException as exc:
                 if failure is not None:
                     failure.request(exc)

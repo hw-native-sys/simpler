@@ -9,9 +9,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Paged attention with small ring buffer sizes — stress test for ring rotation/reclamation.
 
-Drives per-case ring sizing through ``config.runtime_env`` (ring_task_window /
-ring_heap / ring_dep_pool), which is per task rather than per process, plus
-INOUT tensors, bfloat16, and AIC+AIV mixed execution.
+The harness uses the case's ``config.runtime_env`` to initialize this worker
+with small rings. The test covers INOUT tensors, bfloat16, and mixed AIC+AIV
+execution.
 """
 
 import torch

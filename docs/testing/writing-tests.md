@@ -93,6 +93,9 @@ Key fields:
 - The framework owns the `config` namespace. Its keys are
   `runtime_env`, `device_count`, and `num_sub_workers`;
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
+  Pytest and the standalone runner group cases by the capacity their runtime
+  consumes. The harness passes it to `Worker.init(runtime_env=...)`. TMR uses
+  all four rings and accepts a scalar broadcast or four values per field.
   On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
   `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
   capacity, use the required byte count in the bind diagnostic to size the

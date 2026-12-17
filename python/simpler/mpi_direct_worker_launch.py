@@ -21,10 +21,11 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
-from .chip_process import _pack_config
+from ._runtime_env import RuntimeEnvFields
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import _gate_recv, _gate_send
 from .mpi_direct_runtime import (
@@ -238,9 +239,14 @@ class _WorkerMpiLaunch:
         config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
         return deployment
 
-    def set_prewarm_config(self, config) -> None:
-        if config is not None:
-            self._deployment["prewarm_config"] = _pack_config(config)
+    def set_runtime_env(self, runtime_env) -> MpiDirectTopology:
+        capacities = RuntimeEnvFields.from_env(runtime_env) if runtime_env is not None else None
+        executors = tuple(
+            replace(spec, runtime_env=capacities) if spec.device_ids else spec for spec in self.topology.executors
+        )
+        self.topology = replace(self.topology, executors=executors)
+        self._deployment["executor_ranks"] = [spec.to_dict() for spec in executors]
+        return self.topology
 
     def check_startup_capabilities(self) -> None:
         with _mpi_lock:

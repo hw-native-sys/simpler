@@ -586,9 +586,16 @@ public:
      */
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
 
+    // Publish capacities only after successful initialization.
+    void complete_program_init(const RuntimeEnv &env) {
+        runtime_env_ = env;
+        program_initialized_ = true;
+    }
+    const RuntimeEnv &runtime_env() const { return runtime_env_; }
+
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
-    void set_program_initialized(bool initialized) { program_initialized_ = initialized; }
+    void clear_program_initialized() { program_initialized_ = false; }
 
     uint64_t last_device_wall_ns() const { return device_wall_ns_; }
     // Per-phase AICPU wall (ns) from the most recent run; RunWall aliases
@@ -976,6 +983,7 @@ protected:
     // This context's execution identity. Write-once: the first init entry to
     // run latches it, and it never changes afterwards.
     ExecutionModeLatch execution_mode_latch_;
+    RuntimeEnv runtime_env_{};
     bool program_initialized_{false};
 
     // Executor binaries — populated once via set_executors() during simpler_init,

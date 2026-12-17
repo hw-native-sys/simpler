@@ -754,14 +754,6 @@ int WseHostRunner::bind_callable_to_runtime(
     );
 }
 
-// WSE HBG sizes its arenas during bind; eager prewarm has no work.
-extern "C" __attribute__((weak)) int prewarm_config_impl(
-    const HostApi * /*api*/, const uint64_t * /*ring_task_window*/, const uint64_t * /*ring_heap*/,
-    const uint64_t * /*ring_dep_pool*/
-) {
-    return 0;
-}
-
 void WseHostRunner::apply_call_config(const CallConfig &config) {
     set_pmu_enabled(config.enable_pmu > 0);
     set_output_prefix(config.output_prefix);

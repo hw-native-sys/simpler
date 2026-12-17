@@ -1796,7 +1796,7 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     bins: RuntimeBinaries,
     *,
     log_level: int | None = None,
-    prewarm_config: CallConfig | None = None,
+    runtime_env: RuntimeEnv | None = None,
     enable_sdma: bool = False,
     collect_across_runs: bool = False,
     workspace_budget_bytes: int = 0,
@@ -1828,7 +1828,7 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
         str(bins.aicore_path),
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
-        prewarm_config,
+        runtime_env,
         bool(enable_sdma),
         "" if sim_context_path is None else str(sim_context_path),
         "" if sdma_warmup_path is None else str(sdma_warmup_path),
@@ -1883,7 +1883,7 @@ class ChipWorker:
         # must not depend on.
         bins: Any,
         log_level: int | None = None,
-        prewarm_config: CallConfig | None = None,
+        runtime_env: RuntimeEnv | None = None,
         enable_sdma: bool = False,
         collect_across_runs: bool | None = None,
         dfx_session: bool | None = None,
@@ -1916,6 +1916,8 @@ class ChipWorker:
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
                 40=ERROR, 60=NUL). Defaults to a snapshot of the simpler
                 logger via `_log.get_current_config()`.
+            runtime_env: Runtime capacities copied at initialization. The worker
+                provisions storage as needed within the declared capacities.
             workspace_budget_bytes: Finite byte budget for this context's
                 workspace regions — the per-slot retained temporary buffer and
                 the three pooled arena regions. 0 (the default) enforces no
@@ -1993,6 +1995,10 @@ class ChipWorker:
         """
         if not isinstance(disable_pgo, bool):
             raise TypeError("disable_pgo must be a bool")
+        if runtime_env is not None:
+            snapshot = RuntimeEnv(runtime_env)
+            snapshot.validate()
+            runtime_env = snapshot
         with self._lifecycle_lock:
             if self._init_in_progress:
                 raise RuntimeError("ChipWorker.init() is already in progress")
@@ -2007,7 +2013,7 @@ class ChipWorker:
                 device_id,
                 bins,
                 log_level=log_level,
-                prewarm_config=prewarm_config,
+                runtime_env=runtime_env,
                 enable_sdma=enable_sdma,
                 collect_across_runs=_resolve_collect_across_runs(collect_across_runs, dfx_session),
                 workspace_budget_bytes=workspace_budget_bytes,

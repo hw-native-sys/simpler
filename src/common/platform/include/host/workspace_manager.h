@@ -74,8 +74,8 @@ private:
  *     outside the ledger must detach before its idle backing can fund another
  *     region's growth.
  *   - a **run reference** keeps one consumer's facts alive through slot reuse.
- *     Only these references decide whether a close must wait. Prewarm passes
- *     an empty handle because its backing belongs to the context.
+ *     Only these references decide whether a close must wait. An empty handle
+ *     designates the context's own backing.
  *
  * An **obsolete generation** — a block its region has since republished
  * elsewhere, or given up without republishing at all, with no run reference
@@ -307,7 +307,7 @@ public:
      * budget, or whose device allocation fails, leaves every published address,
      * capacity and reference exactly as it found them and returns nullptr.
      *
-     * A null run reserves the context's own backing during prewarm.
+     * A null run reserves the context's own backing.
      */
     void *
     acquire(const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false) {
@@ -347,7 +347,7 @@ public:
      * contents as free to overwrite. Reuse has to register ownership for the
      * same reason a fresh allocation does.
      *
-     * Prewarm validates the backing but attaches no consumer.
+     * A null run validates the backing without attaching a consumer.
      */
     bool reference(void *base, const Run &run) {
         std::scoped_lock lk(mu_);
@@ -564,8 +564,7 @@ public:
      * returns, an unconfirmed release already failed, and one whose host
      * mapping could not be dropped can never be handed to another allocation.
      * Also excluded is a block no *run* has ever referenced — that is the
-     * context's own backing, which a runtime may have committed and uploaded
-     * into at prewarm and which no retirement will ever free.
+     * context's own backing, which no retirement will ever free.
      */
     bool idle_backing(void *base) const {
         std::scoped_lock lk(mu_);
@@ -1225,11 +1224,8 @@ private:
      * differ only in whether a region still publishes it.
      *
      * A block no run has ever referenced is excluded, because it is the
-     * context's own backing rather than a run-resource set's. A runtime that
-     * commits its pooled arena at prewarm holds exactly that — unreferenced
-     * from the moment it was published, and its device image uploaded into it
-     * — so idleness alone cannot tell a warm set apart from storage the
-     * context is using.
+     * context's own backing. An empty reference list alone cannot establish
+     * that storage the context is using is available for reuse.
      */
     static bool idle_backing_locked(const Block &b) {
         if (!b.current || b.released || b.swept || !b.run_referenced) return false;

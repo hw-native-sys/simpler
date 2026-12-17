@@ -46,7 +46,6 @@ from simpler.worker import (
     _OFF_ENTRY_RUN_ID,
     _OFF_ENTRY_STATE,
     _TASK_LAUNCHED,
-    _VALIDATED_ONLY,
     _mailbox_load_i32,
     _mailbox_load_u64,
 )
@@ -151,9 +150,7 @@ def _subtask_fence(entered, release):
 _wait_for_release = _subtask_fence(_SUB_ENTERED, _SUB_RELEASE)
 
 
-def _wait_for_backend_prepared_successor(
-    worker, predecessor, successor, timeout=10.0, worker_indices=(0,), *, disposition=_NATIVE_PREPARED
-):
+def _wait_for_backend_prepared_successor(worker, predecessor, successor, timeout=10.0, worker_indices=(0,)):
     entries = []
     for rank in worker_indices:
         mapping = worker._chip_shms[rank].buf  # noqa: SLF001 -- identified mailbox evidence
@@ -180,13 +177,13 @@ def _wait_for_backend_prepared_successor(
             continue
         if all(
             any(row is not None and row[0] == predecessor and row[1] == _TASK_LAUNCHED for row in rows)
-            and (successor, _FRAME_STAGED, disposition, 0) in rows
+            and (successor, _FRAME_STAGED, _NATIVE_PREPARED, 0) in rows
             for rows in snapshots
         ):
             return
         time.sleep(0.001)
     raise AssertionError(
-        f"run {successor} never published disposition {disposition} behind active run {predecessor}; "
+        f"run {successor} never published native preparation behind active run {predecessor}; "
         f"last rank snapshots (run, state, disposition, accepted): {snapshots}"
     )
 
@@ -517,87 +514,20 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestWorkerAsyncWholeRunFifoTmr(TestWorkerAsyncWholeRunFifo):
-    """TMR uses the common FIFO with shared-arena compatibility fallback."""
+    """TMR prepares successors with the same worker-wide heap sizing."""
 
     # Device orchestration names TMR's Tensor; the AIV gate is shared.
     CALLABLE = _rebase_callable(TestWorkerAsyncWholeRunFifo.CALLABLE, _TMR_KERNELS)
     CALLABLE["callables"][0]["orchestration"]["signature"] = [D.IN, D.IN, D.OUT]
     CALLABLE["callables"][0]["incores"][0]["source"] = "kernels/aiv/gated_add.cpp"
 
-    def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
-        super()._run_and_validate_l3(worker, compiled_callables, sub_handles, case, **kwargs)
-        self.test_incompatible_runtime_env_falls_back_to_depth_one(worker._config["platform"], worker)
-
-    def test_incompatible_runtime_env_falls_back_to_depth_one(self, st_platform, st_worker):
-        if st_platform != "a2a3":
-            pytest.skip("TMR prepared-state validation requires an a2a3 onboard worker")
-
-        _SUB_ENTERED.clear()
-        _SUB_RELEASE.clear()
-        buffers = []
-        tensors = []
-        first = None
-        second = None
-        gate = None
-        try:
-            gate = DeviceGate(st_worker)
-            for value in (2.0, 3.0, 0.0, 5.0, 7.0, 0.0):
-                buffer, tensor = self._tensor_from_host_buffer(st_worker, value)
-                buffers.append(buffer)
-                tensors.append(tensor)
-            first_a, first_b, first_out, second_a, second_b, second_out = tensors
-            first_bufs, second_bufs = buffers[:3], buffers[3:]
-            vector_handle = type(self)._st_chip_handles["vector"]
-            vector_signature = type(self)._st_chip_handles["vector_sig"]
-            sub_handle = type(self)._st_sub_handles["wait_for_release"]
-
-            def submit_vector(orch, arg_buffers, config, *, gate_address=0, hold_open=False):
-                chip_args = _chip_args(arg_buffers, vector_signature, gate_address)
-                orch.submit_next_level(vector_handle, chip_args, config, worker=0)
-                if hold_open:
-                    orch.submit_sub(sub_handle)
-
-            default_config = self._build_config(self.CASES[0]["config"])
-            incompatible_config = self._build_config(
-                {
-                    **self.CASES[0]["config"],
-                    "runtime_env": {"ring_heap": [128 * 1024 * 1024] * 4},
-                }
-            )
-            first = st_worker.submit(
-                lambda orch, _args, _cfg: submit_vector(
-                    orch, first_bufs, default_config, gate_address=gate.address, hold_open=True
-                )
-            )
-            gate.wait_entered()
-            assert _SUB_ENTERED.wait(10.0)
-
-            second = st_worker.submit(lambda orch, _args, _cfg: submit_vector(orch, second_bufs, incompatible_config))
-            _wait_for_backend_prepared_successor(st_worker, first._run_id, second._run_id, disposition=_VALIDATED_ONLY)
-
-            gate.release()
-            _SUB_RELEASE.set()
-            first.wait(30.0)
-            second.wait(30.0)
-            assert torch.allclose(first_out, first_a + first_b + _CHAIN_LENGTH)
-            assert torch.allclose(second_out, second_a + second_b + _CHAIN_LENGTH)
-        finally:
-            if gate is not None:
-                with suppress(Exception):
-                    gate.release()
-            _SUB_RELEASE.set()
-            for handle in (first, second):
-                if handle is not None:
-                    with suppress(Exception):
-                        handle.wait(30.0)
-            tensors.clear()
-            tensor = None
-            first_a = first_b = first_out = second_a = second_b = second_out = None
-            if all(handle is None or handle.done for handle in (first, second)):
-                for buffer in buffers:
-                    buffer.close()
-                if gate is not None:
-                    gate.close()
+    CASES = [
+        {
+            **case,
+            "config": {**case["config"], "runtime_env": {"ring_heap": 128 * 1024 * 1024}},
+        }
+        for case in TestWorkerAsyncWholeRunFifo.CASES
+    ]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")

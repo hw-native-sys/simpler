@@ -7,19 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: PLC0415
-"""A managed chip child publishes its arenas at init and gives them back at close.
+"""A managed chip child accepts runtime capacities and closes without a run.
 
-The one thing only a device can establish about this route: that a forked chip
-child whose four regions have an owner completes the managed teardown its
-parent has no view into. ``tensormap_and_ringbuffer`` is the runtime that sizes
-its three arenas from ring config alone, so a ``prewarm_config`` commits them
-during ``init`` — at the context epoch, holding no run reference. Close must
-then return them through ``release_unreferenced`` and the terminal sweep, and a
-failure there is a non-zero child exit the parent's reap reports.
-
-The Python surface this leaves out — that no route names the retired keyword
-and that its spelling survives — is in ``test_default_workspace_management.py``.
-Neither file reaches the init entry's own refusals.
+The worker only provisions storage on demand. This case exercises teardown
+of a chip that received non-default settings but never admitted a run.
 """
 
 from __future__ import annotations
@@ -33,9 +24,9 @@ import pytest
 _RUNTIME = "tensormap_and_ringbuffer"
 
 
-def _prewarmed_l3_entry(platform: str, runtime: str, device_id: int, result_queue) -> None:
+def _configured_l3_entry(platform: str, runtime: str, device_id: int, result_queue) -> None:
     """Keep ACL init/reset out of pytest's process, as the other onboard cases do."""
-    from simpler.task_interface import CallConfig
+    from simpler.task_interface import RuntimeEnv
     from simpler.worker import Worker
 
     result: dict[str, object] = {}
@@ -49,9 +40,7 @@ def _prewarmed_l3_entry(platform: str, runtime: str, device_id: int, result_queu
             platform=platform,
             runtime=runtime,
         )
-        config = CallConfig()
-        config.runtime_env.ring_task_window = 64
-        worker.init(prewarm_config=config)
+        worker.init(runtime_env=RuntimeEnv(ring_task_window=64))
         result["ready"] = True
     except BaseException:  # noqa: BLE001 -- marshal child failures back to pytest
         result["error"] = traceback.format_exc()
@@ -69,7 +58,7 @@ def _prewarmed_l3_entry(platform: str, runtime: str, device_id: int, result_queu
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-def test_onboard_a_managed_chip_child_closes_after_prewarming_its_arenas(st_platform, st_device_ids):
+def test_onboard_managed_chip_child_closes_with_configured_capacities(st_platform, st_device_ids):
     device_id = int(st_device_ids[0])
     from simpler_setup.runtime_builder import RuntimeBuilder
 
@@ -80,7 +69,7 @@ def test_onboard_a_managed_chip_child_closes_after_prewarming_its_arenas(st_plat
 
     ctx = mp.get_context("fork")
     result_queue = ctx.Queue()
-    process = ctx.Process(target=_prewarmed_l3_entry, args=(st_platform, _RUNTIME, device_id, result_queue))
+    process = ctx.Process(target=_configured_l3_entry, args=(st_platform, _RUNTIME, device_id, result_queue))
     process.start()
     process.join(timeout=300)
     if process.is_alive():

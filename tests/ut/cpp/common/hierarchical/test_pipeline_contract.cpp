@@ -24,7 +24,7 @@ namespace {
 // The binding forwards parameters positionally. Optional initialization
 // parameters belong at the end to preserve the order these callers use.
 using ExpectedChipWorkerInit = void (ChipWorker::*)(
-    const std::string &, const std::string &, const std::string &, const std::string &, int, const CallConfig *, bool,
+    const std::string &, const std::string &, const std::string &, const std::string &, int, const RuntimeEnv *, bool,
     const std::string &, const std::string &, bool, uint64_t, bool, uint32_t, std::optional<uint64_t>, bool
 );
 static_assert(

@@ -22,6 +22,7 @@ import pytest
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
     NativeRunDescriptor,
+    RuntimeEnv,
     _binaries,
     _CallerContexts,
     _load,
@@ -123,6 +124,7 @@ def _run(arch, runtime, device, faults_path=None):
         for ptr in host_buffers:
             assert lib.aclrtMallocHost(ctypes.byref(ptr), nbytes) == 0
         aicpu, aicore, dispatcher = _binaries(arch, runtime)
+        env = RuntimeEnv()
         config = CallConfig()
         assert (
             lib.simpler_kernel_mode_init(
@@ -134,7 +136,7 @@ def _run(arch, runtime, device, faults_path=None):
                 len(aicore),
                 dispatcher,
                 len(dispatcher),
-                ctypes.byref(config),
+                ctypes.byref(env),
                 1,
             )
             == 0

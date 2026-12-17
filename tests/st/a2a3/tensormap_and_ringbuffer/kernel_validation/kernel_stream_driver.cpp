@@ -57,10 +57,11 @@ int main(int argc, char **argv) {
     require(ctx != nullptr, "context");
     CallConfig config{};
     config.enable_chip_swimlane = 0;
+    const RuntimeEnv capacity{};
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 1
+            &capacity, 1
         ),
         "kernel-init"
     );

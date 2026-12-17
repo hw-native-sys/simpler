@@ -58,7 +58,6 @@ class _FakeTaskArgs:
 
 class _FakeCallConfig:
     def __init__(self):
-        self.runtime_env = SimpleNamespace(ring_task_window=-1, ring_heap=-1, ring_dep_pool=-1)
         self.enable_chip_swimlane = 0
         self.enable_core_swimlane = False
         self.enable_dump_args = 0
@@ -85,7 +84,8 @@ class _FakeWorker:
         self.events.append("register")
         return ("handle", chip)
 
-    def init(self) -> None:
+    def init(self, *, runtime_env) -> None:
+        self.capacity = runtime_env
         self.events.append("init")
 
     def device_memory(self):
@@ -198,7 +198,7 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(monkeypatch, p
         for direction in signature
     ]
     expected_dep_pool = 65536 if (platform, runtime) == ("a5", "tensormap_and_ringbuffer") else 0
-    assert worker.runs[0][2].runtime_env.ring_dep_pool == expected_dep_pool
+    assert list(worker.capacity.ring_dep_pool) == [expected_dep_pool] * 4
     assert worker.copy_from_count == 0
     assert worker.events.index("autoload") > max(i for i, event in enumerate(worker.events) if event == "copy_to")
     assert worker.events.index("autoload") < worker.events.index("run")

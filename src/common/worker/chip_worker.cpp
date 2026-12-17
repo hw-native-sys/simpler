@@ -285,7 +285,7 @@ ChipWorker::~ChipWorker() {
 
 void ChipWorker::init(
     const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
-    const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
+    const std::string &dispatcher_path, int device_id, const RuntimeEnv *runtime_env, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t slot_directory_size,
     std::optional<uint64_t> borrowed_context_generation, bool disable_pgo
@@ -326,10 +326,7 @@ void ChipWorker::init(
 
     GetPipelineContractFn get_pipeline_contract_fn = nullptr;
     decltype(&simpler_enable_automatic_admission_ctx) enable_admission = nullptr;
-    KernelSupportedFn kernel_supported_fn = nullptr;
-    KernelInitFn kernel_init_fn = nullptr;
-    KernelPrepareCallableFn kernel_prepare_callable_fn = nullptr;
-    KernelLaunchFn kernel_launch_fn = nullptr;
+    decltype(&simpler_kernel_mode_init) kernel_init_fn = nullptr;
     decltype(&simpler_get_init_error_ctx) get_init_error = nullptr;
     decltype(&create_device_context) create_context = nullptr;
     decltype(&create_device_context_for_group) create_group_context = nullptr;
@@ -532,10 +529,12 @@ void ChipWorker::init(
         comm_notify_cleanup_failed_fn_ = module->optional<CommNotifyCleanupFailedFn>("comm_notify_cleanup_failed");
         comm_destroy_fn_ = module->required<CommDestroyFn>("comm_destroy");
         comm_defer_destroy_vote_fn_ = module->optional<CommDestroyFn>("comm_defer_destroy_vote");
-        kernel_supported_fn = module->required<KernelSupportedFn>("simpler_kernel_mode_supported");
-        kernel_init_fn = module->required<KernelInitFn>("simpler_kernel_mode_init");
-        kernel_prepare_callable_fn = module->required<KernelPrepareCallableFn>("simpler_kernel_mode_prepare_callable");
-        kernel_launch_fn = module->required<KernelLaunchFn>("simpler_kernel_mode_launch");
+        // Validate the complete Kernel API before creating a context. After init,
+        // both modes use the common callable registration and launch paths.
+        kernel_init_fn = module->required<decltype(kernel_init_fn)>("simpler_kernel_mode_init");
+        module->required<decltype(&simpler_kernel_mode_supported)>("simpler_kernel_mode_supported");
+        module->required<decltype(&simpler_kernel_mode_prepare_callable)>("simpler_kernel_mode_prepare_callable");
+        module->required<decltype(&simpler_kernel_mode_launch)>("simpler_kernel_mode_launch");
     } catch (...) {
         throw;
     }
@@ -672,9 +671,6 @@ void ChipWorker::init(
             warmup_bytes = read_binary_file(sdma_warmup_path);
         }
         const uint8_t *warmup_ptr = warmup_bytes.empty() ? nullptr : warmup_bytes.data();
-        // `prewarm_config` (fork-constant, COW-delivered) rides simpler_init: the
-        // platform builds + caches the prebuilt runtime-arena for its ring sizing
-        // right after the device comes up. Null => no prewarm.
         // Latched before the first run so the collector's lazy initialize()
         // sees it; a module without the symbol reports the refusal rather than
         // silently running without retaining anything.
@@ -720,12 +716,12 @@ void ChipWorker::init(
             throw std::runtime_error("ChipWorker::init: a workspace budget is not supported on a simulated backend");
         }
         if (borrowed_context_generation.has_value()) {
-            const CallConfig default_config{};
+            const RuntimeEnv defaults{};
             borrowed_init_attempted = true;
             init_rc = kernel_init_fn(
                 device_ctx_, device_id, aicpu_bytes.data(), aicpu_bytes.size(), aicore_bytes.data(),
                 aicore_bytes.size(), dispatcher_ptr, dispatcher_bytes.size(),
-                prewarm_config != nullptr ? prewarm_config : &default_config, *borrowed_context_generation
+                runtime_env != nullptr ? runtime_env : &defaults, *borrowed_context_generation
             );
             // UNSUPPORTED establishes no resource owner and owes no close.
             if (init_rc == PTO_RUNTIME_ERR_UNSUPPORTED) borrowed_init_attempted = false;
@@ -733,7 +729,7 @@ void ChipWorker::init(
             program_init_attempted = !simulated;
             init_rc = simpler_init_fn_(
                 device_ctx_, device_id, aicpu_bytes.data(), aicpu_bytes.size(), aicore_bytes.data(),
-                aicore_bytes.size(), dispatcher_ptr, dispatcher_bytes.size(), prewarm_config, enable_sdma ? 1 : 0,
+                aicore_bytes.size(), dispatcher_ptr, dispatcher_bytes.size(), runtime_env, enable_sdma ? 1 : 0,
                 warmup_ptr, warmup_bytes.size()
             );
         }
@@ -787,10 +783,6 @@ void ChipWorker::init(
 
     runtime_module_ = module;
     quiesce_host_uses_fn_ = module->optional<decltype(quiesce_host_uses_fn_)>("quiesce_host_uses_ctx");
-    kernel_supported_fn_ = kernel_supported_fn;
-    kernel_init_fn_ = kernel_init_fn;
-    kernel_prepare_callable_fn_ = kernel_prepare_callable_fn;
-    kernel_launch_fn_ = kernel_launch_fn;
     device_id_ = device_id;
     // Published only once the runtime is up: the rollback paths above leave the
     // default K=1 contract in place, so a failed init never reports the counts
@@ -1125,10 +1117,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     set_retained_epoch_limit_fn_ = nullptr;
     retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
     flush_diagnostics_fn_ = nullptr;
-    kernel_supported_fn_ = nullptr;
-    kernel_init_fn_ = nullptr;
-    kernel_prepare_callable_fn_ = nullptr;
-    kernel_launch_fn_ = nullptr;
     callable_artifacts_.clear();
     runtime_bufs_.clear();
     runtime_storage_size_ = 0;

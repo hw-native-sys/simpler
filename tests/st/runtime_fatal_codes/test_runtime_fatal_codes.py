@@ -12,7 +12,7 @@
 Closes the gap from issue #1180's comment — most ``orch_error_code`` /
 ``sched_error_code`` values had no end-to-end host coverage. Each case drives one
 device error to its latch (orchestrator deadlocks via a tiny
-``CallConfig.runtime_env``; the scheduler stall via a lowered scheduler timeout;
+``Worker.init(runtime_env=...)``; the scheduler stall via a lowered scheduler timeout;
 the async codes via a small AIV kernel that abuses the per-task completion slab).
 
 Two host behaviours are exercised, because they genuinely differ:
@@ -36,6 +36,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     CoreCallable,
+    RuntimeEnv,
     _host_log_dropped_records,
 )
 from simpler.worker import Worker
@@ -54,7 +55,7 @@ ORCH_DIR = os.path.join(KERNELS, "orchestration")
 
 # case -> dict(orch, code, runtime_env, kernel, marker, explain)
 #   code       : runtime status the host reports in sim (orch_error_code or sched_error_code)
-#   runtime_env: CallConfig.runtime_env overrides that pin the offending resource small
+#   runtime_env: Worker.init(runtime_env=...) overrides that pin the offending resource small
 #   kernel     : AIV kernel (rel to kernels/) for the async cases, else None
 #   marker     : substring of the copy_back_run_outputs_impl host-log line proving the
 #                device error class reached the host (the assertion that holds on
@@ -294,11 +295,8 @@ def _make_worker(platform: str, device_id: int, case_name: str, monkeypatch):
     chip_callable = _build_chip_callable(platform, case)
     worker = Worker(level=2, platform=platform, runtime=RUNTIME, device_id=device_id)
     handle = worker.register(chip_callable)
-    worker.init()
-    config = CallConfig()
-    for key, value in case["runtime_env"].items():
-        setattr(config.runtime_env, key, value)
-    return worker, handle, config
+    worker.init(runtime_env=RuntimeEnv(**case["runtime_env"]))
+    return worker, handle, CallConfig()
 
 
 @pytest.mark.platforms(["a5sim", "a2a3sim"])

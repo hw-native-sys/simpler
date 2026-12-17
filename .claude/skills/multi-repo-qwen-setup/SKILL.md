@@ -164,12 +164,10 @@ log to tell them apart**:
    Fix: raise the ring. batch-1 needs just over 256 MB; batch-16 needs
    `ring_heap=4294967296`, `ring_task_window=131072`, `ring_dep_pool=131072`
    (heap, task-window, and dep-pool all scale with batch; the default
-   `task_window=16384` also overflows at batch-16). These are per-task values on
-   `CallConfig.runtime_env` — the runner has to pass them with the prefill call.
-   The `PTO2_RING_*` environment variables that used to carry them are no longer
-   read by simpler, and a stale export is silently ignored (simpler warns), so a
-   runner still exporting them runs on the 256 MB default and deadlocks exactly
-   as described above.
+   `task_window=16384` also overflows at batch-16). Pass these values in a
+   `RuntimeEnv` to `Worker.init(runtime_env=env)` before running prefill.
+   Simpler ignores `PTO2_RING_*` environment variables. Exporting those
+   variables alone leaves the heap at its 256 MB default.
 2. **Op-execute timeout** (slow/contended prefill): device log prints
    `HandleTaskTimeout ... timeOut:<N>` and kills `aicpu-sd`. The compiled
    defaults (`PLATFORM_OP_EXECUTE_TIMEOUT_US`=45 s,

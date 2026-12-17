@@ -59,10 +59,10 @@ cfg.output_prefix = "outputs/my_run"    # required once any diagnostic is on
 worker.run(handle, args, cfg)
 ```
 
-In a `@scene_test`, use `CASES[*]["config"]["runtime_env"]` for per-case sizing.
-TRB uses `ring_task_window`, `ring_heap`,
-and `ring_dep_pool`; HBG reads `ring_task_window[0]` for graph task capacity
-and sizes its graph heap after orchestration.
+In a `@scene_test`, set `CASES[*]["config"]["runtime_env"]` to select worker
+capacity. The harness groups cases by capacity before initialization. TRB uses
+`ring_task_window`, `ring_heap` and `ring_dep_pool`. HBG reads `ring_task_window[0]`
+for graph task capacity and, on A2/A3 and A5, `ring_heap[0]` for heap capacity.
 
 ## Reading the results
 

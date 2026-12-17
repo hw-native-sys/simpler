@@ -22,6 +22,7 @@
 #include <memory>
 #include <vector>
 #include "device_runner_base.h"
+#include "host/kernel_pipeline_contract.h"
 #include "native_run_context.h"
 #include "runtime_c_api.h"
 #include "pipeline_contract.h"
@@ -45,6 +46,16 @@ inline uint64_t test_heap_capacity() {
     const auto *heap = find_pipeline_resource(*get_pipeline_contract(), PTO_PIPELINE_GM_HEAP);
     return heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH ? 4096 : 1024;
 }
+inline RuntimeEnv test_runtime_env() {
+    RuntimeEnv env{};
+    const bool tmr = find_pipeline_resource(*get_pipeline_contract(), PTO_PIPELINE_GM_SM) != nullptr;
+    for (int ring = 0; ring < (tmr ? RUNTIME_ENV_RING_COUNT : 1); ++ring) {
+        env.ring_task_window[ring] = 4;
+        env.ring_heap[ring] = test_heap_capacity();
+        if (tmr) env.ring_dep_pool[ring] = 4;
+    }
+    return env;
+}
 inline int callbacks = 0;
 inline bool refuse_after_callback = false;
 inline std::function<void()> callback_hook;
@@ -55,6 +66,7 @@ enum class AdmissionMode { Automatic, FixedGrant };
 class Runner : public DeviceRunnerBase {
 public:
     explicit Runner(bool managed_workspace = true, AdmissionMode mode = AdmissionMode::Automatic) {
+        runtime_env_ = test_runtime_env();
         device_id_ = 0;
         timeout_configuration_rc_ = 0;
         max_block_dim_ = block_dim_ = 1;
@@ -68,6 +80,14 @@ public:
         callable.host_orch_func_ptr = primary_entry_points();
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
+    }
+    int latch_test_kernel() {
+        PipelineContract contract{};
+        int rc = build_kernel_pipeline_contract_impl(&runtime_env(), &contract);
+        if (rc != 0) return rc;
+        rc = execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
+        if (rc == 0) initialize_kernel_capacity(runtime_env(), contract);
+        return rc;
     }
     void set_max_block_dim(int limit) { max_block_dim_ = limit; }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
@@ -266,11 +286,6 @@ struct Attempt {
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;
         descriptor.arena_bank = arena_bank(slot);
-        for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-            config.runtime_env.ring_task_window[i] = 4;
-            config.runtime_env.ring_heap[i] = test_heap_capacity();
-            config.runtime_env.ring_dep_pool[i] = 4;
-        }
         ChipTensor tensor;
         uint32_t shape[] = {static_cast<uint32_t>(bytes.size())};
         tensor.init_external(bytes.data(), bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);

@@ -72,11 +72,9 @@
 #include "../platform/include/common/calendar_phase_exchange.h"
 #include "../platform/include/common/calendar_start_gate.h"
 
-// simpler_run takes a pointer to the C++ CallConfig POD (task_interface/
-// call_config.h). Forward-declared so this C-linkage header needn't pull the
-// full C++ definition; both the ChipWorker consumer and the platform producers
-// include call_config.h in their .cpp before calling / defining simpler_run.
+// Worker capacities and per-run options are defined in task_interface/call_config.h.
 #ifdef __cplusplus
+struct RuntimeEnv;
 struct CallConfig;
 #endif
 
@@ -899,21 +897,18 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *      whose device launch or sync fails does fail init, because that card is
  *      then poisoned.
  *
- *   5. When `prewarm_config` is non-null, build + upload + cache the prebuilt
- *      runtime-arena for its `runtime_env` ring sizing (tensormap_and_ringbuffer;
- *      a no-op for runtimes without a prebuilt arena). The device is up by this
- *      point, so the first simpler_run with matching sizing skips the (~800ms)
- *      cold build. The sizing is fork-constant, so it rides init rather than a
- *      separate call. Only `prewarm_config->runtime_env` is read.
+ *   5. Retain a copy of `runtime_env` for the lifetime of the context.
+ *      Null selects defaults. Sizing is validated before device attachment.
+ *      Preparation acquires backing through normal resource admission.
  *
- * Returns 0 on success, negative on attach, provisioning, or prewarm-build
- * failure, and PTO_RUNTIME_ERR_INVALID_STATE when the context is already
- * latched to kernel mode.
+ * Returns 0 on success, PTO_RUNTIME_ERR_INVALID_ARGUMENT for invalid
+ * capacities, PTO_RUNTIME_ERR_INVALID_STATE for a live or kernel context,
+ * and a negative status on attach or provisioning failure.
  */
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 );
 
 /**
@@ -1039,12 +1034,8 @@ int simpler_register_callable_v2(
  * Per-stage run timing is not returned — the platform emits it as `[STRACE]`
  * log markers (see docs/dfx/host-trace.md).
  *
- * `config` carries diagnostics, output_prefix, calendar PGO mode and
- * per-task ring sizing overrides
- * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a
- * per-scope-depth-ring array of RUNTIME_ENV_RING_COUNT entries; 0 = unset,
- * precedence per ring: per-ring entry > compile-time
- * default). See call_config.h for the rings used by each runtime.
+ * `config` carries diagnostics, output_prefix and calendar PGO mode.
+ * Ring capacities come from context initialization.
  * Prepare copies the POD into the native-run context before returning.
  *
  * `descriptor` carries this run's immutable resource selection, trace identity,
@@ -1564,9 +1555,8 @@ int simpler_kernel_mode_supported(DeviceContextHandle ctx);
  * only context-owned persistent handles used by preparation and launch.
  * Bring-up and preparation can wait on the private initialization stream.
  * Neither waits on a caller stream or the device. Normal launch remains
- * asynchronous. `config` is read here for the
- * runtime's admission check only. Each simpler_prepare_run() copies its own
- * config and resolves that invocation's shape, binding and diagnostics.
+ * asynchronous. The required `runtime_env` is copied at initialization.
+ * Each simpler_prepare_run() copies its own diagnostic and calendar options.
  * `context_generation` is a nonzero host-process-unique identity minted by the
  * caller for sequential contexts; generation zero is invalid.
  * The native RTS context current at init is borrowed as well as the device.
@@ -1577,25 +1567,20 @@ int simpler_kernel_mode_supported(DeviceContextHandle ctx);
  * alive through successful close; handle comparison cannot detect a destroyed
  * context whose address has been recycled.
  *
- * Structural argument errors and invalid TMR sizing configurations return
+ * Structural argument errors and invalid worker capacities return
  * PTO_RUNTIME_ERR_INVALID_ARGUMENT. Invalid generated resource contracts or
  * C++ exceptions during admission return PTO_RUNTIME_ERR_INTERNAL.
  * Simulated variants return PTO_RUNTIME_ERR_UNSUPPORTED and establish nothing.
- * Both onboard runtimes admit initialization; HBG determines per-run image
- * sizes at bind time rather than claiming a config-only size here.
+ * Both onboard runtimes retain the validated capacities and resource
+ * contract. HBG determines per-run image sizes at bind time.
  *
- * Success establishes this context's cold-path resources and latches kernel
- * mode. It does not mean kernel-mode launches are available:
- * simpler_kernel_mode_supported() answers that question and stays zero while
- * simpler_kernel_mode_launch is a rejecting stub. Nor does it retain the
- * validated contract or resolve per-preparation configuration — the contract
- * is validated and discarded, and `context_generation` is checked for being
- * nonzero and not yet given a retained lifecycle.
+ * Success establishes the context's cold-path resources and latches kernel
+ * mode. Check simpler_kernel_mode_supported() for launch support.
  */
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *config, uint64_t context_generation
+    const RuntimeEnv *runtime_env, uint64_t context_generation
 );
 
 /**

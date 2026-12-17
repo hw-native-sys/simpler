@@ -21,6 +21,7 @@ import pytest
 from simpler.task_interface import (
     CallConfig,
     DataType,
+    RuntimeEnv,
     TaskArgs,
     TaskCompletion,
     TensorArgType,
@@ -442,7 +443,7 @@ def _check_two_mpi_workers(first_id, second_id):
         handles = [worker.register(chip) for worker in workers]
         verify_handle = workers[1].register(verify_with_subworker)
         workers[0].init()
-        workers[1].init(prewarm_config=CallConfig())
+        workers[1].init(runtime_env=RuntimeEnv(ring_task_window=64))
         assert all(worker._mpi_direct_worker_ids == [0] and not worker._chip_pids for worker in workers)
         launch = workers[0]._owned_mpi_launch
         assert launch is not None and launch.topology.executors[0].collect_across_runs

@@ -17,6 +17,7 @@ import pytest
 
 from simpler_setup.scene_test import (
     _create_standalone_worker,
+    _selected_by_capacity,
     _standalone_worker_groups,
     scene_test,
 )
@@ -133,15 +134,16 @@ def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, autom
     cls = _cls("FactoryScene")
     cls._st_automatic_admission = automatic
     cls.CALLABLE = {}
-    cls.CASES = [_case("a")]
+    cls.CASES = [_case("a", runtime_env={"ring_task_window": 32768, "ring_heap": 8 << 20})]
     captured = []
+    initialized = []
 
     class FakeWorker:
         def __init__(self, **kwargs):
             captured.append(kwargs)
 
-        def init(self):
-            pass
+        def init(self, *, runtime_env):
+            initialized.append(runtime_env)
 
         def close(self):
             pass
@@ -167,6 +169,9 @@ def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, autom
     controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
     assert len(captured) == 1
     assert controls.isdisjoint(captured[0])
+    assert len(initialized) == 1
+    assert initialized[0].ring_task_window == [32768, 0, 0, 0]
+    assert initialized[0].ring_heap == [8 << 20, 0, 0, 0]
 
 
 def test_each_automatic_class_owns_its_cold_start():
@@ -176,3 +181,40 @@ def test_each_automatic_class_owns_its_cold_start():
     assert list(_standalone_worker_groups(selected).values()) == [[first], [second]]
     with pytest.raises(SystemExit, match="requires a fresh Worker"):
         _create_standalone_worker([first, second], 3, None, selected)
+
+
+def test_standalone_groups_different_capacities_inside_one_class():
+    tmr = _cls("Tmr", runtime="tensormap_and_ringbuffer")
+    scalar = _case("scalar", runtime_env={"ring_task_window": 64})
+    broadcast = _case("broadcast", runtime_env={"ring_task_window": [64] * 4, "ring_heap": 0})
+    nested = _case("nested", runtime_env={"ring_task_window": [64, 64, 64, 16]})
+    selected = {tmr: [scalar, nested, broadcast]}
+    assert list(_selected_by_capacity(selected, "a2a3")) == [{tmr: [scalar, broadcast]}, {tmr: [nested]}]
+    with pytest.raises(ValueError, match="one runtime capacity"):
+        _create_standalone_worker([tmr], 3, SimpleNamespace(platform="a2a3"), selected)
+
+
+def test_hbg_grouping_only_considers_consumed_capacities():
+    hbg = _cls("Hbg")
+    first = _case("scalar", runtime_env={"ring_task_window": 128, "ring_heap": 1024})
+    second = _case(
+        "tail", runtime_env={"ring_task_window": [128, 0, 0, 0], "ring_heap": [1024, 2048, 0, 0], "ring_dep_pool": 4}
+    )
+    third = _case("heap", runtime_env={"ring_task_window": 128, "ring_heap": 2048})
+    selected = {hbg: [first, second, third]}
+    assert list(_selected_by_capacity(selected, "a5")) == [{hbg: [first, second]}, {hbg: [third]}]
+    assert list(_selected_by_capacity(selected, "wsesim")) == [selected]
+
+
+@pytest.mark.parametrize(
+    ("platform", "invalid"),
+    [
+        ("a2a3", {"ring_task_window": [128, 3, 0, 0]}),
+        ("a5", {"ring_dep_pool": 1}),
+        ("wsesim", {"ring_heap": 1023}),
+    ],
+)
+def test_hbg_grouping_validates_capacity_before_omitting_unused_rings(platform, invalid):
+    hbg = _cls("Hbg")
+    with pytest.raises(ValueError, match=next(iter(invalid))):
+        _selected_by_capacity({hbg: [_case("invalid", runtime_env=invalid)]}, platform)

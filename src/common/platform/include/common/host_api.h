@@ -377,8 +377,8 @@ public:
         bool pmu_enabled;
     };
 
-    // Native runs supply their own selection before bind. Registration and
-    // prewarm callers without a run retain the runner-query fallback.
+    // Native runs supply their own selection before bind. Registration
+    // without a run queries the runner.
     HostApi(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
