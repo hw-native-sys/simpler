@@ -5571,5 +5571,134 @@ TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) 
     EXPECT_TRUE(phases.empty());
 }
 
+TEST(CalendarPhases, ControlFoldingLinearConsumerTrackingMatchesAllEdgeCases) {
+    // 1. Mixed shared-control P feeding N=8 single-consumer controls C_1..C_N -> compute K_1..K_N,
+    //    plus an unrelated active task U whose fanin row must remain valid after folding.
+    {
+        // 0: compute root, 1: shared control P, 2..9: C_1..C_8, 10..17: K_1..K_8, 18: unrelated U -> {0}
+        constexpr int kN = 8;
+        std::vector<std::vector<int32_t>> fanins(19);
+        fanins[1] = {0};
+        for (int i = 0; i < kN; ++i) {
+            fanins[2 + i] = {1};
+            fanins[10 + i] = {2 + i};
+        }
+        fanins[18] = {0};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        for (int i = 0; i < kN; ++i) {
+            tasks[2 + i].core_type_index = 1;
+            tasks[2 + i].active_mask = 0;
+        }
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded, (std::vector<int64_t>{2, 3, 4, 5, 6, 7, 8, 9}));
+        EXPECT_FALSE(tasks[1].inline_completed);
+        for (int i = 0; i < kN; ++i) {
+            EXPECT_TRUE(tasks[2 + i].inline_completed);
+            ASSERT_EQ(tasks[10 + i].fanin_count, 1);
+            EXPECT_EQ(tasks[10 + i].fanin_ids[0], 1);
+            EXPECT_EQ(folded_rows[10 + i], (std::vector<int32_t>{1}));
+        }
+        // Unrelated active task U's row was materialized and stays intact.
+        ASSERT_EQ(tasks[18].fanin_count, 1);
+        EXPECT_EQ(tasks[18].fanin_ids[0], 0);
+        EXPECT_EQ(folded_rows[18], (std::vector<int32_t>{0}));
+    }
+
+    // 2. Shared control P becomes single-consumer after downstream C folds into K,
+    //    so P is re-enqueued and folded in exact order {C, P}.
+    {
+        // 0: compute, 1: shared control P -> {0}, 2: control C -> {1}, 3: compute K -> {1, 2}
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1, 2}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded, (std::vector<int64_t>{2, 1}));
+        EXPECT_TRUE(tasks[1].inline_completed);
+        EXPECT_TRUE(tasks[2].inline_completed);
+        ASSERT_EQ(tasks[3].fanin_count, 1);
+        EXPECT_EQ(tasks[3].fanin_ids[0], 0);
+        EXPECT_EQ(folded_rows[3], (std::vector<int32_t>{0}));
+    }
+
+    // 3. Duplicate edges in an input fanin row do not corrupt deduped consumer count/XOR.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0, 0}, {1, 1}};
+        std::vector<bool> active{true, true, true};
+        std::vector<bool> controls{false, true, false};
+        const auto folded = scheduler_fold_control_fanin(fanins, active, controls, CHIP_MAX_FANIN);
+        EXPECT_EQ(folded, (std::vector<int64_t>{1}));
+        EXPECT_EQ(fanins[2], (std::vector<int32_t>{0}));
+    }
+
+    // 4. Merge cap boundary: merged fanin == 128 folds; merged fanin == 129 stays unfolded.
+    for (int extra : {0, 1}) {
+        // 0..126 + extra: compute producers (127 + extra producers)
+        // ctrl: depends on 0..63 (64 producers)
+        // sink: depends on ctrl + 64..(127 + extra) -> merged size = 64 + (64 + extra) = 128 + extra
+        const int num_prods = 128 + extra;
+        const int ctrl = num_prods;
+        const int sink = num_prods + 1;
+        std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(sink + 1));
+        for (int p = 0; p < 64; ++p)
+            fanins[static_cast<size_t>(ctrl)].push_back(p);
+        fanins[static_cast<size_t>(sink)].push_back(ctrl);
+        for (int p = 64; p < num_prods; ++p)
+            fanins[static_cast<size_t>(sink)].push_back(p);
+        auto tasks = cube_tasks(fanins);
+        tasks[static_cast<size_t>(ctrl)].core_type_index = 1;
+        tasks[static_cast<size_t>(ctrl)].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        if (extra == 0) {
+            EXPECT_EQ(folded, (std::vector<int64_t>{ctrl}));
+            EXPECT_TRUE(tasks[static_cast<size_t>(ctrl)].inline_completed);
+            EXPECT_EQ(tasks[static_cast<size_t>(sink)].fanin_count, 128);
+            EXPECT_EQ(folded_rows[static_cast<size_t>(sink)].size(), 128U);
+        } else {
+            EXPECT_TRUE(folded.empty());
+            EXPECT_FALSE(tasks[static_cast<size_t>(ctrl)].inline_completed);
+            EXPECT_EQ(tasks[static_cast<size_t>(sink)].fanin_count, 66);
+        }
+    }
+}
+
+TEST(CalendarPhases, BoundedScratchPoolReusesSlotsAndDropsOverflowWithoutThrowing) {
+    struct DummyScratch {
+        int tag{0};
+    };
+    BoundedScratchPool<DummyScratch, 4> pool;
+    const DummyScratch *first_ptr = nullptr;
+    {
+        BoundedScratchLease<DummyScratch, 4> lease(pool);
+        ASSERT_NE(lease.item, nullptr);
+        lease.item->tag = 42;
+        first_ptr = lease.item.get();
+    }
+    {
+        BoundedScratchLease<DummyScratch, 4> reused(pool);
+        EXPECT_EQ(reused.item.get(), first_ptr);
+        EXPECT_EQ(reused.item->tag, 42);
+    }
+    // Acquire 6 concurrent leases (> 4 slots) and release all; pool stays bounded at 4.
+    std::vector<std::unique_ptr<BoundedScratchLease<DummyScratch, 4>>> leases;
+    for (int i = 0; i < 6; ++i)
+        leases.push_back(std::make_unique<BoundedScratchLease<DummyScratch, 4>>(pool));
+    leases.clear();
+    size_t occupied = 0;
+    for (const auto &slot : pool.slots)
+        if (slot) ++occupied;
+    EXPECT_EQ(occupied, 4U);
+}
+
 }  // namespace
 }  // namespace simpler::percounter

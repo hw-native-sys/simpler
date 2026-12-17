@@ -748,30 +748,8 @@ int create_scheduler_state(
         std::vector<uint32_t> fanin_seen;
         uint32_t fanin_seen_base{0};
     };
-    struct SchedulerStateScratchLease {
-        std::mutex &mu;
-        std::vector<std::unique_ptr<SchedulerStateScratch>> &pool;
-        std::unique_ptr<SchedulerStateScratch> item;
-        SchedulerStateScratchLease(std::mutex &m, std::vector<std::unique_ptr<SchedulerStateScratch>> &p) :
-            mu(m),
-            pool(p) {
-            std::lock_guard<std::mutex> lock(mu);
-            if (!pool.empty()) {
-                item = std::move(pool.back());
-                pool.pop_back();
-            }
-            if (!item) item = std::make_unique<SchedulerStateScratch>();
-        }
-        ~SchedulerStateScratchLease() {
-            std::lock_guard<std::mutex> lock(mu);
-            if (pool.size() < 8) pool.push_back(std::move(item));
-        }
-        SchedulerStateScratchLease(const SchedulerStateScratchLease &) = delete;
-        SchedulerStateScratchLease &operator=(const SchedulerStateScratchLease &) = delete;
-    };
-    static std::mutex sched_scratch_mu;
-    static std::vector<std::unique_ptr<SchedulerStateScratch>> sched_scratch_pool;
-    SchedulerStateScratchLease sched_lease(sched_scratch_mu, sched_scratch_pool);
+    static simpler::percounter::BoundedScratchPool<SchedulerStateScratch> sched_scratch_pool;
+    simpler::percounter::BoundedScratchLease<SchedulerStateScratch> sched_lease(sched_scratch_pool);
     auto &inline_completed_task_refs = sched_lease.item->inline_completed_task_refs;
     auto &task_metadata = sched_lease.item->task_metadata;
     auto &fanin_seen = sched_lease.item->fanin_seen;
@@ -1233,15 +1211,7 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    if (graph_host_upload_count(*graph_state) == 0) {
-        auto segs = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
-        segs.end =
-            segs.scalar_pool + CHIP_ALIGN_UP(bind_usage.submitted_tasks * sizeof(DispatchPayload), CHIP_ALIGN_SIZE);
-        always_assert(segs.end <= static_cast<uint64_t>(INT32_MAX));
-        plan.device_segments = segs;
-    } else {
-        plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
-    }
+    plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
     const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 

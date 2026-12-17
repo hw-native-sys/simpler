@@ -296,6 +296,51 @@ struct TaskInput {
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
+// Fixed-slot scratch pool: returning a lease moves into an existing slot without
+// allocating, so destruction is strictly noexcept even under memory pressure.
+template <typename T, size_t kMaxSlots = 8>
+struct BoundedScratchPool {
+    std::mutex mu;
+    std::array<std::unique_ptr<T>, kMaxSlots> slots;
+
+    std::unique_ptr<T> acquire() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (slot) return std::move(slot);
+            }
+        }
+        return std::make_unique<T>();
+    }
+
+    void release(std::unique_ptr<T> item) noexcept {
+        if (!item) return;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (!slot) {
+                    slot = std::move(item);
+                    return;
+                }
+            }
+        }
+        item.reset();
+    }
+};
+
+template <typename T, size_t kMaxSlots = 8>
+struct BoundedScratchLease {
+    BoundedScratchPool<T, kMaxSlots> &pool;
+    std::unique_ptr<T> item;
+
+    explicit BoundedScratchLease(BoundedScratchPool<T, kMaxSlots> &p) :
+        pool(p),
+        item(p.acquire()) {}
+    ~BoundedScratchLease() noexcept { pool.release(std::move(item)); }
+    BoundedScratchLease(const BoundedScratchLease &) = delete;
+    BoundedScratchLease &operator=(const BoundedScratchLease &) = delete;
+};
+
 inline bool percounter_fold_dependency_tasks(
     std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
 ) {
@@ -316,30 +361,8 @@ inline bool percounter_fold_dependency_tasks(
         std::vector<uint32_t> control_ids;
         std::vector<uint32_t> first_consumer;
     };
-    struct FoldControlScratchLease {
-        std::mutex &mu;
-        std::vector<std::unique_ptr<FoldControlScratch>> &pool;
-        std::unique_ptr<FoldControlScratch> item;
-        FoldControlScratchLease(std::mutex &m, std::vector<std::unique_ptr<FoldControlScratch>> &p) :
-            mu(m),
-            pool(p) {
-            std::lock_guard<std::mutex> lock(mu);
-            if (!pool.empty()) {
-                item = std::move(pool.back());
-                pool.pop_back();
-            }
-            if (!item) item = std::make_unique<FoldControlScratch>();
-        }
-        ~FoldControlScratchLease() {
-            std::lock_guard<std::mutex> lock(mu);
-            if (pool.size() < 8) pool.push_back(std::move(item));
-        }
-        FoldControlScratchLease(const FoldControlScratchLease &) = delete;
-        FoldControlScratchLease &operator=(const FoldControlScratchLease &) = delete;
-    };
-    static std::mutex fold_scratch_mu;
-    static std::vector<std::unique_ptr<FoldControlScratch>> fold_scratch_pool;
-    FoldControlScratchLease fold_lease(fold_scratch_mu, fold_scratch_pool);
+    static BoundedScratchPool<FoldControlScratch> fold_scratch_pool;
+    BoundedScratchLease<FoldControlScratch> fold_lease(fold_scratch_pool);
     auto &is_ctrl = fold_lease.item->is_ctrl;
     auto &control_ids = fold_lease.item->control_ids;
     auto &first_consumer = fold_lease.item->first_consumer;
