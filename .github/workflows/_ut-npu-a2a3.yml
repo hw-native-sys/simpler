@@ -71,8 +71,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          cmake -B build/ut-toolkit -S tests/ut/cpp -DSIMPLER_ENABLE_TOOLKIT_TESTS=ON -DSIMPLER_ENABLE_HARDWARE_TESTS=OFF
-          cmake --build build/ut-toolkit --target ut_toolkit_a2a3
+          bash tools/ci/build_npu_ut.sh a2a3 toolkit
           ctest --test-dir build/ut-toolkit -L '^requires_toolkit$' -L '^ut_a2a3$' \
             --output-on-failure --timeout 300 --no-tests=error
 
@@ -82,8 +81,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          cmake -B build/ut-hardware -S tests/ut/cpp -DSIMPLER_ENABLE_HARDWARE_TESTS=ON -DSIMPLER_ENABLE_TOOLKIT_TESTS=OFF
-          cmake --build build/ut-hardware --target ut_hardware_a2a3
+          bash tools/ci/build_npu_ut.sh a2a3 hardware
 
       - name: Run hardware unit tests (a2a3)
         id: hardware

@@ -1015,6 +1015,33 @@ Three hardware tiers, applied to all test categories. See [hardware classificati
 | Platform-specific (a2a3) | `[self-hosted, a2a3]` | `ut-a2a3`, `st-onboard-a2a3` |
 | Platform-specific (a5) | `[self-hosted, a5]` | `ut-a5`, `st-onboard-a5` |
 
+The A2/A3 and A5 unit-test jobs build SDK and hardware C++ targets on the
+host with at most four parallel build tasks per invocation. The build script
+uses `ccache` by default when available and skips adding a second launcher
+when the compiler already resolves to `ccache`.
+It honors `CMAKE_CXX_COMPILER_LAUNCHER` (including an empty value) and
+existing CMake cache entries. It sets `CCACHE_BASEDIR` to the checkout root
+so runner workspaces can share objects. Versions supporting
+`--show-log-stats` report
+each build separately without resetting the runner's shared counters.
+
+Self-hosted Actions runners share a local Git repository for PTO-ISA at
+`~/.cache/simpler/pto-isa.git`. An absolute `CI_CACHE_ROOT` replaces
+`~/.cache`. Use a private directory shared only by trusted jobs. Hits bypass the
+writer lock. On a miss, the writer checks the pin again under the lock
+before downloading it. Jobs wait up to 120 seconds for the writer lock
+before falling back to a direct clone. Each new `pto_isa.pin` can reuse
+Git objects from previous pins. The cache grows with fetched history
+and has no per-pin working trees or size limit. Jobs fetch an independent shallow copy into
+`build/pto-isa` and check the commit and working tree before use. The
+runner cache can be removed between jobs without invalidating job copies.
+A cache failure falls back to the regular GitHub and GitCode clone path.
+If Git detects damaged objects after a successful fallback, the runner
+tries to rebuild the cache from the verified checkout. It skips repair
+if another writer holds the lock. Other pins may need to be fetched
+again. Repair failures leave the job checkout usable. No runner cache
+is uploaded.
+
 On a self-hosted runner, every step that touches an NPU — pytest and ctest
 alike — must hold its devices exclusively while it runs. There are two a2a3
 runner pools, branched at run time on the host arch (`uname -m`):
