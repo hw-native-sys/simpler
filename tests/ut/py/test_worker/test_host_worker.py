@@ -2123,6 +2123,72 @@ def test_ccu_validation_failure_rejects_remaining_frames_before_native_submit(
     submit.assert_not_called()
 
 
+@pytest.mark.parametrize("with_successor", [False, True], ids=["poisoned", "pending-successor"])
+def test_ccu_late_failure_fences_before_handback(ccu_run_frames, monkeypatch, with_successor):
+    harness = ccu_run_frames
+    cw = harness.cw
+    # Physical END retires the local missions before the strong observer reports the error.
+    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda run: run.terminal))
+    fenced_at_failure = []
+    store = worker_mod._mailbox_store_i32
+
+    def observe_terminal(address, value):
+        if address == harness.state_addr(0) and value == worker_mod._TASK_FAILED:
+            fenced_at_failure.append(cw.admission_stopped)
+        store(address, value)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe_terminal)
+    retained_at_reclaim = []
+    if with_successor:
+        from simpler.ccu import ChipCcuRunSet
+
+        # The successor replaces the loop's local reference to the failed run.
+        # Track its finished binding without keeping it alive in the test.
+        finished_bindings = []
+        finish = ChipCcuRunSet.finish
+
+        def track_finish(binding):
+            finished_bindings.append(weakref.ref(binding))
+            return finish(binding)
+
+        def reclaim():
+            retained_at_reclaim.extend(ref() is not None for ref in finished_bindings)
+
+        monkeypatch.setattr(ChipCcuRunSet, "finish", track_finish)
+        cw.reclaim_stopped_ccu_owners = reclaim
+
+        # Report the error without poisoning the lane. No successor may even request CCU launch.
+        observe = _FakeChipRun._raise_if_failed
+
+        def late_failure(run):
+            if run.submission.slot_id == 0:
+                raise RuntimeError("late CCU execution error")
+            observe(run)
+
+        monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", late_failure)
+    else:
+        cw.finalize_errors[(0, 11)] = RuntimeError("native execution failed")
+
+    harness.publish(0, 1)
+    if with_successor:
+        harness.publish(1, 2)
+    harness.start()
+    assert cw.launched[0].wait(5)
+    if with_successor:
+        harness.wait_state(1, worker_mod._FRAME_STAGED)
+    cw.completed[0].set()
+    harness.wait_state(0, worker_mod._TASK_FAILED)
+    assert fenced_at_failure == [True]
+    if with_successor:
+        harness.wait_state(1, worker_mod._TASK_FAILED)
+        assert not cw.launched[1].is_set()
+        _mailbox_store_i32(harness.mailbox_addr + worker_mod._OFF_CCU_PEERS_STOPPED, 1)
+        harness.stop()
+        assert retained_at_reclaim == [True]
+    operations = [call.args[-1] for call in cw.control_ccu_run_set.call_args_list]
+    assert operations.count(1) == 1
+
+
 def test_ccu_execution_failure_defers_abort_until_peer_confirms_producers_stopped(ccu_run_frames):
     from concurrent.futures import ThreadPoolExecutor
     from unittest.mock import Mock

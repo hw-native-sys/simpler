@@ -417,13 +417,20 @@ Symbol ordering alone can leave other code ahead of the entry in large images.
 
 The linker applies ELF relocations (`.rela.text`) and folds out-of-line
 template instantiations (`.text._Z*` COMDAT groups) into the same `.text`.
-The image is position-independent. Changing `--image-base` leaves the emitted
-`.text` bytes unchanged, so the loader can place them anywhere.
+Changing `--image-base` leaves the position-independent `.text` bytes
+unchanged. The device load address must still satisfy the section's
+`sh_addralign` and the loader's minimum alignment of 16 bytes.
 
-[`extract_text_section`](../simpler_setup/elf_parser.py) rejects unresolved
-text relocations, code or allocated read-only data outside `.text`, and a
-`kernel_entry` away from the start of `.text`. An offset entry would send
-the loader to the wrong function. Unresolved `BL`/`B` instructions with
+[`extract_text_section`](../simpler_setup/elf_parser.py) rejects these
+sections by type and name, so custom section names can escape the checks.
+
+- `SHT_PROGBITS` sections named `.text.*`
+- `SHT_RELA` sections whose names start with `.rela.text`
+- Nonempty `SHT_PROGBITS` sections with `SHF_ALLOC` named `.rodata` or `.rodata.*`
+
+When the ELF symbol table contains `kernel_entry`, the parser also checks
+that it belongs to `.text` and points to its first byte. An offset entry
+would send the loader to the wrong function. Unresolved `BL`/`B` instructions with
 `imm26 = 0` can cause CANN 507018 watchdog timeouts or silently incorrect
 partial output (issue #900, PR #830 / issue #831).
 

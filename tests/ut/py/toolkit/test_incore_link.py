@@ -8,10 +8,50 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check the loader contract on images produced by the CANN linker."""
 
+import struct
+from typing import NamedTuple
+
 import pytest
 
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
+
+
+class _Section(NamedTuple):
+    name: int
+    type: int
+    addr: int
+    offset: int
+    size: int
+    link: int
+
+    def data(self, image: bytes) -> bytes:
+        return image[self.offset : self.offset + self.size]
+
+
+def _assert_kernel_entry_first(image: bytes) -> None:
+    # The SDK link must retain kernel_entry even though the loader accepts stripped images.
+    assert image[:6] == b"\x7fELF\x02\x01"  # Little-endian ELF64
+    shoff, shentsize, shnum, shstrndx = struct.unpack_from("<Q10xHHH", image, 40)
+    sections = [_Section(*struct.unpack_from("<II8xQQQI", image, shoff + i * shentsize)) for i in range(shnum)]
+    names = sections[shstrndx].data(image)
+    for text_index, text in enumerate(sections):
+        if names.startswith(b".text\0", text.name):
+            break
+    else:
+        pytest.fail("Linked ELF has no .text section")
+
+    for section in sections:
+        if section.type != 2:  # SHT_SYMTAB
+            continue
+        strings = sections[section.link].data(image)
+        for name, _, _, shndx, value, _ in struct.iter_unpack("<IBBHQQ", section.data(image)):
+            if strings.startswith(b"kernel_entry\0", name):
+                assert shndx != 0, "kernel_entry is undefined"
+                assert shndx == text_index
+                assert value == text.addr
+                return
+    pytest.fail("Linked ELF has no kernel_entry in its symbol table")
 
 
 @pytest.mark.requires_toolkit
@@ -36,4 +76,5 @@ def test_incore_entry_precedes_out_of_line_helpers(tmp_path, platform):
         """
     )
     image = KernelCompiler(platform).compile_incore(str(source), pto_isa_root=str(tmp_path))
+    _assert_kernel_entry_first(image)
     assert extract_text_section(image)

@@ -4052,6 +4052,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             cancelled_before_launch: bool = False
 
         staged_runs: dict[int, _StagedRun] = {}
+        # Keep run objects alive after frame handback while peers coordinate native CCU cleanup.
         terminal_staged_runs: list[_StagedRun] = []
 
         def task_frame_references_digest(digest: bytes) -> bool:
@@ -4305,7 +4306,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     raise ccu_error
                 finish_ccu_run(staged)
             except Exception as e:  # noqa: BLE001
-                if staged.ccu_started:
+                # Physical END may have finished the local missions before observation
+                # reports the failure. Keep the lane fenced for peer-coordinated cleanup.
+                if staged.uses_ccu:
                     close_ccu_admission()
                     terminal_staged_runs.append(staged)
                 code = 1
@@ -4586,7 +4589,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             # done() also includes cached terminal failures. Deliver
                             # those directly; a failed rollback is not physical END.
                             code, msg = publish_completed_run(staged)
-                            if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
+                            if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                                 shutdown_message = msg
                                 stop_progress = True
                                 break
@@ -4666,7 +4669,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if _read_run_entry_identity(staged.entry_buf) != staged.identity:
                             raise RuntimeError("stale observation request identity")
                         code, msg = publish_completed_run(staged)
-                        if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
+                        if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                             shutdown_message = msg
                             stop_progress = True
                             break
