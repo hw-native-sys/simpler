@@ -25,6 +25,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
@@ -124,21 +125,29 @@ def _import_mpi():
 def _a5_ucx_net_devices() -> str | None:
     # UCX 1.18 accepts an explicit device list, but no exclusion pattern.
     # Including every IPoURMA address can overflow mpi4py's MPICH port name.
-    net = _SYS_CLASS / "net"
     try:
-        if not any(net.glob("ipourma*")):
+        # Net devices link to directories. Class attributes such as bonding_masters are regular files.
+        interfaces = [entry for entry in (_SYS_CLASS / "net").iterdir() if S_ISDIR(entry.stat().st_mode)]
+        if not any(interface.name.startswith("ipourma") for interface in interfaces):
             return None
         devices = [
-            state.parent.name
-            for state in net.glob("*/operstate")
-            if not state.parent.name.startswith("ipourma") and state.read_text().strip() != "down"
+            interface.name
+            for interface in interfaces
+            if not interface.name.startswith("ipourma") and (interface / "operstate").read_text().strip() != "down"
         ]
-        # UCX also names native RDMA ports separately from Linux interfaces.
-        devices.extend(f"{port.parents[1].name}:{port.name}" for port in (_SYS_CLASS / "infiniband").glob("*/ports/*"))
+        # The RDMA class is optional, but each enumerated adapter must expose its ports.
+        try:
+            adapters = list((_SYS_CLASS / "infiniband").iterdir())
+        except FileNotFoundError:
+            adapters = []
+        for adapter in adapters:
+            devices.extend(f"{adapter.name}:{port.name}" for port in (adapter / "ports").iterdir())
     except OSError:
         return None
-    # UCX 1.18 tracks configured devices in a 64-bit mask.
-    return ",".join(sorted(devices)) if 0 < len(devices) <= 64 else None
+    # UCX 1.18 tracks up to 64 comma-separated entries and treats "all" as a wildcard.
+    if not 0 < len(devices) <= 64 or any("," in name or name == "all" for name in devices):
+        return None
+    return ",".join(sorted(devices))
 
 
 @contextlib.contextmanager
