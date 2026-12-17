@@ -854,10 +854,9 @@ bool build_cached_range_calendar_shared(
     // and non-cacheable phases (ephemeral or borrowed in-flight REUSE plans)
     // must not populate range_images; skip full-image admission while still
     // retaining cacheable phase templates in the separate bounded template pool.
-    const bool cache_full_image =
-        !inputs.empty() && std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
-            return input.cacheable && !input.sample;
-        });
+    const bool cache_full_image = std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+        return input.cacheable && !input.sample;
+    });
     if (!cache_full_image) {
         if (!has_graph) {
             return build_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks);

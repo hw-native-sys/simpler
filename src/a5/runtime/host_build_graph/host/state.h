@@ -434,7 +434,7 @@ inline int publish_calendar_state(
         const auto *phase_group = api->calendar_phase_group();
         const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
         std::optional<uint64_t> outer_signature_id;
-        if (use_ordinary_cache &&
+        if (use_ordinary_cache && !phases.empty() &&
             (phase_group != nullptr || std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
                  return phase.invocation < 0;
              }))) {
