@@ -117,6 +117,12 @@ a5_platform_case(test_calendar_fault_recovery.cpp
     INCLUDES ${A5_ONBOARD_HOST_DIR} ${SIMPLER_SRC}/common/worker)
 set_tests_properties(test_a5_calendar_fault_recovery PROPERTIES TIMEOUT 20)
 
+a5_platform_case(test_host_domain_registration.cpp
+    INCLUDES ${A5_ONBOARD_HOST_DIR})
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_a5_host_domain_registration PRIVATE rt)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
     target_include_directories(ccu_native_test_module PRIVATE

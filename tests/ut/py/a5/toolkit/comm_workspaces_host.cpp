@@ -89,6 +89,7 @@ int fail_host_register_call = 0;
 int fail_host_pointer_call = 0;
 bool throw_host_register = false;
 std::vector<void *> host_registration_addresses;
+std::vector<uint32_t> host_registered_tags;
 std::unordered_map<void *, int> registered_hosts;
 enum class PeerFailure { NONE, IMPORT, RESERVE, MAP };
 PeerFailure peer_failure = PeerFailure::NONE;
@@ -123,6 +124,7 @@ extern "C" aclError aclrtHostRegisterV2(void *host, uint64_t bytes, uint32_t fla
     assert(flags == ACL_HOST_REG_MAPPED);
     ++host_register_calls;
     host_registration_addresses.push_back(host);
+    host_registered_tags.push_back(static_cast<const uint32_t *>(host)[0]);
     if (host_register_calls == fail_host_register_call && throw_host_register)
         throw std::runtime_error("injected Host registration failure");
     if (fail_host_register || host_register_calls == fail_host_register_call) return ACL_ERROR_FAILURE;
@@ -826,6 +828,21 @@ static void test_host_domain(const std::string &scenario) {
     assert(rc == 0 && ctx != 0 && base != 0 && size >= 64);
     assert(physical_handles == (device_context != 0 ? 1 : 0));
     assert(peer_import_calls == 0);
+    const auto &timings = h->domain_allocations.at(1)->host_alloc_timings;
+    assert(timings.local_prep_ms >= 0.0 && timings.local_reg_ms >= 0.0 && timings.upload_ms >= 0.0);
+    if (rank_count == 1) {
+        // Single-rank Host domains skip peer import and barrier; upload_context must not bleed into peer timings.
+        assert(timings.peer_wait_ms == 0.0 && timings.peer_reg_ms == 0.0 && timings.peer_import_ms == 0.0);
+        assert(timings.barrier_ms == 0.0 && timings.urma_init_ms == 0.0);
+        assert(timings.total_ms + 1e-6 >= timings.local_ms() + timings.upload_ms);
+    } else if (mask != 0) {
+        assert(timings.peer_wait_ms == 0.0 && timings.peer_reg_ms == 0.0 && timings.peer_import_ms == 0.0);
+        assert(timings.barrier_ms >= 0.0 && timings.urma_init_ms >= 0.0);
+        assert(
+            timings.total_ms + 1e-6 >=
+            timings.local_ms() + timings.barrier_ms + timings.urma_init_ms + timings.upload_ms
+        );
+    }
     const auto *context = reinterpret_cast<const CommContext *>(ctx);
     assert(context->windowsIn[0] == base && context->windowsOut[0] == base);
     if (mask != 0) {
@@ -1049,6 +1066,176 @@ static void test_host_mte_domain(const std::string &scenario) {
     std::filesystem::remove_all(folder);
 }
 
+static void test_host_mte_ring_domain(const std::string &scenario) {
+    using namespace workspace_fixture;
+    const char *tmp_dir = std::getenv("TMPDIR");
+    std::string tmpl =
+        std::string(tmp_dir != nullptr && tmp_dir[0] != '\0' ? tmp_dir : "/tmp") + "/simpler-host-mte-ring-XXXXXX";
+    std::vector<char> folder_buf(tmpl.begin(), tmpl.end());
+    folder_buf.push_back('\0');
+    assert(mkdtemp(folder_buf.data()) != nullptr);
+    const std::string folder(folder_buf.data());
+
+    // 4-rank reordered subset with non-zero domain_rank = 2 (base rank = ranks[2] = 3).
+    // Expected ring-staggered peer order: (2+1)%4=3, (2+2)%4=0, (2+3)%4=1 (distinct from 0, 1, 3).
+    auto h = std::make_unique<CommHandle_>();
+    h->rank = 3;
+    h->nranks = 5;
+    h->rootinfo_path = folder + "/root";
+    h->run_token = 11;
+    h->hccl_comm = reinterpret_cast<HcclComm>(1);
+    const uint32_t ranks[4] = {4, 1, 3, 0};
+    constexpr uint32_t kDomainRank = 2;
+    constexpr size_t kRankCount = 4;
+    constexpr uint32_t kPeerTagBase = 0x50454552U;
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const std::string prefix = "mte_ring_" + std::to_string(getpid());
+    unsupported_host_udma = true;
+    h->host_nohugepage_min_bytes_for_test = size;
+
+    struct AdviseRecord {
+        uint32_t tag;
+        size_t len;
+        int advice;
+    };
+    std::vector<AdviseRecord> advise_records;
+    const bool fail_nohugepage = scenario == "host_mte_ring_nohugepage_fail";
+    if (fail_nohugepage) {
+        h->host_madvise_for_test = [&](void *addr, size_t len, int advice) {
+            advise_records.push_back({static_cast<const uint32_t *>(addr)[0], len, advice});
+            errno = EINVAL;
+            return -1;
+        };
+    }
+
+    struct PeerBacking {
+        uint32_t domain_rank;
+        std::string name;
+        void *cpu;
+    };
+    std::vector<PeerBacking> peers;
+    std::unordered_map<uint32_t, void *> peer_cpu;
+    for (uint32_t peer = 0; peer < kRankCount; ++peer) {
+        if (peer == kDomainRank) continue;
+        const auto name = prefix + "_peer_" + std::to_string(peer);
+        const int fd = shm_open(("/" + name).c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        assert(fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) == 0);
+        void *cpu = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        assert(cpu != MAP_FAILED);
+        auto *words = static_cast<uint32_t *>(cpu);
+        words[0] = kPeerTagBase + peer;
+        words[32] = 0x1000U + peer;
+        peers.push_back({peer, name, cpu});
+        peer_cpu.emplace(peer, cpu);
+
+        const auto announce =
+            barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "host_window"), peer);
+        const auto payload = std::to_string(ranks[peer]) + " " + std::to_string(size) + " " + name;
+        assert(file_marker_handshake::publish_marker(announce, payload.c_str()));
+        for (const auto *phase : {"host_mapped", "release", "release_consumed"}) {
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, phase), peer)
+                )
+            );
+        }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "release_vote_0"), peer), "R"
+            )
+        );
+    }
+
+    const bool mid_fail = scenario == "host_mte_ring_midfail";
+    // Call 1: local, call 2: peer 3 (step 1), call 3: peer 0 (step 2 -> injected failure), peer 1 skipped.
+    fail_host_register_call = mid_fail ? 3 : 0;
+    const auto local_name = prefix + "_local";
+    uint64_t context = 0;
+    uint64_t base = 0;
+    size_t actual_size = 0;
+    const int rc = comm_alloc_host_domain_windows(
+        h.get(), 1, ranks, kRankCount, kDomainRank, 256, 0, local_name.c_str(), &context, &base, &actual_size
+    );
+    assert(started[0] == 0 && started[1] == 0 && started[2] == 0 && subcomm_creates == 0);
+
+    if (mid_fail) {
+        assert(rc == COMM_INITIALIZATION_ABORT_REQUIRED);
+        assert(context == 0 && base == 0 && actual_size == 0);
+        const std::vector<uint32_t> expected_partial = {0U, kPeerTagBase + 3, kPeerTagBase + 0};
+        assert(host_registered_tags == expected_partial);
+        assert(registered_hosts.size() == 2);
+        assert(h->domain_allocations.count(1) == 1);
+        assert(
+            std::filesystem::exists(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "host_failed"), 0)
+            )
+        );
+        assert(comm_abort_domain_windows(h.get(), 1, kRankCount, kDomainRank) == 0);
+        assert(registered_hosts.empty() && mappings.empty() && h->domain_allocations.empty());
+        assert(shm_open(("/" + local_name).c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
+    } else {
+        assert(rc == 0 && context != 0 && base != 0 && actual_size == size);
+        const std::vector<uint32_t> expected_order = {0U, kPeerTagBase + 3, kPeerTagBase + 0, kPeerTagBase + 1};
+        assert(host_registered_tags == expected_order);
+        assert(registered_hosts.size() == kRankCount);
+#if defined(MADV_NOHUGEPAGE)
+        if (fail_nohugepage) {
+            assert(advise_records.size() == kRankCount);
+            for (size_t i = 0; i < kRankCount; ++i) {
+                assert(advise_records[i].tag == expected_order[i]);
+                assert(advise_records[i].len == size);
+                assert(advise_records[i].advice == MADV_NOHUGEPAGE);
+            }
+        }
+#endif
+        assert_domain_allocation_views(h.get(), 1, context, base, actual_size);
+        const auto &ctx = *reinterpret_cast<const CommContext *>(context);
+        assert(ctx.rankId == kDomainRank && ctx.rankNum == kRankCount && ctx.winSize == size);
+        assert(ctx.windowsIn[kDomainRank] == base && ctx.windowsOut[kDomainRank] == base);
+        std::unordered_set<uint64_t> unique_windows{ctx.windowsIn[kDomainRank]};
+        for (uint32_t peer = 0; peer < kRankCount; ++peer) {
+            if (peer == kDomainRank) continue;
+            assert(ctx.windowsIn[peer] != 0 && ctx.windowsOut[peer] == 0);
+            assert(unique_windows.insert(ctx.windowsIn[peer]).second);
+            auto *mapped = reinterpret_cast<const uint32_t *>(ctx.windowsIn[peer]);
+            assert(registered_hosts.count(reinterpret_cast<void *>(ctx.windowsIn[peer])) == 1);
+            assert(reinterpret_cast<void *>(ctx.windowsIn[peer]) != peer_cpu.at(peer));
+            assert(mapped[0] == kPeerTagBase + peer);
+            assert(mapped[32] == 0x1000U + peer);
+            static_cast<uint32_t *>(peer_cpu.at(peer))[33] = 0x2000U + peer;
+            assert(mapped[33] == 0x2000U + peer);
+        }
+        const auto &timings = h->domain_allocations.at(1)->host_alloc_timings;
+        assert(timings.urma_init_ms == 0.0);
+        assert(timings.local_prep_ms >= 0.0 && timings.local_reg_ms >= 0.0);
+        assert(timings.peer_wait_ms >= 0.0 && timings.peer_reg_ms >= 0.0);
+        assert(timings.peer_import_ms + 1e-6 >= timings.peer_wait_ms + timings.peer_reg_ms);
+        assert(timings.barrier_ms >= 0.0 && timings.upload_ms >= 0.0);
+        assert(
+            timings.total_ms + 1e-6 >=
+            timings.local_ms() + timings.peer_import_ms + timings.barrier_ms + timings.upload_ms
+        );
+
+        assert(comm_release_domain_windows(h.get(), 1, kRankCount, kDomainRank) == 0);
+        assert(registered_hosts.empty() && mappings.empty() && h->domain_allocations.empty());
+        assert(shm_open(("/" + local_name).c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
+    }
+
+    for (void *address : host_registration_addresses) {
+        unsigned char residency = 0;
+        assert(mincore(address, size, &residency) < 0 && errno == ENOMEM);
+    }
+    for (const auto &peer : peers) {
+        const int fd = shm_open(("/" + peer.name).c_str(), O_RDWR, 0);
+        assert(fd >= 0);
+        close(fd);
+        assert(static_cast<const uint32_t *>(peer.cpu)[0] == kPeerTagBase + peer.domain_rank);
+        assert(munmap(peer.cpu, size) == 0 && shm_unlink(("/" + peer.name).c_str()) == 0);
+    }
+    std::filesystem::remove_all(folder);
+}
+
 static void test_basic_window() {
     char folder[] = "/tmp/simpler-basic-window-XXXXXX";
     assert(mkdtemp(folder));
@@ -1139,6 +1326,10 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         if (std::string(argv[1]).find("barrier_") == 0) {
             test_barrier_completion(argv[1]);
+            return 0;
+        }
+        if (std::string(argv[1]).find("host_mte_ring") == 0) {
+            test_host_mte_ring_domain(argv[1]);
             return 0;
         }
         if (std::string(argv[1]).find("host_mte") == 0) {
