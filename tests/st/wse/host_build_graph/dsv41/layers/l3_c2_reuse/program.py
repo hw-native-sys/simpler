@@ -25,6 +25,9 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_outp
         build_dir=root,
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
+        recipes_bf16=True,
+        compensated_projection=True,
+        flash_norm=True,
     )
     programs["reuse"] = fetch.build_program(root / "reuse", pto_isa_root=pto_isa_root, gather=True)
     return programs

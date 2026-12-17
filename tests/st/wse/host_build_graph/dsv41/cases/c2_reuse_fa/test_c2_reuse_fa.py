@@ -99,7 +99,7 @@ def test_c2_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
                     with pytest.raises(ValueError):
                         fetch_attention(worker, dict(inputs, **bad), **options)
 
-            deployment = fetch_attention(worker, inputs, **options)
+            deployment = fetch_attention(worker, dict(inputs, c2_reuse=True), **options)
             handles = program.register(worker, deployment)
             expected = headers(inputs["ids"], SELECTION - 1)
             owners = inputs.get("scope_owners", range(CORES))

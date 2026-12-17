@@ -25,10 +25,15 @@ CORES_PER_DEVICE = OWNERS // 4
 TENSOR_SIGNATURE = (D.IN, D.INOUT)
 
 
-def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, flash_norm=False, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler(platform)
+
+    class Compiler(KernelCompiler):
+        def _sim_incore_compile_flags(self, core_type):
+            return [*super()._sim_incore_compile_flags(core_type), "-DDSV41_LAYER_RMS_NORM_EPS=1e-20f"]
+
+    compiler = (Compiler if flash_norm else KernelCompiler)(platform)
     return CoreCallable.build(
         signature=[*TENSOR_SIGNATURE, D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(

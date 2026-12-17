@@ -76,7 +76,7 @@ def tail_fields(binding, expected):
     specs = {}
     for name, value in expected.items():
         dtype = value.dtype.str
-        if name == "engram_y":
+        if name in ("engram_y", "attention_out"):
             endpoints = tuple(binding.outputs[name])
             owners = list(range(80))
             dtype = "bf16"
@@ -166,6 +166,8 @@ def measure(name, actual, expected):
         )
     if name in ("weights", "c2_state") or "_weight_" in name:
         atol, rtol, max_nrms = 1e-5, 1e-4, 0.008
+    elif name == "attention_out":
+        atol, rtol, max_nrms = 0.01, 1 / 128, 0.008
     elif name == "engram_y" or name.endswith("_result"):
         atol, rtol, max_nrms = 0.002, 0.016, 0.008
     else:

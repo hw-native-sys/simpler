@@ -391,6 +391,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
             bindings[key] = dict(
                 query=fields["query"].tensor(shapes=(32 if compact else 128, 512), dtype=DataType.BFLOAT16),
                 query_compact=compact,
+                has_selection=3 if inputs.get("c2_reuse") else 1,
                 chained=True,
                 window=fields["window"].tensor(shapes=(256, 544)),
                 sink=fields["sink"].tensor(shapes=(32,), dtype=DataType.FLOAT32),

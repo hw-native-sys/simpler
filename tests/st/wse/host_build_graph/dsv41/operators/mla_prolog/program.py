@@ -28,7 +28,7 @@ from .kernels.orchestration.deploy import deploy, launch, norm_source, prepare_r
 __all__ = ["build", "register", "deploy", "launch", "prepare_resident", "norm_source", "qr_source"]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build(platform="wsesim", *, flash_norm=False, build_dir=None, pto_isa_root=None):
     root = None if build_dir is None else Path(build_dir)
     if root is not None:
         root.mkdir(parents=True, exist_ok=True)
@@ -40,7 +40,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         result.mkdir(parents=True, exist_ok=True)
         return str(result)
 
-    qa = qa_norm.build_core(platform, build_dir=directory("qa_norm"), pto_isa_root=pto_isa_root)
+    qa = qa_norm.build_core(platform, flash_norm=flash_norm, build_dir=directory("qa_norm"), pto_isa_root=pto_isa_root)
     qkv = window_qkv.build(platform, build_dir=directory("window_qkv"), pto_isa_root=pto_isa_root)
     kv = qkv[18]
     arguments = [*(qa_norm.TENSOR_SIGNATURE * qa_norm.CORES_PER_DEVICE)]

@@ -53,7 +53,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows
+    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows, bool c2_reuse
 ) {
     static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -168,9 +168,11 @@ void sparse_attn_partial_matmul(
     // Shared tile and PV-V Local tile are then TLOADed from this staging
     // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
     groups[pe].block.sync();
+    bool any_valid = false;
     for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
         const int slot = key_slot;
         const bool valid = slot < count && (mode == 2 || paged || positions[slot] >= 0);
+        any_valid |= valid;
         for (int head = 0; head < kHeads; ++head) {
             mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
         }
@@ -202,7 +204,7 @@ void sparse_attn_partial_matmul(
     auto maskView = mask_iter(0, 0);
     tileScore maskTile;
     TLOAD(maskTile, maskView);
-    TADD(scores, scores, maskTile);
+    if (!c2_reuse) TADD(scores, scores, maskTile);
 
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // gather_rows copies this PE's eight floats from each peer into all_stats.
@@ -218,10 +220,12 @@ void sparse_attn_partial_matmul(
         TLOAD(values, source);
     };
     tileReduce reduce;
+    // A5 includes padded zeros in partial tile peaks, but never in the mass.
     TROWMAX(reduce, scores);
+    if (c2_reuse) TADD(scores, scores, maskTile);
     TSTORE(gReduce, reduce);
     for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
+        local_stat[8 * pe + r] = any_valid ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
     gather_stats();
     // Each lane rounds weights relative to the peak through its own rank, including the sink.
     alignas(128) float peak[kHeads] = {};

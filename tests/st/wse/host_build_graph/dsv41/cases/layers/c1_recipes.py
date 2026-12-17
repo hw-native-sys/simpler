@@ -29,7 +29,10 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.cases.c1_reindex_fa import recipes as reindex
 from tests.st.wse.host_build_graph.dsv41.cases.c1_retrieval import recipes as retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import decode, sylvester
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import (
+    decode,
+    sylvester,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import recipes as ffn
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import recipes as hc
 from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import recipes as qkv
@@ -160,7 +163,7 @@ def select_and_attend(engine, inputs, qr, hidden, query, window):
     return cache, actual["attention"]
 
 
-def execute(engine, inputs):
+def execute(engine, inputs, *, index_stage=select_and_attend):
     from models.deepseek_v4_1.models.modules.op_impls.gate_topk import gate_topk_ascendc
     from models.deepseek_v4_1.models.modules.op_impls.mhc import hc_post_ascendc
 
@@ -184,7 +187,7 @@ def execute(engine, inputs):
     slots = np.fromfile(cache_dir / "slots.bin", "<u4")
     engine.model.Attention.update_win_kv(SimpleNamespace(head_dim=512), kv, engine.tensor(slots, torch.int32), window)
     window = window.view(torch.uint8).cpu().numpy()
-    data, fa = select_and_attend(engine, inputs, qr, hidden, engine.host(q), window)
+    data, fa = index_stage(engine, inputs, qr, hidden, engine.host(q), window)
 
     out = output_projection(engine, fa, cos, sin)
     z = hc_post_ascendc(out, x, coeff[:, 4:8].contiguous(), coeff[:, 8:].reshape(-1, 4, 4).contiguous())

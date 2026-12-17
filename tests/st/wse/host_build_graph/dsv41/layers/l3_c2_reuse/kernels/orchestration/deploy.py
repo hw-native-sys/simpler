@@ -63,7 +63,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
     )
-    front = input_window(binding, inputs)
+    front = input_window(binding, dict(inputs, compensated_wq_b=True))
     linked = {}
     for token in range(8):
         for half in range(2):
@@ -74,7 +74,7 @@ def deploy(
                     window=front.outputs["window"][owner],
                     query_compact=True,
                 )
-    sparse = dict(inputs["attention"], cache_bindings=linked, table=incoming["table"])
+    sparse = dict(inputs["attention"], c2_reuse=True, cache_bindings=linked, table=incoming["table"])
     if native is None:
         sparse.update(pool=incoming["pool"], ids=incoming["ids"])
     else:
@@ -110,7 +110,7 @@ def deploy(
         for t in range(8)
         for h in range(2)
     )
-    output_ffn(binding, dict(inputs, front=front, attention=endpoints))
+    output_ffn(binding, dict(inputs, front=front, attention=endpoints), observe_wo=True)
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
     binding.predecessor = native if native is not None else tuple(incoming["provenance"])
     return binding

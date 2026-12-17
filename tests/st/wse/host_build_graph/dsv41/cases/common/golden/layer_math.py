@@ -19,8 +19,8 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
 
-from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
-from .cann_hc import hf32
+from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo, wo_recipes
+from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, hf32, recipes_rms_norm
 from .expert_projection import decoded_weight, expert_outputs
 from .experts import route_capacity
 from .gate import gate_reference, select_from_logits
@@ -220,7 +220,7 @@ def evaluate(inputs):
     return outputs
 
 
-def evaluate_experts(inputs, hidden, choices, weights):
+def evaluate_experts(inputs, hidden, choices, weights, *, projection_bf16=False):
     cfg = inputs.options
     mapped = []
     for slot, itinerary in enumerate(cfg["slot_rows"]):
@@ -240,7 +240,7 @@ def evaluate_experts(inputs, hidden, choices, weights):
         slot_maps=mapped,
         weights=inputs.expert_weights,
         external=inputs.tensors["ep"].data,
-        projection_bf16=False,
+        projection_bf16=projection_bf16,
     )
     return dict(expert=list(rows), mapping=mapped, choices=choices, weights=weights, dispatch_input=hidden)
 
@@ -504,13 +504,21 @@ def recipes_routes(cfg, choices):
     return mapped
 
 
-def evaluate_recipes(inputs, *, wse_mhc=False):
-    """End-to-end Recipes-aligned CPU evaluation for rectified C1 layers (L20 Full, L24 Reindex)."""
+def _reuse_pre_rms(values, previous, matrix, gain, scales, offsets):
+    result = hc_pre(values, previous, matrix, scales, offsets, norm_eps=RMS_NORM_EPS, cube_projection=True)
+    result["norm"] = recipes_rms_norm(result["y"], gain, eps=RMS_NORM_EPS)
+    return result
+
+
+def evaluate_recipes(inputs, *, wse_mhc=False, wse_wo=False):
+    """Evaluate the C1 and C2 reuse paths with Recipes arithmetic."""
+    reuse = layer_sources(inputs.options["layer"])[0] == "c2_reuse"
+    pre_rms = _reuse_pre_rms if reuse else _recipes_hc_pre_rms
     cfg = inputs.options
     layer = cfg["layer"]
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
     x, pre, fn, gamma, scale, bias, w, ws = inputs.front[0]
-    mix = _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias)
+    mix = pre_rms(x, pre, fn, gamma, scale, bias)
     encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
     qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
     qr = rms_norm(qa, inputs.front[1], eps=1e-20)
@@ -559,19 +567,26 @@ def evaluate_recipes(inputs, *, wse_mhc=False):
         else:
             ids = inputs.incoming["ids"]
     outputs["ids"] = ids
-    fa = c1_reuse_attention(q, window, visible, sink, pool, table, ids)
-    attention, _ = wo(cfg, fa, cs, sn)
+    if reuse:
+        fa = attend(q, window, visible, sink, pool, table, ids, a5_mla=True)
+        attention = wo_recipes(cfg, fa, cs, sn)
+        if wse_wo:
+            from .projection import panel_dot  # noqa: PLC0415
+
+            outputs["attention_out"] = np.stack(np.split(attention, 80, axis=-1))
+            attention = wo_recipes(cfg, fa, cs, sn, project=panel_dot)
+    else:
+        fa = c1_reuse_attention(q, window, visible, sink, pool, table, ids)
+        attention, _ = wo(cfg, fa, cs, sn)
     # WSE reduces the mHC projection and RMS statistics over 80 K64 owners.
     # FP32 rounding in the coefficients can change a downstream MXFP8 code.
     coeff = mix["coefficients"]
     if wse_mhc:
         coeff = attention_coefficients(x, fn, scale, bias, cfg.get("attn_coeff_cube", False))
-    comb = coeff[:, 8:].reshape(8, 4, 4)
-    combined = np.sum(x[:, :, None, :] * comb[..., None], axis=1)
-    z = bf16(combined + attention[:, None, :] * coeff[:, 4:8, None])
+    z = hc_post(attention, x, coeff, fused_updates=reuse)
     native = Path(cfg["native_root"])
     pre_dir = native / "ffn-hc-950"
-    post = _recipes_hc_pre_rms(
+    post = pre_rms(
         z,
         coeff[:, :4],
         np.fromfile(pre_dir / "fn.bin", "<f4").reshape(24, 4, 5120),
@@ -582,6 +597,9 @@ def evaluate_recipes(inputs, *, wse_mhc=False):
     hidden = post["norm"]
     gw, bias = inputs.gate
     choices, weights = select_from_logits(bf16(hidden) @ bf16(gw).T, bias, upstream=True)
+    if reuse:
+        outputs.update(evaluate_experts(inputs, hidden, choices, weights, projection_bf16=True))
+        return outputs
     mapped = recipes_routes(cfg, choices)
     rows = _recipes_expert_outputs(
         cfg.get("expert_seed", 41112),
@@ -763,7 +781,7 @@ def check_layer_precision(
     return errors, sum(res["elements"] for res in results.values())
 
 
-def layer_reference(inp, *, wse_mhc=False):
+def layer_reference(inp, *, wse_mhc=False, wse_wo=False):
     layer = inp.options["layer"]
     engram_y = None
     if getattr(inp, "engram", None) is not None:
@@ -785,11 +803,13 @@ def layer_reference(inp, *, wse_mhc=False):
             shards = engram_y.reshape(engram_golden.OWNERS, *x.shape[:2], engram_golden.SHARD)
             residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
         inp = replace(inp, front=((residual, *operands[1:]), qr_gamma))
-    if layer in (20, 24):
-        result = evaluate_recipes(inp, wse_mhc=wse_mhc)
+    if layer in (20, 24) or layer_sources(layer)[0] == "c2_reuse":
+        result = evaluate_recipes(inp, wse_mhc=wse_mhc, wse_wo=wse_wo)
     else:
         result = evaluate(inp)
     expected = layer_outputs(inp, result)
+    if "attention_out" in result:
+        expected["attention_out"] = result["attention_out"]
     if engram_y is not None:
         expected["engram_y"] = engram_y
     return expected
