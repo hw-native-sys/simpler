@@ -214,12 +214,17 @@ TEST_F(HbgScratchRetentionTest, StorageOutlivesTheRunWithoutRetainingItsState) {
 TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedOnSubmit) {
     // Low-dim uninitialized-tail TensorData copy contract (valid dims only) + 2^32 reshape extent.
     simpler::hbg::Tensor low_dim;
+    std::memset(&low_dim, 0xA5, sizeof(low_dim));
     const uint32_t s1[] = {8};
     low_dim.init_external(gm_heap.data(), 32, s1, 1, DataType::FLOAT32, 0);
 
-    // Empty view must not dereference view_offsets even when passed nullptr.
-    const uint32_t empty_shape[] = {0};
-    const auto empty_view = low_dim.view(empty_shape, nullptr);
+    // Empty view with a non-zero leading dim before the zero dim must not dereference
+    // view_offsets even when passed nullptr.
+    simpler::hbg::Tensor two_d;
+    const uint32_t s2[] = {4, 2};
+    two_d.init_external(gm_heap.data(), 32, s2, 2, DataType::FLOAT32, 0);
+    const uint32_t empty_shape[] = {4, 0};
+    const auto empty_view = two_d.view(empty_shape, nullptr);
     EXPECT_EQ(empty_view.extent_elem_cache, 0ULL);
     EXPECT_TRUE(empty_view.is_contiguous);
 
@@ -267,6 +272,7 @@ TEST_F(HbgScratchRetentionTest, LowDimAnd2Pow32ReshapeMetadataPreservedInGraphRe
     orch.graph_host_state = graph_state.get();
 
     simpler::hbg::Tensor low_dim;
+    std::memset(&low_dim, 0xA5, sizeof(low_dim));
     const uint32_t s1[] = {8};
     low_dim.init_external(gm_heap.data(), 32, s1, 1, DataType::FLOAT32, 0);
 
@@ -336,34 +342,41 @@ TEST_F(HbgScratchRetentionTest, FailedFaninSeenGrowthPreservesRetainedEpoch) {
     // If growing fanin_seen_epoch fails during init(), the previously retained
     // table and epoch must survive so a subsequent smaller init() advances past
     // existing marks rather than resetting the epoch and dropping dependencies.
-    auto *orig_seen = orch.fanin_seen_epoch.get();
-    const size_t orig_cap = orch.fanin_seen_capacity;
+    // Keep the growth target strictly within the fixture mirror's capacity so
+    // mirror pool offset calculation stays in bounds.
+    constexpr uint64_t kSmallCap = 1024;
+    constexpr uint64_t kGrowCap = kSmallCap * 2;
+    static_assert(kGrowCap <= CHIP_DEFAULT_GRAPH_TASKS, "growth target must fit in allocated mirror");
+
+    OrchestratorState local_orch{};
+    ASSERT_TRUE(local_orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), kSmallCap));
+    auto *orig_seen = local_orch.fanin_seen_epoch.get();
+    const size_t orig_cap = local_orch.fanin_seen_capacity;
     ASSERT_NE(orig_seen, nullptr);
-    ASSERT_GE(orig_cap, static_cast<size_t>(CHIP_DEFAULT_GRAPH_TASKS));
+    ASSERT_EQ(orig_cap, static_cast<size_t>(kSmallCap));
 
     // Seed an epoch mark at slot 0 matching the epoch a consumer would hit if a
     // failed growth mistakenly reset fanin_seen_current_epoch back to 1 (init->2,
     // producer->3, consumer->4).
-    orch.fanin_seen_current_epoch = 4u;
-    orch.fanin_seen_epoch[0] = 4u;
-    orch.fanin_seen_epoch[7] = 4u;
+    local_orch.fanin_seen_current_epoch = 4u;
+    local_orch.fanin_seen_epoch[0] = 4u;
+    local_orch.fanin_seen_epoch[7] = 4u;
 
     fail_array_after = 0;
-    const bool grown =
-        orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), static_cast<uint64_t>(orig_cap) * 2);
+    const bool grown = local_orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), kGrowCap);
     fail_array_after = -1;
     ASSERT_FALSE(grown);
-    EXPECT_EQ(orch.fanin_seen_epoch.get(), orig_seen);
-    EXPECT_EQ(orch.fanin_seen_capacity, orig_cap);
-    EXPECT_EQ(orch.fanin_seen_current_epoch, 4u);
+    EXPECT_EQ(local_orch.fanin_seen_epoch.get(), orig_seen);
+    EXPECT_EQ(local_orch.fanin_seen_capacity, orig_cap);
+    EXPECT_EQ(local_orch.fanin_seen_current_epoch, 4u);
 
-    // Subsequent smaller init() reuses the retained table and advances epoch past 4.
-    ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), CHIP_DEFAULT_GRAPH_TASKS));
-    EXPECT_EQ(orch.fanin_seen_epoch.get(), orig_seen);
-    EXPECT_EQ(orch.fanin_seen_capacity, orig_cap);
-    EXPECT_EQ(orch.fanin_seen_current_epoch, 5u);
-    EXPECT_NE(orch.fanin_seen_epoch[0], orch.fanin_seen_current_epoch);
-    EXPECT_NE(orch.fanin_seen_epoch[7], orch.fanin_seen_current_epoch);
+    // Subsequent init() at small capacity reuses the retained table and advances epoch past 4.
+    ASSERT_TRUE(local_orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), kSmallCap));
+    EXPECT_EQ(local_orch.fanin_seen_epoch.get(), orig_seen);
+    EXPECT_EQ(local_orch.fanin_seen_capacity, orig_cap);
+    EXPECT_EQ(local_orch.fanin_seen_current_epoch, 5u);
+    EXPECT_NE(local_orch.fanin_seen_epoch[0], local_orch.fanin_seen_current_epoch);
+    EXPECT_NE(local_orch.fanin_seen_epoch[7], local_orch.fanin_seen_current_epoch);
 
     // End-to-end check: producer 0 -> consumer must NOT treat the stale mark in
     // fanin_seen_epoch[0] == 4 as already seen.
@@ -371,18 +384,18 @@ TEST_F(HbgScratchRetentionTest, FailedFaninSeenGrowthPreservesRetainedEpoch) {
     auto tensor = simpler::hbg::make_tensor_external(gm_heap.data(), shape, 1, DataType::FLOAT32);
     MixedKernels kernels{};
     kernels.aiv0_kernel_id = 0;
-    orch.begin_scope();
+    local_orch.begin_scope();
     CoreTaskArgs prod_args;
     prod_args.add_inout(tensor);
-    const auto prod = orch.submit_task(kernels, prod_args);
+    const auto prod = local_orch.submit_task(kernels, prod_args);
     ASSERT_TRUE(prod.task_id().is_valid());
     ASSERT_EQ(prod.task_id().local_id(), 0);
 
     CoreTaskArgs cons_args;
     cons_args.add_input(tensor);
-    const auto cons = orch.submit_task(kernels, cons_args);
+    const auto cons = local_orch.submit_task(kernels, cons_args);
     ASSERT_TRUE(cons.task_id().is_valid());
-    orch.end_scope();
+    local_orch.end_scope();
 
     const auto &payload = sm_handle->header->tasks.storage_at(cons.task_id().local_id()).payload;
     ASSERT_EQ(payload.fanin_count, 1);

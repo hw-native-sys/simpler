@@ -628,11 +628,11 @@ struct ChipTensorMap {
             if (next_entry != nullptr) __builtin_prefetch(next_entry, 0, 1);
 
             if (tensor.buffer.addr == cur_entry->buffer_addr) {
+                debug_assert(tensor.version >= cur_entry->version);
                 if (!already_seen(cur_entry->producer_task_id)) {
                     bool overlaps = false;
                     if (in_l1_exact && cur_entry->is_contiguous && tensor.dtype == cur_entry->dtype &&
                         tensor.ndims == cur_entry->ndims) {
-                        debug_assert(tensor.version >= cur_entry->version);
                         if (tensor.version > cur_entry->version) {
                             overlaps = true;
                         } else {

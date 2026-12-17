@@ -29,6 +29,7 @@
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/host/dep_compute.h"
 #include "host_build_graph/task_id.h"
+#include "task_interface/assert_compat.h"
 
 namespace {
 // Only nothrow array allocations in this executable participate. The counter
@@ -540,6 +541,71 @@ TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDep
             }
         );
         EXPECT_TRUE(seen_deps.empty());
+
+        // Version monotonicity must still be enforced even when already_seen skips the producer.
+        const TaskId ver_prod = TaskId::make_global(4);
+        auto t_v2 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xB800), s1, 1, DataType::FLOAT32);
+        t_v2.version = 2;
+        tm.insert(t_v2, ver_prod);
+
+        auto t_v3 = t_v2;
+        t_v3.version = 3;
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v2,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        ASSERT_EQ(seen_deps.size(), 1U);
+        EXPECT_EQ(seen_deps[0], ver_prod);
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v2,
+            [&](TaskId pid) {
+                return pid == ver_prod;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v3,
+            [&](TaskId pid) {
+                return pid == ver_prod;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+
+#ifndef NDEBUG
+        auto t_v1 = t_v2;
+        t_v1.version = 1;
+        EXPECT_THROW(
+            tm.lookup_input_fast(
+                t_v1,
+                [&](TaskId pid) {
+                    return pid == ver_prod;
+                },
+                [](ChipTensorMapEntry &) {
+                    return true;
+                }
+            ),
+            AssertionError
+        );
+#endif
     }
 
 #if SIMPLER_TENSORMAP_PROFILING
