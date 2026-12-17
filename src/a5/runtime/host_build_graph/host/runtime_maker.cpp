@@ -756,13 +756,8 @@ int create_scheduler_state(
     auto &fanin_seen_base = sched_lease.item->fanin_seen_base;
     inline_completed_task_refs.clear();
     task_metadata.resize(static_cast<size_t>(total_tasks));
-    if (fanin_seen.size() < static_cast<size_t>(total_tasks) ||
-        fanin_seen_base > UINT32_MAX - static_cast<uint32_t>(total_tasks) - 1U) {
-        fanin_seen.assign(static_cast<size_t>(total_tasks), 0);
-        fanin_seen_base = 0;
-    }
-    const uint32_t run_seen_base = fanin_seen_base;
-    fanin_seen_base += static_cast<uint32_t>(total_tasks);
+    const uint32_t run_seen_base =
+        simpler::percounter::advance_seen_epoch_base(fanin_seen, fanin_seen_base, static_cast<size_t>(total_tasks));
     uint64_t classified = 0;
     auto *storage_base = host_sm_handle.header->tasks.task_storage;
     uint32_t *const fanin_seen_ptr = fanin_seen.data();

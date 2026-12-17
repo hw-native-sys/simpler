@@ -49,10 +49,12 @@ inline PhaseGroupStatus exchange_phase_status(
     const CalendarPhaseGroup &group, uint64_t shape, size_t tasks, size_t slots, bool ready, bool selected,
     uint64_t membership
 ) {
-    if (group.size < 2 || group.rank >= group.size || group.allgather == nullptr)
+    constexpr size_t kLocalWords = 7;
+    const std::array<uint64_t, kLocalWords> local{group.group_id, shape, tasks, slots, ready, selected, membership};
+    if (group.size < 2 || group.rank >= group.size || group.allgather == nullptr ||
+        local.size() > SIZE_MAX / sizeof(uint64_t) / group.size)
         throw std::runtime_error("invalid calendar phase exchange");
-    const std::array<uint64_t, 7> local{group.group_id, shape, tasks, slots, ready, selected, membership};
-    std::array<uint64_t, 7 * 16> stack_peers;
+    std::array<uint64_t, kLocalWords * 16> stack_peers;
     std::vector<uint64_t> heap_peers;
     uint64_t *peers = stack_peers.data();
     const size_t total = local.size() * group.size;

@@ -341,6 +341,18 @@ struct BoundedScratchLease {
     BoundedScratchLease &operator=(const BoundedScratchLease &) = delete;
 };
 
+inline uint32_t advance_seen_epoch_base(std::vector<uint32_t> &seen, uint32_t &seen_base, size_t count) {
+    if (count == 0) return seen_base;
+    const uint32_t step = static_cast<uint32_t>(count);
+    if (seen.size() < count || count >= UINT32_MAX || seen_base > UINT32_MAX - step - 1U) {
+        seen.assign(std::max(seen.size(), count), 0U);
+        seen_base = 0;
+    }
+    const uint32_t run_base = seen_base;
+    seen_base += step;
+    return run_base;
+}
+
 inline bool percounter_fold_dependency_tasks(
     std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
 ) {
