@@ -33,9 +33,9 @@ calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint32_
 }
 
 // Validate the kernel argument binding before inserting it in the calendar.
-inline SchedulerGraphResult percounter_prepare_argument_metadata(
+inline SchedulerGraphResult percounter_prepare_argument_metadata_with_tensor_base(
     PercounterCounter &counter, const uint64_t *functions, uint32_t mask, uint64_t arguments_address,
-    const DispatchPayload &arguments, uint32_t tensor_count, uint32_t scalar_count
+    uint64_t first_tensor_address, uint32_t tensor_count, uint32_t scalar_count
 ) {
     if (functions == nullptr || (mask & ~7U) != 0 || tensor_count > MAX_TENSOR_ARGS || scalar_count > MAX_SCALAR_ARGS ||
         tensor_count + scalar_count > SPMD_LOCAL_CONTEXT_INDEX ||
@@ -47,11 +47,21 @@ inline SchedulerGraphResult percounter_prepare_argument_metadata(
         if ((mask & (1U << lane)) && functions[lane] == 0) return SchedulerGraphResult::INVALID_CALLABLE;
     counter.arguments_address = arguments_address;
     // The descriptor pool precedes the argument vectors in the same 32-bit image.
-    const uint32_t distance = tensor_count == 0 ? 0 : static_cast<uint32_t>(arguments_address - arguments.args[0]);
+    const uint32_t distance = tensor_count == 0 ? 0 : static_cast<uint32_t>(arguments_address - first_tensor_address);
     counter.prefetch = calendar_argument_prefetch(tensor_count, scalar_count, distance);
     for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
         counter.function_addresses[lane] = functions[lane];
     return SchedulerGraphResult::OK;
+}
+
+inline SchedulerGraphResult percounter_prepare_argument_metadata(
+    PercounterCounter &counter, const uint64_t *functions, uint32_t mask, uint64_t arguments_address,
+    const DispatchPayload &arguments, uint32_t tensor_count, uint32_t scalar_count
+) {
+    return percounter_prepare_argument_metadata_with_tensor_base(
+        counter, functions, mask, arguments_address, tensor_count == 0 ? 0 : arguments.args[0], tensor_count,
+        scalar_count
+    );
 }
 
 }  // namespace simpler::percounter

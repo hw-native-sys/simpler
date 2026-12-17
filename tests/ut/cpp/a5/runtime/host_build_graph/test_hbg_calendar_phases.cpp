@@ -5508,5 +5508,68 @@ TEST(CalendarPhases, BootstrapPrefixAndSegmentBytesWrittenMatchActualAcrossPrefi
     }
 }
 
+TEST(CalendarPhases, SharedControlBarrierSkipsFoldingWhileValidatingEdgesAndChainedControlsFold) {
+    // Shared phase-fence barrier with 2 consumers cannot fold; tasks stay unchanged.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_TRUE(folded.empty());
+        EXPECT_TRUE(folded_rows.empty());
+        EXPECT_FALSE(tasks[1].inline_completed);
+    }
+    // Invalid edge is still rejected even when every control task has >= 2 consumers.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1, 3}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        EXPECT_FALSE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+    }
+    // Chained control tasks fold cleanly into the single downstream compute consumer.
+    {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}};
+        auto tasks = cube_tasks(fanins);
+        tasks[1].core_type_index = 1;
+        tasks[1].active_mask = 0;
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 0;
+        std::vector<std::vector<int32_t>> folded_rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, folded_rows, folded));
+        EXPECT_EQ(folded.size(), 2U);
+        EXPECT_TRUE(tasks[1].inline_completed);
+        EXPECT_TRUE(tasks[2].inline_completed);
+        ASSERT_EQ(tasks[3].fanin_count, 1);
+        EXPECT_EQ(tasks[3].fanin_ids[0], 0);
+    }
+}
+
+TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) {
+    // Mix of inline_completed alloc tasks and ordinary tasks with fanin filtering.
+    std::vector<std::vector<int32_t>> fanins{{}, {}, {0, 1}, {0, 1, 2}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].inline_completed = true;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    EXPECT_FALSE(phases[0].phase_exit_sync);
+    EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{1, 2, 3}));
+    EXPECT_TRUE(phases[0].fanins[0].empty());
+    EXPECT_EQ(phases[0].fanins[1], (std::vector<int32_t>{0}));
+    EXPECT_EQ(phases[0].fanins[2], (std::vector<int32_t>{0, 1}));
+    // All inline_completed produces zero phases.
+    for (auto &t : tasks)
+        t.inline_completed = true;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    EXPECT_TRUE(phases.empty());
+}
+
 }  // namespace
 }  // namespace simpler::percounter

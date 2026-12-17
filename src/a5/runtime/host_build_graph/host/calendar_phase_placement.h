@@ -327,8 +327,25 @@ inline void use_sampled_ordinary_placement(
             positions[id] = p;
         }
     }
-    if (group == nullptr && slots.size() < 2) {
-        cache.ordinary_phase_placements.try_emplace(signature);
+    if (slots.size() < 2) {
+        if (group == nullptr) {
+            cache.ordinary_phase_placements.try_emplace(signature);
+            return;
+        }
+        const auto *collective = cache.collective_phase_placements.find_and_touch({signature, group->group_id});
+        const bool selected = collective != nullptr;
+        const uint64_t membership =
+            selected ? membership_fingerprint(collective->empty() ? positions : *collective) : 0;
+        const auto status = exchange_phase_status(
+            *group, phase_group_shape(outer, positions, dependency_phases, slots), outer.size(), slots.size(), false,
+            selected, membership
+        );
+        if (!status.compatible) {
+            if (use_independent()) return;
+            cache.ordinary_phase_placements.try_emplace(signature);
+        } else if (status.selected) {
+            apply_ordinary_placement(outer, *collective, phases);
+        }
         return;
     }
     const auto initial = positions;

@@ -519,9 +519,12 @@ bool bind_recorded_graphs(
     Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks, TaskAllocator &allocator,
     GraphCalendarHints &calendar_hints
 ) {
-    std::vector<bool> bound_invocations;
-    if (graph_host_upload_count(graph_state) != 0) bound_invocations.resize(static_cast<size_t>(total_tasks), false);
     const size_t count = graph_host_upload_count(graph_state);
+    if (count == 0 && graph_host_arena_used(graph_state) == 0) {
+        runtime->publish_graph_section(GraphSectionSource::None, 0, 0);
+        return true;
+    }
+    std::vector<bool> bound_invocations(static_cast<size_t>(total_tasks), false);
     std::vector<GraphHostImage> graphs = graph_host_images(graph_state);
     const auto align_up = [](size_t value) {
         return (value + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1);
@@ -739,22 +742,72 @@ int create_scheduler_state(
         LOG_ERROR("A5 HBG AICore scheduler: invalid worker count %d for complete clusters", worker_count);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    std::vector<int64_t> inline_completed_task_refs;
-    std::vector<SchedulerTaskMetadata> task_metadata(static_cast<size_t>(total_tasks));
+    struct SchedulerStateScratch {
+        std::vector<int64_t> inline_completed_task_refs;
+        std::vector<SchedulerTaskMetadata> task_metadata;
+        std::vector<uint32_t> fanin_seen;
+        uint32_t fanin_seen_base{0};
+    };
+    struct SchedulerStateScratchLease {
+        std::mutex &mu;
+        std::vector<std::unique_ptr<SchedulerStateScratch>> &pool;
+        std::unique_ptr<SchedulerStateScratch> item;
+        SchedulerStateScratchLease(std::mutex &m, std::vector<std::unique_ptr<SchedulerStateScratch>> &p) :
+            mu(m),
+            pool(p) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!pool.empty()) {
+                item = std::move(pool.back());
+                pool.pop_back();
+            }
+            if (!item) item = std::make_unique<SchedulerStateScratch>();
+        }
+        ~SchedulerStateScratchLease() {
+            std::lock_guard<std::mutex> lock(mu);
+            if (pool.size() < 8) pool.push_back(std::move(item));
+        }
+        SchedulerStateScratchLease(const SchedulerStateScratchLease &) = delete;
+        SchedulerStateScratchLease &operator=(const SchedulerStateScratchLease &) = delete;
+    };
+    static std::mutex sched_scratch_mu;
+    static std::vector<std::unique_ptr<SchedulerStateScratch>> sched_scratch_pool;
+    SchedulerStateScratchLease sched_lease(sched_scratch_mu, sched_scratch_pool);
+    auto &inline_completed_task_refs = sched_lease.item->inline_completed_task_refs;
+    auto &task_metadata = sched_lease.item->task_metadata;
+    auto &fanin_seen = sched_lease.item->fanin_seen;
+    auto &fanin_seen_base = sched_lease.item->fanin_seen_base;
+    inline_completed_task_refs.clear();
+    task_metadata.resize(static_cast<size_t>(total_tasks));
+    if (fanin_seen.size() < static_cast<size_t>(total_tasks) ||
+        fanin_seen_base > UINT32_MAX - static_cast<uint32_t>(total_tasks) - 1U) {
+        fanin_seen.assign(static_cast<size_t>(total_tasks), 0);
+        fanin_seen_base = 0;
+    }
+    const uint32_t run_seen_base = fanin_seen_base;
+    fanin_seen_base += static_cast<uint32_t>(total_tasks);
     uint64_t classified = 0;
+    auto *storage_base = host_sm_handle.header->tasks.task_storage;
+    uint32_t *const fanin_seen_ptr = fanin_seen.data();
     // The progress byte is PENDING or COMPLETED throughout this walk, never
     // PUBLISHED: that value is stored only by the device dispatch path, which
     // has not run yet, and orch::prepare_task resets every claimed slot this
     // bind. So `is_completed` and its negation partition the tasks here, and a
     // future host-side publication would silently change what these tests mean.
     for (int64_t task_ref = 0; task_ref < total_tasks; ++task_ref) {
-        ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_ref);
+        if (task_ref + 4 < total_tasks) __builtin_prefetch(&storage_base[task_ref + 4], 0, 3);
+        if (task_ref + 2 < total_tasks && storage_base[task_ref + 2].payload.fanin_count > 0) {
+            __builtin_prefetch(storage_base[task_ref + 2].payload.fanin_data(), 0, 3);
+        }
+        auto &storage = storage_base[task_ref];
+        ChipTaskSlotState &slot = storage.slot;
+        const size_t t_idx = static_cast<size_t>(task_ref);
         if (slot.task_kind == TaskKind::GRAPH) {
+            task_metadata[t_idx] = SchedulerTaskMetadata{};
             ++classified;
             continue;
         }
-        const TaskDescriptor &task = slot.to_descriptor();
-        const TaskPayload &payload = slot.to_payload();
+        const TaskDescriptor &task = storage.task;
+        const TaskPayload &payload = storage.payload;
         bool inline_dispatch_task = false;
         if (task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
             payload.fanin_count > CHIP_MAX_FANIN || (payload.fanin_count > 0 && payload.fanin_data() == nullptr)) {
@@ -762,18 +815,24 @@ int create_scheduler_state(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto *fanins = payload.fanin_data();
+        const uint32_t seen_epoch = run_seen_base + static_cast<uint32_t>(task_ref) + 1U;
         for (int32_t i = 0; i < payload.fanin_count; ++i) {
-            if (fanins[i] < 0 || fanins[i] >= task_ref || std::find(fanins, fanins + i, fanins[i]) != fanins + i) {
+            const int32_t dep = fanins[i];
+            if (__builtin_expect(
+                    dep < 0 || dep >= task_ref || fanin_seen_ptr[static_cast<size_t>(dep)] == seen_epoch, 0
+                )) {
                 LOG_ERROR("A5 HBG calendar: invalid fanin at task ref=%" PRId64, task_ref);
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
+            fanin_seen_ptr[static_cast<size_t>(dep)] = seen_epoch;
         }
         LaneMask active_mask = slot.active_mask;
         if (slot.active_mask.is_empty()) {
             const bool control_shape = slot.logical_block_num == 1 && slot.total_required_subtasks == 0 &&
                                        !slot.task_attrs.requires_sync_start() && !slot.task_attrs.has_predicate();
-            const bool completed = host_sm_handle.header->tasks.is_completed(task_ref);
+            const bool completed = host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed);
             if (control_shape && completed && slot.task_attrs.allow_early_resolve()) {
+                task_metadata[t_idx] = SchedulerTaskMetadata{};
                 inline_completed_task_refs.push_back(task_ref);
                 continue;
             }
@@ -804,7 +863,7 @@ int create_scheduler_state(
         }
         if ((!inline_dispatch_task && (!slot.active_mask.is_valid() ||
                                        static_cast<uint32_t>(slot.total_required_subtasks) != expected_subtasks)) ||
-            host_sm_handle.header->tasks.is_completed(task_ref) ||
+            host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed) ||
             (slot.task_attrs.has_predicate() && (active_subtasks != 1 || logical_block_num != 1))) {
             LOG_ERROR(
                 "A5 HBG AICore scheduler: task ref=%" PRId64
@@ -827,7 +886,8 @@ int create_scheduler_state(
             }
         }
         const auto &predicate = payload.predicate;
-        if (!scheduler_dispatch_predicate_metadata_valid(
+        if (__builtin_expect(predicate.op != PredicateOp::NONE, 0) &&
+            !scheduler_dispatch_predicate_metadata_valid(
                 sm_layout::rebased_heap_addr(predicate.addr, heap), predicate.elem_size,
                 static_cast<uint8_t>(predicate.op)
             )) {
@@ -838,7 +898,7 @@ int create_scheduler_state(
             LOG_ERROR("A5 HBG AICore scheduler: sync-start task ref=%" PRId64 " must have block_num > 1", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        SchedulerTaskMetadata &metadata = task_metadata[static_cast<size_t>(task_ref)];
+        SchedulerTaskMetadata &metadata = task_metadata[t_idx];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(task.kernel_id[subtask_slot]);
         }
@@ -1173,7 +1233,15 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
+    if (graph_host_upload_count(*graph_state) == 0) {
+        auto segs = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
+        segs.end =
+            segs.scalar_pool + CHIP_ALIGN_UP(bind_usage.submitted_tasks * sizeof(DispatchPayload), CHIP_ALIGN_SIZE);
+        always_assert(segs.end <= static_cast<uint64_t>(INT32_MAX));
+        plan.device_segments = segs;
+    } else {
+        plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
+    }
     const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
