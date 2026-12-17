@@ -514,3 +514,35 @@ TEST(CalendarHandshakeRetirement, RejectsInvalidInputsAndInitializesReleasedBuff
     for (bool flag : released_oob)
         EXPECT_FALSE(flag);
 }
+
+TEST(CalendarHandshakeRetirement, PollCallbackSwitchesDeadlineOnAbortAndIsolatesSilentCore) {
+    constexpr uint32_t kExpectedExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    std::array<uint32_t, 2> acks{kExpectedExit, 0U};
+    std::array<AicoreTeardownControl, 2> controls{};
+    const std::array<AicoreHandshakeExitTarget, 2> targets{{{&acks[0], &controls[0]}, {&acks[1], &controls[1]}}};
+    bool released[2]{true, true};
+    struct PollState {
+        size_t calls{0};
+        size_t last_remaining{0};
+    } state{};
+
+    auto poll = [](void *ctx, size_t remaining, uint64_t current_deadline) -> uint64_t {
+        auto *s = static_cast<PollState *>(ctx);
+        ++s->calls;
+        s->last_remaining = remaining;
+        return s->calls >= 3 ? 0 : current_deadline;
+    };
+
+    EXPECT_EQ(
+        platform_retire_calendar_handshake_group(
+            targets.data(), targets.size(), kExpectedExit, UINT64_MAX, released, poll, &state
+        ),
+        -1
+    );
+    EXPECT_EQ(state.calls, 3u);
+    EXPECT_EQ(state.last_remaining, 1u);
+    EXPECT_TRUE(released[0]);
+    EXPECT_FALSE(released[1]);
+    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(__atomic_load_n(&controls[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
+}

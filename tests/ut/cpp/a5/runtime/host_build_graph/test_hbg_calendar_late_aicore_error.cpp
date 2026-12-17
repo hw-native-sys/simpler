@@ -51,6 +51,7 @@
 namespace {
 
 thread_local bool g_is_non_leader_peer = false;
+thread_local std::function<uint64_t()> g_run_clock;
 
 struct ClockHookState {
     std::function<uint64_t()> failed_init_clock;
@@ -69,6 +70,7 @@ struct ClockHookState {
 
 uint64_t get_sys_cnt_aicpu() {
     if (g_clock_hook.failed_init_clock) return g_clock_hook.failed_init_clock();
+    if (g_run_clock) return g_run_clock();
     if (g_clock_hook.enabled.load(std::memory_order_acquire) && g_clock_hook.executor != nullptr &&
         g_clock_hook.executor->hs_arrived_.load(std::memory_order_acquire) >= 2 &&
         !g_clock_hook.executor->hs_config_done_.load(std::memory_order_acquire)) {
@@ -97,6 +99,7 @@ uint64_t get_sys_cnt_aicpu() {
 }
 
 int32_t platform_aicpu_affinity_thread_idx() { return -1; }
+extern "C" uint64_t get_platform_phase_base() { return 0; }
 
 class AicoreLifecycleTestPeer {
 public:
@@ -659,4 +662,790 @@ TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithUrmaBeforeLastArri
     run_non_last_timeout_case(true);
 }
 
+struct alignas(128) OneshotMockImage {
+    static constexpr int32_t kWorkers = 3;
+    simpler::percounter::PercounterControl control{};
+    UrmaRunBinding binding{};
+    uint64_t sink_indices[2]{0, 1};
+    simpler::percounter::PercounterCounter counters[2]{};
+    simpler::percounter::PercounterGraphInvocation invocations[1]{};
+    simpler::percounter::PercounterGraphTemplate graph_template{1};
+    simpler::percounter::PercounterGraphPrepare prepare{};
+    alignas(128) simpler::percounter::CalendarRangeHeader calendar{};
+    simpler::percounter::CalendarLane lanes[kWorkers]{};
+    uint32_t worker_indices[kWorkers + 1]{};
+    uint32_t graph_order[1]{0};
+    uint64_t notify_slots[2]{};
+    alignas(64) simpler::percounter::CalendarExecutionRow rows[kWorkers]{};
+    alignas(ChipTaskStorage) uint64_t dummy_storage{0};
+    uint64_t dummy_callable{0x1000};
+
+    void init(uint32_t graphs, uint32_t *progress_word) {
+        const uint64_t cal = offsetof(OneshotMockImage, calendar);
+        notify_slots[0] = reinterpret_cast<uint64_t>(progress_word);
+        calendar.progress_notify = graphs != 0 ? notify_slots[0] : 0;
+        counters[0].completion_notify_address = reinterpret_cast<uint64_t>(progress_word);
+        counters[0].completion_notify_target = 1;
+        calendar.worker_count = kWorkers;
+        calendar.lanes_offset = static_cast<uint32_t>(offsetof(OneshotMockImage, lanes) - cal);
+        calendar.worker_index_offset = static_cast<uint32_t>(offsetof(OneshotMockImage, worker_indices) - cal);
+        calendar.graph_order_offset =
+            graphs != 0 ? static_cast<uint32_t>(offsetof(OneshotMockImage, graph_order) - cal) : 0;
+        calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(OneshotMockImage, notify_slots) - cal);
+        calendar.notify_slots_count = 1;
+        calendar.execution_bytes = static_cast<uint32_t>(sizeof(OneshotMockImage) - cal);
+        calendar.source_bytes =
+            graphs != 0 ? static_cast<uint32_t>(offsetof(OneshotMockImage, rows) - cal) : calendar.execution_bytes;
+        for (uint32_t w = 0; w < kWorkers; ++w)
+            lanes[w].rows_offset = static_cast<uint32_t>(offsetof(OneshotMockImage, rows) + w * sizeof(rows[0]) - cal);
+        if (graphs != 0) invocations[0] = {offsetof(OneshotMockImage, graph_template), 0, 1, 1, 0, 0, 0, 0};
+        control.task_count = 2 + graphs;
+        control.table_task_count = 2;
+        control.sink_count = 1;
+        control.sinks_offset = offsetof(OneshotMockImage, sink_indices);
+        control.counters_offset = offsetof(OneshotMockImage, counters);
+        control.graph_invocation_count = graphs;
+        control.graph_invocations_offset = offsetof(OneshotMockImage, invocations);
+        control.graph_prepare_offset = offsetof(OneshotMockImage, prepare);
+        control.calendar_offset = cal;
+        control.image_bytes = sizeof(OneshotMockImage);
+        control.graph_storage_address = reinterpret_cast<uint64_t>(&dummy_storage);
+        control.graph_storage_count = 1;
+        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_callable);
+        control.callable_addresses_count = 1;
+    }
+};
+
+class OneshotRun : public CalendarFinalizer {
+protected:
+    static constexpr uint64_t kBudget = SCHEDULER_TIMEOUT_CYCLES;
+    static constexpr int kWorkers = OneshotMockImage::kWorkers;
+
+    void start(int participants, bool with_urma = false) {
+        executor.reset_entry_state();
+        image.init(0, &progress_word);
+        if (with_urma) {
+            queue.init(43);
+            queue.post();
+            image.binding = queue.image.binding;
+            image.control.urma = {offsetof(OneshotMockImage, binding), 1, 0};
+            image.control.async_run_epoch = queue.image.control.async_run_epoch;
+        }
+        for (int w = 0; w < kWorkers; ++w)
+            reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
+        set_platform_regs(reinterpret_cast<uint64_t>(reg_ptrs.data()));
+        runtime.set_worker_count(kWorkers);
+        runtime.dev.aicpu_thread_num = participants;
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(image.control.rejected_exit)
+        );
+        for (int w = 0; w < kWorkers; ++w) {
+            auto &hs = runtime.get_workers()[w];
+            hs.physical_core_id = static_cast<uint32_t>(w);
+            hs.core_type = w == 0 ? CoreType::AIC : CoreType::AIV;
+            hs.aicore_done = static_cast<uint32_t>(w + 1);
+        }
+        ASSERT_EQ(aicpu_begin_native_invocation(participants, reinterpret_cast<uint64_t>(&result_storage)), 0);
+        std::future<int> peer;
+        if (participants == 2)
+            peer = std::async(std::launch::async, [&] {
+                return executor.init(&runtime);
+            });
+        const int rc = executor.init(&runtime);
+        if (peer.valid()) ASSERT_EQ(peer.get(), 0);
+        ASSERT_EQ(rc, 0);
+        ASSERT_NE(lifecycle, 0u);
+        ASSERT_FALSE(exited());
+    }
+
+    void use_prepared_graph(uint32_t boundaries = 0) {
+        image.init(1, &progress_word);
+        image.calendar.boundary_count = boundaries;
+        image.prepare.published_step = 1;
+        image.prepare.assembled_lane_cut = simpler::percounter::calendar_full_lane_cut(image.calendar);
+        executor.prepare_graphs_ = true;
+        executor.graph_prepare_initialized_.store(true);
+    }
+
+    bool exited() const { return (__atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE) & AICORE_LIFECYCLE_EXIT_BIT) != 0; }
+
+    void ack(int w) {
+        auto &hs = runtime.get_workers()[w];
+        hs.work_start_cycle = 100 + w;
+        hs.work_end_cycle = 250 + w;
+        hs.aicpu_ready = 0;
+        hs.aicore_done = 0;
+        const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&hs.retired_lifecycle, word | AICORE_LIFECYCLE_EXIT_BIT, __ATOMIC_RELEASE);
+    }
+
+    void ack_all() {
+        for (int w = 0; w < kWorkers; ++w)
+            ack(w);
+    }
+
+    DeviceRunTerminal finish(int rc, int peer_rc = 0) {
+        const int participants = executor.aicpu_thread_num_;
+        EXPECT_TRUE(executor.completion_gate_.claim_cleanup());
+        executor.deinit(&runtime);
+        executor.handoff_run_terminal();
+        aicpu_finish_native_invocation(0, rc);
+        if (participants == 2) aicpu_finish_native_invocation(1, peer_rc);
+        return device_run_result_terminal(region);
+    }
+
+    void TearDown() override {
+        g_run_clock = {};
+        set_platform_regs(0);
+    }
+
+    OneshotMockImage image{};
+    uint32_t progress_word{0};
+    HbgUrmaShutdownQueueFixture queue;
+    alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
+    std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
+};
+
+TEST_F(CalendarFinalizer, SupervisorDoesNotRenewAnAlreadyObservedCompletionAtFirstScan) {
+    OneshotMockImage image{};
+    uint32_t completed = 1;
+    uint32_t pending = 0;
+    image.init(0, &completed);
+    image.control.sink_count = 2;
+    image.calendar.notify_slots_count = 2;
+    image.notify_slots[1] = reinterpret_cast<uint64_t>(&pending);
+    image.counters[1].completion_notify_address = image.notify_slots[1];
+    image.counters[1].completion_notify_target = 1;
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        reinterpret_cast<uint64_t>(&lifecycle)
+    );
+    constexpr uint64_t budget = SCHEDULER_TIMEOUT_CYCLES;
+    uint64_t next = 0;
+    g_run_clock = [&] {
+        const uint64_t now = next;
+        next += budget / 10;
+        if (now >= 12 * budget / 10) pending = 1;
+        return now;
+    };
+    const int rc = simpler::percounter::percounter_supervise(&runtime, budget, 1, 0, [] {
+        return false;
+    });
+    g_run_clock = {};
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+}
+
+class SupervisorDelayedProbe : public CalendarFinalizer {
+protected:
+    uint64_t now{0};
+
+    int supervise(bool completed_peer, bool partial_credit, uint64_t finish_at = 110) {
+        OneshotMockImage image{};
+        uint32_t completed = 2;
+        uint32_t pending = 0;
+        image.init(0, completed_peer ? &completed : &pending);
+        image.counters[0].completion_notify_target = 2;
+        if (completed_peer) {
+            image.control.sink_count = 2;
+            image.calendar.notify_slots_count = 2;
+            image.notify_slots[1] = reinterpret_cast<uint64_t>(&pending);
+            image.counters[1].completion_notify_address = image.notify_slots[1];
+            image.counters[1].completion_notify_target = 2;
+        }
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+
+        // The supervisor resumes at 0.8T. One block alone cannot satisfy the two-credit sink.
+        uint64_t next = 0;
+        g_run_clock = [&] {
+            now = next;
+            next = now == 0 ? 80 : now + 10;
+            if (now == 80 && partial_credit) pending = 1;
+            if (now == finish_at) pending = 2;
+            return now;
+        };
+        const int rc = simpler::percounter::percounter_supervise(&runtime, 100, 1, 0, [] {
+            return false;
+        });
+        g_run_clock = {};
+        return rc;
+    }
+};
+
+TEST_F(SupervisorDelayedProbe, PartialSinkRenewsBudget) {
+    EXPECT_EQ(supervise(/*completed_peer=*/false, /*partial_credit=*/true), 0);
+}
+
+TEST_F(SupervisorDelayedProbe, PartialSinkAfterCompletedPeerRenewsBudget) {
+    EXPECT_EQ(supervise(/*completed_peer=*/true, /*partial_credit=*/true), 0);
+}
+
+TEST_F(SupervisorDelayedProbe, CompletedPeerAloneDoesNotRenewBudget) {
+    EXPECT_EQ(supervise(/*completed_peer=*/true, /*partial_credit=*/false), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, 100u);
+}
+
+TEST_F(SupervisorDelayedProbe, PartialSinkRenewsOnlyOnceOnStall) {
+    EXPECT_EQ(supervise(/*completed_peer=*/false, /*partial_credit=*/true, 250), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, 180u);
+}
+
+class SupervisorInterleavedProgress : public CalendarFinalizer {
+protected:
+    uint32_t a{0};
+    uint32_t b{0};
+    uint64_t now{0};
+
+    template <typename NextTick>
+    int supervise(NextTick next_tick) {
+        OneshotMockImage image{};
+        image.init(0, &a);
+        image.control.sink_count = 2;
+        image.calendar.notify_slots_count = 2;
+        image.notify_slots[1] = reinterpret_cast<uint64_t>(&b);
+        image.counters[0].completion_notify_target = 2;
+        image.counters[1].completion_notify_address = image.notify_slots[1];
+        image.counters[1].completion_notify_target = 2;
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+
+        uint64_t next = 0;
+        g_run_clock = [&] {
+            now = next;
+            next = next_tick();
+            return now;
+        };
+        const int rc = simpler::percounter::percounter_supervise(&runtime, 160, 1, 0, [] {
+            return false;
+        });
+        g_run_clock = {};
+        return rc;
+    }
+
+    int poll_after_a_completes() {
+        // The total is one at tick 20 and three at 102 in both peer cases.
+        return supervise([&] {
+            if (now == 21) a = 2;
+            if (now == 102) b = 1;
+            if (now == 222) b = 2;
+            return now == 22 ? 102 : now + 1;
+        });
+    }
+};
+
+TEST_F(SupervisorInterleavedProgress, PreviouslySampledPeerDoesNotRenew) {
+    b = 1;
+    EXPECT_EQ(poll_after_a_completes(), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, 182u);
+}
+
+TEST_F(SupervisorInterleavedProgress, NewPeerCreditRenews) {
+    a = 1;
+    EXPECT_EQ(poll_after_a_completes(), 0);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE);
+}
+
+TEST_F(SupervisorInterleavedProgress, DirectPollDoesNotRecountScannedSink) {
+    const int rc = supervise([&] {
+        // The scan sees A at 20, before the direct poll observes it at 100.
+        if (now == 20) a = 2;
+        if (now == 220) b = 2;
+        return now == 20 ? 100 : now + 1;
+    });
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, 180u);
+}
+
+class SupervisorDeferredProgress : public CalendarFinalizer {
+protected:
+    static constexpr uint64_t kBudget = 160;
+    OneshotMockImage image{};
+    uint32_t notification{0};
+    uint64_t now{0};
+
+    template <typename Tick>
+    int supervise(Tick tick) {
+        image.init(0, &notification);
+        image.calendar.has_deferred_tasks = 1;
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        uint64_t next = 0;
+        g_run_clock = [&] {
+            now = next++;
+            tick();
+            return now;
+        };
+        const int rc = simpler::percounter::percounter_supervise(&runtime, kBudget, 1, 0, [] {
+            return false;
+        });
+        g_run_clock = {};
+        return rc;
+    }
+
+    void register_before_deadline() {
+        // The periodic counter reads bracket the deadline at ticks 127 and 191.
+        if (now == kBudget - 1) {
+            image.control.async_registered = 1;
+            notification = 1U << 24;
+        }
+    }
+};
+
+TEST_F(SupervisorDeferredProgress, LateRegistrationAllowsCompletionAfterDeadline) {
+    const int rc = supervise([&] {
+        register_before_deadline();
+        if (now == kBudget + 10) {
+            image.control.async_settled = 1;
+            notification |= 1;
+        }
+    });
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE);
+    EXPECT_EQ(image.control.async_settled, 1u);
+}
+
+TEST_F(SupervisorDeferredProgress, LateRegistrationRenewsExactlyOneBudget) {
+    const int rc = supervise([&] {
+        register_before_deadline();
+    });
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, 2 * kBudget);
+}
+
+TEST_F(SupervisorDeferredProgress, BarrierSettlementAloneRenewsBudget) {
+    const int rc = supervise([&] {
+        // A barrier-only task settles without publishing a notification credit.
+        if (now == 0) image.control.async_registered = 1;
+        if (now == 63 + kBudget - 1) image.control.async_settled = 1;
+        if (now == 63 + kBudget + 10) notification = 1;
+    });
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE);
+}
+
+TEST_F(SupervisorDeferredProgress, NoRegistrationKeepsOriginalDeadline) {
+    const int rc = supervise([] {});
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(now, kBudget);
+}
+
+TEST_F(OneshotRun, OneshotNormalRunRetiresWithoutBroadcastingExit) {
+    ASSERT_NO_FATAL_FAILURE(start(2));
+    ack_all();
+    auto peer = std::async(std::launch::async, [&] {
+        return executor.run(&runtime);
+    });
+    const int rc = executor.run(&runtime);
+    const int peer_rc = peer.get();
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(peer_rc, 0);
+    EXPECT_FALSE(exited());
+    for (int w = 0; w < kWorkers; ++w)
+        EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(finish(rc, peer_rc).state, DeviceRunTerminalState::Succeeded);
+}
+
+TEST_F(OneshotRun, OneshotLaneErrorBroadcastsExitToUnblockPeersAndIsolatesSilentCore) {
+    ASSERT_NO_FATAL_FAILURE(start(2));
+    image.control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID);
+    ack(0);
+    // Partition zero already has all its ACKs on entry. Only its final check can broadcast EXIT.
+    const int rc = executor.run(&runtime);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    ASSERT_TRUE(exited());
+    ack(1);
+    const uint64_t deadline = executor.aicore_lifecycle_.oneshot_teardown_deadline();
+    ASSERT_NE(deadline, 0u);
+    g_run_clock = [deadline] {
+        return deadline + 1;
+    };
+    const int peer_rc = executor.run(&runtime);
+    EXPECT_EQ(peer_rc, rc);
+    EXPECT_FALSE(executor.aicore_lifecycle_.cores_retired());
+    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(runtime.get_teardown_gates()[2].post_close_release, 0u);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    const auto terminal = finish(rc, peer_rc);
+    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(terminal.code, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_F(OneshotRun, OneshotPeerReturnsLaneErrorWhileAbortOwnerIsBlocked) {
+    ASSERT_NO_FATAL_FAILURE(start(2));
+    // Model a materialized Graph whose publisher still holds the publication lock.
+    use_prepared_graph();
+    image.control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID);
+    ack_all();
+    __atomic_store_n(&image.prepare.publish_lock, uint64_t{1}, __ATOMIC_RELEASE);
+    testing::internal::CaptureStderr();
+    auto owner = std::async(std::launch::async, [&] {
+        return executor.run(&runtime);
+    });
+
+    // The abort owner sets aborted before taking publish_lock. Its peer has all local ACKs.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (__atomic_load_n(&image.prepare.aborted, __ATOMIC_ACQUIRE) == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    const bool claimed = __atomic_load_n(&image.prepare.aborted, __ATOMIC_ACQUIRE) != 0;
+    const int32_t error_at_claim = header().load(std::memory_order_acquire);
+    auto peer = std::async(std::launch::async, [&] {
+        return executor.run(&runtime);
+    });
+    const auto status = peer.wait_for(std::chrono::seconds(3));
+    const bool exit_before_unlock = exited();
+    __atomic_store_n(&image.prepare.publish_lock, uint64_t{0}, __ATOMIC_RELEASE);
+    const int peer_rc = peer.get();
+    const int owner_rc = owner.get();
+    const auto log = testing::internal::GetCapturedStderr();
+    const auto first = log.find("lane reported error");
+    EXPECT_NE(first, std::string::npos);
+    EXPECT_EQ(first, log.rfind("lane reported error"));
+
+    EXPECT_TRUE(claimed);
+    EXPECT_EQ(error_at_claim, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(exit_before_unlock);
+    EXPECT_EQ(peer_rc, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(owner_rc, peer_rc);
+    EXPECT_TRUE(exited());
+    EXPECT_EQ(finish(owner_rc, peer_rc).code, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_F(OneshotRun, OneshotEarlierHeaderErrorWinsOverLaneFailure) {
+    ASSERT_NO_FATAL_FAILURE(start(1));
+    header().store(SIMPLER_ERROR_INVALID_ARGS);
+    image.control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID);
+    ack_all();
+
+    testing::internal::CaptureStderr();
+    const int rc = executor.run(&runtime);
+    const auto log = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(log.find("lane reported error"), std::string::npos);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_TRUE(exited());
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(finish(rc).code, rc);
+}
+
+TEST_F(OneshotRun, OneshotWatchdogStallBroadcastsExitAndTimesOut) {
+    ASSERT_NO_FATAL_FAILURE(start(1));
+    uint64_t now = 0;
+    uint64_t exit_at = 0;
+    g_run_clock = [&] {
+        if (exited() && exit_at == 0) {
+            exit_at = now;
+            ack(0);
+            ack(1);
+        }
+        now += kBudget / 10;
+        return now;
+    };
+    const int rc = executor.run(&runtime);
+    EXPECT_GE(exit_at, kBudget);
+    EXPECT_LE(exit_at, kBudget + kBudget / 10);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_FALSE(executor.aicore_lifecycle_.cores_retired());
+    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(runtime.get_teardown_gates()[2].post_close_release, 0u);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    const auto terminal = finish(rc);
+    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(terminal.code, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+}
+
+TEST(CalendarProgressWatchdog, RenewsFromTheFirstProbeThatSeesProgress) {
+    constexpr uint64_t budget = 160;
+    constexpr uint64_t interval = budget / 16;
+    OneshotMockImage image{};
+    uint32_t credit = 0;
+    image.init(0, &credit);
+    for (uint64_t arrival = 1; arrival <= budget; ++arrival) {
+        SCOPED_TRACE(arrival);
+        simpler::percounter::CalendarProgressWatchdog watchdog(image.control, budget);
+        const uint64_t observed = (arrival + interval - 1) / interval * interval;
+        for (uint64_t now = 0; now <= observed + budget; ++now) {
+            credit = now >= arrival;
+            ASSERT_EQ(watchdog.stalled(image.calendar, now), now == observed + budget);
+        }
+    }
+}
+
+TEST(CalendarProgressWatchdog, ChecksForNewCreditsAtDeadlineBetweenProbes) {
+    OneshotMockImage image{};
+    uint32_t credit = 0;
+    image.init(0, &credit);
+    simpler::percounter::CalendarProgressWatchdog watchdog(image.control, 160);
+    EXPECT_FALSE(watchdog.stalled(image.calendar, 0));
+    EXPECT_FALSE(watchdog.stalled(image.calendar, 157));
+    // The next regular probe is due at 167, but the original deadline is 160.
+    credit = 1;
+    EXPECT_FALSE(watchdog.stalled(image.calendar, 160));
+    EXPECT_FALSE(watchdog.stalled(image.calendar, 319));
+    EXPECT_TRUE(watchdog.stalled(image.calendar, 320));
+}
+
+TEST(CalendarProgressWatchdog, DistinguishesOneTickFromDisabledAcrossCounterWrap) {
+    OneshotMockImage image{};
+    uint32_t credit = 0;
+    image.init(0, &credit);
+    simpler::percounter::CalendarProgressWatchdog disabled(image.control, 0);
+    simpler::percounter::CalendarProgressWatchdog one_tick(image.control, 1);
+    EXPECT_FALSE(disabled.stalled(image.calendar, UINT64_MAX));
+    EXPECT_FALSE(one_tick.stalled(image.calendar, UINT64_MAX));
+    EXPECT_FALSE(disabled.stalled(image.calendar, 0));
+    EXPECT_TRUE(one_tick.stalled(image.calendar, 0));
+}
+
+class OneshotEarlyProgress : public OneshotRun,
+                             public ::testing::WithParamInterface<bool> {
+protected:
+    void run_case(uint64_t credit_at, uint64_t finish_at, bool expect_timeout) {
+        ASSERT_NO_FATAL_FAILURE(start(1));
+        const bool graph = GetParam();
+        uint32_t second_sink = 0;
+        if (graph) {
+            use_prepared_graph(/*boundaries=*/1);
+        } else {
+            image.control.sink_count = 2;
+            image.calendar.notify_slots_count = 2;
+            image.notify_slots[1] = reinterpret_cast<uint64_t>(&second_sink);
+            image.counters[1].completion_notify_address = image.notify_slots[1];
+            image.counters[1].completion_notify_target = 1;
+        }
+
+        // A single credit, with no retirement or other progress until finish_at.
+        uint64_t next = 0;
+        uint64_t last_sample = 0;
+        uint64_t exit_at = 0;
+        bool credited = false;
+        bool completed = false;
+        g_run_clock = [&] {
+            const auto sample = next;
+            next += kBudget / 80;
+            if (sample == credit_at) {
+                progress_word = 1;
+                credited = true;
+            }
+            if (exited() && exit_at == 0) {
+                // EXIT precedes the clock read that sets the teardown deadline.
+                exit_at = last_sample;
+                ack_all();
+            } else if (sample == finish_at) {
+                if (graph) progress_word += kWorkers;
+                else second_sink = 1;
+                completed = true;
+                ack_all();
+            }
+            last_sample = sample;
+            return sample;
+        };
+        const int rc = executor.run(&runtime);
+        g_run_clock = {};
+        EXPECT_TRUE(credited);
+        EXPECT_EQ(completed, !expect_timeout);
+        EXPECT_EQ(exited(), expect_timeout);
+        EXPECT_EQ(rc, expect_timeout ? -SIMPLER_ERROR_SCHEDULER_TIMEOUT : 0);
+        if (expect_timeout) {
+            EXPECT_GE(exit_at, credit_at + kBudget);
+            EXPECT_LE(exit_at, credit_at + kBudget + kBudget / 16);
+        }
+        const auto terminal = finish(rc);
+        EXPECT_EQ(terminal.state, expect_timeout ? DeviceRunTerminalState::Failed : DeviceRunTerminalState::Succeeded);
+        EXPECT_EQ(terminal.code, rc);
+    }
+};
+
+TEST_P(OneshotEarlyProgress, FinishesAfterOriginalDeadline) {
+    run_case(4 * kBudget / 10, 11 * kBudget / 10, /*expect_timeout=*/false);
+}
+
+TEST_P(OneshotEarlyProgress, TimesOutAfterFullRenewedBudget) {
+    run_case(4 * kBudget / 10, 2 * kBudget, /*expect_timeout=*/true);
+}
+
+// A peer can finish at launch while another worker holds the caller for 1.25 budgets.
+TEST_P(OneshotEarlyProgress, StartupCreditDoesNotHideBoundedStall) {
+    run_case(0, 5 * kBudget / 4, /*expect_timeout=*/true);
+}
+
+TEST_P(OneshotEarlyProgress, BoundedStallAfterFirstProbeStillTimesOut) {
+    // Progress at 0.15T, then a 1.25T stall. A scan at 0.5T would report it too late.
+    run_case(3 * kBudget / 20, 7 * kBudget / 5, /*expect_timeout=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(Calendar, OneshotEarlyProgress, ::testing::Bool(), [](const auto &info) {
+    return info.param ? "GraphBoundary" : "OrdinarySink";
+});
+
+TEST_F(OneshotRun, OneshotRegistrationRenewsTheFullProgressBudget) {
+    image.calendar.has_deferred_tasks = 1;
+    ASSERT_NO_FATAL_FAILURE(start(1));
+    uint64_t now = 0;
+    g_run_clock = [&] {
+        const auto sample = now;
+        now += kBudget / 10;
+        if (sample == 4 * kBudget / 10) {
+            image.control.async_registered = 1;
+            progress_word = 1U << 24;
+        }
+        if (sample == 11 * kBudget / 10) {
+            image.control.async_settled = 1;
+            progress_word |= 1;
+            ack_all();
+        }
+        return sample;
+    };
+    const int rc = executor.run(&runtime);
+    EXPECT_EQ(image.control.async_settled, 1u);
+    EXPECT_EQ(rc, 0);
+    EXPECT_FALSE(exited());
+    EXPECT_EQ(finish(rc).state, DeviceRunTerminalState::Succeeded);
+}
+
+class OneshotDeadlineProgress : public OneshotRun,
+                                public ::testing::WithParamInterface<bool> {
+protected:
+    void run_case(bool stall) {
+        image.calendar.has_deferred_tasks = 1;
+        ASSERT_NO_FATAL_FAILURE(start(1));
+        const bool settlement = GetParam();
+        if (settlement) image.control.async_registered = 1;
+        const uint64_t finish_at = stall ? 3 * kBudget : 11 * kBudget / 10;
+        uint64_t next = 0;
+        uint64_t last_sample = 0;
+        uint64_t exit_at = 0;
+        g_run_clock = [&] {
+            const uint64_t sample = next;
+            next += kBudget / 10;
+            // The device publishes progress between the counter read and the clock sample.
+            if (sample == kBudget) {
+                if (settlement) {
+                    image.control.async_settled = 1;
+                } else {
+                    image.control.async_registered = 1;
+                    progress_word = 1U << 24;
+                }
+            }
+            if (exited() && exit_at == 0) {
+                exit_at = last_sample;
+                ack_all();
+            } else if (sample == finish_at) {
+                image.control.async_settled = 1;
+                progress_word |= 1;
+                ack_all();
+            }
+            last_sample = sample;
+            return sample;
+        };
+        const int rc = executor.run(&runtime);
+        g_run_clock = {};
+        EXPECT_EQ(exited(), stall);
+        EXPECT_EQ(exit_at, stall ? 2 * kBudget : 0);
+        EXPECT_EQ(rc, stall ? -SIMPLER_ERROR_SCHEDULER_TIMEOUT : 0);
+        EXPECT_EQ(finish(rc).code, rc);
+    }
+};
+
+TEST_P(OneshotDeadlineProgress, AllowsCompletionAfterDeadline) { run_case(false); }
+TEST_P(OneshotDeadlineProgress, RenewsOnlyOnceOnStall) { run_case(true); }
+
+INSTANTIATE_TEST_SUITE_P(Calendar, OneshotDeadlineProgress, ::testing::Bool(), [](const auto &info) {
+    return info.param ? "BarrierSettlement" : "Registration";
+});
+
+TEST_F(OneshotRun, OneshotUnsettledRegistrationStillTimesOut) {
+    image.calendar.has_deferred_tasks = 1;
+    ASSERT_NO_FATAL_FAILURE(start(1));
+    uint64_t now = 0;
+    uint64_t exit_at = 0;
+    const uint64_t registration = 7 * kBudget / 10;
+    g_run_clock = [&] {
+        const auto sample = now;
+        now += kBudget / 10;
+        if (sample == registration) {
+            image.control.async_registered = 1;
+            progress_word = 1U << 24;
+        }
+        if (exited() && exit_at == 0) {
+            exit_at = sample;
+            ack_all();
+        }
+        return sample;
+    };
+    const int rc = executor.run(&runtime);
+    EXPECT_GE(exit_at, registration + kBudget);
+    EXPECT_LE(exit_at, registration + kBudget + 2 * kBudget / 10);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_TRUE(executor.aicore_lifecycle_.cores_retired());
+    EXPECT_EQ(finish(rc).code, rc);
+}
+
+TEST_F(OneshotRun, OneshotUrmaStallDoesNotDrainLiveQueues) {
+    ASSERT_NO_FATAL_FAILURE(start(2, true));
+    ack(0);
+    uint64_t now = 0;
+    g_run_clock = [&] {
+        return now += kBudget / 10;
+    };
+    const int rc = executor.run(&runtime);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_TRUE(exited());
+    const int peer_rc = executor.run(&runtime);
+    EXPECT_EQ(peer_rc, rc);
+    EXPECT_EQ(finish(rc, peer_rc).code, rc);
+    EXPECT_EQ(image.control.urma_drain.state, UrmaDrainState::CORES_NOT_RETIRED);
+    EXPECT_EQ(queue.sq_tail, 0u);
+    EXPECT_EQ(queue.cq_tail, 0u);
+    EXPECT_EQ(queue.cq_db, 0u);
+}
+
+TEST_F(OneshotRun, OneshotUrmaWaitFollowsTheActivePartitionProgress) {
+    ASSERT_NO_FATAL_FAILURE(start(2, true));
+    image.counters[0].completion_notify_target = 6;
+    ack(0);
+    uint64_t now = 0;
+    std::future<int> peer;
+    // The first participant owns only worker zero. The other workers finish after six credits.
+    g_run_clock = [&] {
+        const auto sample = now;
+        if (executor.retirement_arrived_.load() != 1 || peer.valid()) return sample;
+        now += kBudget / 5;
+        if (sample != 0) ++progress_word;
+        if (progress_word == 6) {
+            EXPECT_EQ(queue.sq_tail, 0u);
+            ack(1);
+            ack(2);
+            peer = std::async(std::launch::async, [&] {
+                return executor.run(&runtime);
+            });
+        }
+        return sample;
+    };
+    const int rc = executor.run(&runtime);
+    ASSERT_TRUE(peer.valid());
+    const int peer_rc = peer.get();
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(peer_rc, 0);
+    EXPECT_FALSE(exited());
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE);
+    EXPECT_EQ(finish(rc, peer_rc).state, DeviceRunTerminalState::Succeeded);
+    EXPECT_EQ(image.control.urma_drain.state, UrmaDrainState::READY);
+    EXPECT_EQ(image.control.urma_drain.completed_epoch, 43u);
+    EXPECT_EQ(queue.sq_tail, 1u);
+    EXPECT_EQ(queue.cq_tail, 1u);
+    EXPECT_EQ(queue.cq_db, 1u);
+}
 }  // namespace

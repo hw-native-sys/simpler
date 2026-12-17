@@ -589,7 +589,8 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
         }
         (void)aicore_lifecycle_.settle_run_diagnostics(runtime, false);
         aicore_lifecycle_.deinit();
-        completion_gate_.reset();
+        completion_gate_.reset_relaxed();
+        terminal_.reset_relaxed();
         shutdown_ready_.store(false, std::memory_order_relaxed);
         shutdown_signaled_.store(0, std::memory_order_relaxed);
         retirement_arrived_.store(0, std::memory_order_relaxed);
@@ -625,26 +626,35 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         );
         return -1;
     }
-    const bool broadcast_exit = aicore_lifecycle_.uses_lifecycle_broadcast();
-    if (thread_idx == aicpu_thread_num_ - 1) {
-        run_status_.store(supervise(runtime, thread_idx), std::memory_order_release);
-        if (broadcast_exit) aicore_lifecycle_.signal_shutdown_partition(thread_idx);
-        shutdown_ready_.store(true, std::memory_order_release);
+    int32_t run_rc = 0;
+    int32_t shutdown_rc = 0;
+    auto *control = simpler::percounter::percounter_control(runtime);
+    const bool parallel_urma = control != nullptr && control->urma.count != 0 && aicpu_thread_num_ > 1;
+    if (can_retire_without_supervisor(runtime)) {
+        run_oneshot_partition(runtime, thread_idx, parallel_urma, &run_rc, &shutdown_rc);
     } else {
-        await_shutdown(runtime, thread_idx);
-    }
+        const bool broadcast_exit = aicore_lifecycle_.uses_lifecycle_broadcast();
+        if (thread_idx == aicpu_thread_num_ - 1) {
+            run_status_.store(supervise(runtime, thread_idx), std::memory_order_release);
+            if (broadcast_exit) aicore_lifecycle_.signal_shutdown_partition(thread_idx);
+            shutdown_ready_.store(true, std::memory_order_release);
+        } else {
+            await_shutdown(runtime, thread_idx);
+        }
 
-    int32_t run_rc = run_status_.load(std::memory_order_acquire);
-    if (args_dump_services_ != nullptr) args_dump_services_[thread_idx].stop();
-    if (!broadcast_exit) {
-        aicore_lifecycle_.signal_shutdown_partition(thread_idx);
-        run_rc = join_retirement_barrier(runtime, shutdown_signaled_, aicpu_thread_num_, run_rc);
+        run_rc = run_status_.load(std::memory_order_acquire);
+        if (args_dump_services_ != nullptr) args_dump_services_[thread_idx].stop();
+        if (!broadcast_exit) {
+            aicore_lifecycle_.signal_shutdown_partition(thread_idx);
+            run_rc = join_retirement_barrier(runtime, shutdown_signaled_, aicpu_thread_num_, run_rc);
+        }
+        shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime);
+        if (parallel_urma) {
+            run_rc = join_retirement_barrier(runtime, retirement_arrived_, aicpu_thread_num_, run_rc);
+        }
     }
-    int32_t shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime);
-    if (auto *control = simpler::percounter::percounter_control(runtime);
-        control != nullptr && control->urma.count != 0 && aicpu_thread_num_ > 1) {
+    if (parallel_urma) {
         if (thread_idx == 0) parallel_urma_drained_ = true;
-        run_rc = join_retirement_barrier(runtime, retirement_arrived_, aicpu_thread_num_, run_rc);
         urma_partition_reports_[thread_idx] = simpler::percounter::inspect_shutdown_urma_device_partition(
             *control, aicore_lifecycle_.cores_retired(), scheduler_timeout_cycles(), thread_idx, aicpu_thread_num_
         );
@@ -744,26 +754,26 @@ void AicpuExecutor::handoff_run_terminal() {
 void AicpuExecutor::reset_entry_state() {
     // Only invocation-private coordination is reset. The terminal publisher
     // and resource owners remain valid through teardown and publication.
-    completion_gate_.reset();
-    terminal_.reset();
-    normal_path_claims_.store(0, std::memory_order_release);
-    shutdown_ready_.store(false, std::memory_order_release);
-    shutdown_signaled_.store(0, std::memory_order_release);
-    retirement_arrived_.store(0, std::memory_order_release);
-    graph_prepare_initialized_.store(false, std::memory_order_release);
+    completion_gate_.reset_relaxed();
+    terminal_.reset_relaxed();
+    normal_path_claims_.store(0, std::memory_order_relaxed);
+    shutdown_ready_.store(false, std::memory_order_relaxed);
+    shutdown_signaled_.store(0, std::memory_order_relaxed);
+    retirement_arrived_.store(0, std::memory_order_relaxed);
+    graph_prepare_initialized_.store(false, std::memory_order_relaxed);
     parallel_urma_drained_ = false;
-    run_status_.store(0, std::memory_order_release);
+    run_status_.store(0, std::memory_order_relaxed);
     aicpu_thread_num_ = 0;
-    init_done_.store(false, std::memory_order_release);
-    init_failed_.store(false, std::memory_order_release);
-    hs_setup_done_.store(false, std::memory_order_release);
-    hs_config_done_.store(false, std::memory_order_release);
-    hs_arrived_.store(0, std::memory_order_release);
-    hs_release_arrived_.store(0, std::memory_order_release);
-    hs_thread_seq_.store(0, std::memory_order_release);
-    thread_idx_.store(0, std::memory_order_release);
-    init_failure_arrived_.store(0, std::memory_order_release);
+    init_failed_.store(false, std::memory_order_relaxed);
+    hs_setup_done_.store(false, std::memory_order_relaxed);
+    hs_config_done_.store(false, std::memory_order_relaxed);
+    hs_arrived_.store(0, std::memory_order_relaxed);
+    hs_release_arrived_.store(0, std::memory_order_relaxed);
+    hs_thread_seq_.store(0, std::memory_order_relaxed);
+    thread_idx_.store(0, std::memory_order_relaxed);
+    init_failure_arrived_.store(0, std::memory_order_relaxed);
     reset_early_graph_state();
+    init_done_.store(false, std::memory_order_release);
 }
 
 void AicpuExecutor::deinit(Runtime * /*runtime*/) {

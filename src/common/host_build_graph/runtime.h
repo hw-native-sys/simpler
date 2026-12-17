@@ -104,8 +104,9 @@
  * - aicpu_ready: the AICPU's per-worker start publication on WSE.
  *   A5 calendar lanes wait for START on the shared SoC SRAM word.
  * - aicore_done: AICore publishes this marker after physical_core_id and core_type.
- *   AICPU clears it after acknowledged retirement.
- *   A rejected A5 lane without a retirement owner withdraws its own marker.
+ *   An accepted A5 Calendar lane clears both startup markers before its retirement ACK.
+ *   A rejected A5 lane withdraws its own marker. On register paths AICPU clears the
+ *   markers after acknowledged retirement and window close.
  * - task: Written by AICPU before window-open and read by AICore after window-open.
  *   A5 obtains its calendar control address from scheduler_bootstrap.
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
@@ -119,7 +120,7 @@ struct Handshake {
     volatile uint32_t physical_core_id;   // Physical core ID (reported by AICore with aicore_done)
     volatile uint64_t work_start_cycle;   // First business kernel on this core; zero when no kernel executed
     volatile uint64_t work_end_cycle;     // Last business kernel on this core, after its output store barrier
-    volatile uint32_t retired_lifecycle;  // Calendar EXIT generation echoed after quiescence
+    volatile uint32_t retired_lifecycle;  // Calendar EXIT generation published after quiescence
 } __attribute__((aligned(64)));
 
 // The AICore owns this line's writeback: it flushes the whole line with
@@ -140,6 +141,20 @@ static_assert(offsetof(Handshake, physical_core_id) == 20);
 static_assert(offsetof(Handshake, work_start_cycle) == 24);
 static_assert(offsetof(Handshake, work_end_cycle) == 32);
 static_assert(offsetof(Handshake, retired_lifecycle) == 40);
+
+/** Check whether a retired report still holds non-zero startup handshake
+ * markers. A5 HBG Calendar workers self-clear both fields alongside their final
+ * `retired_lifecycle` writeback, so steady-state teardown skips dirtying this
+ * cache line while a fresh launch clears `retired_lifecycle` before reporting.
+ */
+inline bool aicore_retired_report_needs_invalidation(const volatile Handshake *handshake) {
+#if defined(__CCE_AICORE__)
+    return handshake->aicore_done != 0 || handshake->aicpu_ready != 0;
+#else
+    return __atomic_load_n(&handshake->aicore_done, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&handshake->aicpu_ready, __ATOMIC_RELAXED) != 0;
+#endif
+}
 
 // Only the retirement owner can clear the Calendar ACK after releasing a worker.
 inline void aicore_invalidate_retired_report(Handshake *report) {

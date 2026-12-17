@@ -57,6 +57,11 @@ public:
         cleanup_ready_.store(false, std::memory_order_release);
     }
 
+    void reset_relaxed() {
+        arrived_.store(0, std::memory_order_relaxed);
+        cleanup_ready_.store(false, std::memory_order_relaxed);
+    }
+
 private:
     std::atomic<int32_t> arrived_{0};
     std::atomic<bool> cleanup_ready_{false};

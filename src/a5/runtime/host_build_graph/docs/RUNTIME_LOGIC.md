@@ -19,8 +19,16 @@
    `sync_start` rendezvous, runs the kernel and retires the row. The output
    fence precedes DONE publication. A deferred row frees the physical lane
    before its DONE credit, which a polling consumer or lane boundary publishes.
-6. AICPU observes the run's sink thresholds and deferred settlement, then
-   requests exit. It waits for confirmed retirement before reusing the run's
+6. On normal completion in `Start`, each calendar lane derives `EXIT` from
+   `START` and self-retires into coherent `Handshake::retired_lifecycle`
+   (only pre-start `Retire` lanes retire from the observed
+   `EXIT` word). When diagnostic dumps and chip swimlane collection are
+   disabled, AICPU skips sink polling and unconditional `EXIT` broadcasts,
+   instead monitoring `lane_error`, Graph prepare failures, and its two-stage
+   stall watchdog (publishing `EXIT` on demand upon fault or timeout); otherwise
+   AICPU observes sink thresholds and deferred settlement before requesting
+   `EXIT` on completion or error. In both modes, AICPU waits for confirmed
+   `retired_lifecycle` (and `post_close_release` gating) before reusing run
    storage or collecting staged PMU records.
 
 See the [calendar scheduler](../README.md) for hardware boundaries, SoC SRAM

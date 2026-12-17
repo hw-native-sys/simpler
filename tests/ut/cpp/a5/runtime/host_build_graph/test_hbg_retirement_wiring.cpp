@@ -43,6 +43,8 @@ struct RetireCall {
 
 struct HandshakeRetireCall {
     uint32_t expected_exit_signal{0};
+    uint64_t deadline{0};
+    bool has_poll_fn{false};
     std::vector<const volatile uint32_t *> acks;
     std::vector<AicoreTeardownControl *> gates;
 };
@@ -97,10 +99,13 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
 }
 
 int32_t platform_retire_calendar_handshake_group(
-    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t, bool *released
+    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
+    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *
 ) {
     HandshakeRetireCall call;
     call.expected_exit_signal = expected_exit_signal;
+    call.deadline = deadline;
+    call.has_poll_fn = poll_fn != nullptr;
     for (size_t i = 0; i < count; ++i) {
         call.acks.push_back(targets[i].retired_lifecycle);
         call.gates.push_back(targets[i].teardown);
@@ -114,6 +119,15 @@ int32_t platform_retire_calendar_handshake_group(
         handshake_retire_calls.push_back(std::move(call));
     }
     return handshake_retirement_result;
+}
+
+int32_t platform_retire_calendar_handshake_group(
+    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
+    bool *released
+) {
+    return platform_retire_calendar_handshake_group(
+        targets, count, expected_exit_signal, deadline, released, nullptr, nullptr
+    );
 }
 
 void platform_signal_aicore_exit(uint64_t reg_addr) { exit_signals.push_back(reg_addr); }
@@ -650,6 +664,7 @@ TEST_F(HbgRetirementWiring, UsesHandshakeRetirementInCalendarModeAndIsolatesSile
     ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
     EXPECT_TRUE(retire_calls.empty());
     ASSERT_EQ(handshake_retire_calls.size(), 1u);
+    EXPECT_FALSE(handshake_retire_calls[0].has_poll_fn);
     EXPECT_EQ(handshake_retire_calls[0].expected_exit_signal, expected_exit);
     EXPECT_EQ(
         handshake_retire_calls[0].acks, (std::vector<const volatile uint32_t *>{
@@ -676,6 +691,86 @@ TEST_F(HbgRetirementWiring, UsesHandshakeRetirementInCalendarModeAndIsolatesSile
     EXPECT_NE(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
     EXPECT_EQ(AicoreLifecycleTestPeer::retired_cores(lifecycle), 1);
     EXPECT_FALSE(lifecycle.settle_run_diagnostics(runtime.get(), /*graph_completed=*/true));
+}
+
+TEST_F(HbgRetirementWiring, OneshotAbortPublishesExitWordAndResetsCleanlyOnDeinit) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(3);
+    std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
+    alignas(32) uint32_t lifecycle_word = 0;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+    );
+
+    auto test_poll = +[](void *, size_t, uint64_t deadline) {
+        return deadline;
+    };
+    AicoreLifecycle lifecycle;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int i = 0; i < 3; ++i) {
+        runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    }
+    lifecycle.handshake_partition(runtime.get(), 0, 1);
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    EXPECT_EQ(lifecycle_word, 2U);
+    EXPECT_EQ(lifecycle.oneshot_teardown_deadline(), 0U);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get(), test_poll, nullptr), 0);
+    ASSERT_EQ(handshake_retire_calls.size(), 1u);
+    EXPECT_TRUE(handshake_retire_calls[0].has_poll_fn);
+    EXPECT_EQ(handshake_retire_calls[0].deadline, std::numeric_limits<uint64_t>::max());
+
+    EXPECT_TRUE(lifecycle.claim_oneshot_abort());
+    EXPECT_FALSE(lifecycle.claim_oneshot_abort());
+    lifecycle.complete_oneshot_abort();
+    EXPECT_EQ(lifecycle_word, 2U | AICORE_LIFECYCLE_EXIT_BIT);
+    EXPECT_NE(lifecycle.oneshot_teardown_deadline(), 0U);
+    handshake_retire_calls.clear();
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get(), test_poll, nullptr), 0);
+    ASSERT_EQ(handshake_retire_calls.size(), 1u);
+    EXPECT_TRUE(handshake_retire_calls[0].has_poll_fn);
+    EXPECT_EQ(handshake_retire_calls[0].deadline, lifecycle.oneshot_teardown_deadline());
+
+    lifecycle.deinit();
+    EXPECT_EQ(lifecycle.oneshot_teardown_deadline(), 0U);
+    EXPECT_TRUE(lifecycle.claim_oneshot_abort());
+}
+
+TEST_F(HbgRetirementWiring, SteadySelfClearedReportsSkipDirtyClearWhileFallbackClearsAllMarkers) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(3);
+    std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
+    alignas(32) uint32_t lifecycle_word = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+    );
+
+    AicoreLifecycle lifecycle;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int i = 0; i < 3; ++i) {
+        runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    }
+    lifecycle.handshake_partition(runtime.get(), 0, 1);
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    const uint32_t expected_exit = (lifecycle_word & AICORE_LIFECYCLE_GENERATION_MASK) | AICORE_LIFECYCLE_EXIT_BIT;
+
+    // Workers 0 and 1 self-cleared startup markers alongside their exit ACK.
+    // Worker 2 represents an asymmetric fallback report with non-zero startup markers.
+    for (int i = 0; i < 3; ++i) {
+        runtime->get_workers()[i].retired_lifecycle = expected_exit;
+        runtime->get_workers()[i].aicore_done = (i == 2) ? 3u : 0u;
+        runtime->get_workers()[i].aicpu_ready = (i == 2) ? 1u : 0u;
+    }
+
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    EXPECT_EQ(runtime->get_workers()[0].retired_lifecycle, expected_exit);
+    EXPECT_EQ(runtime->get_workers()[1].retired_lifecycle, expected_exit);
+    EXPECT_EQ(runtime->get_workers()[2].retired_lifecycle, 0u);
+    EXPECT_EQ(runtime->get_workers()[2].aicore_done, 0u);
+    EXPECT_EQ(runtime->get_workers()[2].aicpu_ready, 0u);
 }
 
 TEST_F(HbgRetirementWiring, FallsBackToCondGroupWhenLifecycleNotifyIsAbsent) {
@@ -709,6 +804,33 @@ TEST(HandshakeReport, ReuseRequiresNewPublicationAndPreservesWorkWindow) {
         EXPECT_EQ(report.work_start_cycle, 100u);
         EXPECT_EQ(report.work_end_cycle, 200u);
     }
+}
+
+TEST(HandshakeReport, RetiredReportInvalidationTracksStartupMarkersOnly) {
+    Handshake report{};
+    report.physical_core_id = 7u;
+    report.work_start_cycle = 100u;
+    report.work_end_cycle = 200u;
+    report.retired_lifecycle = 0xdead0001u;
+    EXPECT_FALSE(aicore_retired_report_needs_invalidation(&report));
+
+    report.aicore_done = 2u;
+    EXPECT_TRUE(aicore_retired_report_needs_invalidation(&report));
+    aicore_invalidate_retired_report(&report);
+    EXPECT_FALSE(aicore_retired_report_needs_invalidation(&report));
+    EXPECT_EQ(report.aicore_done, 0u);
+    EXPECT_EQ(report.retired_lifecycle, 0u);
+    EXPECT_EQ(report.physical_core_id, 7u);
+    EXPECT_EQ(report.work_start_cycle, 100u);
+    EXPECT_EQ(report.work_end_cycle, 200u);
+
+    report.aicpu_ready = 1u;
+    report.retired_lifecycle = 0xdead0003u;
+    EXPECT_TRUE(aicore_retired_report_needs_invalidation(&report));
+    aicore_invalidate_retired_report(&report);
+    EXPECT_FALSE(aicore_retired_report_needs_invalidation(&report));
+    EXPECT_EQ(report.aicpu_ready, 0u);
+    EXPECT_EQ(report.retired_lifecycle, 0u);
 }
 
 TEST(HandshakeReport, WorkWindowUsesChipEndpointsRatherThanCoreDurationSum) {

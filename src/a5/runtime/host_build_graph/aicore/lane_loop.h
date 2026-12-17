@@ -48,9 +48,8 @@ namespace {
 
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
-// The lifecycle word is shared by all lanes, including ones idle for the entire graph.
+// Minimum cycle interval between mid-run EXIT polls on shared SoC SRAM.
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 384;
-inline constexpr uint64_t PERCOUNTER_EXIT_POLL_STRIDE_CYCLES = 4;
 
 struct LaneConfig {
     uint32_t dispatch_replica{0};
@@ -908,9 +907,9 @@ inline __aicore__ void percounter_store_retired_lifecycle(__gm__ volatile uint32
 /**
  * A percounter AICore, from its startup report to its GM exit acknowledgement.
  *
- * The lane samples the lifecycle generation before reporting, waits for START,
- * executes its ranges, echoes the observed EXIT generation in Handshake, and
- * waits on `post_close_release`.
+ * A lane admitted by START derives its retirement word from that generation.
+ * A lane retired before START echoes the observed EXIT word. Both wait on
+ * `post_close_release` after publishing their acknowledgement.
  */
 template <bool Empty = false>
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
@@ -1040,29 +1039,27 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         {
             work_window = run_percounter_lane<Empty, early>(control, block_idx, core_type, lifecycle, binding, cfg);
         }
-        // Publish non-zero work_window endpoints and drain to GM before waiting for
-        // EXIT so active cores flush off the EXIT->ACK critical path, idle cores
-        // reuse the {0, 0} endpoints already flushed at startup, and retired_lifecycle
-        // is never written until both endpoints have drained.
+        // Normal completion already retired all work and trailing barriers on
+        // this lane; derive the EXIT word directly from START to avoid a
+        // trailing SoC SRAM poll round-trip.
+        exit_signal = launch_signal | AICORE_LIFECYCLE_EXIT_BIT;
+    }
+    OUT_OF_ORDER_STORE_BARRIER();
+    if (admission == PercounterAdmission::Start) {
         if (work_window.start_cycle != 0 || work_window.end_cycle != 0) {
-            OUT_OF_ORDER_STORE_BARRIER();
             handshake->work_start_cycle = work_window.start_cycle;
             handshake->work_end_cycle = work_window.end_cycle;
-            dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
-            dsb((mem_dsb_t)0);
-        }
-        // A finished lane can be idle for most of the run. Space its SRAM reads
-        // so retired lanes do not consume the active workers' notification bandwidth.
-        const uint64_t poll_cycles =
-            PERCOUNTER_EXIT_POLL_CYCLES + PERCOUNTER_EXIT_POLL_STRIDE_CYCLES * static_cast<uint32_t>(block_idx);
-        for (;;) {
-            exit_signal = percounter_soc_sram_read(*lifecycle);
-            if ((exit_signal & AICORE_LIFECYCLE_EXIT_BIT) != 0) break;
-            const uint64_t poll_start = get_sys_cnt_aicore();
-            while (get_sys_cnt_aicore() - poll_start < poll_cycles)
-                SPIN_WAIT_HINT();
         }
     }
+    // Self-clear startup handshake markers alongside the final retired_lifecycle
+    // writeback so steady-state AICPU teardown needs no dirty GM RFO on this line.
+#if defined(__CCE_AICORE__)
+    handshake->aicpu_ready = 0;
+    handshake->aicore_done = 0;
+#else
+    __atomic_store_n(&handshake->aicpu_ready, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&handshake->aicore_done, 0U, __ATOMIC_RELAXED);
+#endif
     OUT_OF_ORDER_STORE_BARRIER();
     percounter_store_retired_lifecycle(&handshake->retired_lifecycle, exit_signal);
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
