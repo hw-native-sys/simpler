@@ -882,13 +882,14 @@ public:
         cv_.notify_all();
     }
 
-    void emit_failure(const WorkerDispatch &dispatch, const std::string &message) {
+    void emit_failure(const WorkerDispatch &dispatch, const std::string &message, size_t retained_bytes = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         WorkerEndpointProgress progress;
         progress.kind = WorkerProgressKind::COMPLETED;
         progress.dispatch = dispatch;
         progress.completion =
             WorkerCompletion{dispatch.task_slot, dispatch.group_index, EndpointOutcome::TASK_FAILURE, message};
+        progress.completion.retained_stage_bytes = retained_bytes;
         events_.push_back(std::move(progress));
         cv_.notify_all();
     }
@@ -3500,6 +3501,76 @@ TEST_F(ProgressSchedulerFixture, StagedSuccessorCannotOvertakePendingPredecessor
     orchestrator.release_run(second_run);
 }
 
+TEST_F(PartialStagingProgressSchedulerFixture, ActiveRunKeepsBlockedHeadWhileOtherWorkersAdvance) {
+    const auto run = orchestrator.begin_run();
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        const auto holder = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 1);
+        allocator.slot_state(holder.task_slot)->remote_sidecar.stage_bytes = RemoteTaskArgsSidecar::STAGE_BUDGET;
+    }
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    TaskSlot a, b;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        a = orchestrator.submit_next_level(C(2), TaskArgs{}, config, 0).task_slot;
+        allocator.slot_state(a)->remote_sidecar.stage_bytes = 8;
+        b = orchestrator.submit_next_level(C(3), TaskArgs{}, config, 0).task_slot;
+        orchestrator.submit_next_level(C(4), TaskArgs{}, config, 2);
+        orchestrator.close_run_submission(run);
+    }
+    ASSERT_TRUE(endpoints[2]->wait_submitted(1));
+    TaskSlot head;
+    ASSERT_TRUE(ready_next.try_front_single(0, run, head));
+    EXPECT_EQ(head, a);
+    EXPECT_TRUE(endpoint0->submitted().empty());
+    for (auto *ep : {endpoints[2], endpoint1}) {
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().front());
+    }
+    for (auto slot : {a, b}) {
+        ASSERT_TRUE(endpoint0->wait_submitted(slot == a ? 1 : 2));
+        auto dispatch = endpoint0->submitted().back();
+        EXPECT_EQ(dispatch.task_slot, slot);
+        endpoint0->emit(WorkerProgressKind::COMPLETED, dispatch);
+    }
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, RetainedGroupMemberReducesCapacityWithoutBlockingFutureRuns) {
+    // Inject the admission reservation directly; these endpoints have no Host storage.
+    const auto submit = [&](size_t bytes) {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        auto run = orchestrator.begin_run();
+        auto group = orchestrator.submit_next_level_group(C(9), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+        auto &members = allocator.slot_state(group.task_slot)->remote_sidecars;
+        members.resize(2);
+        members.front().stage_bytes = bytes;
+        orchestrator.close_run_submission(run);
+        return run;
+    };
+    const auto first = submit(16);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    endpoint0->emit_failure(endpoint0->submitted().front(), "retained", 4);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted().front());
+    EXPECT_THROW((void)orchestrator.wait_run_for(first, 3.0), std::runtime_error);
+    orchestrator.release_run(first);
+
+    const auto over = submit(RemoteTaskArgsSidecar::STAGE_BUDGET);
+    EXPECT_THROW((void)orchestrator.wait_run_for(over, 3.0), std::runtime_error);
+    ASSERT_TRUE(orchestrator.run_done(over));
+    orchestrator.release_run(over);
+
+    const auto fits = submit(RemoteTaskArgsSidecar::STAGE_BUDGET - 4);
+    for (auto *endpoint : endpoints) {
+        ASSERT_TRUE(endpoint->wait_submitted(2));
+        ASSERT_EQ(endpoint->submitted().size(), 2u);
+        endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().back());
+    }
+    ASSERT_TRUE(orchestrator.wait_run_for(fits, 3.0));
+    orchestrator.release_run(fits);
+}
+
 TEST_F(ProgressSchedulerFixture, GroupSubmitReportsNoSingleWorkerAndNoSingleIndex) {
     ScopedHostSpanCapture host_span_capture;
 
@@ -3611,6 +3682,52 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorStagesEveryEligibleWorker) {
 struct SameSlotStagingSchedulerFixture : public ProgressSchedulerFixture {
     std::vector<uint32_t> endpoint_capacities() const override { return {2, 3}; }
 };
+
+TEST_F(SameSlotStagingSchedulerFixture, ChunkedHeadBlocksOnlyItsOwnWorkerUntilPromotion) {
+    auto first = orchestrator.begin_run();
+    orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    orchestrator.close_run_submission(first);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    auto predecessor = endpoint0->submitted().front();
+    RunId run;
+    TaskSlot a, b;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        run = orchestrator.begin_run();
+        a = orchestrator.submit_next_level(C(2), TaskArgs{}, config, 0).task_slot;
+        allocator.slot_state(a)->remote_sidecar.stage_bytes = 8;
+        b = orchestrator.submit_next_level(C(3), TaskArgs{}, config, 0).task_slot;
+        orchestrator.submit_next_level(C(4), TaskArgs{}, config, 1);
+        orchestrator.close_run_submission(run);
+    }
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    auto independent = endpoint1->submitted().front();
+    ASSERT_TRUE(independent.prepare_only);
+    endpoint1->emit_staged(independent, MailboxPreparationDisposition::NATIVE_PREPARED);
+    auto before = preparable_run_query_count.load();
+    scheduler.notify_ready();
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    TaskSlot head;
+    ASSERT_TRUE(ready_next.try_front_single(0, run, head));
+    EXPECT_EQ(head, a);
+    EXPECT_EQ(endpoint0->submitted().size(), 1u);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, predecessor);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, predecessor);
+    ASSERT_TRUE(endpoint1->wait_activated(run));
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, independent);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, independent);
+    for (auto expected : {a, b}) {
+        ASSERT_TRUE(endpoint0->wait_submitted(expected == a ? 2 : 3));
+        auto task = endpoint0->submitted().back();
+        EXPECT_EQ(task.task_slot, expected);
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, task);
+        endpoint0->emit(WorkerProgressKind::COMPLETED, task);
+    }
+    for (auto id : {first, run}) {
+        ASSERT_TRUE(orchestrator.wait_run_for(id, 3.0));
+        orchestrator.release_run(id);
+    }
+}
 
 TEST_F(SameSlotStagingSchedulerFixture, StagesOnlyOneTaskPerWorkerForEachSuccessorRun) {
     const RunId first_run = orchestrator.begin_run();
@@ -4736,6 +4853,42 @@ struct ReservationStallSchedulerFixture : public GroupSchedulerFixture {
         reservation_stall_sink_context = &stall_capture;
     }
 };
+
+TEST_F(ReservationStallSchedulerFixture, BudgetWaitReportsIdleQueuedTargets) {
+    TaskSlot holder, group, queued;
+    {
+        std::scoped_lock lock(sched.loop_mutex());
+        holder = orch.submit_next_level(C(1), TaskArgs{}, cfg, 2).task_slot;
+        S(holder).remote_sidecar.stage_bytes = RemoteTaskArgsSidecar::STAGE_BUDGET;
+    }
+    worker_c.wait_running();
+    {
+        std::scoped_lock lock(sched.loop_mutex());
+        group = orch.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}).task_slot;
+        S(group).remote_sidecars.resize(2);
+        S(group).remote_sidecars.front().stage_bytes = 4;
+        queued = orch.submit_next_level(C(3), TaskArgs{}, cfg, 0).task_slot;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!stall_capture.report_count.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        sched.notify_ready();
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(stall_capture.report_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(stall_capture.group_slot, group);
+    EXPECT_EQ(stall_capture.idle_queued_target_count, 1u);
+    EXPECT_EQ(stall_capture.idle_queued_single_head_slots[0], queued);
+    worker_c.complete();
+    worker_a.wait_running();
+    worker_b.wait_running();
+    worker_a.complete();
+    worker_b.complete();
+    wait_consumed(group);
+    worker_a.wait_running();
+    worker_a.complete();
+    wait_consumed(queued);
+    wait_consumed(holder);
+}
 
 TEST_F(ReservationStallSchedulerFixture, ReportsStructuralStallOncePerEpisode) {
     auto running_a = orch.submit_next_level(C(88), single_tensor_args(0x110, TensorArgType::OUTPUT), cfg, 0);

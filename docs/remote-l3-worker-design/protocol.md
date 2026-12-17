@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version
+  version = 9
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
     TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -73,7 +73,7 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-The remote encoder writes `CallConfigWire` fields in the order shown below.
+SLR3 v9 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`). A ring size of zero leaves the size unspecified; positive
@@ -256,11 +256,68 @@ valid when the common Tensor validator and the session's sidecar range check
 accept it. Bare host pointers are rejected for remote endpoints unless an
 explicit staging API has produced a remote handle and sidecar descriptor.
 
-`HOST_INLINE` is for small payloads that should travel inside the TASK frame.
-It still requires a `RemoteTensorDescWire` with `address_space=HOST_INLINE`;
-the descriptor points into `inline_payload_bytes`. Regular and large tensor
-data must use `RemoteBufferHandle` / `RemoteTensorDesc` and the remote
-data-plane transport, not inline bytes.
+Direct MPI selects a Host transport on each L4-to-L3 and L3-to-L2 hop.
+On Linux, each Worker-created Host Buffer uses an anonymous memory file.
+The scheduler retains the backing through completion and imports it only
+on children that need it. A forwarding L3 can pass its duplicate to L2.
+The ordered CONTROL lane synchronizes the local descriptor channel with TASK.
+
+- `CONNECT_HOST_FD` (47) establishes one Unix sequence-packet socket per
+  same-host edge during initialization. The child connects to the abstract
+  address and returns the parent's one-time challenge.
+- `IMPORT_HOST_FD` (48) pairs one `SCM_RIGHTS` descriptor with the owner's
+  eight-byte instance ID, uint64 buffer ID and uint32 generation. The
+  control payload repeats the key and adds the backing size and access.
+  The child verifies the key and size and acknowledges its `MAP_SHARED`
+  mapping before TASK. Subsequent views reuse that mapping in this session.
+  A rank draining failed work consumes each refused packet and closes its
+  descriptor. If pairing fails, the receiver closes the descriptor socket.
+  Existing keys remain releasable through MPI CONTROL.
+- `RELEASE_HOST_FD` (49) retires the key after outstanding uses finish.
+  Only children that imported it receive the command. On process exit
+  the kernel drops that process's references. The file lives until the
+  last descriptor and mapping are gone.
+
+Across hosts, or for ordinary inputs without an exportable descriptor,
+the scheduler stages views after dependencies are ready. For strided
+HOST/NONE views it copies only addressed elements, zeroes holes on upload
+and skips holes on writeback. Both inline and chunked copies expose only
+the access required by the L3 argument tag or L2 CHIP signature, within
+the original Buffer grant.
+The 1 MiB inline budget covers existing inline payload bytes and copied
+view extents. Descriptors and CallConfig are encoded separately. Larger transfers
+use the ordered chunk protocol. A mixed group waits for both descriptor
+imports and uploads before posting any TASK.
+Explicit inline sidecars and CPU SubWorker
+arguments retain their 1 MiB limits. DAG dependencies still use the original
+Buffer identities. The scheduler admits up to 512 MiB of logical views per
+endpoint task and 2 GiB across active staged tasks per Worker. A group
+reserves its aggregate budget before preparation. Every member must finish
+input preparation before the first TASK can be posted.
+
+The scheduler progresses these ordered CONTROL commands on the task lane.
+Each command starts with a little-endian uint64 stage token scoped to this
+endpoint. One generation is active at a time.
+
+- `OPEN_HOST_STAGE` (43) declares the tensor indices, byte extents,
+  and read/write directions. The receiver allocates private scratch.
+  Error 2 means the token was refused. Return the budget without CLOSE.
+  Error 3 means the receiver adopted the token and may hold partial
+  allocations. Send CLOSE for that generation before returning the budget.
+  Unknown ownership keeps the budget reserved until teardown. A stale
+  or busy OPEN never replaces the active token. TASK must match both
+  direction bits and provide every required input byte before execution.
+- `WRITE_HOST_STAGE` (44) uploads remote input chunks of at most 4 MiB
+  in order. Each carries a uint32 tensor index, uint64 offset and uint32
+  length. The receiver checks all required input bytes before TASK.
+- `READ_HOST_STAGE` (45) uses the same coordinates after a successful TASK.
+- `CLOSE_HOST_STAGE` (46) retires the generation after download or failure.
+  An empty success result confirms release. If CLOSE fails partway through,
+  repeating CLOSE with the same token resumes at the first unreleased view.
+  A one-byte result of 0x01 means an abandoned execution still holds
+  the views. The parent keeps their bytes charged until teardown and
+  fails the task without publishing outputs. Only confirmed release after
+  complete readback permits publication.
 
 ## RemoteTensorDesc
 
@@ -301,9 +358,12 @@ Rules:
 - `generation` must match the parent registry entry and the remote daemon's
   live handle entry.
 - For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit
-  inside `inline_payload_bytes_len`, and `inline_payload_len` must equal
-  `nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
+  inside `inline_payload_bytes_len`. Ordinary staged views require
+  `inline_payload_len == nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
+  Bit 8 (`HOST_STAGED`) instead identifies an out-of-line view by its TASK
+  tensor index and nonzero stage token in `generation`. Both inline fields
+  are zero. The declared direction and extent must match the open stage.
   Bit 0 (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
   completion. Direct MPI sets this bit for writable staged arguments.
   For staged Host arguments on a nested Direct MPI L3 route, bit 1 indicates
@@ -313,6 +373,12 @@ Rules:
   A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
   `NONE` so its Host graph can read a staged control tensor. The CHIP
   signature supplies the copy direction and the corresponding wire tag.
+  TMR device orchestration requires an uploaded or mapped view.
+- Bit 7 (`HOST_FD`) references an imported backing by identity. The TASK
+  carries the view offset, shape, strides, tag and transfer mode without
+  inline data. Host writes are directly visible, including writes made
+  before failure. Device transfer (`H2D`, `NONE` or `MAP`) is independent
+  of Host sharing and subject to the target runtime's checks.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.
@@ -346,6 +412,13 @@ and staging receipts leave the ordered completion deadline unchanged.
 Before early launch the executor checks for an already queued cancellation
 of the same token. It consumes commands and acknowledges retirement in order.
 
+A successor can use `TASK_STAGE` with inline arguments or already imported
+Host FDs. A first-use FD needs an ordered import acknowledgement before
+dispatch. Chunked Host transfers reserve their staging budget and open
+the per-endpoint stage when their run reaches the head of the FIFO.
+A budget or preparation stall keeps the task at the head of its Worker
+queue. Independent Workers can still advance.
+
 Staging requires a negotiated grant above one. Invalid command phases,
 tokens and payload lengths fail the endpoint. If successor processing
 fails during execution, the executor requests cancellation and waits for
@@ -373,7 +446,7 @@ Rules:
   admissible run resource sets immediately after the message. Optional
   Host writeback follows this field or, on other routes, the message.
   The tail concatenates the views marked
-  `HOST_INLINE_WRITEBACK` in the original TASK tensor order. There is no
+  `HOST_INLINE_WRITEBACK` without `HOST_STAGED` or `HOST_FD` in TASK tensor order. There is no
   separate tail length field. The receiver requires exactly the sum of those
   views' `nbytes`, bounded by the 1 MiB inline limit, before copying any output.
   With an empty message and no writeback, success is 20 bytes with
@@ -841,8 +914,10 @@ Rules:
 - `error_code=0` means the control succeeded and `result_bytes` contains the
   command-specific result, if any.
 - Non-zero `error_code` means the remote session did not apply the requested
-  state change, except for commands whose versioned contract explicitly allows
-  best-effort partial cleanup.
+  state change, except where the versioned command contract explicitly permits
+  partial state changes. For example, `OPEN_HOST_STAGE` can accept a token and
+  allocate some views before failing. `CLOSE_HOST_STAGE` can release a subset
+  of views before failing. Both cases require cleanup with the original token.
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, `control_name`, and `sequence`.
 - `result_bytes` uses the same canonical encoding rules as other remote

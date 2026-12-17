@@ -215,6 +215,10 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
     for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("host_directions"))) {
         sidecar.host_directions.push_back(nb::cast<ArgDirection>(item));
     }
+    sidecar.host_socket = nb::cast<int>(obj.attr("host_socket"));
+    for (nb::handle fd : nb::borrow<nb::iterable>(obj.attr("host_fds"))) {
+        sidecar.host_fds.push_back(nb::cast<int>(fd));
+    }
     return sidecar;
 }
 
@@ -769,17 +773,17 @@ inline void bind_worker(nb::module_ &m) {
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
                const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-               int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none) {
+               int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none, bool local_host) {
                 nb::gil_scoped_release release;
                 self.add_remote_l3_mpi(
                     worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s,
-                    remote_worker_level, stage_l3_host_buffers, stage_l2_host_none
+                    remote_worker_level, stage_l3_host_buffers, stage_l2_host_none, local_host
                 );
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
             nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
             nb::arg("stage_l3_host_buffers") = false, nb::arg("stage_l2_host_none") = false,
-            "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
+            nb::arg("local_host") = false, "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
 #ifdef SIMPLER_NATIVE_MPI
@@ -1063,6 +1067,15 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"), nb::arg("group_target") = false,
             "Send one Global CommDomain control to a remote L3 endpoint. With group_target, a "
             "group-capable transport delivers the control to every rank of the worker's group."
+        )
+        .def(
+            "local_host_control",
+            [](Worker &self, int worker_id, uint32_t name, nb::bytes command) {
+                const auto *begin = reinterpret_cast<const uint8_t *>(command.c_str());
+                const std::vector<uint8_t> data(begin, begin + command.size());
+                nb::gil_scoped_release release;
+                self.local_host_control(worker_id, static_cast<remote_l3::ControlName>(name), data);
+            }
         )
         .def(
             "remote_l2_memory_control",

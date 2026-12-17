@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import struct
 import threading
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -86,13 +87,17 @@ class HostMappingRegistry:
     def _validate_backing(self, buffer, descriptor, mapped):
         if buffer.closed or buffer.to_descriptor() != descriptor:
             raise ValueError("Host descriptor differs from its original live backing")
-        if buffer.backend_kind != BackendKind.POSIX_SHM:
-            raise ValueError("local Host mapping requires POSIX Host storage")
+        if buffer.backend_kind == BackendKind.SHARED_FD_SLICE and hasattr(buffer.shm, "fileno"):
+            expected_body = struct.pack("<IIQ", os.getpid(), buffer.shm.fileno(), 0)
+        elif buffer.backend_kind == BackendKind.POSIX_SHM and buffer.shm is not None:
+            expected_body = buffer.shm.name.encode()
+        else:
+            raise ValueError("local Host mapping requires shared Host storage")
         if mapped and not getattr(self._chip, "_host_ddr_mapping_supported", False):
             raise RuntimeError("MAP requires an onboard runtime with Host mapping support")
         memory = buffer.shm.buf if buffer.shm is not None else None
         try:
-            if memory is None or buffer.shm.size < descriptor.nbytes or buffer.shm.name.encode() != descriptor.body:
+            if memory is None or buffer.shm.size < descriptor.nbytes or expected_body != descriptor.body:
                 raise ValueError("Host descriptor does not match its live shared-memory backing")
             if ctypes.addressof(ctypes.c_char.from_buffer(memory)) != buffer.base:
                 raise ValueError("Host base differs from its owned shared-memory mapping")
@@ -150,6 +155,20 @@ class HostMappingRegistry:
                             notes.append(f"Host mapping cleanup retained for retry: {cleanup_error}")
                             error.__notes__ = notes
                     raise
+
+    def resolve_host_fd(self, tensor):
+        """Use the already imported mapping for a pinned MPI Host buffer."""
+        self._check_context()
+        with self._lock:
+            identity = tensor.buffer.identity
+            record = self._records.get(identity)
+            if record is None:
+                return None
+            if record.closing or record.buffer.closed or record.descriptor != tensor.buffer:
+                raise ValueError("Host FD mapping is closing or inconsistent")
+            if not any(identity in used for used in self._uses.values()):
+                raise ValueError("Host FD address resolution requires an accepted use")
+            return record.host_base
 
     def resolve(self, tensor):
         self._check_context()

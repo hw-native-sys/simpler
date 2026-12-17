@@ -1212,7 +1212,7 @@ SubmitResult Orchestrator::submit_impl(
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
     config.validate();
     validate_worker_eligibility(worker_type, args_list.size(), target_worker_ids, eligible_worker_ids);
-    validate_remote_sidecars(args_list, remote_sidecars, eligible_worker_ids);
+    validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(run->id, args_list);
     validate_submit_args(args_list);
 
@@ -1610,10 +1610,12 @@ void Orchestrator::validate_worker_eligibility(
 }
 
 void Orchestrator::validate_remote_sidecars(
-    const std::vector<TaskArgs> &args_list, const std::vector<RemoteTaskArgsSidecar> &remote_sidecars,
-    const std::vector<std::vector<int32_t>> &eligible_worker_ids
+    const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,
+    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
 ) const {
     if (remote_sidecars.empty()) return;
+    auto &reservation = remote_sidecars.front().stage_bytes;
+    reservation = 0;
     if (remote_sidecars.size() != args_list.size()) {
         throw std::invalid_argument(
             "Orchestrator: remote sidecar length " + std::to_string(remote_sidecars.size()) +
@@ -1670,7 +1672,9 @@ void Orchestrator::validate_remote_sidecars(
                 // MPI builds the wire backing at dispatch time. Keep the local
                 // descriptor here so the dependency graph uses the original identity.
                 const auto &targets = eligible_worker_ids[g];
-                if (is_fork_host_buffer(ref.buffer) && manager_ != nullptr && !targets.empty() &&
+                const bool mapped = args.transfer(i) == TensorTransfer::MAP &&
+                                    ref.buffer.backend_kind == static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE);
+                if ((mapped || is_fork_host_buffer(ref.buffer)) && manager_ != nullptr && !targets.empty() &&
                     std::all_of(targets.begin(), targets.end(), [this](int32_t id) {
                         return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().supports_host_staging;
                     })) {
@@ -1706,11 +1710,29 @@ void Orchestrator::validate_remote_sidecars(
             }
         }
         if (stages_host) {
-            const auto *endpoint = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, eligible_worker_ids[g].front());
-            const auto &caps = endpoint->caps();
-            (void)remote_l3::plan_host_staging(
-                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none
+            // The callable may be eligible on both hosts. Reserve for the exact dispatch target.
+            const auto &caps = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[g])->caps();
+            const auto ranges = remote_l3::plan_host_staging(
+                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none, caps.local_host
             );
+            for (const auto &range : ranges) {
+                if (range.fd >= 0) remote_sidecars.front().prepare_host = true;
+                if (!range.staged) continue;
+                if (range.size > RemoteTaskArgsSidecar::STAGE_BUDGET - reservation)
+                    throw std::invalid_argument("Direct MPI group exceeds the Worker Host staging budget");
+                reservation += range.size;
+            }
+        }
+    }
+    if (reservation || remote_sidecars.front().prepare_host) {
+        remote_sidecars.front().prepare_host = true;
+        // Every member must participate in the same pre-dispatch barrier.
+        for (int32_t id : target_worker_ids) {
+            const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+            if (!worker || !worker->caps().supports_host_stage_barrier)
+                throw std::invalid_argument(
+                    "large Host arguments require deferred Direct MPI progress on every member"
+                );
         }
     }
 }

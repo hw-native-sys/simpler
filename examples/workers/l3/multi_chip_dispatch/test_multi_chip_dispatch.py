@@ -495,7 +495,8 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
     lhs = torch.full(shape, 2.0).share_memory_()
     rhs = torch.full(shape, 5.0).share_memory_()
     out = torch.full(shape, -77.0).share_memory_()
-    oversized = torch.empty(1024 * 1024 // lhs.element_size() + 1)
+    # The fixed-size kernel consumes the first tile of a staged input larger than 1 MiB.
+    large_lhs = torch.full((1024 * 1024 // (N_COLS * lhs.element_size()) + 1, N_COLS), 3.0)
     worker = Worker(
         level=3,
         platform=platform,
@@ -578,13 +579,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
         worker.run(read_private)
 
-        def reject(orch, _args, config):
-            task = TaskArgs()
-            task.add_tensor(make_tensor_arg(worker, oversized), TensorArgType.INPUT)
-            orch.submit_next_level(second, task, config, worker=0)
-
-        with pytest.raises(ValueError, match="exceeds the inline byte limit"):
-            worker.run(reject)
+        run(second, large_lhs, rhs, 8)
         run(second, lhs, rhs, 7)
         worker.unregister(second)
         run(worker.register(chip), lhs, rhs, 7)

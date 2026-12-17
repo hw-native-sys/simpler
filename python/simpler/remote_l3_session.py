@@ -94,11 +94,19 @@ from .remote_l3_protocol import (
     HELLO_FEATURE_REMOTE_CHIP,
     HELLO_FEATURE_TASK_STAGING,
     HELLO_PIPELINE_DEPTH_SHIFT,
+    HOST_FD,
+    HOST_FD_KEY,
     HOST_INLINE_WRITEBACK,
+    HOST_STAGED,
     HOST_TCP_TRANSPORT_PROFILE,
     MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
+    MAX_STAGE_BYTES,
+    MAX_TENSORS,
+    OPEN_ADOPTED,
+    OPEN_NOT_ADOPTED,
     PROTOCOL_VERSION,
+    STAGE_CHUNK_BYTES,
     CallableKind,
     ChipCallableBlobLocation,
     ControlName,
@@ -132,10 +140,12 @@ from .remote_l3_protocol import (
     encode_hello,
     encode_import_buffer_result,
     encode_register_callable_command,
+    host_fd_key,
     read_frame,
     send_frame,
 )
 from .task_interface import (
+    ArgDirection,
     ChipCallable,
     RunPreparationRefused,
     TaskArgs,
@@ -237,7 +247,7 @@ class _RemoteBufferEntry:
     @property
     def shm_name(self) -> str:
         if isinstance(self.data, Buffer):
-            if self.data.shm is None:
+            if self.data.shm is None or self.data.backend_kind != BackendKind.POSIX_SHM:
                 raise ValueError("remote buffer is not backed by SharedMemory")
             return self.data.shm.name
         if not isinstance(self.data, shared_memory.SharedMemory):
@@ -707,7 +717,245 @@ def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], N
     return first_error
 
 
-def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers have separate owners
+_STAGE_COMMANDS = frozenset(
+    (
+        ControlName.CONNECT_HOST_FD,
+        ControlName.IMPORT_HOST_FD,
+        ControlName.RELEASE_HOST_FD,
+        ControlName.OPEN_HOST_STAGE,
+        ControlName.WRITE_HOST_STAGE,
+        ControlName.READ_HOST_STAGE,
+        ControlName.CLOSE_HOST_STAGE,
+    )
+)
+_STAGE_VIEW = struct.Struct("<IQI")
+_FD_META = struct.Struct("<QB")
+_STAGE_CHUNK = struct.Struct("<QIQI")
+
+
+@dataclass
+class _StageView:
+    backing: Buffer
+    size: int
+    direction: int
+    offset: int
+    written: int = 0
+
+
+class _HostImports:
+    """FD mappings live across tasks until explicit release or Worker shutdown."""
+
+    def __init__(self, worker: Worker, local: bool):
+        self.worker = worker
+        self.local = local
+        self.link: socket.socket | None = None
+        self.imports: dict[bytes, Buffer] = {}
+
+    def _connect(self, data: bytes) -> None:
+        if not self.local or self.link is not None or len(data) != 52:
+            raise ValueError("invalid Direct MPI Host FD connection")
+        link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            link.settimeout(5)
+            link.connect(b"\0" + data[:20])
+            link.sendall(data[20:])
+            link.setblocking(False)
+            self.link = link
+        except BaseException:
+            link.close()
+            raise
+
+    def _import(self, data: bytes, *, reject: bool) -> None:
+        if self.link is None:
+            raise ValueError("missing Host FD connection")
+        # Even a refused IMPORT consumes exactly one sequenced packet. If pairing
+        # is lost, retire only the socket; MPI can still release existing keys.
+        fds: list[int] = []
+        try:
+            try:
+                packet, fds, flags, _ = socket.recv_fds(self.link, HOST_FD_KEY.size, 1, socket.MSG_CMSG_CLOEXEC)
+                if (
+                    flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                    or len(fds) != 1
+                    or len(packet) != HOST_FD_KEY.size
+                    or packet != data[: HOST_FD_KEY.size]
+                ):
+                    raise ValueError("invalid Host FD packet")
+            except BaseException:
+                self.link.close()
+                raise
+            if reject:
+                raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
+            if packet in self.imports:
+                raise ValueError("duplicate Host FD packet")
+            size, access = _FD_META.unpack(data[HOST_FD_KEY.size :])
+            self.imports[packet] = self.worker._new_mpi_host_buffer(size, AccessMode(access), fds[0])  # noqa: SLF001
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def resolve(self, descriptor) -> Buffer:
+        identity = descriptor.identity
+        key = host_fd_key(identity)
+        buffer = self.imports.get(key)
+        if buffer is None or buffer.closed or buffer.nbytes != descriptor.nbytes or buffer.access != descriptor.access:
+            raise ValueError("missing or inconsistent Host FD import")
+        return buffer
+
+    def release(self, data: bytes) -> None:
+        if not self.local or len(data) != HOST_FD_KEY.size:
+            raise ValueError("invalid Host FD release")
+        if data in self.imports:
+            self.worker.release_buffer(self.imports[data])
+            del self.imports[data]
+
+
+class _HostStage:
+    """One ordered MPI endpoint owns one temporary set until readback or abort."""
+
+    def __init__(self, worker: Worker, local: bool):
+        self.worker = worker
+        self.local = local
+        self.fd = _HostImports(worker, local)
+        self.token = 0
+        self.views: dict[int, _StageView] = {}
+        self.used = False
+        self.complete = False
+        self.retained = False
+
+    def close(self) -> None:
+        if self.retained:
+            return
+        while self.views:
+            index = next(iter(self.views))
+            self.worker.release_buffer(self.views[index].backing)
+            del self.views[index]
+
+    def _open(self, token: int, data: bytes) -> bytes:
+        if token <= self.token or self.views:
+            raise ValueError("stale or busy Host stage")
+        self.token = token
+        self.used = self.complete = False
+        count = struct.unpack_from("<I", data, 8)[0]
+        if not 0 < count <= MAX_TENSORS:
+            raise ValueError("invalid Host stage count")
+        pos = 12
+        total = 0
+        for _ in range(count):
+            index, size, direction = _STAGE_VIEW.unpack_from(data, pos)
+            pos += _STAGE_VIEW.size
+            total += size
+            if (
+                index in self.views
+                or index >= MAX_TENSORS
+                or not size
+                or total > MAX_STAGE_BYTES
+                or direction not in (1, 2, 3)
+            ):
+                raise ValueError("invalid Host stage extent or direction")
+            buf = self.worker.create_buffer(size)
+            self.views[index] = _StageView(buf, size, direction, 0)
+            # Reserve space before the rank can fault pages into a sparse mapping.
+            if hasattr(os, "posix_fallocate") and hasattr(buf.shm, "_fd"):
+                os.posix_fallocate(getattr(buf.shm, "_fd"), 0, size)
+        if pos != len(data):
+            raise ValueError("trailing Host stage data")
+        return b""
+
+    def control(self, command: ControlName, data: bytes, *, reject_import: bool = False) -> bytes:
+        if command == ControlName.CONNECT_HOST_FD:
+            self.fd._connect(data)
+            return b""
+        if command == ControlName.IMPORT_HOST_FD:
+            self.fd._import(data, reject=reject_import)
+            return b""
+        if command == ControlName.RELEASE_HOST_FD:
+            self.fd.release(data)
+            return b""
+        token = struct.unpack_from("<Q", data)[0]
+        if command == ControlName.OPEN_HOST_STAGE:
+            return self._open(token, data)
+        if token != self.token or not token:
+            raise ValueError("Host stage generation mismatch")
+        if command == ControlName.CLOSE_HOST_STAGE:
+            if len(data) != 8:
+                raise ValueError("invalid Host stage close")
+            self.close()
+            # An abandoned Run still owns its views until Worker teardown.
+            return b"\x01" if self.retained else b""
+        _, index, offset, size = _STAGE_CHUNK.unpack_from(data)
+        view = self.views[index]
+        if not 0 < size <= STAGE_CHUNK_BYTES or offset + size > view.size:
+            raise ValueError("invalid Host stage chunk")
+        if command == ControlName.WRITE_HOST_STAGE:
+            if self.used or not view.direction & 1 or offset != view.written or len(data) != _STAGE_CHUNK.size + size:
+                raise ValueError("invalid Host stage upload")
+            ctypes.memmove(view.backing.base + offset, data[_STAGE_CHUNK.size :], size)
+            view.written += size
+            return b""
+        if not self.complete or not view.direction & 2 or len(data) != _STAGE_CHUNK.size:
+            raise ValueError("invalid Host stage readback")
+        return ctypes.string_at(view.backing.base + offset, size)
+
+    def bind(self, args: RemoteTaskArgsWire, chip: ChipCallable | None = None) -> None:
+        staged = {
+            i: sc.desc for i, sc in enumerate(args.remote_desc) if sc.desc is not None and sc.desc.flags & HOST_STAGED
+        }
+        if not staged and not self.views:
+            return
+        if self.used or staged.keys() != self.views.keys():
+            raise ValueError("Host stage does not match TASK")
+        self.used = True
+        for index, desc in staged.items():
+            v = self.views[index]
+            if desc.generation != self.token or desc.nbytes != v.size:
+                raise ValueError("stale or incomplete Host stage")
+            tensor = args.tensors[index]
+            meta = decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, tensor.buffer.address_space)
+            access = _host_access(tensor.buffer.access, desc.flags, meta, chip, index)
+            if v.direction != _ACCESS_BITS[access] or (v.direction & 1 and v.written != v.size):
+                raise ValueError("Host stage direction mismatch or incomplete upload")
+            v.backing.access = access
+
+
+_ACCESS_BITS = {AccessMode.READ: 1, AccessMode.WRITE: 2, AccessMode.READWRITE: 3}
+
+
+def _host_access(grant, flags, meta, chip: ChipCallable | None, index: int) -> AccessMode:
+    """Validate the declared grant and deliver only the access required by this task."""
+    tagged = None
+    if meta is not None:
+        tagged = {
+            TensorArgType.INPUT: AccessMode.READ,
+            TensorArgType.OUTPUT: AccessMode.WRITE,
+            TensorArgType.OUTPUT_EXISTING: AccessMode.WRITE,
+            TensorArgType.INOUT: AccessMode.READWRITE,
+            TensorArgType.NO_DEP: AccessMode.READWRITE,
+        }[meta[0]]
+    if chip is not None:
+        direction = chip.sig(index) if index < chip.sig_count else None
+        access = {
+            ArgDirection.IN: AccessMode.READ,
+            ArgDirection.OUT: AccessMode.WRITE,
+            ArgDirection.INOUT: AccessMode.READWRITE,
+        }.get(direction)
+        if access is None or (tagged is not None and tagged != access):
+            raise ValueError("Host direction disagrees with CHIP signature")
+    elif tagged is not None:
+        access = tagged
+    elif flags & HOST_STAGED:
+        raise ValueError("missing Host stage direction")
+    else:
+        # Untagged inline payloads also occur on non-Direct remote sessions.
+        access = AccessMode.READWRITE if flags & HOST_INLINE_WRITEBACK else AccessMode.READ
+    if grant not in (access, AccessMode.READWRITE) or bool(flags & HOST_INLINE_WRITEBACK) != (
+        access != AccessMode.READ
+    ):
+        raise ValueError("Host access grant or writeback disagrees with task direction")
+    return access
+
+
+def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Host buffers have separate owners
     args: RemoteTaskArgsWire,
     buffers: dict[tuple[int, ...], _RemoteBufferEntry],
     worker_id: int,
@@ -718,6 +966,9 @@ def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers
     release_inline_buffer: Callable[[Buffer], None] | None = None,
     forward_mapped_host: bool = False,
     chip_host_none: bool = False,
+    stage: _HostStage | None = None,
+    chip_handle: CallableHandle | None = None,
+    allow_map: bool = False,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -730,13 +981,20 @@ def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers
     """
     if len(args.remote_desc) != len(args.tensors):
         raise ValueError("remote TASK descriptor count does not match tensor count")
+    chip = None
+    if stage is not None:
+        if chip_handle is not None and any(
+            sc.desc is not None and sc.desc.address_space == RemoteAddressSpace.HOST_INLINE for sc in args.remote_desc
+        ):
+            chip = stage.worker._resolve_handle(chip_handle, expected_namespace="LOCAL_CHIP").target  # noqa: SLF001
+        stage.bind(args, chip)
     task_args = TaskArgs()
     inline_backings: list[Buffer] = []
     writeback_size = 0
     scalars = _resolve_task_scalars(args, resolve_domain_context)
 
     try:
-        for tensor, sidecar in zip(args.tensors, args.remote_desc):
+        for index, (tensor, sidecar) in enumerate(zip(args.tensors, args.remote_desc)):
             if not sidecar.present:
                 raise ValueError("remote TASK tensor payload requires a RemoteTensorRef sidecar")
             desc = sidecar.desc
@@ -748,31 +1006,64 @@ def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
             l3_args = None
-            if desc.address_space == RemoteAddressSpace.HOST_INLINE:
+            if desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags & HOST_FD:
+                if stage is None or not stage.local or desc.nbytes != view_extent:
+                    raise ValueError("Host FD requires a same-host Direct MPI endpoint and a valid view")
                 l3_args = decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space)
+                if (
+                    l3_args is None
+                    or (l3_args[1] == TensorTransfer.MAP and not allow_map)
+                    or (l3_args[1] == TensorTransfer.NONE and not (chip_host_none or forward_mapped_host))
+                ):
+                    raise ValueError("Host FD transfer is unavailable on this endpoint")
+                _host_access(tensor.buffer.access, desc.flags, l3_args, chip, index)
+                backing = stage.fd.resolve(tensor.buffer)
+                byte_offset = tensor.byte_offset
+            elif desc.address_space == RemoteAddressSpace.HOST_INLINE:
+                l3_args = decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, tensor.buffer.address_space)
                 if (
                     l3_args is not None
                     and not forward_mapped_host
                     and not (chip_host_none and l3_args[1] == TensorTransfer.NONE)
                 ):
                     raise ValueError("staged Host argument metadata requires a nested Direct MPI L3 or HBG L2")
-                writeback = bool(desc.flags & HOST_INLINE_WRITEBACK)
-                writeback_size += desc.nbytes * writeback
-                if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
-                    raise ValueError("invalid Host writeback for remote TASK")
-                backing, byte_offset = _materialize_inline_payload(args, desc, mint_inline_buffer)
-                inline_backings.append(backing)
-                if writeback and host_writebacks is not None:
-                    host_writebacks.append(backing)
+                if desc.flags & HOST_STAGED:
+                    if stage is None or not stage.used or view_extent != desc.nbytes:
+                        raise ValueError("invalid Host stage binding")
+                    view_stage = stage.views[index]
+                    backing, byte_offset = view_stage.backing, view_stage.offset
+                else:
+                    writeback = bool(desc.flags & HOST_INLINE_WRITEBACK)
+                    writeback_size += desc.nbytes * writeback
+                    if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
+                        raise ValueError("invalid Host writeback for remote TASK")
+                    access = _host_access(tensor.buffer.access, desc.flags, l3_args, chip, index)
+                    backing, byte_offset = _materialize_inline_payload(args, desc, mint_inline_buffer, access)
+                    inline_backings.append(backing)
+                    if writeback and host_writebacks is not None:
+                        host_writebacks.append(backing)
             else:
                 backing, byte_offset = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
             if int(tensor.byte_offset) != int(byte_offset):
                 raise ValueError("remote TASK tensor byte_offset disagrees with its sidecar range")
-            if forward_mapped_host and backing.backend_kind == BackendKind.POSIX_SHM:
+            # Inline L3 buffers are registered on the Worker, so downstream
+            # dispatch can either stage them or map them on a local L2.
+            if (
+                forward_mapped_host
+                and desc.address_space != RemoteAddressSpace.HOST_INLINE
+                and backing.backend_kind == BackendKind.POSIX_SHM
+            ):
                 backing = _borrow_host_mapping_for_child(backing)
                 inline_backings.append(backing)
             view = backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
             tag, transfer = l3_args or (TensorArgType.INPUT, None)
+            if chip is not None and l3_args is None and desc.address_space == RemoteAddressSpace.HOST_INLINE:
+                # Untagged H2D copies use the CHIP signature validated during binding.
+                tag = {
+                    AccessMode.READ: TensorArgType.INPUT,
+                    AccessMode.WRITE: TensorArgType.OUTPUT_EXISTING,
+                    AccessMode.READWRITE: TensorArgType.INOUT,
+                }[backing.access]
             task_args.add_tensor(view, tag, transfer=transfer)
         for scalar in scalars:
             task_args.add_scalar(int(scalar))
@@ -815,6 +1106,7 @@ def _materialize_inline_payload(
     args: RemoteTaskArgsWire,
     desc: RemoteTensorDesc,
     mint_inline_buffer: Callable[[int], Buffer],
+    access: AccessMode,
 ) -> tuple[Buffer, int]:
     start = int(desc.inline_payload_offset)
     end = start + int(desc.inline_payload_len)
@@ -823,7 +1115,7 @@ def _materialize_inline_payload(
         raise ValueError("HOST_INLINE payload range exceeds inline arena")
     backing = mint_inline_buffer(len(payload))
     ctypes.memmove(backing.base, payload, len(payload))
-    backing.access = AccessMode.READWRITE if desc.flags & HOST_INLINE_WRITEBACK else AccessMode.READ
+    backing.access = access
     return backing, 0
 
 
@@ -953,13 +1245,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         return encode_domain_buffer_refs(references)
 
     def mint_session_buffer(nbytes: int) -> Buffer:
-        """A POSIX_SHM backing this loop owns, under a buffer_id no other one in the session reuses.
+        """A Host backing this loop owns, under a buffer_id no other one in the session reuses.
 
         Every session-minted identity draws from the one counter, so a consumer's map-once import
         cache never sees two different backings arrive under one identity.
         """
         nonlocal next_buffer_id
-        if inner_worker.level == 2:
+        if inner_worker.level == 2 or forward_mapped_host:
             return inner_worker.create_buffer(max(1, int(nbytes)))
         buffer_id = next_buffer_id
         next_buffer_id += 1
@@ -979,6 +1271,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     else:
         feature_flags = FEATURE_TASK_CANCEL if cancellation is not None else 0
         if forward_mapped_host:
+            release_inline_buffer = inner_worker.release_buffer
             feature_flags |= HELLO_FEATURE_L3_HOST_ARGS
     staging_grant = 0
     chip = inner_worker._chip_worker if poll_staging else None  # noqa: SLF001
@@ -1011,6 +1304,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             buffers,
             worker_id,
             mint_inline_buffer=mint_session_buffer,
+            stage=stage,
+            chip_handle=target if inner_worker.level == 2 and isinstance(target, CallableHandle) else None,
+            allow_map=inner_worker.level == 2 and manifest.get("mpi_local_host_map") is True,
             host_writebacks=writebacks if inner_worker.level == 2 or forward_mapped_host else None,
             resolve_domain_context=lambda binding: inner_worker._resolve_domain_context_scalar(binding, worker_id),  # noqa: SLF001
             release_inline_buffer=release_inline_buffer,
@@ -1231,6 +1527,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     )
     send_frame(conn, FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
 
+    terminate_endpoint = False
+    if inner_worker.level == 2 and isinstance(manifest.get("mpi_worker_path"), str):
+        inner_worker._mpi_host_leaf = True  # noqa: SLF001
+    stage = _HostStage(inner_worker, manifest.get("mpi_local_stage") is True)
     task_admission_closed = False
     staging_drained = False
     try:
@@ -1250,9 +1550,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 stage_command(frame)
                 continue
             if header.frame_type == FrameType.CONTROL:
+                prior_token = stage.token
                 try:
                     control = decode_control(frame.payload)
                     if task_admission_closed and control.control_name not in (
+                        ControlName.IMPORT_HOST_FD,
+                        ControlName.CLOSE_HOST_STAGE,
+                        ControlName.RELEASE_HOST_FD,
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
                         ControlName.RELEASE_CHIP_DOMAIN,
@@ -1260,7 +1564,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
                         raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
-                    if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
+                    if control.control_name in _STAGE_COMMANDS:
+                        if not isinstance(manifest.get("mpi_worker_path"), str) or not (
+                            inner_worker.level == 2 or forward_mapped_host
+                        ):
+                            raise ValueError("Host stages require Direct MPI L2 or L3")
+                        result = stage.control(
+                            control.control_name, control.command_bytes, reject_import=task_admission_closed
+                        )
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
+                        )
+                    elif control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             prepared_dispatcher[digest] = target
@@ -1457,7 +1772,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         # time can map it. The remote buffer_id above is the protocol's own handle
                         # space and names the entry, not the Buffer's identity.
                         try:
-                            buf = inner_worker.create_buffer(int(nbytes))
+                            if isinstance(manifest.get("mpi_worker_path"), str):
+                                buf = inner_worker._create_exportable_host_buffer(int(nbytes))  # noqa: SLF001
+                            else:
+                                buf = inner_worker.create_buffer(int(nbytes))
                             entry = _RemoteBufferEntry(
                                 buf, int(nbytes), generation, RemoteAddressSpace.REMOTE_DEVICE, owner=inner_worker
                             )
@@ -1891,13 +2209,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     except BaseException:  # noqa: BLE001
                         control_name = ControlName.PREPARE_CALLABLE
                         control_version = 1
+                    error_code = _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1
+                    if control_name == ControlName.OPEN_HOST_STAGE:
+                        error_code = OPEN_ADOPTED if stage.token != prior_token else OPEN_NOT_ADOPTED
                     _control_reply(
                         conn,
                         manifest,
                         header.sequence,
                         control_name,
                         control_version,
-                        _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1,
+                        error_code,
                         _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
                     )
                 continue
@@ -2001,21 +2322,28 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             or any(entry.export_leases for entry in buffers.values())
                         ):
                             # Keep the release path open until the caller drops its mappings.
+                            # A failed runtime may still reference the staged tensors.
+                            stage.retained = bool(stage.views)
                             task_admission_closed = True
                             terminate_endpoint = False
                         else:
                             inner_worker._close_framework()  # noqa: SLF001
-                    elif inline_backings:
+                    elif inline_backings or stage.views:
                         release = partial(_close_inline_backings, inline_backings, release_inline_buffer)
                         if inner_worker.level == 2 or not inner_worker._defer_abandoned_input_release(
                             task_args, release
                         ):
                             release()
+                        elif stage.views:
+                            # Worker.close owns registered buffers until the abandoned tree has exited.
+                            stage.retained = True
+                            task_admission_closed = True
                     raise
                 if inline_backings:
                     cleanup_error = _close_inline_backings(inline_backings, release_inline_buffer)
                     if cleanup_error is not None:
                         raise cleanup_error
+                stage.complete = stage.used
                 sets = min(staging_grant, chip._admissible_run_resource_sets) if chip is not None else 0  # noqa: SLF001
                 if sets:
                     trace_task("capacity", header.sequence, grant=staging_grant, sets=sets)
@@ -2038,6 +2366,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
         drain_staged()
+        if stage.fd.link is not None:
+            stage.fd.link.close()
+        # Imported buffers remain registered on the inner Worker through its native drain.
+        if stage.views and not terminate_endpoint:
+            try:
+                stage.close()
+            except Exception as exc:
+                if cleanup_errors is None:
+                    raise
+                cleanup_errors.append(exc)
         for key, entry in list(buffers.items()):
             if (
                 entry.released

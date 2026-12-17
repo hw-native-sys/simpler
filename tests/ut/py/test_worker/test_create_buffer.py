@@ -18,6 +18,7 @@ whose children are local L3 Workers.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -43,6 +44,9 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._sub_shms = [object()] * sub
     w._next_level_shms = [object()] * next_level
     w._mpi_direct_worker_ids = []
+    w._mpi_host_leaf = False
+    w._mpi_direct_session = None
+    w._mpi_host_links = {}
     w._registry_lock = threading.Lock()
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
@@ -106,7 +110,8 @@ def test_l4_mpi_tree_creates_and_releases_host_buffer(monkeypatch, capsys, sub):
     w._py_control_timeout_s = 1
     try:
         buffer = w.create_buffer(64)
-        assert buffer.backend_kind == BackendKind.POSIX_SHM
+        expected = BackendKind.SHARED_FD_SLICE if sys.platform == "linux" and not sub else BackendKind.POSIX_SHM
+        assert buffer.backend_kind == expected
         w.release_buffer(buffer)
         assert buffer.closed
         assert not w._buffers

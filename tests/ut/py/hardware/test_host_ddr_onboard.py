@@ -289,6 +289,10 @@ def _run_a3_host_map(device: int, runtime: str) -> None:
 @pytest.mark.platforms(["a2a3"])
 @pytest.mark.device_count(2)
 def test_same_host_table_maps_to_two_a3_chips(st_device_ids):
+    _check_shared_table(st_device_ids, "mailbox")
+
+
+def _check_shared_table(st_device_ids, transport):
     import numpy as np  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
@@ -296,7 +300,7 @@ def test_same_host_table_maps_to_two_a3_chips(st_device_ids):
     runtime = "tensormap_and_ringbuffer"
     shape = (128 * 128,)
     nbytes = shape[0] * np.dtype(np.float32).itemsize
-    worker = Worker(l2_transport="mailbox", level=3, platform="a2a3", runtime=runtime, device_ids=st_device_ids)
+    worker = Worker(l2_transport=transport, level=3, platform="a2a3", runtime=runtime, device_ids=st_device_ids)
     entry = worker.register(_build_a3_map_vector_add(runtime))
     try:
         worker.init()
@@ -305,18 +309,21 @@ def test_same_host_table_maps_to_two_a3_chips(st_device_ids):
         table_view = table.tensor(shape, DataType.FLOAT32)
         outputs = [result.tensor(shape, DataType.FLOAT32, byte_offset=i * nbytes) for i in range(2)]
 
-        def dispatch(orch, _args, cfg):
+        def dispatch(orch, outer, cfg):
+            source = outer.tensor(0) if outer is not None else table_view
             for i, output in enumerate(outputs):
                 args = TaskArgs()
-                args.add_tensor(table_view, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+                args.add_tensor(source, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
                 args.add_tensor(table_view, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
                 args.add_tensor(output, TensorArgType.OUTPUT_EXISTING, transfer=TensorTransfer.MAP)
                 orch.submit_next_level(entry, args, cfg, worker=i)
 
-        for value in (2.0, 3.0):
+        outer = TaskArgs()
+        outer.add_tensor(table_view, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+        for value, payload in ((2.0, None), (3.0, outer)):
             with table.host_view() as host:
                 host[:] = np.full(shape, value, dtype=np.float32).tobytes()
-            worker.run(dispatch)
+            worker.run(dispatch, payload)
             with result.host_view() as host:
                 np.testing.assert_array_equal(np.frombuffer(host, dtype=np.float32), 2 * value)
         worker.release_buffer(table)

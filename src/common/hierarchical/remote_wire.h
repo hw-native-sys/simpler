@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// CallConfig carries Core Swimlane ring size and Calendar PGO mode.
-static constexpr uint32_t PROTOCOL_VERSION = 7;
+// v9 uses FD and staged Host views with capacities fixed at worker initialization.
+static constexpr uint32_t PROTOCOL_VERSION = 9;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -33,6 +33,13 @@ static constexpr uint32_t MAX_ERROR_BYTES = 4096U;
 static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
+inline constexpr size_t MAX_STAGE_BYTES = 512ULL * 1024 * 1024;
+inline constexpr size_t STAGE_CHUNK_BYTES = 4ULL * 1024 * 1024;
+// OPEN control errors distinguish a refusal before adoption from rollback by token.
+inline constexpr int32_t OPEN_NOT_ADOPTED = 2;
+inline constexpr int32_t OPEN_ADOPTED = 3;
+inline constexpr uint64_t HOST_STAGED = 1ULL << 8;
+inline constexpr uint64_t HOST_FD = 1ULL << 7;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
 // Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
 inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
@@ -49,11 +56,14 @@ struct HostStagingRange {
     size_t size{0};
     bool reads{false};
     bool writes{false};
+    bool staged{false};
+    int fd{-1};
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
 std::vector<HostStagingRange> plan_host_staging(
-    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false, bool allow_host_none = false
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none,
+    bool local_host
 );
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
@@ -113,6 +123,13 @@ enum class ControlName : uint32_t {
     INIT_CHIP_COMM = 40,
     ALLOC_CHIP_DOMAIN = 41,
     RELEASE_CHIP_DOMAIN = 42,
+    OPEN_HOST_STAGE = 43,
+    WRITE_HOST_STAGE = 44,
+    READ_HOST_STAGE = 45,
+    CLOSE_HOST_STAGE = 46,
+    CONNECT_HOST_FD = 47,
+    IMPORT_HOST_FD = 48,
+    RELEASE_HOST_FD = 49,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;

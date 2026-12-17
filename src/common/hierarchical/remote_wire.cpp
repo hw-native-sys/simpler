@@ -166,6 +166,13 @@ bool valid_control_name(uint32_t v) {
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
     case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
     case ControlName::LEASE_L2_DEVICE_BUFFER:
+    case ControlName::CONNECT_HOST_FD:
+    case ControlName::IMPORT_HOST_FD:
+    case ControlName::RELEASE_HOST_FD:
+    case ControlName::OPEN_HOST_STAGE:
+    case ControlName::WRITE_HOST_STAGE:
+    case ControlName::READ_HOST_STAGE:
+    case ControlName::CLOSE_HOST_STAGE:
     case ControlName::RETIRE_L3_DEVICE_EXPORT:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
@@ -239,6 +246,7 @@ void validate_desc_against_inline_payload(
     const RemoteTensorDesc &desc, const Tensor &tensor, size_t inline_payload_len
 ) {
     const bool host_inline = desc.address_space == RemoteAddressSpace::HOST_INLINE;
+    const bool host_fd = host_inline && (desc.flags & HOST_FD);
     const bool has_l3_args = host_inline && (desc.flags & HOST_INLINE_L3_ARGS) != 0;
     uint64_t valid_flags = host_inline ? HOST_INLINE_WRITEBACK : 0;
     if (has_l3_args) {
@@ -252,13 +260,34 @@ void validate_desc_against_inline_payload(
         const auto transfer = host_inline_transfer(desc.flags);
         ensure(tag <= static_cast<uint64_t>(TensorArgType::NO_DEP), "remote_wire: invalid HOST_INLINE argument tag");
         ensure(
-            transfer == TensorTransfer::NONE || transfer == TensorTransfer::H2D,
+            transfer == TensorTransfer::NONE || transfer == TensorTransfer::H2D ||
+                (host_fd && transfer == TensorTransfer::MAP),
             "remote_wire: invalid HOST_INLINE transfer"
         );
         ensure(
             (tag != static_cast<uint64_t>(TensorArgType::INPUT)) == ((desc.flags & HOST_INLINE_WRITEBACK) != 0),
             "remote_wire: HOST_INLINE argument tag disagrees with writeback"
         );
+    }
+    if (host_fd) {
+        ensure(
+            has_l3_args && !desc.owner_worker_id && !desc.buffer_id && !desc.generation && !desc.remote_addr &&
+                !desc.rkey_or_token && !desc.offset && !desc.inline_payload_len && !desc.inline_payload_offset &&
+                desc.nbytes == tensor_extent_bytes(tensor) && !(desc.flags & ~(valid_flags | HOST_FD)),
+            "remote_wire: invalid shared Host descriptor"
+        );
+        return;
+    }
+    if (host_inline && (desc.flags & HOST_STAGED)) {
+        ensure(
+            tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) && desc.generation != 0 &&
+                desc.offset == 0 && desc.nbytes == tensor_extent_bytes(tensor) && desc.nbytes > 0 &&
+                desc.nbytes <= MAX_STAGE_BYTES && desc.inline_payload_len == 0 && desc.inline_payload_offset == 0 &&
+                desc.owner_worker_id == 0 && !desc.buffer_id && !desc.remote_addr && !desc.rkey_or_token &&
+                !(desc.flags & ~(valid_flags | HOST_STAGED)),
+            "remote_wire: invalid staged Host descriptor"
+        );
+        return;
     }
     ensure((desc.flags & ~valid_flags) == 0, "remote_wire: invalid RemoteTensorDesc flags");
     ensure(
@@ -289,30 +318,28 @@ void validate_desc_against_inline_payload(
 }  // namespace
 
 std::vector<HostStagingRange> plan_host_staging(
-    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none,
+    bool local_host
 ) {
     std::vector<HostStagingRange> ranges;
     size_t inline_size = sidecar.inline_payload.size();
+    size_t ordinary_size = 0;
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         const auto index = static_cast<size_t>(i);
         const Tensor &ref = args.tensor(i);
-        if (!is_fork_host_buffer(ref.buffer) || (!sidecar.tensors.empty() && sidecar.tensors[index].present)) continue;
+        if (!sidecar.tensors.empty() && sidecar.tensors[index].present) continue;
         const auto transfer = args.transfer(i);
-        if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE)) {
-            throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
+        const int fd = local_host && index < sidecar.host_fds.size() ? sidecar.host_fds[index] : -1;
+        if (transfer == TensorTransfer::MAP) {
+            if (use_task_tags || fd < 0 ||
+                ref.buffer.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
+                throw std::invalid_argument("Direct MPI MAP requires a local chip and a shared Host Buffer");
+        } else {
+            if (!is_fork_host_buffer(ref.buffer)) continue;
+            if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE))
+                throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
         const uint64_t size = tensor_extent_bytes(ref);
-        if (inline_size > MAX_INLINE_PAYLOAD_BYTES || size > MAX_INLINE_PAYLOAD_BYTES - inline_size) {
-            throw std::invalid_argument("Direct MPI Host tensor staging exceeds the inline byte limit");
-        }
-        uint64_t stride = 1;
-        for (uint32_t k = ref.ndims; k != 0; --k) {
-            const uint32_t dim = k - 1;
-            if (ref.shapes[dim] > 1 && ref.strides[dim] != stride) {
-                throw std::invalid_argument("Direct MPI Host tensor staging requires a contiguous view");
-            }
-            stride *= ref.shapes[dim];
-        }
         auto direction = index < sidecar.host_directions.size() ? sidecar.host_directions[index] : ArgDirection::SCALAR;
         if (use_task_tags) {
             // A RemoteCallable has no CHIP signature. Its caller declares which
@@ -337,6 +364,21 @@ std::vector<HostStagingRange> plan_host_staging(
         if ((!reads && !writes) || (reads && access == AccessMode::WRITE) || (writes && access == AccessMode::READ)) {
             throw std::invalid_argument("Direct MPI Host tensor access does not cover the task argument direction");
         }
+        if (fd >= 0) {
+            if (sidecar.host_socket < 0) throw std::invalid_argument("Direct MPI Host FD link is unavailable");
+            if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
+            ranges[index] = {0, static_cast<size_t>(size), reads, writes, false, fd};
+            continue;
+        }
+        if (size > MAX_STAGE_BYTES - ordinary_size)
+            throw std::invalid_argument("Direct MPI Host arguments exceed the per-task staging budget");
+        uint64_t stride = 1;
+        for (uint32_t k = ref.ndims; k != 0; --k) {
+            const uint32_t dim = k - 1;
+            if (transfer != TensorTransfer::NONE && ref.shapes[dim] > 1 && ref.strides[dim] != stride)
+                throw std::invalid_argument("Direct MPI Host tensor staging requires a contiguous view");
+            stride *= ref.shapes[dim];
+        }
         uint64_t base = 0;
         std::memcpy(&base, ref.buffer.body, sizeof(base));
         constexpr auto max_address = std::numeric_limits<uintptr_t>::max();
@@ -344,14 +386,27 @@ std::vector<HostStagingRange> plan_host_staging(
             throw std::invalid_argument("Direct MPI Host tensor address range overflows");
         }
         const auto address = static_cast<uintptr_t>(base + ref.byte_offset);
-        for (const auto &other : ranges) {
-            if ((writes || other.writes) && address < other.address + other.size && other.address < address + size) {
-                throw std::invalid_argument("Direct MPI Host tensor staging requires disjoint writable views");
-            }
+        for (size_t j = 0; j < index && !ranges.empty(); ++j) {
+            const auto &other = ranges[j];
+            if (!other.size || other.fd >= 0 || !(writes || other.writes) || address >= other.address + other.size ||
+                other.address >= address + size)
+                continue;
+            // HBG snapshots H2D inputs before Host orchestration. A NONE writer may
+            // update the same storage without affecting that device snapshot.
+            const auto prev = args.transfer(static_cast<int32_t>(j));
+            if (allow_host_none && !use_task_tags &&
+                ((transfer == TensorTransfer::H2D && !writes && prev == TensorTransfer::NONE) ||
+                 (prev == TensorTransfer::H2D && !other.writes && transfer == TensorTransfer::NONE)))
+                continue;
+            throw std::invalid_argument("Direct MPI Host tensor staging requires disjoint writable views");
         }
         if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
         ranges[index] = {address, static_cast<size_t>(size), reads, writes};
-        inline_size += static_cast<size_t>(size);
+        ordinary_size += static_cast<size_t>(size);
+    }
+    if (ordinary_size + inline_size > MAX_INLINE_PAYLOAD_BYTES) {
+        for (auto &range : ranges)
+            range.staged = range.size != 0 && range.fd < 0;
     }
     return ranges;
 }

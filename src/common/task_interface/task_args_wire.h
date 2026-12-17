@@ -387,6 +387,12 @@ inline void validate_submit_args(const std::vector<TaskArgs> &args_list) {
             if (!tag_writes(args.tag(i))) continue;
             for (int32_t j = i + 1; j < args.tensor_count(); ++j) {
                 if (!tensors_overlap(args.tensor(i), args.tensor(j))) continue;
+                // A read-only H2D input is snapshotted before Host orchestration.
+                // It may follow a HOST/NONE writer just as it may precede one.
+                if (args.tag(j) == TensorArgType::INPUT && args.transfer(j) == TensorTransfer::H2D &&
+                    args.transfer(i) == TensorTransfer::NONE &&
+                    args.tensor(i).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
+                    continue;
                 throw std::invalid_argument(
                     "submit: two arguments of one task write overlapping bytes of the same buffer; "
                     "give them disjoint ranges, or order them as separate tasks"

@@ -110,7 +110,8 @@ public:
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
         const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
+        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false, bool stage_l2_host_none = false,
+        bool local_host = false
     );
 
     void set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress);
@@ -216,6 +217,14 @@ public:
         bool group_target = false
     ) {
         return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
+    }
+
+    void local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data) {
+        auto *target = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (!target || !target->caps().local_host || !target->caps().supports_host_stage_barrier ||
+            (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::RELEASE_HOST_FD))
+            throw std::invalid_argument("local Host control requires a same-host Direct MPI endpoint");
+        target->control_remote_domain(name, data, false);
     }
 
     std::vector<uint8_t> remote_l2_memory_control(

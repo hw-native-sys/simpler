@@ -155,6 +155,7 @@ from .buffer import (
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
+    create_host_fd_buffer,
     create_host_shared_buffer,
     host_ptr_nbytes,
     mint_owner_instance_id,
@@ -6417,8 +6418,9 @@ class Worker:
 
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
-             Standalone A3 tensor-ring device workers default to Direct MPI. A3
-             host-built graph and CPU-only L3 workers can opt in with l2_transport="mpi".
+             Standalone A2/A3 device workers default to Direct MPI for both
+             tensor-ring and host-built graph runtimes. Use l2_transport="mailbox"
+             for local mailbox execution. CPU-only L3 workers can opt in to MPI.
              A5 tensor-ring workers default to mailbox and can opt in with
              l2_transport="mpi", device_ips or subworker_ips.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
@@ -6701,6 +6703,8 @@ class Worker:
         self._mpi_rank_by_worker_id: dict[int, _MpiL3RankRuntime] = {}
         self._mpi_direct_session: _MpiDirectSessionRuntime | None = None
         self._mpi_direct_worker_ids: list[int] = []
+        self._mpi_host_links: dict[int, socket.socket] = {}
+        self._mpi_host_leaf = False
         self._next_level_worker_id_count: int = 0
         # Fallback ownership for private helpers used outside Worker.submit.
         # Normal orchestration-owned refs live in RunHandle._resources.
@@ -6809,7 +6813,8 @@ class Worker:
             and l2_transport is None
             and bool(self._config.get("device_ids"))
             and self._config.get("platform", "a2a3") in ("a2a3", "a2a3sim")
-            and self._config.get("runtime", "tensormap_and_ringbuffer") == "tensormap_and_ringbuffer"
+            and self._config.get("runtime", "tensormap_and_ringbuffer")
+            in ("tensormap_and_ringbuffer", "host_build_graph")
         )
         if self._use_default_l3_mpi:
             self._config.setdefault("platform", "a2a3")
@@ -7746,6 +7751,7 @@ class Worker:
                     remaining,
                     session_timeout,
                     spec.level,
+                    local_host=topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
                     stage_l3_host_buffers=spec.level == 3 and self._mpi_l3_stages_host(spec.worker_id),
                     stage_l2_host_none=(spec.level == 2 and supports_mpi_l2_host_none(spec.platform, spec.runtime)),
                 )
@@ -10265,7 +10271,7 @@ class Worker:
             return
         worker_types = [WorkerType.NEXT_LEVEL, WorkerType.SUB]
         if self._mpi_direct_worker_ids and (self.level == 3 or not self._next_level_shms):
-            # MPI children receive task-local Host bytes. Only local SubWorkers can cache the owner's mapping.
+            # Direct MPI retires shared FDs separately. Only forked SubWorkers use this broadcast.
             worker_types = [WorkerType.SUB] if self._sub_shms else []
         errors = self._broadcast_py_control(
             worker_types,
@@ -11264,6 +11270,7 @@ class Worker:
 
         self._orch = Orchestrator(dw.get_orchestrator(), self)
 
+        self._connect_mpi_host_links(deadline)
         self._publish_initial_mpi_direct_callables()
         self._publish_initial_mpi_subworker_callables()
 
@@ -16560,6 +16567,72 @@ class Worker:
         with self._operation_lease("create_buffer", allow_continuation=True):
             return self._create_buffer_locked(int(nbytes))
 
+    def _connect_mpi_host_links(self, deadline: float) -> None:
+        """Authenticate one abstract Unix socket per local MPI compute edge."""
+        session = self._mpi_direct_session
+        if session is None or sys.platform != "linux":
+            return
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        topology = session.topology
+        assert self._worker is not None
+        for spec in self._mpi_direct_worker_specs:
+            if topology.deployment_host(spec.rank) != topology.deployment_host(spec.parent_rank):
+                continue
+            if spec.level != 2 and not self._mpi_l3_stages_host(spec.worker_id):
+                continue
+            # The address may be discoverable in /proc/net/unix. Only the child
+            # on this MPI session receives the independent one-time challenge.
+            address, challenge = os.urandom(20), os.urandom(32)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+                listener.bind(b"\0" + address)
+                listener.listen(1)
+                self._worker.local_host_control(spec.worker_id, int(ControlName.CONNECT_HOST_FD), address + challenge)
+                listener.settimeout(self._remaining_until(deadline, "Host FD connect"))
+                link, _ = listener.accept()
+                try:
+                    link.settimeout(self._remaining_until(deadline, "Host FD handshake"))
+                    if link.recv(33) != challenge:
+                        raise RuntimeError("Direct MPI Host FD peer mismatch")
+                    link.setblocking(False)
+                    self._mpi_host_links[spec.worker_id] = link
+                except BaseException:
+                    link.close()
+                    raise
+
+    def _retire_mpi_host_fd(self, identity: CanonicalIdentity) -> None:
+        # Explicit release waits for each actual importer. On whole-tree
+        # teardown children own their duplicates until they drain and exit.
+        if not self._mpi_host_links or not self._initialized:
+            return
+        from .remote_l3_protocol import ControlName, host_fd_key  # noqa: PLC0415
+
+        key = host_fd_key(identity)
+        native = self._worker
+        assert native is not None
+        for target in tuple(self._mpi_host_links):
+            native.local_host_control(target, int(ControlName.RELEASE_HOST_FD), key)
+
+    def _new_mpi_host_buffer(
+        self, nbytes: int, access: AccessMode = AccessMode.READWRITE, fd: int | None = None
+    ) -> Buffer:
+        # Re-export under this Worker's namespace. Sibling imports are indexed
+        # by their parent's full identity, not by a process-local FD number.
+        identity = self._burn_buffer_identity()
+        buffer = create_host_fd_buffer(identity, nbytes, access, fd)
+        if self._mpi_host_links:
+            owner = weakref.ref(self)
+
+            def retire(key):
+                worker = owner()
+                if worker is not None:
+                    worker._retire_mpi_host_fd(key)
+
+            buffer._release_mpi_imports = retire
+        with self._registry_lock:
+            self._buffers[int(identity.buffer_id)] = buffer
+        return buffer
+
     def _l2_import_registry(self) -> ImportRegistry:
         with self._registry_lock:
             if self._chip_import_registry is None:
@@ -16634,7 +16707,7 @@ class Worker:
                 )
         return self._host_group_mappings
 
-    def _acquire_child_host_args(self, args, worker_id, *, device_target=True):
+    def _acquire_child_host_args(self, args, worker_id, *, device_target=True, mpi_chip=False):
         if args is None:
             return
         has_map = any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count()))
@@ -16643,14 +16716,39 @@ class Worker:
             if has_map:
                 raise ValueError("MAP requires a local L3 chip submission")
             return
+        if mpi_chip:
+            if has_map:
+                session = self._mpi_direct_session
+                spec = next((s for s in self._mpi_direct_worker_specs if s.worker_id == worker_id), None)
+                if session is None or spec is None or not session.topology.supports_host_map(spec):
+                    raise ValueError("Direct MPI MAP requires a same-host A3 chip target with TMR")
+            return
         mappings = self._l3_host_mappings() if has_map else self._host_group_mappings
         if mappings is not None:
             if self._building_run_resources is not None:
                 self._building_run_resources.retained_host_run_id = frame.run_id
             mappings.acquire(frame.run_id, args, worker_id)
 
-    def _bind_mpi_host_buffers(self, args: TaskArgs) -> TaskArgs:
-        if not any(args.tensor(i).buffer.backend_kind == BackendKind.POSIX_SHM for i in range(args.tensor_count())):
+    def _bind_mpi_host_views(self, args, sidecar, worker_id):
+        link = self._mpi_host_links.get(worker_id)
+        fds = [-1] * args.tensor_count() if link is not None else []
+        bound = self._bind_mpi_host_buffers(args, fds)
+        if link is not None:
+            sidecar = replace(sidecar, host_socket=link.fileno(), host_fds=tuple(fds))
+        return bound, sidecar
+
+    def _pin_mpi_host_view_locked(self, descriptor, resources: _RunResources) -> memoryview:
+        identity = descriptor.identity
+        storage = self._buffers.get(int(identity.buffer_id))
+        if storage is None or storage.shm is None or storage.closed or storage.to_descriptor() != descriptor:
+            raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
+        if identity not in resources.mpi_host_views:
+            resources.mpi_host_views[identity] = storage._pin_host_mapping()
+        return resources.mpi_host_views[identity]
+
+    def _bind_mpi_host_buffers(self, args: TaskArgs, fds: list[int] | None = None) -> TaskArgs:
+        shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
+        if not any(args.tensor(i).buffer.backend_kind in shared for i in range(args.tensor_count())):
             return args
         # C++ stages at dispatch and copies outputs back before completing the
         # slot. Bind the local view here without changing its DAG identity.
@@ -16662,20 +16760,13 @@ class Worker:
             for index in range(args.tensor_count()):
                 tensor = args.tensor(index)
                 descriptor = tensor.buffer
-                if descriptor.backend_kind == BackendKind.POSIX_SHM:
+                if descriptor.backend_kind in shared:
                     identity = descriptor.identity
-                    storage = self._buffers.get(int(identity.buffer_id))
-                    if (
-                        storage is None
-                        or storage.shm is None
-                        or storage.closed
-                        or storage.to_descriptor() != descriptor
-                    ):
-                        raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
-                    view = resources.mpi_host_views.get(identity)
-                    if view is None:
-                        view = storage._pin_host_mapping()
-                        resources.mpi_host_views[identity] = view
+                    view = self._pin_mpi_host_view_locked(descriptor, resources)
+                    if fds and descriptor.backend_kind == BackendKind.SHARED_FD_SLICE:
+                        fds[index] = int.from_bytes(descriptor.body[4:8], "little")
+                    if args.transfer(index) == TensorTransfer.MAP:
+                        continue
                     alias = wrap_fork_inherited(
                         ctypes.addressof(ctypes.c_char.from_buffer(view)),
                         descriptor.nbytes,
@@ -16821,9 +16912,13 @@ class Worker:
             self._reexport_by_source[key] = handle
         return handle
 
-    def _create_buffer_locked(self, nbytes: int) -> Buffer:
-        # Local children map the backing by name. Direct MPI children that stage
-        # Host tensors receive bytes at dispatch and return writes in the completion.
+    def _create_exportable_host_buffer(self, nbytes: int) -> Buffer:
+        # Explicit remote handles still support exporting a POSIX name to another session.
+        with self._operation_lease("create_buffer", allow_continuation=True):
+            return self._create_buffer_locked(nbytes, named=True)
+
+    def _create_buffer_locked(self, nbytes: int, *, named: bool = False) -> Buffer:
+        # Forked mailbox consumers still require a named backing.
         if self.level >= 3 and not (
             self._chip_shms or self._sub_shms or self._next_level_shms or self._mpi_subworker_specs
         ):
@@ -16837,6 +16932,13 @@ class Worker:
                 )
         if nbytes <= 0:
             raise ValueError("create_buffer: nbytes must be positive")
+        if (
+            sys.platform == "linux"
+            and not (self._chip_shms or self._sub_shms or self._next_level_shms)
+            and not named
+            and (self._mpi_host_leaf or self._mpi_direct_session is not None)
+        ):
+            return self._new_mpi_host_buffer(nbytes)
         identity = self._burn_buffer_identity()
         buffer_id = int(identity.buffer_id)
         buffer = create_host_shared_buffer(
@@ -17678,18 +17780,46 @@ class Worker:
 
     def _prepare_l3_host_args(self, args):
         host_args = TaskArgs() if args is None else args
-        has_map = any(host_args.transfer(i) == TensorTransfer.MAP for i in range(host_args.tensor_count()))
+        maps = [
+            host_args.tensor(i).buffer
+            for i in range(host_args.tensor_count())
+            if host_args.transfer(i) == TensorTransfer.MAP
+        ]
+        if self.level == 3 and self._mpi_direct_worker_ids:
+            session = self._mpi_direct_session
+            if maps and (
+                session is None
+                or not any(session.topology.supports_host_map(spec) for spec in self._mpi_direct_worker_specs)
+            ):
+                raise ValueError("Direct MPI MAP requires a same-host A3 chip target with TMR")
+            # MPI pins outer MAP inputs for the Run. Only actual child submissions
+            # select a target and register a device mapping on its L2.
+            return host_args, None, maps
         supported = (
             self.level == 3
             and self._config.get("platform") in _L3_HOST_MAP_PLATFORMS
             and self._config.get("runtime") == "tensormap_and_ringbuffer"
             and bool(self._config.get("device_ids", ()))
         )
-        mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
-        return host_args, mappings
+        mappings = self._l3_host_mappings() if maps or supported else self._host_group_mappings
+        return host_args, mappings, []
+
+    def _acquire_l3_host_args(self, run_id, resources, host_args, mappings, mpi_maps):
+        if mpi_maps:
+            with self._registry_lock:
+                for descriptor in mpi_maps:
+                    if descriptor.backend_kind != BackendKind.SHARED_FD_SLICE:
+                        raise ValueError("Direct MPI MAP requires a shared Host FD")
+                    self._pin_mpi_host_view_locked(descriptor, resources)
+        elif mappings is not None:
+            resources.retained_host_run_id = run_id
+            mappings.acquire(run_id, host_args)
+            resources.touched_identities.update(
+                host_args.tensor(i).buffer.identity for i in range(host_args.tensor_count())
+            )
 
     def _submit_l3_locked(self, callable, args, cfg: CallConfig) -> RunHandle:
-        host_args, mappings = self._prepare_l3_host_args(args)
+        host_args, mappings, mpi_maps = self._prepare_l3_host_args(args)
         assert self._orch is not None
         assert self._worker is not None
         if getattr(cfg, "output_prefix", ""):
@@ -17704,12 +17834,7 @@ class Worker:
         scope_open = False
         self._building_run_resources = resources
         try:
-            if mappings is not None:
-                resources.retained_host_run_id = run_id
-                mappings.acquire(run_id, host_args)
-                resources.touched_identities.update(
-                    host_args.tensor(i).buffer.identity for i in range(host_args.tensor_count())
-                )
+            self._acquire_l3_host_args(run_id, resources, host_args, mappings, mpi_maps)
             self._orch._scope_begin()
             scope_open = True
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
@@ -19168,6 +19293,9 @@ class Worker:
                     self._worker.close()
                     self._worker = None
                     self._orch = None
+                for link in self._mpi_host_links.values():
+                    link.close()
+                self._mpi_host_links.clear()
 
             self._cleanup_journal.add_once("native", "hierarchical Worker", _close_worker)
             journal_err = self._cleanup_journal.drive({("native", "hierarchical Worker")})

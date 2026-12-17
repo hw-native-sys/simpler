@@ -500,6 +500,14 @@ class MpiDirectTopology:
         host = self.controller_host if rank == 0 else self.executor_for_rank(rank).host
         return self.controller_host if _is_loopback_host(host) else host
 
+    def supports_host_map(self, spec: MpiDirectExecutorSpec) -> bool:
+        return (
+            spec.level == 2
+            and spec.platform == "a2a3"
+            and spec.runtime == "tensormap_and_ringbuffer"
+            and self.deployment_host(spec.rank) == self.deployment_host(spec.parent_rank)
+        )
+
     def children_of(self, rank: int) -> tuple[MpiDirectExecutorSpec, ...]:
         return tuple(
             sorted((spec for spec in self.executors if spec.parent_rank == rank), key=lambda spec: spec.worker_id)

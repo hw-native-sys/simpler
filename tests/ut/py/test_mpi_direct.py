@@ -533,6 +533,13 @@ def test_subworker_rank_follows_its_parent_without_renumbering_devices(platform)
     assert parsed.controller_platform == root_cpu.platform == platform
     assert (root_cpu.role, root_cpu.host) == ("SUB", "192.0.2.1")
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
+    # Locality is relative to the nested L3, even when the second L2 is on the L4 host.
+    assert [parsed.supports_host_map(spec) for spec in parsed.children_of(child.rank)] == [
+        platform == "a2a3",
+        False,
+        False,
+    ]
+    assert not parsed.supports_host_map(replace(parsed.children_of(child.rank)[0], runtime="host_build_graph"))
     nested_cpu = parsed.children_of(child.rank)[2]
     assert nested_cpu.platform == platform
     assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
@@ -1260,13 +1267,13 @@ def test_worker_resolves_controller_and_validates_normalized_placement(monkeypat
         Worker(level=3, controller_host=local, device_ids=[4, 5], global_device_ranks=[7, 7])
 
 
-def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch):
-    launch = Mock(side_effect=AssertionError("default HBG Worker selected Direct MPI"))
-    monkeypatch.setattr("simpler.worker._WorkerMpiLaunch", launch)
-    with Worker(level=3, platform="a2a3sim", runtime="host_build_graph", device_ids=[0]) as worker:
-        assert not worker._use_default_l3_mpi
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
+@pytest.mark.parametrize("transport", [None, "mailbox"])
+def test_standalone_hbg_defaults_to_mpi_unless_mailbox_is_requested(platform, transport):
+    options = {} if transport is None else {"l2_transport": transport}
+    with Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=[0], **options) as worker:
+        assert worker._use_default_l3_mpi is (transport is None)
         assert worker._owned_mpi_launch is None
-    launch.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1889,6 +1896,13 @@ def test_progress_drain_timeout_exits_without_concurrent_mpi_abort(monkeypatch):
     with pytest.raises(SystemExit):
         progress.stop(0.1)
     world.Abort.assert_not_called()
+
+
+def test_subworker_rejects_oversized_inline_input_before_calling_python():
+    size = wire.MAX_INLINE_PAYLOAD_BYTES + 1
+    args = wire.RemoteTaskArgsWire((), (), (), bytes(size))
+    with pytest.raises(ValueError, match="SubWorker Host tensor staging"):
+        runtime_mod._execute_subworker_task(lambda _: pytest.fail("oversized input reached callback"), args)
 
 
 def _update_subworker_host_views(args):
@@ -2556,7 +2570,7 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
         assert all(
-            call.kwargs == {"stage_l3_host_buffers": False, "stage_l2_host_none": False}
+            call.kwargs == {"local_host": True, "stage_l3_host_buffers": False, "stage_l2_host_none": False}
             for call in native.add_remote_l3_mpi.call_args_list
         )
     finally:

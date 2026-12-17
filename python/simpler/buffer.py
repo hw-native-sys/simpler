@@ -27,6 +27,7 @@ import contextlib
 import ctypes
 import operator
 import os
+import struct
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Sequence
@@ -50,7 +51,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     read_args_from_blob,
 )
 
-from ._host_exports import HostSharedMemory
+from ._host_exports import HostMemfd, HostSharedMemory
 from ._shared_memory import SharedMemoryAttachment
 from .comm_domain import HostBufferMapping
 from .comm_endpoints import (
@@ -407,7 +408,7 @@ class Buffer:
     nbytes: int
     body: bytes = b""
     owner_worker_path_id: int = 0
-    shm: SharedMemory | None = None
+    shm: SharedMemory | SharedMemoryAttachment | None = None
     base: int = 0
     # Owner-side only, never serialized into the descriptor: which next-level worker a DEVICE_MALLOC
     # backing lives on (0 for a host backing or an L2 own-device malloc). The device-pointer provenance
@@ -429,6 +430,7 @@ class Buffer:
         default=None, init=False, compare=False, repr=False
     )
 
+    _release_mpi_imports: Any = field(default=None, init=False, compare=False, repr=False)
     _host_lock: Any = field(default_factory=threading.RLock, init=False, compare=False, repr=False)
 
     _mapping_registration: tuple[HostMappingRegistry, CanonicalIdentity] | None = field(
@@ -548,6 +550,9 @@ class Buffer:
                 self.shm.seal()
             if self._mapping_registration is not None:
                 registry.close(identity)
+            if self._release_mpi_imports is not None:
+                self._release_mpi_imports(self.identity)
+                self._release_mpi_imports = None
             if self._source_registration is not None:
                 source, identity = self._source_registration
                 source.close(identity)
@@ -558,7 +563,7 @@ class Buffer:
             try:
                 shm.close()
             finally:
-                if not self.unlinked:
+                if not self.unlinked and not isinstance(shm, SharedMemoryAttachment):
                     shm.unlink()
                     self.unlinked = True
             self.shm = None
@@ -575,6 +580,33 @@ def _owned_host_release(buffer_ref):
             registry, identity = buffer._mapping_registration
             registry.check_unregistered(identity)
         yield
+
+
+def create_host_fd_buffer(
+    identity: CanonicalIdentity, nbytes: int, access: AccessMode = AccessMode.READWRITE, fd: int | None = None
+) -> Buffer:
+    """Create an owner or a forwarding rank's independent reference to the same anonymous file."""
+    if nbytes <= 0:
+        raise ValueError("Host FD size must be positive")
+    shm = HostMemfd(nbytes, fd)
+    try:
+        buffer = Buffer(
+            identity=identity,
+            address_space=AddressSpace.HOST,
+            access=access,
+            backend_kind=BackendKind.SHARED_FD_SLICE,
+            nbytes=nbytes,
+            body=struct.pack("<IIQ", os.getpid(), shm.fileno(), 0),
+            shm=shm,
+            base=_shm_base_addr(shm),
+            unlinked=True,
+        )
+        buffer_ref = weakref.ref(buffer)
+        shm._release_guard = lambda: _owned_host_release(buffer_ref)
+        return buffer
+    except BaseException:
+        shm.close()
+        raise
 
 
 def create_host_shared_buffer(
@@ -1152,11 +1184,12 @@ def _shared_mapping_key(desc: BufferDescriptor) -> tuple[bytes, int, int]:
     )
 
 
-def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | None]:
+def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAttachment]:
     """Map the named POSIX shm object into this process."""
     name = desc.body.decode("utf-8")
     try:
-        shm = SharedMemory(name=name)
+        # An MPI importer has its own resource tracker. Only the creating process may unlink.
+        shm = SharedMemoryAttachment.from_name(name)
     except FileNotFoundError as exc:
         # The owner unlinks on release, so a missing name is the expected shape of "this identity
         # was released", not a corrupt descriptor. Naming both the identity and that reading
@@ -1174,7 +1207,7 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | N
         raise ValueError(
             f"ImportRegistry: shm object {name!r} is {shm.size} bytes, short of the {desc.nbytes} its descriptor claims"
         )
-    return _shm_base_addr(shm), shm
+    return shm.address, shm
 
 
 # One resolver per mechanism, so a mechanism shared by several backends is carried out once.
@@ -1453,6 +1486,11 @@ class ImportRegistry:
                 base, space = self.host_mappings.resolve(tensor)
                 resolved.append((base, space, int(TensorTransfer.NONE)))
             else:
+                if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+                    host_base = self.host_mappings.resolve_host_fd(tensor)
+                    if host_base is not None:
+                        resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
+                        continue
                 imported = self.materialize(tensor.buffer)
                 resolved.append((imported.base, int(imported.address_space), int(transfer)))
         return resolved
