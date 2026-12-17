@@ -39,7 +39,7 @@ The recognized placement and configuration keys are:
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
 | `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
-| `subworker_ips` | L3 and L4 on A2/A3, standalone L3 on A5 (including simulation) | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
+| `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
@@ -156,8 +156,9 @@ child, or specify the same platform on all children. Each L3 owns the L2s in
 its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
 L3's own host. Device numbers are local to a host, so two hosts can both
 use device 0. A5 hardware can run these tasks without a global communication
-domain. Declarative A5 L4 deployments support compute workers only. Use a
-standalone L3 for A5 Python SubWorkers. A5 Direct MPI has no Fabric windows.
+domain. Both the L4 controller and each L3 can run local and remote Python
+SubWorkers. Set `subworker_ids` and `subworker_ips` on the parent that
+calls `submit_sub`. A5 Direct MPI has no Fabric windows.
 
 ```python
 deployment = {

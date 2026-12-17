@@ -38,16 +38,10 @@ def _forward(orch, args, _config):
 
 
 @scene_level(SceneTestLevel.NETWORK1)
+@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.coverage_runtime("common")
 @pytest.mark.direct_mpi
-@pytest.mark.parametrize(
-    "parent",
-    [
-        pytest.param("standalone", marks=pytest.mark.platforms(["a2a3", "a5"])),
-        pytest.param("nested", marks=pytest.mark.platforms(["a2a3"])),
-        pytest.param("l4", marks=pytest.mark.platforms(["a2a3"])),
-    ],
-)
+@pytest.mark.parametrize("parent", ["standalone", "nested", "l4"])
 def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_network1_peer, network1_mpi, require_mpi):
     require_mpi(native=True, default_mpich=True)
     local, rank_python = network1_mpi

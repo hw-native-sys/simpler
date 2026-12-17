@@ -263,30 +263,6 @@ def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
         Worker(level=4, platform=parent, deployment={"children": children})
 
 
-@pytest.mark.parametrize("platform", ["a5", "a5sim"])
-def test_l4_mpi_inferred_a5_rejects_subworkers_before_rank_creation(platform):
-    deployment = {"children": [{"platform": platform, "device_ids": [0], "num_sub_workers": 1}]}
-    with pytest.raises(ValueError, match="A5 Direct MPI L4 deployments do not support Python SubWorkers"):
-        build_l4_mpi_topology(deployment)
-
-
-@pytest.mark.parametrize("platform", ["a5", "a5sim"])
-@pytest.mark.parametrize(
-    ("child_options", "host_children", "options"),
-    [
-        ({"num_sub_workers": 1}, [], {}),
-        ({"subworker_ids": [7]}, [], {}),
-        ({}, [{"role": "subworker"}], {}),
-        ({}, [], {"num_sub_workers": 1}),
-        ({}, [], {"subworker_ids": [7]}),
-    ],
-)
-def test_l4_mpi_rejects_a5_python_subworkers(platform, child_options, host_children, options):
-    deployment = {"children": [{"device_ids": [0], **child_options}, *host_children]}
-    with pytest.raises(ValueError, match="A5 Direct MPI L4 deployments do not support Python SubWorkers"):
-        Worker(level=4, platform=platform, deployment=deployment, **options)
-
-
 @pytest.mark.parametrize("parent", ["a5", None])
 @pytest.mark.parametrize(
     ("options", "message"),
@@ -532,21 +508,30 @@ def test_standalone_l3_keeps_all_l2_placements_in_mpi():
         assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
 
 
-def test_subworker_rank_follows_its_parent_without_renumbering_devices():
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_subworker_rank_follows_its_parent_without_renumbering_devices(platform):
     topology = build_l4_mpi_topology(
         {
             "controller_host": "192.0.2.1",
             "children": [
-                {"host": "192.0.2.2", "device_ids": [5, 4], "device_ips": [None, "192.0.2.1"], "num_sub_workers": 1}
+                {
+                    "host": "192.0.2.2",
+                    "platform": platform,
+                    "device_ids": [5, 4],
+                    "device_ips": [None, "192.0.2.1"],
+                    "num_sub_workers": 1,
+                }
             ],
         },
         num_sub_workers=1,
     )
     parsed = MpiDirectTopology.from_dict(topology)
     child, root_cpu = parsed.children_of(0)
+    assert parsed.controller_platform == root_cpu.platform == platform
     assert (root_cpu.role, root_cpu.host) == ("SUB", "192.0.2.1")
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
     nested_cpu = parsed.children_of(child.rank)[2]
+    assert nested_cpu.platform == platform
     assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
 
 
@@ -1152,11 +1137,13 @@ def test_standalone_subworker_placement_preserves_ids_across_host_groups(platfor
         assert all(s.platform == platform for s in topology.executors)
 
 
-def test_l4_explicit_subworker_ids_can_overlap_compute_and_nested_ids():
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_l4_explicit_subworker_ids_can_overlap_compute_and_nested_ids(platform):
     root, peer = "192.0.2.10", "192.0.2.20"
     child = {"host": peer, "device_ids": [4], "subworker_ids": [0], "subworker_ips": [root]}
     with Worker(
         level=4,
+        platform=platform,
         deployment={"controller_host": root, "children": [child]},
         subworker_ids=[15, 0],
         subworker_ips=[peer, None],
@@ -1409,20 +1396,16 @@ def test_a5_tmr_keeps_mailbox_by_default(platform):
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
 def test_a5_mpi_subworkers_keep_parent_platform_and_placement(platform):
     local, peer = "192.0.2.10", "192.0.2.20"
-    data = _topology_dict()
-    child = data["executor_ranks"][0]
-    child.update(host=peer, platform=platform, subworker_ids=[0, 1], subworker_ips=[None, local])
-    data.update(controller_host=local, controller_platform=platform, executor_ranks=[child], num_sub_workers=1)
-    remote_cpu = {
-        "worker_id": 1,
-        "level": 0,
-        "parent_rank": 0,
-        "host": peer,
-        "platform": platform,
-        "runtime": "python",
+    deployment = {
+        "controller_host": local,
+        "children": [
+            {"host": peer, "device_ids": [0], "subworker_ids": [0, 1], "subworker_ips": [None, local]},
+            {"role": "subworker", "host": peer},
+        ],
     }
-    expanded, _ = expand_l4_mpi_topology(data, host_workers=[remote_cpu])
-    topology = MpiDirectTopology.from_dict(expanded)
+    with Worker(level=4, platform=platform, deployment=deployment, num_sub_workers=1) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
 
     l3, remote, automatic = topology.children_of(0)
     device, first, second = topology.children_of(l3.rank)
@@ -2005,7 +1988,9 @@ def _run_mpi_subworker_case(expression):
 
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize(
-    ("nested", "platform"), [(False, "a2a3sim"), (False, "a5sim"), (True, "a2a3")], ids=["l3", "l3-a5sim", "l4"]
+    ("nested", "platform"),
+    [(False, "a2a3sim"), (False, "a5sim"), (True, "a2a3"), (True, "a5sim")],
+    ids=["l3", "l3-a5sim", "l4", "l4-a5sim"],
 )
 def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, platform, require_mpi):
     require_mpi(native=True, default_mpich=True)
