@@ -50,6 +50,7 @@ struct TestPutOps {
         trace.dst = dst.bytes;
         trace.src = src.bytes;
         auto &queue = reinterpret_cast<UrmaWQCtx *>(info->sqPtr)[row];
+        queue.bbProducer = position.head + 1;
         queue.submittedWqeCount = position.submitted + 1;
         *reinterpret_cast<uint32_t *>(queue.headAddr) = position.head + 1;
         *reinterpret_cast<uint32_t *>(queue.dbAddr) = position.head + 1;
@@ -210,6 +211,46 @@ TEST_P(HbgUrmaRequest, SingleQueueUsesOnlyTheNativeSenderRow) {
 }
 
 class HbgUrmaPut : public HbgUrmaRequest {};
+
+TEST_P(HbgUrmaPut, DirectPutKeepsIsaCompletionCursorsWithinOneLap) {
+    use_single_queue();
+    auto &sq = queues.sq[row];
+    auto &cq = queues.cq[row];
+    cq.cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    for (uint32_t i = 0; i <= simpler::test::kDepth; ++i) {
+        ASSERT_TRUE(send<TestPutOps>(16, domain));
+        // The external poller retires each PUT before the next submission.
+        queues.sq_tail[row] = queues.sq_head[row];
+        queues.cq_tail[row] = sq.submittedWqeCount;
+    }
+    ASSERT_EQ(trace.posts, simpler::test::kDepth + 1);
+    // The next ISA operation rejects cursors more than one ring behind.
+    EXPECT_LE(sq.bbProducer - sq.completedBb, sq.depth);
+    EXPECT_LE(sq.submittedWqeCount - cq.completedCqe, cq.depth);
+}
+
+TEST_P(HbgUrmaPut, NativeWaitUsesTheBoundRowOwner) {
+    AsyncSession session;
+    ASSERT_TRUE(make_session(session, 1));
+    TestEvent event;
+    event.handle = (uint64_t{1} << 32) | 1;
+    event.urmaJettyBase = session.qpIdxBase;
+    event.urmaActiveSlotMask = 1;
+    event.urmaTargetBbPerJetty[0] = event.urmaTargetCqePerJetty[0] = 1;
+    event.wait_result = true;
+    queues.cq[row].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    queues.set_cqe(row, 0, true);
+    owners[row].value = UrmaRowOwner::inspecting;
+    EXPECT_FALSE(simpler::urma::wait_native_event(ctx, session, event));
+    EXPECT_EQ(queues.cq_tail[row], 0u);
+    EXPECT_EQ(owners[row].value, UrmaRowOwner::inspecting);
+    owners[row].value = 0;
+    ASSERT_TRUE(simpler::urma::wait_native_event(ctx, session, event));
+    EXPECT_EQ(owners[row].value, 0u);
+    EXPECT_EQ(queues.cq_tail[row], 1u);
+    EXPECT_EQ(event.wait_calls, 1u);
+    EXPECT_EQ(image.group.count, 0u);
+}
 
 TEST_P(HbgUrmaPut, DirectPutRejectsNullAddressesBeforePosting) {
     use_single_queue();

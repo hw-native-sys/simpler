@@ -93,7 +93,7 @@ struct Backend {
         return urma::poll(token, io);
     }
 
-    // Only the AICPU consumer publishes tails; accepted AIV posts never enter ISA's CQ drain.
+    // The external consumer publishes tails. ISA only observes them.
     template <typename Env>
     static __aicore__ void retire(const CompletionToken &, Env &) {}
 };

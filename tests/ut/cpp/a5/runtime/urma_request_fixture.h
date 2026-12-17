@@ -84,12 +84,13 @@ struct TestEvent {
     uint16_t urmaJettyBase{2};
     uint16_t urmaJettyCount{2};
     bool postFailed{};
+    bool wait_result{};
     mutable uint32_t wait_calls{};
 
     bool Wait(const AsyncSession &) const {
         ++wait_calls;
         ++total_wait_calls;
-        return false;
+        return wait_result;
     }
 };
 
@@ -219,6 +220,9 @@ inline uint32_t get_subblockid() { return session_build_result.derive_from_works
 
 namespace pto::comm {
 namespace urma::detail {
+inline uint64_t UrmaReadSystemCycle() { return 0; }
+inline bool UrmaPollTimedOut(uint64_t, uint32_t polls) { return polls >= 2; }
+
 inline const UrmaAivRuntimeHeader *GetUrmaOwnerHeader(const AsyncSession &, const UrmaInfo *) {
     static const UrmaAivRuntimeHeader owner{0, 0, 1, {}};
     return &owner;

@@ -235,13 +235,22 @@ Each call submits one immediate operation. Both local and peer payload ranges
 must belong to their respective registered memory regions. Keep payloads live
 through completion and declare the corresponding task dependencies before
 consuming the result. The AIV reserves one completion entry before submission.
-A native descriptor operation issued on the same session after a combined call
-uses the same AIV's staging slice. Check the return value of any native
-`event.Wait(session)`. A native wait consumes CQ entries, so its queue must
-have a single consumer during that wait. After FIN, TMR's AICPU uses the original domain workspace
-to check the registered queue progress and propagate observable CQ errors. In
-HBG the Core observing a deferred target acquires the corresponding queue
-row before reading CQ entries and updating its tails.
+
+A Simpler URMA domain sets each CQ to `ExternalPoller`. ISA
+`event.Wait(session)` observes the published SQ and CQ tails. It cannot
+advance them on its own. If the same AIV issues a native immediate operation
+after a deferred request and needs its result before returning, use
+`simpler::urma::wait_native_event(async, session, event)` and check its
+boolean result. Use the same live session for the post and the wait. Building
+another session on that AIV changes the session epoch.
+
+The helper checks CQ entries through the native event on every active jetty,
+including any earlier deferred requests on that row. It publishes the verified
+prefix before calling ISA `Wait`. In TMR the caller must have exclusive use of
+each row until FIN. Drain any earlier tasks using those rows before starting
+the kernel. After FIN the AICPU can observe the deferred targets through the
+published tails. In HBG the helper acquires the same row owner as the Core
+that checks deferred targets. A timeout or CQ error returns `false`.
 Multi-segment descriptors and deferred batches require separate support.
 
 The selected MTE mappings or URMA workspace belong to this communication domain. They do not replace the

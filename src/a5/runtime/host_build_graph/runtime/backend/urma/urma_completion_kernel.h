@@ -129,6 +129,15 @@ public:
         return !comm::async::submit_request(writer, request, bound ? *bound : session).failed();
     }
 
+    inline __aicore__ bool wait(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+        const uint32_t peer = static_cast<uint32_t>(event.handle >> pto::comm::urma::kUrmaHandleRankShift);
+        if (!select_domain(session.contextGm, peer, nullptr)) return false;
+        const uint64_t sender = session.qpIdxBase / domain_->jetties_per_core;
+        return wait_native_rows(session, event, [&](const CompletionToken &token) __aicore__ {
+            return percounter::poll_urma(token, *domain_, sender + 1);
+        });
+    }
+
 private:
     inline __aicore__ bool invalid() {
         pto2::detail::defer_error(ctx_, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -156,6 +165,11 @@ private:
     __gm__ pto2::resident::AsyncGroupData *group_{};
     const __gm__ UrmaRunBinding *domain_{};
 };
+
+inline __aicore__ bool
+wait_native_event(AsyncCtx &ctx, const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+    return PercounterRequestAdapter(ctx).wait(session, event);
+}
 
 }  // namespace simpler::urma
 #endif

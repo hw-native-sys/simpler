@@ -94,6 +94,58 @@ struct RegistrationFixture : simpler::test::UrmaQueueFixtureStorage<16> {
 
 }  // namespace
 
+TEST(A5UrmaCompletionKernel, NativeWaitRetiresDeferredPrefixOnActiveJettyOnly) {
+    RegistrationFixture f;
+    f.session.destRankId = 0;  // The native post selected peer 1 explicitly.
+    f.event.handle = (uint64_t{1} << 32) | 2;
+    f.event.urmaActiveSlotMask = 2;
+    f.event.urmaTargetBbPerJetty[1] = f.event.urmaTargetCqePerJetty[1] = 2;
+    f.cq[7].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(7, 0, true);
+    f.set_cqe(7, 1, true);
+    f.event.wait_result = true;
+    ASSERT_TRUE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.cq_tail[6], 0u);
+    EXPECT_EQ(f.sq_tail[7], 2u);
+    EXPECT_EQ(f.cq_tail[7], 2u);
+    EXPECT_EQ(f.event.wait_calls, 1u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitPublishesBothRowsBeforeReportingIsaFailure) {
+    RegistrationFixture f;
+    f.event.urmaTargetBbPerJetty = {4, 1};
+    f.event.urmaTargetCqePerJetty = {1, 1};
+    f.cq[6].cqConsumer = f.cq[7].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, 0, true, 0, 0, 3);
+    f.set_cqe(7, 0, true);
+    f.event.wait_result = false;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.sq_tail[6], 4u);
+    EXPECT_EQ(f.cq_tail[6], 1u);
+    EXPECT_EQ(f.sq_tail[7], 1u);
+    EXPECT_EQ(f.cq_tail[7], 1u);
+    EXPECT_EQ(f.event.wait_calls, 1u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitRejectsInvalidSessionAndCqErrorsBeforeIsaWait) {
+    RegistrationFixture f;
+    f.event.handle = (uint64_t{1} << 32) | 1;
+    f.event.urmaActiveSlotMask = 1;
+    f.event.urmaTargetBbPerJetty[0] = f.event.urmaTargetCqePerJetty[0] = 1;
+    f.cq[6].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, 0, true);
+    f.session.rt.urma.sessionEpoch = 2;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.session.rt.urma.sessionEpoch = 1;
+    f.event.urmaActiveSlotMask = 5;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.event.urmaActiveSlotMask = 1;
+    f.set_cqe(6, 0, true, 1);
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.cq_tail[6], 0u);
+    EXPECT_EQ(f.event.wait_calls, 0u);
+}
+
 TEST(A5UrmaCompletionKernel, RegistersEveryActualJettyAndIndependentTarget) {
     RegistrationFixture fixture;
 

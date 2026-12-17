@@ -53,6 +53,8 @@ inline __aicore__ uint32_t load_urma_counter(uint64_t addr) {
 struct UrmaQueuePosition {
     uint32_t head;
     uint32_t submitted;
+    uint32_t completed_bb;
+    uint32_t completed_cqe;
 };
 
 inline __aicore__ bool
@@ -70,7 +72,7 @@ urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required, Urma
     const uint32_t head = load_urma_counter(wq->headAddr);
     const uint32_t cqe_tail = load_urma_counter(cq->tailAddr);
     const uint32_t bb_tail = load_urma_counter(wq->tailAddr);
-    position = {head, wq->submittedWqeCount};
+    position = {head, wq->submittedWqeCount, bb_tail, cqe_tail};
     return static_cast<uint64_t>(head - bb_tail) + required <= wq->depth &&
            static_cast<uint64_t>(position.submitted - cqe_tail) + required <= cq->depth;
 }
@@ -185,6 +187,40 @@ inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
     }
     const auto *owner = pto::comm::urma::detail::GetUrmaOwnerHeader(session, info);
     return owner != nullptr && session.rt.urma.sessionEpoch != 0 && owner->activeEpoch == session.rt.urma.sessionEpoch;
+}
+
+// ISA Wait on ExternalPoller rows observes published tails. Drive each active
+// row through the runtime's normal consumer before asking ISA to observe it.
+template <typename Poll>
+inline __aicore__ bool
+wait_native_rows(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event, Poll poll) {
+    using comm::async::CompletionPollState;
+    namespace isa = pto::comm::urma;
+    if (!can_submit(session) || event.postFailed || event.engine != session.engine || !event.handle ||
+        event.urmaJettyBase != session.qpIdxBase || event.urmaJettyCount != session.cfg.urma.qpCount ||
+        !event.urmaActiveSlotMask || (event.urmaActiveSlotMask >> event.urmaJettyCount) != 0)
+        return false;
+    const uint32_t peer = static_cast<uint32_t>(event.handle >> isa::kUrmaHandleRankShift);
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(session.contextGm);
+    const uint64_t start = isa::detail::UrmaReadSystemCycle();
+    uint32_t polls = 0;
+    for (uint32_t slot = 0; slot < event.urmaJettyCount; ++slot) {
+        if (!(event.urmaActiveSlotMask & (1U << slot))) continue;
+        uint32_t row = 0;
+        if (!queue_row_for(session.contextGm, peer, session.qpIdxBase + slot, row)) return false;
+        const auto &cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr)[row];
+        if (cq.cqConsumer != isa::UrmaCqConsumer::ExternalPoller) return false;
+        const auto token = comm::async::urma::event_token(
+            row, event.urmaTargetBbPerJetty[slot], event.urmaTargetCqePerJetty[slot],
+            reinterpret_cast<uint64_t>(session.contextGm)
+        );
+        while (true) {
+            const auto state = poll(token).state;
+            if (state == CompletionPollState::READY) break;
+            if (state != CompletionPollState::PENDING || isa::detail::UrmaPollTimedOut(start, ++polls)) return false;
+        }
+    }
+    return event.Wait(session);
 }
 
 inline __aicore__ bool can_submit_one_cqe(const pto::comm::AsyncSession &session, uint32_t peer) {
@@ -340,6 +376,10 @@ inline __aicore__ bool submit_single_peer_put(
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
+    // Direct PUT bypasses the ISA room check. Keep its producer-side cursors
+    // within one ring of the next post using the tails validated above.
+    reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr)[row].completedBb = position.completed_bb;
+    reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr)[row].completedCqe = position.completed_cqe;
     Ops::post(session, info, row, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
     const bool registered = runtime.register_target({desc.workspace, row, position.head + 1, position.submitted + 1});
     return runtime.finish() && registered;
