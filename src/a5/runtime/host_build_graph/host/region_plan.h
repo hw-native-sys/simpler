@@ -165,9 +165,9 @@ inline bool plan_layout(
     };
 #define PERCOUNTER_RESERVE(count, type, field) reserve((count), sizeof(type), alignof(type), next.field)
     if (!PERCOUNTER_RESERVE(1, PercounterControl, control_offset) ||
-        !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         !PERCOUNTER_RESERVE(graph.invocation_count == 0 ? table_task_count : 0, uint64_t, sinks_offset) ||
         !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
+        !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
           !scheduler_layout_reserve(
@@ -409,8 +409,7 @@ inline T *region_at(void *base, uint64_t offset) {
 
 inline bool build_tables(
     const std::vector<TaskInput> &tasks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph, void *profiling = nullptr, bool skip_counters_zero = false,
-    const std::vector<uint64_t> *precomputed_sinks = nullptr, std::vector<uint64_t> *out_sinks = nullptr
+    const GraphPlanInput &graph, void *profiling = nullptr
 ) {
     if (base == nullptr || tasks.size() != layout.table_task_count ||
         graph.invocation_count != layout.graph_invocation_count ||
@@ -419,19 +418,7 @@ inline bool build_tables(
         (graph.invocation_count != 0 && graph.invocations == nullptr) ||
         (layout.profiling_bytes != 0 && profiling == nullptr))
         return false;
-    if (skip_counters_zero && layout.task_count == layout.table_task_count && layout.task_count > 0) {
-        const size_t counters_begin = static_cast<size_t>(layout.counters_offset);
-        const size_t counters_bytes = static_cast<size_t>(layout.task_count) * sizeof(PercounterCounter);
-        const size_t counters_end = counters_begin + counters_bytes;
-        std::memset(base, 0, counters_begin);
-        if (counters_end < layout.upload_size) {
-            std::memset(
-                static_cast<uint8_t *>(base) + counters_end, 0, static_cast<size_t>(layout.upload_size) - counters_end
-            );
-        }
-    } else {
-        std::memset(base, 0, static_cast<size_t>(layout.upload_size));
-    }
+    std::memset(base, 0, static_cast<size_t>(layout.upload_size));
     if (profiling != nullptr) std::memset(profiling, 0, static_cast<size_t>(layout.profiling_upload_bytes));
     if (layout.task_timing_offset != 0) {
         auto *timing = region_at<TaskTimingRecord>(base, layout.task_timing_offset);
@@ -439,35 +426,20 @@ inline bool build_tables(
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    if (graph.invocation_count == 0 && precomputed_sinks != nullptr) {
-        if (!precomputed_sinks->empty()) {
-            std::memcpy(sinks, precomputed_sinks->data(), precomputed_sinks->size() * sizeof(uint64_t));
-        }
-        control->sink_count = precomputed_sinks->size();
-    } else {
-        std::vector<uint8_t> consumed(tasks.size(), 0);
-        for (size_t id = 0; id < tasks.size(); ++id) {
-            const auto &task = tasks[id];
-            if (task.inline_completed) continue;
-            if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
-            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-                const int32_t producer = task.fanin_ids[edge];
-                if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-                consumed[producer] = 1;
-            }
-        }
-        if (graph.invocation_count == 0) {
-            uint64_t sink_count = 0;
-            if (out_sinks != nullptr) out_sinks->clear();
-            for (size_t id = 0; id < tasks.size(); ++id) {
-                if (!tasks[id].inline_completed && !consumed[id]) {
-                    sinks[sink_count++] = id;
-                    if (out_sinks != nullptr) out_sinks->push_back(id);
-                }
-            }
-            control->sink_count = sink_count;
+    std::vector<uint8_t> consumed(tasks.size(), 0);
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        const auto &task = tasks[id];
+        if (task.inline_completed) continue;
+        if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const int32_t producer = task.fanin_ids[edge];
+            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+            consumed[producer] = 1;
         }
     }
+    if (graph.invocation_count == 0)
+        for (size_t id = 0; id < tasks.size(); ++id)
+            if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
 
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)
