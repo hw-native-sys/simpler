@@ -93,9 +93,9 @@ struct TensorData {
     /// Set `strides` to the row-major stride of `shapes` and `extent_elem_cache`
     /// to the resulting element count — the derived pair of a contiguous view.
     void refresh_row_major_derived() {
-        uint32_t s = 1;
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
-            strides[i] = s;
+            strides[i] = static_cast<uint32_t>(s);
             s *= shapes[i];
         }
         extent_elem_cache = s;

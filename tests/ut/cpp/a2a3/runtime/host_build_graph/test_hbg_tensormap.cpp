@@ -581,3 +581,67 @@ TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDep
     }
 #endif
 }
+
+TEST(HbgTensorMapReuse, SparseResetClearsAllBucketsAndHighTaskHeadsAfterFreeListReuse) {
+    ChipTensorMap map;
+    // dense_slots = 1024 + 256 = 1280 >= 1024; sparse threshold = 1280 / 4 = 320.
+    ASSERT_TRUE(map.init(1024, 256, 256));
+
+    // Populate multiple buckets and task IDs above 64, including multi-entry task
+    // chains and bucket collisions.
+    const int32_t task_ids[] = {0, 17, 63, 64, 65, 128, 199, 255};
+    for (int32_t i = 0; i < 8; ++i) {
+        const uint64_t addr = 0x100000ULL + static_cast<uint64_t>(i) * 0x1000ULL;
+        map.insert(make_test_tensor(addr, 64), TaskId::make_global(task_ids[i]));
+        // Second entry in the same bucket and on a high task chain.
+        map.insert(make_test_tensor(addr, 32), TaskId::make_global(200 + i));
+    }
+    ASSERT_EQ(map.current_used(), 16);
+    ASSERT_EQ(map.next_entry_idx, 16);
+    ASSERT_EQ(map.free_num, 0);
+
+    // Remove a subset (including a sole high-task entry and bucket heads) to populate free_entry_list.
+    ASSERT_NE(map.task_entry_heads[255], nullptr);
+    map.remove_entry(*map.task_entry_heads[255]);
+    ASSERT_NE(map.task_entry_heads[199], nullptr);
+    map.remove_entry(*map.task_entry_heads[199]);
+    ASSERT_NE(map.task_entry_heads[203], nullptr);
+    map.remove_entry(*map.task_entry_heads[203]);
+    ASSERT_NE(map.task_entry_heads[65], nullptr);
+    map.remove_entry(*map.task_entry_heads[65]);
+    ASSERT_EQ(map.free_num, 4);
+    ASSERT_EQ(map.current_used(), 12);
+
+    // Re-insert from the free list into fresh buckets and high task IDs (>64).
+    map.insert(make_test_tensor(0x300000ULL, 64), TaskId::make_global(70));
+    map.insert(make_test_tensor(0x305000ULL, 64), TaskId::make_global(250));
+    ASSERT_EQ(map.free_num, 2);
+    ASSERT_EQ(map.next_entry_idx, 16);
+    ASSERT_LT(map.next_entry_idx, (map.num_buckets + map.task_entry_capacity) / 4);
+
+    // Re-init with smaller max_tasks=64 keeps storage and triggers sparse reset().
+    ASSERT_TRUE(map.init(1024, 256, 64));
+    EXPECT_EQ(map.max_tasks, 64);
+    EXPECT_EQ(map.task_entry_capacity, 256);
+    EXPECT_EQ(map.current_used(), 0);
+    EXPECT_EQ(map.next_entry_idx, 0);
+    EXPECT_EQ(map.free_num, 0);
+    for (int32_t b = 0; b < 1024; ++b) {
+        EXPECT_EQ(map.buckets[b], nullptr) << "bucket " << b;
+    }
+    for (int32_t t = 0; t < 256; ++t) {
+        EXPECT_EQ(map.task_entry_heads[t], nullptr) << "task head " << t;
+    }
+
+    // Map remains cleanly usable after sparse reset.
+    auto fresh = make_test_tensor(0x100000ULL, 64);
+    TestLookupResult empty_lookup;
+    run_lookup(map, fresh, empty_lookup);
+    EXPECT_EQ(empty_lookup.count, 0);
+
+    map.insert(fresh, TaskId::make_global(12));
+    TestLookupResult after_insert;
+    run_lookup(map, fresh, after_insert);
+    ASSERT_EQ(after_insert.count, 1);
+    EXPECT_EQ(after_insert.entries[0].entry->producer_task_id, TaskId::make_global(12));
+}

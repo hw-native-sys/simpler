@@ -142,7 +142,6 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
     auto retained_map = std::move(tensor_map);
     auto retained_seen = std::move(fanin_seen_epoch);
     const size_t retained_capacity = fanin_seen_capacity;
-    any_early_resolve = false;
     const uint32_t retained_epoch = fanin_seen_current_epoch;
     this->~OrchestratorState();
     auto *orch = new (static_cast<void *>(this)) OrchestratorState{};
@@ -199,8 +198,8 @@ bool OrchestratorState::init(void *sm_base, void *gm_heap, uint64_t heap_size, u
     return true;
 }
 
-// Advances the epoch fanin_mark_seen keys against, so a mark left by an earlier task
-// never reads as a repeat. The table is cleared only on wraparound.
+// Advances the epoch fanin deduplication keys against, so a mark left by an earlier
+// task never reads as a repeat. The table is cleared only on wraparound.
 namespace simpler::hbg {
 void next_fanin_seen_epoch(OrchestratorState *orch) {
     uint32_t next = orch->fanin_seen_current_epoch + 1;
@@ -211,25 +210,6 @@ void next_fanin_seen_epoch(OrchestratorState *orch) {
     orch->fanin_seen_current_epoch = next;
 }
 }  // namespace simpler::hbg
-
-// True when this producer was already appended under the current epoch. A negative
-// local id cannot index the epoch table, so it is reported as not-yet-seen and the
-// caller appends it rather than rejecting it; append_fanin_or_fail has already
-// established that the producer is a GLOBAL task whose local id is a valid table
-// entry.
-static bool fanin_mark_seen(OrchestratorState &orch, TaskId producer_task_id) {
-    const int32_t prod_local = producer_task_id.local_id();
-    if (prod_local < 0) {
-        return false;
-    }
-    uint32_t *seen = orch.fanin_seen_epoch.get();
-    uint32_t slot = static_cast<uint32_t>(prod_local);
-    if (seen[slot] == orch.fanin_seen_current_epoch) {
-        return true;
-    }
-    seen[slot] = orch.fanin_seen_current_epoch;
-    return false;
-}
 
 // Polling: fanin is a flat array of position-independent producer local ids in the
 // payload's own fanin region (no dep-pool spill, no producer pointers), deduped
@@ -280,7 +260,9 @@ bool append_fanin_or_fail(
     // names is the producer's by construction — there is no stale-slot case to
     // screen for. A COMPLETED producer is a real fanin edge under polling (its
     // task_states byte says so), so it is not screened out either.
-    if (fanin_mark_seen(orch, producer_task_id)) {
+    uint32_t *seen = orch.fanin_seen_epoch.get();
+    const uint32_t slot = static_cast<uint32_t>(prod_local);
+    if (seen[slot] == orch.fanin_seen_current_epoch) {
         return true;
     }
     if (fanin_count >= CHIP_MAX_FANIN) {
@@ -297,6 +279,7 @@ bool append_fanin_or_fail(
         orch_mark_fatal(&orch, SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED);
         return false;
     }
+    seen[slot] = orch.fanin_seen_current_epoch;
     fanin_slots[fanin_count++] = prod_local;
     return true;
 }

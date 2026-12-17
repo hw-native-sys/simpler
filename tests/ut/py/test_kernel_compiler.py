@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for KernelCompiler host toolchain selection."""
 
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -288,3 +290,59 @@ def test_hbg_orchestration_flags_keep_assertions_enabled_without_ndebug():
     assert "-O3" not in flags
     assert "-DNDEBUG" not in flags
     assert "-DSIMPLER_HBG_INLINE_ORCH_CONTEXT=1" not in flags
+
+
+def test_hbg_orchestration_so_enforces_tensor_debug_asserts(tmp_path):
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    src = tmp_path / "tensor_assert_probe.cpp"
+    src.write_text(
+        """
+#include <cstdint>
+#include "host_build_graph/tensor.h"
+
+extern "C" void trigger_invalid_slice() {
+    uint32_t buf[8] = {};
+    const uint32_t shape[] = {8};
+    auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
+    volatile auto bad = t.slice(0, 0, 4, 0).extent_elem_cache;
+    (void)bad;
+}
+
+extern "C" void trigger_oob_view() {
+    uint32_t buf[8] = {};
+    const uint32_t shape[] = {8};
+    const uint32_t vshape[] = {4};
+    const uint32_t voff[] = {6};
+    auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
+    volatile auto bad = t.view(vshape, voff).extent_elem_cache;
+    (void)bad;
+}
+"""
+    )
+
+    compiler = kernel_compiler.KernelCompiler("a5sim")
+    so_bytes = compiler.compile_orchestration("host_build_graph", str(src))
+    so_path = tmp_path / "tensor_assert_probe.so"
+    so_path.write_bytes(so_bytes)
+
+    for symbol, expected_cond in [
+        ("trigger_invalid_slice", "step >= 1"),
+        ("trigger_oob_view", "view_offsets"),
+    ]:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import ctypes; lib = ctypes.CDLL({str(so_path)!r}); lib.{symbol}()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode != 0, f"{symbol} unexpectedly succeeded under HBG orch flags"
+        combined = proc.stdout + proc.stderr
+        assert expected_cond in combined or "Assertion" in combined, (
+            f"{symbol} failed without expected assertion diagnostic:\n{combined}"
+        )

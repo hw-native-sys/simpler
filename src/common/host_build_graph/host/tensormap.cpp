@@ -53,8 +53,9 @@ uint64_t g_insert_count = 0;
 
 /**
  * Reuse matching arrays or allocate a new layout, then reset the map to empty.
- * Matching storage only clears bucket/task heads and pool cursors, costing
- * O(num_buckets + task_entry_capacity). A new entry array additionally
+ * Matching storage only clears bucket/task heads and pool cursors via reset(),
+ * costing O(next_entry_idx) on the sparse path or O(num_buckets +
+ * task_entry_capacity) on the dense path. A new entry array additionally
  * default-constructs every TaskId member, so its first initialization is
  * O(pool_size) as well.
  *

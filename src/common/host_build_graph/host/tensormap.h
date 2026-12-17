@@ -485,7 +485,9 @@ struct ChipTensorMap {
      * and pool sizes are exact; task-head storage retains its largest capacity.
      * A smaller active task domain never shrinks or reconstructs the entry pool.
      *
-     * Clearing retained storage is O(num_buckets + task_entry_capacity). A fresh
+     * Clearing retained storage delegates to reset(): O(next_entry_idx) on the
+     * sparse path (dense_slots >= 1024 && next_entry_idx < dense_slots / 4) or
+     * O(num_buckets + task_entry_capacity) dense memset otherwise. A fresh
      * entry pool also constructs every TaskId; new_entry() puts each slot into
      * the clean unlinked state on first use, and free_entry_list is a stack
      * meaningful only below free_num.
@@ -496,10 +498,12 @@ struct ChipTensorMap {
      * Empty an already-initialized map without touching its allocations.
      *
      * Same post-state as init(): every bucket and task-chain head null, both pool
-     * cursors at zero, the entry pool left to init-on-write. Costs
-     * O(num_buckets + task_entry_capacity) stores against pages that are already
-     * resident, where init() pays the allocation and the first touch of each. A
-     * caller that records one body after another on the same map uses this.
+     * cursors at zero, the entry pool left to init-on-write. Uses sparse
+     * O(next_entry_idx) clearing when dense_slots >= 1024 and
+     * next_entry_idx < dense_slots / 4, falling back to O(num_buckets +
+     * task_entry_capacity) dense memset against pages that are already resident
+     * where init() pays the allocation and the first touch of each. A caller that
+     * records one body after another on the same map uses this.
      *
      * Keeps the bucket count and task-chain count init() reserved. Taking a new
      * count here would have to be checked against the reserved length rather than
@@ -628,6 +632,7 @@ struct ChipTensorMap {
                     bool overlaps = false;
                     if (in_l1_exact && cur_entry->is_contiguous && tensor.dtype == cur_entry->dtype &&
                         tensor.ndims == cur_entry->ndims) {
+                        debug_assert(tensor.version >= cur_entry->version);
                         if (tensor.version > cur_entry->version) {
                             overlaps = true;
                         } else {

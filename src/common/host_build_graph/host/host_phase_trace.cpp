@@ -260,7 +260,11 @@ void reset_lanes(TraceState &s) {
 
 }  // namespace
 
-std::atomic<bool> g_host_phase_trace_active{false};
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+std::atomic<bool>
+    g_host_phase_trace_active{false};
 
 bool host_phase_breakdown_enabled() {
     // Read once: the value cannot change within a process, and the orchestrator

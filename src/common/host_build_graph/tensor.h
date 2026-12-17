@@ -220,17 +220,13 @@ struct alignas(64) Tensor : TensorData {
         Tensor result;
         result.init_geometry_from(*this);
         const uint32_t n = ndims;
-        uint64_t off_delta = 0;
         bool empty = false;
         for (uint32_t i = 0; i < n; i++) {
             const uint32_t vs = view_shapes[i];
-            const uint32_t st = strides[i];
             result.shapes[i] = vs;
-            result.strides[i] = st;
+            result.strides[i] = strides[i];
             if (__builtin_expect(vs == 0, 0)) {
                 empty = true;
-            } else {
-                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(st);
             }
         }
         result.manual_dep = in_manual_dep;
@@ -238,11 +234,11 @@ struct alignas(64) Tensor : TensorData {
             result.is_contiguous = true;
             result.extent_elem_cache = 0;
         } else {
-#ifndef NDEBUG
+            uint64_t off_delta = 0;
             for (uint32_t i = 0; i < n; i++) {
                 debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
+                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(result.strides[i]);
             }
-#endif
             result.start_offset += off_delta;
             result.refresh_derived();
             result.assert_in_buffer_bounds();
@@ -452,8 +448,10 @@ private:
     void assert_in_buffer_bounds() const {
 #ifndef NDEBUG
         const uint64_t elem_size = get_element_size(dtype);
-        const uint64_t buffer_elems = (elem_size & (elem_size - 1)) == 0 ? (buffer.size >> __builtin_ctzll(elem_size)) :
-                                                                           (buffer.size / elem_size);
+        debug_assert(elem_size != 0);
+        const uint64_t buffer_elems = (elem_size != 0 && (elem_size & (elem_size - 1)) == 0) ?
+                                          (buffer.size >> __builtin_ctzll(elem_size)) :
+                                          (buffer.size / elem_size);
         debug_assert(start_offset + extent_elem_cache <= buffer_elems);
 #endif
     }

@@ -88,7 +88,11 @@ bool host_phase_records_enabled();
 
 // Fast-path flag checked inline by ORCH_PHASE_START / ORCH_PHASE_END so disabled
 // tracing skips both timestamp capture and host_phase_record().
-extern std::atomic<bool> g_host_phase_trace_active;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+extern std::atomic<bool>
+    g_host_phase_trace_active;
 
 inline bool host_phase_trace_is_active() { return g_host_phase_trace_active.load(std::memory_order_relaxed); }
 
