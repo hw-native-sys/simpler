@@ -137,12 +137,14 @@ bool build_cached_range_calendar(
 
 // Zero-copy variant shared by both ordinary and Graph submissions:
 // - When cache != nullptr, !inputs.empty(), and every phase is cacheable and non-sampling, returns
-//   the immutable image in *out_cached (leaving *out_owned empty) on both cache hits and cacheable
-//   first-build misses. If expected_plan_eviction_generation is provided (or snapshotted before
-//   lock-free assembly) and cache->plan_eviction_generation advances before writeback, the built
-//   image is still returned in *out_cached for the current run without retaining it in range_images.
+//   the immutable image in *out_cached (leaving *out_owned untouched) on both cache hits and
+//   cacheable first-build misses.
 // - On bypassed builds (cache == nullptr, inputs.empty(), or any !cacheable / sampling phase),
 //   populates *out_owned and clears *out_cached.
+// - If expected_plan_eviction_generation is provided (or snapshotted before lock-free assembly)
+//   and cache->plan_eviction_generation advances before writeback, the built image is still
+//   returned for the current run without retaining stale entries in either range_images or
+//   phase_templates.
 bool build_cached_range_calendar_shared(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,

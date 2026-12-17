@@ -496,8 +496,9 @@ TEST_F(RangeCalendarCacheTest, ZeroCopySharedBindMatchesInPlaceBind) {
                 for (size_t role = 0; role < 3; ++role)
                     counter.function_addresses[role] = base + 4 * id + role;
                 counter.arguments_address = base + 8 * id;
+                counter.argument_replica_base = base + 0x4000 + 0x400 * id;
                 counter.predicate_address = base + 16 * id;
-                counter.prefetch = {64 * run, 64, 128};
+                counter.prefetch = {128 + 64 * run, 128, 64};
             }
             direct_host = reference_host;
             std::vector<uint64_t> notifications(reference.load<CalendarRangeHeader>(0).notify_slots_count);
@@ -1526,6 +1527,94 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsRangeImageWriteback) {
         EXPECT_TRUE(shared_cache->range_images.empty());
     }
     EXPECT_TRUE(shared_cache->range_images.empty());
+    EXPECT_TRUE(plan_p_weak.expired());
+}
+
+TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsPhaseTemplateWritebackOnPartialCacheBuild) {
+    // Cover the !cache_full_image && has_graph path: bind A selects published GRAPH_BUCKET plan P
+    // for a cacheable phase while another phase is non-cacheable, then pauses before lock-free
+    // assembly while background training publishes Q and evicts P. A must succeed for its current
+    // run without retaining stale templates for P in phase_templates.
+    auto shared_cache = std::make_shared<CalendarCache>();
+    shared_cache->plans.set_max_entries(CalendarKeyKind::GRAPH_BUCKET, 1);
+
+    const CalendarKey sig = make_graph_calendar_signature(bodies[0], clusters);
+    const CalendarKey key_p = make_bucket_graph_calendar_key(9601, 0, sig);
+    const CalendarKey key_q = make_bucket_graph_calendar_key(9601, 1, sig);
+
+    std::weak_ptr<const CalendarPlan> plan_p_weak;
+    {
+        auto plan_p = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, plan_p.get(), {.stable_mix_blocks = true}));
+        const CalendarPlan *plan_p_raw = plan_p.get();
+        plan_p_weak = plan_p;
+        uint64_t selected_eviction_gen = 0;
+        {
+            const std::scoped_lock lock(shared_cache->mutex);
+            shared_cache->plans.try_emplace(key_p, SampledCalendar{plan_p, {}});
+            const auto *found = shared_cache->plans.find_and_touch(key_p);
+            ASSERT_NE(found, nullptr);
+            selected_eviction_gen = shared_cache->plan_eviction_generation;
+        }
+
+        auto a_inputs = inputs;
+        a_inputs[1].plan = plan_p;
+        a_inputs[1].sample = false;
+        a_inputs[1].cacheable = true;
+        a_inputs[2].cacheable = false;
+
+        HostApiOps ops{};
+        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+            std::memcpy(dest, src, bytes);
+            return 0;
+        };
+        const HostApi api(nullptr, 0, 0, &ops);
+        {
+            auto plan_q = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(
+                build_static_calendar(phases[1].tasks, clusters, {}, plan_q.get(), {.stable_mix_blocks = true})
+            );
+            CalendarTraining training;
+            training.cache = shared_cache;
+            training.key = key_q;
+            training.baseline = plan_q;
+            training.cluster_count = clusters;
+            training.owns_training = true;
+            training.copy_phase(phases[1]);
+            {
+                const std::scoped_lock lock(shared_cache->mutex);
+                shared_cache->training.insert_or_assign(key_q, plan_q);
+            }
+            std::vector<CalendarTiming> records(plan_q->logical_row_by_packed.size());
+            for (size_t i = 0; i < records.size(); ++i) {
+                records[i].start = 100;
+                records[i].end = 200;
+            }
+            training.finish(api, records.data());
+        }
+        EXPECT_EQ(shared_cache->plans.count(key_p), 0U);
+        EXPECT_EQ(shared_cache->plans.count(key_q), 1U);
+        EXPECT_GT(shared_cache->plan_eviction_generation, selected_eviction_gen);
+
+        RangeCalendarImage reference, owned;
+        std::shared_ptr<const RangeCalendarImage> cached;
+        ASSERT_TRUE(build_range_calendar(a_inputs, graphs(), outer_count, clusters, &reference, pmu));
+        ASSERT_TRUE(build_cached_range_calendar_shared(
+            a_inputs, graphs(), outer_count, clusters, &cached, &owned, pmu, shared_cache.get(), &selected_eviction_gen
+        ));
+        EXPECT_EQ(cached, nullptr);
+        expect_same_image(reference, owned);
+        EXPECT_TRUE(shared_cache->range_images.empty());
+        EXPECT_TRUE(
+            std::none_of(
+                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
+                    return item != nullptr && item->key.plan == plan_p_raw;
+                }
+            )
+        );
+        EXPECT_TRUE(shared_cache->phase_templates.empty());
+    }
+    EXPECT_TRUE(shared_cache->phase_templates.empty());
     EXPECT_TRUE(plan_p_weak.expired());
 }
 

@@ -864,8 +864,11 @@ bool build_cached_range_calendar_shared(
         }
         RangeImages previous_images;
         CalendarCache::PhaseTemplatePool previous_templates;
+        uint64_t snapshot_eviction_gen = 0;
         {
             const std::scoped_lock lock(cache->mutex);
+            snapshot_eviction_gen = expected_plan_eviction_generation != nullptr ? *expected_plan_eviction_generation :
+                                                                                   cache->plan_eviction_generation;
             previous_images = cache->range_images;
             previous_templates = cache->phase_templates;
         }
@@ -882,7 +885,9 @@ bool build_cached_range_calendar_shared(
             return false;
         if (!reusable_templates.empty()) {
             const std::scoped_lock lock(cache->mutex);
-            retain_phase_templates(cache->phase_templates, reusable_templates);
+            if (cache->plan_eviction_generation == snapshot_eviction_gen) {
+                retain_phase_templates(cache->phase_templates, reusable_templates);
+            }
         }
         return true;
     }
