@@ -628,10 +628,8 @@ int DeviceRunner::prepare_execution(
             }
             if (rc == 0 && prepublish_sink.submitted()) {
                 rc = aclrtSynchronizeStreamWithTimeout(stream_aicpu_, timeout_config_.stream_sync_timeout_ms);
-                if (rc == 0) execution->kernel_args.mark_resident_synced(stream_aicpu_);
             }
             if (rc != 0) {
-                execution->kernel_args.clear_resident();
                 if (prepublish_sink.submitted()) {
                     // An H2D copy was submitted without a stream-drain proof; enter
                     // partial-launch device recovery so admission stops and rollback

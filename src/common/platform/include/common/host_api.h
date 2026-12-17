@@ -51,11 +51,6 @@ using HostCallableStateFactory = std::shared_ptr<void> (*)();
 
 // Borrowed source views, valid through stage_launch_metadata; the platform
 // captures values and never takes ownership of the source containers.
-struct HostMetadataDirtyRange {
-    size_t offset{0};
-    size_t bytes{0};
-};
-
 struct HostMetadataRegion {
     void *device_target;
     const void *host_source;
@@ -65,15 +60,6 @@ struct HostMetadataRegion {
     uint64_t mutable_prefix_bytes{UINT64_MAX};
     const HbgImageReference *image_references{nullptr};
     size_t reference_count{0};
-    // Optional process-unique content id for a device-immutable region owned by
-    // the scheduler state storage. Zero disables device-resident upload elision.
-    uint64_t resident_content_id{0};
-    // Optional CAS precondition id for incremental delta uploads: when the device
-    // currently holds resident_base_id and dirty_ranges is non-empty, publish()
-    // uploads only dirty_ranges and advances the device resident id to resident_content_id.
-    uint64_t resident_base_id{0};
-    const HostMetadataDirtyRange *dirty_ranges{nullptr};
-    size_t dirty_range_count{0};
 };
 
 /**

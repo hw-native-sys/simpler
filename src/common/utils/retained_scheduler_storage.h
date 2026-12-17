@@ -11,11 +11,9 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <utility>
 
@@ -131,7 +129,6 @@ public:
             void *allocation = device_alloc(bytes + alignment - 1);
             if (allocation == nullptr) return Status::DeviceUnavailable;
             void *previous = device_allocation_;
-            clear_resident();
             device_allocation_ = allocation;
             device_addr_ = align_up(allocation, alignment);
             device_capacity_ = bytes;
@@ -179,7 +176,6 @@ public:
             }
         }
         if (device_allocation_ == nullptr) {
-            clear_resident();
             device_addr_ = nullptr;
             device_capacity_ = 0;
         }
@@ -201,76 +197,6 @@ public:
      */
     void *held_after_failed_release() const { return failed_release_; }
 
-    bool covers_range(const void *target, size_t bytes) const {
-        if (device_addr_ == nullptr || target == nullptr || bytes == 0) return false;
-        const auto base = reinterpret_cast<uintptr_t>(device_addr_);
-        const auto ptr = reinterpret_cast<uintptr_t>(target);
-        if (ptr < base || ptr - base > device_capacity_) return false;
-        return bytes <= device_capacity_ - (ptr - base);
-    }
-
-    static constexpr size_t kMaxResidentRegions = 4;
-
-    bool matches_resident(const void *target, size_t bytes, uint64_t content_id, void *stream) const {
-        if (content_id == 0 || target == nullptr || bytes == 0) return false;
-        std::lock_guard<std::mutex> lock(resident_mu_);
-        for (const auto &r : residents_) {
-            if (r.content_id == content_id && r.device_target == target && r.bytes == bytes &&
-                (r.stream == nullptr || r.stream == stream)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void invalidate_overlapping_resident(const void *target, size_t bytes) {
-        if (target == nullptr || bytes == 0) return;
-        const auto a0 = reinterpret_cast<uintptr_t>(target);
-        const auto a1 = a0 + bytes;
-        std::lock_guard<std::mutex> lock(resident_mu_);
-        for (auto &r : residents_) {
-            if (r.content_id == 0 || r.device_target == nullptr || r.bytes == 0) continue;
-            const auto b0 = reinterpret_cast<uintptr_t>(r.device_target);
-            const auto b1 = b0 + r.bytes;
-            if (a0 < b1 && b0 < a1) r = {};
-        }
-    }
-
-    void set_resident(const void *target, size_t bytes, uint64_t content_id, void *stream) {
-        if (target == nullptr || bytes == 0 || content_id == 0) return;
-        const auto a0 = reinterpret_cast<uintptr_t>(target);
-        const auto a1 = a0 + bytes;
-        std::lock_guard<std::mutex> lock(resident_mu_);
-        size_t free_slot = kMaxResidentRegions;
-        for (size_t i = 0; i < kMaxResidentRegions; ++i) {
-            auto &r = residents_[i];
-            if (r.content_id == 0 || r.device_target == nullptr || r.bytes == 0) {
-                if (free_slot == kMaxResidentRegions) free_slot = i;
-                continue;
-            }
-            const auto b0 = reinterpret_cast<uintptr_t>(r.device_target);
-            const auto b1 = b0 + r.bytes;
-            if (a0 < b1 && b0 < a1) {
-                r = {};
-                if (free_slot == kMaxResidentRegions) free_slot = i;
-            }
-        }
-        const size_t slot = free_slot < kMaxResidentRegions ? free_slot : 0;
-        residents_[slot] = {target, bytes, content_id, stream};
-    }
-
-    void mark_resident_synced(void *stream) {
-        std::lock_guard<std::mutex> lock(resident_mu_);
-        for (auto &r : residents_) {
-            if (r.content_id != 0 && r.stream == stream) r.stream = nullptr;
-        }
-    }
-
-    void clear_resident() {
-        std::lock_guard<std::mutex> lock(resident_mu_);
-        residents_ = {};
-    }
-
 private:
     static void *align_up(void *p, size_t alignment) {
         const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
@@ -281,15 +207,7 @@ private:
         return addr != nullptr && capacity >= bytes && reinterpret_cast<uintptr_t>(addr) % alignment == 0;
     }
 
-    struct ResidentRegion {
-        const void *device_target{nullptr};
-        size_t bytes{0};
-        uint64_t content_id{0};
-        void *stream{nullptr};
-    };
-
     void forget() {
-        clear_resident();
         device_allocation_ = nullptr;
         device_addr_ = nullptr;
         device_capacity_ = 0;
@@ -306,6 +224,4 @@ private:
     std::unique_ptr<std::byte[]> host_storage_;
     void *host_addr_{nullptr};
     size_t host_capacity_{0};
-    mutable std::mutex resident_mu_;
-    std::array<ResidentRegion, kMaxResidentRegions> residents_{};
 };

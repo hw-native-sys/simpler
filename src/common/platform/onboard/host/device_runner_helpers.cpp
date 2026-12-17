@@ -381,10 +381,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     }
     runtime_args_state_ = RuntimeArgsState::Empty;
     int rc = 0;
-    auto sched_storage = launch_metadata_.device_scheduler_storage();
-    published_scheduler_storage_ = sched_storage;
     if (const auto *source = std::exchange(snapshot_source_, nullptr)) {
-        if (sched_storage) sched_storage->clear_resident();
         rc = launch_metadata_.visit_snapshot_regions([&](void *target, const void *, size_t length, size_t offset) {
             sink.mark_submitted();
             return rtMemcpyAsync(target, length, source + offset, length, RT_MEMCPY_DEVICE_TO_DEVICE, stream);
@@ -397,7 +394,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
                 sink.mark_submitted();
                 return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
             },
-            &published_pinned_owners_, stream, allow_resident_skip_
+            &published_pinned_owners_
         );
     }
     runtime_image_.clear();

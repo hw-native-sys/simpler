@@ -1516,17 +1516,14 @@ int DeviceRunnerBase::stage_launch_metadata(
     }
     std::array<std::shared_ptr<const AlignedImageStorage>, 2> prerequisite_owners{};
     size_t prerequisite_owner_count = 0;
-    std::shared_ptr<RetainedSchedulerStorage> device_scheduler_storage;
     if (regions != nullptr && pipeline_slot < scheduler_state_storage_.size()) {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
         const auto &sched = scheduler_state_storage_[pipeline_slot];
         if (sched.execution.host) prerequisite_owners[prerequisite_owner_count++] = sched.execution.host;
         if (sched.profiling.host) prerequisite_owners[prerequisite_owner_count++] = sched.profiling.host;
-        device_scheduler_storage = sched.execution.device;
     }
     return slot.staged_launch_metadata.prepare(
-        regions, count, true, owner, std::move(image_owner), prerequisite_owners.data(), prerequisite_owner_count,
-        std::move(device_scheduler_storage)
+        regions, count, true, owner, std::move(image_owner), prerequisite_owners.data(), prerequisite_owner_count
     );
 }
 
@@ -4729,7 +4726,6 @@ int DeviceRunnerBase::queue_run_entry(
     PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        prepared.kernel_args.set_allow_resident_skip(prepared.caller_stream == nullptr);
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
