@@ -1631,6 +1631,35 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     if (device_out == nullptr || host_out == nullptr) return -1;
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto free_pinned_host = [](void *ptr) {
+        return static_cast<int>(rtFreeHost(ptr));
+    };
+    // Preserve an existing unpinned host buffer across an unpinned->pinned upgrade
+    // attempt until device allocation succeeds: optional calendar sample acquisition
+    // falls back to the caller's prior host_base on device failure.
+    std::shared_ptr<AlignedImageStorage> saved_unpinned;
+    if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel() && bind.host &&
+        !bind.host->is_pinned()) {
+        saved_unpinned = std::move(bind.host);
+    }
+    struct UnpinnedRestoreGuard {
+        std::shared_ptr<AlignedImageStorage> &target;
+        std::shared_ptr<AlignedImageStorage> &saved;
+        std::vector<std::shared_ptr<AlignedImageStorage>> &retired;
+        int (*free_fn)(void *);
+        ~UnpinnedRestoreGuard() noexcept {
+            if (!saved) return;
+            if (target && target->is_pinned()) {
+                if (target->release_pinned(free_fn) != 0) {
+                    // acquire_pinned_image pre-reserved +2 slots before allocating.
+                    retired.push_back(std::move(target));
+                }
+            }
+            target = std::move(saved);
+        }
+    } restore_unpinned{bind.host, saved_unpinned, retired_pinned_host_storage_, +[](void *ptr) {
+                           return static_cast<int>(rtFreeHost(ptr));
+                       }};
     int host_rc = -1;
     bool cleanup_failed = false;
     if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel()) {
@@ -1639,10 +1668,7 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
             [](void **ptr, size_t raw_bytes) {
                 return static_cast<int>(rtMallocHost(ptr, raw_bytes, 0));
             },
-            [](void *ptr) {
-                return static_cast<int>(rtFreeHost(ptr));
-            },
-            &host, &cleanup_failed
+            free_pinned_host, &host, &cleanup_failed
         );
         if (host_rc != 0 && cleanup_failed) {
             LOG_ERROR(
@@ -1654,7 +1680,9 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         }
     }
     if (host_rc != 0) {
-        if (bind.host && bind.host->is_pinned()) {
+        if (saved_unpinned) {
+            bind.host = std::move(saved_unpinned);
+        } else if (bind.host && bind.host->is_pinned()) {
             retired_pinned_host_storage_.reserve(retired_pinned_host_storage_.size() + 1);
             retired_pinned_host_storage_.push_back(std::move(bind.host));
         }
@@ -1680,6 +1708,7 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         device_out
     );
     if (status == RetainedSchedulerStorage::Status::Ok) {
+        saved_unpinned.reset();
         if (private_generation) retired_prepared_schedulers_.push_back(storage);
         if (own_sample) *sample_owner = storage;
         bind.device = storage;

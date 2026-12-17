@@ -184,6 +184,7 @@ public:
         // Pre-reserve before alloc_pinned so neither retiring the previous pinned
         // cache nor retaining a failed-cleanup candidate can allocate or throw on
         // the post-allocation error path.
+        if (retired.size() > retired.max_size() - 2) return PTO_RUNTIME_ERR_INTERNAL;
         retired.reserve(retired.size() + 2);
         auto next = std::make_shared<AlignedImageStorage>();
         const int rc = next->acquire_pinned(bytes, alignment, alloc_pinned, free_pinned, out);

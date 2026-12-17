@@ -78,7 +78,7 @@ struct AlignedImageStorage {
                     storage.reset();
                     capacity = 0;
                     pinned_storage = next;
-                    pinned_capacity = needed;
+                    pinned_capacity = 0;
                     return free_rc;
                 }
             }

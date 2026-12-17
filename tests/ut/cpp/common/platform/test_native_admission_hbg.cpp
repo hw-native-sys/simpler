@@ -2423,4 +2423,79 @@ TEST_F(NativeAdmissionTest, PinnedSchedulerHostAllocAndFreeDoubleFaultRetainsFor
     }
 }
 
+TEST_F(NativeAdmissionTest, PinnedUpgradeRollbackPreservesUnpinnedHostOnSampleDeviceFailure) {
+    const auto cleanup_guard = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_rc = 0;
+        control().fail_allocation = 0;
+    });
+
+    // Sub-case 1: Sample device failure frees the newly upgraded pinned buffer and restores unpinned host_base.
+    // Sub-case 2: Sample device failure + rtFreeHost failure retains the pinned buffer for finalize retry while
+    //             still restoring the original unpinned host_base without use-after-free.
+    for (const int rollback_free_rc : {0, -4411}) {
+        PinnedSchedulerRunner runner;
+        // Call 1: rtMallocHost transiently fails cleanly -> falls back to unpinned host memory.
+        control().host_alloc_rc = -4410;
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0
+        );
+        ASSERT_NE(dev0, nullptr);
+        ASSERT_NE(host0, nullptr);
+        auto unpinned_before = runner.slot_exec_host(0);
+        ASSERT_NE(unpinned_before, nullptr);
+        ASSERT_FALSE(unpinned_before->is_pinned());
+        ASSERT_TRUE(unpinned_before->holds_region(host0, 256));
+        std::memset(host0, 0x5A, 256);
+        const auto *unpinned_raw = unpinned_before.get();
+        unpinned_before.reset();  // Drop test ref so use_count() == 1 just like state.h.
+
+        // Call 2: Optional calendar sample storage sees rtMallocHost succeed, but device allocation fails.
+        control().host_alloc_rc = 0;
+        control().host_free_rc = rollback_free_rc;
+        control().fail_allocation = control().allocations + 1;
+        void *sample_dev = nullptr;
+        void *sample_host = nullptr;
+        std::shared_ptr<void> sample_owner;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(
+                0, 256, 128, &sample_dev, &sample_host, SchedulerStorageKind::Execution, &sample_owner
+            ),
+            -1
+        );
+        EXPECT_EQ(sample_dev, nullptr);
+        EXPECT_EQ(sample_host, nullptr);
+        EXPECT_EQ(sample_owner, nullptr);
+
+        // Original unpinned slot buffer and host0 payload must remain intact and live.
+        auto restored = runner.slot_exec_host(0);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored.get(), unpinned_raw);
+        EXPECT_FALSE(restored->is_pinned());
+        EXPECT_TRUE(restored->holds_region(host0, 256));
+        const auto *bytes = static_cast<const unsigned char *>(host0);
+        for (size_t i = 0; i < 256; ++i)
+            EXPECT_EQ(bytes[i], 0x5AU);
+        restored.reset();
+
+        if (rollback_free_rc == 0) {
+            EXPECT_EQ(runner.retired_pinned_count(), 0U);
+            EXPECT_EQ(control().live_host_allocations, 0U);
+            ASSERT_EQ(runner.finalize(), 0);
+        } else {
+            EXPECT_EQ(runner.retired_pinned_count(), 1U);
+            EXPECT_EQ(control().live_host_allocations, 1U);
+            EXPECT_EQ(runner.finalize(), rollback_free_rc);
+            control().host_free_rc = 0;
+            ASSERT_EQ(runner.finalize(), 0);
+            EXPECT_EQ(runner.retired_pinned_count(), 0U);
+            EXPECT_EQ(control().live_host_allocations, 0U);
+        }
+        control().fail_allocation = 0;
+    }
+}
+
 }  // namespace native_admission_test

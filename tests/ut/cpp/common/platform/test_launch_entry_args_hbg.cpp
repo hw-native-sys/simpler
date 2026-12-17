@@ -993,6 +993,15 @@ TEST_F(LaunchEntryArgs, PinnedAllocFailureAndCleanupFailureRetainOwnershipForRet
         EXPECT_EQ(retired.capacity(), cap_before);
         EXPECT_TRUE(retired[0]->is_pinned());
         EXPECT_EQ(retired[0]->pinned_storage, leaked_candidate);
+        EXPECT_EQ(retired[0]->pinned_capacity, 0U);
+        void *invalid_view = nullptr;
+        EXPECT_EQ(retired[0]->view_pinned(128, 64, &invalid_view), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(invalid_view, nullptr);
+        EXPECT_EQ(
+            retired[0]->acquire_pinned(128, 64, ok_alloc, free_pinned, &invalid_view), PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        EXPECT_EQ(invalid_view, nullptr);
+        EXPECT_FALSE(retired[0]->holds_region(leaked_candidate, 1));
         EXPECT_EQ(live_allocations, 1);
         EXPECT_EQ(free_calls, 1);
 
