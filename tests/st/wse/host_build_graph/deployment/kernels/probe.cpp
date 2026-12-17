@@ -28,7 +28,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *destination = reinterpret_cast<float *>(output.address) + index * 1024;
     using Matrix = pto::global_tensor<float, pto::RowMajor<32, 32>>;
     Matrix source(reinterpret_cast<float *>(input.address)), target(destination);
-    pto::Tile<pto::Location::Vec, float, 32, 32> tile, result;
+    pto::VecTileM32<float, 32, 32> tile, result;
     pto::TLOAD(tile, source);
     pto::TRELU(result, tile);
     pto::TSTORE(target, result);

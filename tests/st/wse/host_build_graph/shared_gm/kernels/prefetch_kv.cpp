@@ -14,7 +14,8 @@
 
 namespace {
 constexpr uint32_t WORDS = 1024;
-using Page = pto::global_tensor<int32_t, pto::RowMajor<1, WORDS>>;
+using PageTile = pto::VecTileM32<int32_t, 32, WORDS / 32>;
+using Page = pto::global_tensor<int32_t, pto::RowMajor<PageTile::Rows, PageTile::Cols>>;
 
 int32_t *data(int64_t arg) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
@@ -22,7 +23,7 @@ int32_t *data(int64_t arg) {
 }
 
 void copy_page(int32_t *src, int32_t *dst) {
-    pto::Tile<pto::Location::Vec, int32_t, 1, WORDS> tile;
+    PageTile tile;
     Page source(src), destination(dst);
     pto::TLOAD(tile, source);
     pto::TSTORE(destination, tile);

@@ -54,7 +54,7 @@ extern "C" void kernel_entry(int64_t *args) {
             pipe_sync();
             if (local[0] != 2 * input[0] || local[Elements - 1] != 2 * input[Elements - 1])
                 throw std::runtime_error("LINX matrix store is not visible to scalar consumption");
-            Tile<Location::Vec, float, Width, Width> values, shifted;
+            VecTileM32<float, Width, Width> values, shifted;
             TLOAD(values, scratch);
             TADDS(shifted, values, static_cast<float>(pto::get_thread_idx()));
             TSTORE(publication, shifted);
@@ -83,7 +83,7 @@ extern "C" void kernel_entry(int64_t *args) {
         for (uint32_t i = 0; i < Elements; ++i)
             out[i] = 0;
     } else {
-        Tile<Location::Vec, float, Width, Width> values, shifted;
+        VecTileM32<float, Width, Width> values, shifted;
         TLOAD(values, fetched);
         TADDS(shifted, values, static_cast<float>(1000 * generation + pto::get_thread_idx()));
         TSTORE(output, shifted);

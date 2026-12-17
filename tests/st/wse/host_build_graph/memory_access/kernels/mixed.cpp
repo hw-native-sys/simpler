@@ -31,8 +31,8 @@ extern "C" void kernel_entry(int64_t *args) {
     Row<const float> source(remote), prefetch_source(remote + 16);
     Row<float> prefetch_result(local), result(reinterpret_cast<float *>(args[3]));
 
-    Tile<Location::Vec, int32_t, 1, 8> indices, byte_offsets;
-    Tile<Location::Vec, float, 1, 8> values, prefetched;
+    VecTileM16<int32_t, 1, 8> indices, byte_offsets;
+    VecTileM16<float, 1, 8> values, prefetched;
     TLOAD(indices, index_source);
     TMULS(byte_offsets, indices, static_cast<int32_t>(sizeof(float)));
     MGATHER(values, source, byte_offsets);

@@ -30,7 +30,7 @@ extern "C" void kernel_entry(int64_t *args) {
     TLOAD(b, gb);
     TMATMUL(acc, a, b);
     TSTORE(gc, acc);
-    Tile<Location::Vec, float, N, N> v, result;
+    VecTileM32<float, N, N> v, result;
     TLOAD(v, gc);
     TADDS(result, v, float(block + 1));
     TSTORE(gc, result);

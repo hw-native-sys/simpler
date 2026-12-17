@@ -15,8 +15,8 @@
 #include "tensor.h"
 
 namespace wse_test {
-using Global = pto::global_tensor<float, pto::RowMajor<128, 128>>;
-using Tile = pto::Tile<pto::Location::Vec, float, 128, 128>;
+using Tile = pto::VecTileM32<float, 32, 128 * 128 / 32>;
+using Global = pto::global_tensor<float, pto::RowMajor<Tile::Rows, Tile::Cols>>;
 inline float *data(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
     return reinterpret_cast<float *>(tensor.buffer.addr) + tensor.start_offset;

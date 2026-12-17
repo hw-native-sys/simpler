@@ -19,9 +19,9 @@ T *data(int64_t argument) {
 }
 extern "C" void kernel_entry(int64_t *args) {
     using namespace pto;
-    Tile<Location::Vec, int32_t, 1, 8> indices;
-    Tile<Location::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 8> mask;
-    Tile<Location::Vec, float, 1, 8> values;
+    VecTileM16<int32_t, 1, 8> indices;
+    VecTileM16<uint8_t, 1, 8> mask;
+    VecTileM16<float, 1, 8> values;
     global_tensor<int32_t, RowMajor<1, 8>> index_source(data<int32_t>(args[0]));
     global_tensor<uint8_t, RowMajor<1, 8>> mask_source(data<uint8_t>(args[1]));
     global_tensor<float, RowMajor<1, 8>> source(data<float>(args[2]));
