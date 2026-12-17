@@ -44,6 +44,8 @@ namespace simpler::percounter {
 
 inline constexpr uint32_t PERCOUNTER_CONTEXT_SSBUF_OFFSET = 2816;
 inline constexpr uint32_t PERCOUNTER_CONTEXT_SSBUF_STRIDE = 64;
+// Byte offset from the lane's image address, checked against PercounterControl in wire_types.h.
+inline constexpr uint32_t PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET = 1048;
 
 struct PercounterInvocationContext {
     LocalContext local;

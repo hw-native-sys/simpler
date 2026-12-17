@@ -26,6 +26,13 @@ For the `Worker` API underneath the framework, see
 | [`paged_attention_manual_scope/`](paged_attention_manual_scope/) | The same computation with explicit scope control — all four kernels byte-identical to the baseline's, only the orchestration differs (52 lines of 288). See [`docs/manual-scope.md`](../../../docs/manual-scope.md). Also runs on sim. |
 | [`paged_attention_unroll_manual_scope/`](paged_attention_unroll_manual_scope/) | A second implementation, not a patch on the baseline: KV blocks batched into groups of `N_UNROLL`, four tasks per group instead of per block, with the kernels rewritten to match. Onboard only. |
 
+## Local prefetch on a5sim
+
+[`prefetch_async_demo/`](prefetch_async_demo/) and its [HBG counterpart](../host_build_graph/prefetch_async_demo/)
+share the same kernel and orchestration. The simulator supplies inert SDMA
+scratch. Each block checks the workspace and copies 128 FP32 elements.
+The examples run on `a5sim` because A5 onboard only supplies domain workspaces.
+
 ## Asynchronous completion and cross-card transfer
 
 These two-die examples register asynchronous transfers with TMR so dependent
@@ -54,8 +61,9 @@ pytest examples/a5/tensormap_and_ringbuffer --platform a5sim
 pytest examples/a5/tensormap_and_ringbuffer/bgemm --platform a5 --device 0 --manual include
 ```
 
-`vector_example`, `bgemm`, and `paged_attention_manual_scope` run under
-`a5sim`; the rest are onboard-only.
+The prefetch example runs only on `a5sim`. To run it directly, use
+`pytest examples/a5/tensormap_and_ringbuffer/prefetch_async_demo --platform a5sim`.
+For other examples, check the platforms listed in each test's `CASES`.
 
 Wrap hardware runs in `task-submit` on a shared box; see
 [`.claude/rules/running-onboard.md`](../../../.claude/rules/running-onboard.md).
@@ -64,18 +72,9 @@ refuses a wrong-arch invocation before any device lock is taken.
 
 ## Relationship to `examples/a2a3/`
 
-Five examples exist under both architectures with the same name:
-`vector_example`, `paged_attention`, `paged_attention_manual_scope`,
-`paged_attention_unroll_manual_scope`, and `sdma_async_completion_demo`. They
-are ports of each other and differ mainly in tile shapes and platform strings
-— `vector_example` differs by two lines. When you change one, check whether its
-sibling needs the same change.
-
-Only here: `bgemm` (a2a3 has `benchmark_bgemm` instead) and
-`urma_deferred_completion_demo`. a2a3 additionally carries
-`merge_pipeline_barrier`, `paged_attention_ringbuffer`, `prefetch_async_demo`,
-and `scalar_data`, none of which have an a5 port — `tests/st` tracks that gap
-separately (PR #1450 ports the `tests/st` side).
+Several examples have an [A2/A3 counterpart](../../a2a3/tensormap_and_ringbuffer/),
+including `prefetch_async_demo` and `sdma_async_completion_demo`. When changing
+one, check whether its sibling needs the same change.
 
 `qwen3_14b_decode/` is an **a5 port in progress** (a2a3 source → a5). It
 compiles and runs on a5 after the a2a3→a5 kernel diffs

@@ -167,6 +167,7 @@ void l0_live_capture_task_start(uint32_t id) { l0_starts.push_back(id); }
 extern "C" void simpler_aicpu_l0_snapshot() { ++l0_snapshots; }
 
 extern "C" int get_scheduler_timeout_ms() { return scheduler_timeout_ms; }
+extern "C" unsigned long long get_dma_workspace_addr(int) { return 0; }
 extern "C" bool is_dump_args_enabled() { return dump_enabled; }
 extern "C" uint64_t get_platform_dump_base() { return dump_base; }
 void dump_args_flush(int thread) { dump_flushes.push_back(thread); }

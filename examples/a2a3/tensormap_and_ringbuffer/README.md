@@ -72,14 +72,7 @@ Wrap hardware runs in `task-submit` on a shared box; see
 
 ## Relationship to `examples/a5/`
 
-Five examples exist under both architectures with the same name:
-`vector_example`, `paged_attention`, `paged_attention_manual_scope`,
-`paged_attention_unroll_manual_scope`, and `sdma_async_completion_demo`. They
-are ports of each other and differ mainly in tile shapes and platform strings
-— `vector_example` differs by two lines. When you change one, check whether its
-sibling needs the same change.
-
-Only here: `benchmark_bgemm` (a5 has `bgemm` instead),
-`deepseek_v4_flash_decode`, `merge_pipeline_barrier`,
-`paged_attention_ringbuffer`, `prefetch_async_demo`, `qwen3_14b_decode`,
-`scalar_data`.
+Several examples have an [A5 counterpart](../../a5/tensormap_and_ringbuffer/),
+including `prefetch_async_demo` and `sdma_async_completion_demo`. The
+[A5 prefetch example](../../a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+runs only on `a5sim`. Check each example's `CASES` for supported platforms.

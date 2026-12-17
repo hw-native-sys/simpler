@@ -42,7 +42,7 @@ The recognized placement and configuration keys are:
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
+| `enable_sdma` | `a2a3`, `a2a3sim`, `a5sim` | Defaults to `False`. A2/A3 onboard provisions the Worker SDMA workspace. Simulators supply inert scratch for address lookup. A5 onboard rejects this option when enabled and supplies SDMA through [communication domains](../../comm-domain.md#a5-communication-domain-workspaces). |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |

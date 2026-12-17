@@ -535,10 +535,10 @@ point can erase a signal the owner has not yet waited on, and the owner then
 waits on it forever. The rank skew that opens that window grows with host load,
 so the resulting hang shows up only under a loaded box.
 
-On a2a3, SDMA resources are a Worker-level opt-in. Construct the Worker with `enable_sdma=True` and
-the runtime provisions the SDMA workspace once at init, latches its address into
-the resident `KernelArgs`, and injects it into every run's kernel
-`GlobalContext` (`get_dma_workspace`). A Worker without `enable_sdma` creates no
+On `a2a3`, a Worker with `enable_sdma=True` provisions its SDMA workspace at
+initialization. The host passes its address to the resident AICPU through
+`InitArgs`. Each run, the scheduler copies it into each core's `GlobalContext`
+for `get_dma_workspace`. A Worker without `enable_sdma` creates no
 SDMA streams and its kernels read a zero workspace address. The platform calls
 `SdmaWorkspaceManager::GetWorkspaceSize`, allocates device memory with
 `aclrtMalloc`, and binds it with `Init(workspaceAddr, workspaceSize)`. Ordinary
@@ -624,6 +624,8 @@ after any failed `Init`: ISA creates streams before binding the workspace, and
 destroying those streams on a faulted device can stall even when the workspace
 address is null. A retained owner is not a usable workspace.
 
+### SDMA workspace and control-path warmup
+
 **`enable_sdma` is a defect quarantine, not a capability switch, and it has an
 exit condition.** Selecting an engine already belongs to the kernel, which reads
 whichever addresses were injected; the runtime would otherwise provision every
@@ -637,18 +639,13 @@ the regression [the investigation](investigations/2026-07-a2a3-sdma-fault-teardo
 records. The flag disappears once CANN bounds the final CP-process stream release,
 or once pto-isa supports binding a usable workspace without creating the streams.
 
-Provisioning also warms the SDMA control path once, in the same call: a
-vector-only AICore ELF (`sdma_warmup_kernel.o`, staged per arch under
-`build/lib/<arch>/sdma_warmup/`) walks every channel so the first
-`TPREFETCH_ASYNC` of a run does not pay the cold STARS submit-queue publication
-(~92 µs per channel, ~4.4 ms of init for all 48). Either way the Worker comes
-up; the two ways of not having the ELF differ only in what says so. An arch that
-carries no `sdma_warmup_kernel.cpp` builds none by design and reports nothing —
-a5 is that case, so its first `TPREFETCH_ASYNC` still pays the cold path. An arch
-that carries the source but staged no object is a build or staging regression,
-and is warned about twice: by the runtime builder and again at Worker init. A
-warmup whose device launch or sync *fails* is not in this category at all — it
-fails Worker init, because the card it faulted on must not reach the first run.
+Both onboard builds stage a vector-only `sdma_warmup_kernel.o` under
+`build/lib/<arch>/sdma_warmup/`. The runner launches it once when it owns
+an SDMA workspace. The kernel visits every channel to warm the STARS
+submission queues (about 4.4 ms for 48 channels on A2/A3). A missing ELF
+leaves that work to first use. A failed launch or synchronization fails
+Worker initialization. A5 onboard obtains SDMA resources through a
+communication handle, so the Worker has no workspace to warm and skips this launch.
 
 On a2a3, SDMA uses the Worker-owned workspace for both Device- and Host-source
 domains. Because an SDMA-enabled Worker's 48 STARS
@@ -663,14 +660,18 @@ workspace addresses into every core's `GlobalContext`; kernels read them with
 `get_dma_workspace(args, kind)`. Invalid kinds and unprovisioned engines return
 `nullptr`. The HBG [prefetch demo](../examples/a2a3/host_build_graph/prefetch_async_demo/)
 reuses the TMR prefetch kernel to exercise address injection and event completion.
-A2/A3 simulation provisions inert scratch for address-injection tests without creating
-SDMA streams; its prefetch is a no-op. A5 onboard and provider-disabled builds fail Worker
-init fast when `enable_sdma` is set. A5 provisions
-its communication-context SDMA workspace only when a domain explicitly requests it;
-this is separate from
-the Worker-level workspace mechanism controlled by `enable_sdma`.
 
-On a5, SDMA, URMA and RDMA providers are always compiled. Compilation alone creates
+Both simulators provide inert scratch for `enable_sdma=True`. The
+[A5 HBG](../examples/a5/host_build_graph/prefetch_async_demo/) and
+[A5 TMR](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+examples check that kernels receive a nonzero address. Simulation creates
+no SDMA streams and prefetch is a no-op. A5 onboard and provider-disabled
+builds reject `enable_sdma=True` at Worker initialization. A5 onboard only
+publishes SDMA through `CommContext` when a domain requests it.
+
+### A5 communication-domain workspaces
+
+On A5, SDMA, URMA and RDMA providers are always compiled. Compilation alone creates
 no streams or domain resources. `allocate_domain` and `get_or_allocate_domain`
 create synchronous mapped-window communication by default, without initializing
 any asynchronous provider. `workspace_engines=("sdma",)`, `("urma",)`, or `("rdma",)`
