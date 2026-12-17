@@ -43,25 +43,9 @@ if(NOT PTO_ISA_ROOT)
         "a2a3 onboard host_runtime requires -DPTO_ISA_ROOT=<pin-resolved path> "
         "(needs pto-isa headers + CANN 9.0+)")
 endif()
-list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS "${PTO_ISA_ROOT}/include")
-if(NOT "$ENV{PTO_HCCP_INCLUDE_DIR}" STREQUAL "")
-    set(PTO_HCCP_INCLUDE_DIR "$ENV{PTO_HCCP_INCLUDE_DIR}" CACHE PATH "HCCP header directory" FORCE)
-endif()
-find_path(PTO_HCCP_INCLUDE_DIR hccp.h
-    HINTS ENV PTO_HCCP_INCLUDE_DIR
-    PATHS ${ASCEND_HOME_PATH}/include ${ASCEND_HOME_PATH}/pkg_inc/hccp)
-if(NOT EXISTS "${PTO_HCCP_INCLUDE_DIR}/hccp.h" OR
-   NOT EXISTS "${PTO_HCCP_INCLUDE_DIR}/hccp_common.h")
-    message(FATAL_ERROR "A2/A3 RDMA requires hccp.h and hccp_common.h. Set PTO_HCCP_INCLUDE_DIR to their directory.")
-endif()
-find_path(IBVERBS_INCLUDE_DIR infiniband/verbs.h)
-if(NOT EXISTS "${IBVERBS_INCLUDE_DIR}/infiniband/verbs.h")
-    message(FATAL_ERROR "A2/A3 RDMA requires infiniband/verbs.h. Install the libibverbs development headers "
-                        "or set CMAKE_INCLUDE_PATH to the include directory that contains infiniband/verbs.h.")
-endif()
 list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS
+    "${PTO_ISA_ROOT}/include"
     "${PTO_ISA_ROOT}/pkg_inc"
-    "${PTO_HCCP_INCLUDE_DIR}" "${IBVERBS_INCLUDE_DIR}"
     "${ASCEND_HOME_PATH}/pkg_inc/aicpu" "${ASCEND_HOME_PATH}/pkg_inc/driver"
     "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/aicpu"
     "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/driver")

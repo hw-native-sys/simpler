@@ -243,50 +243,21 @@ compiled extension stays at whatever `pip install` produced.
 The check is inert outside a source tree — a wheel has no `.git` to compare
 against, and a build made without git carries an empty stamp.
 
-A `pto_isa.pin` bump changes the SDMA headers embedded by
+A `pto_isa.pin` bump changes the communication headers compiled into
 `host_runtime.so`. Install-time runtime builds and run-time kernel compilation
-both read `pto_isa.pin`; use a different ISA revision by updating that file.
+both read `pto_isa.pin`.
 
-The A3 IN_DIE and A5 HNS1825 RDMA providers are always compiled for their onboard
-platforms with the pinned PTO-ISA headers. A3 uses TMR and a dedicated DEVICE
-domain. Its Host provider uses the normal C++ compiler and requires matching
-HCCP, verbs, HCCL, driver and TSD declarations. No AIV intrinsic is compiled into
-the AICPU observer. SDMA and URMA are also always compiled on A5. Compilation
-creates no domain resources; domains request their engines explicitly with
-`workspace_engines`. RDMA uses a separate domain because its window has no
-mapped peer VAs. See
+A3 IN_DIE and A5 HNS1825 RDMA providers are always compiled for their onboard
+platforms. The pinned PTO-ISA checkout supplies the A3 RDMA declarations,
+including the HCCP types. The host build uses the normal C++ compiler and the
+installed CANN SDK. At run time, the provider uses the CANN communication
+libraries. A3 uses TMR and a dedicated DEVICE domain. The AICPU observer
+contains no AIV intrinsics.
+
+A5 also builds SDMA and URMA by default. Domains request their engines
+explicitly with `workspace_engines`. RDMA uses a separate domain because
+its window has no mapped peer VAs. See
 [communication domains](comm-domain.md#4-backends).
-
-A2/A3 builds require HCCP development headers matching the installed HCOMM version
-and the libibverbs development headers, even when the application uses only SDMA.
-If these headers are outside the system include paths, point CMake at them before
-installing:
-
-```bash
-export PTO_HCCP_INCLUDE_DIR=/path/to/matching/hcomm/hccp/inc/network
-export CMAKE_INCLUDE_PATH=/path/to/rdma-core/include
-pip install --no-build-isolation -e . --config-settings=build.targets=build_package_a2a3
-```
-
-`PTO_HCCP_INCLUDE_DIR` must contain `hccp.h` and `hccp_common.h`; `CMAKE_INCLUDE_PATH` must contain
-`infiniband/verbs.h`. Missing headers fail the build rather than producing a
-runtime without RDMA support.
-
-CI temporarily obtains the HCCP headers at the [pinned revision](../hcomm.pin) of
-[HCOMM on GitHub](https://github.com/hicann/hcomm) while supported CANN packages
-omit them. To use the same preparation from a source checkout:
-
-```bash
-bash tools/ci/prepare_a2a3_rdma.sh
-source build/ci-rdma/env.sh
-```
-
-The script verifies the checkout against `hcomm.pin` and exports `PTO_HCCP_INCLUDE_DIR`
-through the generated environment file. Provision the libibverbs development
-headers when setting up the build host, or point `CMAKE_INCLUDE_PATH` at an
-existing installation. Execution uses the installed CANN libraries. This is a
-temporary build dependency; remove the source-fetch preparation once supported
-CANN packages provide the public headers. See [CI preparation](ci.md).
 
 ### Runtime binary lookup
 

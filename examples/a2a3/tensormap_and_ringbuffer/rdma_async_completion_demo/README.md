@@ -32,10 +32,8 @@ with the peer's `put_src` and `get_src`, respectively.
 
 ## Run on an A3 RoCE pair
 
-Use a Linux CANN installation with A3 IN_DIE support, the HCCP/verbs development
-headers, and a runtime built for `a2a3` with the repository's pinned PTO-ISA.
-When HCCP is distributed separately, point `PTO_HCCP_INCLUDE_DIR` at its network
-header directory during the build.
+Use a Linux CANN installation with A3 IN_DIE support and a runtime built
+for `a2a3` with the repository's pinned PTO-ISA headers.
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
