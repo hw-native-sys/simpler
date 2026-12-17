@@ -27,9 +27,7 @@ from .buffer import (
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
-# Tasks carry explicit domain identities for target-side context scalar binding.
-# CallConfig carries Core Swimlane ring size and Calendar PGO mode.
-PROTOCOL_VERSION = 7
+PROTOCOL_VERSION = 8
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096

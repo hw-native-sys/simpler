@@ -82,6 +82,30 @@ TEST(RemoteWire, FrameRoundTripValidatesHeader) {
     EXPECT_THROW((void)remote_l3::decode_frame(encoded), std::runtime_error);
 }
 
+TEST(RemoteWire, RejectsV7HelloAndTaskFrames) {
+    for (auto type : {remote_l3::FrameType::HELLO, remote_l3::FrameType::TASK}) {
+        remote_l3::FrameHeader header;
+        header.frame_type = type;
+        header.session_id = 1;
+        header.worker_id = 0;
+        auto frame = remote_l3::encode_frame(header, {});
+        frame[4] = 7;
+        EXPECT_THROW((void)remote_l3::decode_frame(frame), std::runtime_error);
+    }
+}
+
+TEST(RemoteWire, RejectsV7HelloPayload) {
+    remote_l3::HelloPayload hello;
+    hello.session_id = 1;
+    hello.worker_id = 0;
+    hello.comm_profile = "sim";
+    hello.ready_state = remote_l3::ReadyState::READY;
+    auto payload = remote_l3::encode_hello(hello);
+    constexpr size_t version_offset = sizeof(uint64_t) + sizeof(int32_t);
+    payload[version_offset] = 7;
+    EXPECT_THROW((void)remote_l3::decode_hello(payload.data(), payload.size()), std::runtime_error);
+}
+
 TEST(RemoteWire, FrameRejectsBadVersionFlagsAndUnknownType) {
     remote_l3::FrameHeader header;
     header.frame_type = remote_l3::FrameType::HEALTH;

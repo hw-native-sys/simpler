@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version
+  version = 8
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
@@ -27,6 +27,12 @@ FrameHeader:
   payload_bytes
   flags
 ```
+
+The frame header and `HELLO.protocol_version` must both use version 8.
+Version 7 peers can disagree on whether `CallConfigWire` starts with
+`aicpu_thread_num`. Version 8 omits that field and rejects both v7 layouts
+during session setup. Upgrade controllers and remote workers together before
+starting a new session.
 
 Rules:
 

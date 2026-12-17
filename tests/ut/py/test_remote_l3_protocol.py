@@ -16,16 +16,20 @@ from simpler.remote_l3_protocol import (
     CallableKind,
     ControlName,
     ExportBufferResult,
+    FrameHeader,
+    FrameType,
     ImportBufferResult,
     RemoteAddressSpace,
     RemoteRegistryTarget,
     decode_export_buffer_result,
+    decode_frame,
     decode_register_callable_command,
     decode_remote_task_args,
     decode_task_payload,
     encode_completion,
     encode_control_reply,
     encode_export_buffer_result,
+    encode_frame,
     encode_import_buffer_result,
     encode_register_callable_command,
 )
@@ -36,13 +40,22 @@ def _oversized_multibyte_error_message():
     return multi_byte * (MAX_ERROR_BYTES // len(multi_byte.encode("utf-8")) + 1)
 
 
+@pytest.mark.parametrize("frame_type", [FrameType.HELLO, FrameType.TASK])
+def test_rejects_v7_frame_before_decoding_payload(frame_type):
+    frame = struct.pack("<4sIIQiQII", b"SLR3", 7, frame_type, 1, 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="unsupported frame version"):
+        decode_frame(frame)
+
+
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
     config = struct.pack("<8i", 3, 1, 0, 0, 0, 1, 128, 1) + struct.pack("<I", len(prefix)) + prefix
     args = struct.pack("<IIII", 0, 0, 0, 0)
     wire = (b"\xab" * 32) + config + args
 
-    payload = decode_task_payload(wire)
+    header = FrameHeader(FrameType.TASK, session_id=1, worker_id=0, sequence=1)
+    frame = decode_frame(encode_frame(header, wire))
+    payload = decode_task_payload(frame.payload)
 
     assert payload.config.enable_chip_swimlane == 3
     assert payload.config.enable_scope_stats is True

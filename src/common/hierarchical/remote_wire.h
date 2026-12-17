@@ -23,9 +23,7 @@
 
 namespace remote_l3 {
 
-// Tasks carry explicit domain identities for target-side context scalar binding.
-// CallConfig carries Core Swimlane ring size and Calendar PGO mode.
-static constexpr uint32_t PROTOCOL_VERSION = 7;
+static constexpr uint32_t PROTOCOL_VERSION = 8;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
