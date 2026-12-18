@@ -173,6 +173,7 @@ add_subdirectory(common)
 add_subdirectory(a2a3)
 add_subdirectory(a5)
 add_subdirectory(a6/platform)
+add_subdirectory(a6/runtime/host_build_graph)
 
 # Last, so every target has registered the cases it consumed.
 simpler_ut_assert_no_orphan_cases()
