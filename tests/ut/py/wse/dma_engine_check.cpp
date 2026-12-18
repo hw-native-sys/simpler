@@ -252,4 +252,59 @@ int main() {
     sender.wait(sender.engine, reused_push);
     sender.release(sender.engine, reused_push);
     producer.unbind();
+
+    // The same packet selects different destination offsets at two receivers.
+    producer.bind(slots, done, {notify, sizeof(notices)});
+    constexpr DmaTag local_tags[] = {{18, 4}};
+    constexpr DmaTag peer_tags[] = {{18, 16}};
+    constexpr uint64_t capacities[] = {8};
+    const DmaReceiver routes[] = {
+        {8, 1, 0, local_tags, capacities, 1, nullptr, {12, 8}},
+        {11, 1, 0, peer_tags, capacities, 1, nullptr, {24, 8}},
+        {8, 1, 1, peer_tags, capacities, 1, nullptr, {}}
+    };
+    const DmaPush packet{8, 1, 0, 18, false, 4, from, 4};
+    auto tagged = [&](DmaPush request) {
+        const auto token = sender.push(sender.engine, 0, request, {routes, std::size(routes)});
+        assert(token.id);
+        sender.wait(sender.engine, token);
+        sender.release(sender.engine, token);
+    };
+    tagged(packet);
+    auto cross = packet;
+    cross.device = 11;
+    tagged(cross);
+    cross.inbox = true;
+    tagged(cross);
+    auto other_group = packet;
+    other_group.group_id = 1;
+    tagged(other_group);
+    for (size_t i = 0; i < 4; ++i)
+        assert(dst[8 + i] == src[i] && dst[20 + i] == src[i] && peer[20 + i] == src[i] && peer[28 + i] == src[i]);
+    other_group.inbox = true;
+    must_reject([&] {
+        tagged(other_group);
+    });
+    auto bad_packet = packet;
+    bad_packet.tag_id = 19;
+    must_reject([&] {
+        tagged(bad_packet);
+    });
+    bad_packet = packet;
+    bad_packet.group_id = 2;
+    must_reject([&] {
+        tagged(bad_packet);
+    });
+    bad_packet = packet;
+    bad_packet.displacement = 5;
+    must_reject([&] {
+        tagged(bad_packet);
+    });
+    auto outside = routes[0];
+    const uint64_t overflow = UINT64_MAX;
+    outside.origin = &overflow;
+    must_reject([&] {
+        sender.push(sender.engine, 0, packet, {&outside, 1});
+    });
+    producer.unbind();
 }

@@ -10,20 +10,45 @@
  */
 #pragma once
 #include "intrinsic.h"
+#include "wse/dma.h"
 #include "wse/group_types.h"
 #include <stdexcept>
 // IDs [0, WSE_GROUP_COUNT) share one namespace within one physical Device.
 #define WSE_GROUP_COUNT 8
 namespace wse {
+namespace detail {
+struct CollectiveAccess;
+}
 class Group {
 public:
     uint32_t id() const { return id_; }
     uint32_t rank() const { return port().rank(port().context, task(), id_, get_core_id(), get_pe_id()); }
     uint32_t size() const { return port().size(port().context, task(), id_); }
     GroupMember member(uint32_t rank) const { return port().member(port().context, task(), id_, rank); }
-    void sync() const { port().sync(port().context, task(), id_, get_core_id(), get_pe_id()); }
+    // Convert an existing local pointer to a byte offset. The collective checks the full range.
+    DmaAddr address(const void *ptr) const {
+        const auto self = member(rank());
+        const auto &dma = dma_port(args_);
+        if (!dma.sram_window) throw std::logic_error("DMA SRAM lookup unavailable");
+        const auto window = dma.sram_window(dma.engine, self.device_id, self.core_id);
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        if (addr < window.base || addr - window.base >= window.bytes)
+            throw std::out_of_range("address outside local SRAM");
+        return {addr - window.base};
+    }
+    void sync() const {
+        // Finish this PE's work before announcing arrival. A collective worker
+        // uses the raw port for internal barriers and never joins itself.
+        auto *work = pending();
+        if (work && work->drain) work->drain(work->state, id_);
+        port().sync(port().context, task(), id_, get_core_id(), get_pe_id());
+    }
 
 private:
+    friend struct detail::CollectiveAccess;
+    CollectiveWork *pending() const {
+        return reinterpret_cast<const LocalContext *>(args_[SPMD_LOCAL_CONTEXT_INDEX])->collective;
+    }
     friend Group init_group(const int64_t *, uint32_t);
     Group(const int64_t *args, uint32_t id) :
         args_(args),

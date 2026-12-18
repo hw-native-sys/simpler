@@ -81,6 +81,7 @@ struct LocalContext {
     uint32_t group_mask{};
     uint64_t task_ref{};
     wse::BlockGroupPort block_group{};
+    wse::CollectiveWork *collective{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }

@@ -42,6 +42,7 @@ struct GroupService::Arrival {
     GroupMember member;
     bool departed;
     uint64_t epoch;
+    CollectiveSlot collective;
 };
 struct GroupService::Slot {
     Key key;
@@ -77,7 +78,7 @@ bool process_exited(pid_t pid) noexcept {
     return kill(pid, 0) == -1 && errno == ESRCH;
 }
 
-constexpr uint64_t Magic = 0x5753454752500006ull;
+constexpr uint64_t Magic = 0x575345475250000dull;
 timespec deadline() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -135,6 +136,12 @@ void GroupService::initialize_storage() {
     if (slots > (SIZE_MAX - prefix) / (sizeof(Slot) + size_t(capacity_) * sizeof(Arrival)))
         throw std::overflow_error("WSE group storage size overflow");
     bytes_ = prefix + slots * (sizeof(Slot) + size_t(capacity_) * sizeof(Arrival));
+    // Sparse simulator validation storage for sender-authored write intervals.
+    // Index by group ID and physical sender so disjoint groups can reuse the same ID.
+    constexpr size_t row_unit = WSE_GROUP_COUNT * sizeof(CollectiveBlock);
+    if (capacity_ > (SIZE_MAX - bytes_) / row_unit / capacity_)
+        throw std::overflow_error("WSE variable collective storage overflow");
+    bytes_ += row_unit * capacity_ * capacity_;
     static_assert(std::is_trivially_copyable_v<Key> && std::is_standard_layout_v<Key>);
     static_assert(std::is_trivially_copyable_v<Slot> && std::is_standard_layout_v<Slot>);
     static_assert(std::is_trivially_copyable_v<Arrival> && std::is_standard_layout_v<Arrival>);
@@ -347,7 +354,7 @@ void GroupService::missing(uint32_t id, uint64_t epoch, char *output, size_t byt
             );
     }
 }
-void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const Key &key) {
+void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const Key &key, uint32_t source) {
     header_->owner_valid = 0;
 #if defined(__APPLE__)
     timespec current{};
@@ -376,6 +383,13 @@ void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const 
     collect_dead_members(id);
     if (rc == ETIMEDOUT) {
         auto &slot = this->slot(id);
+        if (source != UINT32_MAX) {
+            if (slot.active && !slot.failed && arrivals(id)[source].collective.published < epoch) {
+                fail(slot, "WSE collective receiver descriptor timeout");
+                wake();
+            }
+            return;
+        }
         bool ready = !epoch ? slot.ready == slot.expected : true;
         if (epoch)
             for (uint32_t m = 0; m < slot.count; ++m)
@@ -921,7 +935,7 @@ std::unique_ptr<GroupRun> GroupService::prepare(
                     root.root = index;
                     root.count = members.size();
                     for (size_t m = 0; m < members.size(); ++m) {
-                        new (&arrivals(index)[m]) Arrival{members[m], false, 0};
+                        new (&arrivals(index)[m]) Arrival{members[m], false, 0, {}};
                         root.expected |= device_bit(members[m].device_id);
                         const auto resource_index = resource(members[m].device_id, id);
                         if (resource_index != index) {
@@ -978,7 +992,7 @@ void GroupRun::activate_locked(Binding &binding) {
     binding.generation = generations_.at(id) = slot.root_generation = ++slot.generation;
     slot.count = binding.members.size();
     for (uint32_t m = 0; m < slot.count; ++m)
-        new (&s.arrivals(index)[m]) GroupService::Arrival{binding.members[m], false, 0};
+        new (&s.arrivals(index)[m]) GroupService::Arrival{binding.members[m], false, 0, {}};
 }
 uint32_t GroupRun::rank(uint64_t task, uint32_t id, uint32_t core, uint32_t pe) {
     const auto &members = binding(task, id).members;
@@ -1008,6 +1022,28 @@ GroupPort GroupRun::port() {
         },
         [](void *p, uint64_t task, uint32_t mask, uint32_t core, uint32_t pe) {
             static_cast<GroupRun *>(p)->depart(task, mask, core, pe);
+        },
+        [](void *p, uint64_t task, uint32_t id, uint32_t rank) -> CollectiveSlot * {
+            auto &run = *static_cast<GroupRun *>(p);
+            auto &group = run.binding(task, id);
+            if (rank >= group.members.size()) throw std::out_of_range("invalid collective rank");
+            GroupService::Guard guard(run.service_, run.key_);
+            run.activate_locked(group);
+            return &run.service_.arrivals(run.slot_indices_.at(id))[rank].collective;
+        },
+        [](void *p, uint64_t task, uint32_t id, uint32_t rank) -> CollectiveBlock * {
+            auto &run = *static_cast<GroupRun *>(p);
+            auto &service = run.service_;
+            const auto source = run.binding(task, id).members.at(rank);
+            const size_t device = service.resource(source.device_id, id) / WSE_GROUP_COUNT;
+            const size_t sender = (device * service.cores_ + source.core_id) * PE_PER_CORE + source.pe_id;
+            const size_t capacity = service.capacity_;
+            auto *end = static_cast<char *>(service.mapping_) + service.bytes_;
+            auto *begin = end - WSE_GROUP_COUNT * capacity * capacity * sizeof(CollectiveBlock);
+            return reinterpret_cast<CollectiveBlock *>(begin) + (id * capacity + sender) * capacity;
+        },
+        [](void *p, uint64_t task, uint32_t id, uint32_t rank, uint64_t epoch, bool publish) {
+            static_cast<GroupRun *>(p)->descriptor_ready(task, id, rank, epoch, publish);
         }
     };
 }
@@ -1089,6 +1125,52 @@ void GroupRun::trace(
         std::fprintf(stderr, "WSE barrier trace unavailable\n");
     }
 }
+// A sender can push once its receiver publishes, without advancing the barrier epoch.
+void GroupRun::descriptor_ready(uint64_t task, uint32_t id, uint32_t rank, uint64_t epoch, bool publish) {
+    auto &group = binding(task, id);
+    if (rank >= group.members.size()) throw std::out_of_range("invalid collective rank");
+    auto &s = service_;
+    const auto index = slot_indices_.at(id);
+    GroupService::Guard guard(s, key_);
+    const auto &slot = s.slot(index);
+    auto &source = s.arrivals(index)[rank];
+    const auto end = deadline();
+    for (;;) {
+        if (!slot.active || !(slot.key == key_) || slot.generation != group.generation || slot.failed)
+            throw std::runtime_error(slot.error[0] ? slot.error : "stale WSE collective binding");
+        invocation_->check();
+        if (publish) {
+            // Check even send-only ranks without adding a group rendezvous.
+            for (uint32_t i = 0; i < slot.count; ++i) {
+                const auto &peer = s.arrivals(index)[i].collective;
+                const auto &current = source.collective;
+                if (peer.published == epoch &&
+                    (peer.tag_id != current.tag_id || peer.bytes != current.bytes || peer.kind != current.kind ||
+                     peer.reduce != current.reduce || peer.dtype != current.dtype || peer.traffic != current.traffic))
+                    throw std::invalid_argument("mismatched WSE collective round");
+                if (peer.published != epoch || !current.has_layout) continue;
+                // Each source describes one write per destination. These intervals are
+                // simulator diagnostics only, never inputs to DMA address generation.
+                const auto *a = port().send_blocks(this, task, id, i);
+                const auto *b = port().send_blocks(this, task, id, rank);
+                for (uint32_t j = 0; j < slot.count; ++j) {
+                    if (!a[j].bytes || !b[j].bytes) continue;
+                    if (a[j].offset < uint64_t(b[j].offset) + b[j].bytes &&
+                        b[j].offset < uint64_t(a[j].offset) + a[j].bytes)
+                        throw std::invalid_argument("overlapping collective writes");
+                }
+            }
+            source.collective.published = epoch;
+            s.wake();
+            return;
+        }
+        if (source.collective.published == epoch) return;
+        if (source.departed || source.collective.published > epoch)
+            throw std::runtime_error("missing WSE collective receiver descriptor");
+        s.wait(index, epoch, end, key_, rank);
+    }
+}
+
 void GroupRun::sync(uint64_t task, uint32_t id, uint32_t core, uint32_t pe) {
     const auto r = rank(task, id, core, pe);
     auto &group = binding(task, id);
