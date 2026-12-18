@@ -186,6 +186,9 @@ hbg_case(test_hbg_bind_ledger.cpp
 
 if(TARGET test_a5_hbg_bind_ledger)
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(test_a5_hbg_bind_ledger PRIVATE -Wl,--wrap=pthread_mutex_unlock)
+    endif()
     target_sources(test_a5_hbg_bind_ledger PRIVATE
         ${A5_HBG_CALENDAR_SOURCES}
         ${A5_HBG_DIR}/host/profiling.cpp)

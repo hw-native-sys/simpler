@@ -172,7 +172,7 @@ TEST(GraphCalendarCache, TwoLevelCachesIsolateGraphBucketsFromOuterChurn) {
     CalendarCache cache;
     const auto plan = std::make_shared<const CalendarPlan>();
     const GraphBucketKey bucket_key{7, 99};
-    ASSERT_TRUE(cache.graph_plans.try_emplace(bucket_key, SampledCalendar{plan, {}}).second);
+    ASSERT_TRUE(cache.graph_plans.try_emplace(bucket_key, GraphCalendarEntry{plan, {}}).second);
 
     constexpr uint64_t pinned_outer = 0;
     auto pinned_plan = std::make_shared<OuterCalendarPlan>();

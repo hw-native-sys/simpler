@@ -115,7 +115,7 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_dep_gen = 0;
     int32_t enable_scope_stats = 0;             // writes <output_prefix>/scope_stats/scope_stats.jsonl
     int32_t core_swimlane_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
-    int32_t calendar_pgo_mode = 0;              // 0 = default, 1 = graph_only, 2 = disabled
+    int32_t calendar_pgo_mode = 0;              // Train on cache miss: 0 = both, 1 = Graphs only, 2 = neither
     int32_t has_outer_calendar_hash = 0;        // 0 = unset, 1 = explicit outer_calendar_hash provided
     int32_t outer_calendar_hash_reserved_ = 0;  // Local mailbox alignment word, required to be zero.
     uint64_t outer_calendar_hash = 0;  // Top-level A5 HBG calendar bucket key when has_outer_calendar_hash == 1
@@ -168,10 +168,6 @@ struct alignas(uint64_t) CallConfig {
         if (!has_outer_calendar_hash && outer_calendar_hash != 0)
             return "CallConfig.outer_calendar_hash must be 0 when unset";
         return nullptr;
-    }
-
-    bool missing_default_calendar_hash() const noexcept {
-        return calendar_pgo_mode == kCalendarPgoDefault && !outer_calendar_hash_set();
     }
 
     // Throws if a diagnostic flag is enabled but `output_prefix` is empty.

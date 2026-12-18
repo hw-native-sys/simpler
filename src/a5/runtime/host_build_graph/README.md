@@ -416,30 +416,33 @@ settings. Worker-level `disable_pgo=True` disables PGO for every registration.
 A runtime without per-callable support rejects the opt-out during native
 registration.
 
-When Worker-level and per-callable PGO are enabled, `CallConfig.calendar_pgo_mode`
-controls per-dispatch Calendar caching and PGO:
+With caching enabled, all three `CallConfig.calendar_pgo_mode` settings look up
+the same outer and sub-Graph plans. A hit reuses the published plan. An
+in-flight training run lends its initial plan without starting another sample.
+The mode determines what happens on a miss in each scope.
 
-- `0` / `"default"`: cache and PGO-train both the top-level outer scope
-  (`CallConfig.outer_calendar_hash`) and sub-Graph scopes
-  (`GraphSubmitOptions{calendar_hash}`). Submitting to an A5 `host_build_graph`
-  `ChipCallable` in this mode requires `CallConfig.outer_calendar_hash` to be
-  explicitly set (`0..2**64 - 1`); omitting it (`None` / unset) raises at
-  submission before device execution.
-- `1` / `"graph_only"`: keep sub-Graph caching (`kind=graph_bucket`) and PGO
-  training active while ordinary outer phases build static calendars per bind
-  without consulting `outer_calendars`, device sampling, or background PGO
-  training (`CallConfig.outer_calendar_hash` is optional). Once all Graph phases
-  hit, PGO-sampling-triggered diagnostic overhead is eliminated even when outer
-  ordinary tasks change every invocation; independent diagnostics (such as PMU,
-  task timing, profiling, or args dump) and lane eligibility still determine
-  whether AICore executes `PlainCalls`.
-- `2` / `"disabled"`: build static calendars without cache lookup, sampling, or
-  PGO training for all phases (`CallConfig.outer_calendar_hash` is optional).
+| Mode | Outer miss | Sub-Graph miss |
+| ---- | ---------- | -------------- |
+| `0` / `"default"` | Train and cache | Train and cache |
+| `1` / `"graph_only"` | Cache the static plan | Train and cache |
+| `2` / `"disabled"` | Cache the static plan | Cache the static plan |
+
+Set `CallConfig.outer_calendar_hash` explicitly for every A5 or a5sim HBG
+`ChipCallable` submission in all three modes. Zero is a valid bucket. Only
+Worker or registration-level `disable_pgo=True` bypasses the cache and lifts
+the outer hash requirement.
+
+A scope with training disabled publishes its static plan during binding.
+For example, run a callable with `"disabled"` and then `"default"` with the
+same buckets. Both scopes reuse the static plans without sampling or training
+as long as the entries remain cached. To train a fresh plan, use a new bucket
+for that scope.
 
 The first run of a cold bucket executes a calendar generated from the submitted
-DAG and execution shapes. Sampled rows record kernel start, output barrier
-completion, defer registration, and defer settlement. These samples distinguish
-physical lane occupancy from logical completion.
+DAG and execution shapes. When training is enabled, sampled rows record
+kernel start, output barrier completion, defer registration, and defer
+settlement. These samples distinguish physical lane occupancy from logical
+completion.
 
 The Host scores the sampled placement and up to nine candidate calendars. The
 candidates cover submission order, wait-aware priority, backfill, and vector
@@ -457,11 +460,11 @@ plans:
 1. **Top-level outer scope (`outer_calendars[outer_calendar_hash]`)**: owns
    `OuterCalendarPlan`, capturing the outer phase skeleton (initial and placed
    phase counts, fixed Graph invocation `(phase_index, shell_task_id)` slots,
-   and cross-phase ordinary task membership `positions`) together with trained
+   and cross-phase ordinary task membership `positions`) together with
    `CalendarPlan`s for every surviving ordinary phase. Pure-Graph outer
    orchestrations publish their phase skeleton directly on first miss without
-   device sampling. Orchestrations with ordinary tasks sample all ordinary
-   phases on first miss and run cross-phase ordinary placement plus intra-phase
+   device sampling. In `"default"` mode, a miss with ordinary tasks samples all
+   ordinary phases and runs cross-phase ordinary placement plus intra-phase
    candidate optimization together in `OuterCalendarTraining::finish()`.
 2. **Sub-Graph scope (`graph_plans[{config_id, calendar_hash}]`)**: every A5
    `rt_submit_graph` call requires an explicit `GraphSubmitOptions{calendar_hash}`
@@ -521,9 +524,9 @@ copying or patching the image. These checks run with DFX off. Equal counts
 can still hide changes to individual tasks, dependencies or kernels.
 
 Setting `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` (default `0` / unset) enables
-outer structure verification when outer PGO is active, plus sub-Graph
-verification for each enabled Graph bucket. Graph Config body invariance
-is checked even in `graph_only` mode and when PGO is disabled.
+outer and sub-Graph structure verification in all three modes when caching
+is enabled. Graph Config body invariance is checked even when the Worker or
+Callable bypasses the cache.
 A pending training entry retains its immutable reference until publication
 or rollback. A rejected bind leaves the pending entry intact.
 Cold binds with DFX record exact reference structures (covering
@@ -540,8 +543,10 @@ unset or `0`, zero reference structures are built or compared.
 
 Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT`, and `STORE` as
 `kind=outer` or `kind=graph_bucket`. The `key` field identifies the lookup key
-in logs. A successful `STORE` records one trained plan, and `REUSE` denotes an
-in-flight initial plan.
+in logs. `REUSE` denotes an in-flight initial plan. `STORE` records publication
+of a trained plan or a `"default"` pure-Graph outer skeleton. A static
+miss in a scope with training disabled publishes immediately, so the next
+lookup can log `HIT` without an intervening `STORE`.
 
 Chip Swimlane is a separate diagnostic stream. It can display actual kernel runs
 and scheduler events for all invocations, including the rows for which online

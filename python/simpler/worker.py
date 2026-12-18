@@ -17755,8 +17755,8 @@ class Worker:
 
         ``args``  : TaskArgs (optional)
         ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
-        for A5 or a5sim host_build_graph chip calls with default Calendar PGO
-        enabled on both Worker and Callable. Zero selects a valid bucket.
+        for A5 or a5sim host_build_graph chip calls in all three PGO modes
+        when the Worker and Callable enable caching. Zero selects a valid bucket.
         Other submissions can omit config to use a default CallConfig.
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
@@ -17907,7 +17907,7 @@ class Worker:
         return run, cancel.request
 
     def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
-        if cfg.outer_calendar_hash is not None or cfg.calendar_pgo_mode != 0 or self._disable_pgo:
+        if cfg.outer_calendar_hash is not None or self._disable_pgo:
             return
         if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
             getattr(state, "target", None), ChipCallable
@@ -17918,7 +17918,7 @@ class Worker:
         platform, runtime = _chip_descriptor_context(self)
         if platform in ("a5", "a5sim") and runtime == "host_build_graph":
             raise ValueError(
-                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar PGO is enabled"
+                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is enabled"
             )
 
     def _submit_locked(
