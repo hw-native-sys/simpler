@@ -192,8 +192,9 @@ int32_t platform_retire_aicore_group(
 // retired before START acknowledges the observed EXIT generation.
 //
 // Polls each target until `retired_lifecycle == expected_exit_signal` or
-// `deadline` expires, then releases only matching cores via `post_close_release`.
-// Silent cores remain unreleased for host recovery.
+// `deadline` expires, then releases only matching cores by storing
+// `expected_exit_signal` into `post_close_release`. Silent cores remain
+// unreleased for host recovery.
 //
 // `released`, when non-null, receives one flag per target on every return,
 // including rejection. A count above PLATFORM_MAX_CORES is rejected and only

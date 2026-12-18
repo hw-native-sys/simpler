@@ -124,6 +124,7 @@ int reserve_slot_runtime_args(
     if (slot.shared_state == nullptr) {
         slot.shared_state = static_cast<RuntimeSharedState *>(allocator.alloc(sizeof(RuntimeSharedState)));
         if (slot.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        slot.shared_state_generation = next_shared_state_generation();
         slot.workers_initialized = false;
     }
     if (!slot.workers_initialized) {
@@ -239,8 +240,13 @@ void *KernelArgsHelper::launch_payload() {
 // Only the runtime that owns Graph/Image sections has those fields.
 // The descriptor snapshot sent to AICore and AICPU remains identical.
 template <typename Desc>
-static void set_runtime_launch_sections(std::byte *descriptor, uint32_t graph_offset, LaunchImageSection image) {
+static void set_hbg_launch_fields(
+    std::byte *descriptor, uint32_t graph_offset, LaunchImageSection image, uint64_t shared_state_generation
+) {
     if constexpr (sizeof(Desc) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+        constexpr size_t generation_offset = offsetof(Desc, scheduler_bootstrap) +
+                                             offsetof(decltype(Desc::scheduler_bootstrap), shared_state_generation);
+        std::memcpy(descriptor + generation_offset, &shared_state_generation, sizeof(shared_state_generation));
         std::memcpy(descriptor + offsetof(Desc, graph_section_offset), &graph_offset, sizeof(graph_offset));
         std::memcpy(descriptor + offsetof(Desc, image_section), &image, sizeof(image));
     }
@@ -335,9 +341,10 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     const size_t package_bytes = layout.packet_bytes;
     const size_t image_offset = layout.image_offset;
     const size_t image_section_bytes = layout.image_section_bytes;
-    set_runtime_launch_sections<DeviceRuntimeLaunchDesc>(
+    set_hbg_launch_fields<DeviceRuntimeLaunchDesc>(
         runtime_launch_image_.data(), graph_bytes == 0 ? 0 : static_cast<uint32_t>(payload_offset),
-        {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)}
+        {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)},
+        slot_->shared_state_generation
     );
 
     const auto image_owner = launch_metadata_.execution_image_owner();
@@ -414,6 +421,7 @@ int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allo
             if (first_error == 0) first_error = rc;
         } else {
             slot.shared_state = nullptr;
+            slot.shared_state_generation = 0;
             slot.workers_initialized = false;
         }
     }

@@ -75,7 +75,7 @@ endif()
 
 # The register-layer tests exercise the ACK and release sequence. This case
 # exercises selection and retirement of its owners.
-a5_hbg_case(test_hbg_retirement_wiring.cpp
+a5_hbg_case(test_hbg_retirement_wiring.cpp TIMEOUT 30
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES
         ${A5_HBG_DIR}/aicpu/aicore_lifecycle.cpp

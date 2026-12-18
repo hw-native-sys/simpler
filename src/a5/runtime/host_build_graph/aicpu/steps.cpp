@@ -142,7 +142,7 @@ int32_t AicpuExecutor::post_handshake_init(Runtime *runtime) {
         return -1;
     }
     uint64_t bootstrap_bytes = 0;
-    const uint64_t prep_start = early_state == 0 ? get_sys_cnt_aicpu() : 0;
+    const uint64_t prep_start = early_state == kEarlyNone ? get_sys_cnt_aicpu() : 0;
     const int32_t rc = simpler::percounter::percounter_post_handshake_init(
         runtime, aicore_lifecycle_, scheduler_timeout_cycles(), early_state > 0, early_state > 0, &bootstrap_bytes
     );

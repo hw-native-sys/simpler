@@ -95,31 +95,43 @@ inline int32_t percounter_post_handshake_init(
     int32_t aic_count = 0;
     int32_t aiv_count = 0;
     bool barrier_topology_ordered = true;
-    for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
-        // A silent core's slot is zero-initialized, so its type reads as AIC.
-        // Counting it would make an incomplete cluster look like a whole one.
-        if (!lifecycle.core_reported(i)) {
-            barrier_topology_ordered = false;
-            continue;
+    const bool use_topology_summary = lifecycle.has_valid_topology_summary();
+    if (use_topology_summary) {
+        for (int32_t t = 0; t < lifecycle.aicpu_thread_num(); ++t) {
+            const auto &summary = lifecycle.partition_summary(t);
+            for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die)
+                active[die] |= summary.active_die_mask[die];
+            aic_count += summary.aic_count;
+            aiv_count += summary.aiv_count;
+            barrier_topology_ordered &= summary.barrier_topology_ordered;
         }
-        const uint32_t physical = lifecycle.physical_core_id(i);
-        const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);
-        if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
-            LOG_ERROR("A5 HBG calendar: worker %d reported invalid physical core %u", i, physical);
-            return -1;
-        }
-        worker_clusters[i] = static_cast<uint8_t>(cluster);
-        active[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
-        const CoreType reported_type = lifecycle.core_type(i);
-        const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
-        if (reported_type != expected_type) barrier_topology_ordered = false;
-        if (reported_type == CoreType::AIC) {
-            ++aic_count;
-        } else if (reported_type == CoreType::AIV) {
-            ++aiv_count;
-        } else {
-            LOG_ERROR("A5 HBG calendar: core %d reported invalid core type", i);
-            return -1;
+    } else {
+        for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
+            // A silent core's slot is zero-initialized, so its type reads as AIC.
+            // Counting it would make an incomplete cluster look like a whole one.
+            if (!lifecycle.core_reported(i)) {
+                barrier_topology_ordered = false;
+                continue;
+            }
+            const uint32_t physical = lifecycle.physical_core_id(i);
+            const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);
+            if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
+                LOG_ERROR("A5 HBG calendar: worker %d reported invalid physical core %u", i, physical);
+                return -1;
+            }
+            worker_clusters[i] = static_cast<uint8_t>(cluster);
+            active[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
+            const CoreType reported_type = lifecycle.core_type(i);
+            const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
+            if (reported_type != expected_type) barrier_topology_ordered = false;
+            if (reported_type == CoreType::AIC) {
+                ++aic_count;
+            } else if (reported_type == CoreType::AIV) {
+                ++aiv_count;
+            } else {
+                LOG_ERROR("A5 HBG calendar: core %d reported invalid core type", i);
+                return -1;
+            }
         }
     }
     if (aic_count <= 0 || aic_count > static_cast<int32_t>(SCHEDULER_CLUSTER_CAPACITY) ||
@@ -140,11 +152,27 @@ inline int32_t percounter_post_handshake_init(
         for (int n = (__builtin_popcount(active[die]) + 1) / 2; n > 0; --n)
             upper[die] &= upper[die] - 1;
     }
-    for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
-        if (!lifecycle.core_reported(i)) continue;
-        const uint32_t cluster = worker_clusters[i];
-        const uint32_t die = cluster / PLATFORM_AICORE_PER_DIE;
-        control->dispatch_replica_by_worker[i] = 2 * die + ((upper[die] >> (cluster % PLATFORM_AICORE_PER_DIE)) & 1U);
+    if (use_topology_summary) {
+        uint8_t replica_by_cluster[PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE]{};
+        for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die) {
+            for (uint32_t local_c = 0; local_c < PLATFORM_AICORE_PER_DIE; ++local_c) {
+                replica_by_cluster[die * PLATFORM_AICORE_PER_DIE + local_c] =
+                    static_cast<uint8_t>(2U * die + ((upper[die] >> local_c) & 1U));
+            }
+        }
+        for (int32_t t = 0; t < lifecycle.aicpu_thread_num(); ++t) {
+            const auto &summary = lifecycle.partition_summary(t);
+            for (int32_t i = summary.lo; i < summary.hi; ++i)
+                control->dispatch_replica_by_worker[i] = replica_by_cluster[summary.worker_clusters[i - summary.lo]];
+        }
+    } else {
+        for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
+            if (!lifecycle.core_reported(i)) continue;
+            const uint32_t cluster = worker_clusters[i];
+            const uint32_t die = cluster / PLATFORM_AICORE_PER_DIE;
+            control->dispatch_replica_by_worker[i] =
+                2 * die + ((upper[die] >> (cluster % PLATFORM_AICORE_PER_DIE)) & 1U);
+        }
     }
     LOG_DEBUG(
         "calendar dispatch reader masks (die 0, die 1): %x/%x, %x/%x", active[0] ^ upper[0], upper[0],

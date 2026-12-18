@@ -180,8 +180,11 @@ def gate_runtime_scope(runtime):
     original = RuntimeBuilder("a5").get_binaries("host_build_graph")
     identity = {
         "runtime_sha256": {
-            name: file_hash(path.resolve(strict=True)) for name, path in vars(original).items() if path is not None
+            name: file_hash(path.resolve(strict=True))
+            for name, path in vars(original).items()
+            if isinstance(path, Path)
         },
+        "a5_calendar_host_contract_version": original.a5_calendar_host_contract_version,
         "gate_sha256": None,
     }
     if runtime is None:

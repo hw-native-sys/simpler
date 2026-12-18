@@ -52,13 +52,16 @@
 static AicpuExecutor g_aicpu_executor;
 
 extern "C" __attribute__((visibility("default"))) void aicpu_reset_execution_entry() {
+    g_aicpu_executor.aicore_lifecycle_.begin_native_entry_reset();
     g_aicpu_executor.reset_entry_state();
 }
 
 // HBG orchestration handles belong to the host. Per-run deinit releases its
 // device execution state, so cold close has no persistent callable to destroy.
 extern "C" int32_t aicpu_release_callables() {
-    return g_aicpu_executor.init_done_.load(std::memory_order_acquire) ? -1 : 0;
+    if (g_aicpu_executor.init_done_.load(std::memory_order_acquire)) return -1;
+    g_aicpu_executor.aicore_lifecycle_.reset_teardown_gate_history();
+    return 0;
 }
 
 static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired) {
@@ -171,12 +174,32 @@ static int32_t read_runtime_status(Runtime *runtime) {
 bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads) {
     const int32_t early_state = early_graph_state_.load(std::memory_order_acquire);
     if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS || nthreads < 1 || nthreads > PLATFORM_MAX_AICPU_THREADS ||
-        early_state != 1)
+        tidx >= nthreads)
         return false;
+    auto &thread_state = early_graph_threads_[tidx];
+    if (early_state == kEarlyStatic) {
+        if (thread_state.partition_done) return false;
+        thread_state.partition_done = true;
+        if (init_failed_.load(std::memory_order_acquire)) return false;
+        auto *control = simpler::percounter::percounter_control(runtime);
+        if (control == nullptr) return false;
+        const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
+            control, control->calendar_offset
+        );
+        bool wrote_any = false;
+        const bool ok =
+            simpler::percounter::validate_calendar_barrier_table_partition(control, calendar, tidx, nthreads) &&
+            simpler::percounter::percounter_reset_calendar_notifications_partition(
+                calendar, tidx, nthreads, &wrote_any
+            );
+        if (wrote_any) wmb();
+        if (!ok) early_graph_invalid_.store(true, std::memory_order_release);
+        return true;
+    }
+    if (early_state != kEarlyGraph) return false;
     const int32_t early_workers = nthreads > 1 ? nthreads - 1 : 1;
     const int32_t early_idx = nthreads > 1 ? tidx - 1 : 0;
     if (early_idx < 0 || early_idx >= early_workers) return false;
-    auto &thread_state = early_graph_threads_[tidx];
     if (init_failed_.load(std::memory_order_acquire)) {
         if (!thread_state.partition_done) {
             thread_state.partition_done = true;
@@ -255,7 +278,7 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     const auto &early = early_graph_threads_[tidx];
     if (timing != nullptr)
         timing->graph_prepare_start_cycles = early.start_cycles != 0 ? early.start_cycles : get_sys_cnt_aicpu();
-    if (early_graph_state_.load(std::memory_order_acquire) == 0 &&
+    if (early_graph_state_.load(std::memory_order_acquire) == kEarlyNone &&
         !percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads))
         init_failed_.store(true, std::memory_order_release);
     const uint64_t required_steps = calendar_initial_ready_steps(calendar);
@@ -281,7 +304,8 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
     wmb();
     graph_assembly_arrived_.fetch_add(1, std::memory_order_acq_rel);
-    if (early_graph_state_.load(std::memory_order_acquire) != 1 || init_failed_.load(std::memory_order_acquire)) {
+    if (early_graph_state_.load(std::memory_order_acquire) != kEarlyGraph ||
+        init_failed_.load(std::memory_order_acquire)) {
         join_initialization_phase(
             runtime,
             [&] {
@@ -314,6 +338,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         int32_t callback = platform_aicpu_affinity_thread_idx();
         if (callback < 0) callback = hs_thread_seq_.fetch_add(1, std::memory_order_acq_rel);
         if (callback == 0) {
+            aicore_lifecycle_.reset_teardown_gate_history();
             latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
             const int32_t shutdown_rc = abort_aicore_startup(runtime, get_platform_regs());
             terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
@@ -356,7 +381,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         hs_release_arrived_.store(0, std::memory_order_relaxed);
         reset_early_graph_state();
 
-        int32_t early_state = 0;
+        int32_t early_state = kEarlyNone;
         if (!init_failed_.load(std::memory_order_acquire) && schedules_on_aicore(runtime)) {
             auto *control = simpler::percounter::percounter_control(runtime);
             if (control != nullptr) {
@@ -369,8 +394,12 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                     simpler::percounter::clear_calendar_graph_prepare_error(*prepare);
                 }
                 if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
-                    early_state = simpler::percounter::validate_calendar_graph_header(runtime, control) ? 1 : -1;
+                    early_state = simpler::percounter::validate_calendar_graph_header(runtime, control) ? kEarlyGraph :
+                                                                                                          kEarlyInvalid;
                     if (early_state > 0) graph_prepare_initialized_.store(true, std::memory_order_release);
+                } else if (control->graph_invocation_count == 0 &&
+                           simpler::percounter::validate_calendar_static_header(runtime, control)) {
+                    early_state = kEarlyStatic;
                 }
             }
         }
@@ -415,8 +444,10 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             };
             aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads, idle_callback, this);
         }
-        if (nthreads == 1 && early_graph_state_.load(std::memory_order_acquire) > 0 &&
-            !early_graph_threads_[0].partition_done) {
+        const int32_t early_state = early_graph_state_.load(std::memory_order_acquire);
+        if (early_state == kEarlyStatic && !early_graph_threads_[tidx].partition_done) {
+            (void)early_graph_idle_step(runtime, tidx, nthreads);
+        } else if (nthreads == 1 && early_state == kEarlyGraph && !early_graph_threads_[0].partition_done) {
             (void)early_graph_idle_step(runtime, 0, 1);
         }
     }
@@ -464,7 +495,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                 }
             }
         }
-        const bool early_graph_ok = early_graph_state_.load(std::memory_order_acquire) > 0;
+        const bool early_graph_ok = early_graph_state_.load(std::memory_order_acquire) == kEarlyGraph;
         if (!init_failed_.load(std::memory_order_acquire) && early_graph_ok) {
             const int32_t early_workers = nthreads > 1 ? nthreads - 1 : 1;
             join_initialization_phase(

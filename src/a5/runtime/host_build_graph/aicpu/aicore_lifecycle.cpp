@@ -116,16 +116,81 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
 }
 #endif
 
+bool regs_table_nonzero_injective(uint64_t regs_base, uint32_t count) {
+    const auto *regs = reinterpret_cast<const uint64_t *>(regs_base);
+    constexpr uint32_t kHashSize = 256;
+    constexpr uint32_t kPhysicalSlots = DAV_3510::PLATFORM_MAX_PHYSICAL_CORES * PLATFORM_CORES_PER_BLOCKDIM;
+    static_assert(kPhysicalSlots < kHashSize && (kHashSize & (kHashSize - 1U)) == 0);
+    static_assert(kPhysicalSlots <= 128, "Partition discovery uses two 64-bit physical ID masks");
+    uint64_t table[kHashSize]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t addr = regs[i];
+        if (addr == 0) continue;
+        uint32_t slot = static_cast<uint32_t>((addr >> 12) ^ (addr >> 19)) & (kHashSize - 1U);
+        while (table[slot] != 0) {
+            if (table[slot] == addr) return false;
+            slot = (slot + 1U) & (kHashSize - 1U);
+        }
+        table[slot] = addr;
+    }
+    return true;
+}
+
+inline int32_t partition_lo(int32_t tidx, int32_t core_count, int32_t nthreads) {
+    return static_cast<int32_t>((static_cast<int64_t>(tidx) * core_count) / nthreads);
+}
+
 }  // namespace
+
+void AicoreLifecycle::begin_native_entry_reset() {
+    if (teardown_gate_history_state_ == TeardownGateHistoryState::kRetained) {
+        teardown_gate_history_state_ = TeardownGateHistoryState::kArmedForCurrentEntry;
+    } else {
+        reset_teardown_gate_history();
+    }
+}
+
+void AicoreLifecycle::reset_teardown_gate_history() {
+    teardown_gate_history_state_ = TeardownGateHistoryState::kEmpty;
+    last_lifecycle_notify_ = nullptr;
+    last_teardown_gates_ = nullptr;
+    last_shared_state_generation_ = 0;
+    last_teardown_core_count_ = 0;
+    last_expected_prior_ = 0;
+}
+
+bool AicoreLifecycle::has_valid_topology_summary() const {
+    if (core_count_ <= 0 || aicpu_thread_num_ <= 0 || aicpu_thread_num_ > PLATFORM_MAX_AICPU_THREADS ||
+        handshake_failed_.load(std::memory_order_acquire))
+        return false;
+    for (int32_t t = 0; t < aicpu_thread_num_; ++t) {
+        const auto &summary = partition_summaries_[t];
+        if (!summary.populated || !summary.discovery_valid || !summary.topology_valid ||
+            summary.lo != partition_lo(t, core_count_, aicpu_thread_num_) ||
+            summary.hi != partition_lo(t + 1, core_count_, aicpu_thread_num_))
+            return false;
+    }
+    return true;
+}
 
 int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thread_num, uint64_t regs_base) {
     core_count_ = 0;
     aicpu_thread_num_ = aicpu_thread_num;
     regs_base_ = regs_base;
+    regs_injective_ = false;
     pmu_initialized_ = false;
+    teardown_gates_ = nullptr;
+    clear_teardown_gates_ = true;
+    shared_state_generation_ = 0;
+    for (auto &summary : partition_summaries_)
+        summary.populated = false;
     handshake_failed_.store(false, std::memory_order_release);
+    oneshot_abort_claimed_.store(false, std::memory_order_relaxed);
+    oneshot_teardown_deadline_.store(0, std::memory_order_relaxed);
+    lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kNone), std::memory_order_relaxed);
     retired_core_count_.store(0, std::memory_order_release);
     if (runtime == nullptr || runtime->dev.worker_count <= 0 || runtime->dev.worker_count > kMaxWorkers) {
+        reset_teardown_gate_history();
         LOG_ERROR("Invalid AICore lifecycle worker count");
         return -1;
     }
@@ -135,22 +200,43 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
     for (auto &window : thread_work_windows_)
         window = {};
     core_count_ = runtime->dev.worker_count;
+    teardown_gates_ = runtime->get_teardown_gates();
+    shared_state_generation_ = runtime->dev.scheduler_bootstrap.shared_state_generation;
     lifecycle_notify_ =
         reinterpret_cast<volatile uint32_t *>(runtime->dev.scheduler_bootstrap.lifecycle_notify_address);
     rejected_exit_ = reinterpret_cast<uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
     if (lifecycle_notify_ != nullptr) {
         const uint32_t prior = __atomic_load_n(lifecycle_notify_, __ATOMIC_RELAXED);
         lifecycle_start_ = (prior + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
+        const bool monotonic_calendar =
+            teardown_gate_history_state_ != TeardownGateHistoryState::kEmpty && teardown_gates_ != nullptr &&
+            shared_state_generation_ != 0 && shared_state_generation_ == last_shared_state_generation_ &&
+            lifecycle_notify_ == last_lifecycle_notify_ && teardown_gates_ == last_teardown_gates_ &&
+            core_count_ <= last_teardown_core_count_ && prior == last_expected_prior_ && lifecycle_start_ != 0;
+        clear_teardown_gates_ = !monotonic_calendar;
+        reset_teardown_gate_history();
+    } else {
+        reset_teardown_gate_history();
+    }
+    if (regs_base_ != 0) {
+        regs_injective_ = regs_table_nonzero_injective(regs_base_, platform_get_physical_cores_count());
     }
     // The descriptor's gate tail is device-owned and is not copied from the host.
-    // Clear the leader partition here and peer partitions at handshake entry before opening any register window.
-    const int32_t leader_hi = aicpu_thread_num > 1 ? static_cast<int32_t>(core_count_ / aicpu_thread_num) : core_count_;
-    std::memset(runtime->get_teardown_gates(), 0, sizeof(AicoreTeardownControl) * leader_hi);
-    wmb();
+    // Clear the leader partition here and peer partitions at handshake entry unless
+    // monotonic calendar generations distinguish this launch from prior releases.
+    if (clear_teardown_gates_) {
+        const int32_t leader_hi =
+            aicpu_thread_num > 1 ? static_cast<int32_t>(core_count_ / aicpu_thread_num) : core_count_;
+        std::memset(teardown_gates_, 0, sizeof(AicoreTeardownControl) * leader_hi);
+        wmb();
+    }
 
     const bool chip_swimlane_enabled = is_chip_swimlane_enabled();
     if (is_dump_args_enabled()) {
-        if (get_platform_dump_base() == 0) return -1;
+        if (get_platform_dump_base() == 0) {
+            reset_teardown_gate_history();
+            return -1;
+        }
         dump_args_init(aicpu_thread_num, static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
     }
     if (chip_swimlane_enabled) {
@@ -162,9 +248,9 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
 void AicoreLifecycle::handshake_partition(
     Runtime *runtime, int32_t tidx, int32_t nthreads, HandshakeIdleCallback idle_step, void *idle_context
 ) {
-    const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(tidx) * core_count_) / nthreads);
-    const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(tidx + 1) * core_count_) / nthreads);
-    if (tidx > 0 && hi > lo) {
+    const int32_t lo = partition_lo(tidx, core_count_, nthreads);
+    const int32_t hi = partition_lo(tidx + 1, core_count_, nthreads);
+    if (clear_teardown_gates_ && tidx > 0 && hi > lo) {
         std::memset(runtime->get_teardown_gates() + lo, 0, sizeof(AicoreTeardownControl) * (hi - lo));
         wmb();
     }
@@ -174,39 +260,86 @@ void AicoreLifecycle::handshake_partition(
     }
     Handshake *handshakes = runtime->get_workers();
     const uint32_t physical_core_count = platform_get_physical_cores_count();
+    const uint32_t clusters = static_cast<uint32_t>(core_count_ / PLATFORM_CORES_PER_BLOCKDIM);
     uint64_t *regs = reinterpret_cast<uint64_t *>(regs_base_);
 
     bool observed[kMaxWorkers]{};
+    uint64_t seen_phys_lo = 0;
+    uint64_t seen_phys_hi = 0;
+    uint32_t active_die_mask[PLATFORM_NUM_DIES]{};
+    uint8_t worker_clusters[kMaxWorkers]{};
+    int32_t local_aic_count = 0;
+    int32_t local_aiv_count = 0;
+    bool discovery_valid = true;
+    bool topology_valid = true;
+    bool barrier_topology_ordered = true;
+
     const uint64_t wait_start = get_sys_cnt_aicpu();
     const uint64_t timeout_cycles = scheduler_timeout_cycles();
 
     for (int32_t remaining = hi - lo; remaining > 0;) {
-        int32_t progressed = 0;
+        int32_t ready_batch[kMaxWorkers];
+        int32_t batch_count = 0;
         for (int32_t i = lo; i < hi; ++i) {
             if (observed[i]) continue;
-            Handshake *handshake = &handshakes[i];
-            if (!aicore_report_accepted(handshake)) continue;
-            observed[i] = true;
-            --remaining;
-            ++progressed;
-            // The device report's identity fields have no address or data
-            // dependency on the startup marker. Order their loads here.
-            rmb();
-            uint32_t physical_core_id = handshake->physical_core_id;
-            if (physical_core_id >= physical_core_count) {
-                LOG_ERROR(
-                    "Core %d reported invalid physical_core_id=%u (platform max=%u)", i, physical_core_id,
-                    physical_core_count
-                );
-                handshake_failed_.store(true, std::memory_order_release);
-                continue;
+            if (aicore_report_accepted(&handshakes[i])) {
+                observed[i] = true;
+                ready_batch[batch_count++] = i;
             }
-            // Discovery also owns failure cleanup, even if a peer never reports.
-            cores_[i] = {regs[physical_core_id], physical_core_id, handshake->core_type};
-            physical_core_ids_[i] = physical_core_id;
+        }
+        if (batch_count > 0) {
+            // Acquire each report's publication and drain device reads once for
+            // the wave before loading the independent identity fields.
+            rmb();
+            for (int32_t b = 0; b < batch_count; ++b) {
+                const int32_t i = ready_batch[b];
+                Handshake *handshake = &handshakes[i];
+                const uint32_t physical_core_id = handshake->physical_core_id;
+                if (physical_core_id >= physical_core_count) {
+                    LOG_ERROR(
+                        "Core %d reported invalid physical_core_id=%u (platform max=%u)", i, physical_core_id,
+                        physical_core_count
+                    );
+                    handshake_failed_.store(true, std::memory_order_release);
+                    discovery_valid = false;
+                    topology_valid = false;
+                    continue;
+                }
+                const CoreType reported_type = handshake->core_type;
+                const uint64_t addr = regs[physical_core_id];
+                // Discovery also owns failure cleanup, even if a peer never reports.
+                cores_[i] = {addr, physical_core_id, reported_type};
+                physical_core_ids_[i] = physical_core_id;
+
+                if (addr == 0) {
+                    discovery_valid = false;
+                } else if (physical_core_id < 64U) {
+                    const uint64_t bit = uint64_t{1} << physical_core_id;
+                    if ((seen_phys_lo & bit) != 0) discovery_valid = false;
+                    seen_phys_lo |= bit;
+                } else {
+                    const uint64_t bit = uint64_t{1} << (physical_core_id - 64U);
+                    if ((seen_phys_hi & bit) != 0) discovery_valid = false;
+                    seen_phys_hi |= bit;
+                }
+
+                const uint32_t cluster = platform_cluster_from_core_id(physical_core_id, clusters);
+                if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
+                    topology_valid = false;
+                } else {
+                    worker_clusters[i - lo] = static_cast<uint8_t>(cluster);
+                    active_die_mask[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
+                    const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
+                    if (reported_type != expected_type) barrier_topology_ordered = false;
+                    if (reported_type == CoreType::AIC) ++local_aic_count;
+                    else if (reported_type == CoreType::AIV) ++local_aiv_count;
+                    else topology_valid = false;
+                }
+            }
+            remaining -= batch_count;
         }
         if (remaining == 0) break;
-        if (progressed == 0 && (idle_step == nullptr || !idle_step(idle_context, runtime, tidx, nthreads))) {
+        if (batch_count == 0 && (idle_step == nullptr || !idle_step(idle_context, runtime, tidx, nthreads))) {
             SPIN_WAIT_HINT();
         }
         if (scheduler_watchdog_expired(wait_start, get_sys_cnt_aicpu(), timeout_cycles)) {
@@ -216,11 +349,46 @@ void AicoreLifecycle::handshake_partition(
             return;
         }
     }
+    if (tidx >= 0 && tidx < PLATFORM_MAX_AICPU_THREADS) {
+        auto &summary = partition_summaries_[tidx];
+        summary.seen_phys_lo = seen_phys_lo;
+        summary.seen_phys_hi = seen_phys_hi;
+        for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die)
+            summary.active_die_mask[die] = active_die_mask[die];
+        summary.lo = lo;
+        summary.hi = hi;
+        summary.aic_count = local_aic_count;
+        summary.aiv_count = local_aiv_count;
+        summary.discovery_valid = discovery_valid;
+        summary.topology_valid = topology_valid;
+        summary.barrier_topology_ordered = barrier_topology_ordered;
+        if (hi > lo) std::memcpy(summary.worker_clusters, worker_clusters, static_cast<size_t>(hi - lo));
+        summary.populated = true;
+    }
 }
 
 int32_t AicoreLifecycle::validate_discovery() {
     static_assert(kMaxWorkers <= INT16_MAX);
     bool valid = core_count_ > 0 && !handshake_failed_.load(std::memory_order_acquire);
+    if (valid && regs_base_ != 0 && regs_injective_ && aicpu_thread_num_ > 0 &&
+        aicpu_thread_num_ <= PLATFORM_MAX_AICPU_THREADS) {
+        uint64_t combined_lo = 0;
+        uint64_t combined_hi = 0;
+        bool fast_ok = true;
+        for (int32_t t = 0; t < aicpu_thread_num_; ++t) {
+            const auto &summary = partition_summaries_[t];
+            if (!summary.populated || !summary.discovery_valid ||
+                summary.lo != partition_lo(t, core_count_, aicpu_thread_num_) ||
+                summary.hi != partition_lo(t + 1, core_count_, aicpu_thread_num_) ||
+                (combined_lo & summary.seen_phys_lo) != 0 || (combined_hi & summary.seen_phys_hi) != 0) {
+                fast_ok = false;
+                break;
+            }
+            combined_lo |= summary.seen_phys_lo;
+            combined_hi |= summary.seen_phys_hi;
+        }
+        if (fast_ok) return 0;
+    }
     int16_t buckets[128];
     std::memset(buckets, -1, sizeof(buckets));
     int16_t chain[kMaxWorkers];
@@ -277,7 +445,7 @@ int32_t AicoreLifecycle::initialize_pmu(Runtime *runtime) {
 
 // The calendar leader publishes this after validating all reports and making
 // the topology and reset dependency counters visible. Only this leader writes START.
-void AicoreLifecycle::publish_lifecycle_start() const {
+void AicoreLifecycle::publish_lifecycle_start() {
     if (is_l0_swimlane_enabled()) {
         for (int32_t i = 0; i < core_count_; ++i) {
             const auto &core = cores_[i];
@@ -286,6 +454,7 @@ void AicoreLifecycle::publish_lifecycle_start() const {
         }
     }
     publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_);
+    lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kStart), std::memory_order_relaxed);
 }
 
 int32_t AicoreLifecycle::release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution) {
@@ -309,6 +478,7 @@ void AicoreLifecycle::signal_shutdown_partition(int32_t thread_idx) {
     const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(thread_idx + 1) * core_count_) / aicpu_thread_num_);
     if (lifecycle_notify_ != nullptr) {
         publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT);
+        lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kExit), std::memory_order_relaxed);
     } else {
         for (int32_t i = lo; i < hi; ++i) {
             if (cores_[i].reg_addr != 0) platform_signal_aicore_exit(cores_[i].reg_addr);
@@ -320,6 +490,7 @@ void AicoreLifecycle::signal_shutdown_partition(int32_t thread_idx) {
 void AicoreLifecycle::complete_oneshot_abort() {
     if (lifecycle_notify_ != nullptr) {
         publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT);
+        lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kExit), std::memory_order_relaxed);
         wmb();
     }
     const uint64_t deadline = platform_aicore_exit_deadline();
@@ -508,15 +679,37 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
 }
 
 void AicoreLifecycle::deinit() {
+    const auto publish_state =
+        static_cast<LifecyclePublishState>(lifecycle_publish_state_.load(std::memory_order_relaxed));
+    if (lifecycle_notify_ != nullptr && teardown_gates_ != nullptr && cores_retired() &&
+        publish_state != LifecyclePublishState::kNone) {
+        teardown_gate_history_state_ = TeardownGateHistoryState::kRetained;
+        last_lifecycle_notify_ = lifecycle_notify_;
+        last_teardown_gates_ = teardown_gates_;
+        last_shared_state_generation_ = shared_state_generation_;
+        last_teardown_core_count_ = core_count_;
+        last_expected_prior_ = (publish_state == LifecyclePublishState::kExit) ?
+                                   (lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT) :
+                                   lifecycle_start_;
+    } else {
+        reset_teardown_gate_history();
+    }
+    for (auto &summary : partition_summaries_)
+        summary.populated = false;
     pmu_initialized_ = false;
     std::memset(physical_core_ids_, 0, sizeof(physical_core_ids_));
     handshake_failed_.store(false, std::memory_order_relaxed);
     oneshot_abort_claimed_.store(false, std::memory_order_relaxed);
     oneshot_teardown_deadline_.store(0, std::memory_order_relaxed);
+    lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kNone), std::memory_order_relaxed);
     core_count_ = 0;
     aicpu_thread_num_ = 0;
     regs_base_ = 0;
+    regs_injective_ = false;
     lifecycle_notify_ = nullptr;
     rejected_exit_ = nullptr;
+    teardown_gates_ = nullptr;
+    clear_teardown_gates_ = true;
+    shared_state_generation_ = 0;
     retired_core_count_.store(0, std::memory_order_release);
 }

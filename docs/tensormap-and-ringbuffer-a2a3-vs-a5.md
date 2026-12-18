@@ -310,8 +310,10 @@ and drains the close. All paths use a separate CPU-owned `post_close_release`
 gate for each core.
 See [the freshness contract](hardware/cache-coherency.md#exit-acknowledgement-freshness).
 
-The AICPU initializes the gate tail before handshake. Host descriptor copies
-exclude that tail on both platforms.
+The AICPU initializes the gate tail before handshake, except that steady-state
+A5 HBG Calendar reuse skips re-zeroing when the prior retired run's published
+lifecycle word advances monotonically to the next odd EXIT generation on the same
+allocation. Host descriptor copies exclude that tail on both platforms.
 
 The readiness handoff differs at this baseline. A2/A3 checks `reg_addr` and
 claims an initialized core with `core_retired_.exchange(true)`; a request for

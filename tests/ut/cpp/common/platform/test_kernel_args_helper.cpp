@@ -406,3 +406,17 @@ TEST_F(KernelArgsPublication, AppendedResetPreservesEarlierMetadataAndOwnsItsSna
     EXPECT_EQ(rts.queued[0].target, &target);
     EXPECT_EQ(rts.queued[1].target, &reset_target);
 }
+
+TEST_F(KernelArgsPublication, ReleaseAndReallocationAssignsFreshSharedStateGeneration) {
+    ASSERT_EQ(prepare(), 0);
+    const uint64_t gen1 = slot.shared_state_generation;
+    EXPECT_NE(gen1, 0U);
+    helper.release_run_view();
+    ASSERT_EQ(release_slot_persistent_args(slot, allocator), 0);
+    EXPECT_EQ(slot.shared_state, nullptr);
+    EXPECT_EQ(slot.shared_state_generation, 0U);
+    ASSERT_EQ(prepare(), 0);
+    const uint64_t gen2 = slot.shared_state_generation;
+    EXPECT_NE(gen2, 0U);
+    EXPECT_NE(gen2, gen1);
+}

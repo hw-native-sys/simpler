@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,32 @@ def platform_embeds_pto_isa(platform: str) -> bool:
     if variant != "onboard":
         return False
     return arch in {"a2a3", "a5"}
+
+
+_A5_CALENDAR_HOST_CONTRACT_VERSION = 1
+
+
+def _binary_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _calendar_manifest(arch: str, name: str, output_dir: Path) -> Optional[Path]:
+    # The register table extent and EXIT release word are shared by all three binaries.
+    if arch == "a5" and name == "host_build_graph":
+        return output_dir / "calendar.sha256"
+    return None
+
+
+def _write_calendar_manifest(manifest: Path, digests: dict[str, str]) -> None:
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=manifest.parent) as staging:
+        staged = Path(staging) / manifest.name
+        staged.write_text(json.dumps(digests, sort_keys=True))
+        staged.replace(manifest)
 
 
 def _runtime_source_inputs(repo_root: Path) -> dict:
@@ -202,6 +229,12 @@ class RuntimeBinaries:
     it is optional: only arches whose aicore CMakeLists builds it have one, and
     a missing warmup ELF costs latency on the first TPREFETCH_ASYNC rather than
     breaking the worker, so the field is left ``None`` instead of raising.
+
+    ``a5_calendar_host_contract_version`` carries the required A5 Calendar host
+    contract version for A5 ``host_build_graph`` binaries (``None`` for other
+    runtimes). ``ChipWorker.init`` verifies the actually loaded host runtime
+    exports that contract version before launching, catching stale in-process
+    ``dlopen`` handles after an in-place directory replacement.
     """
 
     host_path: Path
@@ -210,6 +243,7 @@ class RuntimeBinaries:
     sim_context_path: Optional[Path] = None
     dispatcher_path: Optional[Path] = None
     sdma_warmup_path: Optional[Path] = None
+    a5_calendar_host_contract_version: Optional[int] = None
 
 
 class RuntimeBuilder:
@@ -365,6 +399,15 @@ class RuntimeBuilder:
                 + "\nRun 'pip install --no-build-isolation .' to compile them."
             )
 
+        manifest = _calendar_manifest(self._arch, name, output_dir)
+        if manifest is not None:
+            actual = {target: _binary_digest(path) for target, path in paths.items()}
+            if not manifest.is_file() or manifest.read_text() != json.dumps(actual, sort_keys=True):
+                raise RuntimeError(
+                    f"A5 Calendar runtime binaries do not match {manifest}. "
+                    "Rebuild or reinstall the host, AICPU and AICore binaries together."
+                )
+
         # Validate sim_context SO exists for sim platforms
         sim_context_path = self._resolve_sim_context_path()
         if sim_context_path is not None and not sim_context_path.is_file():
@@ -391,6 +434,7 @@ class RuntimeBuilder:
             sim_context_path=sim_context_path,
             dispatcher_path=dispatcher_path,
             sdma_warmup_path=self._resolve_sdma_warmup_path(),
+            a5_calendar_host_contract_version=(_A5_CALENDAR_HOST_CONTRACT_VERSION if manifest is not None else None),
         )
 
     def get_binaries(
@@ -456,8 +500,11 @@ class RuntimeBuilder:
         # that are *undefined*, and a name left out of a partial mapping is still
         # defined in the target's cache from whatever configured it last.
         effective_profiling_config = {**_DEFAULT_PROFILING_CONFIG, **(profiling_config or {})}
+        manifest = _calendar_manifest(arch, name, output_dir)
+        cache_dir = self._CACHE_DIR / arch / variant / name
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
-        def _compile_target(target: str) -> Path:
+        def _compile_target(target: str) -> tuple[Path, Optional[str]]:
             include_dirs, source_dirs = self._resolve_target_dirs(config_dir, build_config, target)
             defines = dict(effective_profiling_config or {})
             # Pin-resolved checkout path for CMake include dirs (#1403). Needed by
@@ -481,9 +528,6 @@ class RuntimeBuilder:
                 if build_pto_isa_commit:
                     defines["SIMPLER_PTO_ISA_BUILD_COMMIT"] = build_pto_isa_commit
             cmake_defines = defines or None
-            # compile() adds a {target}/ subdirectory inside build_dir
-            cache_dir = self._CACHE_DIR / arch / variant / name
-            cache_dir.mkdir(parents=True, exist_ok=True)
 
             # File lock to prevent concurrent cmake runs in the same build dir.
             # Each target gets its own lock so host/aicpu/aicore build in parallel,
@@ -492,7 +536,7 @@ class RuntimeBuilder:
             with open(lock_path, "w") as lock_fd:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 _invalidate_cache_if_stale(cache_dir / target, cache_stamp, inputs=cache_inputs)
-                return compiler.compile(  # type: ignore[return-value]
+                binary = compiler.compile(
                     target,
                     include_dirs,
                     source_dirs,
@@ -502,30 +546,55 @@ class RuntimeBuilder:
                     sdma_warmup_dest=sdma_warmup_staging_dir if target == "aicore" else None,
                     cmake_defines=cmake_defines,
                 )
+                assert isinstance(binary, Path)
+                target_digest = _binary_digest(binary) if manifest is not None else None
+                return binary, target_digest
 
         logger.info("Compiling AICore, AICPU, Host in parallel...")
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            fut_host = executor.submit(_compile_target, "host")
-            fut_aicpu = executor.submit(_compile_target, "aicpu") if compiler.aicpu_target is not None else None
-            fut_aicore = executor.submit(_compile_target, "aicore")
-            fut_sim_ctx = executor.submit(self.ensure_sim_context, build=build_shared) if variant == "sim" else None
+        # Serialize concurrent builders targeting the same (arch, variant, runtime)
+        # output directory (even across separate cache directories) through manifest
+        # and metadata publication while keeping targets inside a single build parallel.
+        # Keep the lock under _LIB_DIR alongside .pto_isa_build.lock so output_dir
+        # stays clean; CMakeLists.txt excludes *.lock from wheel installation.
+        self._LIB_DIR.mkdir(parents=True, exist_ok=True)
+        runtime_lock_path = self._LIB_DIR / f".{arch}.{variant}.{name}.lock"
+        with open(runtime_lock_path, "a") as runtime_lock_fd:
+            fcntl.flock(runtime_lock_fd, fcntl.LOCK_EX)
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                fut_host = executor.submit(_compile_target, "host")
+                fut_aicpu = executor.submit(_compile_target, "aicpu") if compiler.aicpu_target is not None else None
+                fut_aicore = executor.submit(_compile_target, "aicore")
+                fut_sim_ctx = executor.submit(self.ensure_sim_context, build=build_shared) if variant == "sim" else None
 
-            host_path = fut_host.result()
-            aicpu_path = fut_aicpu.result() if fut_aicpu is not None else None
-            aicore_path = fut_aicore.result()
-            sim_context_path = fut_sim_ctx.result() if fut_sim_ctx else None
+                host_path, host_digest = fut_host.result()
+                aicpu_result = fut_aicpu.result() if fut_aicpu is not None else None
+                aicpu_path = aicpu_result[0] if aicpu_result is not None else None
+                aicore_path, aicore_digest = fut_aicore.result()
+                sim_context_path = fut_sim_ctx.result() if fut_sim_ctx else None
 
-        self._place_compile_commands(name)
-        if self._requires_pto_isa_metadata_validation():
-            from . import pto_isa  # noqa: PLC0415
+            if manifest is not None:
+                assert host_digest is not None
+                assert aicore_digest is not None
+                digests: dict[str, str] = {"host": host_digest, "aicore": aicore_digest}
+                if aicpu_result is not None:
+                    assert aicpu_result[1] is not None
+                    digests["aicpu"] = aicpu_result[1]
+                # A failed target leaves the previous manifest in place, and holding
+                # runtime_lock_path prevents another builder from interleaving its files
+                # before this manifest is replaced atomically.
+                _write_calendar_manifest(manifest, digests)
 
-            runtime_key = pto_isa.pto_isa_runtime_artifact_key(self._arch, self._variant, name)
-            pto_isa.write_pto_isa_build_metadata(
-                self._LIB_DIR,
-                pto_isa.ensure_pto_isa_root(verbose=True),
-                [runtime_key],
-            )
+            self._place_compile_commands(name)
+            if self._requires_pto_isa_metadata_validation():
+                from . import pto_isa  # noqa: PLC0415
+
+                runtime_key = pto_isa.pto_isa_runtime_artifact_key(self._arch, self._variant, name)
+                pto_isa.write_pto_isa_build_metadata(
+                    self._LIB_DIR,
+                    pto_isa.ensure_pto_isa_root(verbose=True),
+                    [runtime_key],
+                )
         logger.info("Build complete!")
         # runtime_compiler stages libsimpler_aicpu_dispatcher.so into the
         # per-arch shared directory when target=='aicpu'. Surface it through
@@ -541,6 +610,7 @@ class RuntimeBuilder:
             sim_context_path=sim_context_path,
             dispatcher_path=dispatcher_path,
             sdma_warmup_path=self._resolve_sdma_warmup_path(),
+            a5_calendar_host_contract_version=(_A5_CALENDAR_HOST_CONTRACT_VERSION if manifest is not None else None),
         )
 
     def _resolve_sdma_warmup_path(self) -> Optional[Path]:

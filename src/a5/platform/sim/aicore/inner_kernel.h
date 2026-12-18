@@ -119,8 +119,8 @@ inline void publish_aicore_ready(volatile uint32_t *done, uint32_t ready) {
 }
 
 // AICPU owns the release line; AICore only observes it.
-inline void wait_for_post_close_release(uint32_t *release) {
-    while (__atomic_load_n(release, __ATOMIC_ACQUIRE) != AICORE_POST_CLOSE_RELEASE) {
+inline void wait_for_post_close_release(uint32_t *release, uint32_t expected = AICORE_POST_CLOSE_RELEASE) {
+    while (__atomic_load_n(release, __ATOMIC_ACQUIRE) != expected) {
         SPIN_WAIT_HINT();
     }
 }

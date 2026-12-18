@@ -47,6 +47,11 @@ struct AicpuExecutor {
         bool partition_done{false};
     };
 
+    static constexpr int32_t kEarlyInvalid = -1;
+    static constexpr int32_t kEarlyNone = 0;
+    static constexpr int32_t kEarlyGraph = 1;
+    static constexpr int32_t kEarlyStatic = 2;
+
     std::atomic<int32_t> init_failure_arrived_{0};
     std::atomic<int32_t> graph_assembly_arrived_{0};
     std::atomic<int32_t> early_bootstrap_arrived_{0};

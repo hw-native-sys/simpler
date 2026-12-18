@@ -96,6 +96,34 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
         ctypes.CDLL(str(runtime_path))
     else:
         assert symbols.isdisjoint(domain_binding_symbols)
+    if arch == "a5" and runtime == "host_build_graph":
+        assert "simpler_a5_calendar_host_contract_version" in symbols
+        if variant == "onboard":
+            lib = ctypes.CDLL(str(runtime_path))
+            lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32
+            assert lib.simpler_a5_calendar_host_contract_version() == 1
+        else:
+            sim_context = next((_PROJECT_ROOT / "build" / "lib").glob("libcpu_sim_context.*"), None)
+            if sim_context is not None and sim_context.is_file():
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import ctypes, sys; "
+                        "ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL); "
+                        "lib = ctypes.CDLL(sys.argv[2]); "
+                        "lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32; "
+                        "assert lib.simpler_a5_calendar_host_contract_version() == 1",
+                        str(sim_context),
+                        str(runtime_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert "simpler_a5_calendar_host_contract_version" not in symbols
     assert symbols.isdisjoint(_REMOVED_AMBIENT_SELECTION_SYMBOLS), sorted(symbols & _REMOVED_AMBIENT_SELECTION_SYMBOLS)
 
 

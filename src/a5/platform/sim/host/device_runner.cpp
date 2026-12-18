@@ -555,12 +555,17 @@ int DeviceRunner::prepare_execution(
     );
     std::memset(active_run_->ssbuf_blocks, 0xa5, total_ssbuf_size);
 
-    size_t regs_array_size = num_aicore * sizeof(uint64_t);
+    const size_t regs_slots = std::max<size_t>(
+        static_cast<size_t>(num_aicore),
+        static_cast<size_t>(DAV_3510::PLATFORM_MAX_PHYSICAL_CORES) * PLATFORM_CORES_PER_BLOCKDIM
+    );
+    const size_t regs_array_size = regs_slots * sizeof(uint64_t);
     uint64_t *regs_array = reinterpret_cast<uint64_t *>(mem_alloc_.alloc(regs_array_size));
     if (regs_array == nullptr) {
         LOG_ERROR("Failed to allocate register address array");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    std::memset(regs_array, 0, regs_array_size);
     for (int i = 0; i < num_aicore; i++) {
         regs_array[i] =
             reinterpret_cast<uint64_t>(static_cast<uint8_t *>(active_run_->reg_blocks) + i * SIM_REG_TOTAL_SIZE);

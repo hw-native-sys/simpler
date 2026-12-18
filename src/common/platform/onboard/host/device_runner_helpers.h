@@ -102,6 +102,7 @@ struct SlotPersistentArgs {
     } reused_arena_image{};
 
     RuntimeSharedState *shared_state{nullptr};
+    uint64_t shared_state_generation{0};
     // Initialization precedes use and never overwrites a live core report.
     bool workers_initialized{false};
     bool private_initialization_pending{false};
@@ -116,6 +117,11 @@ struct SlotPersistentArgs {
     // again.
     uint32_t graph_section_bytes{0};
 };
+
+inline uint64_t next_shared_state_generation() {
+    static std::atomic<uint64_t> next_gen{1};
+    return next_gen.fetch_add(1, std::memory_order_relaxed);
+}
 
 /**
  * Take one run's packed recorded Graph section into its slot's launch package.

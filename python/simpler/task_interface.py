@@ -1813,13 +1813,16 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     dispatcher_path = getattr(bins, "dispatcher_path", None)
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
-    init_options = {}
+    init_options: dict[str, Any] = {}
     if disable_pgo:
         init_options["disable_pgo"] = True
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.
         sdma_warmup_path = None
+    required_a5_calendar_host_contract = getattr(bins, "a5_calendar_host_contract_version", None)
+    if required_a5_calendar_host_contract is not None:
+        init_options["required_a5_calendar_host_contract"] = int(required_a5_calendar_host_contract)
     # C++ retains libcpu_sim_context.so in the sim process registry. Sim has
     # no dispatcher; onboard bootstrap consumes its actual binary path.
     impl.init(
@@ -1908,7 +1911,8 @@ class ChipWorker:
             device_id: NPU device ID to attach the calling thread to.
             bins: A `simpler_setup.runtime_builder.RuntimeBinaries` (or any
                 object exposing host_path / aicpu_path / aicore_path /
-                sim_context_path / dispatcher_path / sdma_warmup_path).
+                sim_context_path / dispatcher_path / sdma_warmup_path, plus
+                optional ``a5_calendar_host_contract_version``).
                 ``dispatcher_path`` is required for onboard platforms and
                 ignored on sim (set to None). ``sdma_warmup_path`` is optional
                 everywhere: without it the first TPREFETCH_ASYNC pays the cold

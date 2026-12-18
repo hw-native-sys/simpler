@@ -101,7 +101,8 @@ if(SKBUILD_MODE)
             OPTIONAL
             # The standalone logger is not a package artifact; every host
             # consumer compiles its own logging implementation.
-            PATTERN "libsimpler_log.so" EXCLUDE)
+            PATTERN "libsimpler_log.so" EXCLUDE
+            PATTERN "*.lock" EXCLUDE)
     if(EXISTS "${CMAKE_SOURCE_DIR}/pto_isa.pin")
         install(FILES ${CMAKE_SOURCE_DIR}/pto_isa.pin
                 DESTINATION simpler_setup/_assets)

@@ -2467,6 +2467,7 @@ int DeviceRunnerBase::prepare_spare_submission_storage(void *control_stream) {
         int alloc_rc = 0;
         args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState), &alloc_rc));
         if (args.shared_state == nullptr) break;
+        args.shared_state_generation = next_shared_state_generation();
         spare_submission_storage_.push_back(std::move(storage));
         if (alloc_rc != 0) return alloc_rc;
         constexpr size_t bytes = sizeof(RuntimeSharedState::workers);
@@ -5088,6 +5089,7 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     if (args.shared_state == nullptr) {
         args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState)));
         if (args.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        args.shared_state_generation = next_shared_state_generation();
     }
     // Initialize once on the registration stream. This allocation's first use
     // can occur long after context initialization, while prior runs still own

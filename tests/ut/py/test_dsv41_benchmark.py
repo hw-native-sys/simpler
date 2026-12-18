@@ -523,6 +523,46 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertNotIn("compressed_cache_pool", readback_seen)
                     self.assertIn("weights", readback_seen)
 
+    def test_gate_runtime_scope_handles_calendar_host_contract_version(self):
+        import simpler_setup.runtime_builder as rb_module  # noqa: PLC0415
+        from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
+
+        adapter_spec = importlib.util.spec_from_file_location(
+            "dspark_calendar_hash", SCRIPT.with_name("dspark_calendar_hash.py")
+        )
+        assert adapter_spec is not None and adapter_spec.loader is not None
+        adapter = importlib.util.module_from_spec(adapter_spec)
+        with patch.dict("sys.modules", {"dspark_benchmark": bench}):
+            adapter_spec.loader.exec_module(adapter)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {
+                "host_path": root / "libhost_runtime.so",
+                "aicpu_path": root / "libaicpu_kernel.so",
+                "aicore_path": root / "aicore_kernel.o",
+                "dispatcher_path": root / "libsimpler_aicpu_dispatcher.so",
+            }
+            for name, path in paths.items():
+                path.write_bytes(f"stub-{name}".encode())
+
+            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=1)
+            fake_builder = Mock()
+            fake_builder.get_binaries.return_value = binaries
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ASCEND_HOME_PATH", None)
+                with (
+                    patch.object(rb_module, "RuntimeBuilder", return_value=fake_builder) as mock_builder_cls,
+                    adapter.gate_runtime_scope(None) as identity,
+                ):
+                    mock_builder_cls.assert_called_once_with("a5")
+                    fake_builder.get_binaries.assert_called_once_with("host_build_graph")
+                    self.assertEqual(set(identity["runtime_sha256"]), set(paths))
+                    for name, path in paths.items():
+                        self.assertEqual(identity["runtime_sha256"][name], adapter.file_hash(path.resolve(strict=True)))
+                    self.assertEqual(identity["a5_calendar_host_contract_version"], 1)
+                    self.assertIsNone(identity["gate_sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()
