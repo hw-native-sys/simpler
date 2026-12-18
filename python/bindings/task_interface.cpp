@@ -3188,7 +3188,8 @@ NB_MODULE(_task_interface, m) {
         .def(
             "add_tensor",
             [](TaskArgs &self, const Tensor &t, TensorArgType tag, nb::object transfer) {
-                validate_tensor(t);
+                // Python Tensor construction and mailbox decoding validate the read-only view.
+                if constexpr (TaskArgs::kFullValidation) validate_tensor(t);
                 check_access_subset(t.buffer.access, tag);
                 const auto request = transfer.is_none() ?
                                          legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)) :
@@ -3316,14 +3317,27 @@ NB_MODULE(_task_interface, m) {
         .def(
             "has_device_backed_tensor",
             [](const TaskArgs &self) {
-                const int32_t n = self.tensor_count();
-                for (int32_t i = 0; i < n; ++i) {
-                    const auto backend = static_cast<BackendKind>(self.tensor(i).buffer.backend_kind);
-                    if (backend == BackendKind::DEVICE_MALLOC || backend == BackendKind::VMM_WINDOW) return true;
-                }
-                return false;
+                return self.tensor_usage().device_allocation;
             },
             "Whether any arg names memory behind a chip boundary, which a dispatch must authorize."
+        )
+        .def(
+            "_has_device_reference",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().device_reference;
+            }
+        )
+        .def(
+            "_has_map",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().map;
+            }
+        )
+        .def(
+            "_has_host_control",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().host_control;
+            }
         )
 
         .def("clear", &TaskArgs::clear)
@@ -4956,7 +4970,9 @@ NB_MODULE(_task_interface, m) {
             TaskArgsView view = read_blob(reinterpret_cast<const uint8_t *>(blob_ptr), capacity);
             TaskArgs args;
             for (int32_t i = 0; i < view.tensor_count; i++) {
-                args.add_tensor(view.tensors(i), TensorArgType::INPUT, view.transfer(i));
+                TensorTransfer request;
+                const Tensor tensor = view.tensors(i, &request);
+                args.add_tensor(tensor, TensorArgType::INPUT, request);
             }
             for (int32_t i = 0; i < view.scalar_count; i++) {
                 args.add_scalar(view.scalars[i]);

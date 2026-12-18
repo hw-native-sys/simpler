@@ -78,6 +78,7 @@ def _require_handle(
     worker: Any = None,
     expected_namespace: str | None = None,
     config: CallConfig | None = None,
+    ccu_bindings: Any = None,
 ) -> tuple[bytes, str, str, tuple[int, ...]]:
     """Validate a submit argument is a registered CallableHandle.
 
@@ -98,6 +99,12 @@ def _require_handle(
         state = worker._resolve_handle(callable_or_handle, expected_namespace=expected_namespace)
         if config is not None and state.target_namespace == "LOCAL_CHIP":
             worker._validate_outer_calendar_hash_for_chip_submit(state, config)
+        if (
+            state.target_namespace == "LOCAL_CHIP"
+            and ccu_bindings is None
+            and getattr(state.target, "ccu_module_count", 0)
+        ):
+            raise ValueError("CCU task requires explicit ccu_bindings")
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
@@ -131,7 +138,7 @@ def _split_next_level_args(args: TaskArgs) -> tuple[TaskArgs, _RemoteTaskArgsSid
 def _with_mpi_host_directions(
     args: TaskArgs, sidecar: _RemoteTaskArgsSidecar, chip: ChipCallable
 ) -> _RemoteTaskArgsSidecar:
-    if any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count())):
+    if args._has_map():
         from .worker import Worker  # noqa: PLC0415
 
         Worker._validate_map_aliases(chip, args)  # noqa: SLF001
@@ -403,13 +410,14 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
+            ccu_bindings=ccu_bindings,
         )
         if ccu_bindings is not None and (target_namespace != "LOCAL_CHIP" or remote_chip):
             raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
-        if self._worker is not None:
+        if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
                 c_args, explicit_remote_sidecar, cpp_worker_id
             )
@@ -419,16 +427,14 @@ class Orchestrator:
             remote_sidecar = (
                 explicit_remote_sidecar if explicit_remote_sidecar is not None else _empty_remote_sidecar_for(c_args)
             )
+            _validate_remote_sidecar_access(c_args, remote_sidecar)
         else:
             if explicit_remote_sidecar is not None:
                 raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
             remote_sidecar = None
-        _validate_remote_sidecar_access(c_args, remote_sidecar)
         worker = self._worker
-        if worker is not None and target_namespace == "LOCAL_CHIP":
-            c_args = worker._prepare_ccu_submission(
-                callable_handle, [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
-            )[0]
+        if worker is not None and ccu_bindings is not None:
+            c_args = worker._prepare_ccu_submission([cpp_worker_id], [c_args], ccu_bindings=ccu_bindings)[0]
         if worker is not None:
             worker._acquire_child_host_args(
                 c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chip
@@ -455,9 +461,14 @@ class Orchestrator:
                 assert worker is not None and remote_sidecar is not None
                 chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                 remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
-            final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
+            final_worker_ids = (
+                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
+                if remote_sidecar is not None
+                else list(eligible_worker_ids)
+            )
             if worker is not None:
-                worker._adopt_remote_sidecar_refs((remote_sidecar,))
+                if remote_sidecar is not None:
+                    worker._adopt_remote_sidecar_refs((remote_sidecar,))
                 worker._record_touched_identities(c_args, provenance_locked=needs_prov)
             _admit_task_submission(self._worker)
             return self._o.submit_next_level(
@@ -526,6 +537,7 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
+            ccu_bindings=ccu_bindings,
         )
         if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
             raise ValueError("ccu_bindings require a local CHIP submission")
@@ -540,7 +552,7 @@ class Orchestrator:
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
             c_args, sidecar = _split_next_level_args(args)
-            if self._worker is not None:
+            if sidecar is not None and self._worker is not None:
                 c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
@@ -580,10 +592,8 @@ class Orchestrator:
         # must be live on that member's exact submitted target.
         # Run this fallible analysis before publishing remote-ref ownership.
         worker = self._worker
-        if worker is not None and target_namespace == "LOCAL_CHIP":
-            c_args_list = worker._prepare_ccu_submission(
-                callable_handle, worker_ids, c_args_list, ccu_bindings=ccu_bindings
-            )
+        if worker is not None and ccu_bindings is not None:
+            c_args_list = worker._prepare_ccu_submission(worker_ids, c_args_list, ccu_bindings=ccu_bindings)
         member_checks: list[tuple[int, TaskArgs]] = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):

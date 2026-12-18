@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -62,10 +63,43 @@ struct CcuTaskBinding {
 };
 static_assert(sizeof(CcuTaskBinding) == 24 && std::is_trivially_copyable_v<CcuTaskBinding>);
 
+inline bool access_permits(uint8_t granted, TensorArgType tag);
+inline bool tag_writes(TensorArgType tag);
+
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
     std::vector<TensorTransfer> transfers_;
     std::vector<CcuTaskBinding> ccu_bindings_;
+
+public:
+#ifdef NDEBUG
+    static constexpr bool kFullValidation = false;
+#else
+    static constexpr bool kFullValidation = true;
+#endif
+
+    // Local dispatch facts only. Tags and scalar values cannot change these predicates.
+    struct TensorUsage {
+        bool map{false};
+        bool host_control{false};
+        bool device_allocation{false};
+        bool device_reference{false};
+
+        void include(const Tensor &t, TensorTransfer request) {
+            const auto space = static_cast<AddressSpace>(t.buffer.address_space);
+            const auto kind = static_cast<BackendKind>(t.buffer.backend_kind);
+            map |= request == TensorTransfer::MAP;
+            host_control |= space == AddressSpace::HOST && request != TensorTransfer::H2D;
+            device_allocation |= kind == BackendKind::DEVICE_MALLOC || kind == BackendKind::VMM_WINDOW;
+            device_reference |= space == AddressSpace::DEVICE && kind == BackendKind::REMOTE_SIDECAR;
+        }
+    };
+
+private:
+    TensorUsage usage_;
+    bool dynamic_views_{false};
+    bool has_writer_{false};
+    bool recheck_{false};
 
 public:
     using Base::add_dep;
@@ -77,10 +111,33 @@ public:
     using Base::scalar;
     using Base::scalar_count;
     using Base::scalar_data;
-    using Base::tag;
-    using Base::tensor;
     using Base::tensor_count;
     using Base::tensor_data;
+
+    const TensorArgType &tag(int32_t i) const { return Base::tag(i); }
+    TensorArgType &tag(int32_t i) {
+        recheck_ = true;
+        return Base::tag(i);
+    }
+
+    const Tensor &tensor(int32_t i) const { return Base::tensor(i); }
+    Tensor &tensor(int32_t i) {
+        // A caller can retain this reference and change the backend after any later query.
+        dynamic_views_ = true;
+        return Base::tensor(i);
+    }
+
+    TensorUsage tensor_usage() const {
+        if (!dynamic_views_) return usage_;
+        TensorUsage result;
+        for (int32_t i = 0; i < tensor_count(); ++i)
+            result.include(tensor(i), transfer(i));
+        return result;
+    }
+
+    // A write in the last position has no following view to check for overlap.
+    // Explicit dependencies and device allocation liveness are run-specific.
+    bool needs_submit_checks() const { return kFullValidation || dynamic_views_ || recheck_; }
 
     TaskArgs with_scalar_values(std::vector<uint64_t> values) const {
         if (values.size() != scalars_.size()) throw std::invalid_argument("TaskArgs scalar count must match");
@@ -110,6 +167,9 @@ public:
         }
         Base::add_tensor(value, tag);
         transfers_.push_back(transfer);
+        usage_.include(value, transfer);
+        recheck_ |= has_writer_ || !access_permits(value.buffer.access, tag);
+        has_writer_ |= tag_writes(tag);
     }
 
     void set_tensor(size_t i, const Tensor &value) {
@@ -117,7 +177,11 @@ public:
         if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(value.buffer.address_space), request)) {
             throw std::invalid_argument(error);
         }
-        tensors_.at(i) = value;
+        auto &old = tensors_.at(i);
+        dynamic_views_ |= old.buffer.address_space != value.buffer.address_space ||
+                          old.buffer.backend_kind != value.buffer.backend_kind;
+        recheck_ = true;
+        old = value;
     }
 
     TensorTransfer transfer(int32_t i) const {
@@ -143,6 +207,10 @@ public:
         ccu_bindings_.clear();
         Base::clear();
         transfers_.clear();
+        usage_ = {};
+        dynamic_views_ = false;
+        has_writer_ = false;
+        recheck_ = false;
     }
 };
 
@@ -181,25 +249,26 @@ struct TaskArgsView {
     // index would otherwise wrap to a huge offset once cast to size_t. This is the ONLY validation
     // a blob element ever gets — nothing downstream re-checks magic, tag, body_len, the view's
     // containment in its backing, or the FORK_COW read-only rule.
-    Tensor tensors(int32_t i) const {
+    Tensor tensors(int32_t i, TensorTransfer *request = nullptr) const {
         if (i < 0 || i >= tensor_count) {
             throw std::out_of_range("TaskArgsView::tensors: index out of range");
         }
         Tensor t;
         std::memcpy(&t, tensor_bytes + static_cast<size_t>(i) * sizeof(Tensor), sizeof(Tensor));
+        const auto transfer = static_cast<TensorTransfer>(t._pad[0]);
         t._pad[0] = 0;
         validate_tensor(t);
+        if (request) {
+            if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(t.buffer.address_space), transfer))
+                throw std::invalid_argument(error);
+            *request = transfer;
+        }
         return t;
     }
 
     TensorTransfer transfer(int32_t i) const {
-        const Tensor t = tensors(i);
-        const auto request = static_cast<TensorTransfer>(
-            tensor_bytes[static_cast<size_t>(i) * sizeof(Tensor) + TASK_ARG_TRANSFER_OFFSET]
-        );
-        if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(t.buffer.address_space), request)) {
-            throw std::invalid_argument(error);
-        }
+        TensorTransfer request;
+        tensors(i, &request);
         return request;
     }
 };
@@ -355,16 +424,31 @@ inline bool tag_writes(TensorArgType tag) {
     return tag == TensorArgType::OUTPUT || tag == TensorArgType::OUTPUT_EXISTING || tag == TensorArgType::INOUT;
 }
 
+// Every following view must miss all earlier writes. Tracking both ends proves
+// disjointness for ascending and descending slices. Gaps need the exact check.
+inline bool writes_have_disjoint_ranges(const TaskArgs &args) {
+    TensorByteRange written{UINT64_MAX, 0};
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        const bool writes = tag_writes(args.tag(i));
+        if (!writes && written.end == 0) continue;
+        const auto range = tensor_footprint(args.tensor(i)).range();
+        if (written.overlaps(range)) return false;
+        if (writes) {
+            written.begin = std::min(written.begin, range.begin);
+            written.end = std::max(written.end, range.end);
+        }
+    }
+    return true;
+}
+
 /**
  * Validate one submit's whole argument set, at the point where the values are final.
  *
- * `access ⊆ granted` is re-checked here rather than trusted from add time because a tag is mutable
- * after its element is added — the pair that governs the dispatch is the one present now.
+ * Mutable views or tags invalidate the append-time checks. Debug builds always
+ * repeat the full walk, independently of per-call profiling settings.
  *
- * Overlapping writes WITHIN one TaskArgs are rejected because no later layer can catch them: the two
- * args belong to one task node, so there is no order between them to express, and a device-staged
- * copy of a host backing does not even alias on the device for the L2 overlap map to notice.
- * Disjoint slices of one backing stay legal.
+ * Within one TaskArgs, each writer is compared with every later view of its backing.
+ * A device-staged copy may hide the alias from L2. Disjoint slices stay legal.
  *
  * Members of a group are NOT compared against each other. A group is one DAG node whose members
  * deliberately share their tags — naming one buffer as every member's OUTPUT is how a group
@@ -373,6 +457,7 @@ inline bool tag_writes(TensorArgType tag) {
  */
 inline void validate_submit_args(const std::vector<TaskArgs> &args_list) {
     for (const TaskArgs &args : args_list) {
+        if (!args.needs_submit_checks()) continue;
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             (void)args.transfer(i);  // Mutable C++ views may have changed location since add_tensor.
             if (!access_permits(args.tensor(i).buffer.access, args.tag(i))) {
@@ -383,6 +468,9 @@ inline void validate_submit_args(const std::vector<TaskArgs> &args_list) {
         }
     }
     for (const TaskArgs &args : args_list) {
+        if constexpr (!TaskArgs::kFullValidation) {
+            if (!args.needs_submit_checks() || writes_have_disjoint_ranges(args)) continue;
+        }
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             if (!tag_writes(args.tag(i))) continue;
             for (int32_t j = i + 1; j < args.tensor_count(); ++j) {

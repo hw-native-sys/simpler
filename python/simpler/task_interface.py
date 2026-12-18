@@ -132,13 +132,24 @@ from _task_interface import (
     scalar_to_uint64 as _native_scalar_to_uint64,
 )
 
-from .buffer import AccessMode, AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
+from .buffer import (
+    AccessMode,
+    AddressSpace,
+    Buffer,
+    CanonicalIdentity,
+    ImportContext,
+    ImportRegistry,
+    Tensor,
+    TensorTransfer,
+)
 from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_mappings
 from .comm_endpoints import DEVICE_AICPU
 
 
 def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -> None:
     """Check callable-side host access before descriptors become address-only PODs."""
+    if not args._has_host_control():
+        return
     for i in range(args.tensor_count()):
         buffer = args.tensor(i).buffer
         if buffer.address_space != AddressSpace.HOST or args.transfer(i) not in (
@@ -887,7 +898,23 @@ _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
 _TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
-_REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
+_TASK_ARG_IDENTITIES: weakref.WeakKeyDictionary[TaskArgs, tuple[int, frozenset[CanonicalIdentity]]] = (
+    weakref.WeakKeyDictionary()
+)
+_TASK_ARGS_LOCK = threading.Lock()
+
+
+def _task_arg_identities(args: TaskArgs) -> frozenset[CanonicalIdentity]:
+    """Python views are append-only until clear. View replacements create a distinct TaskArgs."""
+    count = args.tensor_count()
+    if not count:
+        return frozenset()
+    with _TASK_ARGS_LOCK:
+        cached = _TASK_ARG_IDENTITIES.get(args)
+        if cached is None or cached[0] != count:
+            cached = count, frozenset(args.identities())
+            _TASK_ARG_IDENTITIES[args] = cached
+        return cached[1]
 
 
 def _sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> _RemoteTensorSidecar:
@@ -926,7 +953,7 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
     no slot at all. The caller appends this ref's own sidecar after adding its placeholder, so
     padding here is what puts that append at the placeholder's index.
     """
-    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+    with _TASK_ARGS_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
             storage = _RemoteTaskArgsStorage([], bytearray(), [])
@@ -971,8 +998,9 @@ def _task_args_add_tensor(
 
 
 def _task_args_clear(self: TaskArgs) -> None:
-    _TASK_ARGS_CLEAR(self)
-    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+    with _TASK_ARGS_LOCK:
+        _TASK_ARG_IDENTITIES.pop(self, None)
+        _TASK_ARGS_CLEAR(self)
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
@@ -983,7 +1011,7 @@ def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
     completes. A snapshot does not retain them. Never reuse orch.alloc() or
     worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
     """
-    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+    with _TASK_ARGS_LOCK:
         if self in _REMOTE_TASK_ARGS_STORAGE:
             return None
         return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
@@ -1021,7 +1049,9 @@ def _empty_remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar:
 
 
 def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
-    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+    if not _REMOTE_TASK_ARGS_STORAGE:
+        return None
+    with _TASK_ARGS_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
             return None

@@ -533,22 +533,34 @@ received. Two consequences worth knowing:
 
 ## What a submit checks
 
-Naming an argument is not enough on its own — two things are verified where the
-values are final, at submit:
+Every submitted argument list must satisfy two conditions.
 
-- **`access ⊆ granted`.** A tag may only request what the backing grants: `INPUT`
-  needs READ, `OUTPUT_EXISTING` needs WRITE, `INOUT` needs READWRITE. This is
-  re-checked at submit rather than trusted from `add_tensor`, because a tag stays
-  mutable afterwards. It is what stops a plain (copy-on-write) tensor from being
-  named as an output and then silently losing every write in the child.
-- **No overlapping writes within one task.** Two arguments of one task that name
-  intersecting bytes of the same backing are rejected: they belong to one node,
-  so there is no order between them to express, and a device-side copy of a
-  host backing does not even alias on the device for the L2 overlap map to
-  notice. Disjoint slices of one buffer stay legal — that is what `byte_offset`
-  is for, and this check runs the same two-stage comparison dependency
-  inference does, so a tiled write of one buffer passes rather than tripping on
-  bounding boxes that merely interleave.
+- **`access ⊆ granted`.** A tag may only request what the backing grants.
+  `INPUT` needs READ, `OUTPUT_EXISTING` needs WRITE, `INOUT` needs READWRITE. Python
+  checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
+  new check at submit. A child writing through a read-only copy-on-write
+  backing would otherwise silently lose its writes.
+- **Write overlap within one task.** Each `OUTPUT`, `OUTPUT_EXISTING` or
+  `INOUT` must be disjoint from every later argument on the same backing,
+  including `INPUT` and `NO_DEP`. A read-only H2D input may overlap a
+  HOST/NONE writer because staging snapshots it before host orchestration.
+  Reordering other arguments can change the result of this check.
+  Separate device copies of a host backing can hide the overlap from the
+  L2 dependency map.
+
+The host binding's build type controls repeated validation. The default
+Release build (`NDEBUG` defined) reuses the checks performed at construction.
+An unchanged list with valid grants and transfers and no writer before the
+last tensor skips both validation passes. For multiple writes, a linear scan
+can prove that ascending or descending slices are disjoint. Ambiguous ranges,
+including interleaved tiles, still use the exact pairwise view comparison.
+
+Debug builds (`NDEBUG` undefined) recheck the view at `add_tensor` and always
+perform the full grant, transfer and overlap checks at submission. Build the
+Python extension with `pip install --no-build-isolation -e . --config-settings=cmake.build-type=Debug`
+to enable these checks. PMU, swimlane capture and other `CallConfig` diagnostics
+leave this choice unchanged. Both builds validate received mailbox views and
+check the lifetime and ownership of device allocations on each submission.
 
 Group members are not compared against each other: a group is one node, and
 naming one buffer as every member's output is how it publishes a single

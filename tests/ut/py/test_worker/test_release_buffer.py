@@ -62,11 +62,38 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
         return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,))
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake_require_handle)
-    monkeypatch.setattr(Worker, "_prepare_ccu_submission", lambda _self, _handle, _workers, args, **_kwargs: args)
     return Orchestrator(MagicMock(), w)
 
 
 class TestTouchedIdentityTracking:
+    def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
+        w = _l3()
+        o = _fake_orchestrator(w, monkeypatch)
+        first = create_host_shared_buffer(64, _OID, buffer_id=1)
+        second = create_host_shared_buffer(64, _OID, buffer_id=2)
+        try:
+            args = _buffer_args(first)
+
+            def submit(values):
+                w._building_run_resources = _RunResources()
+                o.submit_next_level(object(), values, worker=0)
+                return w._building_run_resources.touched_identities
+
+            previous = submit(args)
+            assert submit(args) == {first.identity}
+            replacement = second.tensor((16,), DataType.FLOAT32)
+            assert submit(args._with_tensor_views({0: replacement})) == {second.identity}
+            args.add_tensor(replacement)
+            assert submit(args) == {first.identity, second.identity}
+            args.clear()
+            args.add_tensor(replacement)
+            args.add_tensor(replacement)
+            assert submit(args) == {second.identity}
+            assert previous == {first.identity}
+        finally:
+            first.close()
+            second.close()
+
     def test_submit_next_level_records_touched_identity(self, monkeypatch):
         w = _l3()
         o = _fake_orchestrator(w, monkeypatch)

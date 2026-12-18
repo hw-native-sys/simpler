@@ -1452,10 +1452,7 @@ SubmitResult Orchestrator::build_task_slot(
 ) {
     if (completion) request_run_observation(run);
 
-    // --- Step 1: Atomically claim slot + auto-alloc any OUTPUT tensors that
-    // arrived with a null data pointer. Both resources come from the same
-    // merged allocator (Strict-2) so there is no partial-failure rollback
-    // path.
+    // Output views already have caller-owned backing. Only the task slot is reserved.
     AllocResult ar = reserve_outputs_and_slot(args_list, remote_sidecars);
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
@@ -1764,7 +1761,7 @@ void Orchestrator::validate_worker_eligibility(
         if (worker_id < 0) {
             throw std::invalid_argument("Orchestrator: NEXT_LEVEL worker id must be non-negative");
         }
-        if (!unique_targets.insert(worker_id).second) {
+        if (args_count > 1 && !unique_targets.insert(worker_id).second) {
             throw std::invalid_argument("Orchestrator: duplicate NEXT_LEVEL worker id " + std::to_string(worker_id));
         }
     }
@@ -2034,14 +2031,14 @@ void Orchestrator::infer_deps(
     //   INOUT            → lookup + insert (RaW + WaW)
     //   OUTPUT_EXISTING  → insert only (user-provided buffer; any WaW dep on
     //                      the creator must be expressed via INOUT instead)
-    //   OUTPUT           → insert only (pure overwrite; if auto-alloc is
-    //                      needed, the data ptr is assigned in
-    //                      reserve_outputs_and_slot before this step)
+    //   OUTPUT           → insert only (pure overwrite)
     //   NO_DEP           → skip
     for (size_t g = 0; g < args_list.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
         const TaskArgs &a = args_list[g];
         for (int32_t i = 0; i < a.tensor_count(); ++i) {
+            const TensorArgType tag = a.tag(i);
+            if (tag == TensorArgType::NO_DEP) continue;
             const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
@@ -2084,7 +2081,6 @@ void Orchestrator::infer_deps(
                 view = tensor_footprint(r);
                 has_key = true;
             }
-            TensorArgType tag = a.tag(i);
             switch (tag) {
             case TensorArgType::INPUT: {
                 take_producers(key, view);

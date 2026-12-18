@@ -187,6 +187,13 @@ This is the entry point for every task in the DAG. All submit variants share
 the same skeleton; `submit_next_level_group` and `submit_sub` differ only in
 how the slot is set up.
 
+Reusing a Python `TaskArgs` also reuses its set of backing identities.
+Appending a tensor or calling `clear()` invalidates the set. Each run still
+records its own uses and checks device allocation ownership and liveness on
+the selected worker. Tensor placement and transfer requests determine which
+host mapping and device reference checks apply. See the
+[Buffer ABI](buffer-abi.md) for the argument validation rules.
+
 ```cpp
 SubmitResult Orchestrator::submit_next_level(const CallableIdentity &callable,
                                               TaskArgs args,
