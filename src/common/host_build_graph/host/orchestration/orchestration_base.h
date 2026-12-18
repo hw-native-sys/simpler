@@ -333,6 +333,7 @@ static inline void rt_set_task_cluster_lease(int64_t consumer_task_id, int64_t p
 // Register a compiled per-role direct-call chain covering task_ids[0..count-1].
 #define SIMPLER_DIRECT_RUN_ROLE_STATUS_V1 1
 #define SIMPLER_DIRECT_RUN_ROLE_SHAPE_V1 1
+#define SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1 1
 
 static inline void rt_register_direct_run_chain(
     uint32_t entry_func_id, uint16_t role, uint32_t run_flags, const int64_t *task_ids, uint16_t count

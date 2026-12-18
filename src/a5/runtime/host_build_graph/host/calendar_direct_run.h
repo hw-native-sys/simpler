@@ -20,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "calendar_cache.h"
@@ -680,6 +681,31 @@ struct RoleShapeJsonCursor {
         ++p;
         return true;
     }
+    bool consume_null() {
+        skip_ws();
+        if (end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
+            p += 4;
+            return true;
+        }
+        return false;
+    }
+    bool parse_uint_pairs(std::vector<std::pair<uint64_t, uint64_t>> &out) {
+        out.clear();
+        if (!consume('[')) return false;
+        skip_ws();
+        if (p < end && *p == ']') {
+            ++p;
+            return true;
+        }
+        while (true) {
+            std::vector<uint64_t> pair_v;
+            if (!parse_uint_array(pair_v) || pair_v.size() != 2) return false;
+            out.emplace_back(pair_v[0], pair_v[1]);
+            skip_ws();
+            if (consume(',')) continue;
+            return consume(']');
+        }
+    }
     bool parse_uint_array(std::vector<uint64_t> &out) {
         out.clear();
         if (!consume('[')) return false;
@@ -763,11 +789,34 @@ struct ParsedCubePrefetchV1 {
     uint64_t pre_release_edges{0};
     bool has_phase{false};
     bool has_l1{false};
+    bool has_pre_release_edges{false};
+
+    // Anchored cross-phase, multi-range, and final-writer prefetch metadata (RUN_ABI v1).
+    std::vector<std::pair<uint64_t, uint64_t>> l1_ranges;
+    bool has_l1_ranges{false};
+    std::vector<uint64_t> read_only_args;
+    bool has_read_only_args{false};
+    uint64_t mte2_mte1_event{0};
+    bool has_mte2_mte1_event{false};
+    bool has_resolved_anchor{false};
+    uint64_t anchor_phase{0};
+    uint64_t anchor_edge_side{0};
+    uint64_t anchor_after_edges{0};
+    bool has_release{false};
+    std::string release_writer;
+    bool has_prefetch_clusters{false};
+    uint64_t cluster_lo{0};
+    uint64_t cluster_hi{0};
+    bool has_required_writer_count{false};
+    uint64_t required_writer_count{0};
+    std::vector<uint64_t> local_release_events;
 };
 
 // Validates a candidate chain against its RUN_ABI v1 role_shape_v1 JSON contract before START.
 inline bool validate_direct_run_role_shape_v1(
-    const std::string &json, const CalendarDirectChainCandidate &cand, const std::vector<uint16_t> &widths
+    const std::string &json, const CalendarDirectChainCandidate &cand, const std::vector<uint16_t> &widths,
+    const CalendarPhase *phase = nullptr, const RangeCalendarImage *calendar = nullptr,
+    const std::vector<uint32_t> *local_notif_slots = nullptr, uint32_t clusters = 0
 ) {
     if (json.empty()) return true;
     RoleShapeJsonCursor cur{json.data(), json.data() + json.size()};
@@ -862,8 +911,92 @@ inline bool validate_direct_run_role_shape_v1(
                                     pf.l1_lo = rng[0];
                                     pf.l1_hi = rng[1];
                                     pf.has_l1 = true;
+                                } else if (pk == "l1_ranges") {
+                                    if (!cur.parse_uint_pairs(pf.l1_ranges)) return false;
+                                    pf.has_l1_ranges = true;
+                                } else if (pk == "read_only_args") {
+                                    if (!cur.parse_uint_array(pf.read_only_args)) return false;
+                                    pf.has_read_only_args = true;
+                                } else if (pk == "mte2_mte1_event") {
+                                    if (cur.consume_null()) {
+                                        pf.has_mte2_mte1_event = false;
+                                    } else {
+                                        if (!cur.parse_uint(pf.mte2_mte1_event) || pf.mte2_mte1_event >= 8ULL)
+                                            return false;
+                                        pf.has_mte2_mte1_event = true;
+                                    }
                                 } else if (pk == "pre_release_edges") {
                                     if (!cur.parse_uint(pf.pre_release_edges)) return false;
+                                    pf.has_pre_release_edges = true;
+                                } else if (pk == "resolved_anchor") {
+                                    if (!cur.consume('{')) return false;
+                                    bool got_phase = false;
+                                    bool got_side = false;
+                                    bool got_after = false;
+                                    cur.skip_ws();
+                                    if (!cur.consume('}')) {
+                                        while (true) {
+                                            std::string ak;
+                                            if (!cur.parse_string(ak) || !cur.consume(':')) return false;
+                                            if (ak == "phase" || ak == "phase_ordinal") {
+                                                if (!cur.parse_uint(pf.anchor_phase)) return false;
+                                                got_phase = true;
+                                            } else if (ak == "edge_side") {
+                                                cur.skip_ws();
+                                                if (cur.p < cur.end && *cur.p == '"') {
+                                                    std::string side_s;
+                                                    if (!cur.parse_string(side_s)) return false;
+                                                    if (side_s == "pre") pf.anchor_edge_side = 0;
+                                                    else if (side_s == "post") pf.anchor_edge_side = 1;
+                                                    else return false;
+                                                } else {
+                                                    if (!cur.parse_uint(pf.anchor_edge_side) ||
+                                                        pf.anchor_edge_side > 1ULL)
+                                                        return false;
+                                                }
+                                                got_side = true;
+                                            } else if (ak == "after_edges") {
+                                                if (!cur.parse_uint(pf.anchor_after_edges)) return false;
+                                                got_after = true;
+                                            } else {
+                                                if (!cur.skip_value()) return false;
+                                            }
+                                            if (cur.consume(',')) continue;
+                                            if (!cur.consume('}')) return false;
+                                            break;
+                                        }
+                                    }
+                                    if (!got_phase || !got_side || !got_after) return false;
+                                    pf.has_resolved_anchor = true;
+                                } else if (pk == "release") {
+                                    if (!cur.consume('{')) return false;
+                                    pf.has_release = true;
+                                    cur.skip_ws();
+                                    if (!cur.consume('}')) {
+                                        while (true) {
+                                            std::string rk;
+                                            if (!cur.parse_string(rk) || !cur.consume(':')) return false;
+                                            if (rk == "writer") {
+                                                if (!cur.parse_string(pf.release_writer)) return false;
+                                            } else if (rk == "prefetch_clusters") {
+                                                std::vector<uint64_t> cl;
+                                                if (!cur.parse_uint_array(cl) || cl.size() != 2) return false;
+                                                pf.cluster_lo = cl[0];
+                                                pf.cluster_hi = cl[1];
+                                                pf.has_prefetch_clusters = true;
+                                            } else if (rk == "required_writer_count") {
+                                                if (!cur.parse_uint(pf.required_writer_count)) return false;
+                                                pf.has_required_writer_count = true;
+                                            } else if (rk == "local_release_events") {
+                                                if (!cur.parse_uint_array(pf.local_release_events)) return false;
+                                            } else {
+                                                if (!cur.skip_value()) return false;
+                                            }
+                                            if (cur.consume(',')) continue;
+                                            if (!cur.consume('}')) return false;
+                                            break;
+                                        }
+                                    }
                                 } else {
                                     if (!cur.skip_value()) return false;
                                 }
@@ -872,7 +1005,7 @@ inline bool validate_direct_run_role_shape_v1(
                                 break;
                             }
                         }
-                        prefetches.push_back(pf);
+                        prefetches.push_back(std::move(pf));
                         if (cur.consume(',')) continue;
                         if (!cur.consume(']')) return false;
                         break;
@@ -913,23 +1046,231 @@ inline bool validate_direct_run_role_shape_v1(
             }
         }
     }
-    // Validate cube_prefetches: L1 extent [lo, hi) <= 524288 B, 128 B aligned, valid cut edge protecting activation.
+    // Validate cube_prefetches (in-phase and anchored cross-phase / final-writer / multi-range).
     constexpr uint64_t kA5L1Bytes = 524288ULL;
+    const auto is_pre_acquire = [](uint8_t kd) {
+        return kd == CALENDAR_EDGE_FFTS_SAME_TYPE || kd == CALENDAR_EDGE_FFTS_CLUSTER ||
+               kd == CALENDAR_EDGE_INTRA_WAIT || kd == CALENDAR_EDGE_MIX_FULL || kd == CALENDAR_EDGE_SSBUF_SEQ_WAIT ||
+               kd == CALENDAR_EDGE_SRAM_WAIT;
+    };
+    const auto is_post_release = [](uint8_t kd) {
+        return kd == CALENDAR_EDGE_FFTS_SAME_TYPE || kd == CALENDAR_EDGE_FFTS_CLUSTER ||
+               kd == CALENDAR_EDGE_INTRA_SET || kd == CALENDAR_EDGE_MIX_FULL || kd == CALENDAR_EDGE_SSBUF_SEQ_PUB ||
+               kd == CALENDAR_EDGE_SRAM_ADD;
+    };
+    const auto has_any_pre_acquire = [&](const std::vector<CalendarDirectEdge> &edges, size_t start_idx) {
+        for (size_t i = start_idx; i < edges.size(); ++i) {
+            if (is_pre_acquire(edges[i].kind)) return true;
+        }
+        return false;
+    };
+
+    struct ValidatedPrefetchSpan {
+        uint64_t start_pos{0};
+        uint64_t end_pos{0};
+        size_t anchor_phase{0};
+        size_t consume_phase{0};
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        bool anchored{false};
+        bool has_event{false};
+        uint64_t event_id{0};
+    };
+    std::vector<ValidatedPrefetchSpan> spans;
+    spans.reserve(prefetches.size());
+    std::vector<bool> phase_has_prefetch(k, false);
+
     for (const auto &pf : prefetches) {
         if (cand.role != CALENDAR_DIRECT_ROLE_AIC) return false;
-        if (!pf.has_l1 || pf.l1_lo >= pf.l1_hi || pf.l1_hi > kA5L1Bytes || (pf.l1_lo % 128ULL) != 0) return false;
-        const size_t p = pf.has_phase ? static_cast<size_t>(pf.phase_index) : 1U;
-        if (p == 0 || p >= k) return false;
-        const auto &pre = cand.phases[p].pre_edges;
-        if (pf.pre_release_edges > pre.size()) return false;
-        // Cut must leave any remaining activation acquire edges after pre_release_edges,
-        // and any preceding release edge must be a valid synchronization / lease handoff edge.
-        for (size_t i = 0; i < pf.pre_release_edges; ++i) {
-            const uint8_t kd = pre[i].kind;
-            if (kd != CALENDAR_EDGE_FFTS_SAME_TYPE && kd != CALENDAR_EDGE_FFTS_CLUSTER &&
-                kd != CALENDAR_EDGE_INTRA_WAIT && kd != CALENDAR_EDGE_MIX_FULL && kd != CALENDAR_EDGE_SSBUF_SEQ_WAIT &&
-                kd != CALENDAR_EDGE_SRAM_WAIT)
+        const size_t consume_phase = pf.has_phase ? static_cast<size_t>(pf.phase_index) : 1U;
+        if (consume_phase == 0 || consume_phase >= k) return false;
+        if (phase_has_prefetch[consume_phase]) return false;
+        phase_has_prefetch[consume_phase] = true;
+
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        if (pf.has_l1_ranges) {
+            if (pf.l1_ranges.empty()) return false;
+            ranges = pf.l1_ranges;
+            if (pf.has_l1) {
+                uint64_t min_lo = UINT64_MAX;
+                uint64_t max_hi = 0;
+                for (const auto &rg : ranges) {
+                    min_lo = std::min(min_lo, rg.first);
+                    max_hi = std::max(max_hi, rg.second);
+                }
+                if (pf.l1_lo != min_lo || pf.l1_hi != max_hi) return false;
+            }
+        } else {
+            if (!pf.has_l1) return false;
+            ranges.emplace_back(pf.l1_lo, pf.l1_hi);
+        }
+        for (size_t ri = 0; ri < ranges.size(); ++ri) {
+            const uint64_t lo = ranges[ri].first;
+            const uint64_t hi = ranges[ri].second;
+            if (lo >= hi || hi > kA5L1Bytes || (lo % 128ULL) != 0) return false;
+            for (size_t rj = 0; rj < ri; ++rj) {
+                if (lo < ranges[rj].second && ranges[rj].first < hi) return false;
+            }
+        }
+        if (pf.has_read_only_args) {
+            if (pf.read_only_args.empty()) return false;
+            for (uint64_t slot : pf.read_only_args) {
+                if (slot >= 64ULL) return false;
+            }
+        }
+
+        const bool anchored_mode =
+            pf.has_resolved_anchor || pf.has_release || pf.has_l1_ranges || pf.has_mte2_mte1_event;
+        const size_t site = pf.has_resolved_anchor ? static_cast<size_t>(pf.anchor_phase) : consume_phase;
+        const uint64_t side = pf.has_resolved_anchor ? pf.anchor_edge_side : 0ULL;
+        const uint64_t cut = pf.has_resolved_anchor ? pf.anchor_after_edges : pf.pre_release_edges;
+        if (site >= k || side > 1ULL) return false;
+
+        const uint64_t start_pos = static_cast<uint64_t>(site) * 3ULL + (side == 1ULL ? 2ULL : 0ULL);
+        const uint64_t end_pos = static_cast<uint64_t>(consume_phase) * 3ULL + 1ULL;
+        if (start_pos >= end_pos) return false;
+
+        if (pf.has_prefetch_clusters) {
+            if (clusters == 0 || pf.cluster_lo >= pf.cluster_hi || pf.cluster_hi > clusters) return false;
+            const uint32_t worker_cl = calendar_detail::worker_cluster(clusters, cand.worker);
+            if (worker_cl < pf.cluster_lo || worker_cl >= pf.cluster_hi) return false;
+        }
+
+        const bool want_aiv_writer = pf.has_required_writer_count || pf.release_writer.find("AIV") != std::string::npos;
+        const bool want_cube_writer =
+            pf.release_writer.find("Cube") != std::string::npos || pf.release_writer.find("AIC") != std::string::npos;
+
+        const auto &cut_edges = (side == 1ULL) ? cand.phases[site].post_edges : cand.phases[site].pre_edges;
+        if (anchored_mode) {
+            if (cut == 0 || cut > cut_edges.size()) return false;
+        } else {
+            if (cut > cut_edges.size()) return false;
+        }
+
+        if (side == 1ULL) {
+            // Post-edge cut: requires an active Cube anchor, GM store publish and rendezvous before the cut,
+            // and a later activation acquire edge before the consumer phase body.
+            if (want_aiv_writer || site >= consume_phase) return false;
+            bool has_gm_pub = false;
+            for (size_t i = 0; i < cut; ++i) {
+                const uint8_t kd = cut_edges[i].kind;
+                if (!is_post_release(kd) && kd != CALENDAR_EDGE_DDR_STORE_FENCE) return false;
+                if (kd == CALENDAR_EDGE_DDR_STORE_FENCE || kd == CALENDAR_EDGE_SRAM_ADD) has_gm_pub = true;
+            }
+            if (!is_post_release(cut_edges[cut - 1].kind)) return false;
+            if (!has_gm_pub) return false;
+            if (phase == nullptr) return false;
+            const uint32_t anchor_ltid = cand.phases[site].task_id;
+            if (anchor_ltid >= phase->tasks.size()) return false;
+            const auto &anchor_t = phase->tasks[anchor_ltid];
+            if (anchor_t.inline_completed || (anchor_t.active_mask & 1U) == 0) return false;
+            if (!has_any_pre_acquire(cand.phases[consume_phase].pre_edges, 0)) return false;
+        } else {
+            // Pre-edge cut (final-writer AIV release or in-phase release cut):
+            if (want_cube_writer) return false;
+            for (size_t i = 0; i < cut; ++i) {
+                if (!is_pre_acquire(cut_edges[i].kind)) return false;
+            }
+            if (site == consume_phase) {
+                if ((anchored_mode || cut > 0) && !has_any_pre_acquire(cut_edges, static_cast<size_t>(cut)))
+                    return false;
+            } else {
+                if (!has_any_pre_acquire(cand.phases[consume_phase].pre_edges, 0)) return false;
+            }
+            if (want_aiv_writer) {
+                if (phase == nullptr || calendar == nullptr || local_notif_slots == nullptr || clusters == 0 ||
+                    cut == 0)
+                    return false;
+                const uint64_t req_writers = pf.has_required_writer_count ? pf.required_writer_count : 1ULL;
+                if (req_writers == 0) return false;
+                const auto &last_ed = cut_edges[cut - 1];
+                if (last_ed.kind == CALENDAR_EDGE_SRAM_WAIT) {
+                    if (last_ed.addr_or_offset >= local_notif_slots->size()) return false;
+                    const uint32_t notif_idx = (*local_notif_slots)[static_cast<size_t>(last_ed.addr_or_offset)];
+                    bool matched_aiv_writer = false;
+                    for (size_t ltid = 0; ltid < phase->tasks.size() && ltid < phase->task_ids.size(); ++ltid) {
+                        const uint32_t gtid = phase->task_ids[ltid];
+                        if (gtid >= calendar->completion.tasks.size()) continue;
+                        const auto &ct = calendar->completion.tasks[gtid];
+                        if (ct.slot != notif_idx || ct.target != last_ed.target_value) continue;
+                        const auto &pt = phase->tasks[ltid];
+                        if (pt.inline_completed || pt.may_defer || pt.block_num <= 0 || pt.subtask_count <= 0) continue;
+                        const uint32_t aiv_roles = ((pt.active_mask >> 1) & 1U) + ((pt.active_mask >> 2) & 1U);
+                        if (aiv_roles == 0) continue;
+                        const uint64_t aiv_writers =
+                            static_cast<uint64_t>(pt.block_num) * static_cast<uint64_t>(aiv_roles);
+                        const uint64_t total_credits =
+                            static_cast<uint64_t>(pt.block_num) * static_cast<uint64_t>(pt.subtask_count);
+                        if (aiv_writers >= req_writers && total_credits >= aiv_writers) {
+                            matched_aiv_writer = true;
+                            break;
+                        }
+                    }
+                    if (!matched_aiv_writer) return false;
+                } else if (last_ed.kind == CALENDAR_EDGE_MIX_FULL || last_ed.kind == CALENDAR_EDGE_FFTS_CLUSTER ||
+                           last_ed.kind == CALENDAR_EDGE_SSBUF_SEQ_WAIT) {
+                    if (last_ed.kind == CALENDAR_EDGE_FFTS_CLUSTER &&
+                        last_ed.event_id != CALENDAR_DIRECT_EV_VEC_HANDOFF)
+                        return false;
+                    if (last_ed.kind == CALENDAR_EDGE_SSBUF_SEQ_WAIT) {
+                        // Only a global Vector barrier relay (vector_progress[]) proves all AIV writers;
+                        // cluster-local mix.arrive/release waits only synchronize within one cluster.
+                        const uint64_t vp_lo =
+                            PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, vector_progress);
+                        const uint64_t vp_hi = vp_lo + sizeof(PercounterSsbufRegion::vector_progress);
+                        if (last_ed.addr_or_offset < vp_lo || last_ed.addr_or_offset >= vp_hi) return false;
+                    }
+                    if (static_cast<uint64_t>(clusters) * 2ULL < req_writers) return false;
+                    const auto check_fanin_aiv = [&](uint32_t target_ltid) {
+                        if (target_ltid >= phase->fanins.size()) return false;
+                        for (int32_t pred_id : phase->fanins[target_ltid]) {
+                            if (pred_id < 0 || static_cast<size_t>(pred_id) >= phase->tasks.size()) continue;
+                            const auto &pt = phase->tasks[static_cast<size_t>(pred_id)];
+                            if (pt.inline_completed || pt.may_defer || pt.block_num <= 0) continue;
+                            const uint32_t aiv_roles = ((pt.active_mask >> 1) & 1U) + ((pt.active_mask >> 2) & 1U);
+                            if (aiv_roles == 0) continue;
+                            if (static_cast<uint64_t>(pt.block_num) * static_cast<uint64_t>(aiv_roles) >= req_writers)
+                                return true;
+                        }
+                        return false;
+                    };
+                    if (!check_fanin_aiv(cand.phases[site].task_id) &&
+                        !check_fanin_aiv(cand.phases[consume_phase].task_id))
+                        return false;
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        spans.push_back(
+            ValidatedPrefetchSpan{
+                start_pos, end_pos, site, consume_phase, std::move(ranges), anchored_mode, pf.has_mte2_mte1_event,
+                pf.mte2_mte1_event
+            }
+        );
+    }
+
+    // No unverified intervening Cube phase strictly inside (anchor_phase, consume_phase).
+    for (const auto &sp : spans) {
+        for (size_t m = sp.anchor_phase + 1; m < sp.consume_phase; ++m) {
+            if (!phase_has_prefetch[m]) return false;
+        }
+    }
+
+    // Overlapping live prefixes must have pairwise disjoint L1 ranges and distinct MTE2->MTE1 events.
+    for (size_t i = 0; i < spans.size(); ++i) {
+        for (size_t j = i + 1; j < spans.size(); ++j) {
+            if (spans[i].start_pos >= spans[j].end_pos || spans[j].start_pos >= spans[i].end_pos) continue;
+            for (const auto &ra : spans[i].ranges) {
+                for (const auto &rb : spans[j].ranges) {
+                    if (ra.first < rb.second && rb.first < ra.second) return false;
+                }
+            }
+            if (spans[i].has_event && spans[j].has_event) {
+                if (spans[i].event_id == spans[j].event_id) return false;
+            } else if (spans[i].anchored || spans[j].anchored) {
                 return false;
+            }
         }
     }
     return true;
@@ -991,6 +1332,37 @@ inline bool derive_calendar_direct_chains_from_image(
             } else {
                 ++task_role_workers[ltid][cl_lane == 1 ? CALENDAR_DIRECT_ROLE_AIV0 : CALENDAR_DIRECT_ROLE_AIV1];
                 ++task_role_workers[ltid][CALENDAR_DIRECT_ROLE_AIV_PURE];
+            }
+        }
+    }
+
+    // Pre-scan exact (cluster, relay_slot, row_ord) barrier-relay consumers across all lanes so
+    // interior DirectRun barriers only emit SSBUF_SEQ_PUB(cube_exit / vector_progress[slot]) + DSB #0
+    // on rows that an actual barrier-relay follower waits on (eliminating dead DSB #0s when no relay exists).
+    std::unordered_set<uint64_t> relay_cube_exit_needed;
+    std::unordered_set<uint64_t> relay_vec_needed;
+    if (calendar.uses_cluster_input_share) {
+        for (uint32_t w = 0; w < workers; ++w) {
+            const auto &ln = lanes[w];
+            if (ln.row_count == 0) continue;
+            if (ln.rows_offset + uint64_t{ln.row_count} * sizeof(CalendarExecutionRow) > calendar.bytes.size())
+                return false;
+            const auto *lrows = reinterpret_cast<const CalendarExecutionRow *>(calendar.bytes.data() + ln.rows_offset);
+            const bool is_cube_w = (w < clusters);
+            const uint32_t cl = calendar_detail::worker_cluster(clusters, w);
+            for (uint32_t i = 0; i < ln.row_count; ++i) {
+                const auto &er = lrows[i];
+                if ((er.flags & CALENDAR_EXEC_INPUT_FOLLOWER) == 0) continue;
+                const uint32_t raw_mix =
+                    (er.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0 ? 0U : (er.mix_delta & ~CALENDAR_ROW_ACTIONS);
+                const uint32_t rslot = raw_mix >> CALENDAR_RELAY_SLOT_SHIFT;
+                const uint32_t rpos = raw_mix & ((1U << CALENDAR_RELAY_SLOT_SHIFT) - 1U);
+                if (rpos == 0 || rslot > CALENDAR_RELAY_EXIT_SLOT) continue;
+                if (is_cube_w) {
+                    relay_vec_needed.insert((uint64_t{cl} << 34) | (uint64_t{rslot} << 32) | uint64_t{rpos});
+                } else if (rslot == CALENDAR_RELAY_EXIT_SLOT) {
+                    relay_cube_exit_needed.insert((uint64_t{cl} << 32) | uint64_t{rpos});
+                }
             }
         }
     }
@@ -1107,6 +1479,7 @@ inline bool derive_calendar_direct_chains_from_image(
                     const auto &er = lane_rows[r + p];
 
                     const uint32_t cl_lane = calendar_detail::worker_lane(clusters, w);
+                    const uint32_t cl_idx = calendar_detail::worker_cluster(clusters, w);
                     const uint32_t clean_mix_delta =
                         (er.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0 ? 0U : (er.mix_delta & ~CALENDAR_ROW_ACTIONS);
                     const bool has_collect_action =
@@ -1143,7 +1516,11 @@ inline bool derive_calendar_direct_chains_from_image(
                                      CALENDAR_DIRECT_EV_VEC_BARRIER, 0, 0}
                                 );
                                 cand.event_bank_mask |= (1U << CALENDAR_DIRECT_EV_VEC_BARRIER);
-                                if (calendar.uses_cluster_input_share && cl_lane == 1) {
+                                if (cl_lane == 1 &&
+                                    relay_vec_needed.count(
+                                        (uint64_t{cl_idx} << 34) | (uint64_t{CALENDAR_RELAY_PREFIX_SLOT} << 32) |
+                                        uint64_t{r + p + 1U}
+                                    )) {
                                     const uint64_t off = PERCOUNTER_SSBUF_REGION_OFFSET +
                                                          offsetof(PercounterSsbufRegion, vector_progress) +
                                                          CALENDAR_RELAY_PREFIX_SLOT * sizeof(uint32_t);
@@ -1176,7 +1553,10 @@ inline bool derive_calendar_direct_chains_from_image(
                                  0}
                             );
                             cand.event_bank_mask |= (1U << CALENDAR_DIRECT_EV_VEC_BARRIER);
-                            if (calendar.uses_cluster_input_share && cl_lane == 1) {
+                            if (cl_lane == 1 && relay_vec_needed.count(
+                                                    (uint64_t{cl_idx} << 34) |
+                                                    (uint64_t{CALENDAR_RELAY_ENTRY_SLOT} << 32) | uint64_t{r + p + 1U}
+                                                )) {
                                 const uint64_t off = PERCOUNTER_SSBUF_REGION_OFFSET +
                                                      offsetof(PercounterSsbufRegion, vector_progress) +
                                                      CALENDAR_RELAY_ENTRY_SLOT * sizeof(uint32_t);
@@ -1467,7 +1847,7 @@ inline bool derive_calendar_direct_chains_from_image(
                                  0, 0}
                             );
                             cand.event_bank_mask |= (1U << CALENDAR_DIRECT_EV_CUBE_BARRIER);
-                            if (calendar.uses_cluster_input_share) {
+                            if (relay_cube_exit_needed.count((uint64_t{cl_idx} << 32) | uint64_t{r + p + 1U})) {
                                 const uint64_t off =
                                     PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, cube_exit);
                                 ps.post_edges.push_back(
@@ -1482,7 +1862,10 @@ inline bool derive_calendar_direct_chains_from_image(
                                  0, 0}
                             );
                             cand.event_bank_mask |= (1U << CALENDAR_DIRECT_EV_VEC_BARRIER);
-                            if (calendar.uses_cluster_input_share && cl_lane == 1) {
+                            if (cl_lane == 1 && relay_vec_needed.count(
+                                                    (uint64_t{cl_idx} << 34) |
+                                                    (uint64_t{CALENDAR_RELAY_EXIT_SLOT} << 32) | uint64_t{r + p + 1U}
+                                                )) {
                                 const uint64_t off = PERCOUNTER_SSBUF_REGION_OFFSET +
                                                      offsetof(PercounterSsbufRegion, vector_progress) +
                                                      CALENDAR_RELAY_EXIT_SLOT * sizeof(uint32_t);
@@ -1534,7 +1917,10 @@ inline bool derive_calendar_direct_chains_from_image(
                         cand_widths[p] =
                             static_cast<uint16_t>(percounter_order_block_num(plan.rows[w_beg + r + p].entry));
                     }
-                    if (!direct_run_detail::validate_direct_run_role_shape_v1(reg.role_shape_json, cand, cand_widths)) {
+                    if (!direct_run_detail::validate_direct_run_role_shape_v1(
+                            reg.role_shape_json, cand, cand_widths, &phase, &calendar, &draft.local_notif_slots,
+                            clusters
+                        )) {
                         reject_reg(ri, 15);
                         cand_ok = false;
                     }

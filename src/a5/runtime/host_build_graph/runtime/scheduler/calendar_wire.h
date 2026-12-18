@@ -482,6 +482,9 @@ enum CalendarDirectRole : uint16_t {
 #ifndef SIMPLER_DIRECT_RUN_ROLE_SHAPE_V1
 #define SIMPLER_DIRECT_RUN_ROLE_SHAPE_V1 1
 #endif
+#ifndef SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1
+#define SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1 1
+#endif
 
 enum CalendarDirectRunFlags : uint32_t {
     CALENDAR_DIRECT_RUN_RELOC_SAFE = 1U << 0,

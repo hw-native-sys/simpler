@@ -3047,3 +3047,356 @@ TEST(CalendarDirectRun, RoleStatusValidationRoleShapeAndMixLocalJoin) {
         ));
     }
 }
+
+TEST(CalendarDirectRun, AnchoredCrossPhaseCubePrefetchValidator) {
+#if !defined(SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1)
+    FAIL() << "SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1 capability macro must be defined";
+#endif
+    constexpr uint32_t kClusters = 32;
+
+    // Build a 32-cluster CalendarPhase + RangeCalendarImage covering:
+    //   task 0: producer Cube (32 AIC, active_mask=1)
+    //   task 1: first consumer Cube (14 AIC, active_mask=1)
+    //   task 2: second consumer Cube (14 AIC, active_mask=1)
+    //   task 3: final AIV writer (32 blocks x 2 AIV roles = 64 AIV writers, active_mask=6)
+    //   task 4: Cube-only writer (64 blocks x 1 AIC = 64 AIC, 0 AIV writers, active_mask=1)
+    //   task 5: under-width AIV writer (16 blocks x 2 AIV = 32 AIV writers < 64, active_mask=6)
+    //   task 6: downstream consumer Cube (20 AIC, active_mask=1)
+    CalendarPhase phase{};
+    phase.task_ids = {0, 1, 2, 3, 4, 5, 6};
+    phase.tasks.resize(7);
+    phase.fanins.resize(7);
+    auto set_t = [&](size_t idx, uint8_t core_type, uint32_t mask, int32_t blk, int32_t sub) {
+        auto &t = phase.tasks[idx];
+        t.core_type_index = core_type;
+        t.active_mask = mask;
+        t.block_num = blk;
+        t.subtask_count = sub;
+        t.is_mix = ((mask & 1U) != 0 && (mask & 6U) != 0);
+    };
+    set_t(0, 0, 1U, 32, 1);
+    set_t(1, 0, 1U, 14, 1);
+    set_t(2, 0, 1U, 14, 1);
+    set_t(3, 1, 6U, 32, 2);
+    set_t(4, 0, 1U, 64, 1);
+    set_t(5, 1, 6U, 16, 2);
+    set_t(6, 0, 1U, 20, 1);
+
+    RangeCalendarImage cal{};
+    cal.completion.tasks.resize(7);
+    cal.completion.tasks[3] = {0U, 64U, 0U};  // notif slot 0, target 64 -> 64-AIV writer
+    cal.completion.tasks[4] = {1U, 64U, 0U};  // notif slot 1, target 64 -> Cube-only writer
+    cal.completion.tasks[5] = {2U, 32U, 0U};  // notif slot 2, target 32 -> 32-AIV under-width writer
+    cal.completion.slot_count = 3;
+    const std::vector<uint32_t> notif_slots = {0U, 1U, 2U};
+
+    // 1) Positive: dual consumer anchored post-cut on Cluster 4 (in [4,18))
+    CalendarDirectChainCandidate post_cand{};
+    post_cand.worker = 4;  // AIC cluster 4
+    post_cand.role = CALENDAR_DIRECT_ROLE_AIC;
+    post_cand.phases.resize(3);
+    post_cand.phases[0].task_id = 0;
+    post_cand.phases[0].post_edges = {
+        {CALENDAR_EDGE_DDR_STORE_FENCE, CALENDAR_EDGE_DIR_POST, 0, 0, 0},
+        {CALENDAR_EDGE_FFTS_SAME_TYPE, CALENDAR_EDGE_DIR_POST, CALENDAR_DIRECT_EV_CUBE_BARRIER, 0, 0},
+        {CALENDAR_EDGE_FFTS_CLUSTER, CALENDAR_EDGE_DIR_POST, CALENDAR_DIRECT_EV_CUBE_HANDOFF, 0, 0},
+    };
+    post_cand.phases[1].task_id = 1;
+    post_cand.phases[1].pre_edges = {{CALENDAR_EDGE_SRAM_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 1, 0}};
+    post_cand.phases[2].task_id = 2;
+    post_cand.phases[2].pre_edges = {{CALENDAR_EDGE_SRAM_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 1, 0}};
+    const std::vector<uint16_t> post_widths = {32, 14, 14};
+
+    const std::string post_ok =
+        "{\"role\":0,\"phase_widths\":[32,14,14],\"edge_shape\":[[[],[10,1,2]],[[9],[]],[[9],[]]],"
+        "\"cube_prefetches\":["
+        "{\"phase\":1,\"l1\":[0,163840],\"l1_ranges\":[[0,163840]],\"read_only_args\":[0],\"mte2_mte1_event\":6,"
+        "\"pre_release_edges\":3,\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18],\"local_release_events\":[10,26]}},"
+        "{\"phase\":2,\"l1\":[163840,332800],\"l1_ranges\":[[163840,327680],[327680,332800]],\"read_only_args\":[0,1,"
+        "2,3],"
+        "\"mte2_mte1_event\":7,\"pre_release_edges\":3,\"resolved_anchor\":{\"phase\":0,\"edge_side\":\"post\",\"after_"
+        "edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18],\"local_release_events\":[10,26]}}"
+        "]}";
+    EXPECT_TRUE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_ok, post_cand, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1a: Out-of-range cluster (worker=20 outside [4,18)) must fail closed.
+    auto post_bad_cl = post_cand;
+    post_bad_cl.worker = 20;
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_ok, post_bad_cl, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1b: Overlapping L1 ranges across concurrent live prefetches must fail closed.
+    const std::string post_overlap_l1 =
+        "{\"role\":0,\"phase_widths\":[32,14,14],\"cube_prefetches\":["
+        "{\"phase\":1,\"l1\":[0,200000],\"l1_ranges\":[[0,200000]],\"mte2_mte1_event\":6,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}},"
+        "{\"phase\":2,\"l1\":[163840,332800],\"l1_ranges\":[[163840,332800]],\"mte2_mte1_event\":7,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}}"
+        "]}";
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_overlap_l1, post_cand, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1c: Duplicate MTE2->MTE1 event (both event 6) must fail closed.
+    const std::string post_dup_ev =
+        "{\"role\":0,\"phase_widths\":[32,14,14],\"cube_prefetches\":["
+        "{\"phase\":1,\"l1\":[0,163840],\"l1_ranges\":[[0,163840]],\"mte2_mte1_event\":6,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}},"
+        "{\"phase\":2,\"l1\":[163840,332800],\"l1_ranges\":[[163840,332800]],\"mte2_mte1_event\":6,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}}"
+        "]}";
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_dup_ev, post_cand, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1d: Unverified intervening Cube phase (phase 1 missing from cube_prefetches) must fail closed.
+    const std::string post_intervening =
+        "{\"role\":0,\"phase_widths\":[32,14,14],\"cube_prefetches\":["
+        "{\"phase\":2,\"l1\":[163840,332800],\"l1_ranges\":[[163840,332800]],\"mte2_mte1_event\":7,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":3},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}}"
+        "]}";
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_intervening, post_cand, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1e: Post-cut without GM publication (DDR_STORE_FENCE / SRAM_ADD missing) must fail closed.
+    auto post_no_pub = post_cand;
+    post_no_pub.phases[0].post_edges = {
+        {CALENDAR_EDGE_FFTS_SAME_TYPE, CALENDAR_EDGE_DIR_POST, CALENDAR_DIRECT_EV_CUBE_BARRIER, 0, 0},
+        {CALENDAR_EDGE_FFTS_CLUSTER, CALENDAR_EDGE_DIR_POST, CALENDAR_DIRECT_EV_CUBE_HANDOFF, 0, 0},
+    };
+    const std::string post_no_pub_json =
+        "{\"role\":0,\"phase_widths\":[32,14,14],\"cube_prefetches\":["
+        "{\"phase\":1,\"l1\":[0,163840],\"l1_ranges\":[[0,163840]],\"mte2_mte1_event\":6,"
+        "\"resolved_anchor\":{\"phase\":0,\"edge_side\":1,\"after_edges\":2},"
+        "\"release\":{\"writer\":\"Cube\",\"prefetch_clusters\":[4,18]}}"
+        "]}";
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_no_pub_json, post_no_pub, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 1f: Missing activation acquire edge on consumer phase must fail closed.
+    auto post_no_act = post_cand;
+    post_no_act.phases[1].pre_edges.clear();
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            post_ok, post_no_act, post_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // 2) Positive: 3-range pre-cut prefetch on Cluster 0 (in [0,20)) with 64-AIV final writer (slot 0)
+    CalendarDirectChainCandidate pre_cand{};
+    pre_cand.worker = 0;  // AIC cluster 0
+    pre_cand.role = CALENDAR_DIRECT_ROLE_AIC;
+    pre_cand.phases.resize(2);
+    pre_cand.phases[0].task_id = 0;
+    pre_cand.phases[1].task_id = 6;
+    pre_cand.phases[1].pre_edges = {
+        {CALENDAR_EDGE_SRAM_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 64, 0},  // local slot 0 -> notif 0 -> task 3 (64 AIV)
+        {CALENDAR_EDGE_SRAM_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 20, 0},  // later activation wait after cut
+    };
+    const std::vector<uint16_t> pre_widths = {32, 20};
+    const std::string pre_ok =
+        "{\"role\":0,\"phase_widths\":[32,20],\"cube_prefetches\":[{"
+        "\"phase\":1,\"l1\":[33792,432640],"
+        "\"l1_ranges\":[[33792,168960],[207872,343040],[365056,432640]],"
+        "\"read_only_args\":[0,1],\"mte2_mte1_event\":6,\"pre_release_edges\":1,"
+        "\"resolved_anchor\":{\"phase\":1,\"edge_side\":0,\"after_edges\":1},"
+        "\"release\":{\"writer\":\"final AIV\",\"prefetch_clusters\":[0,20],\"required_writer_count\":64}"
+        "}]}";
+    EXPECT_TRUE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_cand, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 2a: Cube-only writer (task 4, active_mask=1, slot 1) masquerading as 64-AIV writer must fail closed.
+    auto pre_cube_fake = pre_cand;
+    pre_cube_fake.phases[1].pre_edges[0].addr_or_offset = 1;
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_cube_fake, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 2b: Under-width 32-AIV writer (task 5, slot 2, target 32 < 64) must fail closed.
+    auto pre_under_aiv = pre_cand;
+    pre_under_aiv.phases[1].pre_edges[0].target_value = 32;
+    pre_under_aiv.phases[1].pre_edges[0].addr_or_offset = 2;
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_under_aiv, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 2c: Cut consumes all pre_edges (no remaining activation wait after cut) must fail closed.
+    auto pre_no_post_act = pre_cand;
+    pre_no_post_act.phases[1].pre_edges.pop_back();
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_no_post_act, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 2d: Out-of-bounds L1 (>524288) in l1_ranges must fail closed.
+    const std::string pre_oob_l1 =
+        "{\"role\":0,\"phase_widths\":[32,20],\"cube_prefetches\":[{"
+        "\"phase\":1,\"l1\":[33792,530000],"
+        "\"l1_ranges\":[[33792,168960],[365056,530000]],"
+        "\"mte2_mte1_event\":6,\"resolved_anchor\":{\"phase\":1,\"edge_side\":0,\"after_edges\":1},"
+        "\"release\":{\"writer\":\"final AIV\",\"prefetch_clusters\":[0,20],\"required_writer_count\":64}"
+        "}]}";
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_oob_l1, pre_cand, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+
+    // Negative 2e / Positive 2f: SSBUF_SEQ_WAIT for global AIV release must reference vector_progress[],
+    // not cluster-local mix.arrive[].
+    phase.fanins[6] = {3};
+    auto pre_ssbuf_local = pre_cand;
+    pre_ssbuf_local.phases[1].pre_edges[0] = {
+        CALENDAR_EDGE_SSBUF_SEQ_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 1U,
+        PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, mix) + offsetof(PercounterMixSignal, arrive) +
+            sizeof(uint32_t)
+    };
+    EXPECT_FALSE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_ssbuf_local, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+    auto pre_ssbuf_relay = pre_cand;
+    pre_ssbuf_relay.phases[1].pre_edges[0] = {
+        CALENDAR_EDGE_SSBUF_SEQ_WAIT, CALENDAR_EDGE_DIR_PRE, 0, 1U,
+        PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, vector_progress)
+    };
+    EXPECT_TRUE(
+        direct_run_detail::validate_direct_run_role_shape_v1(
+            pre_ok, pre_ssbuf_relay, pre_widths, &phase, &cal, &notif_slots, kClusters
+        )
+    );
+}
+
+TEST(CalendarDirectRun, PrunesDeadBarrierRelaySsbufPubEdges) {
+    constexpr uint32_t kClusters = 4;
+    // Two full-width Cube tasks (0 -> 1) without LOCAL_DEP emit a Cube completion barrier.
+    // Even if uses_cluster_input_share is enabled, when no lane waits on cube_exit relay,
+    // DirectRun derivation must prune dead SSBUF_SEQ_PUB(cube_exit) edges.
+    std::vector<std::vector<int32_t>> deps = {{}, {0}};
+    std::vector<TaskInput> tasks;
+    for (int32_t idx = 0; idx < 2; ++idx) {
+        TaskInput t{};
+        t.core_type_index = 0;
+        t.active_mask = 1;
+        t.block_num = kClusters;
+        t.subtask_count = 1;
+        t.fixed_cluster = true;
+        t.cluster_base = 0;
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        tasks.push_back(t);
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, plan.get()));
+    RangeCalendarImage cal;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, 2, kClusters, &cal));
+    cal.uses_cluster_input_share = true;
+
+    std::vector<CalendarDirectRegistrationInput> regs = {
+        {900, CALENDAR_DIRECT_ROLE_AIC, 0, {0, 1}},
+    };
+    CalendarDirectDerivedSet derived;
+    ASSERT_TRUE(derive_calendar_direct_chains_from_image(cal, phases[0], *plan, kClusters, regs, derived));
+    ASSERT_EQ(derived.candidates.size(), kClusters);
+    bool saw_cube_barrier = false;
+    bool saw_ssbuf_pub = false;
+    for (const auto &c : derived.candidates) {
+        for (const auto &ps : c.phases) {
+            for (const auto &ed : ps.post_edges) {
+                if (ed.kind == CALENDAR_EDGE_FFTS_SAME_TYPE && ed.event_id == CALENDAR_DIRECT_EV_CUBE_BARRIER)
+                    saw_cube_barrier = true;
+                if (ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB) saw_ssbuf_pub = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_cube_barrier);
+    EXPECT_FALSE(saw_ssbuf_pub);
+
+    // Converse: when an AIV lane waits on cube_exit relay for row ordinal 1, SSBUF_SEQ_PUB(cube_exit) is retained.
+    {
+        std::vector<std::vector<int32_t>> relay_deps = {{}, {0}, {0}};
+        std::vector<TaskInput> relay_tasks(3);
+        for (int32_t idx = 0; idx < 3; ++idx) {
+            auto &t = relay_tasks[idx];
+            t.core_type_index = (idx == 2) ? 1 : 0;
+            t.active_mask = (idx == 2) ? 2 : 1;
+            t.block_num = (idx == 2) ? static_cast<int32_t>(2 * kClusters) : static_cast<int32_t>(kClusters);
+            t.subtask_count = 1;
+            t.fixed_cluster = true;
+            t.cluster_base = 0;
+            t.barrier_resources_available = true;
+            t.fanin_count = static_cast<int32_t>(relay_deps[idx].size());
+            t.fanin_ids = relay_deps[idx].empty() ? nullptr : relay_deps[idx].data();
+        }
+        std::vector<CalendarPhase> rphases;
+        ASSERT_TRUE(plan_calendar_phases(relay_tasks, {}, &rphases));
+        auto rplan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(relay_tasks, kClusters, {}, rplan.get()));
+        RangeCalendarImage rcal;
+        ASSERT_TRUE(build_range_calendar({{&rphases[0], rplan, false}}, {}, 3, kClusters, &rcal));
+        rcal.uses_cluster_input_share = true;
+        // Inject a live cube_exit relay follower on AIV worker kClusters (cluster 0) waiting on row ordinal 1.
+        const auto rhdr = rcal.load<CalendarRangeHeader>(0);
+        const auto *rlanes = reinterpret_cast<const CalendarLane *>(rcal.bytes.data() + rhdr.lanes_offset);
+        ASSERT_GE(rlanes[kClusters].row_count, 1U);
+        auto *aiv_row0 = reinterpret_cast<CalendarExecutionRow *>(rcal.bytes.data() + rlanes[kClusters].rows_offset);
+        aiv_row0->flags =
+            static_cast<uint16_t>((aiv_row0->flags & ~CALENDAR_EXEC_ZERO_MIX_DELTA) | CALENDAR_EXEC_INPUT_FOLLOWER);
+        aiv_row0->mix_delta = CALENDAR_CUBE_EXIT_TOKEN | 1U;
+
+        CalendarDirectDerivedSet rderived;
+        ASSERT_TRUE(derive_calendar_direct_chains_from_image(rcal, rphases[0], *rplan, kClusters, regs, rderived));
+        bool cl0_pub = false;
+        bool cl1_pub = false;
+        for (const auto &c : rderived.candidates) {
+            for (const auto &ps : c.phases) {
+                for (const auto &ed : ps.post_edges) {
+                    if (ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB &&
+                        ed.addr_or_offset ==
+                            PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, cube_exit)) {
+                        if (c.worker == 0) cl0_pub = true;
+                        if (c.worker == 1) cl1_pub = true;
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(cl0_pub);
+        EXPECT_FALSE(cl1_pub);
+    }
+}
