@@ -1435,7 +1435,8 @@ SubmitResult Orchestrator::submit_impl(
     validate_worker_eligibility(worker_type, args_list.size(), target_worker_ids, eligible_worker_ids);
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(run->id, args_list);
-    validate_submit_args(args_list);
+    validate_submit_access(args_list);
+    if constexpr (TaskArgs::kFullValidation) validate_write_overlaps(args_list);
 
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
@@ -1466,10 +1467,7 @@ SubmitResult Orchestrator::build_task_slot(
 ) {
     if (completion) request_run_observation(run);
 
-    // --- Step 1: Atomically claim slot + auto-alloc any OUTPUT tensors that
-    // arrived with a null data pointer. Both resources come from the same
-    // merged allocator (Strict-2) so there is no partial-failure rollback
-    // path.
+    // Output views already have caller-owned backing. Only the task slot is reserved.
     AllocResult ar = reserve_outputs_and_slot(args_list, remote_sidecars);
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
@@ -1778,7 +1776,7 @@ void Orchestrator::validate_worker_eligibility(
         if (worker_id < 0) {
             throw std::invalid_argument("Orchestrator: NEXT_LEVEL worker id must be non-negative");
         }
-        if (!unique_targets.insert(worker_id).second) {
+        if (args_count > 1 && !unique_targets.insert(worker_id).second) {
             throw std::invalid_argument("Orchestrator: duplicate NEXT_LEVEL worker id " + std::to_string(worker_id));
         }
     }
@@ -1883,6 +1881,9 @@ void Orchestrator::validate_remote_sidecars(
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             const Tensor &ref = args.tensor(i);
             const RemoteTensorSidecar &tensor_sidecar = sidecar.tensors[static_cast<size_t>(i)];
+            if (tensor_sidecar.present && args.storage_reference(static_cast<size_t>(i))) {
+                throw std::invalid_argument("operand has both local and remote storage origins");
+            }
             // A remote arg carries no local backing: its Tensor is a placeholder (nbytes 0 or a
             // REMOTE_SIDECAR backend) and the real descriptor lives in the sidecar.
             bool has_local_backing =
@@ -2051,14 +2052,14 @@ void Orchestrator::infer_deps(
     //   INOUT            → lookup + insert (RaW + WaW)
     //   OUTPUT_EXISTING  → insert only (user-provided buffer; any WaW dep on
     //                      the creator must be expressed via INOUT instead)
-    //   OUTPUT           → insert only (pure overwrite; if auto-alloc is
-    //                      needed, the data ptr is assigned in
-    //                      reserve_outputs_and_slot before this step)
+    //   OUTPUT           → insert only (pure overwrite)
     //   NO_DEP           → skip
     for (size_t g = 0; g < args_list.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
         const TaskArgs &a = args_list[g];
         for (int32_t i = 0; i < a.tensor_count(); ++i) {
+            const TensorArgType tag = a.tag(i);
+            if (tag == TensorArgType::NO_DEP) continue;
             const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
@@ -2077,12 +2078,10 @@ void Orchestrator::infer_deps(
                 view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
                 view.backing_nbytes = storage->nbytes;
                 has_key = true;
-            }
-            if (!remote_sidecars.empty()) {
+            } else if (!remote_sidecars.empty()) {
                 const auto &sidecar = remote_sidecars[g];
                 if (static_cast<size_t>(i) < sidecar.tensors.size() &&
                     sidecar.tensors[static_cast<size_t>(i)].present) {
-                    if (has_key) throw std::invalid_argument("operand has both local and remote storage origins");
                     const RemoteTensorDesc &desc = sidecar.tensors[static_cast<size_t>(i)].desc;
                     TensorAddressKind kind = desc.address_space == RemoteAddressSpace::HOST_INLINE ?
                                                  TensorAddressKind::HOST_INLINE :
@@ -2113,7 +2112,6 @@ void Orchestrator::infer_deps(
                 view = tensor_footprint(r);
                 has_key = true;
             }
-            TensorArgType tag = a.tag(i);
             switch (tag) {
             case TensorArgType::INPUT: {
                 take_producers(key, view);

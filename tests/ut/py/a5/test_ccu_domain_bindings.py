@@ -18,7 +18,8 @@ from typing import cast
 import pytest
 import simpler.worker as worker_module
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
-from simpler.task_interface import CommDomainHandle, TaskArgs
+from simpler.orchestrator import Orchestrator
+from simpler.task_interface import CallConfig, ChipCallable, CommDomainHandle, TaskArgs
 from simpler.worker import CallableHandle, Worker, _RunResources
 
 
@@ -66,7 +67,7 @@ def test_multidomain_bindings_ignore_repeated_scalar_contexts_and_preserve_argum
     args = TaskArgs()
     args.add_scalar(99)
     args.add_scalar(99)
-    actual = Worker._prepare_ccu_submission(cast(Worker, owner), object(), [2], [args], ccu_bindings=bindings)[0]
+    actual = Worker._prepare_ccu_submission(cast(Worker, owner), [2], [args], ccu_bindings=bindings)[0]
     assert actual.ccu_bindings() == [(7, 12, 0), (8, 22, 0)]
     assert actual.scalar_count() == 2
     assert actual.scalar(0) == actual.scalar(1) == 99
@@ -78,7 +79,7 @@ def test_rank_plan_can_use_a_subset_without_launching_other_members():
     owner = worker()
     binding = registration(owner, domain())
     actual = Worker._prepare_ccu_submission(
-        cast(Worker, owner), object(), [2, 0], [TaskArgs(), TaskArgs()], ccu_bindings={2: (binding, binding), 0: ()}
+        cast(Worker, owner), [2, 0], [TaskArgs(), TaskArgs()], ccu_bindings={2: (binding, binding), 0: ()}
     )
     assert actual[0].ccu_bindings() == [(7, 12, 0)]
     assert actual[1].ccu_bindings() == []
@@ -101,14 +102,26 @@ def test_invalid_binding_is_rejected_before_encoding(failure):
     else:
         chip = 0
     with pytest.raises((ValueError, RuntimeError)):
-        Worker._prepare_ccu_submission(cast(Worker, owner), object(), [chip], [TaskArgs()], ccu_bindings=(binding,))
+        Worker._prepare_ccu_submission(cast(Worker, owner), [chip], [TaskArgs()], ccu_bindings=(binding,))
     assert owner._building_run_resources.ccu_domains == {}
 
 
-def test_missing_explicit_binding_is_not_guessed_from_scalars():
-    owner = worker()
+@pytest.mark.parametrize("group", [False, True])
+def test_missing_explicit_binding_is_not_guessed_from_scalars(group):
+    owner = Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0], num_sub_workers=0)
+    handle = owner.register(
+        ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[], ccu_modules=[b"module"])
+    )
+    orch = Orchestrator(None, owner)
+    args = TaskArgs()
+    args.add_scalar(7)
+    cfg = CallConfig()
+    cfg.outer_calendar_hash = 0
     with pytest.raises(ValueError, match="explicit ccu_bindings"):
-        Worker._prepare_ccu_submission(cast(Worker, owner), object(), [2], [TaskArgs()])
+        if group:
+            orch.submit_next_level_group(handle, [args], cfg, workers=[0])
+        else:
+            orch.submit_next_level(handle, args, cfg, worker=0)
 
 
 def test_registration_cache_is_owned_by_domain_worker_and_definition():
