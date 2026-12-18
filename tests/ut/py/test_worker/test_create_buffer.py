@@ -25,6 +25,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import (
     AddressSpace,
     BackendKind,
@@ -32,7 +33,6 @@ from simpler.buffer import (
     LocalEndpointBufferIdentityAllocator,
     mint_owner_instance_id,
 )
-from simpler.mpi_direct_topology import MpiDirectTopology, build_l4_mpi_topology
 from simpler.task_interface import WorkerType
 from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedExclusiveLock
 
@@ -96,7 +96,10 @@ def test_any_forked_child_admits_a_buffer(kwargs):
 @pytest.mark.parametrize("sub", [0, 1])
 def test_l4_mpi_tree_creates_and_releases_host_buffer(monkeypatch, capsys, sub):
     w = _bare_worker(4, sub=sub)
-    topology = MpiDirectTopology.from_dict(build_l4_mpi_topology({"children": [{"device_ids": [0]}]}))
+    child = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    with Worker(WorkerSpec(4, children=[child]), transport="mpi") as root:
+        assert root._owned_mpi_launch is not None
+        topology = root._owned_mpi_launch.topology
     w._mpi_direct_worker_ids = [0]
     monkeypatch.setattr(w, "_mpi_direct_session", SimpleNamespace(topology=topology, parent_rank=0), raising=False)
     monkeypatch.setattr(w, "_operation_lease", lambda *_args, **_kwargs: nullcontext())
@@ -234,7 +237,7 @@ def _patch_level2_init(monkeypatch, worker: Worker) -> None:
 
 
 def test_pre_init_burn_retains_constructor_allocator(monkeypatch):
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
     nonce = bytes(worker._owner_instance_id)
     allocator = worker._buffer_identity_allocator
     first = worker._burn_buffer_identity()
@@ -253,7 +256,7 @@ def test_pre_init_burn_retains_constructor_allocator(monkeypatch):
 
 
 def test_root_init_without_pre_init_burn_keeps_the_constructor_allocator(monkeypatch):
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
     constructor = bytes(worker._owner_instance_id)
     allocator = worker._buffer_identity_allocator
     _patch_level2_init(monkeypatch, worker)
@@ -270,7 +273,7 @@ def test_root_init_without_pre_init_burn_keeps_the_constructor_allocator(monkeyp
 
 
 def test_init_and_pre_init_burn_do_not_mix_nonces(monkeypatch):
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
     constructor = bytes(worker._owner_instance_id)
     _patch_level2_init(monkeypatch, worker)
     barrier = threading.Barrier(2)
@@ -309,17 +312,15 @@ def test_init_and_pre_init_burn_do_not_mix_nonces(monkeypatch):
             worker.close()
 
 
-def test_add_worker_child_keeps_constructor_identity_across_init():
-    parent = Worker(level=4)
-    child = Worker(level=3)
+def test_declared_child_keeps_constructor_identity_across_init():
+    parent = Worker(WorkerSpec(4, children=[WorkerSpec(3)]))
+    child = parent._next_level_workers[0]
     try:
         child_nonce = bytes(child._owner_instance_id)
         allocator = child._buffer_identity_allocator
         first = child._burn_buffer_identity()
         assert bytes(first.owner_instance_id) == child_nonce
         assert int(first.buffer_id) == 1
-        parent.add_worker(child)
-        assert parent._next_level_workers == [child]
         assert bytes(parent._owner_instance_id) != child_nonce
         child._init_hierarchical = lambda: None  # type: ignore[method-assign]
         child._start_hierarchical = lambda: None  # type: ignore[method-assign]
@@ -353,7 +354,7 @@ class _CountingMalloc:
 
 
 def _ready_l3() -> Worker:
-    worker = Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    worker = Worker(WorkerSpec(3), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [object()]
     return worker

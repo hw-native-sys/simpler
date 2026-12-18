@@ -30,7 +30,8 @@ pto-runtime/
 │   │   ├── task_interface.cpp
 │   │   └── worker_bind.h
 │   └── simpler/                       # Stable user-facing API (packaged in wheel)
-│       ├── worker.py                  # Unified Worker (L2 single-chip, L3 distributed)
+│       ├── worker.py                  # Worker lifecycle, dispatch and resource management
+│       ├── worker_spec.py             # WorkerSpec declarations and resolved WorkerTopology
 │       ├── task_interface.py          # Python re-exports of nanobind types + helpers
 │       ├── env_manager.py             # Environment variable management
 │       ├── kernel_compiler.py         # Transitional, ships in wheel; use simpler_setup version

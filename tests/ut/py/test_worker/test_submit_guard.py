@@ -14,6 +14,7 @@ args belong to one task node, so there is no order between them to express.
 """
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import AccessMode, BackendKind, mint_owner_instance_id, wrap_fork_inherited
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -33,7 +34,7 @@ def _rw_handle(nbytes=256):
 
 
 def _run(orch_fn):
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     sub = w.register(lambda args: None)
     w.init()
     try:
@@ -112,7 +113,7 @@ def test_a_plain_tensor_cannot_be_named_as_an_output():
     """A copy-on-write tensor's writes never reach the parent, so it may not be tagged as written."""
     import torch  # noqa: PLC0415
 
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     plain = torch.zeros(16, dtype=torch.float32)
     shared = torch.zeros(16, dtype=torch.float32).share_memory_()
 

@@ -13,16 +13,8 @@ drives a shared-memory mailbox consumed by a forked Python child. The child
 runs the real worker (a `ChipWorker` for NEXT_LEVEL, a Python callable for
 SUB) in its own address space.
 
-The remote L3 design keeps this local fork/shm path behind
-`LocalMailboxEndpoint` and reserves the same `WorkerEndpoint` boundary for a
-framed `RemoteL3Endpoint` for cross-host NEXT_LEVEL children. A remote endpoint
-is not another child loop that polls a shared-memory mailbox; it uses the
-contracts in
-[remote-l3-worker-design.md](remote-l3-worker-design.md).
-The current code includes that `RemoteL3Endpoint` boundary, a socket-backed
-simulation transport, and the daemon/session runner used by
-`Worker.add_remote_worker()` for sim remote L3 endpoints. HCOMM hardware
-profiles are still pending.
+On a [Direct MPI](direct-mpi.md) tree, `RemoteL3Endpoint` sends frames to
+the selected MPI rank. `LocalMailboxEndpoint` handles local mailbox dispatch.
 
 For the high-level role of this layer among the three engine components, see
 [hierarchical-level-runtime.md](hierarchical-level-runtime.md). For what
@@ -246,7 +238,7 @@ A nested Worker follows its own runtime grant. Remote endpoints have one
 ordered command lane. Standalone A2/A3 Direct MPI L2 endpoints with a TMR
 or HBG grant above one can also stage up to `grant - 1` successors.
 The scheduler tracks capacity by logical worker ID and uses the minimum
-across devices. See [Direct MPI L2 staging](remote-l3-worker-design/protocol.md#direct-mpi-l2-staging).
+across devices. See [Direct MPI L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging).
 
 ### 3.1 Single-set progress path
 
@@ -459,22 +451,9 @@ forked worker kind still follows the existing pattern:
    for an explicit NEXT_LEVEL worker id, `manager.add_next_level(mailbox)` to
    allocate the next stable local id, or `manager.add_sub(mailbox)`.
 
-Remote L3 is different. It cannot reuse the mailbox wire format because the
-remote side does not share virtual addresses, fork-time COW registries, POSIX
-shm names, or parent-visible child PIDs. The remote design introduces a
-transport-neutral endpoint under `WorkerThread`: `LocalMailboxEndpoint` wraps
-this local mailbox path, while `RemoteL3Endpoint` sends framed TASK, CONTROL,
-COMPLETION, HEALTH, and SHUTDOWN messages over the negotiated transport.
-
-The implemented `RemoteL3Endpoint` incrementally sends TASK frames and polls
-COMPLETION frames through `RemoteL3Transport`. CONTROL/CONTROL_REPLY exchanges
-remain serialized on the same ordered command lane, and an independent
-simulation health lane is monitored throughout. Python remote worker specs open
-a session through `simpler-remote-worker`; the endpoint is schedulable only
-after the session runner reports `HELLO READY`.
-
-The direct MPI path uses that same endpoint with `MpiDirectTransport`. A
-single launcher owns rank 0 (L4) and ranks 1..N (L3), without the daemon.
+For Direct MPI, `RemoteL3Endpoint` uses `MpiDirectTransport` to send TASK
+and CONTROL frames and receive their replies. Rank 0 belongs to the
+application. Each child in the declared tree has an executor rank.
 `MpiDirectTransportHub` provides byte credit and frame routing, while a Python
 progress thread performs MPI calls. Its health check covers idle sessions;
 normal teardown sends `SHUTDOWN` and drains each rank's exact echo before
@@ -487,21 +466,21 @@ for launcher ownership, failure handling, and polling costs.
 
 A control request issued while a remote task is in flight waits for that task
 to complete or for endpoint progress to stop. The command and task share one
-ordered socket lane, so the remaining task runtime is part of the control
+ordered command lane, so the remaining task runtime is part of the control
 request's worst-case latency.
 
 ### 4.1 Nested fork ordering (L4+ Worker children)
 
-When an L4 Worker has L3 Worker children, `init()` is eager and the fork
+For an L4 Worker with local mailbox children, `init()` is eager and the fork
 sequence nests recursively — the whole tree is READY when `L4.init()` returns:
 
 ```text
 L4 parent process
-  ├─ _init_hierarchical(): Worker(4) + HeapRing mmap (before fork)
+  ├─ _init_hierarchical(): native L4 Worker + HeapRing mmap (before fork)
   └─ _start_hierarchical() (inside init()):
        ├─ fork L3 child  ────────►  L3 child process:
        │                              inner_worker.init()  ← eager, recursive
-       │                                ├─ Worker(3) + L3 HeapRing
+       │                                ├─ native L3 Worker + L3 HeapRing
        │                                └─ _start_hierarchical() forks L3's
        │                                   sub/chip children and blocks on their
        │                                   INIT_READY, THEN publishes INIT_READY
@@ -518,7 +497,7 @@ its whole subtree is ready, so readiness propagates recursively up to
 L3's responsibility; if startup fails, they are reclaimed via the child's
 process-group cancellation domain, not the resource_tracker.
 
-**Key invariant**: `Worker(N)` and its HeapRing are created before any
+**Key invariant**: The native Worker and its HeapRing are created before any
 fork at level N. Children inherit the `MAP_SHARED` mmap at the same virtual
 address. C++ scheduler threads start only after all forks at that level.
 

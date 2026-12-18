@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 from ._helpers import (
@@ -33,21 +34,15 @@ from ._helpers import (
 @pytest.mark.manual(["a2a3"])
 def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids):
     chip_callable = build_chip_callable(st_platform)
-    l3 = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
-    worker = None
+    l3 = WorkerSpec(3, name="node", children=[WorkerSpec(2, device_id=int(st_device_ids[0]))])
+    worker = Worker(WorkerSpec(4, children=[l3]), platform=st_platform, runtime=_RUNTIME)
     recorder = None
     primary = None
     try:
-        chip_handle = l3.register(chip_callable)
-        worker = Worker(level=4, num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
+        node = worker.topology["node"]
+        chip_handle = worker.register(chip_callable, subtree=node)
         recorder = install_lifecycle_recorder(worker)
-        l3_worker_id = worker.add_worker(l3)
+        l3_worker_id = node.worker_id
         worker.register(chip_callable)
         l3_orch_handle = worker.register(make_l3_forward(chip_handle))
         worker.init()
@@ -62,7 +57,7 @@ def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids):
         raise
     finally:
         try:
-            close_owned_workers(primary, worker, l3)
+            close_owned_workers(primary, worker)
         finally:
             if recorder is not None and recorder.restore is not None:
                 recorder.restore()

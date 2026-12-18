@@ -38,6 +38,8 @@ from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, NamedTuple, TypedDict
 
+from simpler import WorkerSpec
+
 from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
 from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
@@ -2159,8 +2161,7 @@ class SceneTestCase:
         from simpler.worker import Worker  # noqa: PLC0415
 
         w = Worker(
-            level=2,
-            device_id=device_id,
+            WorkerSpec(2, device_id=device_id),
             platform=platform,
             runtime=cls._st_runtime,
             enable_sdma=_class_wants_sdma(cls),
@@ -3251,10 +3252,14 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
     else:
         device_ids = list(range(args.device, args.device + max_devices))
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=device_ids,
-        num_sub_workers=max_subs,
+        WorkerSpec(
+            3,
+            children=[
+                *(WorkerSpec(2, device_id=device) for device in device_ids),
+                *(WorkerSpec(kind="sub", worker_id=len(device_ids) + i) for i in range(max_subs)),
+            ],
+        ),
+        transport="mailbox",
         platform=args.platform,
         runtime=first_cls._st_runtime,
         enable_sdma=any(_class_wants_sdma(c) for c in group),

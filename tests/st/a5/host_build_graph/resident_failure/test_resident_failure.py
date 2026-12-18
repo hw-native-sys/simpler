@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler import task_interface as _task_interface
 from simpler.task_interface import ArgDirection, CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -589,10 +590,9 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
     callable_obj = _compile(platform, native_graph=native_graph)
     _task_interface._bind_host_log_session_directory()
     worker = Worker(
-        level=2,
+        WorkerSpec(2, device_id=int(device_id)),
         platform=platform,
         runtime="host_build_graph",
-        device_id=int(device_id),
         enable_sdma=False,
     )
     buffers = []

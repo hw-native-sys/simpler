@@ -15,6 +15,8 @@ import os
 import sys
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 
 def _check_gil_drains(torch, worker, callable, stream, frame, probe, tickets, shape):
     from simpler.task_interface import CallConfig  # noqa: PLC0415
@@ -78,7 +80,7 @@ def main():
 
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = Worker(level=2, device_id=args.device, platform=args.platform, runtime=args.runtime)
+    worker = Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime=args.runtime)
     tickets = []
     try:
         callable = worker.register(helpers._compile(args.runtime, args.platform))

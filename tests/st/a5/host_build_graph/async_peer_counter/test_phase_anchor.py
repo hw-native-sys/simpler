@@ -13,6 +13,7 @@ import json
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -110,11 +111,12 @@ def test_full_vector_wave_allows_independent_peer_publication(
 
 def _run_peer_wait(st_platform, st_device_ids, callable_, *, rounds, capture=None):
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=list(map(int, st_device_ids[:2])),
-        num_sub_workers=0,
     )
     results = [torch.zeros(SIGNAL_WORDS, dtype=torch.int32).share_memory_() for _ in range(2)]
     zeros = torch.zeros(SIGNAL_WORDS, dtype=torch.int32)

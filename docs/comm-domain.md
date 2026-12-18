@@ -20,7 +20,7 @@ Fabric use the domain-rank API in [Unified creation and reuse](#unified-creation
 ```python
 with orch.allocate_domain(
     name="default",                       # local label (peers need not agree)
-    workers=[0, 1],                        # subset of the Worker's device_ids indices
+    members=[0, 1],                        # subset of the L3 Worker's chip children
     window_size=4096,                      # per-rank symmetric window, bytes
     buffers=[                              # named slices carved from the window
         CommBufferSpec(name="scratch", dtype="float32", count=1024, nbytes=4096),
@@ -107,8 +107,7 @@ size, every ordered buffer definition field, retention, and communication
 topology match an immutable snapshot. A conflict reports the differing field
 before device effects. A hit does not allocate, initialize or clear memory.
 `get_domain(name)` performs creator-local lookup and raises `KeyError` when
-missing. `allocate_global_domain` and `release_global_domain` are compatibility
-wrappers; `workers=` remains the legacy L3 allocation spelling.
+missing.
 
 Domain creation and configuration reuse occur in an orchestration callback.
 L3 creation and staging precede its first submission; a reuse hit performs no device control and remains valid afterwards.
@@ -217,7 +216,7 @@ and bind the context with `args.add_domain_context(handle, rank)`.
 | Field | Meaning |
 | ----- | ------- |
 | `name` | the domain's local label |
-| `domain_rank` | this chip's dense rank within the subset (`workers.index(chip_idx)`) |
+| `domain_rank` | this chip's dense rank within the subset (`members.index(chip_idx)`) |
 | `domain_size` | number of ranks in the subset |
 | `device_ctx` | device-side `CommContext` address for this chip. Use `args.add_domain_context(handle, rank)` for MPI tasks |
 | `local_window_base` | base device address of this rank's window |
@@ -283,9 +282,8 @@ rollback rules described in [A5 Host-source domains](a5-host-comm-domain.md).
 
 ### Global CommDomain across local and remote L3 nodes
 
-An L4 worker can build the same `CommContext` shape across any combination of
-forked local L3 workers (`add_worker`) and TCP-connected L3 workers
-(`add_remote_worker`) without `mpirun`:
+An L4 builds a domain across the L3 schedulers declared in its [Worker tree](design/worker-declarations.md).
+Choose Local Mailbox for a local tree or Direct MPI for one or more hosts.
 
 ```python
 with orch.allocate_domain(
@@ -298,19 +296,12 @@ with orch.allocate_domain(
 ```
 
 Each member is `(l3_worker_id, local_l2_worker_id)`. The order defines dense
-domain ranks. A remote node reads `comm_profile` and `global_device_ranks`
-from `RemoteWorkerSpec`; a local L3 reads the same fields from its `Worker`
-configuration. All participating nodes must use the same profile.
-
-An MPI-launched group registered with `add_mpirun_worker_group` uses the same
-member contract. Registration returns configuration ids and publishes the group
-atomically; it does not establish readiness. The parent writes the manifest
-before launch, and every MPI rank must publish READY before native attach.
-The `MpiL3GroupSpec.hosts` order defines node ranks. Global CommDomain members
-must include the complete returned group; their order still defines dense
-domain ranks. A full MPI group exchanges descriptors rank-side over an MPI
-collective, so the L4 import fanout is skipped; a partial group falls back to
-the L4 descriptor broker above.
+domain ranks. All participating nodes inherit `comm_profile` from the root
+`Worker`. Each chip's L2 topology node exposes its `global_device_rank`.
+The resolver numbers all chips from zero in depth-first order, visiting
+compute children by ascending logical ID at each level. Domain membership
+and MPI process placement do not change these ranks.
+See the [two-host example](design/worker-declarations.md#look-up-global-device-ranks).
 
 Global CommDomain capability follows the backend that the node actually
 loads: a platform ending in `sim` supports the `sim` profile, and a real
@@ -422,7 +413,7 @@ cross the public Python API. Remote orchestration code calls
 `orch.get_global_domain(domain_id)` to obtain only its committed L3-local
 contexts.
 
-`copy_to_global_domain` and `copy_from_global_domain` provide bounded
+`copy_to_domain` and `copy_from_domain` provide bounded
 control-plane staging and smoke checks. Normal communication still runs in
 L2 kernels through the imported `CommContext`.
 
@@ -1155,7 +1146,12 @@ L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
 inputs on this path and for host tensors created after `Worker.init()`:
 
 ```python
-worker = Worker(level=3, ...); worker.register(chip); worker.init()   # starts the chip workers
+from simpler import Worker, WorkerSpec
+
+node = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+worker = Worker(node, platform="a5")
+worker.register(chip)
+worker.init()
 
 buf_h = worker.create_buffer(tokens * hidden_size * 4)   # POSIX shm
 buf_o = worker.create_buffer(batch * vocab * 4)

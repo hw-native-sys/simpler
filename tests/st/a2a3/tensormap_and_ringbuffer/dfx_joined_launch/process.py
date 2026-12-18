@@ -22,6 +22,7 @@ import traceback
 from pathlib import Path
 
 import cloudpickle
+from simpler import WorkerSpec
 
 from tests.support.process_session import (
     name_scene_buffers,
@@ -140,7 +141,7 @@ def device_worker(payload, device_id, root, *, options=None):
         "runtime": "tensormap_and_ringbuffer",
         "collect_across_runs": True,
     }
-    worker = Worker(level=3, device_ids=[device_id], num_sub_workers=0, **config)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]), **config)
     retain_until_owner_exit(worker)
     worker._shm_token = _scope_token  # noqa: SLF001 -- private test-owned startup namespace
     worker._shm_tree_tokens = {_scope_token}  # noqa: SLF001

@@ -38,6 +38,7 @@ import argparse
 import ctypes
 import sys
 
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 # Mix of sizes — a small one to exercise the small-bin path of the allocator,
@@ -97,10 +98,9 @@ def _round_trip(worker: Worker, nbytes: int, seed: int) -> None:
 def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
     worker = Worker(
-        level=2,
+        WorkerSpec(2, device_id=device_id),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
     )
 
     print(f"[worker_malloc] init on {platform} device={device_id} ...")

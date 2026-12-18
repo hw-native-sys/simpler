@@ -13,6 +13,8 @@ import gc
 import importlib.util
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -36,7 +38,7 @@ def main():
     bridge = helpers._reference()._load_bridge(args.bridge)
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = Worker(level=2, device_id=args.device, platform=args.platform, runtime="host_build_graph")
+    worker = Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime="host_build_graph")
     tickets = []
     try:
         callable = worker.register(helpers._compile("host_build_graph", args.platform, host_control=True))

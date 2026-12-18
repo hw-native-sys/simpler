@@ -17,9 +17,9 @@ Primitives introduced over L2 (see ../../l2/vector_add/main.py for the L2 versio
   * torch.share_memory_() tensors       — visible to forked chip children, IS the data plane
   * TaskArgs + TensorArgType tags        — INPUT / OUTPUT_EXISTING drive DAG deps
   * Worker.register(python_fn)           — register Python callable runnable as a sub task
-  * Worker(level=3, device_ids=[...], num_sub_workers=N) — multi-chip + sub fork-and-serve
-  * orch.submit_next_level(cb, args, cfg, worker=i)  — submit a chip task
-  * orch.submit_sub(handle, args)        — submit a Python sub task
+  * WorkerSpec(3, children=...) — two chips and a named SubWorker
+  * orch.topology.workers — iterate over chips in declaration order
+  * orch.topology["notify"] — select the Python task target by name
 
 Run:
     python examples/workers/l3/multi_chip_dispatch/main.py -p a2a3sim -d 0-1
@@ -28,6 +28,8 @@ Run:
 import argparse
 import os
 import sys
+
+from simpler import WorkerSpec
 
 # Workaround for the duplicate-libomp abort when homebrew numpy and pip torch
 # coexist in one macOS process. Harmless on Linux. Must be set before
@@ -108,13 +110,12 @@ def run(platform: str, device_ids: list[int]) -> int:
     host_out = [torch.zeros(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in device_ids]
     expected = [a + b for a, b in zip(host_a, host_b)]
 
-    # --- 2. Worker(level=3, ...) construction. No fork / no ACL yet.
+    # --- 2. L3 Worker construction. No fork / no ACL yet.
+    chips = [WorkerSpec(2, device_id=device) for device in device_ids]
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[*chips, WorkerSpec(kind="sub", name="notify")]),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=1,
     )
 
     # --- 3. Register the Python SubWorker callable BEFORE init().
@@ -126,7 +127,7 @@ def run(platform: str, device_ids: list[int]) -> int:
         # results to disk or trigger the next pipeline stage.
         print(f"[multi_chip_dispatch] subworker fired (received {sub_args.tensor_count()} tensor refs) ✅")
 
-    sub_handle = worker.register(subworker)
+    sub_handle = worker.register(subworker, workers=[worker.topology["notify"]])
 
     # --- 4. Compile the ChipCallable once, reused on both chips.
     print(f"[multi_chip_dispatch] compiling kernels for {platform}...")
@@ -135,7 +136,7 @@ def run(platform: str, device_ids: list[int]) -> int:
     # Register the ChipCallable so submit_next_level takes a handle.
     chip_handle = worker.register(chip_callable)
 
-    # --- 5. init() forks chip + sub child processes, starts C++ scheduler.
+    # --- 5. init() starts chip and SubWorker processes and the C++ scheduler.
     print("[multi_chip_dispatch] init worker...")
     worker.init()
 
@@ -145,16 +146,16 @@ def run(platform: str, device_ids: list[int]) -> int:
         # node to the DAG; the scheduler (running on C++ threads) actually
         # dispatches the nodes to child processes.
         def orch_fn(orch, _args, cfg):
-            # Submit one chip task per device. ``worker=i`` pins the task to
-            # the i-th ChipWorker. TensorArgType drives dependency tracking:
+            # Match the input tensors to chips in declaration order.
+            # TensorArgType drives dependency tracking:
             #   INPUT           = "must be ready before task starts"
             #   OUTPUT_EXISTING = "task writes to this pre-allocated tensor"
-            for i in range(len(device_ids)):
+            for i, chip in enumerate(orch.topology.workers):
                 chip_args = TaskArgs()
                 chip_args.add_tensor(make_tensor_arg(worker, host_a[i]), TensorArgType.INPUT)
                 chip_args.add_tensor(make_tensor_arg(worker, host_b[i]), TensorArgType.INPUT)
                 chip_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.OUTPUT_EXISTING)
-                orch.submit_next_level(chip_handle, chip_args, cfg, worker=i)
+                orch.submit_next_level(chip_handle, chip_args, cfg, worker=chip)
 
             # Sub task that depends on both chip outputs. Tagging the two
             # host_out[i] tensors INPUT tells the scheduler to wait for
@@ -162,7 +163,7 @@ def run(platform: str, device_ids: list[int]) -> int:
             sub_args = TaskArgs()
             for i in range(len(device_ids)):
                 sub_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.INPUT)
-            orch.submit_sub(sub_handle, sub_args)
+            orch.submit_sub(sub_handle, sub_args, worker=orch.topology["notify"])
 
         # --- 7. Run the DAG. Worker.run() opens a scope, invokes orch_fn,
         # drains the DAG to completion, then closes the scope.

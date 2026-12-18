@@ -31,7 +31,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
     input_nbytes = N * DTYPE_NBYTES
     with orch.allocate_domain(
         name="default",
-        workers=list(range(NRANKS)),
+        members=list(range(NRANKS)),
         window_size=max(input_nbytes, 4 * 1024),
         buffers=[CommBufferSpec(name="input_window", dtype="float32", count=N, nbytes=input_nbytes)],
     ) as handle:

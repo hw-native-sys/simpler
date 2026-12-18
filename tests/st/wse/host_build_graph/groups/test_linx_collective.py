@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -63,7 +63,10 @@ def run_case(output, platform="wsesim"):
     # Child indices deliberately differ from the physical devices used in group membership.
     devices = [3, 1, 0, 2]
     worker = Worker(
-        level=3, platform=platform, runtime="host_build_graph", transport="local", device_ids=devices, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=platform,
+        runtime="host_build_graph",
+        transport="mailbox",
     )
     entry = worker.register(
         build_callable(

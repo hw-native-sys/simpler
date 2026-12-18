@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 import simpler.worker as worker_module
-from simpler import buffer_export
+from simpler import WorkerSpec, buffer_export
 from simpler.buffer_export import BufferExportError
 
 from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
@@ -53,7 +53,7 @@ def _owner(monkeypatch, level):
             yield owner
     else:
         install_fake_chip(monkeypatch)
-        owner = worker_module.Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        owner = worker_module.Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         try:
             owner.init()
             yield owner

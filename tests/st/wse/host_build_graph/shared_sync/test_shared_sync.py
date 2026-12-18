@@ -13,7 +13,7 @@ import struct
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_peers
@@ -44,7 +44,11 @@ def read(worker, address, dtype, shape):
 )
 def test_native_ready_ack_binding(tmp_path, st_device_ids, st_platform, invalid):
     devices = [st_device_ids[0], st_device_ids[3]]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = program.register(worker)
     try:
         worker.init()
@@ -76,7 +80,9 @@ def test_native_ready_ack_binding(tmp_path, st_device_ids, st_platform, invalid)
 
 def test_dsv41_peer_binding_uses_native_same_domain_sram_without_publication(st_device_ids, st_platform):
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()

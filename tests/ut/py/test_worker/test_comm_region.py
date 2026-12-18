@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, Union
 
 import pytest
+from simpler import WorkerSpec
 from simpler import comm_endpoints as ce
 from simpler.buffer import AccessMode, AddressSpace, BackendKind, BufferDescriptor, CanonicalIdentity
 from simpler.comm_provider import (
@@ -59,17 +60,14 @@ def _ready(worker: Worker) -> Worker:
 
 
 def _l3(device_ids=(0,)) -> Worker:
-    worker = _ready(Worker(level=3, device_ids=list(device_ids)))
+    worker = _ready(Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids])))
     worker._worker = object()
-    worker._next_level_worker_ids = list(range(len(device_ids)))
     return worker
 
 
 def _l4_with_local_l3(device_ids=(0,)) -> Worker:
-    child = Worker(level=3, device_ids=list(device_ids), num_sub_workers=0)
-    worker = Worker(level=4, num_sub_workers=0)
-    worker.add_worker(child)
-    return _ready(worker)
+    child = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids])
+    return _ready(Worker(WorkerSpec(4, children=[child])))
 
 
 def _context(worker: Worker, members, topology, layout=None) -> MaterializationContext:

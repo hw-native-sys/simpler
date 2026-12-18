@@ -22,10 +22,10 @@ def test_dynamic_registration_leaves_no_child_cleanup(tmp_path):
         """
         import sys
         from pathlib import Path
-        from simpler import Worker
+        from simpler import Worker, WorkerSpec
 
         result = Path(sys.argv[1])
-        with Worker(level=3, num_sub_workers=1) as worker:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
             worker.init()
             worker.run(lambda orch, args, cfg: None)
             handle = worker.register(lambda args: result.write_text("ran"))
@@ -46,9 +46,9 @@ def test_retained_worker_outlives_python_mailbox_mapping(destroy):
     script = textwrap.dedent(
         """
         import os
-        from simpler.worker import Worker
+        from simpler import Worker, WorkerSpec
 
-        worker = Worker(level=3, num_sub_workers=1, heap_ring_size=65536)
+        worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), heap_ring_size=65536)
         worker.init()
         def refuse_cleanup():
             raise RuntimeError("injected unconfirmed Host recovery")
@@ -78,7 +78,7 @@ def test_retained_worker_outlives_python_mailbox_mapping(destroy):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("endpoint", ["sub", "chip", "nested"])
+@pytest.mark.parametrize("endpoint", ["sub", "next_level"])
 def test_native_mailbox_mapping_survives_closed_descriptor(endpoint):
     original = SharedMemory(create=True, size=mailbox_size(1))
     observer = SharedMemory(name=original.name)
@@ -89,10 +89,8 @@ def test_native_mailbox_mapping_survives_closed_descriptor(endpoint):
         assert address != _mailbox_addr(original)
         if endpoint == "sub":
             native.add_sub_worker(address, extent)
-        elif endpoint == "chip":
-            native.add_next_level_worker(address, extent)
         else:
-            native.add_next_level_worker_at(7, address, extent)
+            native.add_next_level_worker(address, extent)
         native.init()
         original.close()
         original.unlink()

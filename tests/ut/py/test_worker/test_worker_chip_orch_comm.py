@@ -26,8 +26,8 @@ from typing import Any, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
+from simpler import WorkerSpec, comm_region, worker_chip_orch_comm
 from simpler import comm_endpoints as ce
-from simpler import comm_region, worker_chip_orch_comm
 from simpler import worker as worker_module
 from simpler.buffer import (
     AccessMode,
@@ -362,14 +362,15 @@ class _EndpointFailingOrch:
 
 
 def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
-    worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+    )
     shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._BOOTSTRAP_SETS))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker()
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = fake_c_worker
-    worker._next_level_worker_ids = [0]
     worker._chip_shms = [shm]
     worker._ensure_local_device_endpoint_identities()
     fake_c_worker.owner_nonce = worker._device_endpoint_identities[(0, ce.DEVICE_AICPU)][0]
@@ -377,7 +378,9 @@ def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker
 
 
 def _make_started_onboard_worker(monkeypatch, *, supports_map=True) -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
-    worker = Worker(level=3, device_ids=[2], platform="a2a3", runtime="tensormap_and_ringbuffer")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=2)]), platform="a2a3", runtime="tensormap_and_ringbuffer"
+    )
     monkeypatch.setattr(comm_region, "_worker_host_mapped_region_bind_device", lambda _device_id: None)
     monkeypatch.setattr(
         worker_module, "_worker_host_counter_map_supported", lambda device_id: device_id == 2 and supports_map
@@ -391,7 +394,6 @@ def _make_started_onboard_worker(monkeypatch, *, supports_map=True) -> tuple[Wor
     )
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = fake_c_worker
-    worker._next_level_worker_ids = [0]
     worker._chip_shms = [shm]
     worker._ensure_local_device_endpoint_identities()
     fake_c_worker.owner_nonce = worker._device_endpoint_identities[(0, ce.DEVICE_AICPU)][0]
@@ -778,8 +780,8 @@ def test_interrupted_cleanup_ack_happens_after_region_rollback(monkeypatch):
 
 
 def test_deferred_native_cleanup_error_only_poisons_owning_worker_on_admission(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
-    peer = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
+    peer = Worker(WorkerSpec(3))
     owner._lifecycle = worker_module._Lifecycle.READY
     peer._lifecycle = worker_module._Lifecycle.READY
     errors = {owner._owner_id: "owner mapping cleanup failed"}
@@ -810,8 +812,8 @@ def test_deferred_native_cleanup_error_only_poisons_owning_worker_on_admission(m
 
 
 def test_close_consumes_only_its_deferred_native_cleanup_error(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
-    peer = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
+    peer = Worker(WorkerSpec(3))
     errors = {owner._owner_id: "owner mapping cleanup failed"}
     consumed_owner_tokens: list[str] = []
 
@@ -835,8 +837,8 @@ def test_close_consumes_only_its_deferred_native_cleanup_error(monkeypatch):
 
 
 def test_cleanup_error_survives_interrupted_peek_boundary(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
-    peer = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
+    peer = Worker(WorkerSpec(3))
     owner._lifecycle = worker_module._Lifecycle.READY
     peer._lifecycle = worker_module._Lifecycle.READY
     errors = {owner._owner_id: "owner mapping cleanup failed"}
@@ -874,7 +876,7 @@ def test_cleanup_error_survives_interrupted_peek_boundary(monkeypatch):
 
 
 def test_cleanup_error_ack_interrupt_happens_after_poison_publication(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
     owner._lifecycle = worker_module._Lifecycle.READY
     errors = {owner._owner_id: "owner mapping cleanup failed"}
     interrupt = KeyboardInterrupt("interrupted cleanup-error acknowledgement")
@@ -909,7 +911,7 @@ def test_cleanup_error_ack_interrupt_happens_after_poison_publication(monkeypatc
 
 
 def test_later_native_cleanup_error_is_retained_in_sticky_poison(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
     owner._lifecycle = worker_module._Lifecycle.READY
     errors: dict[str, str] = {owner._owner_id: "cleanup A"}
 
@@ -941,7 +943,7 @@ def test_later_native_cleanup_error_is_retained_in_sticky_poison(monkeypatch):
 
 
 def test_interrupted_ack_replay_does_not_duplicate_cleanup_detail(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
     owner._lifecycle = worker_module._Lifecycle.READY
     errors: dict[str, str] = {owner._owner_id: "cleanup A"}
     interrupt = KeyboardInterrupt("interrupted before native acknowledgement")
@@ -979,7 +981,7 @@ def test_interrupted_ack_replay_does_not_duplicate_cleanup_detail(monkeypatch):
 
 
 def test_late_cleanup_error_after_successful_close_replays_stably(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     errors: dict[str, str] = {}
 
     monkeypatch.setattr(
@@ -1048,7 +1050,7 @@ def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_c
 
 
 def test_concurrent_close_publishes_joiner_cleanup_error_to_every_caller(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = cast(Any, object())
     worker._init_owner_thread = threading.current_thread()
@@ -1095,7 +1097,7 @@ def test_concurrent_close_publishes_joiner_cleanup_error_to_every_caller(monkeyp
 
 
 def test_cleanup_error_after_final_consume_waits_for_next_close_attempt(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = cast(Any, object())
     worker._init_owner_thread = threading.current_thread()
@@ -1168,7 +1170,7 @@ def test_cleanup_error_after_final_consume_waits_for_next_close_attempt(monkeypa
 
 
 def test_wrong_thread_close_does_not_consume_owner_cleanup_error(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = cast(Any, object())
     worker._init_owner_thread = threading.current_thread()
@@ -1208,7 +1210,7 @@ def test_wrong_thread_close_does_not_consume_owner_cleanup_error(monkeypatch):
 
 
 def test_cleanup_error_survives_close_drain_timeout_retry(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = cast(Any, object())
     worker._init_owner_thread = threading.current_thread()
@@ -1879,12 +1881,10 @@ def test_sim_worker_region_payload_roundtrip(platform):
         pytest.skip(f"{platform} runtime binaries unavailable: {e}")
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
     )
     worker.init()
     try:
@@ -1915,12 +1915,10 @@ def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idem
         pytest.skip(f"{platform} runtime binaries unavailable: {e}")
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
     )
     worker.init()
     try:
@@ -1961,12 +1959,10 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
     monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", spy_import)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
     )
     worker.init()
     leftover_names: list[str] = []

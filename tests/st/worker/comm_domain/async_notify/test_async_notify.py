@@ -23,7 +23,7 @@ NRANKS = 2
 def async_notify_orch_fn(orch, callables, task_args, config):
     with orch.allocate_domain(
         name="default",
-        workers=list(range(NRANKS)),
+        members=list(range(NRANKS)),
         window_size=4 * 1024,
         buffers=[CommBufferSpec(name="notify_counter", dtype="int32", count=1, nbytes=64)],
     ) as handle:

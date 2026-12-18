@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
-static constexpr uint32_t PROTOCOL_VERSION = 10;
+// SLR3 v11 carries callable references separately from user scalars.
+static constexpr uint32_t PROTOCOL_VERSION = 11;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -145,12 +145,8 @@ enum class RemoteRegistryTarget : uint32_t {
     REMOTE_CHIP_WORKER = 3,
 };
 
-// FrameHeader::flags bit: the caller addresses every member of the target's
-// worker group, not just the worker named in the header. Only group-capable
-// transports (the MPI mailbox) act on it; point-to-point transports ignore it.
-inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
-// Every defined flag bit; a frame carrying any other bit is rejected.
-inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
+// No frame flags are currently defined. Both encoder and decoder reject reserved bits.
+inline constexpr uint32_t FRAME_FLAGS_KNOWN = 0;
 inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
 inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
@@ -188,6 +184,7 @@ struct RemoteTaskArgsWire {
     std::vector<uint64_t> scalars;
     std::vector<uint8_t> inline_payload;
     std::vector<DomainContextBinding> domain_contexts;
+    std::vector<CallableReference> callable_refs;
 };
 
 struct TaskPayloadWire {

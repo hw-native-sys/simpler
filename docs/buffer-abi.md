@@ -581,7 +581,7 @@ and deferred physical free are still P2.
 
 ## Direct L2 invocation binding
 
-`Worker(level=2).submit` snapshots the TaskArgs views, tags, transfer requests and
+The L2 `Worker.submit` method snapshots the TaskArgs views, tags, transfer requests and
 scalar values before binding. This copies descriptors and scalar values, not tensor
 payloads. Changing the caller's TaskArgs after that boundary cannot redirect the
 accepted call or change its retained Buffer identities.
@@ -610,7 +610,7 @@ This registration boundary covers `Worker` TaskArgs submission, including
 `ChipWorker.run(handle, args)` also accepts `TaskArgs`, using the same snapshot,
 import registry and POD conversion for scalars, contiguous HOST/H2D arguments and explicit HOST/NONE views. It rejects
 DEVICE descriptors before any import: device provenance and source retention
-belong to `Worker(level=2).submit`. The resolved `ChipStorageTaskArgs` entry
+belong to the L2 `Worker.submit` method. The resolved `ChipStorageTaskArgs` entry
 remains a compatibility path with caller-managed addresses.
 
 A synchronous ChipWorker call owns its imported host mappings through native

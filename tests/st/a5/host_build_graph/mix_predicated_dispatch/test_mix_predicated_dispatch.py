@@ -36,6 +36,7 @@ import re
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -137,7 +138,11 @@ def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask
     The refusal happens while the graph is prepared, before the predicate could
     be evaluated, so it cannot depend on whether the predicate would have held.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     buffers = []
     try:
         handle = worker.register(_build_callable(st_platform))

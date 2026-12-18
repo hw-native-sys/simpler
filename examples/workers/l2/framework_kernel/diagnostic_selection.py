@@ -25,6 +25,7 @@ import threading
 from pathlib import Path
 
 import main as reference
+from simpler import WorkerSpec
 
 _SELECTIONS = ((0, 0), (1, 2), (3, 4), (0, 0))
 _UNPROVEN = []
@@ -98,7 +99,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
     frames, queued, runs = [], [], []
     retired = False
     try:
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         handle = worker.register(reference._compile(runtime, platform=platform))
         worker.init(borrowed_context_generation=1)
         frames, weak_tensors = reference._prepare_frames(torch, worker, handle, stream, raw_stream, len(_SELECTIONS))

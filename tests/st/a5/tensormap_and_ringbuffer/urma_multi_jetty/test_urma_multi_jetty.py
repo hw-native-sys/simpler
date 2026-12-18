@@ -40,7 +40,7 @@ def multi_jetty_orch(orch, callables, task_args, config):
             "urma": UrmaConfig(jetties_per_aiv=int(task_args.jetties), sq_depth=int(task_args.sq_depth)),
         },
         name="urma_multi_jetty",
-        workers=[0, 1],
+        members=[0, 1],
         window_size=max(RESERVED_BYTES + 2 * count * 4, 4 * 1024 * 1024),
         buffers=[
             CommBufferSpec(name="reserved", dtype="int32", count=64, nbytes=RESERVED_BYTES),

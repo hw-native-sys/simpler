@@ -34,6 +34,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from _task_interface import _mailbox_load_i32, _mailbox_store_i32  # pyright: ignore[reportMissingImports]
+from simpler import WorkerSpec
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -199,7 +200,7 @@ class TestWorkerSmoke:
                 v = struct.unpack_from("i", b, 0)[0]
                 struct.pack_into("i", b, 0, v + 1)
 
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(sub)
             hw.init()
             try:

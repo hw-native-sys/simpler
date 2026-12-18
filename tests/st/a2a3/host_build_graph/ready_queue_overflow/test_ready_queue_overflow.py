@@ -12,6 +12,7 @@
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection, ChipCallable, TaskArgs
 from simpler.worker import Worker
 
@@ -34,7 +35,11 @@ def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_
     callable_obj = ChipCallable.build(
         signature=[ArgDirection.SCALAR], func_name="aicpu_orchestration_entry", binary=binary, children=[]
     )
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=st_device_ids[0])
+    worker = Worker(
+        WorkerSpec(2, device_id=st_device_ids[0]),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(callable_obj)
         worker.init()

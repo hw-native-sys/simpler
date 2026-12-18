@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -168,7 +169,11 @@ def test_spmd_per_block_trace(st_platform, st_device_ids, tmp_path):
     across directory shards independently of hardware timing.
     """
     blocks = TRACE_BLOCKS
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     buffer = None
     try:
         handle = worker.register(_build_callable(st_platform))

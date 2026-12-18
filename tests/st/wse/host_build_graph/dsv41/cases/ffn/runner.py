@@ -14,6 +14,7 @@ import os
 import struct
 from pathlib import Path
 
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -53,12 +54,10 @@ def run_case(case, work, *, repeats=2, chip_level=0, device_ids=(0, 1, 2, 3)):
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform="wsesim",
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     )
     try:
         compiled = program.build(build_dir=work / "build", pto_isa_root=None)

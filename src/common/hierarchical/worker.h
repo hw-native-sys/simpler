@@ -18,7 +18,7 @@
  * child reachable via a shared-memory mailbox) it dispatches to.
  *
  * Public surface:
- *   - add_worker(type, mailbox)    — register a sub-worker (before init).
+ *   - register_mailbox(type, mailbox)    — register a sub-worker (before init).
  *                                    `mailbox` is a MAP_SHARED region whose
  *                                    byte extent the caller passes with it;
  *                                    the real worker
@@ -87,26 +87,12 @@ public:
     // the Python child loop.
     // `child_pid` is the forked child servicing `mailbox`, or -1 when the
     // caller owns no waitable child.
-    void add_worker(
+    void register_mailbox(
         WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
         bool supports_cohort_prepare = false
     );
-    void add_next_level_worker(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
-    );
-
-    // Register a REMOTE_L3 endpoint only after its session runner completed
-    // prestart and reported HELLO READY on the command lane.
-    void add_remote_l3_socket(
-        int32_t worker_id, uint64_t session_id, const std::string &transport_name, const std::string &host,
-        uint16_t port, const std::string &health_host, uint16_t health_port, double attach_timeout_s,
-        double runtime_timeout_s
-    );
-    void add_mpi_group_mailbox(
-        const std::vector<int32_t> &worker_ids, const std::vector<uint64_t> &session_ids, void *mailbox,
-        size_t mailbox_bytes, int mpirun_pid, double runtime_timeout_s
-    );
+    // REMOTE_L3 is the wire endpoint for every nested scheduler. Its level
+    // must be one below this Worker, just like the chip endpoint at L2.
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
         const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
@@ -213,10 +199,9 @@ public:
     }
     void remote_release_import(const RemoteBufferHandle &handle) { manager_.control_remote_release_import(handle); }
     std::vector<uint8_t> remote_domain_control(
-        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes,
-        bool group_target = false
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
     ) {
-        return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
+        return manager_.control_remote_domain(worker_id, control_name, command_bytes);
     }
 
     void local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data) {
@@ -224,7 +209,7 @@ public:
         if (!target || !target->caps().local_host || !target->caps().supports_host_stage_barrier ||
             (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::RELEASE_HOST_FD))
             throw std::invalid_argument("local Host control requires a same-host Direct MPI endpoint");
-        target->control_remote_domain(name, data, false);
+        target->control_remote_domain(name, data);
     }
 
     std::vector<uint8_t> remote_l2_memory_control(

@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
+from simpler import WorkerSpec
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
@@ -40,7 +41,7 @@ _OID = mint_owner_instance_id()
 
 
 def _l3() -> Worker:
-    return Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    return Worker(WorkerSpec(3), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
 
 def _buffer_args(buf) -> TaskArgs:
@@ -412,7 +413,7 @@ class TestReleaseBuffer:
 
 @pytest.fixture
 def l2_buffer():
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     w._chip_worker = _FakeChipImpl()
     buf = w._create_buffer_locked(64)
     yield w, buf

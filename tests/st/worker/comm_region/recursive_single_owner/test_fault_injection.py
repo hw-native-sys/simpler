@@ -15,6 +15,7 @@ import os
 import signal
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 from ._helpers import (
@@ -30,10 +31,8 @@ from ._helpers import (
 
 def _l3(platform: str, device_id: int) -> Worker:
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
+        transport="mailbox",
         platform=platform,
         runtime=_RUNTIME,
     )
@@ -47,25 +46,17 @@ def _l3(platform: str, device_id: int) -> Worker:
 
 
 def _l4(platform: str, device_id: int) -> Worker:
-    l3 = Worker(
-        level=3,
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
-        platform=platform,
-        runtime=_RUNTIME,
-    )
-    worker = None
+    l3 = WorkerSpec(3, name="node", children=[WorkerSpec(2, device_id=int(device_id))])
+    worker = Worker(WorkerSpec(4, children=[l3]), platform=platform, runtime=_RUNTIME)
     try:
         chip = build_chip_callable(platform)
-        chip_handle = l3.register(chip)
-        worker = Worker(level=4, num_sub_workers=0, platform=platform, runtime=_RUNTIME)
-        worker.add_worker(l3)
+        chip_handle = worker.register(chip, subtree=worker.topology["node"])
         worker.register(chip)
         worker.register(make_l3_forward(chip_handle))
         worker.init()
         return worker
     except BaseException as primary:
-        close_owned_workers(primary, worker, l3)
+        close_owned_workers(primary, worker)
         raise
 
 

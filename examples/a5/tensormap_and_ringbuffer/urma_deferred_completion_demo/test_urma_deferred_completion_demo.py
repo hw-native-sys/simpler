@@ -32,7 +32,7 @@ def urma_deferred_completion_orch_fn(orch, callables, task_args, config):
     with orch.allocate_domain(
         workspace_engines=("urma",),
         name="urma_deferred_completion",
-        workers=list(range(NRANKS)),
+        members=list(range(NRANKS)),
         window_size=max(URMA_DATA_OFFSET_NBYTES + input_nbytes, 4 * 1024 * 1024),
         buffers=[
             CommBufferSpec(

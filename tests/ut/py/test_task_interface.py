@@ -37,6 +37,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     get_dtype_name,
     get_element_size,
 )
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -939,10 +940,10 @@ class TestTaskArgs:
             with output.open("ab") as stream:
                 stream.write(bytes((args.scalar(0),)))
 
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4, children=[WorkerSpec(3) for _ in range(worker_count)]))
         try:
             handle = worker.register(consume)
-            targets = [worker.add_worker(Worker(level=3, num_sub_workers=0)) for _ in range(worker_count)]
+            targets = worker.topology.workers
             worker.init()
             backing = worker.create_buffer(8)
             args = TaskArgs()
@@ -1357,23 +1358,6 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         with pytest.raises(ValueError, match="shape and stride counts disagree"):
             _tensor_extent_bytes(tensor)
 
-    def test_task_payload_decode_preserves_scope_stats_config(self):
-        from simpler.remote_l3_protocol import decode_task_payload
-
-        prefix = b"/tmp/remote-scope"
-        config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, 0) + struct.pack("<I", len(prefix)) + prefix
-        args = struct.pack("<IIII", 0, 0, 0, 0)
-        wire = (b"\xab" * 32) + config + args
-
-        payload = decode_task_payload(wire)
-
-        assert payload.config.enable_chip_swimlane == 3
-        assert payload.config.enable_scope_stats is True
-        assert payload.config.core_swimlane_ring_size_mib == 128
-        assert payload.config.calendar_pgo_mode == 1
-        assert payload.config.outer_calendar_hash == 0
-        assert payload.config.output_prefix == prefix.decode()
-
     def test_call_config_outer_calendar_hash_binding_contract(self):
         from simpler.task_interface import CallConfig
 
@@ -1687,7 +1671,10 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         try:
             with pytest.raises(ValueError, match="same-host"):
                 _materialize_task_args(payload, {}, 0, mint_inline_buffer=mint)
-            with Worker(level=2, platform="a2a3sim", device_id=0) as chip:
+            with Worker(
+                WorkerSpec(2, device_id=0),
+                platform="a2a3sim",
+            ) as chip:
                 stage = _HostStage(chip, True)
                 stage.fd.link = receiver
                 fd = int.from_bytes(parent.body[4:8], "little")
@@ -1937,7 +1924,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             # TaskArgs and submit that to the next level. The chip POD accepts neither step.
             child_args = TaskArgs()
             child_args.add_tensor(args.tensor(0), TensorArgType.INPUT)
-            forwarded, remote_sidecar = _split_next_level_args(child_args)
+            forwarded, remote_sidecar = _split_next_level_args(child_args, worker=None, slot=0)
             assert forwarded is child_args
             assert remote_sidecar is None
         finally:

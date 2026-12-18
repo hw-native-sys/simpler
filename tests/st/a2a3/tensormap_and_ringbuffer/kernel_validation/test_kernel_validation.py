@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
 from simpler.worker import Worker
@@ -65,7 +66,11 @@ def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_typ
         binary=compiler.compile_orchestration(RUNTIME, str(orch)),
         children=[(219, CoreCallable.build(signature=[D.OUT], binary=binary))],
     )
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(callable_)
         valid_orch = tmp_path / "valid_orchestration.cpp"
@@ -137,7 +142,11 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index):
         binary=compiler.compile_orchestration(RUNTIME, str(HERE / "kernels/validate_index_orch.cpp")),
         children=[(219, kernel), (112, kernel)],
     )
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(call)
         args = TaskArgsBuilder(

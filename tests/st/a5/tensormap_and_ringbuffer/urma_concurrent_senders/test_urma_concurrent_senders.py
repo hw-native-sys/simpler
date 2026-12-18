@@ -29,7 +29,7 @@ def concurrent_senders_orch(orch, callables, task_args, config):
     with orch.allocate_domain(
         workspace_engines=("urma",),
         name="urma_concurrent_senders",
-        workers=list(range(peers + 1)),
+        members=list(range(peers + 1)),
         window_size=max(RESERVED_BYTES + (peers + 1) * count * 4, 4 * 1024 * 1024),
         buffers=[
             CommBufferSpec(name="reserved", dtype="int32", count=64, nbytes=RESERVED_BYTES),

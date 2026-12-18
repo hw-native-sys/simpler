@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import DataType, RunPreparationRefused
 from simpler.worker import Worker, _Lifecycle
 
@@ -246,7 +247,7 @@ def transport(consumer, monkeypatch, tmp_path):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     import torch  # noqa: PLC0415
 
-    worker, events = Worker(level=2), []
+    worker, events = Worker(WorkerSpec(2, device_id=0)), []
     state = SimpleNamespace(
         fail_boundary=False,
         materialized=[],
@@ -330,7 +331,7 @@ def transport(consumer, monkeypatch, tmp_path):
         worker._lifecycle = _Lifecycle.CLOSED
 
     monkeypatch.setattr(worker, "close", close)
-    monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=lambda **kwargs: worker))
+    monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=lambda spec, **kwargs: worker))
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(consumer, "_compile", lambda runtime, *, platform="a2a3": object())
     empty = torch.empty

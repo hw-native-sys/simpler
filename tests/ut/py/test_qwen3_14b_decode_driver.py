@@ -71,7 +71,8 @@ class _FakeCallConfig:
 class _FakeWorker:
     instances = []
 
-    def __init__(self, **kwargs):
+    def __init__(self, spec, **kwargs):
+        self.spec = spec
         self.kwargs = kwargs
         self.events = []
         self.allocations = []
@@ -182,7 +183,8 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(monkeypatch, p
 
     [worker] = _FakeWorker.instances
     names = [param.name for param in driver.param_specs(driver.N_LAYERS)]
-    assert worker.kwargs == {"level": 2, "platform": platform, "runtime": runtime, "device_id": 7}
+    assert (worker.spec.level, worker.spec.device_id) == (2, 7)
+    assert worker.kwargs == {"platform": platform, "runtime": runtime}
     assert len(worker.allocations) == 20 == len(names)
     assert [name for _, name in worker.uploads] == [name for name in names if name != "out"]
     assert len(worker.runs) == 3

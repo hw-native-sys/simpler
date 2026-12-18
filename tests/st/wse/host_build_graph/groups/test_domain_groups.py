@@ -18,7 +18,7 @@ from array import array
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -50,7 +50,11 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
         monkeypatch.setattr(tempfile, "TemporaryDirectory", track)
     first, right, other = physical[0], physical[3], physical[4]
     devices = [other, right, first]
-    worker = Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform="wsesim",
+        runtime="host_build_graph",
+    )
     entry = worker.register(
         build_callable(
             "wsesim",

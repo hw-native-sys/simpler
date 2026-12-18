@@ -15,6 +15,7 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler import worker as worker_module
 from simpler.buffer import _DeviceBufferSource
 from simpler.task_interface import (
@@ -476,7 +477,7 @@ def test_private_close_refuses_an_unconfirmed_domain_tail(transferred):
 
 
 def test_private_close_does_not_infer_cleanup_from_an_absent_native_tree():
-    worker = worker_module.Worker(level=3, num_sub_workers=0)
+    worker = worker_module.Worker(WorkerSpec(3))
     handle = worker_module.RunHandle(worker, 1, (object(),))
     worker._accepted_run_handles.add(handle)
     worker._publish_abandoned_run(handle, RuntimeError("unknown original run"))
@@ -497,7 +498,7 @@ def test_private_close_does_not_infer_cleanup_from_an_absent_native_tree():
 
 
 def test_private_close_pins_the_joined_attempt_when_a_real_retry_finishes_first(monkeypatch):
-    worker = worker_module.Worker(level=3, num_sub_workers=0)
+    worker = worker_module.Worker(WorkerSpec(3))
     fault = RuntimeError("original stream verdict")
     worker._framework_observation_error = fault
     entered = threading.Event()

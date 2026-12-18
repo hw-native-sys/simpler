@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""External process owner for a direct-MPI L4 job."""
+"""External process owner for a direct-MPI Worker tree."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ from .mpi_direct_cleanup import (
     _print_cleanup_reports,
 )
 from .mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate_send
-from .mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
+from .mpi_direct_topology import MpiDirectTopology
+from .startup_artifacts import read_startup_artifacts
 
 _EXPORTED_ENV_VARS = (
     "SIMPLER_MPI_L2_TRACE",
@@ -396,7 +397,7 @@ def _wait_for_runtime_failure(
 ) -> int:
     while proc.poll() is None:
         if control is not None and select.select([control], [], [], 0)[0]:
-            receiver.request_failure("L3 application disconnected")
+            receiver.request_failure(f"{ledger.snapshot()[0].role} application disconnected")
         if not receiver.wait_for_failure(0.1):
             continue
         deadline = time.monotonic() + timeout_s
@@ -416,7 +417,7 @@ def _wait_for_runtime_failure(
         while not receiver.wait_for_failure(0) and ledger.snapshot()[0].sequence < 2:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or select.select([control], [], [], min(0.1, remaining))[0]:
-                receiver.request_failure("L3 application cleanup was not confirmed")
+                receiver.request_failure(f"{ledger.snapshot()[0].role} application cleanup was not confirmed")
                 break
     return status or int(receiver.wait_for_failure(0))
 
@@ -437,15 +438,21 @@ def _job_termination_handlers():
             signal.signal(signum, handler)
 
 
-def _load_launch_topology(path: str, expand_l2: bool) -> tuple[MpiDirectTopology, dict[int, int] | None]:
+def _load_launch_topology(path: str) -> tuple[MpiDirectTopology, dict[int, dict]]:
     with Path(path).open("r", encoding="utf-8") as stream:
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError("MPI direct topology root must be an object")
-    if expand_l2:
-        expanded, rank_map = expand_l4_mpi_topology(data)
-        return MpiDirectTopology.from_dict(expanded), rank_map
-    return MpiDirectTopology.from_dict(data), None
+    declarations = data.pop("startup_by_rank", {})
+    topology = MpiDirectTopology.from_dict(data)
+    records = {}
+    for key, record in declarations.items():
+        rank = int(key)
+        if str(rank) != key or rank <= 0 or rank >= topology.world_size:
+            raise ValueError("startup_by_rank must name a declared MPI executor rank")
+        # Only the local supervisor can open paths owned by the application.
+        records[rank] = {**record, "startup_artifacts": read_startup_artifacts(record.get("startup_artifacts", []))}
+    return topology, records
 
 
 def run_supervisor(
@@ -458,7 +465,6 @@ def run_supervisor(
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
     external_controller: tuple[socket.socket, int] | None = None,
-    expand_l2: bool = True,
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
 
@@ -467,23 +473,22 @@ def run_supervisor(
     manifest, and controller parameters. Each encoded record is limited to
     256 MiB and travels over the authenticated startup socket, never argv.
 
-    Compact L4 topologies expand card placements by default. Startup records
-    for compact entries follow their original L3 ranks through the expansion.
+    The deployment already assigns every executor rank. The startup gate
+    delivers records to those ranks without changing their placement.
     """
-    topology, rank_map = _load_launch_topology(topology_path, expand_l2)
-    if external_controller is not None and (not topology.uses_native_progress or startup_by_rank is not None):
-        raise ValueError("external MPI controllers require a native Direct MPI topology without rank bootstrap records")
+    topology, declarations = _load_launch_topology(topology_path)
+    if declarations and startup_by_rank is not None:
+        raise ValueError("rank startup records must have a single source")
+    startup_by_rank = declarations or startup_by_rank
+    if external_controller is not None and not topology.uses_native_progress:
+        raise ValueError("external MPI controllers require a native Direct MPI topology")
     control, external_session_id = external_controller or (None, 0)
     first_rank = int(control is not None)
     startup_payloads = None
     if startup_by_rank is not None:
-        input_ranks = range(topology.world_size) if rank_map is None else rank_map
-        if any(type(rank) is not int or rank not in input_ranks for rank in startup_by_rank):
+        if any(type(rank) is not int or not first_rank <= rank < topology.world_size for rank in startup_by_rank):
             raise ValueError("startup_by_rank contains a rank outside the static topology")
-        startup_payloads = {
-            rank if rank_map is None else rank_map[rank]: encode_startup(record)
-            for rank, record in startup_by_rank.items()
-        }
+        startup_payloads = {rank: encode_startup(record) for rank, record in startup_by_rank.items()}
     if launcher_family == "auto":
         launcher_family = _detect_launcher_family(mpirun_path)
     mpi4py_family, mpi4py_vendor = _detect_mpi4py_family(python_executable)
@@ -569,7 +574,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mpirun", default="mpirun")
     parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
     parser.add_argument("--python", dest="python_executable", help="Python executable available on every MPI host")
-    parser.add_argument("--keep-local-l2", action="store_true", help="Keep L2 workers inside compact L4 executor nodes")
     ns = parser.parse_args(argv)
     return run_supervisor(
         ns.topology,
@@ -577,7 +581,6 @@ def main(argv: list[str] | None = None) -> int:
         mpirun_path=ns.mpirun,
         launcher_family=ns.launcher_family,
         python_executable=ns.python_executable,
-        expand_l2=not ns.keep_local_l2,
     )
 
 

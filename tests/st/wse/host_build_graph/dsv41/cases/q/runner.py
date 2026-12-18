@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -64,7 +65,9 @@ def run_case(
         tensor_transfer.build(build_dir=work / "producer-build", pto_isa_root=pto_isa_root) if source_mode else None
     )
     with Worker(
-        level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        platform="wsesim",
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         memories = tuple(worker.device_memory(worker_id=c) for c in range(4))

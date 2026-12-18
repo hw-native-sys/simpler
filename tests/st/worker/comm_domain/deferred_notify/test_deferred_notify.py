@@ -25,7 +25,7 @@ def deferred_notify_orch_fn(orch, callables, task_args, config):
     mailbox_nbytes = N * DTYPE_NBYTES
     with orch.allocate_domain(
         name="default",
-        workers=list(range(NRANKS)),
+        members=list(range(NRANKS)),
         window_size=max(mailbox_nbytes + 64, 4 * 1024),
         buffers=[
             CommBufferSpec(name="mailbox", dtype="float32", count=N, nbytes=mailbox_nbytes),

@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from simpler import WorkerSpec
 from weights import HEAD_DIM
 from weights import NUM_LAYERS as LAYERS
 
@@ -99,7 +100,7 @@ class TorchDecode:
         if len(self.artifact.parameter_names) != len(signature):
             raise ValueError("callable parameter and signature counts differ")
         callable_ = self.artifact.compile()
-        self.worker = Worker(level=2, device_id=self.device.index, platform="a2a3", runtime="host_build_graph")
+        self.worker = Worker(WorkerSpec(2, device_id=self.device.index), platform="a2a3", runtime="host_build_graph")
         self.callable = self.worker.register(callable_)
         self.worker.init(borrowed_context_generation=next(_GENERATIONS))
         self.args = TaskArgs()

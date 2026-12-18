@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
@@ -41,12 +41,10 @@ def run_case(case, work, *, chip_level=0, device_ids, placement=None):
     work = Path(work)
     owners = tuple(range(1, 120)) + (0,) if case == "remapped" else tuple(range(120))
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform="wsesim",
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     )
     try:
         entry = worker.register(program.build(build_dir=work / "build"))

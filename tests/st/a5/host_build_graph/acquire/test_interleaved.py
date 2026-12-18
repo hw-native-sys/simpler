@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -58,7 +59,11 @@ def build_callable(platform):
 
 @pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
 def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, assert_cohorts_were_coresident):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     buffers = []
     try:
         handle = worker.register(build_callable(st_platform))

@@ -14,6 +14,7 @@ import os
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -103,7 +104,11 @@ def _build_callable(platform: str) -> ChipCallable:
     ],
 )
 def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, capfd, drain_host_log):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     buffer = None
     dropped_before = _host_log_dropped_records()
     try:

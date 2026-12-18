@@ -35,6 +35,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -177,10 +179,9 @@ def _run(worker: Worker, chip_handle: CallableHandle):
 def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
     worker = Worker(
-        level=2,
+        WorkerSpec(2, device_id=device_id),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
     )
 
     print(f"[vector_add] compiling kernels for {platform}...")

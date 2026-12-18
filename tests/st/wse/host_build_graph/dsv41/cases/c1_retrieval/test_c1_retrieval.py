@@ -13,7 +13,7 @@ import json
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.c1_candidate_capacity import application as capacity
@@ -60,7 +60,11 @@ def _run_whole_operator(
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert st_platform == "wsesim" and len(devices) == 4
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     scenario = capacity if case == "candidate_capacity" else application
     scenario_case = "capacity" if scenario is capacity else case
     program = scenario.build_program(tmp_path / "build", pto_isa_root=None)

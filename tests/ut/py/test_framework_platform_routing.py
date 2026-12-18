@@ -137,8 +137,8 @@ def test_real_run_constructs_worker_on_selected_platform(consumer, platform, tmp
     class ConstructionStopped(Exception):
         pass
 
-    def create_worker(**kwargs):
-        observed.append(kwargs)
+    def create_worker(spec, **kwargs):
+        observed.append((spec.level, spec.device_id, kwargs))
         raise ConstructionStopped
 
     monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=create_worker))
@@ -147,4 +147,4 @@ def test_real_run_constructs_worker_on_selected_platform(consumer, platform, tmp
         arguments.append(tmp_path / "exports")
     with pytest.raises(ConstructionStopped):
         module.run(*arguments, platform=platform)
-    assert observed == [dict(level=2, device_id=0, platform=platform, runtime="host_build_graph")]
+    assert observed == [(2, 0, {"platform": platform, "runtime": "host_build_graph"})]

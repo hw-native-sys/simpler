@@ -34,7 +34,7 @@ def sdma_deferred_completion_orch_fn(orch, callables, task_args, config):
     with orch.allocate_domain(
         workspace_engines=("sdma",),
         name="sdma_deferred_completion",
-        workers=list(range(ranks)),
+        members=list(range(ranks)),
         window_size=max(input_nbytes, 4 * 1024 * 1024),
         buffers=[
             CommBufferSpec(name="input_window", dtype="float32", count=elem_count, nbytes=input_nbytes),

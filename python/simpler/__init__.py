@@ -34,6 +34,7 @@ from ._log import (
     get_current_config,
     get_logger,
 )
+from .worker_spec import WorkerSpec, WorkerTopology
 from .workspace_config import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
 
 __all__ = [
@@ -43,6 +44,8 @@ __all__ = [
     "UrmaConfig",
     "DEFAULT_THRESHOLD",
     "Worker",
+    "WorkerSpec",
+    "WorkerTopology",
     "RuntimeEnv",
     "NUL",
     "TIMING",

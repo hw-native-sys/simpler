@@ -69,8 +69,7 @@ The receiving child resolves that digest in its own address space. On a chip
 endpoint, the parent can reuse the payload frame as soon as the child copies
 the request. A separate entry retains the identity through completion.
 
-The remote L3 path keeps the same callable identity contract, but
-sends it in a versioned TASK frame. The remote endpoint resolves the digest
+Direct MPI sends the same callable identity in a versioned TASK frame. The remote endpoint resolves the digest
 against its own registry after it has reported `HELLO READY`.
 
 ### Lifetime — materialize before dispatch
@@ -80,14 +79,12 @@ processes. Post-start registration uses the local control plane and completes
 only after every active target in scope has installed the digest or reported
 failure. A task is dispatched only after registration succeeds.
 
-Remote L3 cannot rely on fork-time COW inheritance. Remote callable
-registration uses explicit descriptors: required `PYTHON_IMPORT` paths,
-optional negotiated PR #839 serialized Python callable payloads, and
-`CHIP_CALLABLE` payloads for inner L3 chip work. A remote callable identity
-becomes visible only after the selected endpoint replies success.
-The current Python surface implements `RemoteCallable("module:qualname")` as
-the required `PYTHON_IMPORT` baseline and requires an explicit `workers=[...]`
-list naming remote worker ids returned by `add_remote_worker(...)`.
+Direct MPI sends the registered chip or serialized Python payload to
+its target ranks. For both transports, use `register(fn)` for all direct
+child schedulers or `register(fn, workers=[node])` for one. Direct MPI
+imports the orchestration function on the target. Register within that
+scheduler using `subtree=node` before `init()`. Pass the returned handle
+with `args.add_handle(task)` and resolve it in the child via `args.handle(0)`.
 
 ---
 
@@ -215,7 +212,7 @@ struct CallConfig {
 };
 ```
 
-See the [local mailbox layout and remote wire encoding](remote-l3-worker-design/protocol.md#wire-encoding)
+See the [local mailbox layout and remote wire encoding](direct-mpi/protocol.md#wire-encoding)
 for field offsets, padding and the encoded size. The worker receives `RuntimeEnv` once at startup.
 
 Propagated by value throughout:
@@ -630,13 +627,10 @@ opaque, run-scoped `TaskHandle`; SUB submits return `None`.
 
 ```python
 class Orchestrator:
-    # NEXT_LEVEL placement is required. For local Python Worker children and
-    # remote L3 dispatch, stable ids are returned by add_worker(...) or
-    # add_remote_worker(...). For L3 ChipCallable dispatch, worker ids are
-    # the existing chip worker ids.
+    # Target a direct child by its topology node or logical ID.
     def submit_next_level(self, handle, args, config=None, *, worker) -> TaskHandle: ...
     def submit_next_level_group(self, handle, args_list, config=None, *, workers) -> TaskHandle: ...
-    def submit_sub(self, handle, args=None) -> None: ...
+    def submit_sub(self, handle, args=None, *, worker=None) -> None: ...
     def submit_sub_group(self, handle, args_list) -> None: ...
 ```
 
@@ -759,44 +753,42 @@ release), see [scheduler.md](scheduler.md) §6.
 
 ## 9. Recursive composition (L4+)
 
-A higher-level `Worker` registers a lower-level `Worker` as a
-NEXT_LEVEL child via a mailbox just like L3 does for `ChipWorker`. The
-parent side is uniform — `WorkerThread` calls the endpoint `run()` contract and
-doesn't care what kind of child is on the other end. The local forked
-child runs `_child_worker_loop`, which resolves each dispatched digest and
-delegates to
-`inner_worker.run(...)` — i.e. another full scheduling engine inside.
+A [Worker tree](design/worker-declarations.md) composes schedulers recursively.
+The following example uses local mailboxes. The parent's `WorkerThread`
+calls the endpoint's `run()` method. Inside the forked process,
+`_child_worker_loop` resolves each dispatched digest and delegates to
+`inner_worker.run(...)`.
 
 ### Setup
 
+Register a Python task on the L3 scheduler and the orchestration function
+on the L4 root. Each handle is used by the scheduler that owns it.
+
 ```python
-# L3 child: sub-only (no chips for this example)
-l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda: verify_result())
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import CallConfig, TaskArgs
+
+l3 = WorkerSpec(3, name="node", children=[WorkerSpec(kind="sub", name="check", worker_id=7)])
+w4 = Worker(WorkerSpec(4, children=[l3]), transport="mailbox")
+l3_sub_handle = w4.register(lambda args: print("done"), subtree=w4.topology["node"])
 
 def my_l3_orch(orch, args, config):
-    orch.submit_sub(l3_sub_handle)
+    orch.submit_sub(l3_sub_handle, worker=orch.topology["check"])
 
-# L4 parent
-w4 = Worker(level=4, num_sub_workers=0)
-l3_handle = w4.register(my_l3_orch) # register L3 orch fn in Python dict
-l3_worker_id = w4.add_worker(l3)    # add un-init'd L3 Worker as child
-w4.init()
+l3_handle = w4.register(my_l3_orch)
 
 def my_l4_orch(orch, args, config):
-    orch.submit_next_level(
-        l3_handle,
-        TaskArgs(),
-        CallConfig(),
-        worker=l3_worker_id,
-    )
+    orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=orch.topology["node"])
 
-w4.run(my_l4_orch)
-w4.close()
+try:
+    w4.init()
+    w4.run(my_l4_orch)
+finally:
+    w4.close()
 ```
 
 At L4 the handle passed to `submit_next_level` is a `LOCAL_PYTHON` handle
-that maps to a Python orchestration function, not a `ChipCallable`.
+that maps to the L3 orchestration function.
 
 ### Fork sequence
 
@@ -815,10 +807,10 @@ returns only once the whole tree is READY:
 
 ```text
 L4 parent process
-  ├─ Worker(4) + HeapRing (MAP_SHARED, inherited by L3 child)
+  ├─ native L4 Worker + HeapRing (MAP_SHARED, inherited by L3 child)
   └─ fork ──────────────────► L3 child process
                                  ├─ inner_worker.init()   (eager, recursive)
-                                 │    ├─ Worker(3) + L3's own HeapRing
+                                 │    ├─ native L3 Worker + L3's own HeapRing
                                  │    └─ forks L3's sub/chip children, awaits
                                  │       their INIT_READY
                                  ├─ publish INIT_READY (subtree ready)
@@ -856,11 +848,11 @@ three float32 tensors of shape `(N,)`:
 
 ```python
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
-w3 = Worker(level=3, device_ids=[0], platform="a2a3sim",
-            runtime="tensormap_and_ringbuffer")
+node = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+w3 = Worker(node, platform="a2a3sim", transport="mailbox")
 chip_handle = w3.register(chip_callable)
 w3.init()
 try:

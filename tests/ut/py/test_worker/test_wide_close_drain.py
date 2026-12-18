@@ -20,6 +20,7 @@ many runs outstanding as it submitted — the prefix is built by construction ra
 """
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 # Above the three every per-set owner used to be laid out for, so a close that drained a narrow
@@ -33,7 +34,7 @@ class SentinelError(RuntimeError):
 
 def _wide_worker(failing_index=None):
     """A Worker with a native grant smaller than the submitted prefix, with one callable per behaviour."""
-    worker = Worker(level=3, num_sub_workers=1)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     ok_handle = worker.register(lambda args: None)
     fail_handle = worker.register(_raise_sentinel) if failing_index is not None else None
     worker.init()

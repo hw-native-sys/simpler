@@ -34,6 +34,7 @@ Run:
 import argparse
 import sys
 
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 # Deliberately not a multiple of 4/8/64: an offset is a byte count, and a stride- or element-scaled
@@ -165,12 +166,10 @@ def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[device_copy_offset] platform={platform} device={device_id}")
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
     )
     worker.init()
     host_src = host_dst = None

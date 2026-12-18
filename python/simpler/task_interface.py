@@ -301,7 +301,6 @@ __all__ = [
     "CommTeardownDeferred",
     "CommDomainRef",
     "CommDomainMember",
-    "GlobalCommDomainHandle",
     "GlobalCommDomainView",
 ]
 
@@ -313,7 +312,7 @@ class RemoteAddressSpace(IntEnum):
 
     ``HOST_INLINE`` carries the payload in the message itself rather than
     naming remote memory. ``REMOTE_WINDOW`` and ``UB_LDST`` are protocol
-    placeholders: the shipped host_tcp transport uses host-side session buffers.
+    placeholders: Direct MPI uses host-side session buffers.
     """
 
     HOST_INLINE = 1
@@ -348,8 +347,9 @@ class RemoteBufferHandle:
     """
 
     __slots__ = (
-        "_worker_id",
-        "_owner_worker_id",
+        "_worker_slot",
+        "_owner_slot",
+        "_logical_ids",
         "_buffer_id",
         "_generation",
         "_import_id",
@@ -387,14 +387,17 @@ class RemoteBufferHandle:
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
         session_owner: tuple[bytes, int] | None = None,
+        logical_ids: tuple[int, ...] = (),
         _internal_token: object | None = None,
     ) -> None:
         address_space = RemoteAddressSpace(int(address_space))
         if _internal_token is not _REMOTE_BUFFER_HANDLE_TOKEN:
             raise TypeError("RemoteBufferHandle values are returned by Worker.remote_malloc/import")
 
-        self._worker_id = int(worker_id)
-        self._owner_worker_id = int(worker_id if owner_worker_id is None else owner_worker_id)
+        # Wire descriptors use dense slots. Public IDs stay stable even after session shutdown.
+        self._logical_ids = logical_ids
+        self._worker_slot = int(worker_id)
+        self._owner_slot = int(worker_id if owner_worker_id is None else owner_worker_id)
         self._buffer_id = int(buffer_id)
         self._generation = int(generation)
         self._import_id = int(import_id)
@@ -412,9 +415,9 @@ class RemoteBufferHandle:
         self._owner_import_ref_token = owner_import_ref_token
         self._session_owner = session_owner
 
-        if self._worker_id < 0:
+        if self._worker_slot < 0:
             raise ValueError("RemoteBufferHandle.worker_id must be non-negative")
-        if self._owner_worker_id < 0:
+        if self._owner_slot < 0:
             raise ValueError("RemoteBufferHandle.owner_worker_id must be non-negative")
         if self._buffer_id < 0 or self._generation < 0 or self._import_id < 0:
             raise ValueError("RemoteBufferHandle ids must be non-negative")
@@ -424,7 +427,7 @@ class RemoteBufferHandle:
             raise ValueError("RemoteBufferHandle.offset must be non-negative")
         if self._address_space != RemoteAddressSpace.HOST_INLINE and self._buffer_id == 0:
             raise ValueError("RemoteBufferHandle.buffer_id must be non-zero for remote buffers")
-        if self._address_space == RemoteAddressSpace.REMOTE_DEVICE and self._worker_id != self._owner_worker_id:
+        if self._address_space == RemoteAddressSpace.REMOTE_DEVICE and self._worker_slot != self._owner_slot:
             raise ValueError("REMOTE_DEVICE handles must be consumed on their owner worker")
         if (
             self._address_space in (RemoteAddressSpace.REMOTE_WINDOW, RemoteAddressSpace.UB_LDST)
@@ -435,7 +438,7 @@ class RemoteBufferHandle:
             raise ValueError("RemoteBufferHandle.access_flags contains unknown bits")
 
     @classmethod
-    def _from_remote_allocation(
+    def _from_remote_allocation(  # noqa: PLR0913
         cls,
         *,
         worker_id: int,
@@ -448,6 +451,7 @@ class RemoteBufferHandle:
         ub_ldst_va: int = 0,
         released: bool = False,
         session_owner: tuple[bytes, int] | None = None,
+        logical_ids: tuple[int, ...] = (),
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -464,6 +468,7 @@ class RemoteBufferHandle:
             access_flags=3,
             released=released,
             session_owner=session_owner,
+            logical_ids=logical_ids,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -487,6 +492,7 @@ class RemoteBufferHandle:
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
         session_owner: tuple[bytes, int] | None = None,
+        logical_ids: tuple[int, ...] = (),
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -505,18 +511,19 @@ class RemoteBufferHandle:
             owner_handle_ref=owner_handle_ref,
             owner_import_ref_token=owner_import_ref_token,
             session_owner=session_owner,
+            logical_ids=logical_ids,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
     @property
     def worker_id(self) -> int:
         """Worker holding this reference — the importer, for an imported handle."""
-        return self._worker_id
+        return self._logical_ids[self._worker_slot] if self._logical_ids else self._worker_slot
 
     @property
     def owner_worker_id(self) -> int:
         """Worker that owns the underlying allocation."""
-        return self._owner_worker_id
+        return self._logical_ids[self._owner_slot] if self._logical_ids else self._owner_slot
 
     @property
     def import_id(self) -> int:
@@ -735,7 +742,7 @@ class RemoteBufferExport:
     @property
     def owner_worker_id(self) -> int:
         """Worker that owns the exported allocation."""
-        return self._owner_worker_id
+        return self._owner_handle.owner_worker_id if self._owner_handle is not None else self._owner_worker_id
 
     @property
     def address_space(self) -> RemoteAddressSpace:
@@ -883,6 +890,7 @@ class _RemoteTaskArgsStorage:
     domain_contexts: list[_DomainContextBinding]
 
 
+_CALLABLE_ARGUMENTS: weakref.WeakKeyDictionary[TaskArgs, list[CallableHandle]] = weakref.WeakKeyDictionary()
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
 _TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
@@ -903,7 +911,7 @@ def _sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> 
 
     desc = _RemoteTensorDesc(
         address_space=handle.address_space,
-        owner_worker_id=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle.owner_worker_id,
+        owner_worker_id=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._owner_slot,
         buffer_id=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._buffer_id,
         offset=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._offset + ref.offset,
         nbytes=int(nbytes),
@@ -956,7 +964,7 @@ def _task_args_add_tensor(
             # A remote placeholder is still a normal Tensor record on the wire: its descriptor
             # spans the complete handle backing, while the sidecar records this view's nbytes.
             nbytes=int(handle.nbytes),
-            owner_worker_id=0 if inline else int(handle.owner_worker_id),
+            owner_worker_id=0 if inline else int(handle._owner_slot),
             buffer_id=0 if inline else int(handle._buffer_id),
             generation=0 if inline else int(handle._generation),
             address_space=(
@@ -970,10 +978,35 @@ def _task_args_add_tensor(
     _TASK_ARGS_ADD_TENSOR(self, tensor, tag, transfer=transfer)
 
 
+def _task_args_add_handle(self: TaskArgs, handle: CallableHandle) -> None:
+    """Pass a registration to a child scheduler, independently of tensor and scalar indices."""
+    from .callable_identity import CallableHandle
+
+    if not isinstance(handle, CallableHandle):
+        raise TypeError("add_handle expects a CallableHandle returned by Worker.register")
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        _CALLABLE_ARGUMENTS.setdefault(self, []).append(handle)
+
+
+def _task_args_handle(self: TaskArgs, index: int) -> CallableHandle:
+    """Return a registration in this scheduler's own callable registry."""
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        refs = _CALLABLE_ARGUMENTS.get(self, ())
+        if type(index) is not int or not 0 <= index < len(refs):
+            raise IndexError("TaskArgs handle index out of range")
+        return refs[index]
+
+
+def _callable_arguments(args: TaskArgs) -> tuple[CallableHandle, ...]:
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        return tuple(_CALLABLE_ARGUMENTS.get(args, ()))
+
+
 def _task_args_clear(self: TaskArgs) -> None:
     _TASK_ARGS_CLEAR(self)
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
+        _CALLABLE_ARGUMENTS.pop(self, None)
 
 
 def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
@@ -984,7 +1017,7 @@ def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
     worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
     """
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
-        if self in _REMOTE_TASK_ARGS_STORAGE:
+        if self in _REMOTE_TASK_ARGS_STORAGE or self in _CALLABLE_ARGUMENTS:
             return None
         return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
 
@@ -1005,6 +1038,8 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
     storage.domain_contexts.append(binding)
 
 
+TaskArgs.add_handle = _task_args_add_handle
+TaskArgs.handle = _task_args_handle
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
@@ -1244,6 +1279,8 @@ class CommDomainHandle:
         "_initialization_failed",
         "_domain_ranks",
         "_borrowed",
+        "_node_slots",
+        "_worker_slots",
         "_release_fn",
         "_run_use_lock",
         "_run_uses",
@@ -1281,7 +1318,7 @@ class CommDomainHandle:
         "_request_error",
     )
 
-    def __init__(  # noqa: PLR0913 -- preserve the L3 and legacy L4 constructor keywords
+    def __init__(  # noqa: PLR0913 -- domain coordinates, lifetime and backing storage
         self,
         *,
         name: str,
@@ -1318,7 +1355,10 @@ class CommDomainHandle:
         self._request_owner = None
         self._request_required = False
         self._request_error = None
-        self.workers = tuple(workers)
+        # Copy, release and CCU control retain the native routes even when the
+        # public domain reports sparse IDs from the declaration.
+        self._node_slots = tuple(member.node_worker_id for member in members)
+        self._worker_slots = self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
         self.allocation_id = int(allocation_id)
         self._global = domain_id is not None
@@ -1623,10 +1663,6 @@ class CommDomainHandle:
         else:
             state = "live"
         return f"CommDomainHandle(name={self.name!r}, workers={self.workers}, {state})"
-
-
-# The legacy L4 spelling denotes the same owning handle type.
-GlobalCommDomainHandle = CommDomainHandle
 
 
 class GlobalCommDomainView:
@@ -2198,7 +2234,7 @@ class ChipWorker:
             handle: ``CallableHandle`` returned by ``register_callable``.
             args: TaskArgs with scalar values, HOST/NONE controls (HBG), and
                 contiguous HOST/H2D tensors.
-                DEVICE descriptors require Worker(level=2).submit, which validates
+                DEVICE descriptors require an L2 Worker.submit, which validates
                 their live source registration. ChipStorageTaskArgs is accepted
                 for compatibility with callers supplying resolved addresses.
             config: Optional CallConfig. If None, a default is created.
@@ -2226,7 +2262,7 @@ class ChipWorker:
                 for i in range(args.tensor_count()):
                     if args.tensor(i).buffer.address_space == AddressSpace.DEVICE:
                         raise ValueError(
-                            f"ChipWorker.run: argument {i} is DEVICE; use Worker(level=2).submit "
+                            f"ChipWorker.run: argument {i} is DEVICE; use an L2 Worker.submit "
                             "for source registration and lifetime validation"
                         )
                     if args.transfer(i) == TensorTransfer.NONE:
@@ -2234,7 +2270,7 @@ class ChipWorker:
                     if args.transfer(i) != TensorTransfer.H2D:
                         raise ValueError(
                             f"ChipWorker.run: argument {i} requires NONE or H2D; "
-                            "use Worker(level=2).submit for MAP preparation and lifetime validation"
+                            "use an L2 Worker.submit for MAP preparation and lifetime validation"
                         )
                     tensor = args.tensor(i)
                     expected = 1

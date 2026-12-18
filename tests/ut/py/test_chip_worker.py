@@ -33,6 +33,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _ChipRunCancelledBeforeLaunch,
     _ChipWorker,
 )
+from simpler import WorkerSpec
 from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
@@ -161,10 +162,15 @@ class TestRuntimeEnv:
     @pytest.mark.parametrize("mode", ["group", "independent"])
     def test_worker_rejects_calendar_placement_option(self, mode):
         with pytest.raises(TypeError, match="calendar_phase_selection"):
-            Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], calendar_phase_selection=mode)
+            Worker(
+                WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+                platform="a5",
+                runtime="host_build_graph",
+                calendar_phase_selection=mode,
+            )
 
     def test_worker_rejects_invalid_capacity_before_startup(self):
-        worker = Worker(level=2)
+        worker = Worker(WorkerSpec(2, device_id=0))
         try:
             with pytest.raises(ValueError):
                 worker.init(runtime_env=RuntimeEnv(ring_task_window=3))
@@ -929,10 +935,8 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
     depth = request.param
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
     )
@@ -984,10 +988,8 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
     )
@@ -1014,7 +1016,11 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
     assert control.test_progress_init() == 0
     binaries = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: binaries)
-    worker = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform="a2a3sim",
+        runtime="tensormap_and_ringbuffer",
+    )
     handle = worker.register(ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[]))
     worker.init()
 
@@ -1975,7 +1981,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-        worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="early_error", binary=b"\0", children=[])
         )
@@ -2079,7 +2085,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-        worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="host_build_graph")
+        worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="host_build_graph")
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="returned_error", binary=b"\0", children=[])
         )
@@ -2251,7 +2257,7 @@ class TestWorkerNativeChip:
         bins = SimpleNamespace(host_path=host, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
         monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
-        worker = Worker(level=2, device_id=0, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=0), platform=platform, runtime=runtime)
         try:
             worker.init(borrowed_context_generation=generation)
             native = worker._chip_worker
@@ -2282,7 +2288,7 @@ class TestWorkerNativeChip:
             pytest.fail("direct L2 must not construct the public ChipWorker wrapper")
 
         monkeypatch.setattr(worker_module, "ChipWorker", refuse_wrapper, raising=False)
-        owner = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        owner = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         target = ChipCallable.build(signature=[], func_name="native_owner", binary=b"\0", children=[])
         handle = owner.register(target)
         try:
@@ -2545,9 +2551,8 @@ class TestPublicWorkerBorrowed:
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
         workspace_options: dict[str, Any] = {"workspace_budget_bytes": budget} if budget else {}
         worker = Worker(
-            level=2,
-            device_id=0,
-            platform=options.get("platform", "a2a3"),
+            WorkerSpec(2, device_id=0),
+            platform=str(options.get("platform", "a2a3")),
             runtime="tensormap_and_ringbuffer",
             **workspace_options,
         )
@@ -2807,7 +2812,7 @@ class TestPublicWorkerBorrowed:
         assert report["budget_enforced"] == 1 and report["limit_bytes"] == 4096
 
     def test_sdma_is_rejected_before_startup(self):
-        worker = Worker(level=2, platform="a2a3", enable_sdma=True)
+        worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3", enable_sdma=True)
         with pytest.raises(ValueError, match="does not support SDMA"):
             worker.init(borrowed_context_generation=77)
         assert worker._lifecycle is _Lifecycle.NEW and worker._chip_worker is None
@@ -2858,13 +2863,15 @@ class TestPublicWorkerBorrowed:
 
     @pytest.mark.parametrize("generation", [0, -1, True, 1.5, 1 << 64])
     def test_invalid_generation_is_rejected_before_startup(self, generation):
-        worker = Worker(level=2, platform="a2a3")
+        worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3")
         with pytest.raises((TypeError, ValueError)):
             worker.init(borrowed_context_generation=generation)
         assert worker._lifecycle is _Lifecycle.NEW and worker._chip_worker is None
         worker.close()
 
-    @pytest.mark.parametrize("options", [{"level": 3}, {"level": 2, "platform": "a2a3sim"}])
+    @pytest.mark.parametrize(
+        "options", [{"spec": WorkerSpec(3)}, {"spec": WorkerSpec(2, device_id=0), "platform": "a2a3sim"}]
+    )
     def test_borrowed_context_does_not_cross_a_hierarchy_or_simulator(self, options):
         worker = Worker(**options)
         with pytest.raises(ValueError, match="direct L2|onboard"):
@@ -2873,7 +2880,7 @@ class TestPublicWorkerBorrowed:
         worker.close()
 
     def test_hierarchical_submit_refuses_a_process_local_stream(self):
-        worker = Worker(level=3)
+        worker = Worker(WorkerSpec(3))
         with pytest.raises(ValueError, match="direct L2"):
             worker.submit(lambda *_: None, caller_stream=0x1234)
         assert worker._lifecycle is _Lifecycle.NEW
@@ -3206,7 +3213,7 @@ class TestChipWorkerExecutionEnvironment:
         native = _ChipWorker()
         options = {"borrowed_context_generation": 77} if borrowed else {}
         native.init(str(runtime), os.devnull, os.devnull, "", 0, **options)
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         owner._chip_worker = native
         owner._lifecycle = _Lifecycle.READY
         try:
@@ -3250,7 +3257,7 @@ class TestChipWorkerBorrowedInit:
         observer = ctypes.CDLL(str(runtime))
         native = _ChipWorker()
         native.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         fences = []
 
         def wait(timeout):
@@ -3329,7 +3336,7 @@ class TestChipWorkerBorrowedInit:
         observer = ctypes.CDLL(str(runtime))
         native = _ChipWorker()
         native.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         owner._chip_worker = native
         owner._lifecycle = _Lifecycle.READY
         try:
@@ -3357,7 +3364,7 @@ class TestChipWorkerBorrowedInit:
         observer = ctypes.CDLL(str(runtime))
         chip = ChipWorker()
         chip._impl.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         owner._chip_worker = chip._impl
         owner._lifecycle = _Lifecycle.READY
         memory = owner.device_memory()
@@ -3397,7 +3404,7 @@ class TestChipWorkerBorrowedInit:
             chip.finalize()
 
     def test_operation_preflight_releases_lifecycle_lock(self):
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         started = threading.Event()
         acquired = threading.Event()
         errors = []
@@ -3486,7 +3493,7 @@ class TestChipWorkerBorrowedInit:
 
         chip = ChipWorker()
         chip._impl = ControlledSubmission()
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         target = ChipCallable.build(signature=[], func_name="control", binary=b"\0", children=[])
         handle = owner.register(target)
         alias = None if operation == "unregister_last" else owner.register(target)
@@ -3552,7 +3559,7 @@ class TestChipWorkerBorrowedInit:
         observer = ctypes.CDLL(str(runtime))
         chip = ChipWorker()
         chip._impl.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
-        owner = Worker(level=2)
+        owner = Worker(WorkerSpec(2, device_id=0))
         owner._chip_worker = chip._impl
         owner._lifecycle = _Lifecycle.READY
         try:
@@ -4217,7 +4224,7 @@ class TestMailboxConfigRoundtrip:
         ranked = _read_config_from_mailbox(memoryview(buf), chip_rank=2, capture_index=7)
         assert ranked.output_prefix == "/tmp/out/rank2/d7"
 
-        level_worker = Worker(level=3, num_sub_workers=0)
+        level_worker = Worker(WorkerSpec(3))
         level_worker._topology_worker_id = 5
         nested = _read_config_from_mailbox(
             memoryview(buf),
@@ -4230,8 +4237,8 @@ class TestMailboxConfigRoundtrip:
     def test_level_directory_needs_both_a_prefix_and_parent_identity(self):
         from simpler.worker import Worker, _level_capture_prefix  # noqa: PLC0415
 
-        unattached = Worker(level=3, num_sub_workers=0)
-        attached = Worker(level=3, num_sub_workers=0)
+        unattached = Worker(WorkerSpec(3))
+        attached = Worker(WorkerSpec(3))
         attached._topology_worker_id = 4
 
         assert _level_capture_prefix("/tmp/out", unattached) == "/tmp/out"

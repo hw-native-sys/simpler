@@ -18,6 +18,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -147,10 +149,9 @@ def run(platform: str, device_id: int) -> int:
     chip_callable = build_chip_callable(platform)
     for label, ring in RING_CONFIGS:
         worker = Worker(
-            level=2,
+            WorkerSpec(2, device_id=device_id),
             platform=platform,
             runtime="tensormap_and_ringbuffer",
-            device_id=device_id,
         )
         try:
             chip_handle = worker.register(chip_callable)

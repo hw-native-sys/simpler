@@ -17,6 +17,7 @@ No NPU device — L3 uses a SubWorker.
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -36,8 +37,9 @@ def test_l4_l3_reexport_to_sub():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)  # compute leaf writes through the mapped, re-exported backing
 
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
+    l3 = WorkerSpec(3, name="node", children=[WorkerSpec(kind="sub")])
+    w4 = Worker(WorkerSpec(4, children=[l3, WorkerSpec(kind="sub")]))
+    l3_sub_handle = w4.register(l3_sub, subtree=w4.topology["node"])
 
     def l3_orch(orch, args, config):
         # A TaskArgs whose tensors are re-exported onto L3 (each level sees only its own handles).
@@ -45,10 +47,8 @@ def test_l4_l3_reexport_to_sub():
         sa.add_tensor(args.tensor(0), TensorArgType.INOUT)
         orch.submit_sub(l3_sub_handle, sa)
 
-    w4 = Worker(level=4, num_sub_workers=1)
     w4.register(lambda args: None)  # a sub child so create_buffer has a forked child to satisfy
     l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
     w4.init()
 
     t = None
@@ -80,8 +80,9 @@ def test_l4_l3_reexport_carries_scalars(transfer):
         a[0] = float(args.scalar(0))
         a[1] = float(args.scalar(1))
 
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
+    l3 = WorkerSpec(3, name="node", children=[WorkerSpec(kind="sub")])
+    w4 = Worker(WorkerSpec(4, children=[l3, WorkerSpec(kind="sub")]))
+    l3_sub_handle = w4.register(l3_sub, subtree=w4.topology["node"])
 
     def l3_orch(orch, args, config):
         if args.scalar_count() != 2:
@@ -93,10 +94,8 @@ def test_l4_l3_reexport_carries_scalars(transfer):
             sa.add_scalar(args.scalar(i))
         orch.submit_sub(l3_sub_handle, sa)
 
-    w4 = Worker(level=4, num_sub_workers=1)
     w4.register(lambda args: None)
     l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
     w4.init()
 
     t = None
@@ -135,7 +134,7 @@ def test_reexport_preserves_canonical_identity():
         nbytes=1024,
         body=(0xDEAD0000).to_bytes(8, "little"),
     )
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     h_prime = w._reexport(source)
     assert h_prime.identity == src_identity  # identity invariant across the edge
     assert h_prime.base == 0 and h_prime.shm is None  # no map on the forwarding hop

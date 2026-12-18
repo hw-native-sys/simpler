@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from struct import Struct
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -26,12 +27,9 @@ from tests.st.worker.comm_region._hbg_direct import _RUNTIME, build_hbg_callable
 def test_a3_hbg_direct_mpi(st_platform, st_device_ids, level, require_mpi):
     require_mpi(native=True, default_mpich=True)
     devices = [int(device) for device in st_device_ids[:2]]
-    declaration = None
-    if level == 4:
-        declaration = {
-            "children": [{"device_ids": [device], "platform": st_platform, "runtime": _RUNTIME} for device in devices]
-        }
-    check_hbg_tree(build_hbg_callable(st_platform), platform=st_platform, device=devices, deployment=declaration)
+    chips = [WorkerSpec(2, device_id=d) for d in devices]
+    children = chips if level == 3 else [WorkerSpec(3, children=[chip]) for chip in chips]
+    check_hbg_tree(build_hbg_callable(st_platform), platform=st_platform, spec=WorkerSpec(level, children=children))
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -51,7 +49,11 @@ def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids, requir
     tile = Struct(f"<{tile_elements}f")
     chip = _HbgVectorScene().build_callable(st_platform)
     with (
-        Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids) as worker,
+        Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+            platform=st_platform,
+            runtime=_RUNTIME,
+        ) as worker,
         ExitStack() as buffers,
     ):
         handle = worker.register(chip)

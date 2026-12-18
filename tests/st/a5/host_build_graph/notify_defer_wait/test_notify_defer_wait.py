@@ -21,7 +21,7 @@ def notify_orchestration(orch, callables, task_args, config):
     count = int(task_args.elements)
     with orch.allocate_domain(
         name="notifications",
-        workers=list(range(ranks)),
+        members=list(range(ranks)),
         window_size=ranks * (count * 4 + 128) + 4096,
         buffers=[
             CommBufferSpec(name="mailbox", dtype="float32", count=ranks * count, nbytes=ranks * count * 4),

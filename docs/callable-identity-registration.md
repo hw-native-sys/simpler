@@ -12,7 +12,7 @@ Related background:
 
 `callable-ipc-dynamic-register.md` is a historical note for the earlier
 cid-based IPC design; the hashid identity contract in this document is the
-source of truth. This document does not depend on `remote-l3-worker-design.md`.
+source of truth.
 Remote workers are outside the scope of this document.
 
 ## Overview
@@ -113,15 +113,16 @@ worker id, not an affinity selector, and not by itself a platform/runtime
 identity. Platform and runtime compatibility for chip callables is encoded in
 the `CHIP_CALLABLE` descriptor fields and revalidated by the target.
 
-Local namespace values:
+The resolver depends on the execution path.
 
 | Namespace | Callable kind | Resolver domain |
 | --------- | ------------- | --------------- |
 | `LOCAL_CHIP` | `CHIP_CALLABLE` | Chip execution registry. |
-| `LOCAL_PYTHON` | `PYTHON_SERIALIZED` | Python dispatch registry. |
+| `LOCAL_PYTHON` | `PYTHON_SERIALIZED` or `PYTHON_IMPORT` | Python dispatch registry. |
+| `REMOTE_TASK_DISPATCHER` | `PYTHON_IMPORT` | Direct MPI scheduler dispatch registry. |
 
 `LOCAL_CHIP` is used for an L2 `ChipWorker`, direct L3 chip children created
-from `device_ids`, and descendant chip registries reached by the existing
+from `WorkerSpec.children`, and descendant chip registries reached by the
 recursive `ChipCallable` cascade. All targets in one `LOCAL_CHIP` install must
 accept the descriptor's `target_arch`, `platform`, and `runtime`. If a future
 Worker supports heterogeneous chip targets, incompatible groups must use
@@ -137,7 +138,10 @@ are registered on that inner Worker separately.
 Worker topology:
 
 - `ChipCallable` targets produce `LOCAL_CHIP`.
-- Python callable targets produce `LOCAL_PYTHON`.
+- SubWorker tasks and local orchestration functions produce `LOCAL_PYTHON`.
+- Direct MPI orchestration functions produce `REMOTE_TASK_DISPATCHER`.
+  The [import descriptor](direct-mpi/protocol.md) includes the module,
+  qualified function name and sorted logical IDs of the selected schedulers.
 
 Submit APIs validate that the selected execution path can resolve the handle's
 namespace. For example, `submit_next_level` on an L3 Worker with chip children
@@ -200,6 +204,7 @@ Descriptor enum values:
 | ----- | ----- | ------- |
 | `callable_kind` | `1` | `CHIP_CALLABLE` |
 | `callable_kind` | `2` | `PYTHON_SERIALIZED` |
+| `callable_kind` | `3` | `PYTHON_IMPORT` |
 
 The implementation uses internal helpers for descriptor construction and
 hashing:
@@ -333,29 +338,28 @@ identifies the concrete serialized callable payload that was registered.
 
 ## Runtime Contracts
 
-Registration returns a callable handle, not an integer child slot:
+Registration returns a callable handle.
 
 ```python
-handle = Worker.register(callable)
+handle = worker.register(run_node, workers=[worker.topology["node"]])
 ```
 
-Registration uses whole-scope install. A successful `Worker.register` means
-every active child endpoint in the handle's `target_namespace` for this
-`Worker` has installed the callable identity. Registering to a user-selected
-worker subset is not part of this contract.
-`orch.submit_next_level(..., worker=...)` and
-`orch.submit_next_level_group(..., workers=...)` require exact submit-time
-placement; they do not define registration scope. NEXT_LEVEL placement uses
-stable worker ids. Local Python Worker children and remote L3 workers use ids
-returned by `add_worker(...)` / `add_remote_worker(...)`; L3 chip worker ids
-are the existing chip worker ids.
+The root registry is the default. Before `init()`, pass `subtree=` to
+register or unregister on a descendant scheduler. Within that registry,
+`workers=` restricts a Python task to direct SubWorkers or an orchestration
+function to direct child schedulers. Mailbox and Direct MPI accept the
+same importable function or `"module:qualname"` path. Pass a child
+registration through `TaskArgs.add_handle` and use `args.handle(index)`
+to resolve it in that scheduler's registry. Directed submissions must
+target eligible direct children by topology node or logical ID.
+See [Worker registration](design/worker-declarations.md#select-targets-for-registration-and-submission).
 
 `CallableHandle` is the public callable token returned by registration:
 
 ```python
 CallableHandle(
     hashid: str,
-    kind: Literal["CHIP_CALLABLE", "PYTHON_SERIALIZED"],
+    kind: Literal["CHIP_CALLABLE", "PYTHON_SERIALIZED", "PYTHON_IMPORT"],
     target_namespace: str,
 )
 ```

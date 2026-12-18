@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -124,7 +125,11 @@ def check_probe(worker, path, buffers, tensors, mode, native, token, owner):
 
 
 def configured_worker(platform):
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     return worker
 
@@ -241,7 +246,11 @@ def build_deployed_counter(platform):
 
 @pytest.mark.manual(["wsesim"])
 def test_deployment_sram_counter(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(build_deployed_counter(st_platform))
@@ -291,7 +300,11 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
     # The rotated consumer Block runs on PE 3 and PE 0. The gate reserves bit 0 for producers.
     consumer_mask = (1 << (1 + 3)) | (1 << (1 + 0))
     gate = counter.load_gate(tmp_path, "wse_counter_probe", consumer_mask)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(build_deployed_counter(st_platform))

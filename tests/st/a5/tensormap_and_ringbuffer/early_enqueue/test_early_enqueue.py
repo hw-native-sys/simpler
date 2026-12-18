@@ -1286,7 +1286,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
                     def graph(orch, _args, _cfg):
                         with orch.allocate_domain(
                             name="early_enqueue",
-                            workers=[0, 1],
+                            members=[0, 1],
                             window_size=4096,
                             memory_source=AddressSpace.HOST,
                         ):

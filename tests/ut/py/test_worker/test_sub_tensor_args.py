@@ -19,6 +19,7 @@ import ctypes
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     BackendKind,
@@ -43,7 +44,7 @@ _F32 = 0  # DataType.FLOAT32 value
 
 
 def test_alloc_shared_tensor_returns_managed_fork_handle():
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     hw.init()
     captured = {}
     try:
@@ -65,7 +66,7 @@ def test_alloc_shared_tensor_returns_managed_fork_handle():
 def test_create_buffer_at_l2_needs_no_child():
     # An L2 leaf has no forked children — it materializes the ref in-process itself — so create_buffer
     # must not require a child. The handle is a usable POSIX-shm backing.
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     h = w._create_buffer_locked(64)
     try:
         assert h.nbytes == 64
@@ -93,7 +94,7 @@ def test_l2_run_materializes_tensor_to_chip_args():
             captured["cid"] = cid
             captured["args"] = args
 
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     w._chip_worker = _FakeImpl()  # type: ignore[assignment]
     h = w._create_buffer_locked(16)  # 4 x f32
     try:
@@ -138,7 +139,7 @@ def test_make_tensor_arg_memoizes_handle_per_storage():
     # Every ref over the same torch storage shares one handle/identity (so deps key on it); a view's
     # byte_offset places it within that backing. A plain tensor is copy-on-write across the fork, so
     # the handle is FORK_COW and read-only — only share_memory_() earns a writable grant.
-    w = Worker(level=3, num_sub_workers=0)  # no init needed: make_tensor_arg only reads owner-side state
+    w = Worker(WorkerSpec(3))  # no init needed: make_tensor_arg only reads owner-side state
     t = torch.zeros(16, dtype=torch.float32)
     r1 = w.make_tensor_arg(t, shapes=(16,), dtype=_F32)
     r2 = w.make_tensor_arg(t[4:12], shapes=(8,), dtype=_F32)  # slice of same storage
@@ -159,7 +160,7 @@ def test_make_tensor_arg_share_memory_output_across_fork():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)
 
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     handle = hw.register(sub_fn)
     hw.init()  # forks the sub child, inheriting t's MAP_SHARED mapping at the same VA
     try:
@@ -179,7 +180,7 @@ def test_make_tensor_arg_share_memory_output_across_fork():
 def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
     source = torch.arange(4, dtype=torch.float32)
     target = torch.zeros_like(source).share_memory_()
-    worker = Worker(level=3, num_sub_workers=1)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
     def copy(args):
         source_view = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
@@ -219,7 +220,7 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
         src = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         torch.frombuffer(args[1].buffer, dtype=torch.float32, count=4).copy_(src)
 
-    hw = Worker(level=3, num_sub_workers=2)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")]))
     ph = hw.register(producer)
     ch = hw.register(consumer)
     hw.init()
@@ -253,7 +254,7 @@ def test_sub_worker_mapped_arg_readwrite():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)  # write through the mapped shared buffer
 
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     handle = hw.register(sub_fn)
     hw.init()
     t = None
@@ -284,7 +285,7 @@ def test_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size()
     storage would overrun the recorded nbytes, and two unrelated buffers would key to one node in
     the dependency graph.
     """
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     t = torch.zeros(64, dtype=torch.float32)
     base = int(t.untyped_storage().data_ptr())
 

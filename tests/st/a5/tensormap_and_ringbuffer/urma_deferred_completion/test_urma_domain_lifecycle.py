@@ -12,6 +12,7 @@
 import struct
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -42,11 +43,12 @@ def test_retained_urma_domain_release_preserves_other_domain(st_platform, st_dev
 def exercise_retained_domains(platform, device_ids, bc_members, scene):
     compiled = scene._compile_l3_callables(platform)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in device_ids[:_DEVICE_COUNT]],
+        ),
         platform=platform,
         runtime=scene._st_runtime,
-        device_ids=[int(device) for device in device_ids[:_DEVICE_COUNT]],
-        num_sub_workers=0,
     )
     chip = worker.register(compiled["urma_deferred_completion"])
     members = {"ab": (0, 1), "bc": bc_members}

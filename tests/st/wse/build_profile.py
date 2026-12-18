@@ -16,6 +16,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.platform_info import load_build_config
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -81,7 +83,11 @@ def probe(config, lib_dir=None, device_id=0):
     previous = RuntimeBuilder._LIB_DIR
     if lib_dir is not None:
         RuntimeBuilder._LIB_DIR = Path(lib_dir)
-    worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=device_id)
+    worker = Worker(
+        WorkerSpec(2, device_id=device_id),
+        platform="wsesim",
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         memory = worker.device_memory()

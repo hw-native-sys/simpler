@@ -46,7 +46,7 @@ direct `Worker` communication-domain walkthrough from construction through
 
 | Example | Mechanism | Devices |
 | ------- | --------- | ------- |
-| [`prefetch_async_demo/`](prefetch_async_demo/) | `TPREFETCH_ASYNC` over the runtime-injected SDMA workspace, provisioned once by `Worker(enable_sdma=True)` and injected into every kernel's `GlobalContext`. | 1 |
+| [`prefetch_async_demo/`](prefetch_async_demo/) | `TPREFETCH_ASYNC` over the runtime-injected SDMA workspace, provisioned once by `Worker(spec, enable_sdma=True)` and injected into every kernel's `GlobalContext`. | 1 |
 | [`sdma_async_completion_demo/`](sdma_async_completion_demo/) | `send_request_entry(async_ctx, SdmaTget(...))` submits an asynchronous SDMA GET from a peer's window slot and registers completion internally. | 2 |
 | [`rdma_async_completion_demo/`](rdma_async_completion_demo/) | One AIV per rank posts a 256-byte RDMA PUT and GET. After both ranks finish, the host checks each destination against the corresponding peer source. | 2 RoCE-capable A3 devices |
 

@@ -23,6 +23,7 @@ import threading
 from pathlib import Path
 
 import main as reference
+from simpler import WorkerSpec
 
 _SELECTIONS = (False, True, True, False)
 _KERNEL = Path(__file__).with_name("kernels") / "scope_statistics_orchestration.cpp"
@@ -149,7 +150,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
     frames, queued, runs = [], [], []
     retired = False
     try:
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         handle = worker.register(_compile(runtime, platform=platform))
         worker.init(borrowed_context_generation=1)
         frames, references = reference._prepare_frames(torch, worker, handle, stream, raw_stream, len(_SELECTIONS))

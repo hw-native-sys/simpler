@@ -17,6 +17,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -105,12 +107,10 @@ def run(platform: str, device_id: int) -> int:
     expected = [a + b for a, b in zip(host_a, host_b)]
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
     )
 
     print(f"[worker_runtime_env] compiling kernels for {platform}...")

@@ -14,6 +14,8 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 if __name__ == "__main__" and not __package__:
     # The scene precompiler imports simpler_setup from this checkout and caches kernels under its build directory.
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -108,11 +110,9 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
         raise ValueError("aiv_blocks must be 1 or 4")
     depth = 2 if staged else 1
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
         platform="a5",
         runtime=runtime,
-        device_ids=list(devices),
-        num_sub_workers=0,
     )
     entry = worker.register(compiled)
     domains = {}

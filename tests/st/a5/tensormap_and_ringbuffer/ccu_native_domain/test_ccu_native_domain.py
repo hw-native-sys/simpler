@@ -17,7 +17,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from simpler import CcuConfig
+from simpler import CcuConfig, WorkerSpec
 from simpler.ccu import ChipCcuRunSet
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
@@ -85,11 +85,12 @@ def _build_callable(
 @pytest.mark.device_count(2)
 def test_registration_isolated_across_two_live_domains(st_platform, st_device_ids, tmp_path):
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     domains = []
     try:
@@ -146,11 +147,12 @@ def test_registration_isolated_across_two_live_domains(st_platform, st_device_id
 @pytest.mark.device_count(2)
 def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, tmp_path):
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     try:
         callable_handle = worker.register(_build_callable(tmp_path))
@@ -182,11 +184,12 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
     assert rounds > 0
     target = _build_callable(tmp_path)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     retained = []
     try:
@@ -257,11 +260,12 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
 @pytest.mark.device_count(2)
 def test_interleaved_callable_association_during_active_run(st_platform, st_device_ids, tmp_path, monkeypatch):
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     started_reader, started_writer = os.pipe()
     begin = ChipCcuRunSet.begin
@@ -345,11 +349,12 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
     monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", str(log_root))
     target = _build_callable(tmp_path)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     retained = []
     outputs = []
@@ -501,11 +506,12 @@ def _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, ca
     previous_level = logger.level
     logger.setLevel(logging.INFO)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     retained = []
     registrations = []
@@ -607,11 +613,12 @@ def test_register_and_launch_only_target_worker(st_platform, st_device_ids, tmp_
     previous_level = logger.level
     logger.setLevel(logging.INFO)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     retained = []
     registrations = []

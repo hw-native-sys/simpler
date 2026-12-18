@@ -14,12 +14,10 @@ from contextlib import contextmanager
 
 import pytest
 import torch
-from simpler.mpi_direct_supervisor import run_supervisor
+from simpler import Worker, WorkerSpec
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
@@ -69,18 +67,27 @@ def test_deferred_notify_local_and_remote_l2(
 
 def _network_worker(platform, device_ids, peer, remote_device_ids, network1_mpi):
     local_host, mpi_python = network1_mpi
-    remote_host = peer.endpoint.rsplit(":", 1)[0]
+    remote_host = peer.host
     return Worker(
-        level=3,
-        controller_host=local_host,
+        WorkerSpec(
+            3,
+            host=local_host,
+            children=[
+                WorkerSpec(
+                    2,
+                    device_id=device,
+                    host=None if i < len(device_ids) else remote_host,
+                )
+                for i, device in enumerate([*device_ids, *remote_device_ids])
+            ],
+        ),
+        transport="mpi",
         platform=platform,
         runtime=_RUNTIME,
         comm_profile=_PROFILE,
-        device_ids=[*device_ids, *remote_device_ids],
-        device_ips=[None] * len(device_ids) + [remote_host] * len(remote_device_ids),
         mpi_python_executable=mpi_python,
         startup_timeout_s=peer.session_timeout_s,
-        remote_session_timeout_s=peer.session_timeout_s,
+        session_timeout_s=peer.session_timeout_s,
     )
 
 
@@ -99,11 +106,10 @@ def test_deferred_notify_producer_failure(
     if st_platform == "a2a3":
         fabric.require_a3_fabric(st_device_ids[0])
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=st_device_ids,
-        remote_session_timeout_s=30,
+        session_timeout_s=30,
     )
     _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd, retained=retained)
 
@@ -250,7 +256,7 @@ def _run_deferred_notify(worker, targets, platform):
 
 
 @contextmanager
-def _deferred_notify_request(worker, targets, handle):
+def _deferred_notify_request(worker, targets, handle=None):
     scene = local_scene.TestDeferredNotifyDemo()
     expected = scene.generate_args({})
     scene.compute_golden(expected, {})
@@ -272,7 +278,8 @@ def _deferred_notify_request(worker, targets, handle):
             )
         )
 
-    def exchange(orch, _args, cfg):
+    def exchange(orch, request, cfg):
+        chip = request.handle(0) if handle is None else handle
         tasks = []
         for rank in range(local_scene.NRANKS):
             orch.copy_to_domain(domain, rank, bytes(64), buffer="notify_counter")
@@ -295,7 +302,7 @@ def _deferred_notify_request(worker, targets, handle):
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
             args.add_domain_context(domain, rank)
             tasks.append(args)
-        orch.submit_next_level_group(handle, tasks, cfg, workers=targets)
+        orch.submit_next_level_group(chip, tasks, cfg, workers=targets)
 
     def verify(orch, _args, _cfg):
         data = orch.copy_from_domain(domain, 0, nbytes, buffer="result")
@@ -324,11 +331,9 @@ class _NestedDeferredNotify:
         self.worker = worker
 
     @contextmanager
-    def task_scope(self, args):
+    def task_scope(self, _args):
         global _nested_exchange  # noqa: PLW0603 -- scoped bridge to the importable dispatcher
-        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4))
-        handle = get_inner_handle(digest.hex())
-        with _deferred_notify_request(self.worker, [0, 1], handle) as exchange:
+        with _deferred_notify_request(self.worker, [0, 1]) as exchange:
             _nested_exchange = exchange
             try:
                 yield
@@ -348,17 +353,15 @@ def _nested_orchestration(orch, args, config):
     _nested_exchange(orch, args, config)
 
 
-def _nested_controller(context):
-    (l3,) = context.topology.children_of(0)
-    assert len(context.topology.children_of(l3.rank)) == 2
-    worker = context.create_worker()
+def _nested_controller(worker, platform):
+    (l3,) = worker.topology.workers
+    assert len(l3.workers) == 2
     scene = local_scene.TestDeferredNotifyDemo()
-    chip = worker.register(scene._compile_l3_callables(l3.platform)["deferred_notify"])  # noqa: SLF001
-    dispatcher = worker.register(RemoteCallable(f"{__name__}:_nested_orchestration"), workers=[0])
+    program = scene._compile_l3_callables(platform)["deferred_notify"]  # noqa: SLF001
+    chip = worker.register(program, subtree=l3)
+    dispatcher = worker.register(_nested_orchestration, workers=[l3])
     args = TaskArgs()
-    digest = bytes(chip.digest)
-    for index in range(0, len(digest), 8):
-        args.add_scalar(int.from_bytes(digest[index : index + 8], "little"))
+    args.add_handle(chip)
     worker.init()
 
     def submit(orch, task, config):
@@ -367,41 +370,27 @@ def _nested_controller(context):
     worker.run(submit, args)
 
 
-def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):
-    topology = tmp_path / "nested-deferred-notify.json"
-    topology.write_text(
-        json.dumps(
-            {
-                "controller_host": host,
-                "executor_ranks": [
-                    {
-                        "rank": 1,
-                        "worker_id": 0,
-                        "host": host,
-                        "platform": platform,
-                        "runtime": _RUNTIME,
-                        "comm_profile": "sim" if platform.endswith("sim") else _PROFILE,
-                        "device_ids": list(devices),
-                        "device_ips": device_ips,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+def _run_nested_deferred_notify(capfd, platform, host, devices, peer=None, python_executable=None):
+    first, second = devices
+    node = WorkerSpec(
+        3,
+        children=[WorkerSpec(2, device_id=first), WorkerSpec(2, device_id=second, host=peer)],
     )
-    reports = {}
-    assert (
-        run_supervisor(
-            str(topology),
-            f"{__name__}:_nested_controller",
-            launcher_family="mpich",
-            python_executable=python_executable,
-            startup_by_rank={1: {"startup_hook": NodeStartupHook(f"{__name__}:_nested_hook").to_manifest()}},
-            cleanup_reports=reports,
-        )
-        == 0
-    )
-    assert [(rank, reports[rank].role, reports[rank].cleanup) for rank in sorted(reports)] == [
+    with Worker(
+        WorkerSpec(4, host=host, children=[node]),
+        startup_hook=NodeStartupHook(f"{__name__}:_nested_hook"),
+        platform=platform,
+        runtime=_RUNTIME,
+        transport="mpi",
+        mpi_python_executable=python_executable,
+    ) as worker:
+        _nested_controller(worker, platform)
+    reports = [
+        json.loads(line)["mpi_direct_cleanup"]
+        for line in capfd.readouterr().out.splitlines()
+        if line.startswith('{"mpi_direct_cleanup":')
+    ]
+    assert sorted((row["rank"], row["role"], row["cleanup"]) for row in reports) == [
         (0, "L4", "succeeded"),
         (1, "L3", "succeeded"),
         (2, "L2", "succeeded"),
@@ -415,11 +404,11 @@ def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=No
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
 @pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
-def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path, require_mpi):
+def test_nested_deferred_notify(st_platform, st_device_ids, capfd, require_mpi):
     require_mpi(native=True, default_mpich=True)
     if st_platform == "a2a3":
         fabric.require_a3_fabric(st_device_ids[0])
-    _run_nested_deferred_notify(tmp_path, st_platform, "127.0.0.1", st_device_ids)
+    _run_nested_deferred_notify(capfd, st_platform, "127.0.0.1", st_device_ids)
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -434,13 +423,13 @@ def test_nested_deferred_notify_remote(
     st_network1_peer,
     st_network1_remote_device_ids,
     st_network1_logs,
-    tmp_path,
+    capfd,
     require_mpi,
     network1_mpi,
 ):
     require_mpi(native=True, default_mpich=True)
     host, python = network1_mpi
-    peer = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    peer = st_network1_peer.host
     _run_nested_deferred_notify(
-        tmp_path, st_platform, host, [*st_device_ids, *st_network1_remote_device_ids], [None, peer], python
+        capfd, st_platform, host, [*st_device_ids, *st_network1_remote_device_ids], peer, python
     )

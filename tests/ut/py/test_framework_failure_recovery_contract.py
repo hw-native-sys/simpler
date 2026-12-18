@@ -103,7 +103,7 @@ def recording_transport(consumer, monkeypatch):
     class Worker:
         closed = False
 
-        def __init__(self, **kwargs):
+        def __init__(self, spec, **kwargs):
             workers.append(self)
             self.owner = threading.get_ident()
 

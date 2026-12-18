@@ -11,7 +11,8 @@ simpler/                  ← public runtime API (python/simpler/ in source)
   __init__.py
   env_manager.py          environment variable validation
   task_interface.py       wraps _task_interface nanobind module
-  worker.py               Worker (level=2 single-chip, level=3 distributed)
+  worker.py               Worker lifecycle and dispatch
+  worker_spec.py          WorkerSpec declarations and resolved WorkerTopology
   orchestrator.py         L3 orchestration helpers
 
 simpler_setup/            ← test framework + build/runtime assembly (simpler_setup/ in source)

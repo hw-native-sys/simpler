@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 from ._helpers import (
@@ -33,10 +34,8 @@ from ._helpers import (
 def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids):
     chip_callable = build_chip_callable(st_platform)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )

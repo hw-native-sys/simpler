@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from simpler import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
+from simpler import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig, WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.comm_domain import DomainConfig
 
@@ -119,7 +119,11 @@ def test_invalid_static_workspace_kind_is_rejected_by_compiler(tmp_path, kind):
 def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime, message):
     from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform=platform,
+        runtime=runtime,
+    )
     with pytest.raises(ValueError, match=message):
         worker._domain_config([0, 1], 4096, [], False, ("urma",))
 
@@ -129,7 +133,11 @@ def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime,
 def test_device_urma_configuration_preserves_ordered_members(members, runtime):
     from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime=runtime, device_ids=[1, 2, 3], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=1), WorkerSpec(2, device_id=2), WorkerSpec(2, device_id=3)]),
+        platform="a5",
+        runtime=runtime,
+    )
     config = worker._domain_config(members, 4096, [], False, ("urma",))
     assert config.members == members
     assert config.workspace_engines == ("urma",)
@@ -139,7 +147,11 @@ def test_host_urma_configuration_keeps_dense_prefix_requirement():
     from simpler.task_interface import AddressSpace  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     with pytest.raises(ValueError, match="dense prefix"):
         worker._domain_config([1, 0], 4096, [], False, ("urma",), AddressSpace.HOST)
 
@@ -147,7 +159,11 @@ def test_host_urma_configuration_keeps_dense_prefix_requirement():
 def test_single_rank_urma_configuration_is_delegated_to_provider():
     from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     config = worker._domain_config([0], 4096, [], False, ("urma",))
     assert config.members == (0,)
     assert config.workspace_engines == ("urma",)

@@ -16,6 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.ccu import ChipCcuBinding
 from simpler.comm_domain import DomainConfig
 from simpler.orchestrator import _callback_run
@@ -46,7 +47,6 @@ def test_registration_collective_carries_full_context_without_a_domain():
         _next_alloc_id=0,
         _ccu_registration_collectives={},
         _config={"device_ids": [3, 4, 5]},
-        _next_level_worker_ids=(),
         _ensure_comm_base=lambda: None,
     )
     assert Worker._ccu_registration_collective(worker, b"c" * 32) == [17, 17, 17]
@@ -78,7 +78,6 @@ def test_registration_collective_identity_survives_different_rank_histories():
         _next_alloc_id=7,
         _ccu_registration_collectives={},
         _config={"device_ids": [3, 4, 5]},
-        _next_level_worker_ids=(),
         _ccu_context_registrations={},
         _ensure_comm_base=lambda: None,
     )
@@ -183,7 +182,7 @@ def test_ccu_terminal_cleanup_joins_all_peers_and_retries_only_unfinished_phases
 
 
 def test_close_resumes_ccu_barrier_after_failed_run_and_failed_first_close():
-    parent = Worker(level=3, num_sub_workers=0)
+    parent = Worker(WorkerSpec(3))
     parent._config["device_ids"] = [0, 1]
     native = Mock()
     parent._worker = native

@@ -410,15 +410,15 @@ class Buffer:
     owner_worker_path_id: int = 0
     shm: SharedMemory | SharedMemoryAttachment | None = None
     base: int = 0
-    # Owner-side only, never serialized into the descriptor: which next-level worker a DEVICE_MALLOC
-    # backing lives on (0 for a host backing or an L2 own-device malloc). The device-pointer provenance
-    # guard and free/copy key on (owner_worker_id, base).
+    # Logical child ID for device storage, or 0 for a host backing or L2's own device.
     owner_worker_id: int = 0
     closed: bool = False
     # Owner-side only: whether the backing's name has actually been removed. Distinct from `closed`,
     # which is the derivation gate — a close() whose unlink raised leaves this false so a retry
     # attempts the unlink again.
     unlinked: bool = False
+    # The private registration snapshot routes native operations by slot. Neither ID is serialized in BufferDescriptor.
+    _owner_slot: int = field(default=0, kw_only=True, compare=False, repr=False)
     _remote_ref: tuple[int, int] | None = field(default=None, compare=False, repr=False)
     # Set only on a Buffer whose descriptor fields are final for the rest of its life — the private
     # snapshot `Worker._record_device_alloc` registers. `init=False` keeps `replace()` from carrying
@@ -875,7 +875,7 @@ def wrap_device_malloc(
     The backend body is the device pointer (u64 LE); the consumer materializes to that pointer with no
     mapping. The pointer is valid only on the chip that allocated it, so a tensor over this buffer must be
     dispatched only to that chip (a topology invariant, as for the former ``child_memory`` tensor).
-    ``owner_worker_id`` records which next-level worker the backing lives on for free/copy provenance.
+    ``owner_worker_id`` is the logical ID of the next-level worker that owns the backing.
     """
     identity = CanonicalIdentity(owner_instance_id, buffer_id, generation)
     return Buffer(
@@ -1086,7 +1086,7 @@ def select_adapter(
     The owner-nonce check is Worker-grained, not chip-grained (see ``ImportContext``): it cannot by
     itself tell apart two chips forked from the same multi-device Worker. The exact-chip half is
     the dispatch guard's (``Worker._child_prov_check_dispatch_locked``, which compares the private
-    registered snapshot's ``owner_worker_id``); this is the backstop for a path that arrives
+    registered snapshot's ``_owner_slot``); this is the backstop for a path that arrives
     without one.
     """
     if desc.address_space == AddressSpace.DEVICE:
@@ -1340,10 +1340,10 @@ class ImportContext:
     This is Worker-grained, not chip-grained: the nonce is minted once per Worker incarnation (in
     ``Worker.init()``), not once per chip, so a Worker with several ``device_ids`` gives all its
     chip children the same one — the wire ``BufferDescriptor`` has no field that distinguishes
-    siblings (``owner_worker_id`` is owner-side free/copy provenance, never serialized). A backing
+    siblings (the owner slot is local to the scheduler). A backing
     minted for chip 0 therefore also passes here on sibling chip 1. The exact-chip half is
     ``Worker._child_prov_check_dispatch_locked``, which compares the private registered snapshot's
-    ``owner_worker_id`` against the submitted target and holds that authorization through native
+    ``_owner_slot`` against the submitted target and holds that authorization through native
     submit. The chip-side nonce check is a backstop, not a replacement for the exact-worker gate.
 
     DEVICE-backing refusals are tagged ``RegionAccessReasonCode.UNSUPPORTED_ENDPOINT_RELATION``

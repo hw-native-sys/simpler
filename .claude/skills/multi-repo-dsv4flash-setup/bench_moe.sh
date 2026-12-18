@@ -10,8 +10,7 @@
 # Benchmark the DeepSeek-V4 FLASH distributed MoE with PYPTO_BENCH. Reads
 # fast_effective_us (the clean per-round fastest-rank metric) over 100 rounds.
 # Requires moe.py:36 edited to the desired experts-per-card (// 16 => 16/card)
-# and newest simpler carrying the _start_hierarchical idempotency guard, else
-# it dies with "Worker: add_worker after init". See SKILL.md §3.4 / §3.5.
+# and a distributed runner that uses WorkerSpec. See SKILL.md §3.4 / §3.5.
 #   usage: bench_moe.sh <SIMPLER_WORKTREE_ROOT> <DEVICE_LIST> [EP]
 #   e.g.:  bench_moe.sh "$PWD" 2,4 2
 set -uo pipefail
@@ -31,6 +30,6 @@ export PYPTO_BENCH=1
 cd "$ROOT/build/pypto-lib" || exit 1
 echo "=== MoE EP$EP, devs=$DEVS (per-card experts from moe.py:36 divisor) ==="
 python models/deepseek/v4/moe.py -p a2a3 -d "$DEVS" --ep "$EP" 2>&1 \
-  | grep -iE "fast_effective_us|effective_us|N_LOCAL|expert|PASS|FAIL|timed out|add_worker|Error" \
+  | grep -iE "fast_effective_us|effective_us|N_LOCAL|expert|PASS|FAIL|timed out|Error" \
   | awk 'NR<=15'
 echo DONE

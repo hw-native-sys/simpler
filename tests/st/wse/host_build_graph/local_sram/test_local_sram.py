@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 from simpler_setup.scene_test import _bound_host_logs
 from tests.st.wse.host_build_graph.counter import test_counter as counter
@@ -34,7 +34,11 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 @pytest.mark.manual(["wsesim"])
 def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
     capacities, sizes, global_bytes = fixed_layout()
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         memory = worker.device_memory()
@@ -151,7 +155,11 @@ def memory_args(worker, blocks, owner, stride=1, *, native=True, skew=False):
 @pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("blocks", [5, DEFAULT_CORES, DEFAULT_TOTAL_PES, DEFAULT_TOTAL_PES + 3])
 def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         handle = worker.register(build_memory_probe(st_platform))
@@ -177,7 +185,11 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
 
 @pytest.mark.manual(["wsesim"])
 def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         handle = worker.register(build_memory_probe(st_platform))
@@ -205,7 +217,7 @@ def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platf
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_direct_l2_rejects_fixed_window_allocation_aliases(tmp_path, st_platform, st_device_ids, reverse):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     signature = [D.INOUT, D.INOUT]
     compiled = build_callable(
         st_platform,

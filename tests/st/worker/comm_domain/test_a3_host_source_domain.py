@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 from _task_interface import _host_log_directory  # pyright: ignore[reportMissingImports]
+from simpler import WorkerSpec
 from simpler.task_interface import AddressSpace, ArgDirection, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -156,12 +157,10 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     prefix = 64
     engines = ("sdma",) if sdma else ()
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:2]]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=list(st_device_ids[:2]),
-        num_sub_workers=0,
         enable_sdma=sdma,
     )
     chip = worker.register(_build_sdma_callable(st_platform) if sdma else _build_tload_callable(st_platform, _RUNTIME))

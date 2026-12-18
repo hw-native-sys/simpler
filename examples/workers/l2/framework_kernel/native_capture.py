@@ -21,6 +21,8 @@ import json
 import os
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 POISON = -999.0
 INPUTS = (2, 7, 19)
 
@@ -190,7 +192,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     frames, ticket_slot, graph = [], [None], None
     try:
         callable = worker.register(helpers._compile(runtime, platform))

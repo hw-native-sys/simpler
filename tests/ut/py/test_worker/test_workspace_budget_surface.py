@@ -18,14 +18,15 @@ cases that drive the ledger itself.
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 
-_COMMON = {"platform": "a2a3", "runtime": "host_build_graph"}
+_COMMON: dict = {"platform": "a2a3", "runtime": "host_build_graph"}
 
 
 def _l2(**extra):
     from simpler.worker import Worker
 
-    return Worker(2, device_id=0, **_COMMON, **extra)
+    return Worker(WorkerSpec(2, device_id=0), **_COMMON, **extra)
 
 
 class _FakeImpl:
@@ -55,10 +56,10 @@ def test_a_non_integer_budget_is_refused_as_the_config_is_stored():
     from simpler.worker import Worker
 
     with pytest.raises(TypeError, match="workspace_budget_bytes must be an int"):
-        Worker(2, device_id=0, **_COMMON, workspace_budget_bytes="4mb")
+        Worker(WorkerSpec(2, device_id=0), **_COMMON, workspace_budget_bytes="4mb")
     # bool is an int subclass, and True would silently mean one byte.
     with pytest.raises(TypeError, match="workspace_budget_bytes must be an int"):
-        Worker(2, device_id=0, **_COMMON, workspace_budget_bytes=True)
+        Worker(WorkerSpec(2, device_id=0), **_COMMON, workspace_budget_bytes=True)
 
 
 def test_an_absent_budget_leaves_the_worker_unchanged():
@@ -98,7 +99,7 @@ def test_a_worker_owning_chip_children_refuses_the_budget_before_any_resource():
     and it fails before a mailbox, a pre-fork worker or a fork exists."""
     from simpler.worker import Worker
 
-    worker = Worker(3, device_ids=[0], num_sub_workers=0, **_COMMON, workspace_budget_bytes=1 << 20)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), **_COMMON, workspace_budget_bytes=1 << 20)
     with pytest.raises(ValueError, match="only supported on a same-process level-2 Worker"):
         worker._init_hierarchical()
     # Refused before it could allocate any startup resource.
@@ -201,7 +202,7 @@ def _l2_with_recording_chip(monkeypatch, **extra):
         worker_mod, "_initialize_chip_runtime", lambda chip, device, bins, **options: chip.init(device, bins, **options)
     )
     monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-    worker = worker_mod.Worker(2, device_id=0, **_COMMON, **extra)
+    worker = worker_mod.Worker(WorkerSpec(2, device_id=0), **_COMMON, **extra)
     worker._init_level2()
     return seen
 

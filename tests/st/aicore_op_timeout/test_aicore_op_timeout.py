@@ -21,6 +21,7 @@ import os
 import time
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
 from simpler.worker import Worker
 
@@ -64,10 +65,9 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
 
     chip_callable = _build_chip_callable(st_platform)
     worker = Worker(
-        level=2,
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
         platform=st_platform,
         runtime=RUNTIME,
-        device_id=int(st_device_ids[0]),
         enable_sdma=enable_sdma,
     )
     try:

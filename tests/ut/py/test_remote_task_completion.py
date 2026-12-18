@@ -9,7 +9,6 @@
 """A node hook retires invocation state only after the real command loop drains."""
 
 import ctypes
-import socket
 import struct
 from types import SimpleNamespace
 from typing import cast
@@ -17,11 +16,27 @@ from unittest.mock import Mock
 
 import pytest
 from _task_interface import _ChipRunCancelledBeforeLaunch
-from simpler import mpi_direct_runtime, remote_l3_session
+from simpler import WorkerSpec, mpi_direct_runtime, remote_l3_session
 from simpler.callable_identity import CallableHandle
-from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, decode_frame, encode_frame
+from simpler.remote_l3_protocol import (
+    CallableKind,
+    Frame,
+    FrameHeader,
+    FrameType,
+    RemoteTaskArgsWire,
+    TaskPayloadWire,
+    decode_frame,
+    encode_frame,
+)
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
+
+
+def _stub_task_decoder(monkeypatch, digest):
+    def decode(payload):
+        return TaskPayloadWire(digest, CallConfig(), RemoteTaskArgsWire((), (), (), payload))
+
+    monkeypatch.setattr(remote_l3_session, "decode_task_payload", decode)
 
 
 @pytest.mark.parametrize("failure", [None, "native", "callback"])
@@ -38,8 +53,11 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
     replies = []
 
     class Connection:
-        def sendall(self, data):
-            reply = decode_frame(data)
+        def receive_frame(self):
+            return next(frames)
+
+        def send_frame(self, header, payload):
+            reply = Frame(header, payload)
             replies.append(reply)
             if reply.header.frame_type == FrameType.COMPLETION:
                 events.append("reply")
@@ -59,20 +77,11 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
         if failure == "callback":
             raise RuntimeError("retirement failed")
 
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda conn: next(frames))
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda data: SimpleNamespace(
-            callable_digest=digest,
-            args=None,
-            config=CallConfig(),
-        ),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *a, **k: (TaskArgs(), []))
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, worker: prefix)
     remote_l3_session._run_command_loop(
-        cast(socket.socket, Connection()),
+        cast(mpi_direct_runtime._ExecutorChannel, Connection()),
         {"session_id": 1, "worker_id": 3},
         cast(Worker, InnerWorker()),
         manifest_dispatch_registry={digest: lambda *args: None},
@@ -109,25 +118,20 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
     if fatal:
         worker.run.side_effect = RuntimeError("device execution failed")
 
-    def read(_conn):
+    def read():
         frame = next(frames)
         received.append(frame.header.frame_type)
         return frame
 
-    def materialize(payload, *_args, **_kwargs):
-        if payload == b"reject":
+    def materialize(args, *_args, **_kwargs):
+        if args.inline_payload == b"reject":
             raise ValueError("stale buffer reference")
         return TaskArgs(), []
 
-    monkeypatch.setattr(remote_l3_session, "read_frame", read)
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
-    conn = Mock(sendall=lambda data: replies.append(decode_frame(data)))
+    conn = Mock(receive_frame=read, send_frame=lambda header, payload: replies.append(Frame(header, payload)))
 
     def run():
         remote_l3_session._run_command_loop(
@@ -188,7 +192,8 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
         events.append("execute-next")
         return SimpleNamespace(done=True, wait=Mock())
 
-    def materialize(payload, *_args, **_kwargs):
+    def materialize(args, *_args, **_kwargs):
+        payload = args.inline_payload
         events.append(f"materialize-{payload.decode()}")
         return TaskArgs(), [staged_backing] if payload == b"next" else []
 
@@ -223,15 +228,12 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
     worker._submit_cancellable_l2.return_value = successor, Mock()
     worker._chip_run_for.return_value = native
     worker.release_buffer.side_effect = lambda _: events.append("release-next")
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(commands))
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
-    conn = Mock(sendall=lambda data: replies.append(decode_frame(data)))
+    conn = Mock(
+        receive_frame=commands.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+    )
     remote_l3_session._run_command_loop(
         conn,
         {"session_id": 1, "worker_id": 3, "staging_grant": 2},
@@ -261,13 +263,13 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
 
 
 def test_early_launch_preserves_control_order_and_rejects_wrong_activation(monkeypatch):
-    channel = mpi_direct_runtime._ExecutorFrameSocket(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
+    channel = mpi_direct_runtime._ExecutorChannel(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
     control = encode_frame(FrameHeader(FrameType.CONTROL, 1, 3, 2), b"control")
     activation = encode_frame(FrameHeader(FrameType.TASK_ACTIVATE, 1, 3, 3), struct.pack("<Q", 10))
     incoming = iter([control, activation])
     monkeypatch.setattr(channel, "_poll_command", lambda: next(incoming))
     assert channel.defer_early_launch(9)
-    assert channel._receive_message() == control
+    assert channel.receive_frame() == decode_frame(control)
     with pytest.raises(RuntimeError, match="invalid MPI activation"):
         channel.defer_early_launch(9)
 
@@ -288,11 +290,7 @@ def _l2_executor_setup(monkeypatch):
     topology = Mock(controller_level=3, heartbeat_interval_s=1, session_timeout_s=5)
     topology.children_of.return_value = (spec,)
     topology.device_members.return_value = ()
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
     return worker, spec, topology, digest
 
@@ -300,8 +298,8 @@ def _l2_executor_setup(monkeypatch):
 def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
     output = ctypes.create_string_buffer(b"successor")
 
-    def materialize(payload, *_args, host_writebacks, **_kwargs):
-        if handoff and payload == b"next":
+    def materialize(args, *_args, host_writebacks, **_kwargs):
+        if handoff and args.inline_payload == b"next":
             host_writebacks.append(SimpleNamespace(base=ctypes.addressof(output), nbytes=len(output.value)))
         return TaskArgs(), []
 
@@ -312,7 +310,9 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
     def enqueue(kind, token, payload=b""):
         incoming.append(encode_frame(FrameHeader(kind, 1, 3, token), payload))
 
-    def send(_channel, raw):
+    def send(_channel, raw, tag):
+        if tag != mpi_direct_runtime.COMMAND_REPLY_TAG:
+            return
         frame = decode_frame(raw)
         replies.append(frame)
         if handoff and frame.header.frame_type == FrameType.COMPLETION and frame.header.sequence == 1:
@@ -334,8 +334,7 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
 
     enqueue(FrameType.TASK, 1, b"front")
     monkeypatch.setattr(mpi_direct_runtime, "_receive_frame", receive)
-    monkeypatch.setattr(mpi_direct_runtime._ExecutorFrameSocket, "sendall", send)
-    monkeypatch.setattr(mpi_direct_runtime._ExecutorFrameSocket, "_send", Mock())
+    monkeypatch.setattr(mpi_direct_runtime._ExecutorChannel, "_send", send)
     return output, replies, incoming, enqueue
 
 
@@ -493,18 +492,16 @@ def test_mpi_bad_stage_command_never_confirms_execution(monkeypatch, fault):
     commands = iter(frames)
     replies = []
     worker = Mock(level=2, _chip_worker=Mock(_run_slot_grant=3, _admissible_run_resource_sets=1))
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _: next(commands))
     if fault != "truncated_stage":
-        monkeypatch.setattr(
-            remote_l3_session,
-            "decode_task_payload",
-            lambda _: SimpleNamespace(callable_digest=digest, args=[], config=CallConfig()),
-        )
+        _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_a, **_k: (TaskArgs(), []))
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
     with pytest.raises((RuntimeError, ValueError), match="activation|staging|callable digest"):
         remote_l3_session._run_command_loop(
-            Mock(sendall=lambda raw: replies.append(decode_frame(raw))),
+            Mock(
+                receive_frame=commands.__next__,
+                send_frame=lambda header, payload: replies.append(Frame(header, payload)),
+            ),
             {"session_id": 1, "worker_id": 3, "staging_grant": 3},
             worker,
             {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
@@ -537,7 +534,8 @@ def test_l2_deep_queue_keeps_fifo_and_releases_each_slot(monkeypatch, depth, can
     backings = {token: Mock() for token in tokens}
     events = []
 
-    def materialize(payload, *_args, **_kwargs):
+    def materialize(args, *_args, **_kwargs):
+        payload = args.inline_payload
         events.append(payload)
         return TaskArgs(), [] if payload == b"front" else [backings[int(payload)]]
 
@@ -562,15 +560,12 @@ def test_l2_deep_queue_keeps_fifo_and_releases_each_slot(monkeypatch, depth, can
     chip_run = worker._chip_run_for.return_value
     chip_run.preparation_disposition = SimpleNamespace(name="NATIVE_PREPARED")
     chip_run.launched = True
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(commands))
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
-    conn = Mock(sendall=lambda data: replies.append(decode_frame(data)))
+    conn = Mock(
+        receive_frame=commands.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+    )
     remote_l3_session._run_command_loop(
         conn,
         {"session_id": 1, "worker_id": 3, "staging_grant": depth},
@@ -599,7 +594,10 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
     from simpler.worker import RunHandle  # noqa: PLC0415
 
     digest = bytes.fromhex("ab" * 32)
-    worker = Worker(level=2, platform="a2a3sim", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform="a2a3sim",
+    )
     run = RunHandle(worker, 42, ())
     native = Mock(preparation_disposition=SimpleNamespace(name="VALIDATED_ONLY"))
     native.activate.side_effect = RunPreparationRefused("activation refused")
@@ -609,7 +607,7 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
     monkeypatch.setattr(worker, "_submit_cancellable_l2", Mock(return_value=(run, Mock())))
     backing = Mock()
     released = Mock()
-    channel = mpi_direct_runtime._ExecutorFrameSocket(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
+    channel = mpi_direct_runtime._ExecutorChannel(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
     monkeypatch.setattr(channel, "_poll_command", lambda: None)
     monkeypatch.setattr(worker, "release_buffer", released)
     commands = iter(
@@ -619,16 +617,13 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
             Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 5), b""),
         )
     )
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(commands))
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda _: SimpleNamespace(callable_digest=digest, args=[], config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_a, **_kw: (TaskArgs(), [backing]))
     replies = []
     remote_l3_session._run_command_loop(
-        Mock(sendall=lambda data: replies.append(decode_frame(data))),
+        Mock(
+            receive_frame=commands.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+        ),
         {"session_id": 1, "worker_id": 3, "staging_grant": 2},
         worker,
         {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
@@ -724,16 +719,11 @@ def test_failed_front_retires_native_successor_before_closing_worker(
             else Frame(FrameHeader(FrameType.TASK_CANCEL, 1, 3, 2), b"")
         )
         frames = iter([next(frames), followup, Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b"")])
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
-    )
+    _stub_task_decoder(monkeypatch, digest)
     monkeypatch.setattr(
         remote_l3_session,
         "_materialize_task_args",
-        lambda payload, *_args, **_kwargs: (TaskArgs(), [Mock()] if payload == b"next" else []),
+        lambda args, *_args, **_kwargs: (TaskArgs(), [Mock()] if args.inline_payload == b"next" else []),
     )
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
     replies = []
@@ -742,7 +732,9 @@ def test_failed_front_retires_native_successor_before_closing_worker(
 
     def execute():
         remote_l3_session._run_command_loop(
-            Mock(sendall=lambda data: replies.append(decode_frame(data))),
+            Mock(
+                receive_frame=frames.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+            ),
             {"session_id": 1, "worker_id": 3, "staging_grant": 3},
             worker,
             {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},

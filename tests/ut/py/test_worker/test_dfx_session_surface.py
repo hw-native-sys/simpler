@@ -19,23 +19,27 @@ collector, its threads and the device-side producer directly.
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 
 
 def _session_worker():
     from simpler.worker import Worker
 
     return Worker(
-        3, device_ids=[0], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph", collect_across_runs=True
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        platform="a2a3sim",
+        runtime="host_build_graph",
+        collect_across_runs=True,
     )
 
 
-def _make_worker(level: int):
+def _make_worker(level: int, chips: int = 1):
     from simpler.worker import Worker
 
-    common = {"platform": "a2a3sim", "runtime": "host_build_graph"}
+    common: dict = {"platform": "a2a3sim", "runtime": "host_build_graph"}
     if level == 2:
-        return Worker(level, device_id=0, **common)
-    return Worker(level, device_ids=[0], num_sub_workers=0, **common)
+        return Worker(WorkerSpec(level, device_id=0), **common)
+    return Worker(WorkerSpec(level, children=[WorkerSpec(2, device_id=i) for i in range(chips)]), **common)
 
 
 def test_flush_diagnostics_requires_a_ready_worker():
@@ -114,7 +118,7 @@ def test_close_flush_shares_one_budget_across_chips(monkeypatch):
 
     monkeypatch.setattr(worker_mod, "_monotonic", lambda: clock["now"])
 
-    worker = _make_worker(3)
+    worker = _make_worker(3, chips=4)
     orch = _RecordingOrch()
     worker._orch = orch
     # Only counted, never mapped: this phase reads the child count.
@@ -142,7 +146,7 @@ def test_close_flush_aggregates_every_chips_failure():
             self.calls += 1
             raise RuntimeError(f"chip {worker_id} refused")
 
-    worker = _make_worker(3)
+    worker = _make_worker(3, chips=2)
     orch = _FailingOrch()
     worker._orch = orch
     worker._chip_shms = [object(), object()]

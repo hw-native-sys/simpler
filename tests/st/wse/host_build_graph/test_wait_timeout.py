@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -128,7 +129,11 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
     )
     maps_path = Path("/proc/self/maps")
     before_maps = {line.split()[-1] for line in maps_path.read_text().splitlines()} if maps_path.exists() else set()
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     run = None
     try:
         worker.init()

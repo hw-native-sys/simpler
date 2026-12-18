@@ -3235,6 +3235,29 @@ NB_MODULE(_task_interface, m) {
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
+        .def(
+            "_with_callable_refs",
+            [](const TaskArgs &self, nb::list digests) {
+                TaskArgs result = self;
+                for (nb::handle digest : digests) {
+                    const auto bytes = nb::cast<nb::bytes>(digest);
+                    CallableReference ref;
+                    if (bytes.size() != ref.size()) throw std::invalid_argument("invalid callable digest length");
+                    std::memcpy(ref.data(), bytes.c_str(), ref.size());
+                    result.add_callable_ref(ref);
+                }
+                return result;
+            }
+        )
+        .def(
+            "_callable_refs",
+            [](const TaskArgs &self) {
+                nb::list result;
+                for (const auto &ref : self.callable_refs())
+                    result.append(nb::bytes(ref.data(), ref.size()));
+                return result;
+            }
+        )
         .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
         .def(
             "_with_storage_references",
@@ -5093,6 +5116,8 @@ NB_MODULE(_task_interface, m) {
             for (uint32_t i = 0; i < view.ccu_binding_count; ++i)
                 bindings.push_back(view.ccu_binding(i));
             args.set_ccu_bindings(std::move(bindings));
+            for (uint32_t i = 0; i < view.callable_ref_count; ++i)
+                args.add_callable_ref(view.callable_ref(i));
             return args;
         },
         nb::arg("blob_ptr"), nb::arg("capacity"),

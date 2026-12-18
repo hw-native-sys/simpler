@@ -31,6 +31,7 @@ The flow under test:
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 
 
 def _sim_binaries():
@@ -56,12 +57,10 @@ def _make_worker(nranks: int):
     # to trigger the skip on absence.
     _ = bins
     return Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in range(nranks)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=list(range(nranks)),
-        num_sub_workers=0,
     )
 
 
@@ -79,7 +78,7 @@ class TestDynamicAllocateBasic:
         def orch_fn(orch, _args, _cfg):
             tp = orch.allocate_domain(
                 name="tp",
-                workers=[0, 1],
+                members=[0, 1],
                 window_size=4096,
                 buffers=[CommBufferSpec(name="scratch", dtype="float32", count=16, nbytes=64)],
             )
@@ -155,7 +154,7 @@ class TestDynamicAllocateContextManager:
         def orch_fn(orch, _args, _cfg):
             with orch.allocate_domain(
                 name="tp",
-                workers=[0, 1],
+                members=[0, 1],
                 window_size=4096,
                 buffers=[CommBufferSpec(name="scratch", dtype="float32", count=4, nbytes=64)],
             ) as tp:
@@ -189,12 +188,12 @@ class TestDynamicAllocateReuseName:
         ctx0_pairs: list[tuple[int, int]] = []  # (device_ctx, local_window_base) per allocation
 
         def orch_fn(orch, _args, _cfg):
-            a = orch.allocate_domain(name="tp", workers=[0, 1], window_size=4096)
+            a = orch.allocate_domain(name="tp", members=[0, 1], window_size=4096)
             alloc_ids.append(a.allocation_id)
             ctx0_pairs.append((int(a[0].device_ctx), int(a[0].local_window_base)))
             a.release()
 
-            b = orch.allocate_domain(name="tp", workers=[0, 1], window_size=4096)
+            b = orch.allocate_domain(name="tp", members=[0, 1], window_size=4096)
             alloc_ids.append(b.allocation_id)
             ctx0_pairs.append((int(b[0].device_ctx), int(b[0].local_window_base)))
             b.release()
@@ -229,10 +228,10 @@ class TestDynamicAllocateDuplicateName:
         captured: dict[str, object] = {}
 
         def orch_fn(orch, _args, _cfg):
-            handle = orch.allocate_domain(name="tp", workers=[0, 1], window_size=4096)
+            handle = orch.allocate_domain(name="tp", members=[0, 1], window_size=4096)
             try:
                 with pytest.raises(ValueError, match="already live"):
-                    orch.allocate_domain(name="tp", workers=[0, 1], window_size=4096)
+                    orch.allocate_domain(name="tp", members=[0, 1], window_size=4096)
                 captured["reached_assertion"] = True
             finally:
                 handle.release()
@@ -259,7 +258,7 @@ class TestDynamicAllocateExceptionUnwind:
         sentinel = RuntimeError("orch boom")
 
         def orch_fn(orch, _args, _cfg):
-            _ = orch.allocate_domain(name="tp", workers=[0, 1], window_size=4096)
+            _ = orch.allocate_domain(name="tp", members=[0, 1], window_size=4096)
             # Intentionally do NOT release.  Worker.run's finally should
             # call _release_all_live_domains before propagating.
             raise sentinel
@@ -299,8 +298,8 @@ class TestDynamicAllocateInterleavedSubsets:
         captured: dict[str, object] = {}
 
         def orch_fn(orch, _args, _cfg):
-            even = orch.allocate_domain(name="even", workers=[0, 2], window_size=4096)
-            odd = orch.allocate_domain(name="odd", workers=[1, 3], window_size=4096)
+            even = orch.allocate_domain(name="even", members=[0, 2], window_size=4096)
+            odd = orch.allocate_domain(name="odd", members=[1, 3], window_size=4096)
             try:
                 captured["even_workers"] = even.workers
                 captured["odd_workers"] = odd.workers
@@ -353,8 +352,8 @@ class TestDynamicAllocateInterleavedSubsets:
         captured: dict[str, object] = {}
 
         def orch_fn(orch, _args, _cfg):
-            left = orch.allocate_domain(name="left", workers=[0, 1, 2], window_size=4096)
-            right = orch.allocate_domain(name="right", workers=[1, 2, 3], window_size=4096)
+            left = orch.allocate_domain(name="left", members=[0, 1, 2], window_size=4096)
+            right = orch.allocate_domain(name="right", members=[1, 2, 3], window_size=4096)
             try:
                 # On the chips that participate in both, the two contexts
                 # must be independent: different device_ctx + different

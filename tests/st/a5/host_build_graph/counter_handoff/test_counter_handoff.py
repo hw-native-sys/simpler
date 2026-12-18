@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -49,7 +50,11 @@ def build_callable(platform):
 
 @contextmanager
 def initialized_worker(platform, device, callable_):
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device)
+    worker = Worker(
+        WorkerSpec(2, device_id=device),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     try:
         handle = worker.register(callable_)
         worker.init()

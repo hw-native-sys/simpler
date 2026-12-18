@@ -22,12 +22,12 @@ and CommDomain carved buffers.
 from __future__ import annotations
 
 import contextlib
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import simpler.orchestrator as orch_mod
 from _task_interface import DataType, TensorArgType
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -42,7 +42,7 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import TaskArgs
+from simpler.task_interface import CommDomainHandle, TaskArgs
 from simpler.worker import Worker, _Lifecycle
 
 _F32 = 0  # DataType.FLOAT32 value
@@ -58,7 +58,7 @@ def _release_module_host_buffer():
 
 
 def _l3() -> Worker:
-    return Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    return Worker(WorkerSpec(3), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
 
 def _l3_ready(malloc_ret: int = 0x1000, *, chips: int = 2) -> tuple[Worker, MagicMock]:
@@ -644,24 +644,21 @@ class TestSubmitDispatchGuard:
         fake.submit_next_level_group.assert_not_called()
 
     def test_local_callable_rejects_remote_worker_target(self, _fake_handle):
-        # A LOCAL_CHIP callable pinned to a remote worker id would enqueue on the
-        # remote endpoint, whose manifest lacks the local digest -> async unknown
-        # hashid. The Python guard rejects it up front; a local chip id passes.
-        w = Worker(level=4, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-        w._chip_shms = [object()]
-        w._remote_worker_ids = [7]
+        # A LOCAL_CHIP callable cannot be dispatched directly to an MPI scheduler.
+        node = WorkerSpec(3, worker_id=7, children=[WorkerSpec(2, device_id=0)])
+        w = Worker(WorkerSpec(4, children=[node]), platform="a2a3sim", transport="mpi")
         fake = MagicMock()
         o = Orchestrator(fake, w)
         with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
             o.submit_next_level(object(), TaskArgs(), None, worker=7)
         fake.submit_next_level.assert_not_called()
-        o.submit_next_level(object(), TaskArgs(), None, worker=0)
-        fake.submit_next_level.assert_called_once()
 
     def test_local_group_rejects_remote_worker_target(self, _fake_handle):
-        w = Worker(level=4, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-        w._chip_shms = [object()]
-        w._remote_worker_ids = [7]
+        nodes = [
+            WorkerSpec(3, worker_id=0, children=[WorkerSpec(2, device_id=0)]),
+            WorkerSpec(3, worker_id=7, children=[WorkerSpec(2, device_id=1)]),
+        ]
+        w = Worker(WorkerSpec(4, children=nodes), platform="a2a3sim", transport="mpi")
         fake = MagicMock()
         o = Orchestrator(fake, w)
         with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
@@ -696,7 +693,11 @@ class TestSubmitDispatchGuard:
 
 class TestL2WorkerPath:
     def _l2(self) -> tuple[Worker, MagicMock]:
-        w = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+        w = Worker(
+            WorkerSpec(2, device_id=0),
+            platform="a2a3sim",
+            runtime="tensormap_and_ringbuffer",
+        )
         chip = MagicMock()
         chip.malloc.return_value = 0x2000
         w._chip_worker = chip
@@ -872,7 +873,11 @@ class TestProvenanceTransactions:
         adopt.assert_not_called()
 
     def test_l2_malloc_native_error_records_nothing(self):
-        w = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+        w = Worker(
+            WorkerSpec(2, device_id=0),
+            platform="a2a3sim",
+            runtime="tensormap_and_ringbuffer",
+        )
         chip = MagicMock()
         chip.malloc.side_effect = RuntimeError("device OOM")
         w._chip_worker = chip
@@ -888,7 +893,7 @@ class TestProvenanceTransactions:
 
 
 class TestDomainReleaseOrdering:
-    def _domain_worker(self) -> tuple[Worker, SimpleNamespace, tuple[Buffer, Buffer]]:
+    def _domain_worker(self) -> tuple[Worker, CommDomainHandle, tuple[Buffer, Buffer]]:
         """A level-3 Worker holding one domain allocation's two carved buffers, plus a native worker."""
         w = _l3()
         w._worker = MagicMock()  # non-None so _release_domain_now proceeds
@@ -900,16 +905,7 @@ class TestDomainReleaseOrdering:
         with w._child_prov_lock:
             for buf in bufs:
                 w._record_device_alloc(buf, domain_allocation_id=9)
-        handle = SimpleNamespace(
-            name="d",
-            workers=(0, 1),
-            allocation_id=9,
-            _domain_size=2,
-            _domain_ranks={0: 0, 1: 1},
-            _allocation_pending=False,
-            _host_mappings=[],
-            _backend_release=None,
-        )
+        handle = CommDomainHandle(name="d", workers=(0, 1), allocation_id=9, _release_fn=None)
         return w, handle, bufs
 
     def test_release_revokes_provenance_before_backend_free(self, monkeypatch):
@@ -921,7 +917,7 @@ class TestDomainReleaseOrdering:
             seen_live_at_dispatch["still_live"] = _is_live(w, 0x5000, 0)
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _fake_dispatch)
-        w._release_domain_now(handle)  # type: ignore[arg-type]
+        w._release_domain_now(handle)
         assert seen_live_at_dispatch["still_live"] is False
         assert not _is_live(w, 0x5000, 0)
         assert not _is_live(w, 0x6000, 1)
@@ -945,7 +941,7 @@ class TestDomainReleaseOrdering:
                 outcome["dispatch"] = "rejected"
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _fake_dispatch)
-        w._release_domain_now(handle)  # type: ignore[arg-type]
+        w._release_domain_now(handle)
         assert outcome["dispatch"] == "rejected"
 
     def test_release_backend_failure_leaves_provenance_dropped(self, monkeypatch):
@@ -958,7 +954,7 @@ class TestDomainReleaseOrdering:
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _boom)
         with pytest.raises(RuntimeError, match="release failed"):
-            w._release_domain_now(handle)  # type: ignore[arg-type]
+            w._release_domain_now(handle)
         assert not _is_live(w, 0x5000, 0)
         assert not _is_live(w, 0x6000, 1)
 

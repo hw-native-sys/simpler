@@ -11,21 +11,26 @@ submit API see [orchestrator.md](orchestrator.md).
 
 ## Placement contract
 
+- In a [declared tree](design/worker-declarations.md), each parent assigns
+  separate NEXT_LEVEL and SUB IDs. Use a direct `WorkerTopology` child
+  from `orch.topology` or the child's integer ID. For instance,
+  `worker=orch.topology["chip"]` looks up the named chip before submission.
+  A node must belong to the current parent and have the requested kind.
 - `Orchestrator.submit_next_level(callable, args, config, worker=id)` targets
-  exactly one stable NEXT_LEVEL worker id.
+  exactly one NEXT_LEVEL Worker.
 - `Orchestrator.submit_next_level_group(callable, args_list, config,
-  workers=[...])` takes one stable worker id per member. The ids must be
+  workers=[...])` takes one target per member. The resolved IDs must be
   distinct and their count must equal the member count.
 - A worker id must be non-negative and name a registered NEXT_LEVEL worker.
   Booleans, floats, numeric strings, and other coercible non-integers are
   rejected.
-- A local (`LOCAL_PYTHON` / `LOCAL_CHIP`) callable must target a local child;
-  a remote worker id is rejected because a remote endpoint installs only its
-  own dispatcher callables.
-- When a callable or its tensor data constrains eligibility (remote callables,
-  remote-buffer data), the target must lie in that eligible set. Eligibility
+- An L3 can dispatch chip callables to local or Direct MPI L2 children.
+  L4 and higher levels register an orchestration function for the next
+  scheduler level. Both transports accept `register(fn, workers=[node])`.
+- When a registration or tensor data limits eligibility, the target
+  must lie in the eligible set. Eligibility
   bounds which targets are *valid*; it is not a scheduler selection policy.
-- `submit_sub(..., worker=id)` selects a SubWorker by its ID within the parent.
+- `submit_sub(..., worker=id)` selects a SubWorker by node or ID within the parent.
   A restricted handle requires an eligible target, inferred when there is
   only one. Untargeted pool submissions and `submit_sub_group` require an
   unrestricted handle.
@@ -81,5 +86,4 @@ launches. Later groups remain behind the FIFO head and do not reserve workers.
 
 - [scheduler.md](scheduler.md) — queue topology, dispatch loop, completion
 - [orchestrator.md](orchestrator.md) — submit API and DAG construction
-- [remote-l3-worker-design.md](remote-l3-worker-design.md) — remote NEXT_LEVEL
-  workers
+- [Direct MPI](direct-mpi.md) — remote NEXT_LEVEL workers

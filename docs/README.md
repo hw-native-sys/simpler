@@ -39,6 +39,7 @@ changing simpler's own internals.
 | -------- | -------------- |
 | [Chip-Level Architecture (L2)](chip-level-arch.md) | Three-program model (host / AICPU / AICore), API layers, handshake |
 | [Hierarchical Level Runtime](hierarchical-level-runtime.md) | The L0–L6 level model and component composition |
+| [Declaring a Worker tree](design/worker-declarations.md) ([Chinese](zh-cn/design/worker-declarations.md)) | L2 to L6 examples, named topology nodes, logical IDs, host inheritance and transport selection |
 | [Task Flow](task-flow.md) | Callable / TaskArgs / CallConfig pass-through, `IWorker` |
 | [Run Pipeline and the KernelLaunch Stream](run-pipeline.md) | Why a run has a host/device/host pipeline and what the CANN stream cannot provide |
 | [Buffer Memory Model](buffer-abi.md) | How L3+ tasks name data: canonical identity, backend descriptor, strided view |
@@ -78,8 +79,7 @@ changing simpler's own internals.
 | [L3-L2 Orchestrator Communication](l3-l2-orch-comm.md) | Host-side L3 talking directly to the L2 AICPU orchestrator |
 | [L3-L2 Message Queue](l3-l2-message-queue.md) | The current SPSQ binding between an L3 host and one L2 task |
 | [Directed NEXT_LEVEL Scheduling](directed-next-level-scheduling.md) | Targeting a specific next-level child instead of any free one |
-| [Remote L3 Worker Design](remote-l3-worker-design.md) | L4 host-to-host workers — protocol, transports, status |
-| [remote-l3-worker-design/](remote-l3-worker-design/README.md) | Full design set: protocol, buffers and transports, implementation plan and record |
+| [Direct MPI](direct-mpi.md) | Worker launch, rank placement, frame protocol and buffers |
 
 ## Profiling, logging, and DFX
 

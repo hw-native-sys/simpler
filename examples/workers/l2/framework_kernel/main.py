@@ -26,6 +26,8 @@ import time
 import weakref
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 SHAPE = (128, 128)
@@ -172,7 +174,7 @@ def run(runtime: str, device: int, bridge_path: Path, calls: int = 3, *, platfor
     bridge = _load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(_compile(runtime, platform=platform))
     worker.init(borrowed_context_generation=1)
     frames, queued, runs, refusals = [], [], [], []

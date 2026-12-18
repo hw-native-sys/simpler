@@ -1,6 +1,6 @@
 ---
 name: multi-repo-dsv4flash-setup
-description: Concrete guide to benchmark DeepSeek-V4 (dsv4) FLASH on NPU against the current worktree's simpler — the three decode attentions (swa/csa/hca) and the distributed MoE, all in pypto-lib's models/deepseek/v4/. Defers cross-repo clone/install to multi-repo-setup, then gives the exact PYPTO_BENCH run commands and the hard-won config that makes the numbers reproducible: pin ptoas 0.48 (0.50/ptoas-bin cannot compile csa), pin --start-pos 8192, edit moe.py for 16 experts/card, read fast_effective_us not effective_us, pin an even die, and apply the eager-init idempotency guard so distributed MoE runs on newest simpler. Invoke when benchmarking dsv4 flash attention or MoE, reproducing a dsv4 effective-time number, or hitting "add_worker after init" / a csa compile timeout / wandering attention numbers.
+description: Concrete guide to benchmark DeepSeek-V4 (dsv4) FLASH on NPU against the current worktree's simpler — the three decode attentions (swa/csa/hca) and the distributed MoE, all in pypto-lib's models/deepseek/v4/. Defers cross-repo clone/install to multi-repo-setup, then gives the exact PYPTO_BENCH run commands and the hard-won config that makes the numbers reproducible: pin ptoas 0.48 (0.50/ptoas-bin cannot compile csa), pin --start-pos 8192, edit moe.py for 16 experts/card, read fast_effective_us not effective_us, pin an even die, and use the WorkerSpec API for distributed MoE. Invoke when benchmarking dsv4 flash attention or MoE, reproducing a dsv4 effective-time number, or hitting a csa compile timeout / wandering attention numbers.
 ---
 
 # DeepSeek-V4 FLASH on NPU: attention + MoE effective-time benchmark
@@ -109,30 +109,13 @@ For **16 experts/card**, edit `// 8` → `// 16`, then run `--ep 2` (EP2, 2
 dies). `--ep {2,4,8}` picks the EP world size; `N_LOCAL` stays 16 regardless
 (EP8 → 128 global / 8 cards). This is a benchmark-only edit — do not commit it.
 
-### 3.5 Eager-init adaptation — else MoE dies with `add_worker after init`
+### 3.5 Distributed Worker startup
 
-Newest simpler (eager-init, upstream #1397) makes `Worker.init()` eagerly run
-the hierarchical start; the C++ `add_worker` then throws
-`Worker: add_worker after init` when pypto's `DistributedWorker.__init__`
-calls `_start_hierarchical()` a second time to force an eager pre-fork
-(pypto's own comment calls that call "idempotent"). Newest simpler broke that
-idempotency. **Restore it** with a guard at the top of
-`_start_hierarchical` in `python/simpler/worker.py`:
-
-```python
-# Idempotent once init() has driven the one hierarchical start
-# (state == "started"): a repeat call is a no-op — the C++ Worker is
-# already inited and re-running add_worker would throw
-# "add_worker after init". A distributed runner may call this again to
-# force an eager pre-fork; that fork already happened inside init().
-if self._hierarchical_start_state == "started" or getattr(self, "_hierarchical_started", False):
-    return
-```
-
-After editing simpler python, reinstall editable
-(`pip install --no-build-isolation -e .`) so the change is picked up. This is
-a genuine eager-init ↔ distributed compatibility fix, not a downgrade — it
-belongs upstream; land it rather than carrying it locally forever.
+Use a pypto revision whose distributed runner declares its full tree with
+[`WorkerSpec`](../../../docs/design/worker-declarations.md). The runner
+registers its callables and calls `Worker.init()` once on the root.
+That call starts the hierarchy, including all local processes. Remove any
+extra private startup call in the runner instead of patching simpler.
 
 ## 4. Run it — onboard, pinned, reproducible
 
@@ -184,6 +167,4 @@ every discrepancy.
 - ❌ Letting `pypto-setup --export` leave ptoas at the default `ptoas-bin` —
   csa then times out at 60 s and looks like a codegen bug. Pin 0.48 after the
   export.
-- ❌ Reading `add_worker after init` on MoE as a simpler bug — it's the
-  eager-init ↔ distributed idempotency gap (§3.5). Apply the guard.
 - ❌ Committing the `moe.py` `// 16` edit — it's a benchmark-only knob.

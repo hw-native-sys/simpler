@@ -25,6 +25,8 @@ import os
 import threading
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 HERE = Path(__file__).resolve().parent
 _UNPROVEN = {}
 
@@ -190,7 +192,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     retired = False
     try:
         contexts.create()
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         capsule["worker"] = worker
         handle = worker.register(reference._compile(runtime, platform=platform))
         capsule["callable"] = handle

@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec
 
 from tests.ut.py.hardware.storage_owner import StorageOwner, build_storage_owner
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
@@ -113,7 +114,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
             device_acquired = True
             contexts = _CallerContexts(lib, device)
             contexts.open_alternate()
-        owner = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+        owner = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
         handle = owner.register(_callable(arch, runtime) if image is None else image)
         worker_init_attempted = True
         owner.init(borrowed_context_generation=77 if borrowed else None)
@@ -265,7 +266,7 @@ def _run_owned(arch, runtime, device, image):
     count = 128 * 128
     vector = ctypes.c_float * count
     buffers, runs = [], []
-    with Worker(level=2, device_id=device, platform=arch, runtime=runtime) as worker:
+    with Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime) as worker:
         handle = worker.register(image)
         worker.init()
         memory = worker.device_memory()
@@ -434,7 +435,7 @@ def _mock_borrowed_env(monkeypatch, *, init_error=None, close_error=None, compil
     fake_lib.aclrtDestroyContext.side_effect = destroy_context
 
     class FakeWorker:
-        def __init__(self, **_kwargs):
+        def __init__(self, spec, **_kwargs):
             pass
 
         def register(self, _callable_obj):

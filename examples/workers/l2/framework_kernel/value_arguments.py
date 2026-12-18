@@ -24,6 +24,8 @@ import os
 import threading
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 HERE = Path(__file__).resolve().parent
 SHAPE = (64, 64)
 _VALUES = (
@@ -112,7 +114,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     raw_stream = stream.npu_stream
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handles = {False: worker.register(_compile(runtime, platform=platform))}
     if runtime == "host_build_graph":
         handles[True] = worker.register(_compile(runtime, platform=platform, host_control=True))

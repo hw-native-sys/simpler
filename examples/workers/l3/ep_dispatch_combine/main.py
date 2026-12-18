@@ -69,6 +69,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -524,12 +526,10 @@ def run(
     chip_callable = build_chip_callable(platform)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     chip_handle = worker.register(chip_callable)
 
@@ -540,7 +540,7 @@ def run(
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
                 name="default",
-                workers=list(range(nranks)),
+                members=list(range(nranks)),
                 window_size=window_size,
                 buffers=[
                     CommBufferSpec(

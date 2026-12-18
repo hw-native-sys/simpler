@@ -6,26 +6,19 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""One Buffer view and explicit-context contract across local, TCP and MPI L3s."""
+"""One Buffer view and explicit-context contract across Local Mailbox and Direct MPI L3s."""
 
-import ctypes
-import socket
 import struct
-import subprocess
-import sys
-import time
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import (
     CommBufferSpec,
     CommDomainRef,
     DataType,
-    RemoteBufferHandle,
-    RemoteTensorRef,
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
 from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable
@@ -36,9 +29,7 @@ _RUNTIME = "tensormap_and_ringbuffer"
 _ACCEPTED = {}
 
 
-def forward_domain_task(orch, args, cfg, chips=None):
-    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
-
+def forward_domain_task(orch, args, cfg):
     if args.tensor_count() == 0:
         ref, chip, old_args, target = _ACCEPTED.pop(int(args.scalar(0)))
         with pytest.raises(KeyError):
@@ -46,8 +37,8 @@ def forward_domain_task(orch, args, cfg, chips=None):
         with pytest.raises(ValueError, match="stale|not live"):
             orch.submit_next_level(chip, old_args, cfg, worker=target)
         return
-    ref = CommDomainRef(int(args.scalar(4)).to_bytes(8, "little"), int(args.scalar(5)), int(args.scalar(6)))
-    rank, context_mode = int(args.scalar(7)), bool(args.scalar(8))
+    ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
+    rank, context_mode = int(args.scalar(3)), bool(args.scalar(4))
     domain = orch.get_domain(ref)
     member = domain.member(rank)
     assert domain.borrowed and domain.ref == ref and orch.get_domain(ref) is domain
@@ -59,11 +50,7 @@ def forward_domain_task(orch, args, cfg, chips=None):
     for operation in (domain.release, domain.__enter__):
         with pytest.raises(RuntimeError, match="borrowed"):
             operation()
-    chip = (
-        chips[context_mode]
-        if chips
-        else get_inner_handle(b"".join(int(args.scalar(index)).to_bytes(8, "little") for index in range(4)).hex())
-    )
+    chip = args.handle(0)
     chip_args = TaskArgs()
     tags = (
         (TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING)
@@ -84,31 +71,30 @@ def forward_domain_task(orch, args, cfg, chips=None):
         context = domain.local_context(rank)
         assert context.domain_rank == rank
         chip_args.add_scalar(context.domain_size)
-        chip_args.add_scalar(context.device_ctx)
+        chip_args.add_domain_context(domain, rank)
     else:
         assert orch.copy_from_domain(domain, rank, 4, buffer="payload", offset=64) == struct.pack("<f", rank * 100 + 16)
-        with pytest.raises(ValueError, match="wrong worker|stale"):
+        # A two-device node has a valid sibling that does not own this domain tensor.
+        expected = "wrong worker|stale" if len(orch.topology.workers) > 1 else "unknown NEXT_LEVEL Worker ID"
+        with pytest.raises(ValueError, match=expected):
             orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id ^ 1)
         _ACCEPTED[rank] = ref, chip, chip_args, member.local_worker_id
     orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id)
 
 
-def exercise_domain_tensors(worker, members, platform, *, local=None, cached=True):
-    outputs, saved, cached_args = [], [], []
+def domain_node(worker_id, devices, host=None):
+    """Keep the public IDs distinct from native slots even in one-device runs."""
+    chips = [WorkerSpec(2, device_id=int(device), worker_id=8 + i) for i, device in enumerate(devices)]
+    return WorkerSpec(3, host=host, worker_id=worker_id, children=chips)
+
+
+def exercise_domain_tensors(worker, platform, *, cached=True):
+    saved, cached_args = [], []
     callables = (build_chip_callable(platform), _build_tload_callable(platform, _RUNTIME))
-    chips = tuple(worker.register(callable_obj) for callable_obj in callables)
-    nodes = tuple(dict.fromkeys(node for node, _chip in members))
-    remote_nodes = tuple(node for node in nodes if local is None or node != local[0])
-    routes = {}
-    if local:
-
-        def forward(orch, args, cfg):
-            forward_domain_task(orch, args, cfg, local[1])
-
-        routes[local[0]] = worker.register(forward)
-    if remote_nodes:
-        remote = worker.register(RemoteCallable(__name__ + ":forward_domain_task"), workers=remote_nodes)
-        routes.update(dict.fromkeys(remote_nodes, remote))
+    nodes = worker.topology.workers
+    members = [(node.worker_id, chip.worker_id) for node in nodes for chip in node.workers]
+    chips = {node.worker_id: tuple(worker.register(obj, subtree=node) for obj in callables) for node in nodes}
+    route = worker.register(forward_domain_task, workers=nodes)
     request = dict(
         name="tp",
         members=members,
@@ -124,8 +110,6 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         args = TaskArgs()
         for tensor, tag in tensors:
             args.add_tensor(tensor, tag)
-        for offset in range(0, 32, 8):
-            args.add_scalar(int.from_bytes(chips[context_mode].digest[offset : offset + 8], "little"))
         for value in (
             int.from_bytes(domain.ref.owner_instance_id, "little"),
             domain.ref.domain_id,
@@ -134,16 +118,13 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
             int(context_mode),
         ):
             args.add_scalar(value)
+        node, _ = members[rank]
+        args.add_handle(chips[node][context_mode])
         return args
 
     try:
         worker.init()
-        for node, _chip in members:
-            outputs.append(
-                worker.remote_malloc(worker=node, nbytes=_NBYTES)
-                if node in remote_nodes
-                else worker.create_buffer(_NBYTES)
-            )
+        outputs = [worker.create_buffer(_NBYTES) for _ in members]
 
         def first(orch, _args, _cfg):
             domain = orch.get_or_allocate_domain(**request)
@@ -153,11 +134,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 values = tuple(float(rank * 100 + index) for index in range(_NUMEL + 32))
                 orch.copy_to_domain(domain, rank, struct.pack(f"<{len(values)}f", *values), buffer="payload")
                 payload = domain.member(rank).buffers["payload"]
-                result = (
-                    RemoteTensorRef(output, shape=(_NUMEL,), dtype=DataType.FLOAT32)
-                    if isinstance(output, RemoteBufferHandle)
-                    else output.tensor([_NUMEL], DataType.FLOAT32)
-                )
+                result = output.tensor([_NUMEL], DataType.FLOAT32)
                 tensors = [
                     (payload.tensor([_NUMEL], DataType.FLOAT32, byte_offset=offset), TensorArgType.INPUT)
                     for offset in (64, 128)
@@ -166,6 +143,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
 
         worker.run(first)
         domain, allocation_count = saved[0], worker._next_alloc_id
+        assert [(m.node_worker_id, m.local_worker_id) for m in domain.members] == members
         old_ref = domain.ref
         identities = [args.tensor(0).buffer.identity for args in cached_args]
 
@@ -174,14 +152,13 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 assert orch.get_or_allocate_domain(**request) is domain
             assert worker._next_alloc_id == allocation_count
             for (node, _chip), args in zip(members, cached_args):
-                orch.submit_next_level(routes[node], args, cfg, worker=node)
+                orch.submit_next_level(route, args, cfg, worker=node)
             if not cached:
                 domain.release()
 
         run = worker.submit(second)
         if cached:
-            # Remote output slots require a release RPC even when the domain is retained.
-            assert run._resources.requires_ordered_cleanup == bool(remote_nodes)
+            assert not run._resources.requires_ordered_cleanup
             assert run._resources.live_global_domains["tp"] is domain
             assert domain._run_uses[id(run._resources)] is run._resources
         else:
@@ -192,13 +169,8 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         run.wait()
         assert domain.freed and worker.live_domains == {}
         for rank, output in enumerate(outputs):
-            host = ctypes.create_string_buffer(_NBYTES)
-            if isinstance(output, RemoteBufferHandle):
-                worker.remote_copy_from(output, host, _NBYTES)
-                values = struct.unpack_from(f"<{_NUMEL}f", host.raw)
-            else:
-                with output.shm.buf as raw:
-                    values = struct.unpack_from(f"<{_NUMEL}f", raw)
+            with output.host_view() as raw:
+                values = struct.unpack_from(f"<{_NUMEL}f", raw)
             assert values == tuple(float(rank * 200 + 48 + index * 2) for index in range(_NUMEL))
 
         def rebuild(orch, _args, cfg):
@@ -215,7 +187,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
             for rank, (node, _chip) in enumerate(members):
                 stale = TaskArgs()
                 stale.add_scalar(rank)
-                orch.submit_next_level(routes[node], stale, cfg, worker=node)
+                orch.submit_next_level(route, stale, cfg, worker=node)
                 tensors = [
                     (replacement.member(rank).buffers[name].tensor([COUNT], DataType.FLOAT32, byte_offset=64), tag)
                     for name, tag in (
@@ -223,7 +195,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                         ("context_result", TensorArgType.OUTPUT_EXISTING),
                     )
                 ]
-                orch.submit_next_level(routes[node], route_args(replacement, rank, tensors, True), cfg, worker=node)
+                orch.submit_next_level(route, route_args(replacement, rank, tensors, True), cfg, worker=node)
 
         worker.run(rebuild)
 
@@ -245,69 +217,19 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         worker.run(finish)
         assert saved[1].freed and worker.live_domains == {}
     finally:
-        try:
-            for output in reversed(outputs):
-                if isinstance(output, RemoteBufferHandle):
-                    worker.remote_free(output)
-        finally:
-            worker.close()
-
-
-@pytest.fixture
-def tcp_daemon(tmp_path):
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    with (tmp_path / "daemon.log").open("w") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-m", "simpler.remote_l3_worker", "--host", "127.0.0.1", "--port", str(port)],
-            stdout=log,
-            stderr=log,
-        )
-        try:
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    if time.monotonic() >= deadline or process.poll() is not None:
-                        raise RuntimeError("TCP daemon did not start")
-                    time.sleep(0.01)
-            yield f"127.0.0.1:{port}"
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        worker.close()
 
 
 @pytest.mark.platforms(["a2a3sim", "a5sim"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
-def test_domain_tensor_reaches_remote_chip(tcp_daemon, st_platform, st_device_ids):
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=30)
-    node = worker.add_remote_worker(
-        RemoteWorkerSpec(
-            endpoint=tcp_daemon, platform=st_platform, device_ids=(int(st_device_ids[0]),), comm_profile="sim"
-        )
-    )
-    exercise_domain_tensors(worker, [(node, 0)], st_platform)
-
-
-@pytest.mark.platforms(["a2a3sim", "a5sim"])
-@pytest.mark.runtime(_RUNTIME)
-@pytest.mark.device_count(1)
-@pytest.mark.parametrize("cached", [False, True])
-def test_domain_tensor_reaches_local_l3(st_platform, st_device_ids, cached):
-    worker = Worker(level=4, num_sub_workers=0)
-    child = Worker(
-        level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids, num_sub_workers=0, comm_profile="sim"
-    )
-    chips = tuple(
-        child.register(obj) for obj in (build_chip_callable(st_platform), _build_tload_callable(st_platform, _RUNTIME))
-    )
-    node = worker.add_worker(child)
-    exercise_domain_tensors(worker, [(node, 0)], st_platform, local=(node, chips), cached=cached)
+@pytest.mark.parametrize(
+    ("transport", "cached"),
+    [("mailbox", False), ("mailbox", True), pytest.param("mpi", True, marks=pytest.mark.direct_mpi)],
+)
+def test_domain_tensor_reaches_l3(st_platform, st_device_ids, transport, cached, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    node = domain_node(25, st_device_ids[:1])
+    worker = Worker(WorkerSpec(4, children=[node]), platform=st_platform, runtime=_RUNTIME, transport=transport)
+    exercise_domain_tensors(worker, st_platform, cached=cached)

@@ -187,7 +187,7 @@ What changes for you:
 not the presence of `pmu.csv`:
 
 ```python
-worker = Worker(..., collect_across_runs=True)
+worker = Worker(spec, collect_across_runs=True)
 worker.run(...)          # pmu.csv may still be in the background
 worker.flush_diagnostics()  # raises if any closed run is incomplete
 # every run closed before the call has now published its file — except a run

@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import ExecutionContextRefused, RunHandle, Worker
 
 
@@ -186,7 +187,7 @@ def test_cached_callback_interrupt_allows_successor_to_drain(error_type):
 
 
 def test_successor_snapshot_can_outlive_worker_close():
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     first = worker.submit(lambda *_args: None)
     second = worker.submit(lambda *_args: None, success_predecessor=first)
@@ -215,7 +216,7 @@ def test_successor_snapshot_can_outlive_worker_close():
 
 
 def test_callback_cannot_wait_on_its_held_successor():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
         refused = []
 
@@ -234,7 +235,7 @@ def test_callback_cannot_wait_on_its_held_successor():
 @pytest.mark.parametrize("close_first", [False, True])
 @pytest.mark.parametrize("failed", [False, True])
 def test_independent_wait_drives_held_fifo_head(monkeypatch, close_first, failed):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     callbacks = []
 
@@ -290,7 +291,7 @@ def test_independent_wait_drives_held_fifo_head(monkeypatch, close_first, failed
 
 
 def test_independent_wait_timeout_preserves_outstanding_callback_and_retry():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
         entered = threading.Event()
         release = threading.Event()
@@ -317,7 +318,7 @@ def test_independent_wait_timeout_preserves_outstanding_callback_and_retry():
 
 
 def test_independent_wait_leaves_unrelated_completion_unobserved():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
         callbacks = []
         first = worker.submit(lambda *_: None, completion_callback=callbacks.append)
@@ -329,7 +330,7 @@ def test_independent_wait_leaves_unrelated_completion_unobserved():
 
 
 def test_wait_any_requires_progress_for_earliest_selected_run():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
         first = worker.submit(lambda *_: None)
         held = worker.submit(lambda *_: None, success_predecessor=first)
@@ -346,7 +347,7 @@ def test_wait_any_requires_progress_for_earliest_selected_run():
 
 
 def test_callback_cannot_wait_any_on_its_held_successor():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
 
         def completion(_error):
@@ -360,7 +361,7 @@ def test_callback_cannot_wait_any_on_its_held_successor():
 
 
 def test_async_callback_is_rejected_before_graph_construction():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
         built = []
 
@@ -374,7 +375,7 @@ def test_async_callback_is_rejected_before_graph_construction():
 
 
 def test_callback_returning_coroutine_cancels_successor():
-    with Worker(level=3, num_sub_workers=0) as worker:
+    with Worker(WorkerSpec(3)) as worker:
         worker.init()
 
         async def finish():
@@ -395,7 +396,7 @@ def test_callback_returning_coroutine_cancels_successor():
 
 
 def test_graph_failure_calls_completion_outside_submit_lock():
-    with Worker(level=3, num_sub_workers=1) as worker:
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
         worker.init()
         buffer = worker.create_buffer(64)
         graph_error = RuntimeError("graph build failed")
@@ -421,7 +422,7 @@ def test_graph_failure_calls_completion_outside_submit_lock():
 
 @pytest.mark.parametrize("background_wait", [False, True])
 def test_close_keeps_tree_until_outer_callback_finishes(monkeypatch, background_wait):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     entered = threading.Event()
     release = threading.Event()
@@ -483,7 +484,7 @@ def test_close_keeps_tree_until_outer_callback_finishes(monkeypatch, background_
 
 @pytest.mark.parametrize("failed", [False, True])
 def test_cached_predecessor_result_resolves_new_held_run(failed):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
 
     def completion(error):
@@ -511,7 +512,7 @@ def test_cached_predecessor_result_resolves_new_held_run(failed):
 
 
 def test_close_cancels_empty_completion_wait_and_drains_its_native_lease(monkeypatch):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     entered = threading.Event()
     completed = threading.Event()
@@ -548,7 +549,7 @@ def test_close_cancels_empty_completion_wait_and_drains_its_native_lease(monkeyp
 
 
 def test_completion_callback_cannot_close_its_own_worker():
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     try:
         handle = worker.submit(lambda *_args: None, completion_callback=lambda _error: worker.close())
@@ -559,7 +560,7 @@ def test_completion_callback_cannot_close_its_own_worker():
 
 
 def test_completion_callback_cannot_submit_behind_its_own_cleanup():
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     rejected = []
 
@@ -585,7 +586,7 @@ def test_completion_callback_cannot_submit_behind_its_own_cleanup():
 
 
 def test_completion_observer_can_drain_after_execution_admission_failure():
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     try:
         worker._ordered_cleanup_error = RuntimeError("prior cleanup failed")
@@ -600,7 +601,7 @@ def test_completion_observer_can_drain_after_execution_admission_failure():
 
 @pytest.mark.parametrize("failed", [False, True])
 def test_submit_drives_success_dependency_only_when_full_fifo_blocks_admission(failed):
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     worker.init()
     events = []
 

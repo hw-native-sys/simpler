@@ -12,9 +12,8 @@ import socket
 import struct
 
 import pytest
-from simpler.remote_l3_session import get_inner_handle
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 
@@ -30,11 +29,10 @@ def _stamp_host(args):
 
 
 def _forward(orch, args, _config):
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
-    child.add_scalar(args.scalar(5))
-    orch.submit_sub(get_inner_handle(digest), child, worker=args.scalar(4))
+    child.add_scalar(args.scalar(1))
+    orch.submit_sub(args.handle(0), child, worker=args.scalar(0))
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -45,20 +43,21 @@ def _forward(orch, args, _config):
 def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_network1_peer, network1_mpi, require_mpi):
     require_mpi(native=True, default_mpich=True)
     local, rank_python = network1_mpi
-    remote, _ = st_network1_peer.endpoint.rsplit(":", 1)
+    remote = st_network1_peer.host
     nested = parent == "nested"
-    subworkers = {"subworker_ids": [0, 1], "subworker_ips": [None, local if nested else remote]}
+    subworkers = [WorkerSpec(kind="sub"), WorkerSpec(kind="sub", host=local if nested else remote)]
     if parent == "standalone":
-        placement = {"level": 3, "controller_host": local, **subworkers}
+        spec = WorkerSpec(3, host=local, children=subworkers)
     else:
-        child = {"host": remote, **subworkers} if nested else {"host": remote, "subworker_ids": [0]}
-        placement = {"level": 4, "deployment": {"controller_host": local, "children": [child]}}
-        if not nested:
-            placement.update(subworkers)
-    with Worker(platform=st_platform, mpi_python_executable=rank_python, **placement) as worker:
-        stamp = worker.register(_stamp_host) if nested else worker.register(_stamp_host, workers=[0, 1])
+        child = WorkerSpec(3, host=remote, children=subworkers if nested else [WorkerSpec(kind="sub")])
+        spec = WorkerSpec(4, host=local, children=[child, *([] if nested else subworkers)])
+    with Worker(spec, platform=st_platform, transport="mpi", mpi_python_executable=rank_python) as worker:
         if nested:
-            forward = worker.register(RemoteCallable(f"{__name__}:_forward"), workers=[0])
+            (node,) = worker.topology.workers
+            stamp = worker.register(_stamp_host, subtree=node, workers=node.subworkers)
+            forward = worker.register(_forward, workers=[node])
+        else:
+            stamp = worker.register(_stamp_host, workers=worker.topology.subworkers)
         worker.init()
         host = worker.create_buffer(_RESULT.size)
 
@@ -66,11 +65,10 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
             args = TaskArgs()
             args.add_tensor(host.tensor((_RESULT.size,), DataType.UINT8), TensorArgType.INOUT)
             if nested:
-                for i in range(0, len(stamp.digest), 8):
-                    args.add_scalar(int.from_bytes(stamp.digest[i : i + 8], "little"))
                 args.add_scalar(target)
                 args.add_scalar(fail)
-                worker.run(lambda orch, _args, config: orch.submit_next_level(forward, args, config, worker=0))
+                args.add_handle(stamp)
+                worker.run(lambda orch, _args, config: orch.submit_next_level(forward, args, config, worker=node))
             else:
                 args.add_scalar(fail)
                 worker.run(lambda orch, _args, _config: orch.submit_sub(stamp, args, worker=target))

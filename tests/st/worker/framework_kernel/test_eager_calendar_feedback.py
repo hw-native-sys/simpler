@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 _EXAMPLE = Path(__file__).resolve().parents[4] / "examples/workers/l2/framework_kernel/main.py"
 
@@ -55,7 +56,7 @@ def _check(device, output, mode):
 
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform="a5", runtime="host_build_graph")
+    worker = Worker(WorkerSpec(2, device_id=device), platform="a5", runtime="host_build_graph")
     logging.getLogger("simpler").setLevel(logging.INFO)
     logger = Path(task_interface._bind_host_log_session_directory()) / f"host.{os.getpid()}.log"
     entered, notify = os.pipe()

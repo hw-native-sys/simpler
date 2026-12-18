@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -36,7 +36,11 @@ def verify_lifetime(platform, devices):
     gate_read, gate_write = os.pipe()
     os.environ["SIMPLER_DMA_TEST_ARRIVAL_FD"] = str(arrival_write)
     os.environ["SIMPLER_DMA_TEST_GATE_FD"] = str(gate_read)
-    worker = Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     entry = program.register(worker, platform)
     try:
         worker.init()

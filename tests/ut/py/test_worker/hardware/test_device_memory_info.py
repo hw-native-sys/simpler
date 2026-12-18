@@ -31,12 +31,13 @@ def _require_runtime(platform: str, runtime: str) -> None:
 
 
 def _make_worker(*, level: int, platform: str, runtime: str, device_id: int):
+    from simpler import WorkerSpec
     from simpler.worker import Worker
 
-    common = {"level": level, "platform": platform, "runtime": runtime}
+    common: dict = {"platform": platform, "runtime": runtime}
     if level == 2:
-        return Worker(device_id=device_id, **common)
-    return Worker(l2_transport="mailbox", device_ids=[device_id], num_sub_workers=0, **common)
+        return Worker(WorkerSpec(2, device_id=device_id), **common)
+    return Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]), transport="mailbox", **common)
 
 
 def _acl_memory_info() -> tuple[int, int]:

@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import simpler.orchestrator as orch_mod
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.buffer import wrap_vmm_window
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CommDomainHandle, DataType, TaskArgs, TensorArgType
@@ -24,7 +25,11 @@ from simpler.worker import Worker
 
 @pytest.fixture(params=["host_build_graph", "tensormap_and_ringbuffer"])
 def cached_domain(monkeypatch, request):
-    worker = Worker(level=3, platform="a2a3", runtime=request.param, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a2a3",
+        runtime=request.param,
+    )
     worker._chip_shms = [None, None]
     domain = CommDomainHandle(
         name="shared", workers=(0, 1), allocation_id=7, retain_after_run=True, _release_fn=lambda _handle: None

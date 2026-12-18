@@ -14,6 +14,7 @@ from array import array
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -36,7 +37,11 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     )
     weights = array("f", range(-4, 5))
     padding = array("f", [12345.0, -54321.0])
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id)
+    worker = Worker(
+        WorkerSpec(2, device_id=device_id),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         args = TaskArgs()

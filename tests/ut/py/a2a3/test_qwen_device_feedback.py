@@ -394,7 +394,7 @@ def chain_runtime(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(feedback, "_parse_args", lambda: arguments)
     monkeypatch.setattr(feedback, "ReferenceFixture", lambda _: fixture)
-    monkeypatch.setattr(feedback, "Worker", lambda **_: worker)
+    monkeypatch.setattr(feedback, "Worker", lambda spec, **_: worker)
     monkeypatch.setattr(feedback, "_host_buffer", host_buffer)
     monkeypatch.setattr(feedback, "allocate_resident", resident)
     monkeypatch.setattr(feedback, "load_kv_reference", lambda *_: {})

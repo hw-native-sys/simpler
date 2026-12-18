@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -40,7 +41,11 @@ def build_predicate(platform):
 @pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
 def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         handle = worker.register(build_predicate(st_platform))

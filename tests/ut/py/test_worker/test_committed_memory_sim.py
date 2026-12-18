@@ -18,6 +18,7 @@ device malloc and fall after the matching free.
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 
 
 def _sim_binaries(platform):
@@ -36,8 +37,7 @@ def _make_l2_worker(platform="a2a3sim"):
 
     _sim_binaries(platform)  # trigger the skip on absence
     return Worker(
-        level=2,
-        device_id=0,
+        WorkerSpec(2, device_id=0),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
     )
@@ -96,22 +96,22 @@ class TestCommittedDeviceMemory:
             memory.malloc(1)
 
     @pytest.mark.parametrize(
-        "transport", ["mailbox", pytest.param(None, marks=pytest.mark.direct_mpi)], ids=["mailbox", "default-mpi"]
+        "transport", ["mailbox", pytest.param("auto", marks=pytest.mark.direct_mpi)], ids=["mailbox", "default-mpi"]
     )
     def test_l3_memory_is_bound_to_its_child_rank(self, transport, require_mpi):
         from simpler.worker import Worker
 
-        if transport is None:
+        if transport == "auto":
             require_mpi(native=True, default_mpich=True)
 
         platform = "a2a3sim"
         _sim_binaries(platform)
         with (
             Worker(
-                level=3,
-                l2_transport=transport,
-                device_ids=[3, 1],
-                num_sub_workers=0,
+                WorkerSpec(
+                    3, children=[WorkerSpec(2, worker_id=25, device_id=3), WorkerSpec(2, worker_id=7, device_id=1)]
+                ),
+                transport=transport,
                 platform=platform,
                 runtime="tensormap_and_ringbuffer",
             ) as worker,
@@ -121,22 +121,23 @@ class TestCommittedDeviceMemory:
             other.init()
             with pytest.raises(TypeError, match="worker_id"):
                 worker.device_memory()
-            with pytest.raises(IndexError):
+            with pytest.raises(ValueError, match="unknown NEXT_LEVEL"):
                 worker.device_memory(worker_id=3)
 
-            first = worker.device_memory(worker_id=0)
-            second = worker.device_memory(worker_id=1)
+            first = worker.device_memory(worker_id=25)
+            second = worker.device_memory(worker_id=7)
             empty = second.malloc(nbytes=0)
             assert empty.nbytes == 0
             second.free(empty)
-            baseline = [worker.committed_device_memory(i) for i in (0, 1)]
+            baseline = [worker.committed_device_memory(i) for i in (25, 7)]
             handle = first.malloc(nbytes=13)
             assert handle.nbytes == 13
-            assert worker.committed_device_memory(0) >= baseline[0] + 13
-            assert worker.committed_device_memory(1) == baseline[1]
+            assert handle.owner_worker_id == 25
+            assert worker.committed_device_memory(25) >= baseline[0] + 13
+            assert worker.committed_device_memory(7) == baseline[1]
 
             def check_accounting(orch, _args, _config):
-                for rank in (0, 1):
+                for rank in (25, 7):
                     assert orch.committed_device_memory(rank) == worker.committed_device_memory(rank)
 
             worker.run(check_accounting)
@@ -154,8 +155,8 @@ class TestCommittedDeviceMemory:
             with pytest.raises(ValueError):
                 worker.copy_to(handle, host, dst_offset=10)
             worker.release_buffer(host)
-            first.free(handle)
-            assert worker.committed_device_memory(0) == baseline[0]
+            worker.device_memory(worker_id=handle.owner_worker_id).free(handle)
+            assert worker.committed_device_memory(25) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
         from simpler.worker import Worker
@@ -163,7 +164,7 @@ class TestCommittedDeviceMemory:
         # Level-3 aggregation is deferred: the facade must refuse rather than
         # silently return a wrong (parent-side, HBM-less) number. Uses the
         # pure parent worker (num_sub_workers=0) — no sim binaries needed.
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker.init()
         try:
             with pytest.raises(NotImplementedError, match="requires at least one chip worker"):
@@ -180,10 +181,10 @@ def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply, re
 
     require_mpi(native=True, default_mpich=True)
     _sim_binaries("a2a3sim")
-    with Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim") as worker:
+    with Worker(WorkerSpec(3, children=[WorkerSpec(2, worker_id=25, device_id=0)]), platform="a2a3sim") as worker:
         worker.init()
-        memory = worker.device_memory(worker_id=0)
-        baseline = worker.committed_device_memory(0)
+        memory = worker.device_memory(worker_id=25)
+        baseline = worker.committed_device_memory(25)
         buf = memory.malloc(128)
         control = worker._mpi_device_control
         releases = []
@@ -202,9 +203,10 @@ def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply, re
             memory.free(buf)
         with pytest.raises(ValueError, match="not a live device allocation"):
             worker.copy_to(buf, bytearray(1))
-        assert worker.committed_device_memory(0) == baseline + (0 if lose_reply else 128)
+        assert worker.committed_device_memory(25) == baseline + (0 if lose_reply else 128)
         memory.free(buf)
         assert len(releases) == 2 and releases[0] == releases[1]
-        assert worker.committed_device_memory(0) == baseline
+        assert releases[0][0] == 0
+        assert worker.committed_device_memory(25) == baseline
         with pytest.raises(ValueError, match="not a live device allocation"):
             memory.free(buf)

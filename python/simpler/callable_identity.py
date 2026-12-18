@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import struct
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -156,29 +158,40 @@ def build_python_serialized_descriptor(payload: bytes) -> bytes:
 
 def parse_python_import_target(target: str) -> tuple[str, str]:
     if not isinstance(target, str):
-        raise TypeError("RemoteCallable target must be a string")
+        raise TypeError("orchestration target must be a string")
     normalized = target.strip(" \t\r\n")
     if normalized.count(":") != 1:
-        raise ValueError("RemoteCallable target must have exactly one ':' separator")
+        raise ValueError("orchestration target must have exactly one ':' separator")
     module, qualname = normalized.split(":", 1)
     if not module or not qualname:
-        raise ValueError("RemoteCallable module and qualname must be non-empty")
+        raise ValueError("orchestration module and qualname must be non-empty")
     if module.startswith("."):
-        raise ValueError("RemoteCallable module must be absolute")
+        raise ValueError("orchestration module must be absolute")
     if "<locals>" in qualname.split("."):
-        raise ValueError("RemoteCallable qualname must not contain <locals>")
-    _validate_dotted_ident(module, field_name="RemoteCallable module")
-    _validate_dotted_ident(qualname, field_name="RemoteCallable qualname")
+        raise ValueError("orchestration qualname must not contain <locals>")
+    _validate_dotted_ident(module, field_name="orchestration module")
+    _validate_dotted_ident(qualname, field_name="orchestration qualname")
     return module, qualname
 
 
-def build_python_import_descriptor(module: str, qualname: str) -> bytes:
+def _python_import_payload(target: str, workers: Sequence[int]) -> bytes:
+    return json.dumps([target, workers], separators=(",", ":")).encode("utf-8")
+
+
+def build_python_import_descriptor(module: str, qualname: str, workers: Sequence[int] = ()) -> bytes:
     parse_python_import_target(f"{module}:{qualname}")
     data = bytearray()
     data += _pack_u32(CALLABLE_DESCRIPTOR_SCHEMA_VERSION)
     data += _pack_u32(CALLABLE_KIND_PYTHON_IMPORT)
     data += _pack_string(module)
     data += _pack_string(qualname)
+    data += _pack_u32(len(workers))
+    previous = -1
+    for worker in workers:
+        if type(worker) is not int or not previous < worker < 2**31:
+            raise ValueError("scheduler workers must be sorted unique logical IDs")
+        data += _pack_u32(worker)
+        previous = worker
     return bytes(data)
 
 
@@ -257,6 +270,15 @@ class CallableHandle:
         return self._digest
 
 
+@dataclass(frozen=True)
+class _ScopedOrchestration:
+    function: Callable
+    slots: tuple[int, ...]
+
+    def __call__(self, orch, args, config):
+        return self.function(orch, args, config)
+
+
 @dataclass
 class _CallableIdentityState:
     hashid: str
@@ -271,3 +293,5 @@ class _CallableIdentityState:
     state: str = "INSTALLED"
     eligible_worker_ids: tuple[int, ...] = field(default_factory=tuple)
     python_payload: bytes | None = None
+    # Reverse lookup for borrowing a live scheduler registration from a wire reference.
+    handle_ids: set[int] = field(default_factory=set)

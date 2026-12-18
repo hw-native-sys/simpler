@@ -15,32 +15,28 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.global_comm_domain import GlobalDomainPhase
-from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
 from simpler.orchestrator import Orchestrator, _callback_run
 from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker, _DomainAdmissionStopped, _RunResources
+from simpler.worker import _DomainAdmissionStopped, _RunResources
 
 from tests.ut.py.test_global_comm_domain import _install_global_domain_failure_injector
+
+# The public L3 IDs 25 and 7 map to control slots 1 and 0 in member order.
+_NODE_SLOTS = (1, 0)
 
 
 @contextmanager
 def _l4(*, unconfirmed_release=False):
-    worker = Worker(level=4, num_sub_workers=0)
+    members = [(25, 9), (7, 5)]
+    nodes = [
+        WorkerSpec(3, worker_id=node, children=[WorkerSpec(2, worker_id=chip, device_id=device)])
+        for device, (node, chip) in enumerate(members)
+    ]
+    worker = Worker(WorkerSpec(4, children=nodes), platform="a2a3sim", transport="mailbox")
     try:
-        members = []
-        for rank in range(2):
-            child = Worker(
-                level=3,
-                l2_transport="mailbox",
-                platform="a2a3sim",
-                runtime="tensormap_and_ringbuffer",
-                device_ids=[rank],
-                num_sub_workers=0,
-                comm_profile="sim",
-            )
-            members.append((worker.add_worker(child), 0))
         worker.init()
         yield worker, members
     finally:
@@ -68,9 +64,8 @@ def _retained(worker, members, name, *, buffers=()):
 @pytest.mark.parametrize("workspace", [(), ("rdma",)], ids=["native-failed-first", "global-failed-first"])
 def test_direct_mpi_allocation_rechecks_other_backend_failure_under_lock(monkeypatch, workspace):
     # On one A3 host, the same L3 creates native RDMA domains and global Device domains.
-    data = build_l3_mpi_topology("host", [("host", 0), ("host", 1)], platform="a2a3", comm_profile="a3-fabric-v1")
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
-    worker._configure_mpi_direct(MpiDirectTopology.from_dict(data), 27, Mock(), start_progress=Mock())
+    node = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in (0, 1)])
+    worker = Worker(node, platform="a2a3", transport="mpi")
     orch = Orchestrator(Mock(), worker)
     resources = _RunResources()
     control = Mock(return_value=b"")
@@ -128,7 +123,7 @@ def test_global_release_waits_for_both_accepted_runs(l4, monkeypatch, wait_secon
     later.result()
     assert domain.freed
     assert phases == [
-        (phase, node) for phase in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN) for node, _ in members
+        (phase, node) for phase in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN) for node in _NODE_SLOTS
     ]
     assert not domain._run_uses
     for run in first, second:
@@ -139,13 +134,14 @@ def test_global_release_waits_for_both_accepted_runs(l4, monkeypatch, wait_secon
 def test_cached_global_tensor_keeps_window_alive_without_lookup(l4):
     worker, members = l4
     domain = _retained(worker, members, "tp", buffers=[CommBufferSpec("payload", "uint8", 64, 64)])
+    assert [(member.node_worker_id, member.local_worker_id) for member in domain.members] == members
     cached = TaskArgs()
     cached.add_tensor(domain.member(0).buffers["payload"].tensor([8], DataType.UINT8), TensorArgType.INPUT)
 
     def consume(_orch, args, _cfg):
         assert args.tensor(0).shapes == (8,)
 
-    task = worker.register(consume)
+    task = worker.register(consume, workers=[members[0][0]])
 
     def build(orch, _args, _cfg):
         orch.submit_next_level(task, cached, worker=members[0][0])
@@ -269,7 +265,7 @@ def test_global_consumers_do_not_alias_distinct_retained_domains(l4, monkeypatch
 def test_global_creation_requires_admission_and_fences_through_rollback(l4, monkeypatch):
     worker, members = l4
     calls = _install_global_domain_failure_injector(
-        monkeypatch, worker, fail_phase=GlobalDomainPhase.IMPORT, fail_node=members[-1][0]
+        monkeypatch, worker, fail_phase=GlobalDomainPhase.IMPORT, fail_node=_NODE_SLOTS[-1]
     )
     fence = worker._set_comm_execution_fence
     changes = []
@@ -291,7 +287,7 @@ def test_global_creation_requires_admission_and_fences_through_rollback(l4, monk
     assert not calls and not changes
     with pytest.raises(RuntimeError, match="injected IMPORT failure"):
         worker.run(create)
-    assert calls[-2:] == [(ControlName.RELEASE_DOMAIN, node) for node, _ in members]
+    assert calls[-2:] == [(ControlName.RELEASE_DOMAIN, node) for node in _NODE_SLOTS]
     allocation = changes[0][0]
     assert changes == [(allocation, True, []), (allocation, False, calls)]
 
@@ -308,7 +304,7 @@ def test_unconfirmed_global_unmap_never_releases_or_replays(monkeypatch):
 
         def lose_reply(node, command, payload):
             reply = control(node, command, payload)
-            if command == ControlName.UNMAP_DOMAIN and node == members[-1][0] and not failed.is_set():
+            if command == ControlName.UNMAP_DOMAIN and node == _NODE_SLOTS[-1] and not failed.is_set():
                 raise TimeoutError("unmap acknowledgement lost")
             return reply
 
@@ -341,4 +337,4 @@ def test_unconfirmed_global_unmap_never_releases_or_replays(monkeypatch):
         domain.release()
         assert domain.released and not domain.freed
     assert not domain.freed
-    assert phases == [(ControlName.UNMAP_DOMAIN, node) for node, _ in members]
+    assert phases == [(ControlName.UNMAP_DOMAIN, node) for node in _NODE_SLOTS]

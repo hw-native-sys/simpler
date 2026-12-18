@@ -32,6 +32,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 # Workaround for the duplicate-libomp abort when homebrew numpy and pip torch
 # coexist in one macOS process. Harmless on Linux. Must be set before
 # ``import torch``. See docs/troubleshooting/macos-libomp-collision.md.
@@ -183,12 +185,10 @@ def run(
     allreduce_cc = build_allreduce_sum_callable(platform)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     ffn_handle = worker.register(ffn_local_cc)
     allreduce_handle = worker.register(allreduce_cc)
@@ -200,7 +200,7 @@ def run(
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
                 name="default",
-                workers=list(range(nranks)),
+                members=list(range(nranks)),
                 window_size=window_size,
                 buffers=[CommBufferSpec(name="scratch", dtype="float32", count=scratch_count, nbytes=scratch_nbytes)],
             ) as handle:

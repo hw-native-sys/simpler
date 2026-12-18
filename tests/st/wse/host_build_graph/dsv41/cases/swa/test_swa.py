@@ -11,7 +11,7 @@
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, RETICLES, ROWS
@@ -55,7 +55,9 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
     assert len(devices) == 4
     program = build_program(tmp_path / "build")
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()
