@@ -86,7 +86,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
     )
     try:
         inputs = golden.make_inputs(case)
-        expected = golden.reference(inputs)
+        expected = golden.reference(inputs, wse_mhc=True, wse_wo=True)
         program = application.program
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()

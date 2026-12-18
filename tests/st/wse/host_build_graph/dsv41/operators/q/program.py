@@ -21,10 +21,15 @@ from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deplo
 
 
 class Compiler(KernelCompiler):
+    def __init__(self, platform, *, fused_q=False):
+        super().__init__(platform)
+        self.fused_q = fused_q
+
     def _sim_incore_compile_flags(self, core_type):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
+            *(["-DDSV41_C2_FUSED_Q"] if self.fused_q else []),
         ]
 
 
@@ -48,10 +53,10 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform)
+    compiler = Compiler(platform, fused_q=fused_q)
     binaries = []
     binaries.append(
         CoreCallable.build(

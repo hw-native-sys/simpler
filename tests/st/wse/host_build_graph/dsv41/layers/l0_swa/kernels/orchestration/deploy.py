@@ -263,7 +263,7 @@ def _prepare(binding, module, name, inputs):
     return stage.resident_outputs(binding.completion)
 
 
-def output_ffn(binding, inputs, *, observe_dispatch=False):
+def output_ffn(binding, inputs, *, observe_dispatch=False, observe_wo=False):
     opts, front = inputs["options"], inputs["front"]
     encoded = _prepare(
         binding,
@@ -275,6 +275,8 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         ),
     )
     projected = _prepare(binding, wo_projection, "wo_projection", dict(encoded, **wo_weights(opts["capture_root"])))
+    if observe_wo:
+        binding.outputs["attention_out"] = projected["attention_out"]["endpoints"]
     mixed = _prepare(
         binding,
         hc_ffn,

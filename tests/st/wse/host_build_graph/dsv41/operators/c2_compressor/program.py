@@ -40,11 +40,16 @@ class Program:
         )
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build(platform="wsesim", *, flash_norm=False, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     here = Path(__file__).parent
-    compiler = KernelCompiler(platform)
+
+    class Compiler(KernelCompiler):
+        def _sim_incore_compile_flags(self, core_type):
+            return [*super()._sim_incore_compile_flags(core_type), "-DDSV41_LAYER_RMS_NORM_EPS=1e-20f"]
+
+    compiler = (Compiler if flash_norm else KernelCompiler)(platform)
     core = CoreCallable.build(
         signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 7,
         binary=compiler.compile_incore(

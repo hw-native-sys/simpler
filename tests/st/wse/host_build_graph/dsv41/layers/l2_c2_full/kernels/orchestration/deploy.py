@@ -329,7 +329,7 @@ def deploy(
         pto_isa_root=pto_isa_root,
     )
     binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(opts))
-    front = input_window(binding, inputs, attention_frames=_c2_frames)
+    front = input_window(binding, dict(inputs, compensated_wq_b=True), attention_frames=_c2_frames)
     memories = require_die(worker, device_ids)
     main, pages = _cache(binding, inputs, front, memories)
     projection = index_projection(inputs)
@@ -356,7 +356,7 @@ def deploy(
     binding.complete(compressor_run, registrations=(handle, *compressed.metadata["transfer_registrations"]))
     binding.next_global_offset = compressed.metadata["next_global_offset"]
     produced = compressed.resident_outputs(binding.completion)
-    operands = indexer_qw.make_qw_inputs(indexer_qw.linked_inputs(projection, sources, opts), 120)
+    operands = indexer_qw.make_qw_inputs(indexer_qw.linked_inputs(projection, sources, opts), 120, fused_q=True)
     index = project(binding, operands)
     scan_inputs = indexer_qw.scan_inputs(binding, index, built=built["index_project"])
     _publish_key(binding, key_projection, produced["latent_k64"], pages, opts)
@@ -385,7 +385,7 @@ def deploy(
     binding.stages["retrieval"] = scan
     binding.next_global_offset = scan.next_global_offset
     attention = _attention(binding, inputs, front, scan, main, memories)
-    output_ffn(binding, dict(inputs, front=front, attention=attention))
+    output_ffn(binding, dict(inputs, front=front, attention=attention), observe_wo=True)
     binding.outputs.update(
         index_cache=pages,
         main_cache=main,

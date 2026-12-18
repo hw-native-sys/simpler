@@ -28,3 +28,5 @@ L2 K gathers only the four live rows from each `latent_k64` owner and leaves the
 `fixed_batch` starts at position 11, `two_batches` processes two consecutive batches starting at positions 11 and 19, and `even_start` starts at position 10. Each case compares K/G state and normalized K64 shards across 8 logical output blocks, totaling 3072 elements.
 
 Each batch executes four dependent native phases on the same 80 members. All four Devices share one domain and read the producer's application SRAM directly. The gather depends on completion of the producer phase across all four Devices. The completed batch fences partial and row-input reuse.
+
+The standalone operator uses RMSNorm epsilon `1e-6`. [C2 Full](../layers/l2_c2_full/tensor-shapes.md) builds this kernel with `DSV41_LAYER_RMS_NORM_EPS=1e-20f` to match the Flash checkpoint.

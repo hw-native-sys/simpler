@@ -90,7 +90,13 @@ def build_spec(platform, work, *, pin=None, k_postprocess="single_pe_sram"):
     return dict(
         compressor=compressor.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin),
         indexer=add_qw(
-            platform, with_k=True, k_postprocess=k_postprocess, build_dir=work / "build-indexer", pto_isa_root=pin
+            platform,
+            with_k=True,
+            k_postprocess=k_postprocess,
+            build_dir=work / "build-indexer",
+            pto_isa_root=pin,
+            fused_q=True,
+            fused_k=True,
         ),
         scan=retrieval.build_program(work / "build-retrieval", pto_isa_root=pin),
     )
@@ -101,7 +107,7 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
     built = programs["indexer"]
     projection = indexer_qw.prepare(
         worker,
-        indexer_qw.make_qw_inputs(query, 120),
+        indexer_qw.make_qw_inputs(query, 120, fused_q=True),
         built=built,
         scope_owners=scope_owners,
         global_offset=320 * 1024**2,

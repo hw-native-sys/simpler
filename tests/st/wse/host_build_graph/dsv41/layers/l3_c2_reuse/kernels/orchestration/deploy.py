@@ -64,7 +64,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
     )
-    front = input_window(binding, inputs)
+    front = input_window(binding, dict(inputs, compensated_wq_b=True))
     linked = {}
     for token in range(8):
         for half in range(2):
@@ -101,7 +101,7 @@ def deploy(
         registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
     )
     endpoints = attention.output_endpoints
-    output_ffn(binding, dict(inputs, front=front, attention=endpoints))
+    output_ffn(binding, dict(inputs, front=front, attention=endpoints), observe_wo=True)
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
     binding.predecessor = native if native is not None else tuple(incoming["provenance"])
     return binding

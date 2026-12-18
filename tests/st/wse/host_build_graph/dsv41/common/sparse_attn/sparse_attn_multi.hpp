@@ -168,9 +168,11 @@ void sparse_attn_partial_matmul(
     // Shared tile and PV-V Local tile are then TLOADed from this staging
     // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
     groups[pe].block.sync();
+    bool any_valid = false;
     for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
         const int slot = key_slot;
         const bool valid = slot < count && (mode == 2 || paged || positions[slot] >= 0);
+        any_valid |= valid;
         for (int head = 0; head < kHeads; ++head) {
             mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
         }
@@ -201,8 +203,10 @@ void sparse_attn_partial_matmul(
     TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
     auto maskView = mask_iter(0, 0);
     tileScore maskTile;
+#ifndef DSV41_C2_REUSE_MLA
     TLOAD(maskTile, maskView);
     TADD(scores, scores, maskTile);
+#endif
 
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // gather_rows copies this PE's eight floats from each peer into all_stats.
@@ -218,10 +222,15 @@ void sparse_attn_partial_matmul(
         TLOAD(values, source);
     };
     tileReduce reduce;
+    // A5 includes padded zeros in partial tile peaks, but never in the mass.
     TROWMAX(reduce, scores);
+#ifdef DSV41_C2_REUSE_MLA
+    TLOAD(maskTile, maskView);
+    TADD(scores, scores, maskTile);
+#endif
     TSTORE(gReduce, reduce);
     for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
+        local_stat[8 * pe + r] = any_valid ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
     gather_stats();
     // Each lane rounds weights relative to the peak through its own rank, including the sink.
     alignas(128) float peak[kHeads] = {};

@@ -20,10 +20,15 @@ from ...common.deployment import CORE_LIST_WORDS
 HERE = Path(__file__).parent
 
 
-def build_program(work_dir, *, pto_isa_root=None, chained=True):
+def build_program(work_dir, *, pto_isa_root=None, chained=True, c2_reuse_mla=False):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler("wsesim")
+
+    class Compiler(KernelCompiler):
+        def _sim_incore_compile_flags(self, core_type):
+            return [*super()._sim_incore_compile_flags(core_type), "-DDSV41_C2_REUSE_MLA"]
+
+    compiler = (Compiler if c2_reuse_mla else KernelCompiler)("wsesim")
     incore = compiler.compile_incore(
         str(HERE / "kernels/incore/kernel.cpp"),
         core_type="",

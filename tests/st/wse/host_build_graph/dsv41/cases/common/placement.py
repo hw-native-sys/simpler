@@ -32,6 +32,7 @@ def check_endpoint(worker, endpoint, devices, child, core):
 
 def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
     """Check the physical SRAM address and serialized peer entry of each logical rank."""
+    record = struct.Struct("<QQQIIII")
     slots = [0] * 4
     assert len(members) == len(deployment.addresses) == len(deployment.placement)
     for rank, member in enumerate(members):
@@ -46,7 +47,8 @@ def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
         address = deployment.addresses[rank]
         assert address == window + offset
         for payload in deployment.binding.payloads:
-            base, _, size, device, physical = struct.unpack_from("<QQQII", payload, 32 * rank)
+            base, _, size, device, physical, visible, reserved = record.unpack_from(payload, record.size * rank)
+            assert visible in (0, 1) and reserved == 0
             assert (base, device, physical) == (address.base, deployment.device_ids[child], core)
             assert 0 < size <= window.nbytes - offset
     assert slots == list(map(len, rows))

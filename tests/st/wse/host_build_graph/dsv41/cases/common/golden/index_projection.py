@@ -48,10 +48,14 @@ def sample(ratio):
 
 
 def latent(inputs):
-    k = inputs["x"] @ inputs["wk"].T
     if inputs["ratio"] == 1:
-        return k, inputs["state"]
-    g = inputs["x"] @ inputs["wg"].T
+        return inputs["x"] @ inputs["wk"].T, inputs["state"]
+    if inputs["ratio"] != 2:
+        raise ValueError("expected C1 or C2 compression")
+    # Accumulate the BF16 products independently of the 80 WSE reduction
+    # owners. Ring state stores the projection in FP32 before gate pooling.
+    x = inputs["x"].astype(np.float64)
+    k, g = ((x @ inputs[name].astype(np.float64).T).astype(np.float32) for name in ("wk", "wg"))
     ticks = np.arange(1 - inputs["start"] % 2, 8, 2)
     old_k, old_g = inputs["state"]
     kp = np.stack([k[t - 1] if t else old_k for t in ticks])
@@ -73,16 +77,32 @@ def query_rope(inputs):
     )
 
 
-def query_and_weight(inputs):
-    rotated = query_rope(inputs)
+def fused_query_packet(qr, qweights, cs):
+    """Recipes ascendc Q prologue. Keep FP32 through split-half RoPE and quantize once."""
+    qr = qr.astype(np.float64)
+    cos, sin = (np.repeat(cs[..., lane], 2, axis=1) for lane in (0, 1))
+    packet = np.empty((len(qr), len(qweights), 68), dtype=np.uint8)
+    for head, (codes, scales) in enumerate(qweights):
+        raw = (qr @ mx_decode(codes, scales).astype(np.float64).T).astype(np.float32)
+        tail = raw[:, 64:]
+        partner = np.concatenate((-tail[:, 32:], tail[:, :32]), axis=1)
+        raw[:, 64:] = tail * cos + partner * sin
+        packet[:, head] = fp4_pack(raw, "fused_q")
+    return packet
+
+
+def query_and_weight(inputs, *, fused_q=False):
     options = inputs.get("options", {})
     ht = options.get("li_hadamard_transpose")
-    if ht is not None or options.get("index_transform") == "hadamard":
+    if fused_q:
+        q = fused_query_packet(mx_decode(inputs["qr"], inputs["qs"]), inputs["qweights"], inputs["cs"])
+    elif ht is not None or options.get("index_transform") == "hadamard":
+        rotated = query_rope(inputs)
         h = sylvester(128) if ht is None else unbf16(ht).T
         mixed = (rotated.reshape(-1, 128).astype("f8") @ h.astype("f8")).astype("f4")
         q = records(bf16(mixed * np.float32(1 / np.sqrt(128))), True)
     else:
-        q = fp4_pack(rotated, "q")
+        q = fp4_pack(query_rope(inputs), "q")
     packet = q.reshape(8, 2176)
     x, w = (np.asarray(inputs[n]) for n in ("x", "ww"))
     x = x if x.dtype == np.uint16 else bf16_bits(x)
@@ -108,8 +128,8 @@ def compressor_outputs(inputs):
     )
 
 
-def scan_qw_outputs(inputs):
-    packet, weight = query_and_weight(inputs)
+def scan_qw_outputs(inputs, *, fused_q=False):
+    packet, weight = query_and_weight(inputs, fused_q=fused_q)
     tokens = np.empty(CORES, dtype=np.intp)
     for token, blocks in enumerate(LI_GROUPS):
         tokens[list(blocks)] = token
