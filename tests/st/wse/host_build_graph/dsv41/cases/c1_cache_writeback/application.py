@@ -104,7 +104,6 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
         device_ids=device_ids,
     )
     outputs = c1_cache.cache_outputs(main, index, page_tables=False)
-    compressor_entry = programs["compressor"].register(worker)
     for batch, data in enumerate(inputs["batches"]):
         batch_work = work / f"batch_{batch}"
         batch_work.mkdir(parents=True, exist_ok=True)
@@ -120,6 +119,7 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
             pto_isa_root=pto_isa_root,
             device_ids=device_ids,
         )
+        compressor_entry = produced.register(worker, programs["compressor"])
         completion = produced.launch(compressor_entry, config=config)
         resident = produced.resident_outputs(completion)
         arguments = dict(
@@ -141,6 +141,7 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
             else:
                 raise AssertionError("K must reject overlapping C1 normalized source before uploading private fields")
         key = k.prepare(worker, arguments, workspace_offset=0x400000 + batch * 0x40000, device_ids=device_ids)
+        worker.unregister(compressor_entry[0].handle)
         k_handles = key.register(worker, programs["k"])
 
         def launch_k(orch, _args, _config, key=key, config=config, k_handles=k_handles):

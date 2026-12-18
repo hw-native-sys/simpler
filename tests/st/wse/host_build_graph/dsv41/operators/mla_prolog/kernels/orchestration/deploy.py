@@ -16,12 +16,13 @@ is copied to the Host or rebuilt on the Host between native operator calls.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from simpler.task_interface import TaskHandle
+from simpler.task_interface import DataType, TaskHandle
 from simpler.worker import RunHandle
 
 from .....common import host_binding
-from .....common.deployment import FA_GROUPS, core_lists, pack_core_list, require_die
+from .....common.deployment import FA_GROUPS, core_lists, require_die
 from .....common.exchange.native import prepare as prepare_gathers
+from .....common.operator_tasks import Pipeline
 from .....common.tensor_transfer import Endpoint
 from ....hc_qa import program as hc_qa
 from ....qa_norm import program as qa_norm
@@ -35,51 +36,61 @@ class Binding:
     qa: object
     qkv: object
     cache: object
-    hidden: object
-    qr_input: object
-    gathered_q: object
-    gather_handles: dict
+    submission: object
     query: dict
     outputs: dict
     compensated: bool
     next_global_offset: int
 
-    def hc_qa(self, orch, handles, config, *, dependencies=()):
-        norm = self.front.launch_prepare_norm(orch, handles["hc_qa"], config, dependencies=dependencies)
-        gathered = self.hidden.launch(orch, self.gather_handles, config, dependencies=(norm,))
-        return self.front.launch_finish(orch, handles["hc_qa"], config, dependencies=gathered)
+    def launch(self, orch, config, *, dependencies=()):
+        return self.submission.launch(orch, config, (*self.front.dependencies, *dependencies))
 
-    def launch_parallel(self, orch, handle, config, *, dependencies):
-        arguments = []
-        for child, qa_args in enumerate(self.qa.arguments):
-            args = host_binding.invocation_args(qa_args, dependencies)
-            self.qkv.add_core_tensors(args, child, kv=True)
-            args.add_scalar(child)
-            for row in (self.qa.cores[child], self.qkv.kv_cores[child]):
-                for word in pack_core_list(row):
-                    args.add_scalar(word)
-            arguments.append(args)
-        return orch.submit_next_level_group(handle, arguments, config, workers=list(range(len(arguments))))
 
-    def window_q(self, orch, handles, config, *, dependencies):
-        codes = self.qr_input[0].launch(orch, self.gather_handles, config, dependencies=dependencies)
-        gathered = self.qr_input[1].launch(orch, self.gather_handles, config, dependencies=codes)
-        return self.qkv.launch_query(
-            orch, handles["window_qkv"], config, dependencies=gathered, compensated=self.compensated
-        )
+def _submission(worker, program, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, query_mode):  # noqa: PLR0913
+    plan = Pipeline(front.device_ids, program)
+    plan.transfer(front.resident_transfer)
+    plan.retain.extend((front.peers, qkv.peers))
+    for child, chip in enumerate(plan.chips):
+        chip.cover(metadata[child], write=False)
 
-    def window_kv(self, orch, handles, config, *, dependencies):
-        projected = self.qkv.finish_kv(orch, handles["window_qkv"], config, dependencies=dependencies)
-        return self.cache.launch_prepare(orch, handles["window_cache"], config, dependencies=(projected,))
+    # Each allreduce reads partials across the die, then reads reduced stripes from their owners.
+    for phase in (0, 1, 2):
+        front.add_phase(plan, phase)
+        plan.fence()
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        front = self.hc_qa(orch, handles, config, dependencies=dependencies)
-        projected = self.launch_parallel(orch, handles["parallel"], config, dependencies=(front,))
-        kv = self.window_kv(orch, handles, config, dependencies=(projected,))
-        q = self.window_q(orch, handles, config, dependencies=(projected,))
-        query = self.gathered_q.launch(orch, self.gather_handles, config, dependencies=(q,))
-        window = self.cache.launch_replicas(orch, config, dependencies=(kv,))
-        return (*query, *window)
+    plan.fork()
+    plan.gather(hidden)
+    plan.other()
+    front.add_phase(plan, 3)
+    plan.join()
+    plan.fence()
+    front.add_phase(plan, 4)
+    plan.fence()
+    front.add_phase(plan, 5)
+
+    # The QA and KV branches occupy disjoint Core sets until the full-die output gathers.
+    plan.fork()
+    qa.add_norm(plan)
+    plan.other()
+    qkv.add_kv(plan, 0)
+    plan.join()
+    plan.fence()
+
+    plan.fork()
+    for gather in qr_input:
+        plan.gather(gather)
+    qkv.add_query(plan, query_mode)
+    plan.other()
+    qkv.add_kv(plan, 1)
+    plan.join()
+    plan.fence()
+
+    qkv.add_kv(plan, 2)
+    cache.add_prepare(plan)
+    plan.fence()
+    plan.gather(gathered)
+    plan.gather(cache.replicas)
+    return plan.register(worker, {mode: program.kernels[mode] for mode in (1, 14, 18, 20, query_mode)})
 
 
 def norm_source(norm, ready):
@@ -89,7 +100,7 @@ def norm_source(norm, ready):
     rank order. ``ready`` is the actual producer RunHandle or native TaskHandle;
     binding the descriptor neither waits for completion nor moves any payload.
     """
-    if not isinstance(ready, (RunHandle, TaskHandle)):
+    if not isinstance(ready, (RunHandle, TaskHandle, host_binding.LayerStage)):
         raise TypeError("normalized hidden source requires an actual RunHandle or native TaskHandle")
     if not isinstance(norm, Mapping) or norm.keys() != set(range(80)):
         raise ValueError("normalized hidden source requires eighty rank-ordered Endpoint shards")
@@ -108,7 +119,7 @@ def qr_source(codes, scales, ready):
     Both mappings are keyed by logical rank, independent of physical placement
     and insertion order.
     """
-    if not isinstance(ready, (RunHandle, TaskHandle)):
+    if not isinstance(ready, (RunHandle, TaskHandle, host_binding.LayerStage)):
         raise TypeError("QR source requires an actual RunHandle or native TaskHandle")
     if (
         not isinstance(codes, Mapping)
@@ -133,6 +144,8 @@ def qr_source(codes, scales, ready):
         ):
             raise ValueError("QR requires paired 128-byte payload and 4-byte scale Endpoints on each owner")
         shards.append(dict(owner=rank, row=rank // 10, column=128 * (rank % 10), payload=code, scale=scale))
+    if isinstance(ready, host_binding.LayerStage):
+        ready = ready.index
     return dict(shape=[tokens, 1280], scale_shape=[tokens, 40], shards=shards, ready_after_task=ready)
 
 
@@ -160,8 +173,7 @@ def gather_window_q(worker, query, memories, *, device_ids, workspace_offset, gl
         memories,
         device_ids=device_ids,
         global_offset=global_offset,
-        group_base=4,
-        local_barriers=True,
+        local_barriers=False,
     )
 
 
@@ -227,7 +239,7 @@ def deploy(
         device_ids=device_ids,
         workspace_offset=workspace_offset,
         global_offset=global_offset,
-        built_transfers=built["transfers"],
+        composed=True,
         rms_epsilon=rms_epsilon,
         cores=qa_cores,
     )
@@ -263,7 +275,7 @@ def deploy(
         device_ids=device_ids,
         workspace_offset=workspace_offset + 4 * 1024 * 1024,
         global_offset=qkv.next_global_offset,
-        gather_program=built["exchange"],
+        composed=True,
         rms_epsilon=window_rms_epsilon,
         cores=tuple(row[:8] for row in kv_cores),
     )
@@ -307,8 +319,7 @@ def deploy(
             memories,
             device_ids=device_ids,
             global_offset=cursor,
-            group_base=4,
-            local_barriers=True,
+            local_barriers=False,
         )
         cursor = plan.next_global_offset
         qr_input.append(plan)
@@ -322,8 +333,13 @@ def deploy(
         global_offset=cursor,
     )
     cursor = gathered.next_global_offset
-    gather_counts = set().union(hidden.counts, *(plan.counts for plan in qr_input), gathered.counts)
-    gather_handles = built["exchange"].register(worker, gather_counts)
+    # The private GM range holds only read-only peer tables and gather descriptors.
+    start = cache.replicas.next_global_offset
+    metadata = tuple(
+        (memory.get_base_addr(memory="global") + start).tensor(shapes=(cursor - start,), dtype=DataType.UINT8)
+        for memory in memories
+    )
+    compensated = bool(inputs.get("compensated_wq_b", False))
     outputs = (
         front.output_endpoints
         | qkv.output_endpoints
@@ -337,25 +353,15 @@ def deploy(
             qr_scales=qkv.input_endpoints["qr_scales"],
         )
     )
-    return Binding(
-        front,
-        qa,
-        qkv,
-        cache,
-        hidden,
-        qr_input,
-        gathered,
-        gather_handles,
-        query,
-        outputs,
-        bool(inputs.get("compensated_wq_b", False)),
-        cursor,
+    submission = _submission(
+        worker, built, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, 137 if compensated else 17
     )
+    return Binding(front, qa, qkv, cache, submission, query, outputs, compensated, cursor)
 
 
 def prepare_resident(worker, inputs, **kwargs):
     return deploy(worker, inputs, **kwargs)
 
 
-def launch(worker, handles, binding, config):
-    return worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config))
+def launch(worker, binding, config):
+    return worker.submit(lambda orch, _args, _config: binding.launch(orch, config))

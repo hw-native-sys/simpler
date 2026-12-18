@@ -86,22 +86,41 @@ def _check_placement(worker, binding, device_ids, qa_cores, kv_cores):
             )
 
 
-def _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode):
-    launches = {
-        handles["hc_qa"].digest.hex(): (6, lambda child: (qa_cores[child],)),
-        handles["parallel"].digest.hex(): (1, lambda child: (qa_cores[child], kv_cores[child])),
-        handles["window_qkv"][18].digest.hex(): (2, lambda child: (kv_cores[child],)),
-        handles["window_qkv"][query_mode].digest.hex(): (1, lambda child: (qa_cores[child][:16],)),
-        handles["window_cache"].digest.hex(): (1, lambda child: (kv_cores[child][:8],)),
-    }
+def _check_dispatches(trace, handle, device_ids, qa_cores, kv_cores):
     seen = Counter()
     for path in dispatch_files(trace, "chip_swimlane_records.json"):
         digest = json.loads(path.with_name("dispatch_identity.json").read_text())["callable_digest"]
-        if digest not in launches:
-            continue
+        assert digest == handle.digest.hex()
         device = json.loads(path.with_name("wse_sram.json").read_text())["device_id"]
-        _, core_rows = launches[digest]
-        cores = core_rows(device_ids.index(device))
+        child = device_ids.index(device)
+        qa, kv, fence = qa_cores[child], kv_cores[child], [0]
+        cores = [
+            qa,
+            fence,
+            qa,
+            fence,
+            qa,
+            fence,  # HC statistics and normalization
+            kv,
+            qa,
+            fence,
+            qa,
+            fence,
+            qa,  # hidden gather and HC projection
+            qa,
+            kv,
+            fence,  # QA normalization and KV projection
+            qa,
+            qa,
+            qa[:16],
+            kv,
+            fence,  # both QR gathers, query projection and KV reduction
+            kv,
+            kv[:8],
+            fence,
+            range(30),
+            range(30),  # KV gather, prepare and both outputs
+        ]
         records = json.loads(path.read_text())
         tasks = records["tasks"]
         assert [task["block_num"] for task in tasks] == [len(row) for row in cores]
@@ -110,7 +129,11 @@ def _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode
             for task, row in zip(tasks, cores, strict=True)
             for block, core in enumerate(row)
         }
-        participants = {(task, block, core, pe) for task, block, core in placements for pe in range(4)}
+        participants = {
+            (task, block, core, pe)
+            for task, block, core in placements
+            for pe in range(1 if cores[task] is fence else 4)
+        }
         for kind in ("KERNEL_BEGIN", "KERNEL_END"):
             observed = [
                 (row["task_id"], row["block_idx"], row["core_id"], row["pe_id"])
@@ -118,18 +141,21 @@ def _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode
                 if row["kind"] == kind
             ]
             assert len(observed) == len(participants) and set(observed) == participants
-        if len(cores) == 2:
-            assert all(not task["waits"] for task in tasks)
-            calendar = json.loads(path.with_name("calendar.json").read_text())
-            rows = [(core, row) for core, entries in enumerate(calendar["cores"]) for row in entries]
-            assert len(rows) == 30
-            assert {row["tick"] for _, row in rows} == {0}
-            assert {(row["task"], row["block"], core) for core, row in rows} == placements
-        seen[digest, device] += 1
-    assert seen == {(digest, device): count for digest, (count, _) in launches.items() for device in device_ids}
+
+        calendar = json.loads(path.with_name("calendar.json").read_text())
+        rows = [(core, row) for core, entries in enumerate(calendar["cores"]) for row in entries]
+        assert len(rows) == len(placements)
+        assert {(row["task"], row["block"], core) for core, row in rows} == placements
+        # The runtime adds operand hazards independently to each branch.
+        for first, second in ((6, 7), (12, 13), (15, 18)):
+            assert set(tasks[first]["waits"]) & set(tasks[second]["waits"]) == {first - 1}
+            assert set(tasks[second + 1]["waits"]) == {second - 1, second}
+            assert len({row["tick"] for _, row in rows if row["task"] in (first, second)}) == 1
+        seen[device] += 1
+    assert seen == {device: 1 for device in device_ids}
 
 
-def _run_twice(worker, handles, binding, tmp_path, device_ids, qa_cores, kv_cores, query_mode, chip_level):
+def _run_twice(worker, binding, tmp_path, device_ids, qa_cores, kv_cores, chip_level):
     _check_placement(worker, binding, device_ids, qa_cores, kv_cores)
     assert "qr" not in binding.qa.output_endpoints
     assert binding.qa.input_endpoints["qa"] == binding.front.output_endpoints["qa"]
@@ -143,10 +169,10 @@ def _run_twice(worker, handles, binding, tmp_path, device_ids, qa_cores, kv_core
     for iteration in range(2):
         trace = tmp_path / "trace" / str(iteration)
         config.output_prefix = str(trace)
-        run = program.launch(worker, handles, binding, config)
+        run = program.launch(worker, binding, config)
         run.wait(timeout=3600)
         if chip_level:
-            _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode)
+            _check_dispatches(trace, binding.submission.handle, device_ids, qa_cores, kv_cores)
         codes = binding.qa.output_endpoints["qr_codes"]
         scales = binding.qa.output_endpoints["qr_scales"]
         source = program.qr_source(codes, dict(reversed(tuple(scales.items()))), run)
@@ -187,7 +213,6 @@ def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_dev
     built = application.build_spec(st_platform, build_dir=str(tmp_path / "build"))
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
     try:
-        handles = program.register(worker, built)
         worker.init()
         views = {}
         chip_level = requested_chip_level(request)
@@ -196,10 +221,7 @@ def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_dev
         def run(inputs):
             placement = dict(qa_cores=qa_cores, kv_cores=kv_cores) if swapped else {}
             binding = application.deploy(worker, inputs, built=built, device_ids=device_ids, **placement)
-            query_mode = 137 if inputs["compensated_wq_b"] else 17
-            actual = _run_twice(
-                worker, handles, binding, tmp_path, device_ids, qa_cores, kv_cores, query_mode, chip_level
-            )
+            actual = _run_twice(worker, binding, tmp_path, device_ids, qa_cores, kv_cores, chip_level)
             views.update(actual)
             return views
 

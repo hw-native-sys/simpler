@@ -9,6 +9,7 @@
 
 """Original L20 compressor, LI publication, retrieval, attention and output sequence."""
 
+from functools import partial
 from types import SimpleNamespace
 
 from .....common import host_binding, tensor_transfer
@@ -73,11 +74,7 @@ def gen_cand_pool(binding, candidate_blocks, *, live):
         kernel_id=120,
     )
     handles = binding.built["retrieve"].exchange.register(binding.worker, plan.counts)
-    config = binding.config_for("gen_cand_pool")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
-        registrations=tuple(handles.values()),
-    )
+    binding.enqueue("gen_cand_pool", partial(plan.launch, handles=handles), tuple(handles.values()))
     binding.stages["gen_cand_pool"] = plan
     binding.next_global_offset = plan.next_global_offset
     return pool
@@ -112,10 +109,8 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
         global_offset=binding.next_global_offset,
     )
     handles = binding.built["retrieve"].register(binding.worker, selected)
-    config = binding.config_for("retrieve")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: selected.launch(orch, handles, config)),
-        registrations=(handles["scan"], *handles["exchange"].values()),
+    binding.enqueue(
+        "retrieve", partial(selected.launch, handles=handles), (handles["scan"], *handles["exchange"].values())
     )
     binding.stages["retrieve"] = selected
     binding.next_global_offset = selected.next_global_offset
@@ -155,11 +150,7 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
         global_offset=binding.next_global_offset,
     )
     handles = binding.built["indexed_attention"].register(binding.worker, attended)
-    config = binding.config_for("indexed_attention")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: attended.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"]),
-    )
+    binding.enqueue("indexed_attention", partial(attended.launch, handles=handles), (handles.handle,))
     binding.next_global_offset = attended.next_global_offset
     binding.stages["indexed_attention"] = attended
     return selected, attended.output_endpoints
@@ -192,6 +183,14 @@ def deploy(  # noqa: PLR0913
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets,
     )
+    with binding.single_run():
+        _prepare_layer(binding, inputs, cache_offsets, main_page_offset)
+    return binding
+
+
+def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
+    worker, built, device_ids = binding.worker, binding.built, binding.device_ids
+    pto_isa_root = binding.pto_isa_root
     opts = inputs["options"]
     history_basis = opts.get("index_history_basis")
     if len(inputs["index"]["history"][-2]) or history_basis is not None:
@@ -272,15 +271,14 @@ def deploy(  # noqa: PLR0913
         build_dir=binding.build_dir / "compressor_input",
         pto_isa_root=pto_isa_root,
     )
-    handle = built["compressor"].register(worker)
-    run = compressed.launch(handle, config=binding.config_for("compressor"))
-    binding.complete(run, registrations=(handle, *compressed.metadata["transfer_registrations"]))
+    entries = compressed.register(worker, built["compressor"])
+    binding.enqueue("compressor", partial(compressed.launch_into, submission=entries), tuple(e.handle for e in entries))
     binding.stages["compressor"] = compressed
     binding.next_global_offset = compressed.binding.next_global_offset
     if compressed.transfers is not None:
         binding.next_global_offset = max(binding.next_global_offset, compressed.transfers.next_global_offset)
     selected, attention = index_and_retrieve(
-        binding, inputs, sparse, compressed.resident_outputs(binding.completion)["k_source"], main, index
+        binding, inputs, sparse, compressed.resident_outputs(binding.completion.index)["k_source"], main, index
     )
     output_ffn(binding, dict(inputs, front=cache, attention=attention))
     binding.outputs.update(selected.outputs)
@@ -291,4 +289,3 @@ def deploy(  # noqa: PLR0913
         selected.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS
     )
     binding.outputs["provenance"] = inputs.get("incoming", {}).get("provenance", [])
-    return binding

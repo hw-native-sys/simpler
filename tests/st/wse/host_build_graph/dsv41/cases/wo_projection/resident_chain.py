@@ -100,7 +100,7 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
         pto = None
         programs = {}
         for name, module in (("wo_input", input_program), ("wo_projection", wo_program), ("hc_ffn", hc_program)):
-            programs[name] = module.build(platform, build_dir=work / "build" / name, pto_isa_root=pto).register(worker)
+            programs[name] = module.build(platform, build_dir=work / "build" / name, pto_isa_root=pto)
         worker.init()
         assert ARENAS["wo_input"] + WI.ARENA <= ARENAS["wo_projection"]
         assert ARENAS["wo_projection"] + WO.ARENA <= ARENAS["hc_ffn"]
@@ -131,7 +131,8 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                 pto_isa_root=pto,
                 device_ids=device_ids,
             )
-            first_run = first.launch(programs["wo_input"], config=configs["wo_input"])
+            first_entry = first.register(worker, programs["wo_input"])
+            first_run = first.launch(first_entry, config=configs["wo_input"])
             resident = first.resident_outputs(first_run)
             assert len(resident["codes"]["endpoints"]) == len(resident["scales"]["endpoints"]) == 64
             # The first round exercises an already completed RunHandle. The
@@ -158,7 +159,8 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                     for rank in range(group * 8, group * 8 + 8):
                         np.testing.assert_array_equal(packed[name][rank], packed[name][group * 8])
             input_evidence = dict(exact_owners=64)
-            second_run = second.launch(programs["wo_projection"], config=configs["wo_projection"])
+            second_entry = second.register(worker, programs["wo_projection"])
+            second_run = second.launch(second_entry, config=configs["wo_projection"])
             attention_binding = second.resident_outputs(second_run)["attention_out"]
             assert len(attention_binding["endpoints"]) == 80
             if repetition == 0:
@@ -186,8 +188,11 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
             precision = wo_golden.compare_output(logical_attention, expected_attention)
             assert precision["passed"], precision
             wo_evidence = dict(precision=precision, owners=80)
-            third_run = third.launch(programs["hc_ffn"], config=configs["hc_ffn"])
+            third_entry = third.register(worker, programs["hc_ffn"])
+            third_run = third.launch(third_entry, config=configs["hc_ffn"])
             third_run.wait(timeout=600)
+            for entry in (first_entry, second_entry, third_entry):
+                worker.unregister(entry.handle)
             assert second.dependencies == third.dependencies == ()
             output = _collect(
                 third,

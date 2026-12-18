@@ -14,6 +14,13 @@ Dependency-private fields retain their original relative offsets. Every stage
 has independent storage through the final whole-chain observation.
 """
 
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.deploy import (
+    frame_bytes as ffn_frame_bytes,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.gate.kernels.orchestration.deploy import (
+    frame_bytes as gate_frame_bytes,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.gate.kernels.orchestration.deploy import route_capacity
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.kernels.orchestration import layout as hc_ffn_layout
 from tests.st.wse.host_build_graph.dsv41.operators.wo_input.kernels.orchestration import layout as wo_input_layout
 
@@ -28,8 +35,8 @@ STAGE_BYTES = {
         "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
+        "gate": gate_frame_bytes(16, 2),
+        "ffn": ffn_frame_bytes(16),
         "combine": 28728,
         "compressor": 190080,
         "q": 2 * 1024**2,
@@ -52,8 +59,8 @@ STAGE_BYTES = {
         "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
+        "gate": gate_frame_bytes(16, 2),
+        "ffn": ffn_frame_bytes(16),
         "combine": 28728,
         "q": 2 * 1024**2,
         "weights": 85504,
@@ -65,20 +72,28 @@ STAGE_BYTES = {
         "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
+        "gate": gate_frame_bytes(16, 2),
+        "ffn": ffn_frame_bytes(16),
         "combine": 28728,
         "attention": 1024**2,
     },
 }
 
 
-def allocate():
+def allocate(inputs=None):
     """Return three independent 512-byte-aligned sets of component arenas."""
     cursor, offsets, ledger = 0, {}, []
     for layer in (20, 24, 25):
         offsets[layer] = {}
-        for name, nbytes in STAGE_BYTES[layer].items():
+        sizes = STAGE_BYTES[layer].copy()
+        if inputs is not None:
+            # Combine is initialized before FFN executes. Its frame must start
+            # beyond all FFN metadata, including the per-slot origin tables.
+            sample = inputs[layer]
+            capacity = route_capacity(sample["options"]["slot_rows"])
+            sizes["gate"] = gate_frame_bytes(capacity, len(sample["ep_mx"][0]))
+            sizes["ffn"] = ffn_frame_bytes(capacity)
+        for name, nbytes in sizes.items():
             cursor = (cursor + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
             offsets[layer][name] = cursor
             reserved = (nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT

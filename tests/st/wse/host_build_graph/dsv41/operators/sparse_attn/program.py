@@ -20,7 +20,7 @@ from ...common.deployment import CORE_LIST_WORDS
 HERE = Path(__file__).parent
 
 
-def build_program(work_dir, *, pto_isa_root=None, chained=True):
+def build_core(work_dir, *, pto_isa_root=None):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler("wsesim")
@@ -31,7 +31,12 @@ def build_program(work_dir, *, pto_isa_root=None, chained=True):
         extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         build_dir=str(work_dir),
     )
-    orch = compiler.compile_orchestration(
+    return CoreCallable.build(signature=[D.INOUT] + [D.IN] * 10 + [D.SCALAR] * 7, binary=incore)
+
+
+def build_program(work_dir, *, pto_isa_root=None, chained=True):
+    core = build_core(work_dir, pto_isa_root=pto_isa_root)
+    orch = KernelCompiler("wsesim").compile_orchestration(
         "host_build_graph",
         str(HERE / "kernels/orchestration/orchestration.cpp"),
         build_dir=str(work_dir),
@@ -41,10 +46,5 @@ def build_program(work_dir, *, pto_isa_root=None, chained=True):
         func_name="aicpu_orchestration_entry" if chained else "standalone_attention",
         config_name="aicpu_orchestration_config",
         binary=orch,
-        children=[
-            (
-                134 if chained else 1,
-                CoreCallable.build(signature=[D.INOUT] + [D.IN] * 10 + [D.SCALAR] * 7, binary=incore),
-            )
-        ],
+        children=[(134 if chained else 1, core)],
     )

@@ -131,7 +131,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
-            source_schedule="native whole-run stage fences; not source single-graph equivalence",
+            source_schedule="one native run with grouped operator dependencies",
             capture_requested=bool(config.enable_chip_swimlane),
             chip_swimlane_level=int(config.enable_chip_swimlane),
         )

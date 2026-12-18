@@ -18,11 +18,11 @@ from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_re
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 
-def _groups(path, *, entry=None):
+def _groups(path, *, digests=None):
     folders = [
         file.parent
         for file in dispatch_files(path, "dispatch_identity.json")
-        if entry is None or json.loads(file.read_bytes())["callable_digest"] == entry.digest.hex()
+        if digests is None or json.loads(file.read_bytes())["callable_digest"] in digests
     ]
     assert folders, f"no matching dispatches at {path}"
     rows, headers, issues = read_records(
@@ -70,24 +70,33 @@ def check_compressor(path, entry, devices, placement, *, batches, collect):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return
     expected = {(devices[child], core, pe) for child, core in placement for pe in range(4)}
-    groups = _groups(path, entry=entry)
+    groups = _groups(path, digests={submission.handle.digest.hex() for submission in entry})
     runs = defaultdict(list)
-    # The L3 ring allocates monotonic slots within each run. Execution order
-    # comes from the paired kernel events, independent of slot allocation.
-    for (run, slot, _task), group in sorted(groups.items()):
-        assert _covers(group, expected) and len(group) == len(expected), (run, slot)
-        runs[run].append(((run, slot), _bounds(group)))
+    representatives = {(device, 0, 0) for device in devices}
+    for (run, slot, task), group in sorted(groups.items()):
+        runs[run].append(((run, slot, task), group))
     assert len(runs) == batches
-    for phases in runs.values():
-        assert len(phases) == (4 if collect else 3)
-    _ordered([stage for phases in runs.values() for stage in phases])
+    stages = []
+    for tasks in runs.values():
+        # A resident batch starts with one strided input gather. Each pair
+        # of compressor phases is separated by a representative-PE Group.
+        assert len(tasks) == (7 if collect else 6)
+        fences = (1, 3, 5) if collect else (2, 4)
+        for index, (identity, group) in enumerate(tasks):
+            fence = index in fences
+            cohort = representatives if fence else expected
+            assert _covers(group, cohort) and len(group) == len(cohort), identity
+            if not fence and (collect or index):
+                stages.append((identity, _bounds(group)))
+    _ordered(stages)
 
 
 def _sequence(path, devices, phases):
     """Match ordered full cohorts while allowing parallel publication batches between them."""
     groups = _groups(path)
     remaining = iter(sorted(groups.items()))
-    matched = []
+    matched = defaultdict(list)
+    global_stages = []
     for name, expected in phases:
         for _, group in remaining:
             # K runs on child 0. Other children may already be waiting on the
@@ -101,11 +110,20 @@ def _sequence(path, devices, phases):
                 and all(begin["group_size"] in (1, 4) and begin["group_index"] == 0 for begin, _ in group)
             )
             if cohort and len(group) == len(expected):
-                matched.append((name, _bounds(group)))
+                global_stages.append((name, _bounds(group)))
+                for device in devices:
+                    local = [pair for pair in group if endpoint(pair[0])[0] == device]
+                    if local:
+                        matched[device].append((name, _bounds(local)))
                 break
         else:
             raise AssertionError(f"{path} missing {name} on {devices}")
-    _ordered(matched)
+    if global_stages[-1][0] == "attention":
+        # Fetch and attention share one dispatch with Device-local TaskId edges.
+        global_stages.pop()
+    _ordered(global_stages)
+    for local in matched.values():
+        _ordered(local)
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 

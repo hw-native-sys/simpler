@@ -23,10 +23,10 @@ L20 Task 81 reads local BF16 `norm[8,64]` from MLA prolog and gathers one comple
 
 The four PEs on each row-owning Core encode adjacent groups of 128 channels. PE3 rotates the last 64 dimensions in a local SRAM temporary buffer. Each row is mapped through the page table with 128 rows per page to a 320 B record in shared GM; the first 256 B hold 32 code groups and the last 64 B hold 32 BF16 scales. Each row-owning Core allocates a native main-pool descriptor and a 128 B rotation buffer.
 
-Task 81 performs an 80-Core same-PE lane synchronization after projection and another after N32 block reduction. Result delivery writes only non-source blocks on the corresponding row owner. In standalone cases, each PE reads its published FP32 N128 once, rounds to BF16 RNE and reuses it in the Tile. The four PEs exchange N128 squared sums through four shared M16 tiles. A singleton TMOV mask selects the publishing PE for each FP32 partial. Each PE adds in column order, computes the reciprocal RMS within the Tile, then multiplies by FP32 gamma and writes its own column segment using BF16 RNE.
+One grouped submission per batch covers the optional input gather and all compressor phases. After local projection and again after N32 block reduction, one PE per Device joins Group 7. Result delivery writes only non-source blocks on the corresponding row owner. In standalone cases, each PE reads its published FP32 N128 once, rounds to BF16 RNE and reuses it in the Tile. The four PEs exchange N128 squared sums through four shared M16 tiles. A singleton TMOV mask selects the publishing PE for each FP32 partial. Each PE adds in column order, computes the reciprocal RMS within the Tile, then multiplies by FP32 gamma and writes its own column segment using BF16 RNE.
 
 For each collected batch the Host initializes Q shards. Task 81 publishes the BF16 latent rows.
-Task 82 on all 80 owners depends on completion of native phase 2 on all four Devices.
+A third Group 7 fence orders Task 82 on all 80 owners after native phase 2 on all four Devices.
 Each collected batch owns a separate arena. In projection-only mode with `following`,
 the first Run completes all peer reads before the next upload can reuse the FP32 projection.
 See [task completion](../common/tensor-shapes.md#task-completion).

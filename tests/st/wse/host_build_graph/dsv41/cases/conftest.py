@@ -25,16 +25,75 @@ from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 
 @pytest.fixture(autouse=True)
+def check_layer_dispatch(request, monkeypatch):
+    """Count the real layer invocation independently of predecessor generation."""
+    layer = Path(request.node.path).parent.name
+    expected = {"l20_c1_full": 14, "l3_c2_reuse": 7}.get(layer)
+    if expected is None:
+        return
+    from simpler.orchestrator import Orchestrator  # noqa: PLC0415
+    from simpler.worker import RunHandle, Worker  # noqa: PLC0415
+
+    program = importlib.import_module(f"tests.st.wse.host_build_graph.dsv41.layers.{layer}.program")
+    deploy = program.deploy
+
+    @functools.wraps(deploy)
+    def measured(*args, **kwargs):
+        counts = {}
+
+        def observe(cls, name):
+            original = getattr(cls, name)
+            counts[name] = 0
+
+            @functools.wraps(original)
+            def counted(*args, **kwargs):
+                counts[name] += 1
+                return original(*args, **kwargs)
+
+            patch.setattr(cls, name, counted)
+
+        with monkeypatch.context() as patch:
+            observe(Worker, "submit")
+            observe(Orchestrator, "submit_next_level")
+            observe(Orchestrator, "submit_next_level_group")
+            observe(RunHandle, "wait")
+            result = deploy(*args, **kwargs)
+        assert counts == dict(submit=1, submit_next_level=0, submit_next_level_group=expected, wait=1)
+        return result
+
+    monkeypatch.setattr(program, "deploy", measured)
+
+
+@pytest.fixture(autouse=True)
 def check_operator_dispatch(request, monkeypatch):
     """Count actual NEXT_LEVEL calls inside one operator, excluding standalone fixture producers."""
     operator = Path(request.node.path).parent.name
-    if operator not in {"q", "k", "weights", "ffn", "gate", "lm_head", "wo_input"}:
+    fetch = operator in {"c1_reindex_fa", "c1_reuse_fa", "c2_reuse_fa"}
+    if not fetch and operator not in {
+        "q",
+        "k",
+        "weights",
+        "ffn",
+        "gate",
+        "lm_head",
+        "wo_input",
+        "c1_compressor",
+        "wo_projection",
+        "hc_ffn",
+        "mla_prolog",
+    }:
         yield
         return
     module = importlib.import_module(
-        f"tests.st.wse.host_build_graph.dsv41.operators.{operator}.kernels.orchestration.deploy"
+        "tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch"
+        if fetch
+        else f"tests.st.wse.host_build_graph.dsv41.operators.{operator}.kernels.orchestration.deploy"
     )
-    if operator in {"weights", "wo_input"}:
+    if fetch:
+        binding, method = module.Deployment, "launch"
+    elif operator == "c1_compressor":
+        binding, method = module.Deployment, "_submit_batch"
+    elif operator in {"weights", "wo_input", "wo_projection", "hc_ffn"}:
         binding, method = module.Deployment, "launch_into"
     else:
         binding, method = module.Binding, "launch"

@@ -30,7 +30,7 @@ In standalone runs, D80 HC Pre also uses `1e-20`. D81 RMSNorm uses `1e-6`, which
 
 ## Simpler deployment
 
-Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. The six grouped launches prepare and publish local statistics, reduce statistics, gather statistics and normalize, project and publish local QA partials, reduce QA, and gather QA and finalize. Each PE publishes its own 320 QA columns. In MLA prolog, `launch_prepare_norm()` makes the normalized shards ready. MLA gathers the normalized shards before calling `launch_finish()` for the QA projection, reduction and finalization.
+Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. The six HC phases prepare and publish local statistics, reduce statistics, gather statistics and normalize, project and publish local QA partials, reduce QA, and gather QA and finalize. Each PE publishes its own 320 QA columns. Standalone HC uses one grouped submission per phase. MLA Prolog submits all six phases together with the other native tasks. A Device Group barrier makes the normalized shards visible to the hidden gather, which runs alongside QA projection on separate Cores. The next barrier joins both branches before QA reduction.
 
 [Native arena layout](../../operators/hc_qa/kernels/orchestration/layout.py) · [Native deployment](../../operators/hc_qa/kernels/orchestration/deploy.py)
 

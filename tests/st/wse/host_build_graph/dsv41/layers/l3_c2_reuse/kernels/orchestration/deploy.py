@@ -9,6 +9,8 @@
 
 """L3 private MLA/window with the real L2 selection and main cache."""
 
+from functools import partial
+
 import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
@@ -64,6 +66,13 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
     )
+    with binding.single_run():
+        _prepare_layer(binding, inputs, native, incoming)
+    return binding
+
+
+def _prepare_layer(binding, inputs, native, incoming):
+    worker, built, device_ids = binding.worker, binding.built, binding.device_ids
     front = input_window(binding, inputs)
     linked = {}
     for token in range(8):
@@ -95,13 +104,8 @@ def deploy(
     binding.stages["reuse"] = attention
     binding.next_global_offset = attention.next_global_offset
     handles = built["reuse"].register(worker, attention)
-    config = binding.config_for("reuse")
-    binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
-    )
+    binding.enqueue("reuse", partial(attention.launch, handles=handles), (handles.handle,))
     endpoints = attention.output_endpoints
     output_ffn(binding, dict(inputs, front=front, attention=endpoints))
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
     binding.predecessor = native if native is not None else tuple(incoming["provenance"])
-    return binding

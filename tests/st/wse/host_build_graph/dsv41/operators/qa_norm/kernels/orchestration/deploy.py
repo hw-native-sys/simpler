@@ -57,6 +57,16 @@ class Binding:
             for name, owners in self.outputs.items()
         }
 
+    def add_norm(self, plan):
+        offset = FIELDS["gamma"][0]
+        for child, chip in enumerate(plan.chips):
+            blocks = []
+            for local, core in enumerate(self.cores[child]):
+                rank = 4 * local + child
+                arena = (self.arenas[rank] + offset).tensor(shapes=(ARENA_BYTES - offset,), dtype=DataType.UINT8)
+                blocks.append((core, (self.qa_endpoints[rank].tensor(), arena), (rank, self.publish_bf16)))
+            chip.add(14, blocks, writes=(1,))
+
     def launch(self, orch, handles, config, *, dependencies=()):
         counts = [len(row) for row in self.cores]
         missing = sorted(set(counts) - handles.keys())

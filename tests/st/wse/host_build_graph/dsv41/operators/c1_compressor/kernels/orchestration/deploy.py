@@ -13,13 +13,14 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import numpy as np
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.c1_cache import cache_slots
-from .....common.deployment import pack_core_list, place_blocks, require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16, resident_dependencies
+from .....common.operator_tasks import Pipeline
 from . import layout as L
 
 
@@ -32,13 +33,6 @@ def _upload(worker, address, payload):
         worker.release_buffer(buffer)
 
 
-def _packed(values, width, per_word, words):
-    result = [0] * words
-    for i, value in enumerate(values):
-        result[i // per_word] |= int(value) << (width * (i % per_word))
-    return result
-
-
 def _batch_binding(source, query=None):
     shards = ()
     completion = None
@@ -46,7 +40,7 @@ def _batch_binding(source, query=None):
         if tuple(source.get("shape", ())) != (8, 5120) or source.get("dtype") != "bf16":
             raise ValueError("requires native BF16 [8,5120] source")
         completion = source.get("completion")
-        if completion is None or not callable(getattr(completion, "wait", None)):
+        if completion is None:
             raise ValueError("resident activation requires its producer completion")
         shards = tuple(source.get("shards", ()))
         if len(shards) != 80:
@@ -139,32 +133,48 @@ class Deployment:
     outputs: dict
     options: dict
     transfers: object = None
-    transfer_program: object = None
     auxiliary: tuple = ()
     metadata: dict = field(default_factory=dict)
 
-    def _phase(self, orch, entry, config, phase, options, dependencies):
-        # Collected batches have disjoint output arenas on the same Cores.
-        # Bind the entire span starting at the single copy of W and gamma.
+    def _register_batch(self, worker, program, batch):
+        plan = Pipeline(self.device_ids, program)
+        transfer = self.metadata["batch_transfers"][batch]
+        if transfer is not None:
+            plan.gather(transfer)
         storage = self.metadata.get("batch_storage")
-        bases = storage[0].addresses if storage else self.addresses
+        placement, ranks = self.placement, self.ranks
+        if storage:
+            _, transport, peers, auxiliary = storage[batch]
+            bases = storage[0].addresses
+        else:
+            bases = self.addresses
+            transport, peers, auxiliary = self.transport, self.binding, self.auxiliary
+        plan.retain.append(peers)
+        # Collected batches share W and gamma at the start of the first arena.
         extent = L.ARENA * (len(storage) if storage else 1)
-        bindings = []
-        for child, ranks in enumerate(self.ranks):
-            args = TaskArgs()
-            for rank in ranks:
-                args.add_tensor(bases[rank].tensor(shapes=(extent,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            args.add_tensor(self.binding.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_tensor(self.auxiliary[child], TensorArgType.INOUT)
-            for value in (child, phase, *options):
-                args.add_scalar(int(value))
-            for value in pack_core_list(self.placement[r][1] for r in ranks) + _packed(ranks, 7, 9, 3):
-                args.add_scalar(value)
-            for dep in dependencies:
-                args.add_dep(dep)
-            bindings.append(args)
-        return orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+        opts = (self.options["collect"], self.options["main"], self.options["start"], batch if storage else 0)
+        for phase in range(4 if storage else 3):
+            if phase:
+                plan.fence()
+            for child, chip in enumerate(plan.chips):
+                blocks = []
+                for rank in ranks[child]:
+                    arena = bases[rank].tensor(shapes=(extent,), dtype=DataType.UINT8)
+                    tensors = (arena, peers.endpoints[child], transport[child], auxiliary[child])
+                    blocks.append((placement[rank][1], tensors, (rank, self.device_ids[child], phase, *opts)))
+                chip.add(0, blocks, writes=(0, 2, 3), groups=4)
+        return plan.register(worker, {0: program.core})
+
+    def register(self, worker, program):
+        submissions = []
+        try:
+            for batch in range(len(self.options["batches"])):
+                submissions.append(self._register_batch(worker, program, batch))
+        except Exception:
+            for entry in reversed(submissions):
+                worker.unregister(entry.handle)
+            raise
+        return tuple(submissions)
 
     def output_bindings(self, batch=None):
         addresses = (
@@ -203,7 +213,7 @@ class Deployment:
             )
         return result
 
-    def _resident(self, memories, *, build_dir, pto_isa_root):
+    def _resident(self, memories):
         cursor = (
             max(
                 (storage.binding.next_global_offset for storage in self.metadata.get("batch_storage", ())),
@@ -235,8 +245,16 @@ class Deployment:
         self.metadata["batch_transfers"] = plans
         self.metadata["next_global_offset"] = cursor
         self.transfers = next((plan for plan in plans if plan is not None), None)
-        if self.transfers is not None:
-            self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
+
+    def launch_into(self, orch, submission, config, dependencies=()):
+        binding = self.metadata["batch_bindings"][0]
+        if not binding["shards"] or len(submission) != 1 or self.options["collect"]:
+            raise ValueError("in-run compression requires one resident batch")
+        return self._submit_batch(orch, submission, config, 0, dependencies)
+
+    def _submit_batch(self, orch, submission, config, batch, dependencies=()):
+        binding = self.metadata["batch_bindings"][batch]
+        return submission[batch].launch(orch, config, (*binding["dependencies"], *dependencies))
 
     def launch_batch(self, entry, batch=0, *, config=None, consumers=()):
         # The completed consumer invocation acknowledges reuse of the arena.
@@ -247,8 +265,6 @@ class Deployment:
         if self.options["collect"]:
             self.addresses, self.transport, self.binding, self.auxiliary = self.metadata["batch_storage"][batch]
         binding = self.metadata["batch_bindings"][batch]
-        if binding["completion"] is not None:
-            binding["completion"].wait()
         self.transfers = binding["transfer"]
         x, q = binding["source"], binding["query"]
         for rank, address in enumerate(self.addresses):
@@ -259,17 +275,7 @@ class Deployment:
                 shard = np.asarray(x)[:, rank * 64 : (rank + 1) * 64]
                 _upload(self.worker, address + L.X, encode_bf16(shard))
         config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
-        self.metadata["transfer_registrations"] = () if handles is None else tuple(handles.values())
-
-        def orchestration(orch, _args, _config):
-            previous = self.transfers.launch(orch, handles, config) if self.transfers else ()
-            arena_index = batch if self.options["collect"] else 0
-            opts = (self.options["collect"], self.options["main"], self.options["start"], arena_index)
-            for phase in range(4 if self.options["collect"] else 3):
-                previous = (self._phase(orch, entry, config, phase, opts, previous),)
-
-        completion = self.worker.submit(orchestration)
+        completion = self.worker.submit(lambda orch, _args, _config: self._submit_batch(orch, entry, config, batch))
         self.metadata["completion"] = completion
         return completion
 
@@ -280,8 +286,23 @@ class Deployment:
         return completion
 
 
-def _pack_weight(values):
-    return encode_bf16(np.asarray(values).T)
+def _prepare_batches(batches):
+    batch_bindings = tuple(_batch_binding(source, query) for source, query in batches)
+    dependencies = resident_dependencies(
+        {
+            f"batch_{batch}": dict(
+                endpoints=tuple(shard["endpoint"] for shard in binding["shards"]),
+                completion=binding["completion"],
+            )
+            for batch, binding in enumerate(batch_bindings)
+            if binding["shards"]
+        }
+    )
+    for binding in batch_bindings:
+        binding["dependencies"] = tuple(dep for dep in dependencies if dep is binding["completion"])
+    if not batch_bindings:
+        raise ValueError("C1 requires at least one batch")
+    return batch_bindings
 
 
 def prepare(
@@ -303,19 +324,7 @@ def prepare(
     batches = inputs["batches"] if collect else [(inputs["norm"] if "norm" in inputs else inputs["x"], None)]
     if not collect and "following" in inputs:
         batches.append((inputs["following"], None))
-    batch_bindings = tuple(_batch_binding(source, query) for source, query in batches)
-    resident_dependencies(
-        {
-            f"batch_{batch}": dict(
-                endpoints=tuple(shard["endpoint"] for shard in binding["shards"]),
-                completion=binding["completion"],
-            )
-            for batch, binding in enumerate(batch_bindings)
-            if binding["shards"]
-        }
-    )
-    if not batch_bindings:
-        raise ValueError("C1 requires at least one batch")
+    batch_bindings = _prepare_batches(batches)
     arena_offsets = (
         tuple(arena_offset + batch * L.ARENA for batch in range(len(batches))) if collect else (arena_offset,)
     )
@@ -405,5 +414,5 @@ def prepare(
             cursor = batch_binding.next_global_offset + 64
         result.metadata["batch_storage"] = tuple(plans)
     result.metadata["batch_bindings"] = batch_bindings
-    result._resident(memories, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    result._resident(memories)
     return result

@@ -26,7 +26,12 @@ class Program:
     exchange: object
 
     def register(self, worker, deployment):
-        return dict(scan=worker.register(self.scan), exchange=self.exchange.register(worker, deployment.counts))
+        scan = worker.register(self.scan)
+        try:
+            return dict(scan=scan, exchange=self.exchange.register(worker, deployment.counts))
+        except BaseException:
+            worker.unregister(scan)
+            raise
 
 
 def build_program(work_dir, *, pto_isa_root=None):

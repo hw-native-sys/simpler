@@ -13,8 +13,8 @@ import numpy as np
 from simpler.task_interface import ArgDirection as D
 
 
-def check_registration(chip, *, chip_args, core_args):
-    assert chip.child_count == 1
+def check_registration(chip, *, chip_args, core_args, child_count=1):
+    assert chip.child_count == child_count
     for name, target, expected in (("Chip", chip, chip_args), ("Core", chip.child(0), core_args)):
         assert target.sig_count == len(expected), (name, target.sig_count, len(expected))
         for slot, direction in enumerate(expected):

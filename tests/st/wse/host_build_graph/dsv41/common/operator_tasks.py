@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import tensor_transfer
 from .exchange import native
-from .host_binding import invocation_args
+from .host_binding import LayerStage, invocation_args
 
 ROOT = Path(__file__).parent
 FENCE = 150
@@ -50,14 +50,24 @@ class Device:
     writes: set = field(default_factory=set)
     views: dict = field(default_factory=dict)
 
-    def add(self, kernel, blocks, *, writes, groups=0):
+    branches: list = field(default_factory=list)
+
+    def cover(self, tensor, *, write):
+        key = _key(tensor)
+        self.tensors[key] = tensor
+        if write:
+            self.writes.add(key)
+
+    def add(self, kernel, blocks, *, writes, groups=0, group_width=0):
         blocks = list(blocks)
         if not blocks:
             return
         count = len(blocks)
         nt, ns = len(blocks[0][1]), len(blocks[0][2])
-        if nt > 11 or ns > 6 or groups not in (0, 4, 8) or (groups == 8 and count != 16):
+        if nt > 11 or ns > 7 or groups not in (0, 4, 8) or (groups == 8 and count != 16):
             raise ValueError("invalid native operator stage")
+        if group_width and (count, groups, group_width, ns) != (20, 4, 5, 2):
+            raise ValueError("attention requires four five-Core groups")
         if groups and len({core for core, _, _ in blocks}) != count:
             raise ValueError("a Group task needs distinct Cores")
         mask = sum(1 << index for index in writes)
@@ -73,7 +83,7 @@ class Device:
                     self.writes.add(key)
                 keys.append(key)
             rows.append((core, keys, scalars))
-        self.stages.append(((kernel, count, nt, ns, mask, groups), rows))
+        self.stages.append(((kernel, count, nt, ns, mask, groups, group_width), rows))
 
     def fold_views(self):
         # One Chip argument per writable interval. Keep disjoint spans separate even on the same Core.
@@ -81,7 +91,7 @@ class Device:
         for key in self.tensors:
             identity, _, shape, strides, dtype = key
             if len(shape) != 1 or strides != (1,) or dtype != DataType.UINT8.value:
-                raise ValueError("operator requires contiguous byte operands")
+                continue  # Typed and multidimensional arguments retain their native ABI.
             by_buffer.setdefault(identity, []).append(key)
         for keys in by_buffer.values():
             spans, end, writable = [], 0, False
@@ -126,6 +136,11 @@ class Device:
                 for _ in range(width - len(keys)):
                     args.add_tensor(pad, TensorArgType.INPUT)
         lines, stages = [], []
+        edges = {}
+        for start, middle, end in self.branches:
+            if start < middle < end:
+                edges[middle] = (start, 0)
+                edges[end] = (middle, end)
         for number, (header, rows) in enumerate(self.stages):
             name = "nullptr"
             if rows:
@@ -139,7 +154,7 @@ class Device:
                     refs = "{" + ",".join(refs) + "}"
                     lines.append(f"{{{int(core)}, {refs}, {_values(scalars)}}},")
                 lines.append("};")
-            stages.append(_values(header)[:-1] + ", " + name + "},")
+            stages.append(_values((*header, *edges.get(number, (number, 0))))[:-1] + ", " + name + "},")
         lines.extend([f"static constexpr Stage stages_{child}[] = {{", *stages, "};"])
         return args, lines
 
@@ -153,7 +168,13 @@ class Submission:
     def launch(self, orch, config, dependencies=()):
         for binding in self.retain:
             binding.bind(orch)
-        args = [invocation_args(a, dependencies) for a in self.arguments.values()]
+        tasks = []
+        for dependency in dependencies:
+            resolved = dependency.resolve() if isinstance(dependency, LayerStage) else (dependency,)
+            for task in resolved:
+                if not any(task is prior for prior in tasks):
+                    tasks.append(task)
+        args = [invocation_args(a, tasks) for a in self.arguments.values()]
         return (orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments)),)
 
 
@@ -177,6 +198,16 @@ class Pipeline:
         self.exchange_ids = set()
         self.copy = False
         self.fenced = False
+
+    def fork(self):
+        self._starts = [len(chip.stages) for chip in self.chips]
+
+    def other(self):
+        self._middles = [len(chip.stages) for chip in self.chips]
+
+    def join(self):
+        for chip, start, middle in zip(self.chips, self._starts, self._middles, strict=True):
+            chip.branches.append((start, middle, len(chip.stages)))
 
     def expert(self, binding, entry, members, *, slot=0, peers=None, writes=(0,)):
         if peers is not None:
@@ -203,7 +234,7 @@ class Pipeline:
         """Join local producers before a different Device reads or overwrites their SRAM."""
         self.fenced = True
         for chip in self.chips:
-            chip.stages.append(((FENCE, 0, 0, 0, 0, 0), []))
+            chip.stages.append(((FENCE, 0, 0, 0, 0, 0, 0), []))
 
     def gather(self, plan):
         if plan.publications or plan.group_base:

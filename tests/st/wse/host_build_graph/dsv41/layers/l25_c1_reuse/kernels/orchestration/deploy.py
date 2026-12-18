@@ -116,7 +116,7 @@ def deploy(  # noqa: PLR0912, PLR0913
     config = binding.config_for("c1_reuse_fa")
     binding.complete(
         worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"]),
+        registrations=(handles.handle,),
     )
     binding.stages["c1_reuse_fa"] = attention
     binding.next_global_offset = attention.next_global_offset

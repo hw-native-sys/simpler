@@ -153,8 +153,7 @@ def deploy(  # noqa: PLR0912
     binding.complete(
         worker.submit(launch),
         registrations=(
-            handles["fetch"],
-            handles["attention"],
+            handles.handle,
             scan_handles["scan"],
             *scan_handles["exchange"].values(),
         ),

@@ -82,6 +82,16 @@ class Binding:
     def output_endpoints(self):
         return self.outputs
 
+    def add_prepare(self, plan):
+        for child, chip in enumerate(plan.chips):
+            blocks = []
+            for local, core in enumerate(self.cores[child]):
+                rank = 4 * local + child
+                inputs = tuple(self.inputs[name][rank].tensor() for name in CACHE_INPUTS)
+                tensors = (*inputs, self.outputs["shard"][rank].tensor())
+                blocks.append((core, tensors, (rank, self.rms_epsilon_bits)))
+            chip.add(20, blocks, writes=(3,))
+
     def launch_prepare(self, orch, handle, config, *, dependencies=()):
         dependencies = tuple(dependencies)
         if self.requires_producer_dependency and not dependencies:
@@ -112,7 +122,9 @@ class Binding:
         return self.launch_replicas(orch, config, dependencies=(prepared,))
 
 
-def gather_window_replicas(worker, shards, slots, windows, references, memories, *, device_ids, global_offset):
+def gather_window_replicas(
+    worker, shards, slots, windows, references, memories, *, device_ids, global_offset, local_barriers
+):
     slots = np.asarray(slots)
     if slots.shape != (8,) or np.any(slots >= 256) or np.any(slots < 0):
         raise ValueError("window cache requires eight valid slot IDs")
@@ -133,7 +145,7 @@ def gather_window_replicas(worker, shards, slots, windows, references, memories,
         device_ids=device_ids,
         global_offset=global_offset,
         group_base=0,
-        local_barriers=True,
+        local_barriers=local_barriers,
     )
 
 
@@ -165,6 +177,7 @@ def deploy_window_cache(
     workspace_offset=0,
     global_offset=128 * 1024 * 1024,
     gather_program=None,
+    composed=False,
     resident=None,
     rms_epsilon=1e-6,
     cores=None,
@@ -172,7 +185,7 @@ def deploy_window_cache(
     rms_epsilon = np.float32(rms_epsilon)
     if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
         raise ValueError("window cache RMS epsilon must be finite and positive")
-    if gather_program is None:
+    if gather_program is None and not composed:
         raise ValueError("cache deploy requires an independently built common native exchange program")
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("cache workspace must be aligned")
@@ -247,13 +260,14 @@ def deploy_window_cache(
         memories,
         device_ids=device_ids,
         global_offset=global_offset,
+        local_barriers=not composed,
     )
     initialize_arenas(worker, arenas, windows, initial_window, payloads, cores, init_offset)
     return Binding(
         bound,
         {"shard": shards, "window": windows},
         replicas,
-        gather_program.register(worker, replicas.counts),
+        {} if composed else gather_program.register(worker, replicas.counts),
         dependencies,
         any(binding["completion"] is None for binding in resident.values()),
         rms_epsilon.view(np.uint32).item(),

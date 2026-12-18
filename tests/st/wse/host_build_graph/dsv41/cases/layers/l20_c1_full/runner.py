@@ -132,7 +132,6 @@ def run_with_worker(
     failed = {name: result for name, result in checks.items() if not result["passed"]}
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
-    binding.completion.wait()
     topology = []
     for child, device in enumerate(binding.device_ids):
         memory = worker.device_memory(worker_id=child)

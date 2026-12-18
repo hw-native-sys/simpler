@@ -9,11 +9,12 @@
 
 """Source input_window/output_ffn outline connected through real resident tensors.
 
-The caller owns Worker setup. Each whole-run fence completes before the next
-operator queries child memory or initializes a disjoint private SRAM frame.
+Layer plans initialize disjoint frames before submitting native dependencies.
 """
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,9 @@ class Binding:
     stage_placements: dict = field(default_factory=dict)
     stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
 
+    plan: list = field(default_factory=list)
+    cleanup: object = None
+
     def offset(self, name, default=None):
         value = self.stage_offsets.get(name, default)
         if type(value) is not int or value < 0 or value % 512:
@@ -83,16 +87,59 @@ class Binding:
             self.config.output_prefix = self.capture_prefix + "-" + name
         return self.config
 
+    def enqueue(self, name, launch, registrations):
+        if self.cleanup is None:
+            with self.single_run():
+                self.enqueue(name, launch, registrations)
+            return self.completion
+        for handle in registrations:
+            self.cleanup.callback(self.worker.unregister, handle)
+        stage = host_binding.LayerStage(len(self.plan))
+        self.plan.append((stage, name, launch))
+        return stage
+
+    def _launch(self, orch, _args, _config):
+        ready = ()
+        try:
+            for stage, name, launch in self.plan:
+                result = launch(orch, config=self.config_for(name), dependencies=ready)
+                ready = result if isinstance(result, tuple) else (result,)
+                stage.tasks = ready
+        finally:
+            for stage, _, _ in self.plan:
+                stage.tasks = ()
+
+    @contextmanager
+    def single_run(self):
+        """Retain registered callables through submission, cancellation and the final fence."""
+        if self.cleanup is not None:
+            raise RuntimeError("nested layer run")
+        with ExitStack() as cleanup:
+            self.cleanup = cleanup
+            try:
+                yield
+                if self.plan:
+                    self.complete(self.worker.submit(self._launch))
+            finally:
+                self.plan.clear()
+                self.cleanup = None
+
     def complete(self, run, *, registrations=()):
         self.runs.append(run)
-        run.wait(timeout=1200)
-        for handle in registrations:
-            self.worker.unregister(handle)
+        with ExitStack() as cleanup:
+            for handle in registrations:
+                cleanup.callback(self.worker.unregister, handle)
+            try:
+                run.wait(timeout=1200)
+            except TimeoutError:
+                # A timeout does not release native users of the registration.
+                run.wait()
+                raise
         return run
 
     @property
     def completion(self):
-        return self.runs[-1]
+        return self.plan[-1][0] if self.plan else self.runs[-1]
 
 
 def wo_weights(root):
@@ -216,26 +263,18 @@ def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1
         rms_epsilon=1e-20,
         window_rms_epsilon=window_rms_epsilon,
     )
-    if (
-        layer not in ENGRAM_LAYERS
-        and attention_frames is not None
-        and (inputs.get("resident") or isinstance(inputs["front"][0][0], dict))
-    ):
-        memories = require_die(binding.worker, binding.device_ids)
-        _validate_residual(binding, inputs, memories, tuple(front.outputs["x"].values()), attention_frames)
-    handles = mla_prolog.register(binding.worker, binding.built["front"])
-    binding.complete(
-        mla_prolog.launch(binding.worker, handles, front, binding.config_for("front")),
-        registrations=(
-            handles["hc_qa"],
-            handles["parallel"],
-            *handles["window_qkv"].values(),
-            handles["window_cache"],
-            *front.gather_handles.values(),
-            *front.cache.transfer_handles.values(),
-            *front.front.owned_transfer_handles,
-        ),
-    )
+    try:
+        if (
+            layer not in ENGRAM_LAYERS
+            and attention_frames is not None
+            and (inputs.get("resident") or isinstance(inputs["front"][0][0], dict))
+        ):
+            memories = require_die(binding.worker, binding.device_ids)
+            _validate_residual(binding, inputs, memories, tuple(front.outputs["x"].values()), attention_frames)
+    except BaseException:
+        binding.worker.unregister(front.submission.handle)
+        raise
+    binding.enqueue("front", front.launch, (front.submission.handle,))
     binding.stages["front"] = front
     binding.next_global_offset = front.next_global_offset
     return front
@@ -258,12 +297,8 @@ def _prepare(binding, module, name, inputs):
     )
     binding.stages[name] = stage
     binding.next_global_offset = stage.next_global_offset
-    if module is wo_input:
-        handle = stage.register(binding.worker, binding.built[name])
-        registration = handle.handle
-    else:
-        registration = handle = binding.built[name].register(binding.worker)
-    binding.complete(stage.launch(handle, config=binding.config_for(name)), registrations=(registration,))
+    submission = stage.register(binding.worker, binding.built[name])
+    binding.enqueue(name, partial(stage.launch_into, submission=submission), (submission.handle,))
     return stage.resident_outputs(binding.completion)
 
 
@@ -302,11 +337,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     binding.stages["gate"] = routed
     binding.next_global_offset = routed.next_global_offset
     handles = routed.register(binding.worker, binding.built["gate"])
-    config = binding.config_for("gate")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: routed.launch(orch, handles, config)),
-        registrations=(handles.handle,),
-    )
+    binding.enqueue("gate", partial(routed.launch, submission=handles), (handles.handle,))
     publish_layer_output = inputs.get("publish_layer_output", False)
     outputs = ffn.prepare(
         binding.worker,
@@ -325,11 +356,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     binding.stages["ffn"] = outputs
     binding.next_global_offset = outputs.next_global_offset
     handles = outputs.register(binding.worker, binding.built["ffn"])
-    config = binding.config_for("ffn")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: outputs.launch(orch, handles, config)),
-        registrations=(handles.handle,),
-    )
+    binding.enqueue("ffn", partial(outputs.launch, submission=handles), (handles.handle,))
     binding.outputs.update(outputs.resident_outputs())
     if publish_layer_output:
         combined = ffn.prepare_combine(
@@ -345,10 +372,10 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         binding.stages["combine"] = combined
         binding.next_global_offset = combined.next_global_offset
         handles = combined.register(binding.worker, binding.built["combine"])
-        config = binding.config_for("combine")
-        binding.complete(
-            binding.worker.submit(lambda orch, _args, _config: combined.launch(orch, handles, config)),
-            registrations=tuple(handle for group in handles.values() for handle in group.values()),
+        binding.enqueue(
+            "combine",
+            partial(combined.launch, handles=handles),
+            tuple(handle for group in handles.values() for handle in group.values()),
         )
         binding.outputs.update(combined.outputs)
     views = routed.resident_outputs()

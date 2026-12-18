@@ -92,8 +92,8 @@ class Deployment:
             for name, records in self.outputs.items()
         }
 
-    def launch_into(self, orch, submission, config):
-        return submission.launch(orch, config, self.dependencies)
+    def launch_into(self, orch, submission, config, *, dependencies=()):
+        return submission.launch(orch, config, (*self.dependencies, *dependencies))
 
     def launch(self, submission, *, config=None):
         return self.worker.submit(

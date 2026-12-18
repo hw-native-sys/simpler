@@ -11,6 +11,7 @@
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import partial
 
 import numpy as np
 from simpler.task_interface import CallConfig, TaskHandle
@@ -669,7 +670,6 @@ def prepare_scan(
 
 def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=None):
     """Deliver scan inputs after the actual projected outputs are ready."""
-    binding.completion.wait()
     memories = require_die(binding.worker, binding.device_ids)
     scan, plan = prepare_scan(
         binding.worker,
@@ -681,11 +681,7 @@ def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=N
         q_receivers=q_receivers,
     )
     handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
-    config = binding.config_for(name)
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
-        registrations=tuple(handles.values()),
-    )
+    binding.enqueue(name, partial(plan.launch, handles=handles), tuple(handles.values()))
     binding.stages[name] = plan
     binding.next_global_offset = plan.next_global_offset
     return scan

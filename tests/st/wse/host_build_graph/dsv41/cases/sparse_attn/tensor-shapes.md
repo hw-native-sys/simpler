@@ -24,6 +24,13 @@ Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
 Standalone attention resolves page indices on the host. The C1 paths and
 `c2_reuse_fa` use [Fetch](../../common/sparse_attn/fetch.cpp) to supply
 lanes 1–4 with local `U8[128,320]` records and one `U32` count each.
+A single grouped submission contains Fetch and sparse attention. For C2
+reuse, it also gathers the eight selection headers from their resident
+roots. Each Device waits for its local headers before Fetch and its local
+records before attention. Each attention Group spans all four PEs on
+each of five Cores. The source pool and selection remain live until the
+submission completes.
+
 In `l2_c2_full`, attention reads the paged cache directly.
 
 ## Device storage and arithmetic

@@ -104,7 +104,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs):
@@ -120,7 +119,9 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config.output_prefix = str(work / "capture")
             if repetition:
                 _invalidate_previous_result(deployment)
+            entry = deployment.register(worker, compiled)
             deployment.launch(entry, config=config).wait(timeout=600)
+            worker.unregister(entry.handle)
             values = _outputs(deployment)
             _check_reduce_scatter(deployment, values["attention_out"])
             return values

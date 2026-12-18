@@ -19,22 +19,26 @@ struct Operand {
 struct Block {
     unsigned core;
     Operand tensors[11];
-    unsigned scalars[6];
+    unsigned scalars[7];
 };
 
 struct Stage {
-    unsigned kernel, count, tensors, scalars, writes, groups;
+    unsigned kernel, count, tensors, scalars, writes, groups, group_width;
+    unsigned first, second;  // One-based producer indices, zero for no edge.
     const Block *blocks;
 };
 
 inline void run(const ChipTaskArgs &args, const Stage *stages, unsigned size, unsigned devices) {
     const auto device = uint32_t(rt_wse_device_id());
-    TaskId previous{};
+    std::vector<TaskId> tasks(size);
     bool defined = false;
     for (unsigned index = 0; index < size; ++index) {
         const Stage &stage = stages[index];
         CoreTaskArgs invocation;
-        if (index) invocation.set_dependencies(&previous, 1);
+        TaskId deps[2]{};
+        if (stage.first) deps[0] = tasks[stage.first - 1];
+        if (stage.second) deps[1] = tasks[stage.second - 1];
+        if (stage.first) invocation.set_dependencies(deps, stage.second ? 2 : 1);
         WseLaunchSpec launch;
         if (!stage.count) {
             if (!defined) {
@@ -46,7 +50,7 @@ inline void run(const ChipTaskArgs &args, const Stage *stages, unsigned size, un
             }
             launch.placement = {{0, {0}}};
             launch.group_ids = {7};
-            previous = rt_submit_wse_task(stage.kernel, invocation, launch).task_id();
+            tasks[index] = rt_submit_wse_task(stage.kernel, invocation, launch).task_id();
             continue;
         }
         std::vector<CoreTaskArgs> blocks(stage.count);
@@ -55,6 +59,12 @@ inline void run(const ChipTaskArgs &args, const Stage *stages, unsigned size, un
         for (unsigned id = 0; id < stage.groups; ++id) {
             std::vector<wse::GroupMember> members;
             for (unsigned i = 0; i < stage.count; ++i) {
+                if (stage.group_width) {
+                    if (i / stage.group_width == id)
+                        for (unsigned pe = 0; pe < 4; ++pe)
+                            members.push_back({device, stage.blocks[i].core, pe});
+                    continue;
+                }
                 if (stage.groups == 8 && i / 8 != id / 4) continue;
                 members.push_back({device, stage.blocks[i].core, id % 4});
             }
@@ -73,12 +83,17 @@ inline void run(const ChipTaskArgs &args, const Stage *stages, unsigned size, un
             }
             for (unsigned j = 0; j < stage.scalars; ++j)
                 blocks[i].add_scalar(block.scalars[j]);
+            for (unsigned lane = 0; lane < stage.group_width; ++lane) {
+                const auto &workspace = stage.blocks[i - i % stage.group_width + lane].tensors[0];
+                const auto &base = args.tensor(workspace.index).ref();
+                blocks[i].add_scalar(base.buffer.addr + base.start_offset + workspace.offset);
+            }
             launch.placement.emplace_back(block.core);
             launch.block_args.push_back(&blocks[i]);
         }
         invocation.launch_spec.set_block_num(stage.count);
         if (stage.groups) invocation.launch_spec.set_require_sync_start(true);
-        previous = rt_submit_wse_task(stage.kernel, invocation, launch).task_id();
+        tasks[index] = rt_submit_wse_task(stage.kernel, invocation, launch).task_id();
     }
 }
 }  // namespace dsv41
