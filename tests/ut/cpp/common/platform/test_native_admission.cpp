@@ -8519,7 +8519,13 @@ TEST_F(NativeAdmissionTest, WorkerCreatesTmrInstanceBeforeBindingAnyCallable) {
             control().loader_start_rc = 0;
             const auto env = test_runtime_env();
             const uint8_t binary = 1;
-            ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 0, nullptr, 0), 0);
+            ASSERT_EQ(
+                simpler_init(
+                    &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
+                    aicore_executor.size(), &binary, 1, &env, 0, nullptr, 0
+                ),
+                0
+            );
         }
         ASSERT_EQ(control().instance_init_streams.size(), 1u);
         ASSERT_NE(control().instance_init_streams.front(), nullptr);
