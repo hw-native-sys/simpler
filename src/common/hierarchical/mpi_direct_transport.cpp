@@ -279,8 +279,11 @@ void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const
                 (request == remote_l3::FrameType::TASK_PREPARE && disposition == Ack::QUEUED))
                 raise_locked("MPI staging receipt does not match the request");
             it->second.disposition = decoded.payload[0];
+            it->second.preceding_promotions = route.promotions_received;
         } else {
             route.replies.push_back(frame);
+            if (decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS && !decoded.payload.empty())
+                ++route.promotions_received;
         }
     }
     cv_.notify_all();
@@ -326,14 +329,23 @@ std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
         }
         return std::nullopt;
     }
-    auto frame = std::move(queue.front());
-    queue.pop_front();
-    auto decoded = remote_l3::decode_frame(frame);
-    const bool progress = frame_type == remote_l3::FrameType::COMPLETION && route.staging_limit > 1 &&
-                          decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS;
+    auto decoded = remote_l3::decode_frame(queue.front());
+    const bool progress = frame_type == remote_l3::FrameType::COMPLETION &&
+                          decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS &&
+                          route.staging_limit > (decoded.payload.empty() ? 0U : 1U);
     if ((!progress && decoded.header.frame_type != frame_type) || decoded.header.sequence != sequence) {
         raise_locked("inbound frame type or sequence mismatch");
     }
+    if (progress && !decoded.payload.empty()) {
+        // An earlier ACK may have arrived since the endpoint's staging poll.
+        for (const auto &entry : route.staging_replies) {
+            const auto &receipt = entry.second;
+            if (receipt.disposition && receipt.preceding_promotions == route.promotions_consumed) return std::nullopt;
+        }
+        ++route.promotions_consumed;
+    }
+    auto frame = std::move(queue.front());
+    queue.pop_front();
     if (frame_type != remote_l3::FrameType::HELLO && !route.expired_control_replies.empty()) {
         // Command replies from a rank use one ordered MPI tag. Once a subsequent reply
         // has arrived, an older reply cannot still be in flight.
@@ -351,7 +363,7 @@ int32_t MpiDirectTransportHub::poll_staging_reply(int32_t worker_id, uint64_t to
     auto reply = route.staging_replies.find(token);
     if (reply == route.staging_replies.end()) return 0;
     const auto disposition = reply->second.disposition;
-    if (!disposition) {
+    if (!disposition || reply->second.preceding_promotions != route.promotions_consumed) {
         if (std::chrono::steady_clock::now() >= reply->second.deadline) raise_locked("MPI staging receipt timed out");
         return 0;
     }

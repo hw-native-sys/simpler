@@ -2390,6 +2390,7 @@ NB_MODULE(_task_interface, m) {
     nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
     nb::exception<UnadmittedAllocationError>(m, "_UnadmittedAllocationError", PyExc_MemoryError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
+    nb::exception<ChipRunCancelledBeforeLaunch>(m, "_ChipRunCancelledBeforeLaunch", PyExc_RuntimeError);
     nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
     nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
 

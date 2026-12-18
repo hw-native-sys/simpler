@@ -985,6 +985,238 @@ TEST(RemoteEndpoint, RetainedHostStageKeepsReservationAndDiscardsOutput) {
     ring.shutdown();
 }
 
+std::unique_ptr<RemoteL3Transport> chip_transport(const std::shared_ptr<MpiDirectTransportHub> &hub, uint32_t limit) {
+    using namespace remote_l3;
+    hub->register_route(0, 1, 17, "sim", limit);
+    HelloPayload hello;
+    hello.session_id = 17;
+    hello.worker_id = 0;
+    hello.protocol_version = PROTOCOL_VERSION;
+    hello.feature_flags = HELLO_FEATURE_REMOTE_CHIP | HELLO_FEATURE_TASK_STAGING | (4ULL << HELLO_PIPELINE_DEPTH_SHIFT);
+    hello.comm_profile = "sim";
+    hello.ready_state = ReadyState::READY;
+    hub->deliver(1, MpiDirectTag::LIFECYCLE, encode_frame({FrameType::HELLO, 17, 0, 0}, encode_hello(hello)));
+    auto transport = std::make_unique<MpiDirectTransport>(hub, 0, 1.0, 3.0, true);
+    transport->expect_hello_ready(true);
+    return transport;
+}
+
+TEST(RemoteEndpoint, SingleSlotAcceptsLaunchProgressAndSerialWriteback) {
+    using namespace remote_l3;
+    auto hub = std::make_shared<MpiDirectTransportHub>(FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES);
+    RemoteL3Endpoint endpoint(0, 17, "mpi-direct", chip_transport(hub, 1), WorkerEndpointKind::REMOTE_L2);
+    Ring ring;
+    ring.init(1ULL << 20);
+    std::vector<uint8_t> storage(4);
+    TaskArgs args;
+    args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::H2D);
+    for (uint64_t seq : {1, 2}) {
+        const auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
+        endpoint.submit_progress(&ring, {slot, 0, seq});
+        EXPECT_THROW(endpoint.submit_progress(&ring, {slot, 0, seq + 1, true}), std::runtime_error);
+        const auto task = hub->poll_outbound(0.0);
+        ASSERT_TRUE(task);
+        hub->complete_outbound(task->ticket);
+        EXPECT_EQ(decode_frame(task->frame).header.sequence, seq);
+        hub->deliver(1, MpiDirectTag::COMMAND_REPLY, encode_frame({FrameType::TASK_PROGRESS, 17, 0, seq}, {}));
+        WorkerEndpointProgress event;
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        ASSERT_EQ(event.kind, WorkerProgressKind::ACCEPTED);
+        EXPECT_EQ(storage[1], seq - 1);
+        auto result = encode_completion({seq, 0, "", {4, 0, 0, 0, static_cast<uint8_t>(seq), 7}});
+        hub->deliver(1, MpiDirectTag::COMMAND_REPLY, encode_frame({FrameType::COMPLETION, 17, 0, seq}, result));
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+        EXPECT_EQ(event.completion.admissible_run_resource_sets, 1U);
+        EXPECT_EQ(storage[1], seq);
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, OnlyCancelledHeadCanReportLatePreparationOnce) {
+    using namespace remote_l3;
+    for (uint64_t token : {0, 2, 3, 99}) {
+        SCOPED_TRACE(token);
+        auto hub = std::make_shared<MpiDirectTransportHub>(FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES);
+        RemoteL3Endpoint endpoint(0, 17, "mpi-direct", chip_transport(hub, 3), WorkerEndpointKind::REMOTE_L2);
+        Ring ring;
+        ring.init(1ULL << 20);
+        WorkerEndpointProgress event;
+        auto reply = [&](FrameType type, uint64_t seq, const std::vector<uint8_t> &payload) {
+            hub->deliver(1, MpiDirectTag::COMMAND_REPLY, encode_frame({type, 17, 0, seq}, payload));
+        };
+        for (uint64_t id : {1, 2, 3}) {
+            auto slot = make_slot(ring, scalar_args());
+            ring.slot_state(slot)->run_id = id;
+            endpoint.submit_progress(&ring, {slot, 0, id, id != 1});
+        }
+        EXPECT_FALSE(endpoint.poll_progress(event));
+        reply(FrameType::TASK_STAGE_ACK, 2, {1});
+        reply(FrameType::TASK_STAGE_ACK, 3, {4});
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        std::vector<uint8_t> payload;
+        append_u64(payload, token);
+        if (token == 2) {
+            endpoint.request_peer_cancel(2);
+            EXPECT_FALSE(endpoint.poll_progress(event));
+            reply(FrameType::TASK_PROGRESS, 1, payload);
+            reply(FrameType::TASK_STAGE_ACK, 2, {3});
+            EXPECT_FALSE(endpoint.poll_progress(event));
+            ASSERT_TRUE(endpoint.poll_progress(event));
+            EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+        }
+        reply(FrameType::TASK_PROGRESS, 1, payload);
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        EXPECT_EQ(event.completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+        EXPECT_TRUE(event.completion.execution_unconfirmed);
+        ring.shutdown();
+    }
+}
+
+class StagedMpiRoute : public testing::Test {
+protected:
+    std::shared_ptr<MpiDirectTransportHub> hub =
+        std::make_shared<MpiDirectTransportHub>(remote_l3::FRAME_HEADER_BYTES + remote_l3::MAX_FRAME_PAYLOAD_BYTES);
+    RemoteL3Endpoint endpoint{0, 17, "mpi-direct", chip_transport(hub, 3), WorkerEndpointKind::REMOTE_L2};
+    Ring ring;
+    WorkerEndpointProgress event;
+    void SetUp() override { ring.init(1ULL << 20); }
+    void TearDown() override { ring.shutdown(); }
+    void submit(uint64_t id) {
+        auto slot = make_slot(ring, scalar_args());
+        ring.slot_state(slot)->run_id = id;
+        endpoint.submit_progress(&ring, {slot, 0, id, id != 1});
+    }
+    void sent(remote_l3::FrameType type, uint64_t seq) {
+        auto frame = hub->poll_outbound(0.0);
+        ASSERT_TRUE(frame);
+        auto header = remote_l3::decode_frame(frame->frame).header;
+        EXPECT_EQ(header.frame_type, type);
+        EXPECT_EQ(header.sequence, seq);
+        hub->complete_outbound(frame->ticket);
+    }
+    void reply(remote_l3::FrameType type, uint64_t seq, const std::vector<uint8_t> &payload) {
+        hub->deliver(1, MpiDirectTag::COMMAND_REPLY, remote_l3::encode_frame({type, 17, 0, seq}, payload));
+    }
+};
+
+TEST_F(StagedMpiRoute, RejectsPromotionArrivingAfterCancellationReceipt) {
+    using namespace remote_l3;
+    submit(1);
+    submit(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    reply(FrameType::TASK_STAGE_ACK, 2, {1});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    endpoint.request_peer_cancel(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    reply(FrameType::TASK_STAGE_ACK, 2, {3});
+    std::vector<uint8_t> payload;
+    append_u64(payload, 2);
+    reply(FrameType::TASK_PROGRESS, 1, payload);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    ASSERT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+    EXPECT_TRUE(event.completion.execution_unconfirmed);
+}
+
+TEST_F(StagedMpiRoute, RejectsPromotionArrivingBeforeValidation) {
+    using namespace remote_l3;
+    submit(1);
+    submit(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    std::vector<uint8_t> payload;
+    append_u64(payload, 2);
+    reply(FrameType::TASK_PROGRESS, 1, payload);
+    reply(FrameType::TASK_STAGE_ACK, 2, {1});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+    EXPECT_TRUE(event.completion.execution_unconfirmed);
+}
+
+TEST_F(StagedMpiRoute, RetiresCancelledHeadBeforeStagingNextSuccessor) {
+    using namespace remote_l3;
+    submit(1);
+    submit(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK, 1);
+    sent(FrameType::TASK_STAGE, 2);
+    reply(FrameType::TASK_STAGE_ACK, 2, {1});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    endpoint.request_peer_cancel(2);
+    submit(3);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK_CANCEL, 2);
+    ASSERT_FALSE(hub->poll_outbound(0.0));
+    reply(FrameType::TASK_PROGRESS, 1, {});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    ASSERT_EQ(event.kind, WorkerProgressKind::ACCEPTED);
+    ASSERT_FALSE(hub->poll_outbound(0.0));
+    reply(FrameType::TASK_STAGE_ACK, 2, {3});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 2U);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK_STAGE, 3);
+    reply(FrameType::TASK_STAGE_ACK, 3, {1});
+    std::vector<uint8_t> payload;
+    append_u64(payload, 3);
+    reply(FrameType::TASK_PROGRESS, 1, payload);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.preparation_disposition, MailboxPreparationDisposition::VALIDATED_ONLY);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 3U);
+    EXPECT_EQ(event.preparation_disposition, MailboxPreparationDisposition::NATIVE_PREPARED);
+    reply(FrameType::COMPLETION, 1, encode_completion({1, 0, "", {3, 0, 0, 0}}));
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+    ASSERT_TRUE(endpoint.activate_progress(3));
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK_ACTIVATE, 2);
+    reply(FrameType::COMPLETION, 2, encode_completion({2, 0, "", {3, 0, 0, 0}}));
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 3U);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+}
+
+TEST_F(StagedMpiRoute, UnpostedActivationCannotOwnALatePromotion) {
+    using namespace remote_l3;
+    submit(1);
+    submit(2);
+    submit(3);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK, 1);
+    sent(FrameType::TASK_STAGE, 2);
+    sent(FrameType::TASK_STAGE, 3);
+    reply(FrameType::TASK_STAGE_ACK, 2, {1});
+    reply(FrameType::TASK_STAGE_ACK, 3, {1});
+    reply(FrameType::COMPLETION, 1, encode_completion({1, 0, "", {3, 0, 0, 0}}));
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(endpoint.poll_progress(event));
+    ASSERT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+
+    // Another route owns the entire send budget when ACTIVATE gets its sequence.
+    hub->register_route(1, 2, 17, "sim");
+    MpiDirectTransport other(hub, 1, 1.0, 3.0);
+    ASSERT_TRUE(other.try_submit_progress_frame(
+        encode_frame({FrameType::TASK, 17, 1, 1}, std::vector<uint8_t>(MAX_FRAME_PAYLOAD_BYTES))
+    ));
+    ASSERT_TRUE(endpoint.activate_progress(2));
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    endpoint.request_peer_cancel(3);
+    sent(FrameType::TASK, 1);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK_CANCEL, 3);
+    sent(FrameType::TASK_ACTIVATE, 2);
+    std::vector<uint8_t> payload;
+    append_u64(payload, 3);
+    reply(FrameType::TASK_PROGRESS, 2, payload);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+    EXPECT_TRUE(event.completion.execution_unconfirmed);
+}
+
 TEST(RemoteEndpoint, ConcurrentEndpointsKeepIndependentCalendarBuckets) {
     Ring ring;
     ring.init(1ULL << 20);

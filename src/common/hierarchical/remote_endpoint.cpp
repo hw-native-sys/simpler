@@ -2024,10 +2024,29 @@ bool RemoteL3Endpoint::activate_progress(RunId run_id) {
 bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
     using Phase = StagedTask::Phase;
     using Ack = remote_l3::StageAck;
+    bool awaiting_retirement = false;
     for (auto it = staged_tasks_.begin(); it != staged_tasks_.end(); ++it) {
         auto &staged = *it;
         std::string error;
         try {
+            const bool awaiting_ack = staged.phase == Phase::AWAITING_ACK;
+            if (!progress_stop_requested_ && awaiting_ack) {
+                const auto disposition = transport_->poll_staging_reply(staged.dispatch.dispatch_id);
+                if (!disposition) continue;
+                switch (static_cast<Ack>(disposition)) {
+                case Ack::VALIDATED:
+                    staged.phase = Phase::VALIDATED;
+                    break;
+                case Ack::PREPARED:
+                    staged.phase = Phase::PREPARED;
+                    break;
+                case Ack::QUEUED:
+                    staged.phase = Phase::QUEUED;
+                    break;
+                default:
+                    throw std::runtime_error("invalid MPI preparation receipt");
+                }
+            }
             if (progress_stop_requested_) {
                 error = progress_stop_reason_;
             } else if (staged.cancelled) {
@@ -2035,42 +2054,29 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                     remote_l3::FrameType::TASK_CANCEL, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
                 };
                 if (staged.phase != Phase::LOCAL) {
-                    if (staged.phase == Phase::AWAITING_ACK) {
-                        if (transport_->poll_staging_reply(staged.dispatch.dispatch_id) == 0) continue;
-                        staged.phase = Phase::VALIDATED;
-                    }
                     if (staged.phase != Phase::CANCEL_SENT) {
                         if (!transport_->try_submit_staging_frame(remote_l3::encode_frame(header, {}))) continue;
+                        if (pending_task_.posted() && it == staged_tasks_.begin() && staged.phase == Phase::VALIDATED)
+                            pending_task_.cancelling_promotion = staged.dispatch.dispatch_id;
                         staged.phase = Phase::CANCEL_SENT;
                     }
                     const auto ack = transport_->poll_staging_reply(staged.dispatch.dispatch_id);
-                    if (!ack) continue;
+                    // Existing receipts still need polling while publication is suspended.
+                    if (!ack) {
+                        awaiting_retirement = true;
+                        continue;
+                    }
                     if (static_cast<Ack>(ack) != Ack::CANCELLED) throw std::runtime_error("invalid MPI cancel receipt");
+                    if (pending_task_.cancelling_promotion == staged.dispatch.dispatch_id)
+                        pending_task_.cancelling_promotion = 0;
                 }
                 error = "MPI prepared task cancelled";
-            } else if (staged.phase == Phase::AWAITING_ACK || staged.phase == Phase::QUEUED) {
-                if (staged.phase == Phase::AWAITING_ACK) {
-                    const auto disposition = transport_->poll_staging_reply(staged.dispatch.dispatch_id);
-                    if (!disposition) continue;
-                    switch (static_cast<Ack>(disposition)) {
-                    case Ack::VALIDATED:
-                        staged.phase = Phase::VALIDATED;
-                        break;
-                    case Ack::PREPARED:
-                        staged.phase = Phase::PREPARED;
-                        break;
-                    case Ack::QUEUED:
-                        staged.phase = Phase::QUEUED;
-                        break;
-                    default:
-                        throw std::runtime_error("invalid MPI preparation receipt");
-                    }
-                }
+            } else if (awaiting_ack || staged.phase == Phase::QUEUED) {
                 if (staged.phase == Phase::QUEUED) {
                     // The preceding ACTIVATE must be on the same ordered MPI lane first.
                     // Consume the staging receipt before requesting a second one for this token.
                     if (it != staged_tasks_.begin() || control_active_ || pending_lease_reply_ ||
-                        (pending_task_.occupied && (!pending_task_.sequence || !pending_task_.frame.empty())))
+                        (pending_task_.occupied && !pending_task_.posted()))
                         continue;
                     const remote_l3::FrameHeader header{
                         remote_l3::FrameType::TASK_PREPARE, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
@@ -2086,8 +2092,8 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                                                        MailboxPreparationDisposition::NATIVE_PREPARED :
                                                        MailboxPreparationDisposition::VALIDATED_ONLY;
                 return true;
-            } else if (staged.phase == Phase::LOCAL && !control_active_ && !pending_lease_reply_ &&
-                       (!pending_task_.occupied || (pending_task_.sequence && pending_task_.frame.empty()))) {
+            } else if (staged.phase == Phase::LOCAL && !awaiting_retirement && !control_active_ &&
+                       !pending_lease_reply_ && (!pending_task_.occupied || pending_task_.posted())) {
                 // TASK_STAGE cannot open a second Host stage or race an ordered FD import.
                 // Keep the first cold successor local until activation, without bypassing it.
                 if (pending_task_.stage.token || pending_task_.stage.phase != StagePhase::TASK ||
@@ -2211,30 +2217,28 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             reply.header.sequence != sequence) {
             throw std::runtime_error("completion route or sequence mismatch");
         }
-        if (reply.header.frame_type == remote_l3::FrameType::TASK_PROGRESS && caps_.supports_frame_staging) {
-            if (reply.payload.empty() && !pending_task_.launch_reported) {
+        if (reply.header.frame_type == remote_l3::FrameType::TASK_PROGRESS) {
+            if (reply.payload.empty() && transport_->reports_task_capacity() && !pending_task_.launch_reported) {
                 pending_task_.launch_reported = true;
                 progress.kind = WorkerProgressKind::ACCEPTED;
                 return true;
             }
-            if (reply.payload.size() != sizeof(uint64_t)) throw std::runtime_error("invalid MPI task progress");
+            if (!caps_.supports_frame_staging || reply.payload.size() != sizeof(uint64_t))
+                throw std::runtime_error("invalid MPI task progress");
             uint64_t token = 0;
             for (size_t i = 0; i < sizeof(token); ++i)
                 token |= uint64_t{reply.payload[i]} << (8 * i);
-            // Cancellation receipts are polled separately and may already have retired this token.
-            if (staged_tasks_.empty() || staged_tasks_.front().dispatch.dispatch_id != token ||
-                staged_tasks_.front().cancelled)
-                return false;
+            if (!token || staged_tasks_.empty() || staged_tasks_.front().dispatch.dispatch_id != token)
+                throw std::runtime_error("invalid MPI preparation token");
             auto &front = staged_tasks_.front();
-            // The hub can receive both reports between the staging poll and
-            // the ordered poll. Consume the earlier receipt exactly once.
-            if (front.phase == StagedTask::Phase::AWAITING_ACK &&
-                transport_->poll_staging_reply(token) == static_cast<int32_t>(remote_l3::StageAck::VALIDATED)) {
-                front.phase = StagedTask::Phase::VALIDATED;
+            if (pending_task_.cancelling_promotion == token) {
+                pending_task_.cancelling_promotion = 0;
+                return false;
             }
             if (front.phase != StagedTask::Phase::VALIDATED)
                 throw std::runtime_error("unexpected MPI preparation promotion");
             front.phase = StagedTask::Phase::PREPARED;
+            if (front.cancelled) return false;
             progress.dispatch = front.dispatch;
             progress.kind = WorkerProgressKind::FRAME_STAGED;
             progress.preparation_disposition = MailboxPreparationDisposition::NATIVE_PREPARED;

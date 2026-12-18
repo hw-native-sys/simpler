@@ -77,6 +77,7 @@ private:
         remote_l3::FrameType request;
         std::chrono::steady_clock::time_point deadline;
         uint8_t disposition{0};
+        uint64_t preceding_promotions{0};
     };
 
     struct Route {
@@ -87,6 +88,9 @@ private:
         uint32_t staging_limit{0};
         std::deque<std::vector<uint8_t>> replies;
         std::unordered_map<uint64_t, StagingReceipt> staging_replies;
+        // Staging receipts and promotions share the MPI reply tag but have separate consumers.
+        uint64_t promotions_received{0};
+        uint64_t promotions_consumed{0};
         std::deque<std::vector<uint8_t>> lifecycle;
         std::set<uint64_t> expired_control_replies;
         std::chrono::steady_clock::time_point last_health{};
