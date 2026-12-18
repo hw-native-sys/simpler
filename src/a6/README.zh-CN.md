@@ -1,6 +1,6 @@
 # A6 单卡日历调度
 
-[构建、运行与采集泳道图](../../docs/zh-cn/a6-swimlane.md) · [基础用例](../../tests/st/a6/host_build_graph) · [日历规划单测](../../tests/ut/cpp/a6/runtime/host_build_graph/test_hbg_calendar_groups.cpp)
+[构建、运行与采集泳道图](../../docs/zh-cn/a6-swimlane.md) · [Graph 示例](../../docs/zh-cn/a6-swimlane.md#graph) · [DS4.1 lowlat 适配与采集](../../docs/zh-cn/a6-swimlane.md#ds41-lowlat) · [日历规划单测](../../tests/ut/cpp/a6/runtime/host_build_graph/test_hbg_calendar_groups.cpp)
 
 A6 使用现有 `platform="a6"`、`runtime="host_build_graph"` 入口。Host 将依赖图排成每个核的执行顺序，AICPU 负责启动、Graph 参数准备和收尾，AICore 按日历执行。跨核任务依赖默认用 HSCB 的硬件计数和等待，满足全核同步条件的交接沿用 HWTS 屏障。调用者无需配置通知后端或给普通算子新增完成标记。
 
@@ -21,6 +21,12 @@ A6 使用现有 `platform="a6"`、`runtime="host_build_graph"` 入口。Host 将
 普通 SPMD 的 block 数可以超过某类核的数量，由同一核分多次执行。要求同时启动的任务必须满足并发容量。MIX 的一个 1C1V block 含两个执行成员，需要计数时二者各报告一次。
 
 入口见 [平台参数](platform/include/common/platform_config.h)、[寄存器映射](platform/onboard/host/host_regs.cpp)、[分核与屏障选择](runtime/host_build_graph/host/calendar_plan.h) 和 [编译工具链](../../simpler_setup/toolchain.py)。
+
+## 外层日历和 Graph 如何复用
+
+默认开启在线日历优化时，调用方用 `CallConfig.outer_calendar_hash` 标识外层任务布局。提交 Graph 时，最后一个参数 `simpler::hbg::GraphSubmitOptions{hash}` 与 Graph 的配置一起标识内部布局。两层分别缓存，固定布局可用显式的 `0`。输入数值变化但布局不变时复用原值，任务数、依赖或分核发生变化时要为对应层换值。
+
+[Graph 用例](../../tests/st/a6/host_build_graph/pypto_graph/test_pypto_graph.py)的两组输入共用外层值 `0`，内部两次加法也用 `0`。重绑时检查新输入产生的输出。静态回放若在注册时设置 `disable_pgo=True`，该调用不要求外层值。HSCB 的完成组和等待阈值仍由日历规划。
 
 ## 一轮执行如何推进
 
@@ -51,8 +57,6 @@ GM 仍承载日历、参数、初始化和收尾信息。后继业务任务不�
 
 日历会消除已由核上执行顺序保证的依赖，也会检查全核交接能否安全使用 HWTS。满核只是候选条件，仍需检查依赖与执行顺序。完全由屏障覆盖的任务跳过多余的 Record。MIX 全核屏障中，V 先用簇内 flag 向 C 报到，各簇的 C 参加全局同步，随后由 C 放行本簇 V。簇内放行与全局同步的结束时间可以不同。
 
-一个可检查的例子是 [六段链主机单测](../../tests/ut/cpp/a6/runtime/host_build_graph/test_hbg_calendar_groups.cpp)。该排布选中五个 HWTS 屏障，只有最后一段的 54 个 C 和 54 个 V 向同一个 HSCB 组报告，退出等待目标为 108。此时用五段交接时间来衡量 HSCB 单次等待延迟会误判。
-
 条件为假时，跳过业务计算仍须让后继观察到该任务已解决。Graph 调用还需要 AICPU 准备实参和推进阶段，见 [Graph 参数准备](runtime/host_build_graph/aicpu/graph_prepare.h) 与 [进度检查](runtime/host_build_graph/aicpu/supervisor.h)。
 
 ## 支持边界和故障处理
@@ -68,8 +72,9 @@ GM 仍承载日历、参数、初始化和收尾信息。后继业务任务不�
 | 验证 | 覆盖内容 | 判据 |
 | --- | ---- | --- |
 | [平台单测](../../tests/ut/cpp/a6/platform/test_calendar_platform.cpp) | 物理编号、寄存器偏移和宽度 | 两个 die 的边界和命令、回报地址互不覆盖 |
-| [日历单测](../../tests/ut/cpp/a6/runtime/host_build_graph/test_hbg_calendar_groups.cpp) | 部分核、满核、MIX、分支汇合、条件执行、Graph、组容量 | 绑定与目标值符合计划，超限拒绝 |
-| [三项基础 ST](../../tests/st/a6/host_build_graph) | Flat、Graph、条件真与假 | A6 编译通过后在实机逐项核对输出和重复执行 |
+| [日历单测](../../tests/ut/cpp/a6/runtime/host_build_graph/test_hbg_calendar_groups.cpp) | 核编号与分核、多前驱汇合、串行累计、条件执行、Graph、组容量 | 绑定与目标值符合计划，最多 32 个独立组各用不同的编号 |
+| [Graph ST](../../tests/st/a6/host_build_graph/pypto_graph/test_pypto_graph.py) | 初始输入和换值重绑 | 两次输出均等于 `2*x + 3*y` |
+| [DS4.1 lowlat 单卡回放](../../docs/zh-cn/a6-swimlane.md#ds41-lowlat) | 从主线 A5 单卡用例适配，A6 整网用例需另备 | 核对模型状态、单卡通信和 43 次投影交接 |
 | 泳道、实机性能 | 1C1V、事件来源、空窗和设备耗时 | 独立记录无诊断运行与单轮 L2，按[采集指南](../../docs/zh-cn/a6-swimlane.md)核对 |
 
-Host 单测、模拟运行和离线编译均不能确认 A6 设备上的硬件同步。实机记录应包含提交、工具链、卡型、用例、轮数、数值结果和泳道路径。
+平台和日历 C++ 单测均在主机 CPU 上运行，无需 A6 设备。实机同步行为需通过上板测试确认。实机记录应包含提交、工具链、卡型、用例、轮数、数值结果和泳道路径。

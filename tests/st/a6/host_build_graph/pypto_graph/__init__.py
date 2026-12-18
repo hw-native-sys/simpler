@@ -7,4 +7,4 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Manual PyPTO Graph and ordinary-task comparisons."""
+"""Manual PyPTO Graph test for A6."""

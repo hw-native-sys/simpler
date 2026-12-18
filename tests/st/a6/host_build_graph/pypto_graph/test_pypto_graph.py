@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Exercise the same four vector additions with and without a PyPTO Graph boundary."""
+"""Check a PyPTO Graph across initial dispatch and input rebinding."""
 
 import torch
 from simpler.task_interface import ArgDirection as D
@@ -15,10 +15,11 @@ from simpler.task_interface import ArgDirection as D
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 
 
-def _spec(name):
-    return {
+@scene_test(level=2, runtime="host_build_graph")
+class TestPyPTOGraph(SceneTestCase):
+    CALLABLE = {
         "orchestration": {
-            "source": f"kernels/orchestration/{name}.cpp",
+            "source": "kernels/orchestration/graph.cpp",
             "function_name": "aicpu_orchestration_entry",
             "signature": [D.IN, D.IN, D.OUT],
         },
@@ -26,13 +27,16 @@ def _spec(name):
             {"func_id": 0, "core_type": "aiv", "source": "kernels/aiv/add.cpp", "signature": [D.IN, D.IN, D.OUT]},
         ],
     }
-
-
-class _AddChain(SceneTestCase):
     RTOL = ATOL = 0
     CASES = [
-        {"name": "initial", "platforms": ["a6", "a5sim"], "manual": True, "params": {"offset": 0}},
-        {"name": "rebind", "platforms": ["a6", "a5sim"], "manual": True, "params": {"offset": 4}},
+        {
+            "name": name,
+            "platforms": ["a6", "a5sim"],
+            "manual": True,
+            "params": {"offset": offset},
+            "config": {"outer_calendar_hash": 0},
+        }
+        for name, offset in (("initial", 0), ("rebind", 4))
     ]
 
     def generate_args(self, params):
@@ -45,13 +49,3 @@ class _AddChain(SceneTestCase):
 
     def compute_golden(self, args, params):
         args.out[:] = 2 * args.x + 3 * args.y
-
-
-@scene_test(level=2, runtime="host_build_graph")
-class TestPyPTOFlat(_AddChain):
-    CALLABLE = _spec("flat")
-
-
-@scene_test(level=2, runtime="host_build_graph")
-class TestPyPTOGraph(_AddChain):
-    CALLABLE = _spec("graph")

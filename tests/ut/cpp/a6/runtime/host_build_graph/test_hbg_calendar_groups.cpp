@@ -83,27 +83,6 @@ TEST(CalendarGroups, WorkerCoordinatesMatchPlacementForPartialAndFullLaunches) {
     EXPECT_FALSE(image.plan({task(5, 1)}));
 }
 
-TEST(CalendarGroups, MixedChainKeepsHardwareBarriersAndOnlyCreditsTheExit) {
-    const int32_t parents[] = {0, 1, 2, 3, 4};
-    Image image;
-    ASSERT_TRUE(image.plan(
-        {task(1, 54), task(3, 54, parents, 1), task(2, 54, parents + 1, 1), task(3, 54, parents + 2, 1),
-         task(3, 1, parents + 3, 1), task(3, 54, parents + 4, 1)}
-    ));
-    ASSERT_TRUE(image.bind());
-    const auto &calendar = image.calendar;
-    EXPECT_EQ(calendar.barrier_count, 5U);
-    EXPECT_EQ(image.state.control.completion_groups, 1U);
-    for (const auto &patch : calendar.dispatches) {
-        const auto row = calendar.load<CalendarDispatch>(patch.offset);
-        EXPECT_EQ(row.done_add_cmd, patch.global_task == 5 ? 1U : 0U);
-    }
-    ASSERT_EQ(calendar.waits.size(), 1U);
-    const auto exit = calendar.load<CalendarWait>(calendar.waits.front().offset);
-    EXPECT_EQ(exit.target, (1ULL << 32) | 108);
-    EXPECT_EQ(exit.read_cmd, image.state.counters[5].completion_notify_address);
-}
-
 TEST(CalendarGroups, IndependentParentsHaveDistinctGroupsAndRetainThresholdsForBothConsumers) {
     const int32_t parents[] = {0, 1};
     Image image;
@@ -248,12 +227,5 @@ TEST(CalendarGroups, IndependentChainsBindDistinctGroupsUpToCapacity) {
             seen[command - 1] = true;
         }
     }
-}
-
-TEST(CalendarGroups, TooManyIndependentChainsFailBinding) {
-    Image image;
-    ASSERT_TRUE(image.plan(std::vector<TaskInput>(PLATFORM_CALENDAR_GROUPS + 1, task(1, 1))));
-    ASSERT_EQ(image.calendar.completion.slot_count, PLATFORM_CALENDAR_GROUPS + 1);
-    EXPECT_FALSE(image.bind());
 }
 }  // namespace

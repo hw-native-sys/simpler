@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Regenerate the small HBG fixtures with the PyPTO compiler and PTOAS."""
+"""Regenerate the Graph test sources with the PyPTO compiler and PTOAS."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,40 +46,25 @@ def graph(
     return out
 
 
-@pl.jit
-def flat(
-    x: pl.Tensor[[16, 64], pl.FP32],
-    y: pl.Tensor[[16, 64], pl.FP32],
-    out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-):
-    seed = pl.create_tensor([16, 64], dtype=pl.FP32)
-    seed = add(x, y, seed)
-    buf = pl.create_tensor([16, 64], dtype=pl.FP32)
-    mid = pl.create_tensor([16, 64], dtype=pl.FP32)
-    mid = add(seed, y, mid)
-    buf = add(mid, x, buf)
-    out = add(buf, y, out)
-    return out
-
-
 def export(root):
-    files = {}
-    for name, entry in (("flat", flat), ("graph", graph)):
-        folder = root / name
-        ir.compile(
-            entry.specialize(),
-            output_dir=str(folder),
-            backend_type=BackendType.Ascend950,
-            runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
-            dump_passes=False,
-        )
-        kernel = (folder / "kernels/aiv/add.cpp").read_text()
-        if files.setdefault("aiv/add.cpp", kernel) != kernel:
-            raise ValueError("Both variants must use the same AIV kernel")
-        orch = (folder / "orchestration" / f"{name}.cpp").read_text()
-        if orch.count("rt_submit_graph(") != int(name == "graph") or orch.count("rt_submit_aiv_task(") != 4:
-            raise ValueError(f"Unexpected task layout in {name}")
-        files[f"orchestration/{name}.cpp"] = orch
+    ir.compile(
+        graph.specialize(),
+        output_dir=str(root),
+        backend_type=BackendType.Ascend950,
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+        dump_passes=False,
+    )
+    orch = (root / "orchestration/graph.cpp").read_text()
+    if orch.count("rt_submit_graph(") != 1 or orch.count("rt_submit_aiv_task(") != 4:
+        raise ValueError("Unexpected task layout in graph")
+    # This fixture has one fixed Graph topology for every input.
+    orch = orch.replace("params_t1_config);", "params_t1_config, simpler::hbg::GraphSubmitOptions{0});")
+    if "GraphSubmitOptions" not in orch:
+        raise ValueError("Expected a calendar hash for the Graph submission")
+    files = {
+        "aiv/add.cpp": (root / "kernels/aiv/add.cpp").read_text(),
+        "orchestration/graph.cpp": orch,
+    }
 
     dest = Path(__file__).parent / "kernels"
     header = Path(__file__).read_text().split('"""', 1)[0]
@@ -93,4 +78,4 @@ def export(root):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
-        export(Path(tmp))
+        export(Path(tmp) / "graph")
