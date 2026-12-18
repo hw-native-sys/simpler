@@ -2526,10 +2526,29 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
                 simpler::a5::AicpuLaunchStateCache cache;
                 simpler::a5::AicpuTopology test_topology{};
 
-                std::promise<void> slot1_acquired;
+                std::promise<bool> slot1_acquired;
                 std::promise<void> release_slot1;
-                std::future<void> slot1_ready = slot1_acquired.get_future();
+                std::future<bool> slot1_ready = slot1_acquired.get_future();
                 std::future<void> allow_slot1 = release_slot1.get_future();
+                std::atomic<bool> slot1_notified{false};
+                std::atomic<bool> slot1_released{false};
+                std::atomic<bool> slot1_release_timed_out{false};
+
+                void notify_slot1_ready(bool parked) noexcept {
+                    if (!slot1_notified.exchange(true, std::memory_order_acq_rel)) {
+                        try {
+                            slot1_acquired.set_value(parked);
+                        } catch (...) {}
+                    }
+                }
+
+                void signal_release_slot1() noexcept {
+                    if (!slot1_released.exchange(true, std::memory_order_acq_rel)) {
+                        try {
+                            release_slot1.set_value();
+                        } catch (...) {}
+                    }
+                }
 
                 std::vector<int32_t> slot1_observed_allowed_cpus;
                 std::string slot1_observed_soc_name;
@@ -2594,8 +2613,11 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
                     }
 
                     if (slot == 1 && hold_slot1_after_acquire.exchange(false, std::memory_order_acq_rel)) {
-                        slot1_acquired.set_value();
-                        allow_slot1.wait();
+                        notify_slot1_ready(true);
+                        if (allow_slot1.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                            slot1_release_timed_out.store(true, std::memory_order_release);
+                            return PTO_RUNTIME_ERR_INTERNAL;
+                        }
                     }
 
                     const auto &topology = launch_state->topology;
@@ -2655,11 +2677,31 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
                 slot1.args.tensor(0).transfer = TensorTransfer::NONE;
                 runner.hold_slot1_after_acquire.store(true, std::memory_order_release);
 
-                int slot1_prepare_rc = -1;
+                std::atomic<int> slot1_prepare_rc{-1};
                 std::thread slot1_thread([&]() {
-                    slot1_prepare_rc = slot1.prepare();
+                    auto notify_on_exit = RAIIScopeGuard([&] {
+                        runner.notify_slot1_ready(false);
+                    });
+                    try {
+                        slot1_prepare_rc.store(slot1.prepare(), std::memory_order_release);
+                    } catch (...) {
+                        slot1_prepare_rc.store(PTO_RUNTIME_ERR_INTERNAL, std::memory_order_release);
+                    }
                 });
-                runner.slot1_ready.wait();
+                auto join_slot1 = RAIIScopeGuard([&] {
+                    runner.signal_release_slot1();
+                    if (slot1_thread.joinable()) slot1_thread.join();
+                });
+                if (runner.slot1_ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                    ADD_FAILURE() << "Timed out waiting for slot 1 prepare to acquire launch state snapshot";
+                    runner.signal_release_slot1();
+                    std::fflush(stdout);
+                    std::fflush(stderr);
+                    std::_Exit(1);
+                }
+                ASSERT_TRUE(runner.slot1_ready.get())
+                    << "slot 1 prepare exited before parking after snapshot acquire (rc="
+                    << slot1_prepare_rc.load(std::memory_order_acquire) << ")";
 
                 // Thread A injects slot 0's drain failure -> Program recovery poisons
                 // the runner and clears the shared cache while thread B is still parked.
@@ -2671,10 +2713,12 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
 
                 // Release thread B: its retained immutable snapshot must remain valid
                 // and uncorrupted throughout its read of allowed_cpus and topology.
-                runner.release_slot1.set_value();
+                runner.signal_release_slot1();
                 slot1_thread.join();
 
-                EXPECT_EQ(slot1_prepare_rc, 0);
+                const int observed_slot1_prepare_rc = slot1_prepare_rc.load(std::memory_order_acquire);
+                EXPECT_FALSE(runner.slot1_release_timed_out.load(std::memory_order_acquire));
+                EXPECT_EQ(observed_slot1_prepare_rc, 0);
                 EXPECT_EQ(runner.probe_calls.load(), 1);
                 EXPECT_EQ(runner.plan_builds.load(), 1);
                 EXPECT_EQ(runner.slot1_observed_allowed_cpus, expected_plan.allowed_cpus);
@@ -2684,7 +2728,7 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
                 EXPECT_EQ(runner.slot1_observed_sched_cpu_count, runner.test_topology.os_schedulable_cpus.size());
 
                 // Slot 1 cannot launch on the poisoned runner.
-                if (slot1_prepare_rc == 0) {
+                if (observed_slot1_prepare_rc == 0) {
                     EXPECT_EQ(simpler_launch_run(&runner, slot1.storage), PTO_RUNTIME_ERR_INTERNAL);
                 }
 
@@ -2708,6 +2752,9 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
             };
 
             run_case();
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
         },
         ::testing::ExitedWithCode(0), ""
     );
