@@ -16,16 +16,23 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).parents[3]
 ACTION = REPO_ROOT / ".github/actions/run-onboard-dfx-smokes/action.yml"
 
 
 def _run_script() -> str:
-    marker = "      run: |\n"
-    action = ACTION.read_text()
-    assert action.count(marker) == 1
-    return textwrap.dedent(action.split(marker, 1)[1])
+    action = yaml.safe_load(ACTION.read_text())
+    (step,) = action["runs"]["steps"]
+    return step["run"]
+
+
+def test_queue_timeout_input_reaches_task_submit_step() -> None:
+    action = yaml.safe_load(ACTION.read_text())
+    assert action["inputs"]["queue-timeout-seconds"]["required"] is True
+    (step,) = action["runs"]["steps"]
+    assert step["env"]["QUEUE_TIMEOUT_S"] == "${{ inputs.queue-timeout-seconds }}"
 
 
 @pytest.mark.parametrize("device_count", [1, 2, 3, 4])
@@ -49,6 +56,8 @@ def test_onboard_dfx_smokes_adapt_to_device_count_without_overlap(
             """\
             #!/usr/bin/env bash
             set -euo pipefail
+            [[ " $* " == *" --timeout $QUEUE_TIMEOUT_S "* ]]
+            [[ " $* " == *" --max-time 1800 "* ]]
             run=
             while (( $# )); do
               if [[ "$1" == "--run" ]]; then
@@ -114,6 +123,7 @@ def test_onboard_dfx_smokes_adapt_to_device_count_without_overlap(
             "DEVICE_RANGE": f"7-{6 + device_count}",
             "DEVICE_NUM": str(device_count),
             "DFX_PLATFORM": platform,
+            "QUEUE_TIMEOUT_S": "10800" if platform == "a5" else "7200",
             "FAKE_STATE": str(state_dir),
             "FAKE_TASK_DEVICE": ",".join(str(device) for device in range(7, 7 + device_count)),
             "GITHUB_WORKSPACE": str(workspace),

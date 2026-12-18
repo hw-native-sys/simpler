@@ -55,6 +55,7 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
         "run_sdk": "false",
         "run_hardware": "false",
         "include_cann_examples": "true",
+        "queue_timeout_seconds": "10800",
     }
     assert _workflow("_ut-npu-a5")["on"]["workflow_call"]["inputs"]["include_cann_examples"]["default"] == "false"
     assert daily["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
