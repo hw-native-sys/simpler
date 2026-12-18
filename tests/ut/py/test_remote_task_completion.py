@@ -266,6 +266,58 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
     assert receipts == ([1, 3] if cancel else [2 if native_prepare else 1])
 
 
+@pytest.mark.skipif(not hasattr(socket, "MSG_CMSG_CLOEXEC"), reason="Linux Direct MPI Host FD transport")
+@pytest.mark.parametrize("late_error", [False, True])
+def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch, late_error):
+    worker = Mock(level=2, _chip_worker=Mock(_run_slot_grant=2))
+    backing = Mock()
+    first = Mock()
+    second = Mock()
+    worker._new_mpi_host_buffer.side_effect = [first, second if late_error else ValueError("mapping refused"), backing]
+    imports = remote_l3_session._HostImports(worker, True)
+    if late_error:
+        close_fd = remote_l3_session.os.close
+        closed = []
+
+        def fail_after_close(fd):
+            close_fd(fd)
+            closed.append(fd)
+            if len(closed) == 2:
+                raise OSError("descriptor close failed")
+
+        monkeypatch.setattr(remote_l3_session, "os", SimpleNamespace(close=fail_after_close, environ={}))
+    monkeypatch.setattr(remote_l3_session, "_HostImports", lambda *_: imports)
+    replies = []
+    keys = [struct.pack("<QQI", 1, i, 1) for i in (1, 2, 3)]
+    previous = Mock()
+    imports.imports[keys[2]] = previous
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with sender, receiver:
+        receiver.setblocking(False)
+        imports.link = receiver
+        commands = []
+        for token, batch in enumerate((keys, keys[:1]), start=1):
+            for key in batch:
+                socket.send_fds(sender, [key], [sender.fileno()])
+            data = b"".join(key + struct.pack("<QB", 8, remote_l3_session.AccessMode.READWRITE) for key in batch)
+            commands.append(Frame(FrameHeader(FrameType.TASK_IMPORT_FD, 1, 3, token), data))
+        commands.append(Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b""))
+        monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=commands))
+        remote_l3_session._run_command_loop(
+            Mock(sendall=lambda data: replies.append(decode_frame(data))),
+            {"session_id": 1, "worker_id": 3, "staging_grant": 2, "mpi_local_stage": True},
+            worker,
+            {},
+            poll_staging=True,
+        )
+    assert [frame.payload for frame in replies[1:]] == [b"\x06", b"\x05"]
+    released = [call.args[0] for call in worker.release_buffer.call_args_list]
+    assert released == ([first, second] if late_error else [first])
+    assert imports.imports == {keys[0]: backing, keys[2]: previous}
+    imports.release(keys[0])
+    worker.release_buffer.assert_called_with(backing)
+
+
 def test_early_launch_preserves_control_order_and_rejects_wrong_activation(monkeypatch):
     channel = mpi_direct_runtime._ExecutorFrameSocket(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
     control = encode_frame(FrameHeader(FrameType.CONTROL, 1, 3, 2), b"control")

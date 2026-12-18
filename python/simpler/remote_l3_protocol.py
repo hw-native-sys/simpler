@@ -77,6 +77,7 @@ HELLO_FEATURE_REMOTE_CHIP = 1 << 0
 FEATURE_TASK_CANCEL = 1 << 1
 HELLO_FEATURE_L3_HOST_ARGS = 1 << 2
 HELLO_FEATURE_TASK_STAGING = 1 << 3
+HELLO_FEATURE_STAGE_FD = 1 << 4
 HELLO_PIPELINE_DEPTH_SHIFT = 32
 MAGIC = b"SLR3"
 
@@ -96,6 +97,7 @@ class FrameType(enum.IntEnum):
     TASK_LAUNCH = 14
     TASK_PREPARE = 15
     TASK_PROGRESS = 16
+    TASK_IMPORT_FD = 17
     TASK_ACTIVATE = 9
     TASK_CANCEL = 10
 
@@ -105,6 +107,8 @@ class StageAck(enum.IntEnum):
     PREPARED = 2
     CANCELLED = 3
     QUEUED = 4
+    IMPORTED = 5
+    IMPORT_REJECTED = 6
 
 
 class ControlName(enum.IntEnum):

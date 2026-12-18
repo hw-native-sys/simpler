@@ -210,8 +210,12 @@ chip in either form.
 
 Adjacent runs can switch forms or reorder group members. Both runs must
 target the same chips and bind the same owner, domain ID and generation.
-Device references must be registered. If any group member still needs to
-import a shared Host FD, the entire group waits for normal FIFO dispatch.
+Device references must be registered. Each L2 must acknowledge its shared
+Host FD imports before native preparation. For individual submissions, a
+same-host L2 with FD staging support can import a first-use FD while the
+predecessor runs. Remaining imports use the ordered path at activation.
+If any group member still needs to import a shared Host FD, the entire
+group waits for normal FIFO dispatch.
 
 As on A5, the predecessor must have finished submitting, every participating
 chip must have accepted its task, and all successor tasks must be natively

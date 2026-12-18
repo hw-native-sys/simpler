@@ -47,6 +47,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._mpi_host_leaf = False
     w._mpi_direct_session = None
     w._mpi_host_links = {}
+    w._mpi_host_loans = {}
     w._registry_lock = threading.Lock()
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)

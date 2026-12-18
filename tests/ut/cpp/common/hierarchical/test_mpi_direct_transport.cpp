@@ -115,6 +115,45 @@ TEST(MpiDirectTransportHub, DeepPipelineGrantAndReceiptsArePerToken) {
     EXPECT_EQ(transport.poll_staging_reply(12), 0);
 }
 
+TEST(MpiDirectTransportHub, FdPacketRequiresCreditAndImportReceipt) {
+    using Type = remote_l3::FrameType;
+    auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim", 2);
+    constexpr auto features = remote_l3::HELLO_FEATURE_REMOTE_CHIP | remote_l3::HELLO_FEATURE_TASK_STAGING |
+                              remote_l3::HELLO_FEATURE_STAGE_FD | (2ULL << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(features));
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0, true);
+    transport.expect_hello_ready(true);
+    transport.submit_frame(make_frame(Type::TASK, 1, std::vector<uint8_t>(remote_l3::MAX_FRAME_PAYLOAD_BYTES)));
+    const auto first = hub->poll_outbound(0.0);
+    ASSERT_TRUE(first);
+    const auto request = make_frame(Type::TASK_IMPORT_FD, 2);
+    int packets = 0;
+    EXPECT_FALSE(transport.try_submit_staging_import(request, [&] {
+        ++packets;
+    }));
+    EXPECT_EQ(packets, 0);
+    hub->complete_outbound(first->ticket);
+    EXPECT_THROW(
+        transport.try_submit_staging_import(
+            request,
+            [] {
+                throw std::runtime_error("send failed");
+            }
+        ),
+        std::runtime_error
+    );
+    EXPECT_FALSE(hub->poll_outbound(0.0));
+    ASSERT_TRUE(transport.try_submit_staging_import(request, [&] {
+        ++packets;
+    }));
+    EXPECT_EQ(packets, 1);
+    EXPECT_THROW(
+        hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, make_frame(Type::TASK_STAGE_ACK, 2, {2})),
+        std::runtime_error
+    );
+}
+
 TEST(MpiDirectTransportHub, StagingReceiptMustMatchOutstandingRequestAndIsBounded) {
     using Type = remote_l3::FrameType;
     for (const auto scenario : {"wrong-token", "wrong-phase", "timeout"}) {
