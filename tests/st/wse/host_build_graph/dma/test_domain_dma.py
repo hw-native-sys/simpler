@@ -15,10 +15,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.shared_sram.program import upload
 from tests.st.wse.host_build_graph.shared_sram.test_shared_sram import _download
 
 from . import program
@@ -137,3 +140,64 @@ def test_two_round_domain_dma_all_to_all(tmp_path, st_platform, st_device_ids, m
         )
         + "\n"
     )
+
+
+def test_domain_dma_push(tmp_path, st_platform, st_device_ids, monkeypatch):
+    devices = [st_device_ids[i] for i in (2, 0, 3, 1)]
+    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
+    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    signature = [D.IN, D.INOUT, D.INOUT]
+    entry = worker.register(
+        build_callable(
+            st_platform,
+            Path(__file__).parent / "kernels",
+            "push_orchestration.cpp",
+            signature,
+            [("push.cpp", signature)],
+        )
+    )
+    try:
+        worker.init()
+        memories = [worker.device_memory(worker_id=i) for i in range(4)]
+        arguments, targets = [], []
+        for i, memory in enumerate(memories):
+            src = memory.get_base_addr(coreid=0) + 8192
+            local_peer = memory.get_base_addr(coreid=29) + 16384
+            remote = memories[(i + 1) % 4].get_base_addr(coreid=0) + 32768
+            values = np.arange(128, dtype=np.float32) + i * 1000
+            upload(worker, src, values)
+            args = TaskArgs()
+            args.add_tensor(src.tensor(shapes=(128,), dtype=DataType.FLOAT32), TensorArgType.INPUT)
+            for address in (local_peer, remote):
+                upload(worker, address, np.full(160, -1, dtype=np.float32))
+                args.add_tensor(address.tensor(shapes=(160,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+            arguments.append(args)
+            targets.append((local_peer, remote, values))
+
+        def root(orch, _args, config):
+            call = CallConfig()
+            call.enable_chip_swimlane = 2
+            call.output_prefix = str(tmp_path / "push")
+            orch.submit_next_level_group(entry, arguments, call, workers=list(range(4)))
+
+        worker.submit(root).wait(timeout=120)
+        for local_peer, remote, values in targets:
+            expected = np.full(160, -1, dtype=np.float32)
+            expected[:128] = values
+            np.testing.assert_array_equal(_download(worker, local_peer, (160,)), expected)
+            expected.fill(-1)
+            expected.reshape(4, 40)[:, :32] = values.reshape(4, 32)
+            np.testing.assert_array_equal(_download(worker, remote, (160,)), expected)
+    finally:
+        worker.close()
+    captures = list((tmp_path / "push").rglob("chip_swimlane_records.json"))
+    assert len(captures) == 4
+    for path in captures:
+        device = json.loads(path.with_name("wse_sram.json").read_text())["device_id"]
+        submits = [r for r in json.loads(path.read_text())["dma_records"] if r["phase"] == "submit"]
+        assert all(r["core_id"] == r["src_core"] == 0 and r["src_device_id"] == device for r in submits)
+        assert {(r["dst_device_id"], r["dst_core"], r["dst_offset"]) for r in submits} == {
+            (device, 29, 16384),
+            (devices[(devices.index(device) + 1) % 4], 0, 32768),
+        }

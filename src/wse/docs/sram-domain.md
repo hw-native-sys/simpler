@@ -45,7 +45,7 @@ Omitting `deviceid` selects that L2's own Device. Same-domain SRAM views retain
 one source identity within their owning Worker. A consumer can receive the original
 Tensor and issue PTO `TLOAD` directly from that SRAM address. No payload is copied
 to GM or a local input mirror. Cross-domain SRAM queries and dispatches are refused.
-For explicit local staging, [DMA](sram.md#asynchronous-dma-reads-into-local-sram)
+For explicit local staging, [DMA](sram.md#asynchronous-dma-pulls-and-pushes)
 can also pull same-domain peer SRAM. Mapped foreign GM supports direct reads only.
 The session reserves distinct domain ranges. Source identity and allocation
 records are keyed by session and physical Device/Core, never address equality alone.
@@ -82,9 +82,11 @@ The program performs any Host encoding and upload explicitly.
 Peer addressing needs a stable allocation identity across views. The fixed
 allocator supplies that identity and the byte extent so both direct L2 and
 hierarchical submissions detect aliases with raw windows. DMA uses the same
-active source windows and lifetime checks as direct reads. Its destination
-remains on the issuing Core. Keeping both paths under one visibility contract
-prevents stale or absent sources from becoming reachable through a DMA request.
+active source windows and lifetime checks as direct reads. Pull and home-GM
+prefetch target the issuing Core's application SRAM. Push targets another Core's application
+SRAM on the same Device or an admitted Device in the same GM domain. Completion
+and optional notification stay with the issuer.
+The shared visibility rules prevent DMA from accessing stale or absent sources.
 Kernels using direct PTO reads need no DMA staging.
 
 The ordinary `wse_sram.json` diagnostic lists execution Cores separately from

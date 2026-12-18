@@ -219,13 +219,16 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
         source = f"GM {args['src_gm_domain_id']}" if "src_gm_domain_id" in args else f"Core {args['src_core']}"
         if "src_device_id" in args:
             source = f"Device {args['src_device_id']} / {source}"
+        destination = f"Core {args.get('dst_core', core)}"
+        if "dst_device_id" in args:
+            destination = f"Device {args['dst_device_id']} / {destination}"
         events.append(
             {
                 **where,
                 "ph": "i",
                 "s": "t",
                 "cat": "wse.dma",
-                "name": f"DMA {phase} · #{r['request_id']} · {source} → Core {core} · {args['bytes']} B",
+                "name": f"DMA {phase} · #{r['request_id']} · {source} → {destination} · {args['bytes']} B",
                 "args": {**args, "phase": phase},
             }
         )

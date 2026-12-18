@@ -185,12 +185,14 @@ class _Windows:
             remote_core = location["memory"] == "local" and (
                 "source_device_id" in location or location["core_id"] != core
             )
+            local_core = location["memory"] == "local" and not remote_core
             if op == "read":
                 home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
-                if not (remote_core or home_gm):
-                    raise ValueError("DMA source must be remote Core SRAM or home GM")
-            elif "source_device_id" in location or location.get("core_id") != core:
-                raise ValueError("DMA destination must be the issuing Core's application SRAM")
+                if not (local_core or remote_core or home_gm):
+                    raise ValueError("DMA source must be application SRAM or home GM")
+                push = local_core
+            elif not (remote_core if push else local_core) or (rows > 1 and stride < width):
+                raise ValueError("DMA destination has invalid locality or overlapping rows")
             if mode == "remote" and not remote_core:
                 continue
             offset = location["offset"]
