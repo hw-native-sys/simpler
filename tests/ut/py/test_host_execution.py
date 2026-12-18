@@ -48,6 +48,7 @@ def capture():
 def test_measured_durations_and_gap_share_one_bounded_device_mapping():
     events, metadata = chip_execution_events(capture(), {(30, 7), (30, 8)}, origin_ns=1000000)
     assert [(e["ts"], e["dur"]) for e in events] == [(0, 3000), (4000, 3000)]
+    [metadata] = metadata["devices"]
     assert metadata["placement_uncertainty_ns"] == 200000
     assert metadata["instances"][1]["previous_device_gap_ns"] == 1000000
     assert events[0]["args"]["run_id"] == 7
@@ -56,7 +57,9 @@ def test_measured_durations_and_gap_share_one_bounded_device_mapping():
 
 def test_inconsistent_device_clock_cannot_be_attached():
     spans = capture()
-    spans[-1].attrs = spans[-1].attrs.replace("dev_id=0", "dev_id=1")
+    spans[-1].attrs = (
+        spans[-1].attrs.replace("14000", "28000").replace("17000", "34000").replace("hz=1000000", "hz=2000000")
+    )
     with pytest.raises(ValueError, match="one chip"):
         chip_execution_events(spans, {(30, 7), (30, 8)}, origin_ns=1000000)
 

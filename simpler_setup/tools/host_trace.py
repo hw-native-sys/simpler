@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Export a process-organized HostTrace from captured Host logs."""
+"""Export one Perfetto Host Swimlane from STRACE logs and optional JSONL records."""
 
 import argparse
 import json
@@ -21,18 +21,16 @@ from .host_views import organize_host_trace
 from .strace_timing import (
     _PIPELINE_IDENTITY_FIELDS,
     _parsed_attrs,
-    expand_log_source,
     host_record_spans,
     load_host_phase_records,
-    parse_spans,
-    warn_about_lost_records,
+    read_log_spans,
 )
 
-_HIDDEN = {"chip.run", "chip.run.runner_run", "chip.run.runner_run.device_boundaries", "node.post_fence_retirement"}
+_HIDDEN = {"chip.run.runner_run", "chip.run.runner_run.device_boundaries", "node.post_fence_retirement"}
 _TIMING = {"chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall", "chip.run.runner_run.aicpu_launch"}
 
 
-def _native_roots(spans, run_ids, native_pid):
+def _select_invocations(spans, run_ids, native_pid):
     roots = {}
     for span in spans:
         if span.name != "chip.run" or span.is_device:
@@ -53,9 +51,11 @@ def _native_roots(spans, run_ids, native_pid):
         raise ValueError("selected native run ID is missing from the logs")
     if native_pid is not None and not selected:
         raise ValueError("selected native process is missing from the logs")
-    if run_ids and native_pid is None and len({key[0] for key in selected}) > 1:
-        raise ValueError("run ID selection spans multiple native processes; specify --native-pid")
-    return roots, selected
+    parent_dispatches, parent_context = _parent_dispatches(spans, roots, selected)
+    if run_ids and native_pid is None and len({pid for pid, _ in selected}) > 1:
+        if len(parent_context) != len(selected) or len({s.pid for s in parent_context}) != 1:
+            raise ValueError("run ID selection has no unique parent process; specify --native-pid")
+    return selected, parent_dispatches, parent_context
 
 
 def _parent_dispatches(spans, all_roots, selected):
@@ -65,13 +65,24 @@ def _parent_dispatches(spans, all_roots, selected):
         attrs = _parsed_attrs(span)
         if span.name == "node.dispatch" and all(type(attrs.get(k)) is int for k in DISPATCH_FIELDS):
             dispatches[tuple(attrs[k] for k in DISPATCH_FIELDS)].append(span)
-    parents = {}
+    # A worker-local dispatch ID can be identical on several cards. Select the
+    # parent group together, but attach a lifetime only for an unambiguous pair.
+    selected_keys = defaultdict(list)
     for key, identity in selected.items():
-        dispatch_key = tuple(identity[k] for k in DISPATCH_FIELDS)
-        candidates = dispatches[dispatch_key]
-        if counts[dispatch_key] == 1 and len(candidates) == 1:
-            parents[key] = candidates[0]
-    return parents
+        selected_keys[tuple(identity[k] for k in DISPATCH_FIELDS)].append(key)
+    parents, context = {}, []
+    for identity, keys in selected_keys.items():
+        candidates = dispatches[identity]
+        if counts[identity] != len(keys) or len(candidates) != len(keys):
+            continue
+        if len(keys) == 1:
+            parents[keys[0]] = candidates[0]
+        else:
+            workers = {_parsed_attrs(span).get("worker_id") for span in candidates}
+            if None in workers or len(workers) != len(keys) or len({s.pid for s in candidates}) != 1:
+                continue
+        context.extend(candidates)
+    return parents, context
 
 
 def _observed_runs(spans, selected, parents):
@@ -128,18 +139,18 @@ def build_host_trace(
     """Compose recorded actors, native lifetimes, bounded chip timing and identity links."""
     spans = list({(s.pid, s.tid, s.inv, s.name, s.ts, s.dur, s.attrs): s for s in spans}.values())
     supply_records = list(supply_records)
-    all_roots, selected = _native_roots(spans, run_ids, native_pid)
-    parent_dispatches = _parent_dispatches(spans, all_roots, selected)
+    selected, parent_dispatches, parent_context = _select_invocations(spans, run_ids, native_pid)
     runs = _observed_runs(spans, selected, parent_dispatches)
     parents_by_run = defaultdict(list)
-    for parent in parent_dispatches.values():
+    for parent in parent_context:
         parents_by_run[parent.pid, _parsed_attrs(parent)["run_id"]].append(parent)
+    filtered = bool(run_ids) or native_pid is not None
     host = [
         s
         for s in spans
         if not s.is_device
         and (
-            not selected
+            not filtered
             or (s.pid, s.inv) in selected
             or (
                 not s.name.startswith("chip.run")
@@ -149,7 +160,7 @@ def build_host_trace(
     ]
     if not host and not supply_records:
         raise ValueError("no Host intervals in the selected input")
-    parents = {parent.pid for parent in parent_dispatches.values()}
+    parents = {parent.pid for parent in parent_context}
     anchors = (
         [
             s
@@ -157,12 +168,13 @@ def build_host_trace(
             if (s.pid, s.inv) in selected
             or (s.pid in parents and s.name.startswith("node.") and _parsed_attrs(s).get("run_id") is not None)
         ]
-        if selected
+        if filtered
         else host
     )
     lower = min((s.ts for s in anchors), default=min((r["start_ns"] for r in supply_records), default=0))
     upper = max((s.ts + s.dur for s in anchors), default=max((r["end_ns"] for r in supply_records), default=lower))
-    host = [s for s in host if s.ts < upper and s.ts + s.dur >= lower]
+    if filtered:
+        host = [s for s in host if s.ts < upper and s.ts + s.dur >= lower]
     origin = min(
         [
             lower,
@@ -170,18 +182,29 @@ def build_host_trace(
             *(r["start_ns"] for r in supply_records if r["start_ns"] < upper and r["end_ns"] >= lower),
         ]
     )
-    passes = [p for p in phase_records if (p["pid"], p["inv"]) in selected]
+    passes = [p for p in phase_records if not filtered or (p["pid"], p["inv"]) in selected]
     if any(p.get("dropped", 0) for p in passes):
         raise ValueError("selected Host phase records are incomplete")
     extra, orphaned, skipped = host_record_spans(spans, passes)
     if orphaned:
         raise ValueError("selected Host phase records have no matching bind interval")
+    # A root is the only visible interval in a capture without detailed Host stages.
+    detailed = {(s.pid, s.inv) for s in host if s.name.startswith("chip.run.") and s.name not in _HIDDEN and s.dur > 0}
     events = []
     for span in host + extra:
-        if span.name in _HIDDEN:
+        if span.name in _HIDDEN or (span.name == "chip.run" and (span.pid, span.inv) in detailed):
             continue
         attrs = _parsed_attrs(span)
-        args = dict(attrs, os_pid=span.pid, os_tid=span.tid, host_invocation=span.inv, source_event_name=span.name)
+        args = dict(
+            attrs,
+            attrs=span.attrs,
+            os_pid=span.pid,
+            os_tid=span.tid,
+            host_invocation=span.inv,
+            source_event_name=span.name,
+            hid=span.hid,
+            depth=span.depth,
+        )
         if (span.pid, span.inv) in selected and span.name.startswith("chip.run"):
             args.update(selected[span.pid, span.inv])
         if attrs.get("src") == "host_phase_records" or span.name.startswith("chip.run.bind."):
@@ -198,19 +221,6 @@ def build_host_trace(
                 args=args,
             )
         )
-    for run in runs:
-        events.append(
-            dict(
-                ph="X",
-                pid=run["os_pid"],
-                tid=0,
-                name="call outstanding",
-                cat="host_inflight",
-                ts=(run["start_ns"] - origin) / 1000,
-                dur=(run["end_ns"] - run["start_ns"]) / 1000,
-                args=run,
-            )
-        )
     timing = defaultdict(set)
     for span in spans:
         if (span.pid, span.inv) in selected and span.name in _TIMING:
@@ -218,6 +228,10 @@ def build_host_trace(
     timed = {key for key, names in timing.items() if names == _TIMING}
     metadata = dict(
         timeline_origin_ns=origin,
+        chip_processes=sorted(
+            {s.pid for s in host if s.name.startswith("chip.")}
+            | {s.pid for s in spans if s.is_device and (not filtered or (s.pid, s.inv) in selected)}
+        ),
         host_async=dict(runs=runs, window_start_ns=lower, window_end_ns=upper),
         host_phase_records=dict(passes=len(passes), added_records=len(extra), skipped_duplicate_segments=skipped),
     )
@@ -234,6 +248,23 @@ def build_host_trace(
     )
     if step_records:
         trace = correlate_host_steps(trace, step_records)
+    trace["unalignedDeviceSpans"] = [
+        dict(
+            name=s.name,
+            ts_ns=s.ts,
+            dur_ns=s.dur,
+            pid=s.pid,
+            tid=s.tid,
+            inv=s.inv,
+            hid=s.hid,
+            depth=s.depth,
+            attrs={"raw": s.attrs, **_parsed_attrs(s)},
+        )
+        for s in spans
+        if s.is_device
+        and (not filtered or (s.pid, s.inv) in selected)
+        and not ((s.pid, s.inv) in timed and s.name in _TIMING)
+    ]
     return add_host_flows(trace)
 
 
@@ -247,23 +278,35 @@ def _json_lines(paths):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log", nargs="+")
-    parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--runtime", choices=["host_build_graph", "tensormap_and_ringbuffer"])
-    parser.add_argument("--run-id", type=int, action="append", default=[])
-    parser.add_argument("--native-pid", type=int)
-    parser.add_argument("--host-phase-records", type=Path, action="append", default=[])
-    parser.add_argument("--supply-records", type=Path, action="append", default=[])
-    parser.add_argument("--step-run-records", type=Path, action="append", default=[])
-    parser.add_argument("--buffer-detail", choices=["include", "omit"], default="include")
+    parser.add_argument("log", nargs="+", help="STRACE log files, per-process log directories or - for stdin")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="new Perfetto JSON file")
+    parser.add_argument(
+        "--runtime", choices=["host_build_graph", "tensormap_and_ringbuffer"], help="runtime for Host thread labels"
+    )
+    parser.add_argument("--run-id", type=int, action="append", default=[], help="native run to include, repeatable")
+    parser.add_argument("--native-pid", type=int, help="select one chip worker when run IDs overlap")
+    parser.add_argument(
+        "--host-phase-records", type=Path, action="append", default=[], help="Host phase events in JSONL, repeatable"
+    )
+    parser.add_argument(
+        "--supply-records",
+        type=Path,
+        action="append",
+        default=[],
+        help="additional Host intervals in JSONL, repeatable",
+    )
+    parser.add_argument(
+        "--step-run-records",
+        type=Path,
+        action="append",
+        default=[],
+        help="Serving step and run mappings in JSONL, repeatable",
+    )
+    parser.add_argument(
+        "--buffer-detail", choices=["include", "omit"], default="include", help="show or hide buffered phase events"
+    )
     args = parser.parse_args(argv)
-    lines = []
-    for source in args.log:
-        for path in expand_log_source(source):
-            with open(path, encoding="utf-8", errors="replace") as stream:
-                lines.extend(stream)
-    spans = list(parse_spans(lines))
-    warn_about_lost_records(lines, spans)
+    spans = read_log_spans(args.log)
     trace = build_host_trace(
         spans,
         runtime=args.runtime,

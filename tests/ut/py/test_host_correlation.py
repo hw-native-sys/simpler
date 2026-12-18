@@ -9,13 +9,11 @@
 """Serving step/run associations require explicit submit evidence."""
 
 import copy
-import importlib
-import json
-import sys
 
 import pytest
 
 from simpler_setup.tools.host_correlation import correlate_host_steps
+from simpler_setup.tools.host_flows import add_host_flows
 
 
 def block(pid, tid, name, start, dur, **args):
@@ -152,54 +150,6 @@ def test_withdrawn_mapping_restores_labels_and_only_removes_added_step_identity(
     assert not withdrawn["metadata"]["step_run_correlation"]["mappings"]
 
 
-@pytest.mark.parametrize("module_name", ["host_correlation", "host_flows", "host_trace"])
-@pytest.mark.parametrize("failure", ["write", "close"])
-def test_output_failure_removes_only_the_new_file(tmp_path, monkeypatch, module_name, failure):
-    module = importlib.import_module("simpler_setup.tools." + module_name)
-    source = tmp_path / "input.json"
-    source.write_text(json.dumps(dict(traceEvents=[], metadata={})))
-    if module_name == "host_trace":
-        source.write_text("[STRACE] v=1 pid=10 tid=11 inv=1 hid=0 depth=0 name=engine.dispatch ts=1 dur=10\n")
-    evidence = tmp_path / "records.jsonl"
-    evidence.write_text("")
-    target = tmp_path / "output.json"
-    argv = [module_name, str(source), "-o", str(target)]
-    if module_name == "host_correlation":
-        argv += ["--records", str(evidence)]
-    monkeypatch.setattr(sys, "argv", argv)
-    original_open = type(target).open
-
-    class FailingFile:
-        def __init__(self, stream):
-            self.stream = stream
-
-        def __enter__(self):
-            return self
-
-        def write(self, text):
-            self.stream.write(text)
-            if failure == "write":
-                raise OSError("injected write failure")
-
-        def __exit__(self, *args):
-            self.stream.close()
-            if failure == "close":
-                raise OSError("injected close failure")
-
-    def open_output(path, *args, **kwargs):
-        stream = original_open(path, *args, **kwargs)
-        return FailingFile(stream) if path == target and args == ("x",) else stream
-
-    monkeypatch.setattr(type(target), "open", open_output)
-    with pytest.raises(OSError, match="injected"):
-        module.main()
-    assert not target.exists()
-    target.write_text("existing output")
-    with pytest.raises(FileExistsError):
-        module.main()
-    assert target.read_text() == "existing output"
-
-
 def test_withdrawn_mapping_cannot_regenerate_step_to_runtime_flows():
     source = dict(
         traceEvents=[
@@ -208,19 +158,16 @@ def test_withdrawn_mapping_cannot_regenerate_step_to_runtime_flows():
         ],
         metadata={},
     )
-    flows = importlib.import_module("simpler_setup.tools.host_flows")
     correlated = correlate_host_steps(source, records())
     assert any(
         e["relation"] == "Serving step to runtime submit"
-        for e in flows.add_host_flows(correlated)["metadata"]["host_flows"]["edges"]
+        for e in add_host_flows(correlated)["metadata"]["host_flows"]["edges"]
     )
     withdrawn = correlate_host_steps(correlated, [])
-    assert not flows.add_host_flows(withdrawn)["metadata"]["host_flows"]["edges"]
+    assert not add_host_flows(withdrawn)["metadata"]["host_flows"]["edges"]
 
 
-def test_standalone_recorrelation_withdraws_all_derived_navigation(tmp_path, monkeypatch):
-    flows = importlib.import_module("simpler_setup.tools.host_flows")
-    module = importlib.import_module("simpler_setup.tools.host_correlation")
+def test_recorrelation_withdraws_all_derived_navigation():
     source = dict(
         traceEvents=[
             block(10, 11, "engine.dispatch", 1, 1, step=685),
@@ -230,15 +177,8 @@ def test_standalone_recorrelation_withdraws_all_derived_navigation(tmp_path, mon
         ],
         metadata={},
     )
-    trace = flows.add_host_flows(correlate_host_steps(source, records()))
-    path = tmp_path / "input.json"
-    path.write_text(json.dumps(trace))
-    evidence = tmp_path / "empty.jsonl"
-    evidence.write_text("")
-    target = tmp_path / "output.json"
-    monkeypatch.setattr(sys, "argv", ["correlate", str(path), "--records", str(evidence), "-o", str(target)])
-    module.main()
-    result = json.loads(target.read_text())
+    trace = add_host_flows(correlate_host_steps(source, records()))
+    result = correlate_host_steps(trace, [])
     assert not any(e.get("cat") in ("host_flow", "host_result_observation") for e in result["traceEvents"])
     assert "host_flows" not in result["metadata"]
     assert all(

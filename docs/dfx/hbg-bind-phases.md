@@ -10,11 +10,9 @@ For the marker grammar and the tool's other views, see
 [host-trace.md](host-trace.md). For what the runtime records inside `host_orch`,
 see [host_build_graph's profiling levels](../../src/a2a3/runtime/host_build_graph/docs/profiling_levels.md).
 
-**A new lesson about measuring these phases belongs on this page.** The
-[`hbg-bind-phases`](../../.claude/skills/hbg-bind-phases/SKILL.md) skill holds the
-invocation and nothing else — it is loaded into context on every use — and
-[`hbg_bind_phases`](../../simpler_setup/tools/hbg/bind_phases.py) gets a comment
-only once the lesson is an invariant its code depends on.
+See [Host Swimlane](../../.claude/skills/host-swimlane/SKILL.md) for capture and
+export. The [phase parser](../../simpler_setup/tools/hbg/bind_phases.py) produces
+the multi-round statistics described below.
 
 ## What the segments are
 
@@ -144,7 +142,7 @@ table — a bind's `host_orch` and `graph_pack` spans carry both.
 ## Recipe A — stable numbers, many rounds
 
 The ready-made invocation for either case lives in the
-[`hbg-bind-phases`](../../.claude/skills/hbg-bind-phases/SKILL.md) skill;
+[standalone driver examples](../../.claude/skills/host-swimlane/references/hbg-examples.md).
 `python -m simpler_setup.tools.hbg.bind_phases "$LOG"` turns its log into
 per-segment statistics. This section is what the switches mean and why the traps
 below exist.
@@ -443,11 +441,11 @@ log_dir.mkdir(parents=True, exist_ok=True)
 _set_host_log_directory(str(log_dir))
 ```
 
-Use the [timeline recipe](../../.claude/skills/hbg-bind-phases/SKILL.md#the-two-modes)
+Use the [timeline recipe](../../.claude/skills/host-swimlane/references/hbg-examples.md#driver-modes)
 to check fresh records for every rank in the case directory `$D`. Each pass
 must have nonempty records, zero drops and a host `chip.run.bind` span with
-the same `(pid, inv)`. Otherwise `strace_timing` can warn about missing spans
-and still write a partial timeline.
+the same `(pid, inv)`. Validate the JSONL files before running `host_trace` because malformed
+lines can be skipped during parsing.
 
 Load `$D/host_swimlane.json` in [Perfetto](https://ui.perfetto.dev) or
 `chrome://tracing`. Each rank has its own pid lane. The reference captures

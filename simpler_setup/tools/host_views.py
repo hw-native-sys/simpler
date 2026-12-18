@@ -8,14 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Host operations grouped by real OS process and thread."""
 
-import argparse
 import copy
 import json
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 from .host_correlation import step_run_label
+from .strace_timing import external_producer, node_span_leaf
 
 PHASE_LABELS = {
     "args": "Arguments",
@@ -39,6 +38,7 @@ PHASE_LABELS = {
     "shared_mem": "Shared Memory",
     "gm_heap": "Device Heap",
     "arena_h2d": "Image H2D",
+    "image_stage": "Image Stage",
 }
 LOG_LABELS = {
     "engine.command_build": "Build Command",
@@ -71,14 +71,26 @@ def _buffer(event):
     )
 
 
+def _external_role(names):
+    return "External " + "/".join(sorted({external_producer(n) or "unattributed" for n in names}))
+
+
 def _role(events, runtime=None):
     names = {_source_name(e) for e in events}
+    if all(n.startswith("ext.") for n in names):
+        return _external_role(names)
     if any(e.get("args", {}).get("host_phase_thread") == "graph_record_worker" for e in events):
         return "Graph Recorder"
     if any(n.startswith("engine.") for n in names):
         return "Engine Main"
     if names & {"worker.prepare_step", "worker.input_resolve", "qwen.prepare", "qwen.metadata"}:
         return "Serving Input Prepare"
+    if any(n.startswith("network") and node_span_leaf(n) is not None for n in names):
+        return (
+            "Network Facade"
+            if any(node_span_leaf(n) in {"graph_build", "submit"} for n in names)
+            else "Network Scheduler"
+        )
     if names & {"node.graph_build", "node.submit"}:
         return "L3 Facade"
     if any(n.startswith("node.") for n in names):
@@ -88,16 +100,22 @@ def _role(events, runtime=None):
     return "Host Thread"
 
 
-def _process_role(events):
+def _process_role(events, chip_process):
     names = {_source_name(e) for e in events}
     if any(n.startswith("engine.") for n in names):
         return "Engine", 0
+    if any(n.startswith("network") and node_span_leaf(n) is not None for n in names):
+        return "Network Worker", 1
     if any(n.startswith("node.") for n in names):
         return "L3 Worker", 1
-    if any(n.startswith("chip.run") for n in names) or any(
-        e.get("cat") in {"host_inflight", "host_prepare_summary"} for e in events
+    if (
+        chip_process
+        or any(n.startswith("chip.run") for n in names)
+        or any(e.get("cat") == "host_prepare_summary" for e in events)
     ):
         return "L2 Chip Worker / Host", 2
+    if all(n.startswith("ext.") for n in names):
+        return _external_role(names), 3
     return "Host Process", 3
 
 
@@ -108,7 +126,7 @@ def _actor(event):
     if (
         type(pid) is not int
         or pid <= 0
-        or (event.get("cat") not in {"host_inflight", "host_device_execution"} and (type(tid) is not int or tid <= 0))
+        or (event.get("cat") != "host_device_execution" and (type(tid) is not int or tid <= 0))
     ):
         raise ValueError("Host event requires a real OS PID/TID")
     return pid, tid
@@ -155,8 +173,7 @@ def _supply_events(events: list[dict[str, Any]], records, metadata):
         if indexed is None:
             indexed = defaultdict(list)
             for candidate in events:
-                if candidate.get("cat") != "host_inflight":
-                    indexed[_event_key(candidate, origin)].append(candidate)
+                indexed[_event_key(candidate, origin)].append(candidate)
         matches = indexed.get(key, [])
         if not matches:
             event = dict[str, Any](
@@ -192,10 +209,6 @@ def _present(event, role):
     args.pop("detail_group", None)
     if event.get("cat") == "host_device_execution":
         event["name"] = f"run{args['run_id']} Chip Execution"
-    elif event.get("cat") == "host_inflight":
-        event["name"] = f"run{args['run_id']} Call Outstanding"
-        args["time_kind"] = "Host launch to L3 completion observation"
-        args["observation_scope"] = "includes launch, device work, runtime completion and notification"
     else:
         label = PHASE_LABELS.get(args.get("phase"), LOG_LABELS.get(name, name))
         if event.get("cat") == "host_prepare_summary":
@@ -211,8 +224,6 @@ def _present(event, role):
     if "await" in name or args.get("phase") == "recording_wait":
         args["time_kind"] = "elapsed wait and result application"
         args["cpu_utilization_available"] = False
-        event["cname"] = "cq_build_abandoned"
-    elif event.get("cat") == "host_inflight":
         event["cname"] = "cq_build_abandoned"
     elif event.get("cat") == "host_device_execution":
         event["cname"] = "good"
@@ -266,17 +277,11 @@ def _input_intervals(source, metadata):
 def _assign_actor(event):
     pid, tid = _actor(event)
     event["pid"] = pid
-    if event.get("cat") == "host_inflight":
-        slot = event["args"].get("slot_id")
-        if type(slot) is not int or slot < 0:
-            raise ValueError("Host call state requires a slot identity")
-        event["tid"] = -2 - 2 * slot
-        event["args"]["track_kind"] = "logical state"
-    elif event.get("cat") == "host_device_execution":
+    if event.get("cat") == "host_device_execution":
         device = event["args"].get("device_id")
         if type(device) is not int or device < 0:
             raise ValueError("chip execution requires a device identity")
-        event["tid"] = -1 - 2 * device
+        event["tid"] = -1 - device
         event["args"]["track_kind"] = "device observation"
     else:
         event["tid"] = tid
@@ -312,10 +317,12 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         "L2 Host Main": 0,
         "Graph Recorder": 1,
         "Host Thread": 3,
-        "Call State": 9,
+        "Network Facade": 1,
+        "Network Scheduler": 2,
         "Chip Execution": 8,
     }
-    process_roles = {pid: _process_role(members) for pid, members in processes.items()}
+    chip_processes = set(metadata.get("chip_processes", ()))
+    process_roles = {pid: _process_role(members, pid in chip_processes) for pid, members in processes.items()}
     sorted_pids = sorted(processes, key=lambda pid: (process_roles[pid][1], pid))
     for index, pid in enumerate(sorted_pids):
         members = processes[pid]
@@ -329,16 +336,12 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         for event in members:
             threads[event["tid"]].append(event)
         roles = {
-            tid: ("Chip Execution" if items[0].get("cat") == "host_device_execution" else "Call State")
-            if tid < 0
-            else _role(items, metadata.get("runtime"))
+            tid: "Chip Execution" if tid < 0 else _role(items, metadata.get("runtime"))
             for tid, items in threads.items()
         }
-        for rank, tid in enumerate(sorted(threads, key=lambda t: (order[roles[t]], (-2 - t) // 2 if t < 0 else t))):
-            if roles[tid] == "Chip Execution":
-                label = f"Chip Execution / device {(-1 - tid) // 2} [device observation]"
-            elif tid < 0:
-                label = f"Slot {(-2 - tid) // 2} / Call Outstanding [state]"
+        for rank, tid in enumerate(sorted(threads, key=lambda t: (order.get(roles[t], 3), -1 - t if t < 0 else t))):
+            if tid < 0:
+                label = f"Chip Execution / device {-1 - tid} [device observation]"
             else:
                 label = f"{roles[tid]} / TID {tid}"
             output += [
@@ -372,7 +375,7 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         buffer_detail=buffer_detail,
         processes=descriptions,
         timestamp_semantics="original Host CLOCK_MONOTONIC intervals",
-        interval_accounting="nested spans are inclusive; call states are elapsed observations",
+        interval_accounting="nested spans are inclusive",
     )
     if supply is not None:
         metadata["host_views"]["supply_records"] = supply
@@ -381,36 +384,3 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
     if flows:
         metadata["host_views"]["source_flows"] = flows
     return dict(source, traceEvents=output, metadata=metadata)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--buffer-detail", choices=["include", "omit"], default="include")
-    parser.add_argument("--supply-records", type=Path, action="append", default=[])
-    args = parser.parse_args()
-
-    def records():
-        for path in args.supply_records:
-            with path.open() as stream:
-                for line in stream:
-                    if line.strip():
-                        yield json.loads(line)
-
-    document = organize_host_trace(
-        json.loads(args.input.read_text()),
-        buffer_detail=args.buffer_detail == "include",
-        supply_records=records() if args.supply_records else (),
-    )
-    stream = args.output.open("x")
-    try:
-        with stream:
-            json.dump(document, stream, separators=(",", ":"))
-    except BaseException:
-        args.output.unlink(missing_ok=True)
-        raise
-
-
-if __name__ == "__main__":
-    main()

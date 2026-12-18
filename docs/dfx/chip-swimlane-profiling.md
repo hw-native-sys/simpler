@@ -1105,8 +1105,8 @@ records nothing for), and that window with its slack. All of it takes the first
 block of view pids, so everything from the Host log groups above every Chip
 view rather than one Rank at a time between them. Perfetto orders process groups by
 pid and ignores `process_sort_index`, so the pid assignment *is* the layout.
-`strace_timing --swimlane` is unchanged and still writes its own single-process
-view. Relative intervals within one Device clock domain retain their recorded
+Use `python -m simpler_setup.tools.host_trace` for a standalone Host timeline
+with physical PID/TID tracks. Relative intervals within one Device clock domain retain their recorded
 timing. Joining those records to the log's device-phase timeline introduces the
 separate `join.residual_ns` range. A matching AICPU `device_wall.sched` window can
 narrow that range; AICore Scheduler streams contribute to the Device extent but

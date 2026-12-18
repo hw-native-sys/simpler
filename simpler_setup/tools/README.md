@@ -16,7 +16,7 @@ require the matching source checkout and its pytest configuration.
 - **[swimlane_converter](#swimlane_converter)** — perf JSON → Chrome Trace Event (Perfetto)
 - **[sched_overhead_analysis](#sched_overhead_analysis)** — scheduler overhead / Tail OH breakdown
 - **[critical_path](#critical_path)** — chip swimlane critical-path compute/stall analysis
-- **[strace_timing](#strace_timing)** — per-stage `chip.run` breakdown (host + AICPU phases) from `[STRACE]` log markers → TPOT table, per-round table (`--rounds-table`), nested tree (`--tree`), or Perfetto JSON
+- **[strace_timing](#strace_timing)** — per-stage `chip.run` breakdown (host + AICPU phases) from `[STRACE]` log markers → TPOT table, per-round table (`--rounds-table`), nested tree (`--tree`) or overlap checks
 - **[host_trace](#host_trace)** — Host logs and collector sidecars → process/thread HostTrace with chip envelopes and explicit step/run dependency links
 - **[hbg_bind_phases](#hbg_bind_phases)** — `host_build_graph` `bind`-stage segments from the `chip.run.bind.*` spans → per-segment min/median/max plus the control-plane total
 - **[phase_time_split](#phase_time_split)** — the same segment spans split into on-CPU and off-CPU per segment, from per-thread CPU clocks, with cold and warm binds reported separately
@@ -497,13 +497,6 @@ python -m simpler_setup.tools.strace_timing path/to/log --rounds-table
 # runner_run → device_wall → preamble/config_validate/arena_wire/sm_reset/orch/
 # sched/post_orch)
 python -m simpler_setup.tools.strace_timing path/to/log --tree
-
-# Also emit a Chrome-trace / Perfetto JSON (one named lane per invocation, with
-# separate host and device(clk=dev) tracks; nested by span containment)
-python -m simpler_setup.tools.strace_timing path/to/log --trace-out strace.json
-
-# L3/L4 host scheduler timeline (real OS pid/tid lanes + cross-thread flows)
-python -m simpler_setup.tools.strace_timing path/to/log --swimlane host_swimlane.json
 ```
 
 Groups spans by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
@@ -531,26 +524,25 @@ to a file (`python test_*.py … --rounds N > run.log 2>&1`) and pass `run.log`
 here. Because grouping is per `(pid, inv)`, this captures **L3 multi-round**
 (every chip-child invocation), not just round 0.
 
-`--swimlane` consumes the `<level>.*` host-scheduler markers (`host.`,
-`network1.`, `network2.`, `network3.`) and child `chip.run` markers, plus any
-`ext.<producer>.*` spans a producer outside simpler emitted. Host lanes retain
-their OS pid/tid. Because Chrome Trace
-JSON has one visible timestamp axis, raw device-domain `clk=dev` slices are
-stored in the top-level `unalignedDeviceSpans` array rather than placed beside
-the unrelated host clock and stretching Perfetto into an empty-looking
-multi-day viewport. Their ns timestamps remain unchanged; no clock offset is
-invented. This does not alter the established per-invocation `--trace-out`
-view.
-
-The swimlane is the only view that renders `ext.` spans: every table and
-`--trace-out` keys on `(pid, inv)`, which no external producer has. See
-[docs/dfx/host-trace.md](../../docs/dfx/host-trace.md) for that contract.
+Invocation tables omit external spans because they have no Simpler invocation ID.
+Use [host_trace](#host_trace) to see those spans alongside Simpler operations.
 
 ---
 
 ## host_trace
 
-Export one chip's Host logs as a process-organized Perfetto JSON:
+Export a Host Swimlane in Perfetto JSON from one or more processes and devices.
+Each operation stays on its recorded OS thread. Pipeline slot IDs stay in the
+arguments. Submit and Dispatch are linked within each process even without chip
+logs. Each device gets an independent placement within its Host timing bounds.
+Inspect `metadata.chip_execution.devices` for the uncertainties. Unplaced device
+intervals stay in `unalignedDeviceSpans`.
+
+```bash
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json
+```
+
+Supply all logs from the same capture together to inspect selected runs.
 
 ```bash
 python -m simpler_setup.tools.host_trace server.log host_logs/ \

@@ -207,7 +207,7 @@ export ASCEND_PROCESS_LOG_PATH="$PWD/build/pypto-serving/build_output/ascend"
 mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 # after the run (local, no device):
 $PY -m simpler_setup.tools.strace_timing \
-    "$ASCEND_PROCESS_LOG_PATH/device-*/device-*.log" --rounds-table
+    "$ASCEND_PROCESS_LOG_PATH"/device-*/device-*.log --rounds-table
 ```
 
 `strace_timing --rounds-table` reports per-round **Device / Orch / Sched**
@@ -224,10 +224,10 @@ so the same log captured above carries them:
 ```bash
 # TPOT table (per-callable; decode = most-invoked hid bucket):
 $PY -m simpler_setup.tools.strace_timing \
-    "$ASCEND_PROCESS_LOG_PATH/device-*/device-*.log"
-# also emit a Perfetto/Chrome-trace JSON (L3 parent + each L2 child = a lane):
-$PY -m simpler_setup.tools.strace_timing \
-    "$ASCEND_PROCESS_LOG_PATH/device-*/device-*.log" --trace-out strace.json
+    "$ASCEND_PROCESS_LOG_PATH"/device-*/device-*.log
+# Host Swimlane grouped by OS process and thread
+$PY -m simpler_setup.tools.host_trace \
+    "$ASCEND_PROCESS_LOG_PATH"/device-*/device-*.log -o HostTrace.json
 ```
 
 The full per-token decomposition (what each layer means / how to get it):

@@ -1,12 +1,9 @@
----
-name: hbg-bind-phases
-description: Measure host_build_graph's `bind` phases — the host-side stage between "caller data in place" and "device can start" (orchestration, Graph image packing, image staging), also called the bind path or control plane — on the dsv4 and qwen decode cases, and compare two branches. Use when the user asks how long bind or the control plane takes, whether a change moved host_orch / graph_pack / image_stage / historical arena_h2d, or to A/B a host-side change. The standalone drivers execute the model. Report host bind separately from device latency.
----
+# HBG standalone driver examples for A2/A3
 
-# Measuring the `host_build_graph` bind phases
+See [Host Swimlane](../SKILL.md) for the collection scope and the hardware queue rules.
 
-What the phases are, why each switch is there, and the reference numbers:
-[`docs/dfx/hbg-bind-phases.md`](../../../docs/dfx/hbg-bind-phases.md).
+See the phase definitions and comparison guidance in
+[`docs/dfx/hbg-bind-phases.md`](../../../../docs/dfx/hbg-bind-phases.md).
 Read it before interpreting any number. This file is the invocation.
 
 The standalone Program drivers submit the model kernel. The parser reports
@@ -17,12 +14,14 @@ an internal AICPU topology probe.
 ## The recipe
 
 Set `NAME`, `RUN`, `DEVICES`, `TIMEOUT` and `CASE` from the tables below.
-The example runs Qwen in numbers mode. The suffix selects the measurement flags.
+The example runs Qwen with the Host timeline alone in a clean shell.
+Set either optional HBG variable before the recipe for the evidence you want.
+The suffix labels the run. Only the variables select collection.
 `pip install --no-build-isolation -e .` first, and again after every `HEAD` move.
 
 ```bash
 HEAD_SHA=$(git rev-parse --short HEAD)
-NAME=qwen_numbers
+NAME=qwen_host
 RUN=1                                   # increment for each repetition
 LOG="outputs/bind_${NAME}_${HEAD_SHA}_r${RUN}.log"; mkdir -p outputs
 [ -e "$LOG" ] && { echo "refusing to overwrite $LOG — bump RUN"; exit 1; }
@@ -30,14 +29,15 @@ MARK="$LOG.start"; touch "$MARK"
 
 DEVICES=1
 TIMEOUT=2400
-ENVS="SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1 \
-TORCH_DEVICE_BACKEND_AUTOLOAD=0"
+ENVS="TORCH_DEVICE_BACKEND_AUTOLOAD=0"
+for flag in SIMPLER_DEVICE_STRACE_ENABLE SIMPLER_HBG_BIND_BREAKDOWN_ENABLE SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE; do
+  if [[ -v "$flag" ]]; then ENVS+=" $flag=${!flag}"; fi
+done
 CASE="examples/a2a3/host_build_graph/qwen3_14b_decode/main.py -p a2a3 --skip-golden"
 TAIL="--rounds 6 --log-level timing"
 
 DRIVER=python
-if [[ "$NAME" == *_timeline ]]; then
-  ENVS+=" SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1"
+if [[ ${SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE:-} == [1tT]* ]]; then
   TAIL="--rounds 1 --enable-pmu 2 --log-level timing"
   H="$(realpath outputs)/bind_${NAME}_${HEAD_SHA}_r${RUN}_host"
   mkdir "$H" || exit 1
@@ -61,34 +61,12 @@ fi
 echo "[stamp] $HEAD_SHA env $ENVS $DRIVER $CASE $TAIL" >"$LOG"
 task-submit --device auto --device-num "$DEVICES" --timeout "$TIMEOUT" --max-time "$TIMEOUT" \
   --run ".claude/skills/onboard-arch-precheck/check.sh a2a3 && env $ENVS $DRIVER $CASE $TAIL -d \$TASK_DEVICE" >>"$LOG" 2>&1 || exit 1
-if [[ "$NAME" == *_numbers ]]; then grep -c 'name=chip.run.bind\.' "$LOG"; fi
 ```
 
-`env` prefixes the assignments so they survive coming from a variable, and the
-`[stamp]` line is the same string that runs — which is what makes two logs
-comparable. Never hand-edit one arm's command without the other's.
-
-**`$LOG` is opened with a truncating `>`, so its name has to separate every run
-this skill tells you to make.** `NAME` separates the two cases and the two modes,
-`HEAD_SHA` the two arms of a comparison, and `RUN` the repetitions — the
-comparison protocol runs each arm more than once, so `base, measure, base,
-measure` is two runs per commit that agree on case, mode and sha. The guard turns
-a forgotten `RUN` into a refusal; without all three fields a later run silently
-destroys an earlier log, and its own output looks entirely normal.
-
-**`--log-level timing` pins a condition rather than enabling anything.**
-`python/simpler/_log.py` puts the `simpler` logger at TIMING on import and
-`Worker` snapshots that one logger for the host log and for every forked chip
-child, so the segment spans are already on without it. What passing it
-buys is the `[stamp]` line: the level is the one measurement condition with no
-record of its own in the log — unlike `torch_backend_autoload` — so a run that
-omits the flag leaves it implicit in whatever that commit's default happens to
-be. Two arms of a cross-commit A/B can then run at different levels with neither
-stamp showing it.
-
-In timeline mode the wrapper binds `$H` before starting the driver. This
-keeps each process's `host.<pid>.log` available after the driver exits.
-The timeline command combines these files with the original command log.
+Use a fresh `NAME`, revision and repetition number for each log. The stamp
+records the options for an A/B comparison. TIMING controls the logger.
+Each HBG variable controls its own instrumentation. When saving individual
+records the wrapper keeps the per-process files available after the run.
 
 ## The two cases
 
@@ -103,38 +81,35 @@ The timeline command combines these files with the original command log.
 | emits `torch_backend_autoload` before dispatch | yes | yes |
 
 Both standalone drivers choose their own worker level. Qwen uses L2 and
-dsv4 uses one L3 worker with two chip ranks. In numbers mode the spans go to `$LOG`.
-Timeline mode writes the host spans to `$H/host.<pid>.log`.
+dsv4 uses one L3 worker with two chip ranks.
 
-## The two modes
+## Driver modes
 
-| Field | numbers | timeline |
-| ----- | ------- | -------- |
-| `NAME` suffix | `_numbers` | `_timeline` |
-| `ENVS` delta | none | `+ SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` |
-| `TAIL` | `--rounds 6 --log-level timing` | `--rounds 1 --enable-pmu 2 --log-level timing` |
-| finish with | the parser, below | `strace_timing`, below |
+| Desired output | Optional settings before the recipe | How to read it |
+| -------------- | ----------------------------------- | -------------- |
+| Host timeline | Neither HBG switch needed | `python -m simpler_setup.tools.host_trace "$LOG" -o "$LOG.json"` |
+| Multi-round stage statistics | `export SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` | `python -m simpler_setup.tools.hbg.bind_phases "$LOG"` |
+| Individual events | `export SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` | Validate the files and export with the command below |
 
-`--rounds > 1` disables diagnostics. For a one-round timeline, both drivers
-accept `--enable-pmu 2` and set `CallConfig.output_prefix` for the phase records.
-The dsv4 driver has no `--enable-chip-swimlane` option.
+Use both variables if you need counters alongside individual events. In that
+case the breakdown spans are in the combined log. Set
+`SIMPLER_DEVICE_STRACE_ENABLE=1` independently for device timing.
 
-For numbers mode, parse the command log.
+For these two drivers, multiple rounds disable artifact collection. The
+individual-event example uses one round with `--enable-pmu 2` so that the
+driver supplies `CallConfig.output_prefix`. Other drivers can set the prefix
+directly. The HBG collector itself does not require PMU.
 
-```bash
-python -m simpler_setup.tools.hbg.bind_phases "$LOG"
-```
-
-For timeline mode, check each expected file in the same fresh case directory.
+For individual events, check each expected file in the fresh case directory.
 Qwen writes directly under the case directory. Each dsv4 rank writes its
 first capture under its own `d0`. Match every pass to its host `chip.run.bind`
-span before rendering. The renderer can skip unmatched passes and still succeed.
+span before rendering. Malformed input lines can leave the export incomplete.
 
 ```bash
-case "$NAME" in
-  qwen_timeline) label=Qwen314BDecode; files=(host_phase_records.jsonl) ;;
-  dsv4_timeline) label=DeepseekV4FlashDecode; files=(rank{0,1}/d0/host_phase_records.jsonl) ;;
-  *) echo "Expected a timeline run"; exit 1 ;;
+case "${NAME%%_*}" in
+  qwen) label=Qwen314BDecode; files=(host_phase_records.jsonl) ;;
+  dsv4) label=DeepseekV4FlashDecode; files=(rank{0,1}/d0/host_phase_records.jsonl) ;;
+  *) echo "Expected qwen or dsv4"; exit 1 ;;
 esac
 mapfile -t cases < <(find outputs -maxdepth 1 -type d -name "${label}_host_build_graph_*" -newer "$MARK")
 [[ ${#cases[@]} == 1 ]] || { echo "Expected one fresh $label directory"; exit 1; }
@@ -168,15 +143,28 @@ for file in sys.argv[2:]:
             if len(rendered) + in_log != len(records):
                 raise SystemExit(f"{file} invalid phase records for (pid, inv)={key}")
 PYTHON
-python -m simpler_setup.tools.strace_timing "$D/bind_timeline.log" \
+python -m simpler_setup.tools.host_trace "$D/bind_timeline.log" \
   "${records[@]}" \
-  --swimlane "$D/host_swimlane.json"                          # load in ui.perfetto.dev
+  -o "$D/host_swimlane.json"                          # load in ui.perfetto.dev
 ```
+
+## Analyze a bind
+
+Compare the first and later runs on each rank. Start with `chip.run.bind`
+(Native Prepare) and keep concurrent recorder threads separate. Attribute
+`image_stage` to Publish Image even though its STRACE name starts with
+`chip.run.bind`. Repeated `host-orch` counts and totals describe a whole
+pass. Use individual records to find long calls on the critical path.
+
+With breakdown logs, use
+`python -m simpler_setup.tools.phase_time_split LOG --phase host_orch`
+for CPU and off-CPU attribution and
+`python -m simpler_setup.tools.hbg.bind_phases LOG` for multi-round summaries.
 
 ## Before reporting a number
 
-- In numbers mode, check that `grep -c 'name=chip.run.bind\.' "$LOG"` is
-  positive and the table shows a `[stamp]` line. In timeline mode, verify that
+- For a breakdown-only run, check that `grep -c 'name=chip.run.bind\.' "$LOG"` is
+  positive and the table shows a `[stamp]` line. For individual records, verify that
   the checks passed for every rank.
 - Quote the stamp with the number. A number without the command and commit that
   produced it cannot be compared to anything.
@@ -191,5 +179,5 @@ python -m simpler_setup.tools.strace_timing "$D/bind_timeline.log" \
 - Follow the remaining comparison rules in that section, including interleaving
   the arms and taking minima of per-bind sums.
 
-For on-device latency instead, use [`benchmark`](../benchmark/SKILL.md) or
-[`perf-example-device`](../perf-example-device/SKILL.md).
+For on-device latency instead, use [`benchmark`](../../benchmark/SKILL.md) or
+[`perf-example-device`](../../perf-example-device/SKILL.md).

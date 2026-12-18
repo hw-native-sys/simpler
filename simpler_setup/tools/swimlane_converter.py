@@ -63,7 +63,8 @@ from simpler_setup.tools.hbg.phases import scheduler_role_label
 from simpler_setup.tools.hbg.resource_view import capture_context
 from simpler_setup.tools.strace_timing import (
     _parsed_attrs,
-    host_process_lanes,
+    external_producer,
+    node_span_leaf,
     parse_span_records,
     parse_spans,
     span_family,
@@ -5351,6 +5352,107 @@ def _dispatcher_spans(spans, chip_pids, window_ns, dispatch_key=None):
     return selected
 
 
+# Highest-precedence match wins. One OS thread emits spans of several roles: the
+# scheduler loop is the sole caller of both `dispatch_ready` and
+# `manager->progress`, so it emits `node.dispatch` (role=scheduler) alongside
+# `node.frame_submit` / `node.activate` / `node.complete`, whose `role=worker` names
+# the worker a dispatch targets rather than the thread doing the work.
+_HOST_THREAD_ROLES = ("facade", "scheduler", "worker")
+
+
+def _lane_name(entries):
+    """Name one OS thread's lane from every span it emitted.
+
+    `entries` are that thread's (span, parsed attributes) pairs.
+
+    Role inference reads only our own spans. `role` is an ordinary attribute key,
+    so an external producer is free to use it for its own meaning; letting one
+    reach the loop below would name its lane after one of our roles.
+    """
+    phase_threads = {attrs.get("host_phase_thread") for _, attrs in entries}
+    if "graph_record_worker" in phase_threads:
+        return "graph record worker"
+    if "graph_submit_main" in phase_threads:
+        return "graph submit main"
+
+    roles = set()
+    worker_ids = set()
+    external = [(span, attrs) for span, attrs in entries if span_family(span.name) == "external"]
+    for span, attrs in entries:
+        if span_family(span.name) == "external":
+            continue
+        role = attrs.get("role")
+        leaf = node_span_leaf(span.name)
+        if role == "facade" or leaf in {"graph_build", "submit"}:
+            roles.add("facade")
+        elif role in ("scheduler", "worker"):
+            roles.add(role)
+        elif leaf is not None:
+            roles.add("worker")
+        if role == "worker":
+            worker_ids.add(attrs.get("worker_id"))
+
+    for role in _HOST_THREAD_ROLES:
+        if role not in roles:
+            continue
+        if role == "facade":
+            return "orchestrator / facade"
+        if role == "scheduler":
+            return "scheduler"
+        worker_id = worker_ids.pop() if len(worker_ids) == 1 else None
+        return f"worker {worker_id}" if worker_id is not None else "worker"
+
+    if any(span_family(span.name) == "chip" for span, _ in entries):
+        return "chip child"
+    if len(external) == len(entries):
+        producers = sorted({producer for span, _ in external if (producer := external_producer(span.name))})
+        if producers:
+            return f"ext {'/'.join(producers)}"
+    return f"tid {entries[0][0].tid}"
+
+
+def _process_label(pid, process_spans):
+    """Name one process from the families of the spans it emitted.
+
+    Any span of ours makes the process ours, and the host family wins over the
+    chip one. Sharing is the common case rather than the exception: a producer
+    calling the public tracing API emits from inside our own host process, so
+    `ext.` spans alongside ours say nothing about whose process it is. Only a
+    process that emitted external spans and nothing else belongs to a producer,
+    and then the label carries no `simpler` prefix — it is not our process.
+    """
+    families = {span_family(span.name) for span in process_spans}
+    if "node" in families:
+        return f"simpler node (pid={pid})"
+    if families == {"external"}:
+        producers = sorted({producer for span in process_spans if (producer := external_producer(span.name))})
+        named = "/".join(producers) if producers else "unattributed"
+        return f"external producer {named} (pid={pid})"
+    return f"simpler chip child (pid={pid})"
+
+
+def _host_process_lanes(spans):
+    """Group Host spans into the per-process thread lanes the swimlane draws.
+
+    Returns ``{pid: {"label", "lanes": {tid: name}, "spans": [(span, attrs, tid)]}}``.
+    """
+    by_pid = defaultdict(list)
+    for span in spans:
+        if not span.is_device:
+            by_pid[span.pid].append((span, _parsed_attrs(span), span.tid))
+    processes = {}
+    for pid, entries in sorted(by_pid.items()):
+        threads = defaultdict(list)
+        for span, attrs, tid in entries:
+            threads[tid].append((span, attrs))
+        processes[pid] = {
+            "label": _process_label(pid, [span for span, _, _ in entries]),
+            "lanes": {tid: _lane_name(items) for tid, items in sorted(threads.items())},
+            "spans": entries,
+        }
+    return processes
+
+
 def _dispatcher_block_events(spans, global_origin_ns):
     """The processes that dispatched to these Ranks, drawn above them.
 
@@ -5360,7 +5462,7 @@ def _dispatcher_block_events(spans, global_origin_ns):
     onto the axis: no containment, no slack. Containment is only needed for the device
     clock, which is why nothing in this block carries a bound.
     """
-    processes = host_process_lanes(spans)
+    processes = _host_process_lanes(spans)
     if len(processes) > _DISPATCHER_PID_LIMIT:
         raise ValueError(
             f"{len(processes)} dispatching processes is more than the {_DISPATCHER_PID_LIMIT} the Host block "

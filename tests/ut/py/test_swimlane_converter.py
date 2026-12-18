@@ -26,7 +26,8 @@ from simpler_setup.tools import containment
 from simpler_setup.tools import swimlane_converter as sc
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
 from simpler_setup.tools.chip_host_context import attach_host_orch
-from simpler_setup.tools.strace_timing import parse_spans, to_host_swimlane
+from simpler_setup.tools.host_trace import build_host_trace
+from simpler_setup.tools.strace_timing import parse_spans
 from simpler_setup.tools.trace_views import split_trace_views
 
 # Every capture names the runtime whose TaskId layout its ids follow — the collector
@@ -1227,11 +1228,11 @@ def test_l3_directory_merge_leaves_the_standalone_host_swimlane_alone(tmp_path):
     logs = sorted(root.glob("host.*.log"))
     spans = [span for log in logs for span in parse_spans(log.read_text().splitlines())]
 
-    before = to_host_swimlane(spans)
+    before = build_host_trace(spans)
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(tmp_path / "l3.json")])
     sc._generate_l3_trace(args, root)
 
-    assert to_host_swimlane(spans) == before
+    assert build_host_trace(spans) == before
 
 
 def test_l3_directory_merge_keeps_scheduler_streams_and_lifecycle_records(tmp_path):

@@ -62,26 +62,13 @@ def test_missing_os_actor_is_not_replaced_by_a_display_group():
         organize_host_trace(original)
 
 
-def test_logical_slots_are_separate_from_physical_threads_and_keep_duration():
+def test_slot_ids_are_attributes_on_the_emitting_thread():
     original = source()
-    original["traceEvents"].append(
-        dict(
-            ph="X",
-            pid=1,
-            tid=999,
-            ts=40,
-            dur=122473.35,
-            name="run7 / epoch19 in flight",
-            cat="host_inflight",
-            args=dict(os_pid=30, run_id=7, host_invocation=19, slot_id=0),
-        )
-    )
+    original["traceEvents"] = [event(30, 31, "chip.run.bind", i * 10, 5, slot_id=i) for i in range(2)]
     trace = organize_host_trace(original)
-    state = next(e for e in trace["traceEvents"] if e.get("cat") == "host_inflight")
-    assert state["pid"] == 30 and state["tid"] not in {31, 32}
-    assert state["name"] == "run7 Call Outstanding" and state["dur"] == 122473.35
-    assert state["args"]["track_kind"] == "logical state"
-    assert not any(e["ph"] in {"i", "s", "t", "f"} for e in trace["traceEvents"])
+    bars = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    assert [(e["tid"], e["args"]["slot_id"]) for e in bars] == [(31, 0), (31, 1)]
+    assert not trace["metadata"]["host_views"]["processes"][0]["logical_state_tracks"]
 
 
 def test_supply_restores_step_and_missing_final_wait_from_exact_intervals():
@@ -186,7 +173,7 @@ def test_supply_window_uses_original_split_origin():
 
 def test_standalone_logical_tracks_have_distinct_positive_display_ids():
     original = source()
-    for slot in (0, 1):
+    for device in (1, 2):
         original["traceEvents"].append(
             dict(
                 ph="X",
@@ -194,9 +181,9 @@ def test_standalone_logical_tracks_have_distinct_positive_display_ids():
                 tid=0,
                 ts=40,
                 dur=10,
-                name="state",
-                cat="host_inflight",
-                args=dict(os_pid=30, run_id=7, slot_id=slot),
+                name="device",
+                cat="host_device_execution",
+                args=dict(os_pid=30, run_id=7, device_id=device),
             )
         )
     original["traceEvents"].append(
@@ -244,22 +231,21 @@ def test_supply_fallback_window_is_stable_after_restored_intervals_extend_past_i
     assert not any(e.get("args", {}).get("step") == 4 for e in second["traceEvents"])
 
 
-def test_reorganizing_keeps_correlated_labels_for_physical_chip_and_call_state_blocks():
+def test_reorganizing_keeps_correlated_labels_for_physical_and_chip_blocks():
     original = source()
     original["traceEvents"] = [event(30, 31, "chip.run.bind", 0, 10, run_id=7, step_id=685)]
-    for cat, extra in [("host_inflight", dict(slot_id=0)), ("host_device_execution", dict(device_id=0))]:
-        original["traceEvents"].append(
-            dict(
-                ph="X",
-                pid=30,
-                tid=0,
-                ts=0,
-                dur=10,
-                name=cat,
-                cat=cat,
-                args=dict(os_pid=30, run_id=7, step_id=685, **extra),
-            )
+    original["traceEvents"].append(
+        dict(
+            ph="X",
+            pid=30,
+            tid=0,
+            ts=0,
+            dur=10,
+            name="device",
+            cat="host_device_execution",
+            args=dict(os_pid=30, run_id=7, step_id=685, device_id=0),
         )
+    )
     first = organize_host_trace(original)
     for block in first["traceEvents"]:
         if block.get("ph") != "X":
