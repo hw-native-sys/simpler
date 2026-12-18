@@ -45,9 +45,6 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
-      - name: Prepare A2/A3 RDMA build dependencies
-        uses: ./.github/actions/setup-a2a3-rdma
-
       - name: Set up environment
         id: setup
         uses: ./.github/actions/setup-venv

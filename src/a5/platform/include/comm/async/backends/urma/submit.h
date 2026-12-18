@@ -53,6 +53,8 @@ inline __aicore__ uint32_t load_urma_counter(uint64_t addr) {
 struct UrmaQueuePosition {
     uint32_t head;
     uint32_t submitted;
+    uint32_t completed_bb;
+    uint32_t completed_cqe;
 };
 
 inline __aicore__ bool
@@ -68,9 +70,9 @@ urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required, Urma
         return false;
     }
     const uint32_t head = load_urma_counter(wq->headAddr);
-    const uint32_t bb_tail = load_urma_counter(wq->tailAddr);
     const uint32_t cqe_tail = load_urma_counter(cq->tailAddr);
-    position = {head, wq->submittedWqeCount};
+    const uint32_t bb_tail = load_urma_counter(wq->tailAddr);
+    position = {head, wq->submittedWqeCount, bb_tail, cqe_tail};
     return static_cast<uint64_t>(head - bb_tail) + required <= wq->depth &&
            static_cast<uint64_t>(position.submitted - cqe_tail) + required <= cq->depth;
 }
@@ -128,6 +130,35 @@ preflight_urma_request(Runtime &runtime, const Session &session, uint64_t chunks
     return true;
 }
 
+template <typename Runtime, typename Event, typename Session>
+inline __aicore__ bool register_urma_async_event_slot(
+    Runtime &runtime, const Event &event, const Session &session, __gm__ uint8_t *workspace, uint32_t peer,
+    uint32_t slot
+) {
+    const uint32_t count = event.urmaJettyCount;
+    uint32_t row = 0;
+    if (!session.valid || workspace == nullptr || session.contextGm != workspace ||
+        event.engine != pto::comm::DmaEngine::URMA || event.engine != session.engine ||
+        count != session.cfg.urma.qpCount || count > pto::comm::urma::kUrmaMaxJettiesPerCore ||
+        event.urmaJettyBase != session.qpIdxBase || slot >= count || event.urmaActiveSlotMask != (1U << slot) ||
+        !queue_row_for(workspace, peer, event.urmaJettyBase + slot, row)) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    if (!runtime.capacity_available(1) ||
+        !runtime.register_target(
+            {workspace, row, event.urmaTargetBbPerJetty[slot], event.urmaTargetCqePerJetty[slot]}
+        )) {
+        runtime.set_error(RequestError::REGISTRATION_FAILED);
+        return false;
+    }
+    if (event.postFailed) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    return true;
+}
+
 #if defined(PTO_URMA_SUPPORTED)
 #if !defined(__CPU_SIM)
 inline __aicore__ pto::comm::AsyncEvent post_urma_gather(
@@ -138,24 +169,75 @@ inline __aicore__ pto::comm::AsyncEvent post_urma_gather(
 }
 #endif
 
-inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
+inline __aicore__ bool owns_queue_group(const pto::comm::AsyncSession &session) {
     if (!session.valid || session.engine != pto::comm::DmaEngine::URMA ||
-        !can_access_submission_workspace(session.contextGm) ||
-        session.submitMode != pto::comm::AsyncSubmitMode::IMMEDIATE || session.rt.urma.batchWqeCount != 0 ||
-        session.cfg.urma.cqePolicy != pto::comm::urma::UrmaCqePolicy::OneCqe) {
+        !can_access_submission_workspace(session.contextGm)) {
         return false;
     }
-    // A caller-provided session must own this AIV's entire native queue group.
-    pto::comm::AsyncSession current;
-    return pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(session.contextGm, current) &&
-           session.qpIdxBase == current.qpIdxBase && session.cfg.urma.qpCount == current.cfg.urma.qpCount;
+    // Building a session claims a new epoch and would invalidate the caller's staged work.
+    auto *info = reinterpret_cast<__gm__ UrmaInfo *>(session.contextGm);
+    const uint32_t width = info->jettiesPerCore;
+    const uint32_t sender = static_cast<uint32_t>(get_block_idx() * get_subblockdim() + get_subblockid());
+    const uint32_t bound = info->layout == UrmaLayout::SHARED_POOL ? info->jettyCount : info->rowsPerPeer;
+    if (width == 0 || width > pto::comm::urma::kUrmaMaxJettiesPerCore || width != session.cfg.urma.qpCount ||
+        width > bound || sender > (bound - width) / width || session.qpIdxBase != sender * width) {
+        return false;
+    }
+    const auto *owner = pto::comm::urma::detail::GetUrmaOwnerHeader(session, info);
+    return owner != nullptr && session.rt.urma.sessionEpoch != 0 && owner->activeEpoch == session.rt.urma.sessionEpoch;
 }
 
-template <typename Session>
-inline __aicore__ bool can_submit_one_cqe(const Session &session, uint32_t peer) {
-    return pto::comm::urma::detail::ValidateUrmaSubmissionTransition(
-        session, pto::comm::urma::UrmaBatchKind::Continuous, pto::comm::urma::UrmaCqePolicy::OneCqe, peer
-    );
+inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
+    return owns_queue_group(session) && session.submitMode == pto::comm::AsyncSubmitMode::IMMEDIATE &&
+           session.rt.urma.pendingStateMask == 0 &&
+           session.cfg.urma.cqePolicy == pto::comm::urma::UrmaCqePolicy::OneCqe;
+}
+
+// ISA Wait on ExternalPoller rows observes published tails. Drive each active
+// row through the runtime's normal consumer before asking ISA to observe it.
+template <typename Poll>
+inline __aicore__ bool
+wait_native_rows(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event, Poll poll) {
+    using comm::async::CompletionPollState;
+    namespace isa = pto::comm::urma;
+    if (!owns_queue_group(session) || event.postFailed || event.engine != session.engine) return false;
+    if (!event.handle) return event.urmaJettyCount == 0 && event.urmaActiveSlotMask == 0;
+    if (event.urmaJettyBase != session.qpIdxBase || event.urmaJettyCount != session.cfg.urma.qpCount ||
+        !event.urmaActiveSlotMask || (event.urmaActiveSlotMask >> event.urmaJettyCount) != 0)
+        return false;
+    const uint32_t peer = static_cast<uint32_t>(event.handle >> isa::kUrmaHandleRankShift);
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(session.contextGm);
+    const uint64_t start = isa::detail::UrmaReadSystemCycle();
+    uint32_t polls = 0;
+    for (uint32_t slot = 0; slot < event.urmaJettyCount; ++slot) {
+        if (!(event.urmaActiveSlotMask & (1U << slot))) continue;
+        uint32_t row = 0;
+        if (!queue_row_for(session.contextGm, peer, session.qpIdxBase + slot, row)) return false;
+        const auto &cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr)[row];
+        const auto &sq = reinterpret_cast<const __gm__ UrmaWQCtx *>(info->sqPtr)[row];
+        const uint32_t bb = event.urmaTargetBbPerJetty[slot];
+        const uint32_t cqe = event.urmaTargetCqePerJetty[slot];
+        // The session policy can change after posting. Only published targets have a completion to wait for.
+        if (cq.cqConsumer != isa::UrmaCqConsumer::ExternalPoller ||
+            !comm::async::urma::has_reached(sq.bbProducer, bb) ||
+            !comm::async::urma::has_reached(sq.submittedWqeCount, cqe))
+            return false;
+        const auto token = comm::async::urma::event_token(row, bb, cqe, reinterpret_cast<uint64_t>(session.contextGm));
+        while (true) {
+            const auto state = poll(token).state;
+            if (state == CompletionPollState::READY) break;
+            if (state != CompletionPollState::PENDING || isa::detail::UrmaPollTimedOut(start, ++polls)) return false;
+        }
+    }
+    return event.Wait(session);
+}
+
+inline __aicore__ bool can_submit_one_cqe(const pto::comm::AsyncSession &session, uint32_t peer) {
+    namespace isa = pto::comm::urma;
+    __gm__ UrmaInfo *info = nullptr;
+    __gm__ isa::UrmaQueueStage *stages = nullptr;
+    return isa::detail::GetUrmaQueueStages(session, info, stages) &&
+           isa::detail::ValidateUrmaQueueTransition(session, info, stages, isa::UrmaCqePolicy::OneCqe, peer);
 }
 
 template <typename Runtime>
@@ -174,7 +256,8 @@ submit_gather_request(Runtime &runtime, UrmaGatherRequest desc, pto::comm::Async
         return false;
     }
     // The one-WQE reservation covers a single segment with no unpublished prefix.
-    const uint32_t jetty = session.qpIdxBase + session.rt.urma.nextWqeSeq % width;
+    const uint32_t slot = session.rt.urma.nextWqeSeq % width;
+    const uint32_t jetty = session.qpIdxBase + slot;
     uint32_t row = 0;
     if (jetty < session.qpIdxBase || !queue_row_for(session.contextGm, peer, jetty, row) ||
         !urma_queue_has_room(info, row, 1) || !can_submit_one_cqe(session, peer)) {
@@ -187,47 +270,10 @@ submit_gather_request(Runtime &runtime, UrmaGatherRequest desc, pto::comm::Async
     }
 
     const auto event = post_urma_gather(desc.dst, desc.segments, desc.segment_count, session, peer);
-    bool registered = false;
-    if (event.postFailed || event.urmaJettyCount != pto::comm::urma::kUrmaGatherInlineEvent ||
-        event.urmaJettyBase != jetty) {
-        runtime.set_error(RequestError::INVALID);
-    } else {
-        // The per-jetty CQ field is the begin sequence; the event publishes the end CQ and BB targets.
-        registered =
-            runtime.register_target({session.contextGm, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
-    }
+    const bool registered = register_urma_async_event_slot(runtime, event, session, session.contextGm, peer, slot);
     return runtime.finish() && registered;
 }
 #endif
-
-template <typename Runtime, typename Event, typename Session>
-inline __aicore__ bool register_urma_async_event_slot(
-    Runtime &runtime, const Event &event, const Session &session, __gm__ uint8_t *workspace, uint32_t peer,
-    uint32_t slot
-) {
-    const uint32_t count = event.urmaJettyCount;
-    uint32_t row = 0;
-    if (!session.valid || workspace == nullptr || session.contextGm != workspace ||
-        event.engine != pto::comm::DmaEngine::URMA || event.engine != session.engine ||
-        count != session.cfg.urma.qpCount || count > pto::comm::urma::kUrmaMaxJettiesPerCore ||
-        event.urmaJettyBase != session.qpIdxBase || slot >= count ||
-        !queue_row_for(workspace, peer, event.urmaJettyBase + slot, row)) {
-        runtime.set_error(RequestError::INVALID);
-        return false;
-    }
-    if (!runtime.capacity_available(1) ||
-        !runtime.register_target(
-            {workspace, row, event.urmaTargetBbPerJetty[slot], event.urmaTargetCqePerJetty[slot]}
-        )) {
-        runtime.set_error(RequestError::REGISTRATION_FAILED);
-        return false;
-    }
-    if (event.postFailed) {
-        runtime.set_error(RequestError::INVALID);
-        return false;
-    }
-    return true;
-}
 
 template <typename Runtime, typename Event, typename Session>
 inline __aicore__ bool register_urma_async_event(
@@ -319,28 +365,36 @@ inline __aicore__ bool submit_single_peer_put(
     const uint32_t peer = desc.remote_rank;
     const uint32_t row = peer * info->rowsPerPeer + session.qpIdxBase;
     UrmaQueuePosition position;
-    __gm__ UrmaGatherQueueStage *stages = nullptr;
+    __gm__ UrmaQueueStage *stages = nullptr;
     if (desc.dst.data() == nullptr || desc.src.data() == nullptr || !info->memPtr ||
-        !urma_queue_has_room(info, row, 1, position) || !Ops::load_stages(session, info, stages)) {
+        !urma_queue_has_room(info, row, 1, position) || !Ops::load_stages(session, info, stages) ||
+        peer >= info->gatherQueueStageCapacity) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
     // For PER_PEER with one jetty the stage index is the peer. Reject pending
     // work before any doorbell write, as in can_submit_one_cqe.
-    if (peer < info->gatherQueueStageCapacity) {
-        const auto &stage = stages[peer];
-        if (stage.initialized &&
-            (stage.nextBbSequence != stage.publishedBbSequence || stage.state == UrmaGatherQueueState::FinalQueued ||
-             stage.state == UrmaGatherQueueState::OpenNoCqePrefix)) {
-            runtime.set_error(RequestError::INVALID);
-            return false;
-        }
+    const auto &stage = stages[peer];
+    if (stage.initialized && (stage.nextBbSequence != stage.publishedBbSequence ||
+                              stage.state == pto::comm::urma::UrmaQueueState::FinalQueued ||
+                              stage.state == pto::comm::urma::UrmaQueueState::OpenNoCqePrefix)) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    const auto *tmpl = Ops::checked_template(session, info, desc.dst.data(), bytes);
+    if (!tmpl) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
     }
     if (!runtime.reserve(1)) {
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
-    Ops::post(info, row, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
+    // Direct PUT bypasses the ISA room check. Keep its producer-side cursors
+    // within one ring of the next post using the tails validated above.
+    reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr)[row].completedBb = position.completed_bb;
+    reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr)[row].completedCqe = position.completed_cqe;
+    Ops::post(session, info, row, *tmpl, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
     const bool registered = runtime.register_target({desc.workspace, row, position.head + 1, position.submitted + 1});
     return runtime.finish() && registered;
 }
@@ -348,23 +402,33 @@ inline __aicore__ bool submit_single_peer_put(
 #if !defined(__CPU_SIM)
 struct DevicePutOps {
     static inline __aicore__ bool load_stages(
-        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *&info,
-        __gm__ pto::comm::urma::UrmaGatherQueueStage *&stages
+        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *&info, __gm__ pto::comm::urma::UrmaQueueStage *&stages
     ) {
-        return pto::comm::urma::detail::GetUrmaGatherQueueStages(session, info, stages);
+        return pto::comm::urma::detail::GetUrmaQueueStages(session, info, stages);
+    }
+
+    using SqeTemplate = pto::comm::urma::detail::UrmaSqeTemplate;
+
+    template <typename Dst>
+    static inline __aicore__ const SqeTemplate *
+    checked_template(const pto::comm::AsyncSession &session, __gm__ UrmaInfo *info, Dst dst, uint64_t bytes) {
+        namespace isa = pto::comm::urma::detail;
+        const auto &tmpl = isa::ResolveUrmaSqeTemplate(session, info, session.destRankId, session.qpIdxBase);
+        return isa::UrmaTemplateCoversRemote(tmpl, reinterpret_cast<__gm__ uint8_t *>(dst), bytes) ? &tmpl : nullptr;
     }
 
     template <typename Dst, typename Src>
-    static inline __aicore__ void
-    post(__gm__ UrmaInfo *info, uint32_t row, Dst dst, Src src, uint32_t bytes, UrmaQueuePosition position) {
+    static inline __aicore__ void post(
+        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *info, uint32_t row, const SqeTemplate &tmpl, Dst dst,
+        Src src, uint32_t bytes, UrmaQueuePosition position
+    ) {
         using namespace pto::comm::urma;
         auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row;
-        auto *memory = reinterpret_cast<__gm__ UrmaMemInfo *>(info->memPtr) + row;
         pto::comm::urma::detail::FillTransferWqeAt(
-            wq, memory, reinterpret_cast<__gm__ uint8_t *>(dst), reinterpret_cast<__gm__ uint8_t *>(src), bytes,
-            UrmaOpcode::WRITE, position.head
+            wq, tmpl, reinterpret_cast<__gm__ uint8_t *>(dst), reinterpret_cast<__gm__ uint8_t *>(src), bytes,
+            UrmaOpcode::WRITE, position.head, session
         );
-        pto::comm::urma::detail::CommitPostedWqes(wq, position.head + 1, position.submitted + 1);
+        pto::comm::urma::detail::CommitPostedWqes(wq, position.head + 1, position.submitted + 1, session);
     }
 };
 using NativePutOps = DevicePutOps;
@@ -438,18 +502,25 @@ inline __aicore__ bool register_urma_async_event(
         runtime.set_error(RequestError::INVALID);
         return false;
     }
-    if (!runtime.capacity_available(count)) {
+    const uint32_t mask = event.urmaActiveSlotMask;
+    if (mask == 0 || (mask >> count) != 0) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    if (!runtime.capacity_available(__builtin_popcount(mask))) {
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
     uint32_t rows[pto::comm::urma::kUrmaMaxJettiesPerCore];
     for (uint32_t j = 0; j < count; ++j) {
+        if ((mask & (1U << j)) == 0) continue;
         if (!queue_row_for(workspace, peer, event.urmaJettyBase + j, rows[j])) {
             runtime.set_error(RequestError::INVALID);
             return false;
         }
     }
     for (uint32_t j = 0; j < count; ++j) {
+        if ((mask & (1U << j)) == 0) continue;
         CompletionTarget target{workspace, rows[j], event.urmaTargetBbPerJetty[j], event.urmaTargetCqePerJetty[j]};
         if (!runtime.register_target(target)) {
             runtime.set_error(RequestError::REGISTRATION_FAILED);

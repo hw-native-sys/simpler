@@ -111,21 +111,22 @@ TEST_F(HbgUrmaShutdown, LateCqePublishesCountersInOrder) {
     EXPECT_EQ(owners[1].value, 0u);
     EXPECT_EQ(
         memory.writes, (std::vector<uint64_t>{
-                           address(&owners[1].verified_targets), address(&owners[1].value), address(&cq_tail),
-                           address(&cq_db), address(&sq_tail), address(&owners[1].value)
+                           address(&owners[1].verified_targets), address(&owners[1].value), address(&cq_db),
+                           address(&sq_tail), address(&cq_tail), address(&owners[1].value)
                        })
     );
 }
 
-TEST_F(HbgUrmaShutdown, ResumesAfterTheCorePublishedOnlyTheCqTail) {
+TEST_F(HbgUrmaShutdown, ResumesAfterTheCorePublishedOnlyTheSqTail) {
     post();
-    cq_tail = 1;
+    sq_tail = cq_db = 1;
     owners[1].verified_targets = (uint64_t{1} << 32) | 1;
     owners[1].value = UrmaRowOwner::publishing;
     const auto result = finish();
     EXPECT_EQ(result.state, UrmaDrainState::READY);
     EXPECT_EQ(memory.cqe_reads, 0);
     EXPECT_EQ(sq_tail, 1u);
+    EXPECT_EQ(cq_tail, 1u);
     EXPECT_EQ(cq_db, 1u);
     EXPECT_EQ(owners[1].value, 0u);
 }
@@ -212,10 +213,9 @@ TEST_F(HbgUrmaShutdown, AdvancedSqHeadWithZeroSubmittedCqesFailsWithoutSpinning)
     EXPECT_TRUE(memory.writes.empty());
 }
 
-TEST_F(HbgUrmaShutdown, ResumesPublishingAfterSqTailMatchedTarget) {
+TEST_F(HbgUrmaShutdown, ResumesPublishingAfterBothTailsMatchedTarget) {
     post();
-    sq_tail = 1;
-    cq_tail = 1;
+    sq_tail = cq_tail = cq_db = 1;
     owners[1].verified_targets = (uint64_t{1} << 32) | 1;
     owners[1].value = UrmaRowOwner::publishing;
     const auto result = finish();

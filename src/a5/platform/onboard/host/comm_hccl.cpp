@@ -527,6 +527,7 @@ static_assert(offsetof(PtoUrmaSq, tailAddr) == urma_backend::kWqTail);
 static_assert(offsetof(PtoUrmaSq, depth) == urma_backend::kWqDepth);
 static_assert(offsetof(PtoUrmaSq, submittedWqeCount) == offsetof(urma_backend::DrainSq, submitted_cqes));
 static_assert(sizeof(PtoUrmaCq) == sizeof(urma_backend::DrainCq));
+static_assert(alignof(PtoUrmaCq) == alignof(urma_backend::DrainCq));
 static_assert(offsetof(PtoUrmaCq, bufAddr) == urma_backend::kCqBuf);
 static_assert(offsetof(PtoUrmaCq, tailAddr) == urma_backend::kCqTail);
 static_assert(offsetof(PtoUrmaCq, dbAddr) == urma_backend::kCqDb);
@@ -1128,6 +1129,7 @@ static int init_urma_workspace(
 #if PTO_COMM_WORKSPACE_URMA_SUPPORTED
     pto::comm::UrmaTransportConfig urma_config{};
     urma_config.layout = pto::comm::urma::UrmaLayout::PER_PEER;
+    urma_config.cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
     urma_config.aivCount = alloc.urma_aiv_count;
     urma_config.jettiesPerCore = alloc.workspace_config.urma_jetties_per_aiv;
     urma_config.sqDepth = alloc.workspace_config.urma_sq_depth;

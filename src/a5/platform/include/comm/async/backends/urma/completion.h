@@ -26,7 +26,7 @@ inline constexpr uint32_t kInfoScq = 24;
 inline constexpr uint32_t kInfoLayout = 56;
 inline constexpr uint32_t kInfoJettyCount = 60;
 inline constexpr uint32_t kInfoJettiesPerCore = 64;
-inline constexpr uint32_t kCqBytes = 48;
+inline constexpr uint32_t kCqBytes = 64;
 inline constexpr uint32_t kCqBuf = 0;
 inline constexpr uint32_t kCqTail = 16;
 inline constexpr uint32_t kCqDb = 24;
@@ -93,7 +93,7 @@ struct Backend {
         return urma::poll(token, io);
     }
 
-    // Only the AICPU consumer publishes tails; accepted AIV posts never enter ISA's CQ drain.
+    // The external consumer publishes tails. ISA only observes them.
     template <typename Env>
     static __aicore__ void retire(const CompletionToken &, Env &) {}
 };

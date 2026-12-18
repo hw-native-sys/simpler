@@ -102,12 +102,23 @@ inline __aicore__ bool submit_descriptor_transfer(
             const auto *info = reinterpret_cast<const __gm__ pto::comm::urma::UrmaInfo *>(workspace);
             const uint32_t sender = session.qpIdxBase / session.cfg.urma.qpCount;
             const uint64_t expected = info->gatherRuntimeBase + uint64_t{sender} * info->gatherRuntimeStride;
-            pto::comm::urma::detail::UrmaGatherRuntimeView runtime{};
-            if (!pto::comm::urma::detail::GetUrmaGatherRuntime(session, runtime) ||
+            pto::comm::urma::detail::UrmaQueueRuntimeView runtime{};
+            if (!pto::comm::urma::detail::GetUrmaQueueRuntime(session, runtime) ||
                 reinterpret_cast<uint64_t>(runtime.header) != expected)
                 return false;
             // Both siblings have registered A before either can enter native B.
             if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+
+            auto empty_local = global_data(local, 0);
+            auto empty_remote = global_data(remote, 0);
+            const auto empty =
+                Put ? pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(empty_remote, empty_local, session, peer) :
+                      pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(empty_local, empty_remote, session, peer);
+            if (empty.handle || !simpler::urma::wait_native_event(ctx, session, empty)) return false;
+            if (lane == 1) {
+                session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::Final;
+                session.submitMode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
+            }
         }
 
         pto::comm::AsyncEvent event;
@@ -137,12 +148,13 @@ inline __aicore__ bool submit_descriptor_transfer(
             }
         }
         if (wait_native) {
-            const uint32_t jetty_count = Put ? pto::comm::urma::kUrmaGatherInlineEvent : 1u;
-            const uint32_t end_cqe = Put ? event.urmaTargetCqe : event.urmaTargetCqePerJetty[0];
-            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
-            if (event.postFailed || event.urmaJettyCount != jetty_count || event.urmaJettyBase != session.qpIdxBase ||
-                !event.Wait(session) || end_cqe != ctx.completion_entries[before].expected_value + 1U)
+            if (event.postFailed || event.urmaJettyCount != 1 || event.urmaActiveSlotMask != 1 ||
+                event.urmaJettyBase != session.qpIdxBase ||
+                event.urmaTargetCqePerJetty[0] != ctx.completion_entries[before].expected_value + 1U ||
+                !simpler::urma::wait_native_event(ctx, session, event))
                 return false;
+            session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
+            session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
         }
     }
     uint32_t expected_row = 0;
@@ -160,7 +172,8 @@ inline __aicore__ bool submit_descriptor_transfer(
 
 }  // namespace
 
-extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
+// The loader enters at offset zero. Keep the entry ahead of out-of-line URMA helpers in the linked image.
+extern "C" __aicore__ __attribute__((always_inline, section(".text.hot"))) void kernel_entry(__gm__ int64_t *args) {
     auto *window_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
     auto *remote_window_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
     auto *out_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);

@@ -40,7 +40,6 @@ namespace pto::comm {
 enum class AsyncSubmitMode : uint8_t { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
 namespace urma {
 enum class UrmaCqePolicy : uint8_t { NoCqe, OneCqe, Final };
-enum class UrmaBatchKind : uint8_t { None, Continuous, Gather };
 }  // namespace urma
 struct GatherSegment {
     const uint8_t *addr;
@@ -57,7 +56,8 @@ struct AsyncSession {
     struct Rt {
         struct {
             uint32_t nextWqeSeq{};
-            uint32_t batchWqeCount{};
+            uint8_t pendingStateMask{};
+            uint32_t sessionEpoch{1};
         } urma;
     };
     mutable Rt rt;
@@ -78,18 +78,19 @@ inline thread_local uint32_t total_wait_calls = 0;
 struct TestEvent {
     uint64_t handle{(uint64_t{1} << 32) | 4};
     pto::comm::DmaEngine engine{pto::comm::DmaEngine::URMA};
-    uint32_t urmaTargetCqe{};
+    uint8_t urmaActiveSlotMask{3};
     std::array<uint32_t, 8> urmaTargetBbPerJetty{4, 9};
     std::array<uint32_t, 8> urmaTargetCqePerJetty{3, 7};
     uint16_t urmaJettyBase{2};
     uint16_t urmaJettyCount{2};
     bool postFailed{};
+    bool wait_result{};
     mutable uint32_t wait_calls{};
 
     bool Wait(const AsyncSession &) const {
         ++wait_calls;
         ++total_wait_calls;
-        return false;
+        return wait_result;
     }
 };
 
@@ -148,10 +149,6 @@ template <DmaEngine Engine, typename Dst, typename Src>
 AsyncEvent TPUT_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t peer);
 namespace urma {
 inline uint64_t UrmaPeerMrBaseAddr(uint8_t *, uint32_t) { return 0; }
-namespace detail {
-inline bool
-ValidateUrmaSubmissionTransition(const AsyncSession &session, UrmaBatchKind kind, UrmaCqePolicy cqe, uint32_t peer);
-}  // namespace detail
 }  // namespace urma
 }  // namespace comm
 }  // namespace pto
@@ -212,11 +209,34 @@ using urma_test::native_subblock_id;
 using urma_test::PostScript;
 using urma_test::session_build_result;
 
+namespace simpler::urma {
+inline uint32_t get_block_idx() {
+    if (session_build_result.derive_from_workspace) return native_block_idx;
+    return session_build_result.jetty_count ? session_build_result.jetty_base / session_build_result.jetty_count : 0;
+}
+inline uint32_t get_subblockdim() { return session_build_result.derive_from_workspace ? native_subblock_dim : 1; }
+inline uint32_t get_subblockid() { return session_build_result.derive_from_workspace ? native_subblock_id : 0; }
+}  // namespace simpler::urma
+
 namespace pto::comm {
 namespace urma::detail {
-inline bool
-ValidateUrmaSubmissionTransition(const AsyncSession &, UrmaBatchKind kind, UrmaCqePolicy cqe, uint32_t peer) {
-    EXPECT_EQ(kind, UrmaBatchKind::Continuous);
+inline uint64_t UrmaReadSystemCycle() { return 0; }
+inline bool UrmaPollTimedOut(uint64_t, uint32_t polls) { return polls >= 2; }
+
+inline const UrmaAivRuntimeHeader *GetUrmaOwnerHeader(const AsyncSession &, const UrmaInfo *) {
+    static const UrmaAivRuntimeHeader owner{0, 0, 1, {}};
+    return &owner;
+}
+
+inline bool GetUrmaQueueStages(const AsyncSession &session, UrmaInfo *&info, UrmaQueueStage *&stages) {
+    info = reinterpret_cast<UrmaInfo *>(session.contextGm);
+    stages = nullptr;
+    return info != nullptr;
+}
+
+inline bool ValidateUrmaQueueTransition(
+    const AsyncSession &, const UrmaInfo *, const UrmaQueueStage *, UrmaCqePolicy cqe, uint32_t peer
+) {
     EXPECT_EQ(cqe, UrmaCqePolicy::OneCqe);
     active_script->last_validated_peer = peer;
     return !active_script->has_pending_stage;
@@ -285,27 +305,24 @@ AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session
         const uint64_t bytes = static_cast<uint64_t>(src.shape.values[4]) * sizeof(typename Src::RawDType);
         EXPECT_GT(bytes, 0u);
         EXPECT_LE(bytes, urma::kUrmaMaxWqeTransferBytes);
-        // The post advances one queue and snapshots all queues in the group.
-        for (uint32_t j = 0; j < event.urmaJettyCount; ++j) {
-            uint32_t row = 0;
-            EXPECT_TRUE(simpler::urma::queue_row_for(session.contextGm, peer, session.qpIdxBase + j, row));
-            auto &queue = queues[row];
-            auto *head = reinterpret_cast<uint32_t *>(queue.headAddr);
-            if (j == active_slot) {
-                ++*head;
-                ++queue.submittedWqeCount;
-                *reinterpret_cast<uint32_t *>(queue.dbAddr) = *head;
-            }
-            event.urmaTargetBbPerJetty[j] = *head;
-            event.urmaTargetCqePerJetty[j] = queue.submittedWqeCount;
-        }
+        event.urmaActiveSlotMask = 1U << active_slot;
+        uint32_t row = 0;
+        EXPECT_TRUE(simpler::urma::queue_row_for(session.contextGm, peer, session.qpIdxBase + active_slot, row));
+        auto &queue = queues[row];
+        auto *head = reinterpret_cast<uint32_t *>(queue.headAddr);
+        ++*head;
+        ++queue.submittedWqeCount;
+        *reinterpret_cast<uint32_t *>(queue.dbAddr) = *head;
+        event.urmaTargetBbPerJetty[active_slot] = *head;
+        event.urmaTargetCqePerJetty[active_slot] = queue.submittedWqeCount;
         ++session.rt.urma.nextWqeSeq;
         event.handle = (static_cast<uint64_t>(peer) << 32) | event.urmaTargetBbPerJetty[active_slot];
         return event;
     }
     const auto index = script.submissions.size() - 1;
     EXPECT_LT(index, script.events.size());
-    const auto &outcome = script.events.at(index);
+    auto outcome = script.events.at(index);
+    outcome.urmaActiveSlotMask = outcome.urmaJettyCount ? 1U << active_slot : 0;
     if (!outcome.postFailed) ++session.rt.urma.nextWqeSeq;
     return outcome;
 }

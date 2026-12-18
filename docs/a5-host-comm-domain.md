@@ -235,14 +235,29 @@ Each call submits one immediate operation. Both local and peer payload ranges
 must belong to their respective registered memory regions. Keep payloads live
 through completion and declare the corresponding task dependencies before
 consuming the result. The AIV reserves one completion entry before submission.
-A native descriptor operation issued on the same session after a combined call
-uses the same AIV's staging slice. Check the return value of any native
-`event.Wait(session)`. A native wait consumes CQ entries, so its queue must
-have a single consumer during that wait. After FIN, TMR's AICPU uses the original domain workspace
-to check the registered queue progress and propagate observable CQ errors. In
-HBG the Core observing a deferred target acquires the corresponding queue
-row before reading CQ entries and updating its tails.
-Multi-segment descriptors and deferred batches require separate support.
+
+A Simpler URMA domain sets each CQ to `ExternalPoller`. ISA
+`event.Wait(session)` observes the published SQ and CQ tails. It cannot
+advance them on its own. To wait on a published native URMA event on the
+issuing AIV before returning, use
+`simpler::urma::wait_native_event(async, session, event)` and check its
+boolean result. Use the same live session for the post and the wait. Building
+another session on that AIV changes the session epoch.
+
+The helper accepts published `OneCqe` and `Final` events, including a
+`Final` that closes an earlier `NoCqe` prefix. A successful zero-byte
+operation with no completion targets returns true without retiring earlier
+requests. A failed post, an unpublished target or a nonempty `NoCqe` event
+returns false. Simpler deferred submissions still require immediate `OneCqe`.
+
+The helper checks CQ entries through the native event on every active jetty,
+including any earlier deferred requests on that row. It publishes the verified
+prefix before calling ISA `Wait`. In TMR the caller must have exclusive use of
+each row until FIN. Drain any earlier tasks using those rows before starting
+the kernel. After FIN the AICPU can observe the deferred targets through the
+published tails. In HBG the helper acquires the same row owner as the Core
+that checks deferred targets. A timeout or CQ error returns `false`.
+Simpler request descriptors support one segment per immediate submission.
 
 The selected MTE mappings or URMA workspace belong to this communication domain. They do not replace the
 workspaces of Device-source domains, and they do not use a separate global

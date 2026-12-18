@@ -68,7 +68,8 @@ if __name__ != "__main__":
 class TestHbgUrmaRingWrap(queues._UrmaMultiJetty):
     CASES = [
         queues._case(
-            "same_row_wrap",
+            name,
+            jetties=jetties,
             elems=queues.TILE_ELEMS,
             put=1,
             waves=513,
@@ -77,12 +78,16 @@ class TestHbgUrmaRingWrap(queues._UrmaMultiJetty):
             fixed_senders=True,
             wrap=True,
         )
+        for name, jetties in (("same_row_wrap", 2), ("single_jetty_wrap", 1))
     ]
 
 
 @scene_test(level=3, runtime="host_build_graph")
 class TestHbgUrmaSegments(transfers._UrmaRegression):
-    CASES = transfers.TestUrmaGatherPut.CASES
+    CASES = [
+        *transfers.TestUrmaGatherPut.CASES,
+        *transfers.TestUrmaNativeWait.CASES,
+    ]
 
 
 if __name__ == "__main__":

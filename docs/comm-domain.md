@@ -720,9 +720,10 @@ The AICore consumes CQEs on the normal path. After every core acknowledges
 retirement, the last AICPU participant checks the Run's bound URMA queues
 before the AICPU stream ends. It can finish a verified partial publication
 and clear an abandoned row owner. For a late CQE it checks the CQE owner,
-status and SQ basic-block index before advancing the CQ tail, ringing the
-software CQ doorbell and advancing the SQ tail. The existing scheduler
-timeout bounds this work. A Run with no URMA bindings skips the queue check.
+status and SQ basic-block index. It then rings the software CQ doorbell,
+advances the SQ tail and publishes the CQ tail last before releasing the row.
+The producer reads the CQ tail first so the SQ tail covers that CQ prefix.
+The existing scheduler timeout bounds this work. A Run with no URMA bindings skips the queue check.
 
 When all participating chips defer collective release, Worker raises
 `simpler.task_interface.CommTeardownDeferred` (subclass of `RuntimeError`) and allows a later

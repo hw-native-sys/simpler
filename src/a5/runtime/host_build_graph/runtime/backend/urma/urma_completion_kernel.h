@@ -129,6 +129,17 @@ public:
         return !comm::async::submit_request(writer, request, bound ? *bound : session).failed();
     }
 
+    inline __aicore__ bool wait(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+        if (!bind_domain(session.contextGm, nullptr)) return false;
+        // Empty native events have no peer encoded in their handle.
+        if (event.handle && !valid_peer(static_cast<uint32_t>(event.handle >> pto::comm::urma::kUrmaHandleRankShift)))
+            return invalid();
+        const uint64_t sender = session.qpIdxBase / domain_->jetties_per_core;
+        return wait_native_rows(session, event, [&](const CompletionToken &token) __aicore__ {
+            return percounter::poll_urma(token, *domain_, sender + 1);
+        });
+    }
+
 private:
     inline __aicore__ bool invalid() {
         pto2::detail::defer_error(ctx_, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -136,6 +147,16 @@ private:
     }
 
     inline __aicore__ bool select_domain(__gm__ uint8_t *workspace, uint32_t peer, const __gm__ CommWorkspace *desc) {
+        if (!bind_domain(workspace, desc)) return false;
+        if (!valid_peer(peer)) return invalid();
+        return true;
+    }
+
+    inline __aicore__ bool valid_peer(uint32_t peer) const {
+        return peer < domain_->rank_count && peer != domain_->local_rank;
+    }
+
+    inline __aicore__ bool bind_domain(__gm__ uint8_t *workspace, const __gm__ CommWorkspace *desc) {
         using simpler::percounter::PercounterControl;
         group_ = pto2::detail::live_group(ctx_);
         if (!can_access_submission_workspace(workspace) || !group_ ||
@@ -146,7 +167,6 @@ private:
         const uint64_t address = reinterpret_cast<uint64_t>(workspace);
         domain_ = simpler::percounter::find_urma_binding(*control, address);
         if (!domain_ || (desc && (desc->addr != address || desc->size != domain_->workspace_bytes)) ||
-            peer >= domain_->rank_count || peer == domain_->local_rank ||
             !simpler::percounter::urma_workspace_valid(*domain_))
             return invalid();
         return true;
@@ -156,6 +176,11 @@ private:
     __gm__ pto2::resident::AsyncGroupData *group_{};
     const __gm__ UrmaRunBinding *domain_{};
 };
+
+inline __aicore__ bool
+wait_native_event(AsyncCtx &ctx, const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+    return PercounterRequestAdapter(ctx).wait(session, event);
+}
 
 }  // namespace simpler::urma
 #endif

@@ -71,9 +71,6 @@ jobs:
               ;;
           esac
 
-      - name: Prepare A2/A3 RDMA build dependencies
-        uses: ./.github/actions/setup-a2a3-rdma
-
       - name: Set up environment
         uses: ./.github/actions/setup-venv
         with:
