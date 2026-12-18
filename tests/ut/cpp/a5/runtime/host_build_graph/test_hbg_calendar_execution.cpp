@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -2297,4 +2298,211 @@ TEST(PercounterScalarStorage, RejectsPartialExtendedRowsAndOverflowingAbsoluteTi
     const uint64_t duration = UINT64_C(1) << 32;
     cursor = 0;
     EXPECT_FALSE(percounter_decode_scalar_storage(&duration, 1, cursor, UINT64_MAX, record));
+}
+
+TEST(CalendarExecution, CalendarCopyPayloadHandlesZeroSubwordAlignedAndTailLengths) {
+    for (const uint32_t length : {0U, 1U, 3U, 4U, 63U, 64U, 65U, 131U, 256U}) {
+        for (const uint32_t src_off : {0U, 1U, 2U, 3U}) {
+            for (const uint32_t dst_off : {0U, 1U, 2U, 3U}) {
+                std::vector<uint8_t> src(src_off + length + 16U, 0xA5U);
+                std::vector<uint8_t> dst(dst_off + length + 16U, 0x5AU);
+                for (uint32_t i = 0; i < length; ++i)
+                    src[src_off + i] = static_cast<uint8_t>((i * 37U + src_off * 11U + 13U) & 0xFFU);
+                calendar_copy_payload(dst.data() + dst_off, src.data() + src_off, length);
+                for (uint32_t i = 0; i < dst_off; ++i)
+                    EXPECT_EQ(dst[i], 0x5AU) << "prefix sentinel overwritten at length=" << length;
+                for (uint32_t i = 0; i < length; ++i)
+                    EXPECT_EQ(dst[dst_off + i], src[src_off + i])
+                        << "length=" << length << " src_off=" << src_off << " dst_off=" << dst_off << " index=" << i;
+                for (uint32_t i = dst_off + length; i < dst.size(); ++i)
+                    EXPECT_EQ(dst[i], 0x5AU) << "suffix sentinel overwritten at length=" << length << " index=" << i;
+            }
+        }
+    }
+}
+
+TEST(CalendarExecution, SingleCarrierHandoffBroadcastsProceedAndStopWithoutNonCarrierHostReads) {
+    PercounterControl control{};
+    alignas(32) uint32_t lifecycle = 0;
+    constexpr int kLanes = 8;
+    std::array<LaneConfig, kLanes> cfgs{};
+    for (auto &cfg : cfgs) {
+        cfg.control = &control;
+        cfg.lifecycle_notify = &lifecycle;
+    }
+
+    const std::array<CalendarIterationAction, 3> script{
+        CalendarIterationAction::Proceed,
+        CalendarIterationAction::Proceed,
+        CalendarIterationAction::Stop,
+    };
+    std::atomic<int> host_reads{0};
+    alignas(64) std::array<uint8_t, 64> host_payload{};
+    alignas(64) std::array<uint8_t, 64> device_payload{};
+    for (size_t i = 0; i < host_payload.size(); ++i)
+        host_payload[i] = static_cast<uint8_t>(i + 1U);
+
+    // Run two consecutive generations with a per-step rendezvous barrier (mirroring
+    // step_gate in the calendar loop) to confirm stale stamps from generation 1
+    // cannot satisfy generation 2 epoch 1.
+    for (uint32_t gen = 1; gen <= 2; ++gen) {
+        std::mutex step_mutex;
+        std::condition_variable step_cv;
+        int arrived = 0;
+        uint32_t phase_round = 0;
+        const auto step_barrier = [&]() {
+            std::unique_lock<std::mutex> lock(step_mutex);
+            const uint32_t my_round = phase_round;
+            if (++arrived == kLanes) {
+                arrived = 0;
+                ++phase_round;
+                step_cv.notify_all();
+            } else {
+                step_cv.wait(lock, [&]() {
+                    return phase_round != my_round;
+                });
+            }
+        };
+
+        std::array<std::vector<CalendarIterationAction>, kLanes> observed;
+        std::vector<std::thread> threads;
+        threads.reserve(kLanes);
+        for (int lane = 0; lane < kLanes; ++lane) {
+            threads.emplace_back([&, lane]() {
+                const bool is_carrier = (lane == kLanes - 1);
+                for (uint32_t epoch = 1; epoch <= script.size(); ++epoch) {
+                    const uint64_t tx = calendar_iteration_transition(gen, epoch);
+                    CalendarIterationAction action = CalendarIterationAction::Abort;
+                    const bool ok = percounter_single_carrier_handoff(
+                        cfgs[lane], is_carrier, tx,
+                        [&]() {
+                            host_reads.fetch_add(1, std::memory_order_relaxed);
+                            calendar_copy_payload(device_payload.data(), host_payload.data(), host_payload.size());
+                            return script[epoch - 1];
+                        },
+                        action
+                    );
+                    EXPECT_TRUE(ok);
+                    observed[lane].push_back(action);
+                    step_barrier();
+                    if (!ok || action == CalendarIterationAction::Stop) break;
+                }
+            });
+        }
+        for (auto &t : threads)
+            t.join();
+        for (int lane = 0; lane < kLanes; ++lane) {
+            ASSERT_EQ(observed[lane].size(), script.size());
+            for (size_t i = 0; i < script.size(); ++i)
+                EXPECT_EQ(observed[lane][i], script[i]);
+        }
+    }
+    EXPECT_EQ(host_reads.load(std::memory_order_relaxed), static_cast<int>(2 * script.size()));
+    EXPECT_EQ(device_payload, host_payload);
+}
+
+TEST(CalendarExecution, SingleCarrierHandoffPropagatesAbortAndHonorsLifecycleExit) {
+    PercounterControl control{};
+    alignas(32) uint32_t lifecycle = 0;
+    constexpr int kLanes = 4;
+    std::array<LaneConfig, kLanes> cfgs{};
+    for (auto &cfg : cfgs) {
+        cfg.control = &control;
+        cfg.lifecycle_notify = &lifecycle;
+    }
+
+    const uint64_t tx = calendar_iteration_transition(7U, 1U);
+    std::array<CalendarIterationAction, kLanes> observed{};
+    std::vector<std::thread> threads;
+    threads.reserve(kLanes);
+    for (int lane = 0; lane < kLanes; ++lane) {
+        threads.emplace_back([&, lane]() {
+            const bool is_carrier = (lane == kLanes - 1);
+            ASSERT_TRUE(percounter_single_carrier_handoff(
+                cfgs[lane], is_carrier, tx,
+                []() {
+                    return CalendarIterationAction::Abort;
+                },
+                observed[lane]
+            ));
+        });
+    }
+    for (auto &t : threads)
+        t.join();
+    for (int lane = 0; lane < kLanes; ++lane)
+        EXPECT_EQ(observed[lane], CalendarIterationAction::Abort);
+
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    CalendarIterationAction cancelled = CalendarIterationAction::Proceed;
+    EXPECT_FALSE(percounter_receive_host_action(cfgs[0], calendar_iteration_transition(7U, 2U), cancelled));
+}
+
+TEST(CalendarExecution, SingleCarrierHandoffRejectsZeroTransitionNullControlAndInvalidAction) {
+    PercounterControl control{};
+    alignas(32) uint32_t lifecycle = 0;
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.lifecycle_notify = &lifecycle;
+
+    // transition == 0 must fail closed even though control->calendar_iteration_local_stamp is 0.
+    int carrier_calls = 0;
+    CalendarIterationAction out = CalendarIterationAction::Proceed;
+    EXPECT_FALSE(percounter_single_carrier_handoff(
+        cfg, true, calendar_iteration_transition(0U, 0U),
+        [&]() {
+            ++carrier_calls;
+            return CalendarIterationAction::Proceed;
+        },
+        out
+    ));
+    EXPECT_EQ(carrier_calls, 0);
+    EXPECT_FALSE(percounter_single_carrier_handoff(
+        cfg, false, calendar_iteration_transition(0U, 0U),
+        []() {
+            return CalendarIterationAction::Proceed;
+        },
+        out
+    ));
+    EXPECT_FALSE(percounter_receive_host_action(cfg, 0U, out));
+
+    // Null control must fail closed without invoking carrier_step.
+    LaneConfig null_cfg{};
+    EXPECT_FALSE(percounter_single_carrier_handoff(
+        null_cfg, true, calendar_iteration_transition(1U, 1U),
+        [&]() {
+            ++carrier_calls;
+            return CalendarIterationAction::Proceed;
+        },
+        out
+    ));
+    EXPECT_EQ(carrier_calls, 0);
+    EXPECT_FALSE(percounter_receive_host_action(null_cfg, calendar_iteration_transition(1U, 1U), out));
+
+    // Invalid action published by carrier must release non-carriers and fail closed on both sides.
+    constexpr int kLanes = 4;
+    std::array<LaneConfig, kLanes> cfgs{};
+    for (auto &lane_cfg : cfgs) {
+        lane_cfg.control = &control;
+        lane_cfg.lifecycle_notify = &lifecycle;
+    }
+    const uint64_t bad_tx = calendar_iteration_transition(9U, 1U);
+    std::array<bool, kLanes> ok_flags{};
+    std::vector<std::thread> threads;
+    threads.reserve(kLanes);
+    for (int lane = 0; lane < kLanes; ++lane) {
+        threads.emplace_back([&, lane]() {
+            CalendarIterationAction observed = CalendarIterationAction::Proceed;
+            ok_flags[lane] = percounter_single_carrier_handoff(
+                cfgs[lane], lane == kLanes - 1, bad_tx,
+                []() {
+                    return static_cast<CalendarIterationAction>(99U);
+                },
+                observed
+            );
+        });
+    }
+    for (auto &t : threads)
+        t.join();
+    for (int lane = 0; lane < kLanes; ++lane)
+        EXPECT_FALSE(ok_flags[lane]);
 }

@@ -2364,6 +2364,139 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     return true;
 }
 
+enum class CalendarIterationAction : uint64_t {
+    Proceed = 1,
+    Stop = 2,
+    Abort = 3,
+};
+
+inline __aicore__ constexpr bool calendar_iteration_action_valid(uint64_t raw) {
+    return raw >= static_cast<uint64_t>(CalendarIterationAction::Proceed) &&
+           raw <= static_cast<uint64_t>(CalendarIterationAction::Abort);
+}
+
+inline __aicore__ constexpr uint64_t calendar_iteration_transition(uint32_t generation, uint32_t epoch) {
+    return (uint64_t{generation} << 32) | uint64_t{epoch};
+}
+
+// A single carrier lane moves a payload between two disjoint GM/Host-DDR ranges.
+// Batch 64-byte DCache invalidations before reading and flush once after writing
+// to avoid per-line DSB stalls without relying on MTE/UB Host-DDR alignment.
+inline __aicore__ void calendar_copy_payload(__gm__ void *dst, __gm__ void *src, uint32_t bytes) {
+    if (bytes == 0 || dst == nullptr || src == nullptr) return;
+    auto *src_bytes = reinterpret_cast<__gm__ uint8_t *>(src);
+    auto *dst_bytes = reinterpret_cast<__gm__ uint8_t *>(dst);
+    const bool aligned4 = ((reinterpret_cast<uint64_t>(dst) | reinterpret_cast<uint64_t>(src)) & 3U) == 0;
+#if defined(__CCE_AICORE__)
+    for (uint32_t off = 0; off < bytes; off += 64)
+        dcci(src_bytes + off, SINGLE_CACHE_LINE, CACHELINE_OUT);
+    dcci(src_bytes + (bytes - 1), SINGLE_CACHE_LINE, CACHELINE_OUT);
+    percounter_memory_barrier();
+    if (aligned4) {
+        const uint32_t words = bytes / 4;
+        auto *out = reinterpret_cast<__gm__ volatile uint32_t *>(dst);
+        auto *in = reinterpret_cast<__gm__ volatile uint32_t *>(src);
+        for (uint32_t i = 0; i < words; ++i)
+            out[i] = in[i];
+        for (uint32_t off = words * 4; off < bytes; ++off)
+            dst_bytes[off] = src_bytes[off];
+    } else {
+        auto *out = reinterpret_cast<__gm__ volatile uint8_t *>(dst);
+        auto *in = reinterpret_cast<__gm__ volatile uint8_t *>(src);
+        for (uint32_t off = 0; off < bytes; ++off)
+            out[off] = in[off];
+    }
+    OUT_OF_ORDER_STORE_BARRIER();
+    for (uint32_t off = 0; off < bytes; off += 64)
+        dcci(dst_bytes + off, SINGLE_CACHE_LINE, CACHELINE_OUT);
+    dcci(dst_bytes + (bytes - 1), SINGLE_CACHE_LINE, CACHELINE_OUT);
+    percounter_memory_barrier();
+#else
+    if (aligned4) {
+        const uint32_t words = bytes / 4;
+        auto *out = reinterpret_cast<__gm__ volatile uint32_t *>(dst);
+        auto *in = reinterpret_cast<__gm__ volatile uint32_t *>(src);
+        for (uint32_t i = 0; i < words; ++i) {
+            if (i == 0 || ((reinterpret_cast<uint64_t>(&in[i]) & 127U) == 0)) percounter_observe_cache_line(&in[i]);
+            out[i] = in[i];
+            if (i + 1 == words || ((reinterpret_cast<uint64_t>(&out[i + 1]) & 127U) == 0))
+                percounter_observe_cache_line(&out[i]);
+        }
+        for (uint32_t off = words * 4; off < bytes; ++off) {
+            percounter_observe_cache_line(src_bytes + off);
+            dst_bytes[off] = src_bytes[off];
+            percounter_observe_cache_line(dst_bytes + off);
+        }
+    } else {
+        auto *out = reinterpret_cast<__gm__ volatile uint8_t *>(dst);
+        auto *in = reinterpret_cast<__gm__ volatile uint8_t *>(src);
+        for (uint32_t off = 0; off < bytes; ++off) {
+            if (off == 0 || ((reinterpret_cast<uint64_t>(&in[off]) & 127U) == 0))
+                percounter_observe_cache_line(&in[off]);
+            out[off] = in[off];
+            if (off + 1 == bytes || ((reinterpret_cast<uint64_t>(&out[off + 1]) & 127U) == 0))
+                percounter_observe_cache_line(&out[off]);
+        }
+    }
+#endif
+}
+
+// Single-carrier Device-HBM + hardware Mix barrier handoff: only the sole carrier
+// polls Host DDR while all other lanes park in the hardware Mix barrier and confirm
+// the broadcast stamp in local Device HBM.
+// Preconditions:
+// - `transition` must be non-zero and strictly distinct across consecutive steps,
+//   and all lanes must pass the same `cfg.control` and `transition` so they enter
+//   or skip the hardware Mix barrier symmetrically.
+// - Callers must synchronize all lanes between consecutive transitions (e.g. via
+//   an intervening calendar step barrier) before the carrier publishes a new step.
+inline __aicore__ void
+percounter_publish_host_action(const LaneConfig &cfg, uint64_t transition, CalendarIterationAction action) {
+    if (cfg.control == nullptr || transition == 0) return;
+    percounter_gm_store(cfg.control->calendar_iteration_local_action, static_cast<uint64_t>(action));
+    OUT_OF_ORDER_STORE_BARRIER();
+    percounter_memory_barrier();
+    percounter_gm_store(cfg.control->calendar_iteration_local_stamp, transition);
+    OUT_OF_ORDER_STORE_BARRIER();
+    percounter_memory_barrier();
+#if defined(__CCE_AICORE__)
+    percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+    percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+#endif
+}
+
+inline __aicore__ bool
+percounter_receive_host_action(const LaneConfig &cfg, uint64_t transition, CalendarIterationAction &action) {
+    if (cfg.control == nullptr || transition == 0) return false;
+#if defined(__CCE_AICORE__)
+    percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+    percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+    percounter_memory_barrier();
+#endif
+    const bool ok = percounter_calendar_wait(cfg, [&]() __aicore__ {
+        return percounter_gm_read(cfg.control->calendar_iteration_local_stamp) == transition;
+    });
+    if (!ok) return false;
+    percounter_memory_barrier();
+    const uint64_t raw = percounter_gm_read(cfg.control->calendar_iteration_local_action);
+    if (!calendar_iteration_action_valid(raw)) return false;
+    action = static_cast<CalendarIterationAction>(raw);
+    return true;
+}
+
+template <typename CarrierFn>
+inline __aicore__ bool percounter_single_carrier_handoff(
+    const LaneConfig &cfg, bool carrier, uint64_t transition, CarrierFn &&carrier_step, CalendarIterationAction &action
+) {
+    if (cfg.control == nullptr || transition == 0) return false;
+    if (carrier) {
+        action = carrier_step();
+        percounter_publish_host_action(cfg, transition, action);
+        return calendar_iteration_action_valid(static_cast<uint64_t>(action));
+    }
+    return percounter_receive_host_action(cfg, transition, action);
+}
+
 inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
     if (cfg.aiv_per_cluster != 2 || offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
         offset > image_bytes || image_bytes - offset < sizeof(CalendarRangeHeader)) {
