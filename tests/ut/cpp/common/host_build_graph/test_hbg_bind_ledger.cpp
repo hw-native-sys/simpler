@@ -35,11 +35,13 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <pthread.h>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <stdexcept>
 #include <unordered_map>
@@ -5462,6 +5464,249 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpExcludesControlRows) {
         }
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+}
+
+namespace {
+
+template <typename Orchestrator>
+void submit_sync_mix_training_dag(Orchestrator &orch, bool reject_case) {
+    MixedKernels cube{};
+    cube.aic_kernel_id = 0;
+    MixedKernels vec{};
+    vec.aiv0_kernel_id = 0;
+    MixedKernels mix{};
+    mix.aic_kernel_id = 0;
+    mix.aiv0_kernel_id = 0;
+    mix.aiv1_kernel_id = 0;
+
+    if (!reject_case) {
+        CoreTaskArgs t0;
+        t0.launch_spec.set_block_num(1);
+        ASSERT_TRUE(orch.submit_task(cube, t0).task_id().is_valid());
+
+        CoreTaskArgs t1;
+        t1.launch_spec.set_block_num(2);
+        t1.launch_spec.set_require_sync_start(true);
+        const TaskId mix_id = orch.submit_task(mix, t1).task_id();
+        ASSERT_TRUE(mix_id.is_valid());
+
+        CoreTaskArgs t2;
+        t2.launch_spec.set_block_num(1);
+        t2.set_dependencies(&mix_id, 1);
+        ASSERT_TRUE(orch.submit_task(cube, t2).task_id().is_valid());
+        return;
+    }
+
+    CoreTaskArgs t0;
+    t0.launch_spec.set_block_num(2);
+    const TaskId t0_id = orch.submit_task(cube, t0).task_id();
+    ASSERT_TRUE(t0_id.is_valid());
+
+    CoreTaskArgs t1;
+    t1.launch_spec.set_block_num(2);
+    t1.launch_spec.set_require_sync_start(true);
+    t1.set_dependencies(&t0_id, 1);
+    ASSERT_TRUE(orch.submit_task(mix, t1).task_id().is_valid());
+
+    CoreTaskArgs t2;
+    t2.launch_spec.set_block_num(2);
+    const TaskId t2_id = orch.submit_task(cube, t2).task_id();
+    ASSERT_TRUE(t2_id.is_valid());
+
+    CoreTaskArgs t3;
+    t3.launch_spec.set_block_num(4);
+    t3.set_dependencies(&t2_id, 1);
+    ASSERT_TRUE(orch.submit_task(vec, t3).task_id().is_valid());
+}
+
+void sync_mix_training_orch_entry(const ChipTaskArgs &args) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    const bool in_graph = args.scalar(0) != 0;
+    const bool reject_case = args.scalar(1) != 0;
+    const uint64_t graph_bucket = args.scalar(2);
+    if (!in_graph) {
+        submit_sync_mix_training_dag(orch, reject_case);
+        return;
+    }
+    GraphTaskArgs boundary;
+    boundary.add_scalar(graph_bucket);
+    const simpler::hbg::GraphCalendarHint hint{
+        static_cast<uint64_t>(reject_case ? 102 : 101), graph_bucket, static_cast<uint64_t>(reject_case ? 2 : 1)
+    };
+    const uint64_t record_key = 0x5100ULL + (reject_case ? 2U : 1U);
+    auto graph = orch.graph_begin(record_key, boundary, hint);
+    ASSERT_TRUE(graph.task_id.is_valid());
+    if (graph.recording) {
+        ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+        submit_sync_mix_training_dag(orch, reject_case);
+        ASSERT_TRUE(orch.graph_end());
+    }
+    orch.graph_commit();
+}
+
+struct ScopedStderrCapture {
+    bool active{true};
+
+    ScopedStderrCapture() { testing::internal::CaptureStderr(); }
+    ScopedStderrCapture(const ScopedStderrCapture &) = delete;
+    ScopedStderrCapture &operator=(const ScopedStderrCapture &) = delete;
+
+    std::string stop() {
+        if (!active) return {};
+        active = false;
+        return testing::internal::GetCapturedStderr();
+    }
+
+    ~ScopedStderrCapture() {
+        if (active) (void)testing::internal::GetCapturedStderr();
+    }
+};
+
+bool has_log_line_containing_all(const std::string &log_text, std::initializer_list<std::string_view> tokens) {
+    size_t start = 0;
+    while (start <= log_text.size()) {
+        const size_t nl = log_text.find('\n', start);
+        const size_t len = nl == std::string::npos ? log_text.size() - start : nl - start;
+        const std::string_view line(log_text.data() + start, len);
+        if (std::all_of(tokens.begin(), tokens.end(), [&](std::string_view token) {
+                return line.find(token) != std::string_view::npos;
+            })) {
+            return true;
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndRejectFallback) {
+    using namespace simpler::percounter;
+    auto &log = HostLogger::get_instance();
+    const auto prev_level = static_cast<simpler::log::LogLevel>(log.level());
+    RAIIScopeGuard restore_level([&] {
+        log.set_level(prev_level);
+    });
+    log.set_level(simpler::log::LogLevel::INFO);
+
+    for (const bool in_graph : {false, true}) {
+        for (const bool reject_case : {false, true}) {
+            SCOPED_TRACE(in_graph ? "graph_bucket" : "outer");
+            SCOPED_TRACE(reject_case ? "reject_fallback_cold" : "accept_submission");
+            CalendarProbe probe;
+            auto ops = calendar_ops();
+            Runtime runtime;
+            init_runtime(runtime, 2);
+            auto cleanup = cleanup_runtime(runtime);
+            install_callable_tables(runtime, 2);
+            eps_ = {sync_mix_training_orch_entry, capture_orch_bind};
+
+            const uint64_t outer_hash = reject_case ? 0x2002ULL : 0x2001ULL;
+            const uint64_t graph_bucket = reject_case ? 0x3002ULL : 0x3001ULL;
+            const GraphBucketKey graph_key{static_cast<uint64_t>(reject_case ? 2 : 1), graph_bucket};
+            const auto pgo_mode = in_graph ? CalendarPgoMode::GraphOnly : CalendarPgoMode::Default;
+            const std::optional<uint64_t> hash_opt{outer_hash};
+            const std::vector<uint64_t> durations = reject_case ? std::vector<uint64_t>{10000, 1000, 20000, 15000} :
+                                                                  std::vector<uint64_t>{40000, 1000, 20000};
+
+            auto run_round = [&](bool train, std::string &captured_log) {
+                ASSERT_TRUE(log.flush());
+                ScopedStderrCapture stderr_capture;
+                api_ = HostApi(
+                    &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+                    CalendarFeedbackMode::Synchronous, pgo_mode, hash_opt
+                );
+                ChipStorageTaskArgs args;
+                args.add_scalar(static_cast<uint64_t>(in_graph ? 1 : 0));
+                args.add_scalar(static_cast<uint64_t>(reject_case ? 1 : 0));
+                args.add_scalar(graph_bucket);
+                ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+                const auto *control = calendar_control(runtime);
+                ASSERT_NE(control, nullptr);
+                auto feedback = runtime.pending_publication().on_execution_complete;
+                ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+                if (train) {
+                    ASSERT_TRUE(feedback);
+                    auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+                    ASSERT_NE(cache, nullptr);
+                    std::shared_ptr<const CalendarPlan> baseline;
+                    if (in_graph) {
+                        ASSERT_EQ(cache->graph_training.count(graph_key), 1U);
+                        baseline = cache->graph_training.at(graph_key).plan.lock();
+                    } else {
+                        ASSERT_EQ(cache->outer_training.count(outer_hash), 1U);
+                        baseline = cache->outer_training.at(outer_hash).ordinary_seeds.at(0).lock();
+                    }
+                    ASSERT_NE(baseline, nullptr);
+                    const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
+                    auto *dev_control = reinterpret_cast<PercounterControl *>(base);
+                    auto *dev_image = reinterpret_cast<uint8_t *>(base + control->calendar_offset);
+                    CalendarRangeHeader header{};
+                    std::memcpy(&header, dev_image, sizeof(header));
+                    ASSERT_NE(header.sample_index_offset, 0U);
+                    const auto *ranges = reinterpret_cast<const CalendarRange *>(dev_image + header.range_offset);
+                    const auto *indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+                    for (uint32_t w = 0; w < header.range_count; ++w) {
+                        if (indexes[w] == 0) continue;
+                        auto *timings = reinterpret_cast<CalendarTiming *>(dev_image + indexes[w]);
+                        uint64_t cursor = 1000;
+                        for (uint32_t r = 0; r < ranges[w].row_count; ++r) {
+                            const uint32_t packed = baseline->indices[w] + r;
+                            const auto task_id =
+                                static_cast<size_t>(percounter_order_task_id(baseline->rows[packed].entry));
+                            ASSERT_LT(task_id, durations.size());
+                            timings[r] = {};
+                            timings[r].start = cursor;
+                            timings[r].end = cursor + durations[task_id];
+                            cursor = timings[r].end + 50;
+                        }
+                    }
+                    dev_control->calendar_sample_complete = 1;
+                    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+                    feedback(api_);
+                } else {
+                    EXPECT_FALSE(feedback);
+                    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+                }
+                ASSERT_TRUE(log.flush());
+                captured_log = stderr_capture.stop();
+            };
+
+            std::string train_log;
+            ASSERT_NO_FATAL_FAILURE(run_round(true, train_log));
+            const char *expected_variant = reject_case ? "cold" : "submission";
+            const char *expected_kind = in_graph ? "kind=graph_bucket" : "kind=outer";
+            const std::string store_variant = std::string("variant=") + expected_variant + " ";
+            const std::string hit_variant = std::string("variant=") + expected_variant;
+            if (reject_case) {
+                EXPECT_TRUE(has_log_line_containing_all(
+                    train_log,
+                    {"A5 calendar: COHORT_START_REJECT ", "variant=submission ", "reason=last_completion_regressed "}
+                )) << train_log;
+            }
+            EXPECT_TRUE(has_log_line_containing_all(train_log, {"A5 calendar: STORE ", expected_kind, store_variant}))
+                << train_log;
+
+            auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+            ASSERT_NE(cache, nullptr);
+            if (in_graph) {
+                const auto *entry = cache->graph_plans.find(graph_key);
+                ASSERT_NE(entry, nullptr);
+                EXPECT_STREQ(entry->variant, expected_variant);
+            } else {
+                const auto *entry = cache->outer_calendars.find(outer_hash);
+                ASSERT_NE(entry, nullptr);
+                ASSERT_NE(entry->plan, nullptr);
+                EXPECT_STREQ(entry->plan->variant, expected_variant);
+            }
+
+            std::string hit_log;
+            ASSERT_NO_FATAL_FAILURE(run_round(false, hit_log));
+            EXPECT_TRUE(has_log_line_containing_all(hit_log, {"A5 calendar: HIT ", expected_kind, hit_variant}))
+                << hit_log;
+        }
     }
 }
 

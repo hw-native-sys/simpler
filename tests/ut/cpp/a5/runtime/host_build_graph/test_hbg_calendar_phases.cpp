@@ -371,6 +371,510 @@ CalendarPhase wave_phase(std::vector<Wave> waves, bool barriers = true) {
     return phase;
 }
 
+TEST(CalendarPhases, ReservesFullMixStartAheadOfOverlappingSideWave) {
+    constexpr uint32_t clusters = 2;
+    const auto phase = wave_phase({cube_wave(1), mix_wave(2, {}, true)});
+    const std::vector<CalendarRowCost> costs{{40, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}};
+    CalendarPlan ordinary, guarded;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &ordinary));
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &guarded, {.reserve_mix_cohort_start = true}));
+    std::vector<CalendarCohortWindow> a, b;
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, ordinary, costs, 0, &a));
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, guarded, costs, 0, &b));
+    EXPECT_EQ(a[1].start, 40U);
+    EXPECT_EQ(a[1].ready_to_start, 40U);
+    EXPECT_EQ(b[1].start, 0U);
+    EXPECT_EQ(b[1].ready_to_start, 0U);
+
+    // A shorter side wave whose occupancy fits before a delayed full MIX start
+    // is still allowed to fill the idle gap without delaying the cohort.
+    const auto gap_phase = wave_phase({vector_wave(1), mix_wave(2, {0}, true), cube_wave(1)});
+    const std::vector<CalendarRowCost> gap_costs{{50, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {20, 0}};
+    CalendarPlan gap_guarded;
+    ASSERT_TRUE(
+        build_static_calendar(gap_phase.tasks, clusters, gap_costs, &gap_guarded, {.reserve_mix_cohort_start = true})
+    );
+    std::vector<CalendarCohortWindow> gap_windows;
+    ASSERT_TRUE(evaluate_static_calendar(gap_phase.tasks, clusters, gap_guarded, gap_costs, 0, &gap_windows));
+    EXPECT_EQ(gap_windows[1].start, 50U);
+    EXPECT_EQ(gap_windows[1].ready_to_start, 0U);
+    // Task 2 (20-cycle cube) must be placed before task 1 (MIX) on cluster 0's cube lane.
+    ASSERT_GE(gap_guarded.indices[1] - gap_guarded.indices[0], 2U);
+    EXPECT_EQ(percounter_order_task_id(gap_guarded.rows[gap_guarded.indices[0]].entry), 2U);
+}
+
+TEST(CalendarPhases, ReservesFullMixStartAheadOfOrdinaryFullMixInSameQueue) {
+    constexpr uint32_t clusters = 2;
+    const auto phase = wave_phase({mix_wave(2, {}, true), mix_wave(2)});
+    const std::vector<CalendarRowCost> costs{
+        {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {40, 0}, {40, 0}, {40, 0}, {40, 0}, {40, 0}, {40, 0},
+    };
+    CalendarPlan ordinary, guarded;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &ordinary));
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &guarded, {.reserve_mix_cohort_start = true}));
+    std::vector<CalendarCohortWindow> a, b;
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, ordinary, costs, 0, &a));
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, guarded, costs, 0, &b));
+    EXPECT_EQ(a[0].start, 40U);
+    EXPECT_EQ(a[0].ready_to_start, 40U);
+    EXPECT_EQ(b[0].start, 0U);
+    EXPECT_EQ(b[0].ready_to_start, 0U);
+
+    // An ordinary full MIX that fits completely before a delayed synchronized MIX
+    // still fills the gap without moving the synchronized start.
+    // Task 0 occupies C0 for 10 cycles with a 40-cycle defer tail, so all lanes
+    // are free at t=10 while task 1's input is ready at t=50.
+    const auto gap_phase = wave_phase({cube_wave(1), mix_wave(2, {0}, true), mix_wave(2)});
+    const std::vector<CalendarRowCost> gap_costs{
+        {10, 40}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {1, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0},
+    };
+    CalendarPlan gap_guarded;
+    ASSERT_TRUE(
+        build_static_calendar(gap_phase.tasks, clusters, gap_costs, &gap_guarded, {.reserve_mix_cohort_start = true})
+    );
+    std::vector<CalendarCohortWindow> gap_windows;
+    ASSERT_TRUE(evaluate_static_calendar(gap_phase.tasks, clusters, gap_guarded, gap_costs, 0, &gap_windows));
+    EXPECT_EQ(gap_windows[1].start, 50U);
+    EXPECT_EQ(gap_windows[1].ready_to_start, 0U);
+    // Task 2 (ordinary MIX) runs ahead of task 1 (synchronized MIX) on vector lane 0.
+    const uint32_t v0 = gap_guarded.indices[clusters];
+    EXPECT_EQ(percounter_order_task_id(gap_guarded.rows[v0].entry), 2U);
+
+    // Even under a nonzero priority window, two competing full-width synchronized
+    // MIX cohorts in the reserved queue must keep the earlier-ready cohort first.
+    // Independent producers finish at t=50 (10+40) and t=30 (10+20) with branch
+    // priorities 150 and 120, so both producers place before either MIX runs.
+    const auto window_phase = wave_phase({cube_wave(1), cube_wave(1), mix_wave(2, {0}, true), mix_wave(2, {1}, true)});
+    const std::vector<CalendarRowCost> window_costs{
+        {10, 40}, {10, 20}, {100, 0}, {100, 0}, {100, 0}, {100, 0}, {100, 0},
+        {100, 0}, {90, 0},  {90, 0},  {90, 0},  {90, 0},  {90, 0},  {90, 0},
+    };
+    CalendarPlan window_guarded;
+    ASSERT_TRUE(build_static_calendar(
+        window_phase.tasks, clusters, window_costs, &window_guarded,
+        {.priority_window_cycles = 20000, .reserve_mix_cohort_start = true}
+    ));
+    std::vector<CalendarCohortWindow> window_cohorts;
+    ASSERT_TRUE(
+        evaluate_static_calendar(window_phase.tasks, clusters, window_guarded, window_costs, 0, &window_cohorts)
+    );
+    EXPECT_EQ(window_cohorts[3].start, 30U);
+    EXPECT_EQ(window_cohorts[3].ready_to_start, 0U);
+    EXPECT_EQ(window_cohorts[2].start, 120U);
+}
+
+TEST(CalendarPhases, ReservesReadySyncMixStartUnderProductionSideBranchWindow) {
+    constexpr uint32_t clusters = 2;
+    const auto phase = wave_phase({mix_wave(2), mix_wave(2, {}, true), cube_wave(1, {0}), vector_wave(1, {1, 2})});
+    const std::vector<CalendarRowCost> costs{
+        {10000, 0}, {10000, 0}, {10000, 0}, {10000, 0}, {10000, 0}, {10000, 0},  {1000, 0},
+        {1000, 0},  {1000, 0},  {1000, 0},  {1000, 0},  {1000, 0},  {500000, 0}, {1000, 0},
+    };
+    CalendarPlan plan;
+    ASSERT_TRUE(
+        build_static_calendar(phase.tasks, clusters, costs, &plan, calendar_training_placement_options({}, true))
+    );
+    std::vector<CalendarCohortWindow> zero_gap, one_us_gap;
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, plan, costs, 0, &zero_gap));
+    ASSERT_TRUE(
+        evaluate_static_calendar(phase.tasks, clusters, plan, costs, CALENDAR_COHORT_LAUNCH_GAP_CYCLES, &one_us_gap)
+    );
+    EXPECT_EQ(zero_gap[1].start, 0U);
+    EXPECT_EQ(zero_gap[1].ready_to_start, 0U);
+    EXPECT_EQ(one_us_gap[1].start, 0U);
+    EXPECT_EQ(one_us_gap[1].ready_to_start, 0U);
+}
+
+TEST(CalendarPhases, GapFillPicksFittingShortWaveAcrossReadyClassesBeforeReservedMix) {
+    constexpr uint32_t clusters = 2;
+    const auto phase = wave_phase({vector_wave(1), mix_wave(2, {0}, true), cube_wave(1), vector_wave(1)});
+    const std::vector<CalendarRowCost> costs{
+        {50, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0}, {20, 0}, {60, 0}, {20, 0},
+    };
+    CalendarPlan guarded;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &guarded, {.reserve_mix_cohort_start = true}));
+    std::vector<CalendarCohortWindow> windows;
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, guarded, costs, 0, &windows));
+    EXPECT_EQ(windows[1].start, 50U);
+    EXPECT_EQ(windows[1].ready_to_start, 0U);
+
+    // Task 3 (20-cycle independent vector) fills an idle vector lane ahead of Task 1 (MIX)
+    // even though Task 2 (60-cycle cube) has higher priority and overflows the reservation.
+    bool short_vector_before_mix = false;
+    for (uint32_t worker = clusters; worker < 3 * clusters; ++worker) {
+        const uint32_t begin = guarded.indices[worker];
+        const uint32_t end = guarded.indices[worker + 1];
+        uint32_t short_pos = UINT32_MAX;
+        uint32_t mix_pos = UINT32_MAX;
+        for (uint32_t row = begin; row < end; ++row) {
+            const uint32_t id = percounter_order_task_id(guarded.rows[row].entry);
+            if (id == 3U) short_pos = row;
+            if (id == 1U) mix_pos = row;
+        }
+        if (short_pos != UINT32_MAX) {
+            ASSERT_NE(mix_pos, UINT32_MAX);
+            EXPECT_LT(short_pos, mix_pos);
+            short_vector_before_mix = true;
+        }
+    }
+    EXPECT_TRUE(short_vector_before_mix);
+}
+
+TEST(CalendarPhases, CohortWindowMeasuresWaitFromProducerCompletionWithDeferTailAndLaunchGap) {
+    constexpr uint32_t clusters = 2;
+    // Task 0: producer (10 occupancy + 20 defer tail -> completes at 30).
+    // Task 1: independent lane blocker (40 occupancy on a cube lane).
+    // Task 2: full synchronized MIX depending on Task 0 (5 occupancy).
+    const auto phase = wave_phase({cube_wave(1), cube_wave(1), mix_wave(2, {0}, true)});
+    const std::vector<CalendarRowCost> costs{
+        {10, 20}, {40, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0},
+    };
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &plan));
+    std::vector<CalendarCohortWindow> zero_gap, nonzero_gap;
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, plan, costs, 0, &zero_gap));
+    EXPECT_EQ(zero_gap[2].start, 40U);
+    EXPECT_EQ(zero_gap[2].ready_to_start, 10U);
+    EXPECT_EQ(zero_gap[2].completion, 45U);
+
+    ASSERT_TRUE(evaluate_static_calendar(phase.tasks, clusters, plan, costs, 1000, &nonzero_gap));
+    EXPECT_EQ(nonzero_gap[2].start, 1040U);
+    EXPECT_EQ(nonzero_gap[2].ready_to_start, 1010U);
+    EXPECT_EQ(nonzero_gap[2].completion, 1045U);
+
+    // Multi-predecessor fan-in uses the latest producer completion time.
+    const auto multi = wave_phase({cube_wave(1), vector_wave(1), cube_wave(1), mix_wave(2, {0, 1}, true)});
+    const std::vector<CalendarRowCost> multi_costs{
+        {15, 0}, {10, 20}, {40, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0}, {5, 0},
+    };
+    CalendarPlan multi_plan;
+    ASSERT_TRUE(build_static_calendar(multi.tasks, clusters, multi_costs, &multi_plan));
+    std::vector<CalendarCohortWindow> multi_zero, multi_gap;
+    ASSERT_TRUE(evaluate_static_calendar(multi.tasks, clusters, multi_plan, multi_costs, 0, &multi_zero));
+    EXPECT_EQ(multi_zero[3].start, 40U);
+    EXPECT_EQ(multi_zero[3].ready_to_start, 10U);
+    EXPECT_EQ(multi_zero[3].completion, 45U);
+
+    ASSERT_TRUE(evaluate_static_calendar(multi.tasks, clusters, multi_plan, multi_costs, 1000, &multi_gap));
+    EXPECT_EQ(multi_gap[3].start, 1040U);
+    EXPECT_EQ(multi_gap[3].ready_to_start, 1010U);
+    EXPECT_EQ(multi_gap[3].completion, 1045U);
+}
+
+TEST(CalendarPhases, CohortGuardAcceptsEarlierStartsDespiteLongerLaneWait) {
+    const auto phase = wave_phase({mix_wave(2, {}, true), mix_wave(2, {}, true)});
+    // The first window models a rank where the measured submission placement
+    // begins earlier even though the wait from input readiness grows by more
+    // than the improvement at the end of the phase.
+    const std::vector<CalendarCohortWindow> seed{{3185033, 1000, 3189881}, {5600000, 1000, 5605000}};
+    const std::vector<CalendarCohortWindow> early{{3100439, 210572, 3105287}, {5398695, 1000, 5403695}};
+    EXPECT_FALSE(check_calendar_cohort_start(phase.tasks, seed, early));
+
+    const std::vector<CalendarCohortWindow> delayed{{3190033, 210572, 3194881}, early[1]};
+    const auto rejected = check_calendar_cohort_start(phase.tasks, seed, delayed);
+    ASSERT_TRUE(rejected);
+    EXPECT_STREQ(rejected->reason, "lane_contention_exceeds_gain");
+    EXPECT_EQ(rejected->task, 0U);
+}
+
+TEST(CalendarPhases, CohortGuardUsesAggregateStartAndCompletionAndTracksLastCompletionTask) {
+    const auto phase = wave_phase({mix_wave(2, {}, true), mix_wave(2, {}, true)});
+    const std::vector<CalendarCohortWindow> seed{{100, 8, 160}, {500, 10, 560}};
+    EXPECT_FALSE(check_calendar_cohort_start(phase.tasks, seed, {{103, 11, 163}, {460, 10, 520}}));
+
+    // When task 0 has the largest individual completion delta (+200) while task 1
+    // causes the final completion to regress (500 -> 501), last_completion_regressed
+    // must attribute task 1, whereas sum_completion_regressed attributes task 0.
+    const std::vector<CalendarCohortWindow> tail_seed{{50, 0, 100}, {450, 0, 500}};
+    const auto last = check_calendar_cohort_start(phase.tasks, tail_seed, {{250, 0, 300}, {451, 0, 501}});
+    ASSERT_TRUE(last);
+    EXPECT_STREQ(last->reason, "last_completion_regressed");
+    EXPECT_EQ(last->task, 1U);
+
+    const auto sum_done = check_calendar_cohort_start(phase.tasks, tail_seed, {{250, 0, 300}, {449, 0, 499}});
+    ASSERT_TRUE(sum_done);
+    EXPECT_STREQ(sum_done->reason, "sum_completion_regressed");
+    EXPECT_EQ(sum_done->task, 0U);
+
+    const auto sum_start = check_calendar_cohort_start(phase.tasks, seed, {{140, 8, 180}, {480, 10, 540}});
+    ASSERT_TRUE(sum_start);
+    EXPECT_STREQ(sum_start->reason, "sum_start_regressed");
+    EXPECT_EQ(sum_start->task, 0U);
+
+    const auto three = wave_phase({mix_wave(2, {}, true), mix_wave(2, {}, true), mix_wave(2, {}, true)});
+    const std::vector<CalendarCohortWindow> three_seed{{50, 0, 100}, {250, 0, 300}, {450, 0, 500}};
+    const auto max_done =
+        check_calendar_cohort_start(three.tasks, three_seed, {{60, 0, 120}, {210, 0, 260}, {440, 0, 490}});
+    ASSERT_TRUE(max_done);
+    EXPECT_STREQ(max_done->reason, "max_completion_regression_exceeds_gain");
+    EXPECT_EQ(max_done->task, 0U);
+}
+
+TEST(CalendarPhases, AutoTrainingUsesSubmissionForSynchronizedMix) {
+    for (const auto &variant : calendar_training_variants) {
+        EXPECT_STRNE(variant.name, "split_independent_waves");
+        EXPECT_EQ(calendar_allows_training_variant(variant.name, true), std::string_view(variant.name) == "submission");
+        EXPECT_TRUE(calendar_allows_training_variant(variant.name, false));
+    }
+    EXPECT_FALSE(calendar_allows_training_variant("measured_vector_lanes", true));
+    EXPECT_TRUE(calendar_allows_training_variant("measured_vector_lanes", false));
+}
+
+TEST(CalendarPhases, CrossPhaseScoringRespectsSynchronizedMixCandidatePolicy) {
+    using namespace calendar_phase_detail;
+    constexpr uint32_t clusters = 2;
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[] = {{1, false, false, 1, 1}};
+    const int32_t offsets[] = {0, 0};
+    const int32_t unused[] = {0};
+    ASSERT_EQ(build_graph_template(shapes, 1, offsets, unused, 0, 3, &body).status, TemplateStatus::OK);
+
+    // Phase 0: Task 0 (full MIX) -> Task 1 (4-block Vector, block 0 slow).
+    // Graph 0: Task 2 (depends on Task 1).
+    // Phase 2: Task 3 (movable 4-block Vector depending only on Task 0; blocks 0 and 3 slow)
+    //          + Task 4 (Cube depending on Graph 0).
+    // Moving Task 3 into Phase 0 only wins under LONGEST_OUTPUT_FIRST (wait_aware / vector_4);
+    // under cold or guarded submission, blocks collide on the slow lane and regress Phase 0.
+    std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {0}, {2}};
+    auto build_outer = [&](bool sync_mix) {
+        std::vector<TaskInput> outer(5);
+        for (size_t i = 0; i < outer.size(); ++i) {
+            outer[i].fanin_count = static_cast<int32_t>(fanins[i].size());
+            outer[i].fanin_ids = fanins[i].empty() ? nullptr : fanins[i].data();
+            outer[i].barrier_resources_available = true;
+        }
+        // Task 0: full MIX (sync or non-sync).
+        outer[0].is_mix = true;
+        outer[0].active_mask = 7;
+        outer[0].block_num = clusters;
+        outer[0].subtask_count = 3;
+        outer[0].sync_start = sync_mix;
+        // Task 1: 4-block Vector.
+        outer[1].core_type_index = 1;
+        outer[1].active_mask = 2;
+        outer[1].block_num = 2 * clusters;
+        outer[1].subtask_count = 1;
+        // Task 2: Graph invocation.
+        outer[2].graph_invocation = 0;
+        outer[2].active_mask = 1;
+        outer[2].block_num = 1;
+        outer[2].subtask_count = 1;
+        // Task 3: movable 4-block Vector depending only on Task 0.
+        outer[3].core_type_index = 1;
+        outer[3].active_mask = 2;
+        outer[3].block_num = 2 * clusters;
+        outer[3].subtask_count = 1;
+        // Task 4: Cube depending on Graph 0.
+        outer[4].active_mask = 1;
+        outer[4].block_num = 1;
+        outer[4].subtask_count = 1;
+        return outer;
+    };
+
+    const GraphInvocationInput invocation{2, 0};
+    const GraphPlanInput graph{&body, 1, &invocation, 1};
+    const std::vector<CalendarRowCost> phase0_costs{
+        {1000, 0}, {1000, 0}, {1000, 0}, {1000, 0}, {1000, 0}, {1000, 0}, {100000, 0}, {1000, 0}, {1000, 0}, {1000, 0},
+    };
+    const std::vector<CalendarRowCost> phase2_costs{
+        {100000, 0}, {1000, 0}, {1000, 0}, {100000, 0}, {50000, 0},
+    };
+
+    // With sync_start=false, wait_aware/vector_4 are allowed and move Task 3 to Phase 0.
+    {
+        const auto outer = build_outer(false);
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(outer, graph, &phases));
+        ASSERT_EQ(phases.size(), 3U);
+        std::vector<std::vector<CalendarRowCost>> task_costs;
+        std::vector<uint32_t> positions;
+        compute_single_rank_ordinary_placement(
+            outer, phases, graph, clusters, {phase0_costs, phase2_costs}, {nullptr, nullptr}, &task_costs, &positions
+        );
+        ASSERT_FALSE(positions.empty());
+        EXPECT_EQ(positions[3], 0U);
+    }
+
+    // With sync_start=true, wait_aware/vector_4 are disallowed; neither scoring
+    // nor OuterCalendarTraining retains the move.
+    {
+        const auto outer = build_outer(true);
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(outer, graph, &phases));
+        ASSERT_EQ(phases.size(), 3U);
+        std::vector<std::vector<CalendarRowCost>> task_costs;
+        std::vector<uint32_t> positions;
+        compute_single_rank_ordinary_placement(
+            outer, phases, graph, clusters, {phase0_costs, phase2_costs}, {nullptr, nullptr}, &task_costs, &positions
+        );
+        EXPECT_TRUE(positions.empty());
+
+        auto cache = std::make_shared<CalendarCache>();
+        OuterCalendarTraining training;
+        training.cache = cache;
+        training.outer_hash = 0x5150ULL;
+        training.cluster_count = clusters;
+        training.copy_outer_graph(outer, graph, phases);
+        std::vector<std::vector<CalendarTiming>> timings(2);
+        std::vector<const void *> timing_ptrs;
+        const std::array<const std::vector<CalendarRowCost> *, 2> slot_costs{&phase0_costs, &phase2_costs};
+        for (size_t s = 0; s < 2; ++s) {
+            const auto &phase = phases[training.ordinary_phase_indices[s]];
+            auto baseline = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true}));
+            timings[s].resize(baseline->logical_row_by_packed.size());
+            for (size_t i = 0; i < timings[s].size(); ++i) {
+                const auto row = baseline->logical_row_by_packed[i];
+                timings[s][i].start = 1000 + row * 100;
+                timings[s][i].end = timings[s][i].start + (*slot_costs[s])[row].occupancy_cycles;
+            }
+            training.baselines.push_back(std::move(baseline));
+            timing_ptrs.push_back(timings[s].data());
+        }
+        HostApiOps ops{};
+        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+            std::memcpy(dest, src, bytes);
+            return 0;
+        };
+        const HostApi api(nullptr, 0, 0, &ops);
+        training.finish(api, timing_ptrs);
+
+        ASSERT_EQ(cache->outer_calendars.size(), 1U);
+        const auto &published = cache->outer_calendars.at(0x5150ULL).plan;
+        ASSERT_NE(published, nullptr);
+        EXPECT_TRUE(published->positions.empty());
+        EXPECT_STRNE(published->variant, "phase_placed");
+    }
+}
+
+TEST(CalendarPhases, CrossPhaseFinalReevaluationRequiresStrictPublishableImprovement) {
+    using namespace calendar_phase_detail;
+    constexpr uint32_t clusters = 2;
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[] = {{1, false, false, 1, 1}};
+    const int32_t offsets[] = {0, 0};
+    const int32_t unused[] = {0};
+    ASSERT_EQ(build_graph_template(shapes, 1, offsets, unused, 0, 3, &body).status, TemplateStatus::OK);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, &ops);
+
+    // Phase 2 holds five independent Cube tasks (20k, 30k, 20k, 30k, 20k) whose cold
+    // round-robin placement balances at 60k across two Cube lanes, while LPT screening
+    // scores 70k and prefers moving the movable 20k task into Phase 0.
+    // Case 1 (rejected): Phase 0 already has two 15k Cube tasks (15k -> 30k with the move),
+    // so screening returns a non-empty migration but final boundary-inclusive re-evaluation
+    // sees 80k vs 75k and keeps the original layout.
+    // Case 2 (accepted): Phase 0 has a single 20k Cube task (20k -> 20k with the move),
+    // so final re-evaluation sees a strict improvement (70k vs 80k) and publishes phase_placed.
+    for (const bool strictly_better : {false, true}) {
+        SCOPED_TRACE(strictly_better ? "strictly_better_publishes_phase_placed" : "worse_rebuilt_keeps_original");
+        std::vector<std::vector<int32_t>> fanins;
+        uint32_t shell_id = 0;
+        uint32_t movable_id = 0;
+        std::vector<CalendarRowCost> phase0_costs;
+        if (strictly_better) {
+            fanins = {{}, {0}, {1}, {1}, {1}, {1}, {}};
+            shell_id = 1;
+            movable_id = 6;
+            phase0_costs = {{20000, 0}};
+        } else {
+            fanins = {{}, {}, {0, 1}, {2}, {2}, {2}, {2}, {}};
+            shell_id = 2;
+            movable_id = 7;
+            phase0_costs = {{15000, 0}, {15000, 0}};
+        }
+        const std::vector<CalendarRowCost> phase2_costs{
+            {20000, 0}, {30000, 0}, {20000, 0}, {30000, 0}, {20000, 0},
+        };
+        std::vector<TaskInput> outer(fanins.size());
+        for (size_t i = 0; i < outer.size(); ++i) {
+            outer[i].active_mask = 1;
+            outer[i].block_num = 1;
+            outer[i].subtask_count = 1;
+            outer[i].fanin_count = static_cast<int32_t>(fanins[i].size());
+            outer[i].fanin_ids = fanins[i].empty() ? nullptr : fanins[i].data();
+            outer[i].barrier_resources_available = true;
+        }
+        outer[shell_id].graph_invocation = 0;
+
+        const GraphInvocationInput invocation{shell_id, 0};
+        const GraphPlanInput graph{&body, 1, &invocation, 1};
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(outer, graph, &phases));
+        ASSERT_EQ(phases.size(), 3U);
+
+        // Verify initial screening produces a non-empty migration in both cases.
+        std::vector<std::shared_ptr<const CalendarPlan>> initial_plans(2);
+        const std::array<const std::vector<CalendarRowCost> *, 2> slot_costs{&phase0_costs, &phase2_costs};
+        const std::array<uint32_t, 2> slots{0U, 2U};
+        for (size_t s = 0; s < 2; ++s) {
+            auto baseline = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(
+                build_static_calendar(phases[slots[s]].tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true})
+            );
+            PhaseOptimizationResult opt;
+            ASSERT_TRUE(optimize_sampled_phase(
+                phases[slots[s]], clusters, baseline, *slot_costs[s], nullptr, false, 0x5200ULL + s,
+                std::chrono::steady_clock::now(), &opt
+            ));
+            initial_plans[s] = std::move(opt.selected);
+        }
+        std::vector<std::vector<CalendarRowCost>> task_costs;
+        std::vector<uint32_t> screened_positions;
+        compute_single_rank_ordinary_placement(
+            outer, phases, graph, clusters, {phase0_costs, phase2_costs}, initial_plans, &task_costs,
+            &screened_positions
+        );
+        ASSERT_FALSE(screened_positions.empty());
+        EXPECT_EQ(screened_positions[movable_id], 0U);
+
+        auto cache = std::make_shared<CalendarCache>();
+        OuterCalendarTraining training;
+        training.cache = cache;
+        training.outer_hash = strictly_better ? 0x5252ULL : 0x5251ULL;
+        training.cluster_count = clusters;
+        training.copy_outer_graph(outer, graph, phases);
+        std::vector<std::vector<CalendarTiming>> timings(2);
+        std::vector<const void *> timing_ptrs;
+        for (size_t s = 0; s < 2; ++s) {
+            const auto &phase = phases[training.ordinary_phase_indices[s]];
+            auto baseline = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true}));
+            timings[s].resize(baseline->logical_row_by_packed.size());
+            for (size_t i = 0; i < timings[s].size(); ++i) {
+                const auto row = baseline->logical_row_by_packed[i];
+                timings[s][i].start = 1000 + row * 100;
+                timings[s][i].end = timings[s][i].start + (*slot_costs[s])[row].occupancy_cycles;
+            }
+            training.baselines.push_back(std::move(baseline));
+            timing_ptrs.push_back(timings[s].data());
+        }
+        training.finish(api, timing_ptrs);
+
+        ASSERT_EQ(cache->outer_calendars.size(), 1U);
+        const auto &published = cache->outer_calendars.at(training.outer_hash).plan;
+        ASSERT_NE(published, nullptr);
+        ASSERT_EQ(published->ordinary_plans.size(), 2U);
+        if (strictly_better) {
+            ASSERT_FALSE(published->positions.empty());
+            EXPECT_EQ(published->positions[movable_id], 0U);
+            EXPECT_STREQ(published->variant, "phase_placed");
+            EXPECT_EQ(published->ordinary_plans[0]->rows.size(), phase0_costs.size() + 1U);
+            EXPECT_EQ(published->ordinary_plans[1]->rows.size(), phase2_costs.size() - 1U);
+        } else {
+            EXPECT_TRUE(published->positions.empty());
+            EXPECT_STRNE(published->variant, "phase_placed");
+            EXPECT_EQ(published->ordinary_plans[0]->rows.size(), phase0_costs.size());
+            EXPECT_EQ(published->ordinary_plans[1]->rows.size(), phase2_costs.size());
+        }
+    }
+}
+
 TEST(CalendarPhases, BindingLengthStopsAtEachWorkerAndPreservesWaitAndJoinData) {
     constexpr uint32_t count = CALENDAR_WINDOW_SIZE + 2;
     std::vector<Wave> waves(count, mix_wave(2, {}, true));
@@ -4318,6 +4822,171 @@ TEST(CalendarPhases, SampledLaneRefinementMovesIndependentBlocksBeforeConsumer) 
     EXPECT_FALSE(
         refine_sampled_vector_lanes(phase, clusters, plan, costs, plan, measured, calendar_event_costs, equal)
     );
+}
+
+TEST(CalendarPhases, OptimizeSampledPhaseRejectsOffsetOnlyVectorRefinementAndRanksProposals) {
+    constexpr uint32_t clusters = 2;
+
+    // 1. Real training entry (optimize_sampled_phase) on a non-sync-MIX phase with a full-wave
+    //    Vector successor: sampled lane-root start offset improves the offset-adjusted score in
+    //    refine_sampled_vector_lanes, while the unified protocol score on original costs ties.
+    {
+        const auto phase = wave_phase({vector_wave(4), vector_wave(2), vector_wave(4, {0, 1})});
+        ASSERT_FALSE(calendar_has_start_cohorts(phase.tasks));
+        auto baseline = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true}));
+        const std::vector<CalendarRowCost> costs(baseline->rows.size(), {1000, 0});
+        std::vector<CalendarTiming> measured(baseline->rows.size());
+        for (uint32_t worker = clusters; worker < 3 * clusters; ++worker) {
+            const bool delayed_lane = worker < clusters + 2U;
+            uint64_t cursor = delayed_lane ? 5100 : 100;
+            for (uint32_t row = baseline->indices[worker]; row < baseline->indices[worker + 1]; ++row) {
+                const uint32_t task = percounter_order_task_id(baseline->rows[row].entry);
+                if (task == 2U) cursor = std::max<uint64_t>(cursor, 7100);
+                measured[row].start = cursor;
+                measured[row].end = cursor + 1000;
+                cursor = measured[row].end;
+            }
+        }
+        SampledLaneRefinement direct;
+        ASSERT_TRUE(refine_sampled_vector_lanes(
+            phase, clusters, *baseline, costs, *baseline, measured, calendar_event_costs, direct
+        ));
+        EXPECT_EQ(direct.moved, clusters);
+        EXPECT_LT(direct.selected_cycles, direct.baseline_cycles);
+
+        PhaseOptimizationResult opt;
+        ASSERT_TRUE(optimize_sampled_phase(
+            phase, clusters, baseline, costs, &measured, false, 0x5301ULL, std::chrono::steady_clock::now(), &opt
+        ));
+        EXPECT_EQ(opt.selected, baseline);
+        EXPECT_STREQ(opt.selected_variant, "cold");
+        EXPECT_EQ(opt.changed, 0U);
+    }
+
+    // 2. Multi-proposal gain ranking and trial_limit (128) cap:
+    //    Build 129 sequential Vector stages (1,161 rows <= 4,096). Stages 0..127 have estimated
+    //    gain 1,900 but cannot reduce makespan because V2 dominates at 5,000. Stage 128 (last
+    //    in map order) actually reduces makespan when moved off V0.
+    //    - With last_cost=600 (gain=500 < 1,900), the 128-proposal cap drops stage 128.
+    //    - With last_cost=5,100 (gain=5,000 > 1,900), gain ranking retains and picks stage 128.
+    constexpr uint32_t stage_count = 129;
+    std::vector<Wave> waves;
+    waves.reserve(stage_count * 3U);
+    for (uint32_t s = 0; s < stage_count; ++s) {
+        const std::vector<int32_t> prev =
+            s == 0 ? std::vector<int32_t>{} : std::vector<int32_t>{static_cast<int32_t>(s * 3U - 1U)};
+        const int32_t p_id = static_cast<int32_t>(s * 3U);
+        const int32_t m_id = static_cast<int32_t>(s * 3U + 1U);
+        waves.push_back(vector_wave(4, prev));
+        waves.push_back(vector_wave(1, prev));
+        waves.push_back(vector_wave(4, {p_id, m_id}));
+    }
+    auto multi_phase = wave_phase(std::move(waves), true);
+    for (uint32_t s = 0; s < stage_count; ++s) {
+        multi_phase.tasks[s * 3U].barrier_resources_available = false;
+        multi_phase.tasks[s * 3U + 1U].barrier_resources_available = false;
+    }
+    calendar_detail::Shape shape;
+    ASSERT_TRUE(calendar_detail::describe(multi_phase.tasks, clusters, {}, &shape));
+    ASSERT_LE(shape.row_count, 4096U);
+
+    calendar_detail::PlacementState state{
+        std::vector<std::vector<calendar_detail::PackedRow>>(3 * clusters), std::vector<uint64_t>(3 * clusters), {}
+    };
+    const std::vector<CalendarRowCost> unit_costs(shape.row_count, {100, 0});
+    for (uint32_t s = 0; s < stage_count; ++s) {
+        const uint32_t p_id = s * 3U;
+        const uint32_t m_id = s * 3U + 1U;
+        const uint32_t c_id = s * 3U + 2U;
+        for (uint32_t block = 0; block < 4U; ++block) {
+            calendar_detail::append_block(
+                &state, clusters, multi_phase.tasks[p_id], shape.tasks[p_id], p_id, block,
+                {block / 2U, 1U << (1U + block % 2U)}, 0, unit_costs
+            );
+        }
+        calendar_detail::append_block(
+            &state, clusters, multi_phase.tasks[m_id], shape.tasks[m_id], m_id, 0, {0, 2U}, 0, unit_costs
+        );
+        for (uint32_t block = 0; block < 4U; ++block) {
+            calendar_detail::append_block(
+                &state, clusters, multi_phase.tasks[c_id], shape.tasks[c_id], c_id, block,
+                {block / 2U, 1U << (1U + block % 2U)}, 0, unit_costs
+            );
+        }
+    }
+    CalendarPlan base_plan;
+    ASSERT_TRUE(calendar_detail::pack(state, multi_phase.tasks, shape.row_count, &base_plan));
+
+    const auto worker_of_task = [&](const CalendarPlan &plan, uint32_t target_task) -> uint32_t {
+        for (uint32_t worker = clusters; worker < 3 * clusters; ++worker) {
+            for (uint32_t row = plan.indices[worker]; row < plan.indices[worker + 1]; ++row) {
+                if (percounter_order_task_id(plan.rows[row].entry) == target_task) return worker;
+            }
+        }
+        return UINT32_MAX;
+    };
+
+    const uint32_t first_movable = 1U;
+    const uint32_t last_movable = (stage_count - 1U) * 3U + 1U;
+    for (const bool high_gain_last : {false, true}) {
+        SCOPED_TRACE(high_gain_last ? "high_gain_last_beats_earlier_proposals" : "low_gain_last_dropped_by_cap");
+        const uint64_t last_cost = high_gain_last ? 5100U : 600U;
+        std::vector<CalendarRowCost> costs(shape.row_count, {100, 0});
+        std::vector<CalendarTiming> measured(base_plan.rows.size());
+        std::array<uint64_t, 4> lane_clock{100, 100, 100, 100};
+        for (uint32_t s = 0; s < stage_count; ++s) {
+            const bool is_last = s + 1U == stage_count;
+            const std::array<uint64_t, 4> p_dur = is_last ? std::array<uint64_t, 4>{last_cost, 100, 100, 100} :
+                                                            std::array<uint64_t, 4>{2000, 100, 5000, 100};
+            const uint64_t m_dur = is_last ? last_cost : 1000U;
+            const uint64_t stage_start = *std::max_element(lane_clock.begin(), lane_clock.end());
+            const uint32_t p_id = s * 3U;
+            const uint32_t m_id = s * 3U + 1U;
+            const uint32_t c_id = s * 3U + 2U;
+            for (uint32_t v = 0; v < 4U; ++v) {
+                const uint32_t worker = clusters + v;
+                const uint32_t base_row = base_plan.indices[worker] + s * (v == 0 ? 3U : 2U);
+                const uint32_t p_row = base_row;
+                ASSERT_EQ(percounter_order_task_id(base_plan.rows[p_row].entry), p_id);
+                measured[p_row].start = stage_start;
+                measured[p_row].end = stage_start + p_dur[v];
+                costs[base_plan.logical_row_by_packed[p_row]].occupancy_cycles = p_dur[v];
+                lane_clock[v] = measured[p_row].end;
+                if (v == 0) {
+                    const uint32_t m_row = base_row + 1U;
+                    ASSERT_EQ(percounter_order_task_id(base_plan.rows[m_row].entry), m_id);
+                    measured[m_row].start = lane_clock[0];
+                    measured[m_row].end = lane_clock[0] + m_dur;
+                    costs[base_plan.logical_row_by_packed[m_row]].occupancy_cycles = m_dur;
+                    lane_clock[0] = measured[m_row].end;
+                }
+            }
+            const uint64_t c_start = *std::max_element(lane_clock.begin(), lane_clock.end());
+            for (uint32_t v = 0; v < 4U; ++v) {
+                const uint32_t worker = clusters + v;
+                const uint32_t c_row = base_plan.indices[worker] + s * (v == 0 ? 3U : 2U) + (v == 0 ? 2U : 1U);
+                ASSERT_EQ(percounter_order_task_id(base_plan.rows[c_row].entry), c_id);
+                measured[c_row].start = c_start;
+                measured[c_row].end = c_start + 100U;
+                costs[base_plan.logical_row_by_packed[c_row]].occupancy_cycles = 100U;
+                lane_clock[v] = measured[c_row].end;
+            }
+        }
+        SampledLaneRefinement refined;
+        ASSERT_TRUE(refine_sampled_vector_lanes(
+            multi_phase, clusters, base_plan, costs, base_plan, measured, calendar_event_costs, refined
+        ));
+        if (high_gain_last) {
+            EXPECT_LT(refined.selected_cycles, refined.baseline_cycles);
+            EXPECT_NE(worker_of_task(refined.plan, last_movable), clusters);
+            EXPECT_EQ(worker_of_task(refined.plan, first_movable), clusters);
+        } else {
+            EXPECT_EQ(refined.selected_cycles, refined.baseline_cycles);
+            EXPECT_EQ(worker_of_task(refined.plan, last_movable), clusters);
+            EXPECT_NE(worker_of_task(refined.plan, first_movable), clusters);
+        }
+    }
 }
 
 TEST(CalendarPhases, PrepareFailPublishesFirstAttributionBeforeFailedState) {
