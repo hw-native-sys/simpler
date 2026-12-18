@@ -12,11 +12,12 @@
 from dataclasses import dataclass, field
 
 import numpy as np
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskHandle, TensorArgType
+from simpler.task_interface import CallConfig, DataType, TaskHandle
 
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.deployment import require_die
 from .....common.exchange import native as exchange
+from .....common.operator_tasks import Pipeline
 from . import layout as L
 from .upstream_input import transfers, validate_source
 
@@ -24,17 +25,10 @@ from .upstream_input import transfers, validate_source
 def _upload(worker, address, payload):
     buffer = worker.create_buffer(len(payload))
     try:
-        buffer.shm.buf[:] = payload
+        buffer.host_view()[:] = payload
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)
-
-
-def _packed(values, width, per_word, words):
-    result = [0] * words
-    for i, value in enumerate(values):
-        result[i // per_word] |= int(value) << (width * (i % per_word))
-    return result
 
 
 def _native(worker, images, members, devices, global_offset, arena_offset, *, input_offset, live=()):
@@ -82,30 +76,33 @@ class Deployment:
     outputs: dict
     options: dict
     transfers: object = None
-    transfer_program: object = None
     metadata: dict = field(default_factory=dict)
     input_dependencies: tuple = ()
     deferred_input: bool = False
 
-    def _phase(self, orch, entry, config, phase, options, dependencies):
-        bindings = []
-        for child, ranks in enumerate(self.ranks):
-            args = TaskArgs()
-            for rank in ranks:
-                args.add_tensor(
-                    self.addresses[rank].tensor(shapes=(L.ARENA,), dtype=DataType.UINT8),
-                    TensorArgType.INOUT,
-                )
-            args.add_tensor(self.binding.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            for value in (self.options["kernel_id"], phase, *options):
-                args.add_scalar(int(value))
-            for value in _packed([self.placement[r][1] for r in ranks], 5, 12, 2) + _packed(ranks, 7, 9, 3):
-                args.add_scalar(value)
-            for dep in dependencies:
-                args.add_dep(dep)
-            bindings.append(args)
-        return orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+    def register(self, worker, program):
+        plan = Pipeline(self.device_ids, program)
+        if self.transfers is not None:
+            plan.gather(self.transfers)
+            plan.fence()
+        plan.retain.append(self.binding)
+        kernel = self.options["kernel_id"]
+        for phase in range(3):
+            if phase:
+                plan.fence()
+            for child, ranks in enumerate(self.ranks):
+                blocks = []
+                for rank in ranks:
+                    arena = self.addresses[rank].tensor(shapes=(L.ARENA,), dtype=DataType.UINT8)
+                    blocks.append(
+                        (
+                            self.placement[rank][1],
+                            (arena, self.binding.endpoints[child], self.transport[child]),
+                            (rank, self.device_ids[child], phase, self.options["mode"], self.options["owner"]),
+                        )
+                    )
+                plan.chips[child].add(kernel, blocks, writes=(0, 2), groups=4)
+        return plan.register(worker, {kernel: program.core})
 
     @property
     def weight(self):
@@ -146,42 +143,17 @@ class Deployment:
             device_ids=self.device_ids,
             kernel_id=kernel_id,
         )
-        self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
-    def register_transport(self):
-        """Register static common transport before entering an orchestration callback."""
-        if self.transfers is None:
-            return None
-        return self.transfer_program.register(self.worker, self.transfers.counts, kernel_id=self.transfers.kernel_id)
-
-    def launch_into(
-        self, orch, entry, config=None, *, dependencies=(), producer_dependencies=(), transfer_handles=None
-    ):
-        """Append original transport and three phases to the caller's native task stream."""
-        config = config or CallConfig()
-        dependencies = tuple(dependencies)
-        producer_dependencies = tuple(producer_dependencies)
-        if any(not isinstance(handle, TaskHandle) for handle in (*dependencies, *producer_dependencies)):
+    def launch_into(self, orch, submission, config=None, *, dependencies=(), producer_dependencies=()):
+        ready = (*producer_dependencies, *dependencies, *self.input_dependencies)
+        if any(not isinstance(handle, TaskHandle) for handle in ready):
             raise TypeError("weights dependencies must be actual native TaskHandles")
         if self.deferred_input and not producer_dependencies:
             raise ValueError("weights producer stage requires explicit producer TaskHandles")
-        previous = (*producer_dependencies, *dependencies, *self.input_dependencies)
-        if self.transfers is not None:
-            if transfer_handles is None:
-                raise ValueError("weights resident input requires pre-registered common transport handles")
-            previous = self.transfers.launch(orch, transfer_handles, config, dependencies=previous)
-        for phase in range(3):
-            previous = (
-                self._phase(orch, entry, config, phase, (self.options["mode"], self.options["owner"]), previous),
-            )
-        return previous
+        return submission.launch(orch, config or CallConfig(), ready)
 
-    def launch(self, entry, *, config=None):
-        config = config or CallConfig()
-        handles = self.register_transport()
-        return self.worker.submit(
-            lambda orch, _args, _config: self.launch_into(orch, entry, config, transfer_handles=handles)
-        )
+    def launch(self, submission, *, config=None):
+        return self.worker.submit(lambda orch, _args, _config: self.launch_into(orch, submission, config))
 
 
 OWNER = 37

@@ -20,7 +20,6 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.q import application, golden, qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.q import program
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import core_count
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import validate_source
@@ -58,7 +57,6 @@ def run_case(
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
-    gather_program = exchange.build(build_dir=work / "exchange-build", pto_isa_root=pto_isa_root)
     producer_program = (
         tensor_transfer.build(build_dir=work / "producer-build", pto_isa_root=pto_isa_root) if source_mode else None
     )
@@ -91,10 +89,7 @@ def run_case(
                 ]
                 inputs = dict(inputs, qr_source=source, kernel_id=7, gather_kernel_id=9)
             binding = program.prepare(worker, inputs, memories=memories, device_ids=device_ids)
-            handles = compiled.register(worker, binding.counts, kernel_id=inputs.get("kernel_id", 0))
-            gather_handles = gather_program.register(
-                worker, set.union(*(g.counts for g in binding.gathers)), kernel_id=inputs.get("gather_kernel_id", 1)
-            )
+            handles = binding.register(worker, compiled)
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
@@ -102,7 +97,7 @@ def run_case(
 
             def launch(orch, _args, _config):
                 ready = producer.launch(orch, producer_handles, config) if producer is not None else ()
-                return binding.launch(orch, handles, gather_handles, config, dependencies=ready)
+                return binding.launch(orch, handles, config, dependencies=ready)
 
             worker.submit(launch).wait(timeout=1800)
             for guard in guards:

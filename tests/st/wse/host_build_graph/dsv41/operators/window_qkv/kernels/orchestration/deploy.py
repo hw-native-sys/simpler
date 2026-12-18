@@ -217,7 +217,7 @@ def deploy_window_qkv(
     for arena, base_offset, parts in encoded:
         host = worker.create_buffer(arena.nbytes)
         try:
-            host.shm.buf[:] = bytes(arena.nbytes)
+            host.host_view()[:] = bytes(arena.nbytes)
             for name, payload in parts.items():
                 if payload is not None:
                     offset, size = FIELDS[name]

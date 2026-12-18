@@ -24,6 +24,46 @@ from tests.st.wse.build_profile import L25_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 
+@pytest.fixture(autouse=True)
+def check_operator_dispatch(request, monkeypatch):
+    """Count actual NEXT_LEVEL calls inside one operator, excluding standalone fixture producers."""
+    operator = Path(request.node.path).parent.name
+    if operator not in {"q", "k", "weights", "ffn", "gate", "lm_head", "wo_input"}:
+        yield
+        return
+    module = importlib.import_module(
+        f"tests.st.wse.host_build_graph.dsv41.operators.{operator}.kernels.orchestration.deploy"
+    )
+    if operator in {"weights", "wo_input"}:
+        binding, method = module.Deployment, "launch_into"
+    else:
+        binding, method = module.Binding, "launch"
+    original = getattr(binding, method)
+
+    @functools.wraps(original)
+    def checked(self, orch, *args, **kwargs):
+        calls = []
+
+        class Counted:
+            def __getattr__(self, name):
+                target = getattr(orch, name)
+                if name not in {"submit_next_level", "submit_next_level_group"}:
+                    return target
+
+                def record(*args, **kwargs):
+                    calls.append(name)
+                    return target(*args, **kwargs)
+
+                return record
+
+        result = original(self, Counted(), *args, **kwargs)
+        assert calls == ["submit_next_level_group"], (operator, calls)
+        return result
+
+    monkeypatch.setattr(binding, method, checked)
+    yield
+
+
 @pytest.fixture
 def dsv41_compilation_cache(monkeypatch):
     from simpler_setup import scene_test_cache  # noqa: PLC0415

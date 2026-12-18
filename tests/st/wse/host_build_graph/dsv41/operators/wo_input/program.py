@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -25,18 +25,8 @@ __all__ = ["Program", "build", "prepare"]
 @dataclass
 class Program:
     core: object
-    orchestration: bytes
-
-    def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[v for _ in range(16) for v in (D.INOUT, D.IN)] + [D.INOUT] + [D.SCALAR] * 5,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(i, self.core) for i in [27, 28]],
-            )
-        )
+    platform: str
+    pto_isa_root: object
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -54,9 +44,4 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-    )
+    return Program(core, platform, pto_isa_root)

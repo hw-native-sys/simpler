@@ -281,7 +281,7 @@ def export_layer(
             host = worker.create_buffer(size)
             try:
                 worker.copy_from(host, endpoint.address)
-                raw = bytes(host.shm.buf)
+                raw = bytes(host.host_view())
             finally:
                 worker.release_buffer(host)
             observed.append(_decode(raw, field["storage_dtype"], ref.shape[1:]))

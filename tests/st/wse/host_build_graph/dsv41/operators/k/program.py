@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import index_key_arguments, prepare
@@ -37,21 +37,8 @@ class Compiler(KernelCompiler):
 @dataclass
 class Program:
     cores: tuple
-    orchestration: bytes
-
-    def register(self, worker, counts, *, kernel_id=4):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=SIGNATURE(count),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(0, self.cores[0])] if count == 1 else [(kernel_id, self.cores[1])],
-                )
-            )
-            for count in sorted(set(counts))
-        }
+    platform: str
+    pto_isa_root: object
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
@@ -83,20 +70,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
             ),
         )
     )
-    return Program(
-        tuple(binaries),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
-        ),
-    )
-
-
-def SIGNATURE(count):
-    return [
-        D.IN if i in ((0, 1, 2, 3, 4, 10) if count == 1 else (0, 1, 3, 4, 5, 6, 10)) else D.INOUT
-        for _ in range(count)
-        for i in range(11)
-    ] + [D.SCALAR] * 7
+    return Program(tuple(binaries), platform, pto_isa_root)
 
 
 __all__ = ["prepare", "build", "index_key_arguments"]

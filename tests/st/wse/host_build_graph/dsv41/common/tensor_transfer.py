@@ -97,12 +97,12 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     source = str(Path(__file__).with_suffix(".cpp"))
-    core = CoreCallable.build(
+    return CoreCallable.build(
         signature=[D.IN, D.INOUT, D.SCALAR],
         binary=compiler.compile_incore(
             source,
@@ -112,6 +112,13 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
+
+
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
+    compiler = KernelCompiler(platform)
+    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(Path(__file__).with_name("tensor_transfer_orchestration.cpp")), build_dir=build_dir
     )

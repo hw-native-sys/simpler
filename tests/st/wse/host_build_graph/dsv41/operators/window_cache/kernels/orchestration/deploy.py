@@ -142,7 +142,7 @@ def initialize_arenas(worker, arenas, windows, initial_window, payloads, cores, 
     try:
         empty = bytes(ARENA_BYTES - init_offset)
         for owner, arena in arenas.items():
-            host.shm.buf[:] = empty
+            host.host_view()[:] = empty
             if arena.core in cores[arena.child]:
                 for name, parts in payloads.items():
                     offset, size = FIELDS[name]

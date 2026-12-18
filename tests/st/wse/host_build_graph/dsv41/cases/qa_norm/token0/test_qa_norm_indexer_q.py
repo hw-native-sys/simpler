@@ -16,7 +16,6 @@ from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.q.runner import compare_exact
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog.program import qr_source
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
@@ -73,7 +72,6 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
     ) as worker:
         qa_handles = qa_norm.register(worker, st_platform, counts=(2, 3), build_dir=tmp_path / "qa-build")
         compiled_q = q.build(st_platform, build_dir=tmp_path / "q-build")
-        compiled_exchange = exchange.build(st_platform, build_dir=tmp_path / "exchange-build")
         worker.init()
         actual = {}
 
@@ -94,16 +92,11 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
             ready = qa_norm.launch(worker, qa_handles, qa, config)
             source = qr_source(outputs["qr_codes"], outputs["qr_scales"], ready)
             binding = q.prepare(worker, dict(inputs, qr_source=source), device_ids=st_device_ids)
-            q_handles = compiled_q.register(worker, binding.counts)
-            exchange_handles = compiled_exchange.register(
-                worker, set.union(*(plan.counts for plan in binding.gathers)), kernel_id=inputs["gather_kernel_id"]
-            )
+            q_handles = binding.register(worker, compiled_q)
             q_config = CallConfig()
             q_config.enable_chip_swimlane = requested_chip_level(request)
             q_config.output_prefix = str(tmp_path / "indexer")
-            worker.submit(
-                lambda orch, _args, _config: binding.launch(orch, q_handles, exchange_handles, q_config)
-            ).wait(timeout=1800)
+            worker.submit(lambda orch, _args, _config: binding.launch(orch, q_handles, q_config)).wait(timeout=1800)
 
             gather = binding.gathers[0]
             assert gather.members == 16 and len(gather.region_binding.regions) == 20

@@ -28,7 +28,7 @@ ENDPOINT_BYTES = 40
 def _upload(worker, address, payload, temporary_buffers=None):
     host = worker.create_buffer(len(payload))
     try:
-        host.shm.buf[:] = payload
+        host.host_view()[:] = payload
         worker.copy_to(address, host)
     finally:
         if temporary_buffers is None:

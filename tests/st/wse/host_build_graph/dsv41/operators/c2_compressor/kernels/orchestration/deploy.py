@@ -25,7 +25,7 @@ from . import layout as L
 def _upload(worker, address, payload):
     buffer = worker.create_buffer(len(payload))
     try:
-        buffer.shm.buf[:] = payload
+        buffer.host_view()[:] = payload
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)

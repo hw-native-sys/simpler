@@ -28,7 +28,7 @@ def _read(worker, address, nbytes):
     buffer = worker.create_buffer(nbytes)
     try:
         worker.copy_from(buffer, address)
-        return bytes(buffer.shm.buf)
+        return bytes(buffer.host_view())
     finally:
         worker.release_buffer(buffer)
 
@@ -93,7 +93,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs):
@@ -107,6 +106,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
+            entry = deployment.register(worker, compiled)
             deployment.launch(entry, config=config).wait(timeout=600)
             _check_reduction(worker, deployment)
             return _outputs(deployment)

@@ -369,11 +369,6 @@ void ffn_entry(int64_t *args) {
     const auto *endpoints = pointer<peer::Endpoint>(args[2]);
     const unsigned entry = args[4], device = args[5], selected = args[6], capacity = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
-        if (entry == 144) {
-            auto barrier = wse::init_group(args, pe);
-            barrier.sync();
-            return;
-        }
         if (entry == 44) {
             up::project_activate_quantize<Compensated>(
                 reinterpret_cast<expert120::F8 *>(arena + offset[0]),

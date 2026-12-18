@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import prepare  # noqa: E402
@@ -30,21 +30,8 @@ class Compiler(KernelCompiler):
 @dataclass
 class Program:
     cores: tuple
-    orchestration: bytes
-
-    def register(self, worker, counts, *, kernel_id=0):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=SIGNATURE(count),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=CHILDREN(self.cores, kernel_id),
-                )
-            )
-            for count in sorted(set(counts))
-        }
+    platform: str
+    pto_isa_root: object
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -64,20 +51,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
             ),
         )
     )
-    return Program(
-        tuple(binaries),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
-        ),
-    )
-
-
-def SIGNATURE(count):
-    return [d for _ in range(count) for d in (D.INOUT, D.IN)] + [D.SCALAR] * 3
-
-
-def CHILDREN(cores, kernel_id=0):
-    return [(kernel_id, cores[0])]
+    return Program(tuple(binaries), platform, pto_isa_root)
 
 
 __all__ = ["prepare", "build"]

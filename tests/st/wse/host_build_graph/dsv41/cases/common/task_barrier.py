@@ -33,7 +33,7 @@ def _groups(path, *, entry=None):
     assert len({header["owner_instance_id"] for header in headers.values()}) == 1
     groups = defaultdict(list)
     for begin, end in kernels.values():
-        groups[begin["run_id"], begin["task_slot"]].append((begin, end))
+        groups[begin["run_id"], begin["task_slot"], begin["task_id"]].append((begin, end))
     return groups
 
 
@@ -74,7 +74,7 @@ def check_compressor(path, entry, devices, members, *, batches, collect):
     runs = defaultdict(list)
     # The L3 ring allocates monotonic slots within each run. Execution order
     # comes from the paired kernel events, independent of slot allocation.
-    for (run, slot), group in sorted(groups.items()):
+    for (run, slot, _task), group in sorted(groups.items()):
         assert _covers(group, expected) and len(group) == len(expected), (run, slot)
         runs[run].append(((run, slot), _bounds(group)))
     assert len(runs) == batches
@@ -90,11 +90,15 @@ def _sequence(path, devices, phases):
     matched = []
     for name, expected in phases:
         for _, group in remaining:
+            # K runs on child 0. Other children may already be waiting on the
+            # next single-PE domain fence with the same local task ID.
+            if name == "K pipeline":
+                group = [pair for pair in group if pair[0]["group_index"] == 0]
             cohort = (
                 _covers(group, expected)
                 if len({d for d, _, _ in expected}) == 4
                 else {endpoint(begin) for begin, _ in group} == expected
-                and all(begin["group_size"] == 1 for begin, _ in group)
+                and all(begin["group_size"] in (1, 4) and begin["group_index"] == 0 for begin, _ in group)
             )
             if cohort and len(group) == len(expected):
                 matched.append((name, _bounds(group)))

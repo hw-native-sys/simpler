@@ -166,10 +166,7 @@ def run_case(
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            handles = compiled.register(worker, [len(binding.members)], kernel_id=inputs.get("kernel_id", 4))
-            delivery_handles, writeback_handles = binding.register_transport(
-                worker, build_dir=work / "transport-build", pto_isa_root=pto_isa_root
-            )
+            handles = binding.register(worker, compiled)
             producer_handles = {}
             if producer is not None:
                 producer_handles = tensor_transfer.build(
@@ -183,8 +180,6 @@ def run_case(
                     handles,
                     config,
                     dependencies=ready,
-                    delivery_handles=delivery_handles,
-                    writeback_handles=writeback_handles,
                 )
 
             worker.submit(launch).wait(timeout=600)

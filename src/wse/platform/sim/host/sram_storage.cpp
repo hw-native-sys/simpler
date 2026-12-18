@@ -146,7 +146,7 @@ SramStorage::Mapping SramStorage::map_shared(
         entry = space;
     }
     if (!previous.bytes) {
-        const BackingId current{backing.st_dev, backing.st_ino, file_bytes};
+        const BackingId current{static_cast<uint64_t>(backing.st_dev), backing.st_ino, file_bytes};
         if (pwrite(meta, &current, sizeof(current), slot) != sizeof(current))
             throw std::runtime_error("cannot publish WSE session backing identity");
     }
@@ -338,7 +338,7 @@ void SramStorage::bind_group_memory(int32_t device_id) {
         domain_sync_bytes, sync_fd, sync_path, session_layout, domain_sync_bytes, 0, session_bytes,
         domain_offset + stride + domain_sram_bytes, 2 + 2 * home_ordinal, private_sync
     );
-    global_backing_ = GlobalMemoryBacking{domain_id, info.st_dev, info.st_ino, charge_capacity};
+    global_backing_ = GlobalMemoryBacking{domain_id, static_cast<uint64_t>(info.st_dev), info.st_ino, charge_capacity};
 }
 
 void SramStorage::initialize(uint32_t device_id) {

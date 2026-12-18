@@ -105,7 +105,6 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
     )
     outputs = c1_cache.cache_outputs(main, index, page_tables=False)
     compressor_entry = programs["compressor"].register(worker)
-    k_handles = programs["k"].register(worker, (8,))
     for batch, data in enumerate(inputs["batches"]):
         batch_work = work / f"batch_{batch}"
         batch_work.mkdir(parents=True, exist_ok=True)
@@ -142,22 +141,10 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
             else:
                 raise AssertionError("K must reject overlapping C1 normalized source before uploading private fields")
         key = k.prepare(worker, arguments, workspace_offset=0x400000 + batch * 0x40000, device_ids=device_ids)
-        delivery_handles, writeback_handles = key.register_transport(
-            worker, build_dir=batch_work / "k-transport", pto_isa_root=pto_isa_root
-        )
+        k_handles = key.register(worker, programs["k"])
 
-        def launch_k(
-            orch,
-            _args,
-            _config,
-            key=key,
-            config=config,
-            delivery_handles=delivery_handles,
-            writeback_handles=writeback_handles,
-        ):
-            return key.launch(
-                orch, k_handles, config, delivery_handles=delivery_handles, writeback_handles=writeback_handles
-            )
+        def launch_k(orch, _args, _config, key=key, config=config, k_handles=k_handles):
+            return key.launch(orch, k_handles, config)
 
         worker.submit(launch_k).wait(timeout=600)
         latest, reader = read_latest(

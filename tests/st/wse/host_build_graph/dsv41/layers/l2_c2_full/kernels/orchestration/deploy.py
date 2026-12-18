@@ -191,19 +191,10 @@ def _publish_key(binding, projection, latent, pages, options):
         workspace_offset=binding.offset("k"),
         global_offset=binding.next_global_offset,
     )
-    handles = binding.built["index_project"].k.register(
-        worker, (len(stage.members),), kernel_id=indexer_qw.KERNEL_IDS["k"]
-    )
-    delivery, writeback = stage.register_transport(
-        worker, build_dir=binding.build_dir / "key", pto_isa_root=binding.pto_isa_root
-    )
+    handles = stage.register(worker, binding.built["index_project"].k)
     config = binding.config_for("key")
-    run = worker.submit(
-        lambda orch, _args, _config: stage.launch(
-            orch, handles, config, delivery_handles=delivery, writeback_handles=writeback
-        )
-    )
-    binding.complete(run, registrations=(*handles.values(), *delivery.values(), *writeback.values()))
+    run = worker.submit(lambda orch, _args, _config: stage.launch(orch, handles, config))
+    binding.complete(run, registrations=(handles.handle,))
     binding.stages["key"] = stage
     binding.next_global_offset = stage.next_global_offset
 

@@ -131,7 +131,7 @@ def _check_consumer(worker, deployment, source_payloads, expected):
 
 
 def _generation(
-    worker, hc_handle, entry, work, generation, members, previous_addresses, *, chip_level, device_ids=(0, 1, 2, 3)
+    worker, hc_handle, compiled, work, generation, members, previous_addresses, *, chip_level, device_ids=(0, 1, 2, 3)
 ):
     operands = fixture(41080 + generation)
     binding = hc_program.deploy(
@@ -189,7 +189,7 @@ def _generation(
     addresses = [address.base for address in deployment.addresses]
     if previous_addresses is not None:
         assert addresses == previous_addresses
-    completion = deployment.launch(entry, config=consumer_config)
+    completion = deployment.launch(deployment.register(worker, compiled), config=consumer_config)
     completion.wait(timeout=600)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
@@ -254,7 +254,6 @@ def run_resident(work, *, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 
             num_sub_workers=0,
         )
         hc_handle = worker.register(hc_callable)
-        entry = compiled.register(worker)
         worker.init()
         # Logical K64 ranks retain their source order; only physical placement
         # swaps Device 0/1 within each quartet. Device 2/3 remain local routes.
@@ -264,7 +263,7 @@ def run_resident(work, *, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 
             record, addresses = _generation(
                 worker,
                 hc_handle,
-                entry,
+                compiled,
                 work,
                 generation,
                 members,

@@ -37,7 +37,7 @@ def read(worker, endpoint, dtype, shape):
     host = worker.create_buffer(endpoint.nbytes)
     try:
         worker.copy_from(host, endpoint.address)
-        raw = bytes(host.shm.buf)
+        raw = bytes(host.host_view())
     finally:
         worker.release_buffer(host)
     if dtype == "bf16":

@@ -18,7 +18,6 @@ from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head import program as operator_program
 
 from . import application
@@ -53,7 +52,6 @@ def run_case(
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
-    publisher = exchange.build(build_dir=work / "exchange-build", pto_isa_root=pto_isa_root)
     with Worker(
         level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
     ) as worker:
@@ -68,17 +66,13 @@ def run_case(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        binding = publication_handles = None
+        binding = None
 
         def run(inputs):
-            nonlocal binding, publication_handles
-            # Each submission reuses the same operands with fresh publication dependencies.
+            nonlocal binding
             if binding is None:
                 binding = program.prepare(worker, inputs, device_ids=device_ids)
-                publication_handles = publisher.register(worker, binding.publication.counts)
-            worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, publication_handles, config)).wait(
-                timeout=3600
-            )
+            worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config)).wait(timeout=3600)
             values = {1072: [], 1088: []}
             for rank, width in enumerate(binding.widths):
                 child, core, device = binding.placement[rank]

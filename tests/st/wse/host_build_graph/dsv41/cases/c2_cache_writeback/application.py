@@ -174,7 +174,6 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
     memories = require_die(worker, device_ids)
     comp_entry = programs["compressor"].register(worker)
     built = programs["indexer"]
-    k_handles = built.k.register(worker, (8,), kernel_id=indexer_qw.KERNEL_IDS["k"])
     main = c1_cache.bind_main_cache(
         worker,
         inputs["pool"],
@@ -259,15 +258,13 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
             global_offset=(128 + batch * 64) * 1024**2,
             device_ids=device_ids,
         )
-        delivery, writeback = key.register_transport(worker, build_dir=work / "build-index-transfer", pto_isa_root=pin)
+        k_handles = key.register(worker, built.k)
 
         def launch(orch, _args, _config):
             key.launch(
                 orch,
                 k_handles,
                 _named_config(config, f"batch_{batch}/prepare"),
-                delivery_handles=delivery,
-                writeback_handles=writeback,
             )
 
         worker.submit(launch).wait(timeout=600)

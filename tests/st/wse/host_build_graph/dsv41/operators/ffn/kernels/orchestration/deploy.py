@@ -17,6 +17,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common.deployment import EXPERT_UP, balanced_expert_placement, require_die
 from .....common.exchange import native
+from .....common.operator_tasks import Pipeline
 from .....common.peer_binding import Region
 from .....common.tensor_transfer import Endpoint
 
@@ -148,59 +149,29 @@ class Binding:
         return self.metadata[0].address.base + self.metadata[0].nbytes + 256 - self.arenas[0].address.base
 
     def register(self, worker, program):
-        exchange_counts = self.counts.counts
-        if self.relocation is not None:
-            exchange_counts |= self.relocation.counts
-        for plan in (*self.gathers, *self.publications):
-            exchange_counts |= plan.counts
-        return dict(
-            core=program.register(worker, range(1, 31)),
-            exchange=program.exchange.register(worker, exchange_counts),
-        )
+        plan = Pipeline(self.device_ids, program)
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        ready = tuple(dependencies)
         if self.relocation is not None:
-            ready = self.relocation.launch(orch, handles["exchange"], config, dependencies=ready)
-        ready = self.counts.launch(orch, handles["exchange"], config, dependencies=ready)
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
-        ready = _launch(self, orch, handles["core"], 44, range(120), config, ready)
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
+            plan.gather(self.relocation)
+            plan.fence()
+        plan.gather(self.counts)
+        plan.expert(self, 44, range(120))
+        plan.fence()
         for slot, (producers, consumers) in enumerate(zip(EXPERT_UP, DOWN_GROUPS, strict=True)):
-            consumers = tuple(sorted(consumers)) if self.keep_down_shards else consumers
+            if self.keep_down_shards:
+                consumers = tuple(sorted(consumers))
             members = producers + tuple(rank for rank in consumers if rank not in producers)
-            published = self.gathers[slot].launch(orch, handles["exchange"], config, dependencies=ready)
-            ready = _launch(
-                self,
-                orch,
-                handles["core"],
-                46,
-                members,
-                config,
-                published,
-                slot=slot,
-                barriers=True,
-                peers=self.gather_peers[slot],
-            )
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
-        ready = _launch(self, orch, handles["core"], 47, range(120), config, ready)
+            plan.expert(self, 46, members, slot=slot, peers=self.gather_peers[slot])
+        plan.fence()
+        plan.expert(self, 47, range(120))
         if not self.keep_down_shards:
-            ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
+            plan.fence()
             for slot, consumers in enumerate(DOWN_GROUPS):
-                published = self.publications[slot].launch(orch, handles["exchange"], config, dependencies=ready)
-                ready = _launch(
-                    self,
-                    orch,
-                    handles["core"],
-                    48,
-                    consumers,
-                    config,
-                    published,
-                    slot=slot,
-                    barriers=True,
-                    peers=self.publish_peers[slot],
-                )
-        return ready
+                plan.expert(self, 48, consumers, slot=slot, peers=self.publish_peers[slot])
+        return plan.register(worker, {entry: program.core for entry in program.entries})
+
+    def launch(self, orch, submission, config, *, dependencies=()):
+        return submission.launch(orch, config, dependencies)
 
     def resident_outputs(self):
         result = {}
