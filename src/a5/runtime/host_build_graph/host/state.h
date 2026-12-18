@@ -993,9 +993,7 @@ inline int publish_calendar_state(
             for (size_t i = 0; i < urma_domains.size(); ++i)
                 bindings[i] = urma_domains[i].binding;
             control->urma = {bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size()), 0};
-            control->urma_drain = {};
-            api->urma.report_address = device_base + layout.control_offset + offsetof(PercounterControl, urma_drain);
-            api->urma.report_epoch = control->async_run_epoch;
+            control->urma_report_address = api->urma.report_address();
             runtime->add_pending_metadata(
                 static_cast<std::byte *>(device_state) + bindings_offset, bindings, bindings_end - bindings_offset,
                 HostPhaseKind::Count, {}

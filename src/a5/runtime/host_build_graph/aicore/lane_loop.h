@@ -254,12 +254,12 @@ inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t
 
 inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
     __gm__ PercounterControl *control, int block_idx, uint64_t group_offset, uint64_t entries_offset,
-    uint64_t run_epoch, uint32_t cluster_count
+    uint64_t generation, uint32_t cluster_count
 ) {
     using pto2::resident::AsyncGroupData;
     const uint64_t lane = static_cast<uint64_t>(block_idx);
     auto *record = scheduler_state_at<AsyncGroupData>(control, group_offset);
-    record->run_epoch = run_epoch;
+    record->generation = generation;
     record->task_ref = 0;
     record->group_index = static_cast<uint32_t>(lane);
     record->block_index = 0;
@@ -292,7 +292,7 @@ struct PercounterLaneBinding {
     __gm__ pto2::resident::AsyncGroupData *group;
     uint64_t group_offset;
     uint64_t entries_offset;
-    uint64_t run_epoch;
+    uint64_t generation;
     __gm__ TaskTimingRecord *task_timing_slots;
     __gm__ PercounterCounter *counters;
     __gm__ PercounterAsyncCompletion *async_completions;
@@ -333,22 +333,24 @@ percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_i
 #endif
 }
 
-inline __aicore__ PercounterLaneBinding
-percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx, uint32_t cluster_count) {
+inline __aicore__ PercounterLaneBinding percounter_prepare_lane_binding(
+    __gm__ PercounterControl *control, int block_idx, uint32_t cluster_count, uint32_t previous
+) {
     const uint64_t worker = static_cast<uint64_t>(block_idx);
     const uint64_t group_offset = control->async_groups_offset + worker * sizeof(pto2::resident::AsyncGroupData);
     const uint64_t entries_offset =
         control->async_entries_offset + worker * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
-    const uint64_t run_epoch = control->async_run_epoch;
-    // The host owns these fields. AICPU publishes topology and endpoints at START.
+    // Each lane samples the same lifecycle word before READY. Bias the even START by one
+    // so an absent writer stays distinguishable even when START wraps to zero.
+    const uint64_t generation = aicore_lifecycle_next_start(previous) + 1U;
     PercounterLaneBinding binding{};
     if (control->async_groups_offset >= sizeof(PercounterControl)) {
         binding.group =
-            percounter_init_async_record(control, block_idx, group_offset, entries_offset, run_epoch, cluster_count);
+            percounter_init_async_record(control, block_idx, group_offset, entries_offset, generation, cluster_count);
     }
     binding.group_offset = group_offset;
     binding.entries_offset = entries_offset;
-    binding.run_epoch = run_epoch;
+    binding.generation = generation;
     const uint64_t timing_offset = control->task_timing_offset;
     if (timing_offset != 0)
         binding.task_timing_slots =
@@ -656,7 +658,7 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
 }
 #endif
 
-// Only Host-authored data and this lane's private SSBUF context are needed here.
+// The lane can bind its private SSBUF context from the pre-START snapshot.
 // Do not touch the AICPU's replica map or assembled Graph rows before START.
 inline __aicore__ void percounter_prepare_lane_context(
     LaneConfig &cfg, __gm__ PercounterControl *control, int block_idx, const PercounterLaneBinding &binding,
@@ -691,7 +693,7 @@ inline __aicore__ void percounter_prepare_lane_context(
     context->global.async_present = 1;
     context->global.async_image_address = reinterpret_cast<uint64_t>(control);
     context->global.async_image_bytes = binding.image_bytes;
-    context->global.async_run_epoch = binding.run_epoch;
+    context->global.async_generation = binding.generation;
     context->global.async_group_offset = binding.group_offset;
     context->global.async_group_index = static_cast<uint32_t>(block_idx);
     context->global.async_output_capture_refused = 0;
@@ -977,7 +979,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     if (valid_control) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         if constexpr (!Empty)
-            binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
+            binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters), previous);
 
         if constexpr (early) {
             SchedulerClusterCoordinate coordinate{-1, -1};

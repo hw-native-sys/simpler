@@ -96,10 +96,11 @@ struct ChannelDeleter {
 };
 std::unordered_map<HcclComm, std::unique_ptr<ChannelState, ChannelDeleter>> channels;
 std::unordered_map<void *, size_t> mappings;
-constexpr size_t kOwnerFixtureBytes = 2 * sizeof(UrmaRowOwner);
+constexpr size_t kOwnerFixtureBytes = (2 + 1) * sizeof(UrmaRowOwner);  // Two rows and their drain report.
 constexpr size_t kOwnerFixtureAllocation = kOwnerFixtureBytes + alignof(UrmaRowOwner) - 1;
 bool fail_owner_allocation = false;
 bool fail_owner_clear = false;
+bool fail_report_clear = false;
 int physical_handles = 0;
 bool fail_get_device = false;
 struct PhysicalAllocation {};
@@ -189,6 +190,7 @@ static bool queue_contents_idle(const UrmaRunLease &lease) {
 
 extern "C" aclError aclrtMemset(void *out, size_t, int32_t value, size_t bytes) {
     if (bytes == kOwnerFixtureBytes && fail_owner_clear) return ACL_ERROR_FAILURE;
+    if (bytes == sizeof(UrmaDrainReport) && fail_report_clear) return ACL_ERROR_FAILURE;
     std::memset(out, value, bytes);
     return ACL_SUCCESS;
 }
@@ -446,13 +448,30 @@ static void test_overlapping_domains(CommHandle h, const std::vector<uint32_t> &
         };
         UrmaRunLease held, next;
         assert(acquire_hbg_urma_run(h, both + 1, 1, &held, true) == 0 && held.domains.size() == 1);
+        assert(held.report_address() == second.urma_drain_report);
+        auto &first_report = *new (reinterpret_cast<void *>(first.urma_drain_report)) UrmaDrainReport{};
+        auto &second_report = *new (reinterpret_cast<void *>(second.urma_drain_report)) UrmaDrainReport{};
+        first_report.state = second_report.state = UrmaDrainState::READY;
+        first_report.published = second_report.published = 1;
         assert(acquire_hbg_urma_run(h, both, 3, &next, true) == COMM_DOMAIN_ADMISSION_STOPPED && next.domains.empty());
+        assert(first_report.published == 1 && second_report.published == 1);
         assert(acquire_hbg_urma_run(h, both, 1, &next, true) == 0 && next.domains.size() == 1);
+        assert(!first_report.published && second_report.published == 1);
+        first_report.state = UrmaDrainState::READY;
+        first_report.published = 1;
         next.retire_queues();
         next = {};
         held.retire_queues();
         held = {};
+        fail_report_clear = true;
+        assert(acquire_hbg_urma_run(h, both, 3, &next, true) == PTO_RUNTIME_ERR_INTERNAL && next.domains.empty());
+        assert(!first.urma_run_active && !second.urma_run_active);
+        assert(first.active_urma_leases == 0 && second.active_urma_leases == 0);
+        fail_report_clear = false;
         assert(acquire_hbg_urma_run(h, both, 3, &next, true) == 0 && next.domains.size() == 2);
+        assert(next.report_address() == first.urma_drain_report);
+        assert(!first_report.published && first_report.state == UrmaDrainState::UNPROVEN);
+        assert(second_report.published == 1 && second_report.state == UrmaDrainState::READY);
         assert(next.domains[0].binding.workspace == reinterpret_cast<uint64_t>(first.urma_workspace.addr));
         assert(next.domains[1].binding.workspace == reinterpret_cast<uint64_t>(second.urma_workspace.addr));
         assert(next.domains[0].binding.local_rank == 1 && next.domains[1].binding.local_rank == bc_rank);
@@ -464,6 +483,7 @@ static void test_overlapping_domains(CommHandle h, const std::vector<uint32_t> &
         assert(queue_contents_idle(next));
         next.retire_queues();
         assert(acquire_hbg_urma_run(h, both + 1, 1, &held, true) == 0);
+        assert(!second_report.published && second_report.state == UrmaDrainState::UNPROVEN);
         ++channel.sq_head;
         assert(queue_contents_idle(next) && !queue_contents_idle(held));  // The successor owns these submissions.
         assert(comm_release_domain_windows(h, 3, 2, bc_rank) == COMM_DOMAIN_ADMISSION_STOPPED);
@@ -511,6 +531,8 @@ int main(int argc, char **argv) {
         releasing->nranks = 2;
         h.domain_allocations.emplace(1, releasing);
         auto unrelated = std::make_shared<DomainAllocation>();
+        alignas(128) UrmaDrainReport report{};
+        unrelated->urma_drain_report = reinterpret_cast<uint64_t>(&report);
         unrelated->published_urma_context = 0x8000;
         unrelated->initialized = true;
         h.domain_allocations.emplace(2, unrelated);
@@ -712,6 +734,7 @@ int main(int argc, char **argv) {
         assert(rc == COMM_INITIALIZATION_ABORT_REQUIRED && ctx == 0 && base == 0 && size == 0);
         const auto &allocation = *h->domain_allocations.at(id);
         assert(!allocation.initialized && allocation.urma_workspace.addr != nullptr && !allocation.urma_row_owner);
+        assert(!allocation.urma_drain_report);
         assert((allocation.urma_row_owner_storage != nullptr) == fail_owner_clear);
         assert(child_comms.size() == 1 && !registrations.empty() && destroy_calls == 0 && unsafe_frees == 0);
         assert(comm_abort_domain_windows(h, id, 2, 0) == 0);
@@ -813,6 +836,9 @@ int main(int argc, char **argv) {
 
         assert(acquire_hbg_urma_run(h, &ctx, 1, &lease, true) == 0 && lease.domains.size() == 1);
         const auto &binding = lease.domains.front().binding;
+        assert(mappings.at(allocation.urma_row_owner_storage) == kOwnerFixtureAllocation);
+        assert(allocation.urma_drain_report == binding.row_owner + 2 * sizeof(UrmaRowOwner));
+        assert(allocation.urma_drain_report % alignof(UrmaRowOwner) == 0);
         assert(binding.workspace == reinterpret_cast<uint64_t>(allocation.urma_workspace.addr));
         assert(
             binding.row_owner == allocation.urma_row_owner &&
@@ -889,7 +915,7 @@ int main(int argc, char **argv) {
         assert(rc == 0 && ctx != 0);
         const auto &allocation = *h->domain_allocations.at(id);
         assert(mappings.at(allocation.urma_workspace_addr) == allocation.urma_workspace.bytes);
-        assert(allocation.urma_row_owner_storage == nullptr && allocation.urma_row_owner == 0);
+        assert(!allocation.urma_row_owner_storage && !allocation.urma_row_owner && !allocation.urma_drain_report);
         const auto saved = mappings.size();
         assert(registrations.size() == 1 && child_comms.size() == 1);
         if (scenario == "undrained" || scenario == "cqe_pending") {

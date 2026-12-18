@@ -776,15 +776,20 @@ A5 HBG URMA bindings are supported by Worker and eager native runs
 for a matching live URMA domain context before acquiring its queue claim or
 domain lease.
 
-AICPU publishes a 64-byte report for this image's epoch. The eager AICPU stream
-copies it to Run-owned Host storage ahead of its existing completion event.
-A physical poll reads the completed report from Host storage.
-A matching `READY` report releases the queue claim. Host copy-back still
-holds the domain and its operands through their last use.
+Each domain reserves one 128-byte slot after its queue row owners. After
+acquiring all exclusive queue claims, Host clears the first domain's 64-byte
+drain report in that slot. A failed clear releases all claims before launch.
+For a multi-domain Run this single report covers all claimed queues.
+
+The last AICPU participant flushes the aggregate verdict and diagnostics,
+then sets `published` to 1. The eager AICPU stream copies the report to
+Run-owned Host storage ahead of its existing completion event. A physical
+poll reads that copy. Only a published `READY` releases the queue claims.
+Host copy-back still holds the domains and operands through their last use.
 
 If the cores do not acknowledge retirement or AICPU cannot prove the queues
 empty, the Run keeps its queue claim, domain and borrowed buffers. A missing
-or stale report gives the same ownership outcome. The observer preserves an
+or unpublished report gives the same ownership outcome. The observer preserves an
 earlier execution error and otherwise reports a URMA drain failure.
 
 An AIV can stop while preparing an SQ submission. Advancing only

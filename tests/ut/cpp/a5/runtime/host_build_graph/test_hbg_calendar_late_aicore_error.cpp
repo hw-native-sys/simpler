@@ -538,12 +538,11 @@ protected:
     }
 
     void run_non_last_timeout_case(bool with_urma) {
-        constexpr uint64_t kUrmaEpoch = 0x5100'0000'0000'0007ULL;
         HbgUrmaShutdownQueueFixture urma_queue;
 
         begin_run(2, reinterpret_cast<uint64_t>(&result_storage));
         if (with_urma) {
-            urma_queue.init(kUrmaEpoch);
+            urma_queue.init();
             urma_queue.post();
             runtime.publish_scheduler_bootstrap(
                 SCHEDULER_RUNTIME_MODE_CALENDAR, HbgUrmaShutdownQueueFixture::address(&urma_queue.image.control),
@@ -589,8 +588,8 @@ protected:
         EXPECT_EQ(executor.aicpu_thread_num_, 2);
         EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
         if (with_urma) {
-            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, 0u);
-            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::UNPROVEN);
+            EXPECT_EQ(urma_queue.report.published, 0u);
+            EXPECT_EQ(urma_queue.report.state, UrmaDrainState::UNPROVEN);
             EXPECT_EQ(urma_queue.sq_tail, 0u);
             EXPECT_EQ(urma_queue.cq_tail, 0u);
             EXPECT_EQ(urma_queue.cq_db, 0u);
@@ -607,8 +606,8 @@ protected:
         EXPECT_EQ(executor.aicpu_thread_num_, 2);
         EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
         if (with_urma) {
-            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, 0u);
-            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::UNPROVEN);
+            EXPECT_EQ(urma_queue.report.published, 0u);
+            EXPECT_EQ(urma_queue.report.state, UrmaDrainState::UNPROVEN);
             EXPECT_EQ(urma_queue.sq_tail, 0u);
             EXPECT_EQ(urma_queue.cq_tail, 0u);
             EXPECT_EQ(urma_queue.cq_db, 0u);
@@ -626,8 +625,8 @@ protected:
         EXPECT_EQ(terminal.code, -SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
         if (with_urma) {
-            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::READY);
-            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, kUrmaEpoch);
+            EXPECT_EQ(urma_queue.report.state, UrmaDrainState::READY);
+            EXPECT_EQ(urma_queue.report.published, 1u);
             EXPECT_EQ(urma_queue.sq_tail, 1u);
             EXPECT_EQ(urma_queue.cq_tail, 1u);
             EXPECT_EQ(urma_queue.cq_db, 1u);
@@ -726,11 +725,11 @@ protected:
         executor.reset_entry_state();
         image.init(0, &progress_word);
         if (with_urma) {
-            queue.init(43);
+            queue.init();
             queue.post();
             image.binding = queue.image.binding;
             image.control.urma = {offsetof(OneshotMockImage, binding), 1, 0};
-            image.control.async_run_epoch = queue.image.control.async_run_epoch;
+            image.control.urma_report_address = queue.image.control.urma_report_address;
         }
         for (int w = 0; w < kWorkers; ++w)
             reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
@@ -1410,7 +1409,7 @@ TEST_F(OneshotRun, OneshotUrmaStallDoesNotDrainLiveQueues) {
     const int peer_rc = executor.run(&runtime);
     EXPECT_EQ(peer_rc, rc);
     EXPECT_EQ(finish(rc, peer_rc).code, rc);
-    EXPECT_EQ(image.control.urma_drain.state, UrmaDrainState::CORES_NOT_RETIRED);
+    EXPECT_EQ(queue.report.state, UrmaDrainState::CORES_NOT_RETIRED);
     EXPECT_EQ(queue.sq_tail, 0u);
     EXPECT_EQ(queue.cq_tail, 0u);
     EXPECT_EQ(queue.cq_db, 0u);
@@ -1446,8 +1445,8 @@ TEST_F(OneshotRun, OneshotUrmaWaitFollowsTheActivePartitionProgress) {
     EXPECT_FALSE(exited());
     EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE);
     EXPECT_EQ(finish(rc, peer_rc).state, DeviceRunTerminalState::Succeeded);
-    EXPECT_EQ(image.control.urma_drain.state, UrmaDrainState::READY);
-    EXPECT_EQ(image.control.urma_drain.completed_epoch, 43u);
+    EXPECT_EQ(queue.report.state, UrmaDrainState::READY);
+    EXPECT_EQ(queue.report.published, 1u);
     EXPECT_EQ(queue.sq_tail, 1u);
     EXPECT_EQ(queue.cq_tail, 1u);
     EXPECT_EQ(queue.cq_db, 1u);

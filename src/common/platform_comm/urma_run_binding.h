@@ -33,9 +33,9 @@ enum class UrmaDrainReason : uint32_t {
     BUDGET,
 };
 
-// The last AICPU participant publishes the epoch after the verdict and its diagnostic fields.
+// Cleared on queue acquisition. The last AICPU participant sets published to 1 after flushing the verdict.
 struct alignas(64) UrmaDrainReport {
-    uint64_t completed_epoch{0};
+    uint64_t published{0};
     UrmaDrainState state{UrmaDrainState::UNPROVEN};
     uint32_t domain_index{0};
     uint32_t row{0};
@@ -51,7 +51,7 @@ struct alignas(64) UrmaDrainReport {
 };
 static_assert(std::is_trivially_copyable_v<UrmaDrainReport> && std::is_standard_layout_v<UrmaDrainReport>);
 static_assert(sizeof(UrmaDrainReport) == 64 && alignof(UrmaDrainReport) == 64);
-static_assert(__builtin_offsetof(UrmaDrainReport, completed_epoch) == 0);
+static_assert(__builtin_offsetof(UrmaDrainReport, published) == 0);
 static_assert(__builtin_offsetof(UrmaDrainReport, state) == 8);
 static_assert(__builtin_offsetof(UrmaDrainReport, owner) == 48);
 

@@ -106,7 +106,7 @@ static __aicore__ inline GlobalContext load_global_context(__gm__ int64_t *) {
     return {
         context->global.sub_block_id,        context->global.async_present,
         context->global.async_image_address, context->global.async_image_bytes,
-        context->global.async_run_epoch,     context->global.async_group_offset,
+        context->global.async_generation,    context->global.async_group_offset,
         context->global.async_group_index,   context->global.async_output_capture_refused,
     };
 }

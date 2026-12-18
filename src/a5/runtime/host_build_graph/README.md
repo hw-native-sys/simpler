@@ -161,6 +161,15 @@ these stores and its identity before publishing `aicore_done`. A single
 `retired_lifecycle` when invalidating a report whose startup markers remained
 nonzero).
 
+Each lane reuses that sample to compute the same next `START` as the AICPU.
+It initializes its asynchronous registration scratch and SSBUF context with
+`START + 1`. This keeps zero reserved for an absent writer even when `START`
+wraps. Replaying the same Host image therefore refreshes the lane's registration
+state without another SoC SRAM read. Writers and reservations are local to
+the invocation. The lane checks the generation and group index on access and
+the serial on each reservation. Generations can repeat after wraparound or a
+lease change.
+
 On normal completion in `Start`, each active lane derives its `EXIT` generation
 from `START` (`launch_signal | AICORE_LIFECYCLE_EXIT_BIT`), clears its startup
 handshake markers (`aicore_done`, `aicpu_ready`), writes any nonzero

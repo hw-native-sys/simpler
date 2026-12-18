@@ -207,7 +207,7 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
     rejected_exit_ = reinterpret_cast<uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
     if (lifecycle_notify_ != nullptr) {
         const uint32_t prior = __atomic_load_n(lifecycle_notify_, __ATOMIC_RELAXED);
-        lifecycle_start_ = (prior + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
+        lifecycle_start_ = aicore_lifecycle_next_start(prior);
         const bool monotonic_calendar =
             teardown_gate_history_state_ != TeardownGateHistoryState::kEmpty && teardown_gates_ != nullptr &&
             shared_state_generation_ != 0 && shared_state_generation_ == last_shared_state_generation_ &&

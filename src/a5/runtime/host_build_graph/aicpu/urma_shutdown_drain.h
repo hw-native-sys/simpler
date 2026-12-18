@@ -181,12 +181,14 @@ inline UrmaDrainReport merge_shutdown_urma_reports(const UrmaDrainReport *report
     return merged;
 }
 
-inline UrmaDrainState publish_shutdown_urma_report(PercounterControl &control, const UrmaDrainReport &report) {
-    const AicpuQueueMemory memory;
-    control.urma_drain = report;
-    cache_flush_range(&control.urma_drain, sizeof(control.urma_drain));
+inline UrmaDrainState publish_shutdown_urma_report(const PercounterControl &control, const UrmaDrainReport &report) {
+    const uint64_t address = control.urma_report_address;
+    if (address == 0 || address % alignof(UrmaDrainReport) != 0) return UrmaDrainState::FAILED;
+    auto *target = reinterpret_cast<UrmaDrainReport *>(address);
+    *target = report;
+    cache_flush_range(target, sizeof(*target));
     comm::async::HostAtomicIo{}.device_barrier();
-    memory.write(reinterpret_cast<uint64_t>(&control.urma_drain.completed_epoch), control.async_run_epoch);
+    AicpuQueueMemory{}.write(address, uint64_t{1});
     return report.state;
 }
 
