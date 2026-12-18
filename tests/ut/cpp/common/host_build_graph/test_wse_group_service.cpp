@@ -100,6 +100,7 @@ struct Image {
     wse::GroupMember members[4]{};
     WseNodePlan node{};
     WseBlockPlan block[4]{};
+    uint32_t group_index = 0;
     explicit Image(uint32_t count = 2, uint32_t device = 0) {
         descriptor.graph.task_count = 1;
         descriptor.nodes_address = reinterpret_cast<uint64_t>(&node);
@@ -108,6 +109,8 @@ struct Image {
         descriptor.groups_offset = offsetof(Image, definition);
         definition.member_count = count;
         definition.members_offset = offsetof(Image, members);
+        node.group_count = 1;
+        node.groups_offset = offsetof(Image, group_index);
         node.block_plan_count = count;
         node.block_plans_offset = offsetof(Image, block);
         for (uint32_t i = 0; i < count; ++i) {
@@ -138,6 +141,152 @@ struct GroupServiceTest : testing::Test {
         std::filesystem::remove_all(directory, error);
     }
 };
+struct SharedImage {
+    WseGraphDescriptor descriptor{};
+    WseGroupPlan definition{};
+    wse::GroupMember members[4]{};
+    WseNodePlan nodes[2]{};
+    WseBlockPlan blocks[4]{};
+    uint32_t group_index = 0;
+    SharedImage() {
+        descriptor.graph.task_count = 2;
+        descriptor.nodes_address = reinterpret_cast<uint64_t>(nodes);
+        descriptor.descriptor_bytes = sizeof(*this);
+        descriptor.group_count = 1;
+        descriptor.groups_offset = offsetof(SharedImage, definition);
+        definition.member_count = 4;
+        definition.members_offset = offsetof(SharedImage, members);
+        for (uint32_t i = 0; i < 4; ++i) {
+            members[i] = {0, i, 0};
+            blocks[i].core_id = i;
+            blocks[i].thread_num = 1;
+            blocks[i].group_mask = 1;
+        }
+        for (uint32_t task = 0; task < 2; ++task) {
+            nodes[task].group_count = 1;
+            nodes[task].groups_offset = offsetof(SharedImage, group_index);
+            nodes[task].block_plan_count = 2;
+            nodes[task].block_plans_offset = offsetof(SharedImage, blocks) + 2 * task * sizeof(WseBlockPlan);
+        }
+    }
+};
+TEST_F(GroupServiceTest, TasksMayShareOneExplicitGroup) {
+    SharedImage image;
+    wse::GroupService service(directory, {0}, 4, 0, 4);
+    EXPECT_NO_THROW({
+        auto run = service.prepare(image.descriptor, identity(1), nullptr);
+        run->prepared();
+        run->await_ready();
+    });
+}
+TEST_F(GroupServiceTest, SharedTasksCompleteOneBarrierTogether) {
+    SharedImage image;
+    wse::GroupService service(directory, {0}, 4, 0, 4);
+    auto run = service.prepare(image.descriptor, identity(1), nullptr);
+    run->prepared();
+    run->await_ready();
+    auto port = run->port();
+    std::vector<std::thread> members;
+    std::atomic<uint32_t> contributions{0};
+    for (uint32_t core = 0; core < 4; ++core)
+        members.emplace_back([&, core] {
+            const auto task = core / 2;
+            EXPECT_EQ(port.size(port.context, task, 0), 4);
+            for (uint32_t round = 1; round <= 3; ++round) {
+                ++contributions;
+                port.sync(port.context, task, 0, core, 0);
+                EXPECT_EQ(contributions.load(), 4 * round);
+                port.sync(port.context, task, 0, core, 0);
+            }
+            port.depart(port.context, task, 1, core, 0);
+        });
+    for (auto &member : members)
+        member.join();
+}
+TEST_F(GroupServiceTest, DomainGroupSpansTwoTasksOnEachDevice) {
+    SharedImage image;
+    // Both Devices use identical Core/PE coordinates but contribute different ranks.
+    for (uint32_t rank = 0; rank < 4; ++rank)
+        image.members[rank] = {rank < 2 ? 0u : 3u, rank % 2, 0};
+    for (uint32_t task = 0; task < 2; ++task) {
+        image.nodes[task].block_plan_count = 1;
+        image.nodes[task].block_plans_offset = offsetof(SharedImage, blocks) + task * sizeof(WseBlockPlan);
+    }
+    wse::GroupService left(directory, {0, 3}, 2, 0, 4), right(directory, {0, 3}, 2, 3, 4);
+    auto a = left.prepare(image.descriptor, identity(1, 0, 2), nullptr);
+    auto b = right.prepare(image.descriptor, identity(1, 1, 2), nullptr);
+    a->prepared();
+    b->prepared();
+    a->await_ready();
+    b->await_ready();
+    const auto ports = std::array{a->port(), b->port()};
+    std::vector<std::future<void>> peers;
+    std::atomic<unsigned> contributions{};
+    for (uint32_t rank = 0; rank < 4; ++rank)
+        peers.push_back(std::async(std::launch::async, [&, rank] {
+            const auto &port = ports[rank / 2];
+            const auto task = rank % 2;
+            EXPECT_EQ(port.rank(port.context, task, 0, task, 0), rank);
+            ++contributions;
+            port.sync(port.context, task, 0, task, 0);
+            EXPECT_EQ(contributions.load(), 4u);
+            port.depart(port.context, task, 1, task, 0);
+        }));
+    for (auto &peer : peers)
+        EXPECT_NO_THROW(peer.get());
+}
+TEST_F(GroupServiceTest, SharedGroupRejectsTwoTasksOnOneCore) {
+    SharedImage image;
+    image.blocks[2].core_id = 0;
+    image.blocks[2].thread_pes[0] = 1;
+    image.members[2] = {0, 0, 1};
+    wse::GroupService service(directory, {0}, 4, 0, 4);
+    EXPECT_THROW(service.prepare(image.descriptor, identity(1), nullptr), std::invalid_argument);
+}
+TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
+    struct Image {
+        WseGraphDescriptor descriptor{};
+        WseGroupPlan definitions[3]{};
+        wse::GroupMember members[3]{{0, 0, 0}, {0, 0, 1}, {0, 1, 0}};
+        WseNodePlan nodes[2]{};
+        WseBlockPlan blocks[2]{};
+        uint32_t indices[3]{0, 1, 2};
+        Image() {
+            descriptor.graph.task_count = 2;
+            descriptor.nodes_address = reinterpret_cast<uint64_t>(nodes);
+            descriptor.descriptor_bytes = sizeof(*this);
+            descriptor.group_count = 3;
+            descriptor.groups_offset = offsetof(Image, definitions);
+            for (uint32_t index = 0; index < 3; ++index) {
+                definitions[index].id = index == 1 ? 1 : 0;
+                definitions[index].member_count = 1;
+                definitions[index].members_offset = offsetof(Image, members) + index * sizeof(wse::GroupMember);
+            }
+            for (uint32_t task = 0; task < 2; ++task) {
+                nodes[task].group_count = task == 0 ? 2 : 1;
+                nodes[task].groups_offset = offsetof(Image, indices) + task * 2 * sizeof(uint32_t);
+                nodes[task].block_plan_count = 1;
+                nodes[task].block_plans_offset = offsetof(Image, blocks) + task * sizeof(WseBlockPlan);
+                blocks[task].core_id = task;
+                blocks[task].thread_num = task == 0 ? 2 : 1;
+                blocks[task].group_mask = task == 0 ? 3 : 1;
+                blocks[task].thread_pes[1] = 1;
+            }
+        }
+    } image;
+    wse::GroupService service(directory, {0}, 2, 0, 4);
+    auto run = service.prepare(image.descriptor, identity(1), nullptr);
+    run->prepared();
+    run->await_ready();
+    auto port = run->port();
+    port.sync(port.context, 0, 0, 0, 0);
+    port.depart(port.context, 0, 3, 0, 0);
+    port.sync(port.context, 1, 0, 1, 0);
+    // The other lane of task 0 still owns Group 1, but does not belong to its old Group 0.
+    port.sync(port.context, 0, 1, 0, 1);
+    EXPECT_NO_THROW(port.depart(port.context, 0, 3, 0, 1));
+    port.depart(port.context, 1, 1, 1, 0);
+}
 TEST_F(GroupServiceTest, OrdinaryTopologyDoesNotUseCollectiveMaskLimit) {
     std::vector<int32_t> devices(33);
     std::iota(devices.begin(), devices.end(), 0);
@@ -210,7 +359,7 @@ TEST_F(GroupServiceTest, DomainGroupWaitsForLatePhysicalPeAndReusesItsId) {
                 if (rank == 3) late.wait();
                 const auto &port = ports[rank / 2];
                 for (uint32_t round = 0; round < 2; ++round)
-                    port.sync(port.context, 0, 2, 2 + rank % 2);
+                    port.sync(port.context, 0, 0, 2, 2 + rank % 2);
             }));
         bool first_three = false;
         {
@@ -297,7 +446,7 @@ TEST_F(GroupServiceTest, NonFourDeviceDomainsAndDisjointIdZeroBindingsAreIndepen
     for (const auto &run : runs) {
         const auto port = run->port();
         peers.push_back(std::async(std::launch::async, [port] {
-            port.sync(port.context, 0, 0, 0);
+            port.sync(port.context, 0, 0, 0, 0);
         }));
     }
     for (auto &peer : peers)
@@ -321,12 +470,12 @@ TEST_F(GroupServiceTest, DisjointDomainGroupsShareIdWithoutSharingFailure) {
     runs[0]->abort("first independent Group failed");
     const auto left = runs[2]->port(), right = runs[3]->port();
     auto peer = std::async(std::launch::async, [right] {
-        right.sync(right.context, 0, 0, 0);
+        right.sync(right.context, 0, 0, 0, 0);
     });
-    EXPECT_NO_THROW(left.sync(left.context, 0, 0, 0));
+    EXPECT_NO_THROW(left.sync(left.context, 0, 0, 0, 0));
     EXPECT_NO_THROW(peer.get());
     const auto failed = runs[1]->port();
-    EXPECT_THROW(failed.sync(failed.context, 0, 0, 0), std::runtime_error);
+    EXPECT_THROW(failed.sync(failed.context, 0, 0, 0, 0), std::runtime_error);
 }
 TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdReuse) {
     const std::vector<int32_t> devices{0, 2, 3};
@@ -362,7 +511,7 @@ TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdR
             if (read(go[0], &token, 1) != 1) _exit(32);
             run->await_ready();
             const auto port = run->port();
-            port.sync(port.context, 0, 0, 0);
+            port.sync(port.context, 0, 0, 0, 0);
             _exit(33);
         } catch (...) {
             _exit(34);
@@ -385,8 +534,8 @@ TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdR
     ASSERT_EQ(waitid(P_PID, child, &info, WEXITED | WNOWAIT), 0);
     ASSERT_EQ(info.si_status, SIGKILL);
     const auto port = run->port(), unrelated = other->port();
-    EXPECT_THROW(port.sync(port.context, 0, 0, 0), std::runtime_error);
-    EXPECT_NO_THROW(unrelated.sync(unrelated.context, 0, 0, 0));
+    EXPECT_THROW(port.sync(port.context, 0, 0, 0, 0), std::runtime_error);
+    EXPECT_NO_THROW(unrelated.sync(unrelated.context, 0, 0, 0, 0));
     run.reset();
     Image retry(1, 3);
     EXPECT_NO_THROW({
@@ -394,7 +543,7 @@ TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdR
         fresh->prepared();
         fresh->await_ready();
         const auto next = fresh->port();
-        next.sync(next.context, 0, 0, 0);
+        next.sync(next.context, 0, 0, 0, 0);
     });
     EXPECT_EQ(waitpid(child, nullptr, 0), child);
     for (const auto &pipe : {ready, go, arrived}) {
@@ -411,10 +560,10 @@ TEST_F(GroupServiceTest, LocalCoreMembersCompleteRepeatedBarriers) {
     const auto port = run->port();
     std::thread peer([&] {
         for (int i = 0; i < 3; ++i)
-            port.sync(port.context, 0, 1, 0);
+            port.sync(port.context, 0, 0, 1, 0);
     });
     for (int i = 0; i < 3; ++i)
-        port.sync(port.context, 0, 0, 0);
+        port.sync(port.context, 0, 0, 0, 0);
     peer.join();
 }
 TEST_F(GroupServiceTest, EachDeviceLeasesIdZeroConcurrentlyAcrossProcesses) {
@@ -440,7 +589,7 @@ TEST_F(GroupServiceTest, EachDeviceLeasesIdZeroConcurrentlyAcrossProcesses) {
                 run->await_ready();
                 auto port = run->port();
                 for (int i = 0; i < 3; ++i)
-                    port.sync(port.context, 0, 0, 0);
+                    port.sync(port.context, 0, 0, 0, 0);
                 run.reset();
                 _exit(0);
             } catch (const std::exception &error) {
@@ -478,7 +627,7 @@ TEST_F(GroupServiceTest, TraceOpenFailureDoesNotPreventCollective) {
         run->prepared();
         run->await_ready();
         const auto port = run->port();
-        port.sync(port.context, 0, 0, 0);
+        port.sync(port.context, 0, 0, 0, 0);
     });
 }
 TEST_F(GroupServiceTest, SharedTracePrefixRetainsBothPhysicalDevices) {
@@ -491,7 +640,7 @@ TEST_F(GroupServiceTest, SharedTracePrefixRetainsBothPhysicalDevices) {
         run->await_ready();
         auto port = run->port();
         for (int i = 0; i < 3; ++i)
-            port.sync(port.context, 0, 0, 0);
+            port.sync(port.context, 0, 0, 0, 0);
     }
     uint32_t files = 0;
     for (const auto &entry : std::filesystem::directory_iterator(output)) {
@@ -647,13 +796,13 @@ TEST_F(GroupServiceTest, TimeoutRechecksSatisfiedConditionUnderMutex) {
                 return race.allow_peer;
             });
         }
-        port.sync(port.context, 0, 1, 0);
+        port.sync(port.context, 0, 0, 1, 0);
         std::lock_guard lock(race.mutex);
         race.peer_finished = true;
         race.changed.notify_all();
     });
     deadline_race = &race;
-    EXPECT_NO_THROW(port.sync(port.context, 0, 0, 0));
+    EXPECT_NO_THROW(port.sync(port.context, 0, 0, 0, 0));
     peer.join();
     EXPECT_LE(race.deadline_seconds, 15);
     EXPECT_GE(race.deadline_seconds, -60);
@@ -667,20 +816,20 @@ TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
         run->await_ready();
         const auto port = run->port();
         std::thread peer([&] {
-            port.sync(port.context, 0, 1, 0);
+            port.sync(port.context, 0, 0, 1, 0);
         });
-        port.sync(port.context, 0, 0, 0);
+        port.sync(port.context, 0, 0, 0, 0);
         peer.join();
-        if (depart_first) port.depart(port.context, 1, 1, 0);
+        if (depart_first) port.depart(port.context, 0, 1, 1, 0);
         std::promise<void> waiting;
         auto reached = waiting.get_future();
         auto next = std::async(std::launch::async, [&] {
             if (!depart_first) admission_wait_signal = &waiting;
-            port.sync(port.context, 0, 0, 0);
+            port.sync(port.context, 0, 0, 0, 0);
         });
         if (!depart_first) {
             reached.wait();
-            port.depart(port.context, 1, 1, 0);
+            port.depart(port.context, 0, 1, 1, 0);
         }
         try {
             next.get();

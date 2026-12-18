@@ -276,3 +276,31 @@ def test_older_recording_requests_recapture_without_inferred_members(tmp_path):
     assert not records and not headers
     assert issues[0]["status"] == "mismatched"
     assert "recapture" in issues[0]["message"]
+
+
+def test_shared_group_round_spans_two_tasks(tmp_path):
+    header, rows = recording()
+    for row in rows:
+        row["task_id"] = row["rank"]
+        row["block_idx"] = 0
+        if row["kind"] == "startup":
+            row["rank"] = 0
+            row["member_count"] = 1
+    write(tmp_path, header, rows)
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "complete", trace["metadata"]
+    assert trace["metadata"]["barrier_rounds"] == 1
+    assert trace["metadata"]["startup_rounds"] == 2
+    waits = [e for e in trace["traceEvents"] if e.get("cat") == "wse.sync.barrier" and e["args"]["kind"] == "group"]
+    assert {e["args"]["task_id"] for e in waits} == {0, 1}
+
+
+def test_shared_group_release_cannot_move_to_another_task(tmp_path):
+    header, rows = recording()
+    for row in rows:
+        if row["kind"] == "group" and row["phase"] == "release" and row["rank"] == 1:
+            row["task_id"] = 99
+    write(tmp_path, header, rows)
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "mismatched"
+    assert any("endpoint or Block changed" in issue["message"] for issue in trace["metadata"]["diagnostics"])

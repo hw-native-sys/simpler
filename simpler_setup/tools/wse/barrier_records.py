@@ -224,7 +224,9 @@ def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
                 parent = tuple(row[k] for k in ("owner_instance_id", "run_id", "task_slot", "group_size"))
                 key = parent, "group", row["group_root_device"], binding, row["group_generation"], row["epoch"]
             else:
-                key = dispatch(row), row["kind"], row["task_id"], binding, row["group_generation"], row["epoch"]
+                # Only explicit Groups can rendezvous across tasks. Kernel matching still uses the task ID.
+                task = None if row["kind"] == "group" else row["task_id"]
+                key = dispatch(row), row["kind"], task, binding, row["group_generation"], row["epoch"]
             rounds[key].append(row)
     kernels = {}
     for key, pair in bounds.items():

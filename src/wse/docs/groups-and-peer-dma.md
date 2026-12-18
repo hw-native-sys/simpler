@@ -155,12 +155,23 @@ removed after every local prepare acknowledges completion, including mixed
 Group/ordinary submissions. Failed records remain until all expected prepares
 acknowledge them, so a late peer cannot admit an already failed invocation.
 
-Currently one device invocation supports **one system-group-bearing kernel task**
-with multiple placed Blocks. Other tasks in that invocation may precede or follow
-it and may use local Block barriers. Multiple system-group-bearing tasks and Graph
-recording of system groups reject during prepare. This prevents a member waiting
-for another invocation queued behind itself. Preserve each original kernel entry;
-use a separate grouped submission for a subsequent collective-bearing entry.
+### Multiple native tasks in one submission
+
+Define a Group once and bind its ID in each participating launch. Two
+independently ready tasks on distinct Cores can each place part of the ordered
+membership. Their PEs advance one shared barrier round. No task may wait for
+completion of another task needed by that same round.
+
+For a later stage, use `set_dependencies` with all prior producers. Reusing the
+same declaration continues its epochs. To change a Device-local membership,
+call `rt_define_wse_group` again before submitting the later task. The earlier
+tasks retain their original declaration. The new generation can use the same
+ID only after all previous members depart. A cross-Device Group keeps a single
+ordered declaration per submission across its participating Devices.
+
+See `tests/st/wse/host_build_graph/groups/kernels/shared_tasks_orch.cpp` for
+two tasks sharing Group 0 and a third task depending on both. Group launches
+still reject predicates and Graph recording.
 
 A member exception aborts the invocation's groups and wakes peer waiters. A member
 returning before a required later round wakes peers waiting for that member.

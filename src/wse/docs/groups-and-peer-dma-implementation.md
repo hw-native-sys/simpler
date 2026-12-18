@@ -37,9 +37,9 @@ or hardware cycle accuracy.
 | ---- | ------------------------------- | -------- |
 | Public API | `src/wse/platform/include/wse/{group.h,group_types.h}` | Eight IDs per physical Device, explicit initialization, rank/member queries, reusable Group and local BlockGroup barriers. |
 | Orchestration | `src/wse/runtime/host_build_graph/common/{orchestration_api.h,launch_spec.h}`; `host/{submission.h,submission.cpp}` | Declare ordered physical members, bind group IDs to placed launches, reject invalid definitions and Graph recording. |
-| Graph image | `src/wse/runtime/host_build_graph/{runtime/launch.h,host/runtime_maker.cpp}` | Capture group plans/member tables with image-relative offsets and per-Block masks. |
+| Graph image | `src/wse/runtime/host_build_graph/{runtime/launch.h,host/runtime_maker.cpp}` | Capture group plans/member tables with image-relative offsets, per-task declaration indices and per-Block masks. |
 | Device identity | `src/wse/platform/sim/host/host_runner.cpp`; WSE runtime maker | Supply the real physical device ID to orchestration without assuming child index equality. |
-| System service | `src/wse/platform/sim/host/group_service.{h,cpp}`; `sram_storage.h` | Retain the startup device mapping; initialize collective control storage on admission; lease eight Device-local IDs with immutable membership/generation. |
+| System service | `src/wse/platform/sim/host/group_service.{h,cpp}`; `sram_storage.h` | Retain the startup device mapping; initialize collective control storage on admission; lease eight Device-local IDs with immutable membership per generation. |
 | Admission/lifecycle | `src/wse/platform/sim/host/{device_runner.h,device_runner.cpp,host_runner.h,runtime_api.cpp}` | Reuse existing parent task-group provenance; publish ready after local image admission; wait for all peers before launch; abort and drain before reuse. |
 | PE execution | `src/wse/runtime/host_build_graph/{common/global_context.h,common/intrinsic.h,runtime/sram_layout.h,pe/pe_executor.cpp}` | Bind the executing task's group mask and selected-PE BlockGroup; retain barriers within the same entry; fan out failures to waiters. |
 | Observation | `src/wse/platform/sim/host/barrier_trace.h`; `simpler_setup/tools/wse/{barrier_records.py,group_trace.py,capture_export.py}` | Dispatch-owned runtime/Block/Group records, sync-only integration and Device/Core/PE Perfetto evidence. |
@@ -68,9 +68,9 @@ Barrier rounds inspect only their own root's participants, while admission and
 cleanup sweep the domain leases. Independent Device-local Groups therefore do
 not trigger peer-process probes on every local synchronization round.
 
-Admission compares complete definitions, validates each local member's unique
-selected-PE placement and rejects multiple collective-bearing kernel tasks per
-device invocation. All requested definitions are checked under the shared control
+Admission compares complete definitions and validates each local member's
+selected-PE placement across the tasks bound to its declaration.
+All requested definitions are checked under the shared control
 mutex. Participants publish ready only after local PE-image validation succeeds. Shared
 invocation contracts count prepared Device bindings for every barrier instance.
 The final admission participant validates all contracts before any Device starts,
@@ -101,10 +101,18 @@ sidecars remain diagnostic-only. Closing a device drains its active run before
 releasing the service. Rebinding uses the current device-group mapping. Ordinary
 workloads do not allocate collective storage or inherit its 32-device mask limit.
 
-The current single-collective-task admission constraint is intentional. It rejects
-known calendar serialization rather than silently moving a barrier to a new kernel.
-Arbitrary interleaved overlapping collective tasks require additional scheduling
-proof and are not claimed by this implementation.
+Each node captures its declaration indices under the launch lock. Group operations
+look up the declaration by task and ID. Local member departures count remaining
+placements across tasks, so a member can participate again in a later stage.
+The last departure makes a missing future arrival an error. A Device-local
+redefinition reuses the leased slot only after previous members depart.
+Same-domain multi-Device Groups retain the jointly admitted ordered list.
+
+Admission checks for shared Cores and task dependency paths among local
+participants in the same use of a declaration. Applications must still match
+the barrier sequence on all PEs and avoid circular waits across Groups.
+Trace conversion joins arrivals across tasks by binding generation and epoch,
+then checks each release against its own dispatch, task, Block and physical PE.
 
 ## Closed checks and reproduction
 

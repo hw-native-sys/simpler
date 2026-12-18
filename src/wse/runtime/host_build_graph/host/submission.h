@@ -23,11 +23,17 @@ struct WseBlockArguments {
     std::vector<uint64_t> scalars;
     std::vector<int32_t> scalar_parameters;
 };
+struct WseGroupDefinition {
+    uint32_t id;
+    std::vector<wse::GroupMember> members;
+};
 struct WseKernelLaunch {
+    std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
 };
 struct WseLaunchRecords {
-    std::unordered_map<uint32_t, std::vector<wse::GroupMember>> groups;
+    std::vector<WseGroupDefinition> groups;
+    std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
 };
