@@ -430,7 +430,7 @@ class Orchestrator:
                 callable_handle, [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
             )[0]
         if worker is not None:
-            worker._acquire_child_host_args(
+            worker._acquire_child_resources(
                 c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chip
             )
         # Provenance validation precedes run ownership publication. Once a remote
@@ -588,7 +588,7 @@ class Orchestrator:
         member_checks: list[tuple[int, TaskArgs]] = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):
-                worker._acquire_child_host_args(
+                worker._acquire_child_resources(
                     c_args, worker_ids[g], device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chips[g]
                 )
                 if worker._names_device_allocation(c_args):

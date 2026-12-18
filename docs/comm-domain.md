@@ -125,8 +125,10 @@ the current run; release waits for it and its descendants, while a failed run cl
 Use `with` only when the scope should release the shared handle: context exit
 releases a reused handle too. After release, callers must not submit new uses
 of previously obtained Buffers; lookup, submission and local resolution reject revoked references.
-At L3, accepting a release makes the local name available for a new allocation.
-Each previously accepted consumer keeps the old allocation alive until its fence completes.
+Accepting a release makes the name available for a new allocation. A retained
+global domain is identified by owner instance, domain ID and generation.
+Each accepted consumer keeps the old allocation alive until its fence completes,
+even if the caller waits for a later consumer first or reuses the name.
 Retained handles can be inspected and copied through a matching Orchestrator after run completion.
 Releasing outside a callback reclaims the backend resources synchronously once all consumers
 have reached their fences. Repeated `release()` is a no-op after successful reclamation or an
@@ -1267,9 +1269,35 @@ The query `comm_query_domain_allocation` takes a communication session and an al
 
 ### Retained-domain control ordering
 
-Retained-state preparation can overlap an active predecessor. Allocation and
-release RPC fanouts nevertheless complete one whole participating-chip round
-before the next round starts, including failure cleanup. This ordering prevents
+An L3 Direct MPI request or an L4 callback can reuse a retained global domain
+while an earlier run still uses it. A later `submit()` can return before that
+run completes. Within one `domain.request()`, the caller can submit multiple
+runs. Leaving the scope drains its consumers before the next request can enter.
+A cached domain Tensor registers the use on submission. When forwarding only
+scalar identifiers, the owner must first call `orch.get_domain(ref)` in each
+consuming callback.
+
+The host can build the next graph while the device still uses the previous
+one. A multi-rank global domain keeps the whole-parent execution fence because
+a peer can still read an idle rank's window. Synchronous copies must wait for
+run admission. A success-held callback cannot issue such a copy. Creation,
+non-retained domains and explicit release still require ordered cleanup.
+
+An MPI L2 cannot unmap a window while it has a prepared or running task.
+Even a task with only Host tensors keeps the windows on that L2 alive.
+This internal hold gives the task no access to their contents and does not
+join a request. Work on other L2s does not extend this hold. A predecessor
+can report success while a dependent task still keeps a window alive.
+
+The final confirmed user triggers teardown after release. All participating
+nodes must acknowledge unmapping before any owner window can be released.
+After an unconfirmed cancellation, tree teardown retires the parent's use
+records. A missing global release acknowledgement keeps `freed=False`.
+Repeated `close()` reports the unresolved release without replaying it.
+An unconfirmed unmap stops new allocations on the Worker.
+
+Each allocation or release completes on every participating chip before the
+next transaction starts, including failure cleanup. This ordering prevents
 different ranks from entering different collectives; it does not serialize host
 preparation outside the control RPC. Initialization abort retires enrolled owner
 grants. A backend release or destruction exception leaves ownership unconfirmed

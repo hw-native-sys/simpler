@@ -13,6 +13,7 @@ from __future__ import annotations
 import struct
 
 import pytest
+from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -21,6 +22,16 @@ from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_c
 _RUNTIME = "tensormap_and_ringbuffer"
 _NUMEL = N_ROWS * N_COLS
 _NBYTES = _NUMEL * 4
+
+
+def _payload_request(members):
+    return dict(
+        name="tp",
+        members=members,
+        window_size=_NBYTES,
+        buffers=[CommBufferSpec("payload", "float32", _NUMEL, _NBYTES)],
+        retain_after_run=True,
+    )
 
 
 @pytest.mark.platforms(["a2a3sim", "a5sim", "a2a3", "a5"])
@@ -37,13 +48,7 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
         l2_transport="mailbox",
     )
     chip = worker.register(build_chip_callable(st_platform))
-    request = dict(
-        name="tp",
-        members=[0],
-        window_size=_NBYTES,
-        buffers=[CommBufferSpec("payload", "float32", _NUMEL, _NBYTES)],
-        retain_after_run=True,
-    )
+    request = _payload_request([0])
     saved, cached_args = [], []
     try:
         worker.init()
@@ -97,6 +102,116 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
         worker.close()
 
 
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(1)
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_retained_domain_submits_cached_l2_work_before_activation(st_platform, st_device_ids, require_mpi, transport):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    with Worker(
+        level=3,
+        platform=st_platform,
+        runtime=_RUNTIME,
+        device_ids=[int(st_device_ids[0])],
+        num_sub_workers=0,
+        l2_transport=transport,
+    ) as worker:
+        chip = worker.register(build_chip_callable(st_platform))
+        worker.init()
+        outputs = [worker.create_buffer(_NBYTES) for _ in range(2)]
+        worker.run(lambda orch, *_: orch.allocate_domain(**_payload_request([0])))
+        domain = worker.live_domains["tp"]
+        with domain.request():
+            data = struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL))
+            worker.run(lambda orch, *_: orch.copy_to_domain(domain, 0, data, buffer="payload"))
+            payload = domain.member(0).buffers["payload"].tensor([_NUMEL], DataType.FLOAT32)
+
+            def dispatch(orch, args, cfg):
+                orch.submit_next_level(chip, args, cfg, worker=0)
+
+            def task(output):
+                args = TaskArgs()
+                args.add_tensor(payload, TensorArgType.INPUT)
+                args.add_tensor(payload, TensorArgType.INPUT)
+                args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                return args
+
+            completions = []
+            gate = worker.submit(lambda *_: None, completion_callback=completions.append)
+            first = worker.submit(dispatch, task(outputs[0]), success_predecessor=gate)
+            second = worker.submit(dispatch, task(outputs[1]))
+            assert not completions
+            gate.result()
+        assert completions == [None]
+        assert first.finalized and second.finalized
+        domain.release()
+        assert domain.freed
+        for output in outputs:
+            assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("target", [0, 1], ids=["member", "non-member"])
+def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device_ids, require_mpi, monkeypatch, target):
+    require_mpi(native=True, default_mpich=True)
+    with Worker(
+        level=3,
+        platform=st_platform,
+        runtime=_RUNTIME,
+        device_ids=[int(device) for device in st_device_ids],
+        num_sub_workers=0,
+        l2_transport="mpi",
+    ) as worker:
+        chip = worker.register(build_chip_callable(st_platform))
+        worker.init()
+        source = worker.create_buffer(_NBYTES)
+        output = worker.create_buffer(_NBYTES)
+
+        def dispatch(orch, args, cfg):
+            orch.submit_next_level(chip, args, cfg, worker=target)
+
+        args = TaskArgs()
+        for _ in range(2):
+            args.add_tensor(source.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+        args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+
+        # Warm the Host mappings so the held task can prepare on this L2 before activation.
+        source.shm.buf[:] = bytes(_NBYTES)
+        worker.run(dispatch, args)
+        source.shm.buf[:] = struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL))
+        worker.run(lambda orch, *_: orch.allocate_domain(**_payload_request([0])))
+        domain = worker.live_domains["tp"]
+        commands = []
+        control = worker._global_domain_control
+
+        def observe(node, command, payload):
+            if command in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
+                commands.append(command)
+            return control(node, command, payload)
+
+        monkeypatch.setattr(worker, "_global_domain_control", observe)
+        with domain.request():
+            completions = []
+            first = worker.submit(lambda orch, *_: orch.get_domain("tp"), completion_callback=completions.append)
+            second = worker.submit(dispatch, args, success_predecessor=first)
+            assert not completions
+            domain.release()
+            first.result()
+            assert completions == [None]
+            teardown = [ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN]
+            assert domain.released
+            assert domain.freed is (target != 0)
+            assert commands == ([] if target == 0 else teardown)
+            second.result()
+            assert domain.freed and commands == teardown
+            assert not worker._retained_domain_backings
+        assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL
+
+
 @pytest.mark.platforms(["a2a3sim", "a5sim"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
@@ -125,13 +240,7 @@ def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_devi
             orch.submit_next_level(chip, chip_args, cfg, worker=0)
 
         forward_handle = worker.register(forward)
-        request = dict(
-            name="tp",
-            members=[(node, 0)],
-            window_size=_NBYTES,
-            buffers=[CommBufferSpec("payload", "float32", _NUMEL, _NBYTES)],
-            retain_after_run=True,
-        )
+        request = _payload_request([(node, 0)])
         saved = []
         worker.init()
         output = worker.create_buffer(_NBYTES)

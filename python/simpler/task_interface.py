@@ -1243,6 +1243,7 @@ class CommDomainHandle:
         "_initializing",
         "_initialization_failed",
         "_domain_ranks",
+        "_borrowed",
         "_release_fn",
         "_run_use_lock",
         "_run_uses",
@@ -1330,6 +1331,7 @@ class CommDomainHandle:
         )
         self._run_use_lock = threading.RLock()
         self._run_uses: dict[int, Any] = {}
+        self._borrowed = _release_fn is None
         self._release_fn = _release_fn
         self._release_scope = _release_scope
         self._use_fn = _use_fn
@@ -1441,7 +1443,7 @@ class CommDomainHandle:
 
     @property
     def borrowed(self) -> bool:
-        return self._release_fn is None
+        return self._borrowed
 
     def buffer_range(self, name: str) -> tuple[int, int]:
         self._require_live()

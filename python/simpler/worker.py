@@ -5671,7 +5671,7 @@ class _RunResources:
     ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
-    retained_domain_uses: dict[int, CommDomainHandle] = field(default_factory=dict)
+    retained_domain_uses: dict[_DomainAllocationKey, CommDomainHandle] = field(default_factory=dict)
     sweep_attempted_domain_ids: set[int] = field(default_factory=set)
     domains_fenced: bool = False
     declared_comm_domains: dict[int, CommDomainHandle] | None = None
@@ -6960,7 +6960,7 @@ class Worker:
         # ``release()`` removes them and queues a deferred backend free.
         self._live_domains: dict[str, CommDomainHandle] = {}
         self._domain_lifetime_mu = threading.RLock()
-        self._retained_domain_backings: dict[int, CommDomainHandle] = {}
+        self._retained_domain_backings: dict[_DomainAllocationKey, CommDomainHandle] = {}
         self._live_global_domains: dict[str, GlobalCommDomainHandle] = {}
         self._domain_window_exports: dict[int, tuple[DomainWindowExport, CommDomainHandle]] = {}
         self._global_node_domains: dict[int, _GlobalNodeDomainState] = {}
@@ -12500,13 +12500,21 @@ class Worker:
                     handle._ref = CommDomainRef(self._owner_instance_id, handle.domain_id, handle.generation)
                     handle.mapping_size = min(context.actual_window_size for context in handle.contexts.values())
                 else:
-                    handle = self._allocate_global_domain(
-                        name=name,
-                        members=self._mixed_domain_members(config.members) if mixed else config.members,
-                        window_size=config.window_size,
-                        buffers=config.specs(),
-                        retain_after_run=config.retain_after_run,
+                    # Serialize the whole transaction including rollback, never the wait for the FIFO head.
+                    admission = (
+                        direct_control(self, self._orch._o, "Worker.allocate_domain", allow_after_submit=True)
+                        if self.level >= 4 and self._orch is not None
+                        else contextlib.nullcontext()
                     )
+                    with admission, self._domain_control_mu:
+                        self._check_domain_allocation_admission()
+                        handle = self._allocate_global_domain(
+                            name=name,
+                            members=self._mixed_domain_members(config.members) if mixed else config.members,
+                            window_size=config.window_size,
+                            buffers=config.specs(),
+                            retain_after_run=config.retain_after_run,
+                        )
                     if mixed:
                         handle.workers = config.members
                         handle._domain_size = len(config.members)
@@ -12521,6 +12529,9 @@ class Worker:
                 handle._config = config
                 if mixed:
                     handle._request_required = config.retain_after_run
+                    if config.retain_after_run:
+                        with self._domain_lifetime_mu:
+                            self._retained_domain_backings[self._domain_provenance_key(handle)] = handle
                 return handle
             except BaseException as creation_error:
                 # The backend live table also owns partially committed allocations. Close the
@@ -12680,20 +12691,20 @@ class Worker:
         if handle.released:
             raise RuntimeError(f"domain {handle.name!r} is already released")
         local = not handle._global
-        if local and handle.retain_after_run:
+        if handle.retain_after_run:
             with handle._run_use_lock:
                 if handle.released:
                     raise RuntimeError(f"domain {handle.name!r} is already released")
                 # The run owns the retirement path before the domain publishes
                 # its use; interruption cannot strand a domain-only reference.
-                resources.retained_domain_uses[handle.allocation_id] = handle
+                resources.retained_domain_uses[self._domain_provenance_key(handle)] = handle
                 handle._run_uses[id(resources)] = resources
         with resources.domain_lock:
             table = resources.live_domains if local else resources.live_global_domains
             table[handle.name] = handle
             if handle._request_owner is not None:
                 resources.request_domains.add(handle)
-            if not (local and handle.retain_after_run):
+            if not handle.retain_after_run:
                 resources.requires_ordered_cleanup = True
         release = self._release_domain_handle if local else self._release_global_domain_handle
         handle._release_fn = lambda released, owner=resources: release(released, owner)
@@ -12967,10 +12978,27 @@ class Worker:
             for handle in tuple(self._live_domains.values()):
                 if handle.retain_after_run and not handle.freed:
                     self._retained_domain_backings[handle.allocation_id] = handle
-            for handle in self._retained_domain_backings.values():
-                with handle._run_use_lock:
-                    resources.retained_domain_uses[handle.allocation_id] = handle
-                    handle._run_uses[id(resources)] = resources
+            for key, handle in self._retained_domain_backings.items():
+                if not handle._global:
+                    self._retain_backing(resources, key, handle)
+
+    @staticmethod
+    def _retain_backing(resources: _RunResources, key: _DomainAllocationKey, handle: CommDomainHandle) -> None:
+        with handle._run_use_lock:
+            resources.retained_domain_uses[key] = handle
+            handle._run_uses[id(resources)] = resources
+
+    def _retain_mpi_chip_domains(self, worker_id: int) -> None:
+        # An L2 refuses unmap while any task is prepared or running, even a
+        # task with only Host arguments. This protects the physical window
+        # without authorizing access or joining a different domain request.
+        resources = self._building_run_resources
+        if resources is None:
+            return
+        with self._domain_lifetime_mu:
+            for key, handle in self._retained_domain_backings.items():
+                if handle._global and worker_id in handle.workers and key not in resources.retained_domain_uses:
+                    self._retain_backing(resources, key, handle)
 
     @contextlib.contextmanager
     def _domain_release_scope(self, handle: CommDomainHandle):
@@ -13081,6 +13109,12 @@ class Worker:
             return handle
 
     def _check_domain_allocation_admission(self) -> None:
+        # A different backend can finish a failed release while the caller is
+        # waiting for the collective lock. No rank has received this request.
+        try:
+            self._require_no_ordered_cleanup_failure("allocate_domain")
+        except RuntimeError as exc:
+            raise _DomainAdmissionStopped(str(exc)) from exc
         with self._alloc_id_lock:
             error = self._comm_domain_error or next(iter(self._comm_domain_alloc_errors.values()), None)
             if error is not None:
@@ -13110,8 +13144,9 @@ class Worker:
         # triggers HCCL RootInfo handshake + EnablePeerAccess on every chip.
         # Cheap enough to do once per Worker; defers cost from init() (which
         # used to pre-bootstrap) to the first DAG that actually needs comm.
-        self._check_domain_allocation_admission()
-        self._ensure_comm_base()
+        with self._domain_control_mu:
+            self._check_domain_allocation_admission()
+            self._ensure_comm_base()
 
         with self._alloc_id_lock:
             allocation_id = self._next_alloc_id
@@ -13412,7 +13447,7 @@ class Worker:
             resources.live_global_domains.clear()
             resources.live_domains.clear()
 
-        straggler_ids = {id(handle) for handle in stragglers}
+        straggler_ids = {id(handle) for handle in (*stragglers, *global_stragglers)}
 
         def retire_use(handle: CommDomainHandle) -> None:
             try:
@@ -13438,7 +13473,7 @@ class Worker:
             finally:
                 with handle._run_use_lock:
                     handle._run_uses.pop(id(resources), None)
-                resources.retained_domain_uses.pop(handle.allocation_id, None)
+                resources.retained_domain_uses.pop(self._domain_provenance_key(handle), None)
 
         _raise_cleanup_first(
             lambda drain: drain(),
@@ -13494,8 +13529,9 @@ class Worker:
 
         def _release(handle: GlobalCommDomainHandle) -> None:
             try:
-                if self._free_global_domain_after_fence(handle) is False:
-                    return
+                # Any earlier unfenced consumer owns the next reclamation
+                # attempt through its retained-use record, even in reverse wait order.
+                self._free_global_domain_after_fence(handle)
             except CommTeardownDeferred:
                 resources.sweep_attempted_domain_ids.add(id(handle))
                 self._defer_retryable_domain_release(handle)
@@ -13561,8 +13597,8 @@ class Worker:
             try:
                 return self._free_domain_after_fence_locked(handle)
             finally:
-                if not handle._global and handle.freed:
-                    self._retained_domain_backings.pop(handle.allocation_id, None)
+                if handle.freed:
+                    self._retained_domain_backings.pop(self._domain_provenance_key(handle), None)
 
     def _free_domain_after_fence_locked(self, handle: CommDomainHandle) -> bool:
         """Back-end free for a handle whose owning run has retired.
@@ -14672,6 +14708,14 @@ class Worker:
                     )
         return result
 
+    def _set_global_execution_fence(
+        self, domain_id: int, members: tuple[GlobalDomainMember, ...], active: bool
+    ) -> None:
+        # A peer can still be reading a rank whose own L2 has already finished.
+        # Global windows never qualify for resource-disjoint early execution.
+        if len(members) > 1 and self._orch is not None:
+            self._set_comm_execution_fence(domain_id, active)
+
     def _allocate_global_domain(  # noqa: PLR0912 -- transaction validation and prepare/import/commit rollback stay ordered
         self,
         *,
@@ -14793,6 +14837,7 @@ class Worker:
         mpi_group: _MpiL3GroupRuntime | None = None
         handle: CommDomainHandle | None = None
         try:
+            self._set_global_execution_fence(domain_id, domain_members_tuple, True)
             for node_worker_id in involved_nodes:
                 node = nodes[node_worker_id]
                 init = GlobalCommInitCommand(
@@ -14917,6 +14962,7 @@ class Worker:
                 self._reclaim_global_domain_nodes(
                     GlobalDomainReleaseCommand(domain_id, generation), tuple(prepared_nodes), mpi_group
                 )
+                self._set_global_execution_fence(domain_id, domain_members_tuple, False)
             except BaseException as abort_error:  # noqa: BLE001
                 self._record_unreclaimable(
                     f"Global CommDomain {name!r} rollback failed; owner windows must remain reserved",
@@ -15012,11 +15058,21 @@ class Worker:
 
     def _release_global_domain_claimed(self, handle: GlobalCommDomainHandle) -> None:
         involved_nodes = tuple(dict.fromkeys(member.node_worker_id for member in handle.members))
-        self._reclaim_global_domain_nodes(
-            GlobalDomainReleaseCommand(handle.domain_id, handle.generation),
-            involved_nodes,
-            self._mpi_group_for_involved_nodes(involved_nodes),
-        )
+        with self._domain_control_mu:
+            try:
+                self._reclaim_global_domain_nodes(
+                    GlobalDomainReleaseCommand(handle.domain_id, handle.generation),
+                    involved_nodes,
+                    self._mpi_group_for_involved_nodes(involved_nodes),
+                )
+                self._set_global_execution_fence(handle.domain_id, handle.members, False)
+            except CommTeardownDeferred:
+                raise
+            except BaseException as exc:
+                # Reverse result order can leave this reclamation to an ordinary
+                # consumer. Publish failure before a new transaction can enter.
+                self._record_unreclaimable(f"Global CommDomain {handle.name!r} release failed", exc)
+                raise
         if self._live_global_domains.get(handle.name) is handle:
             self._live_global_domains.pop(handle.name)
 
@@ -15086,6 +15142,8 @@ class Worker:
                     first_terminal_error = exc
                 if self._close_sweep_terminal_error is None:
                     self._close_sweep_terminal_error = exc
+            if self._live_global_domains.get(handle.name) is handle:
+                self._live_global_domains.pop(handle.name)
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
@@ -17306,7 +17364,9 @@ class Worker:
                 )
         return self._host_group_mappings
 
-    def _acquire_child_host_args(self, args, worker_id, *, device_target=True, mpi_chip=False):
+    def _acquire_child_resources(self, args, worker_id, *, device_target=True, mpi_chip=False):
+        if mpi_chip and self.level == 3:
+            self._retain_mpi_chip_domains(worker_id)
         if args is None:
             return
         has_map = any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count()))
@@ -20292,17 +20352,32 @@ class Worker:
             resources = run._resources
 
             def retire_domain(handle: CommDomainHandle) -> None:
-                # A revoked name may have made this domain unreachable to the
-                # pre-teardown sweep. The native tree owned the device windows.
-                # The parent still owns its mappings and the two use records.
+                # Tree exit retires parent mappings and uses. Only the
+                # coordinated release verdict proves global window reclamation.
                 _raise_first(lambda mapping: mapping.close(), handle._host_mappings)
                 handle._host_mappings.clear()
                 with handle._run_use_lock:
                     handle._released = True
-                    handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
-                    handle._release_fn = None
+                    if not handle._global:
+                        handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
                     handle._run_uses.pop(id(resources), None)
-                    resources.retained_domain_uses.pop(handle.allocation_id, None)
+                if handle._global:
+                    self._defer_domain_retirement(handle)
+                handle._release_fn = None
+                key = self._domain_provenance_key(handle)
+                self._retained_domain_backings.pop(key, None)
+                with resources.domain_lock:
+                    live = resources.live_global_domains if handle._global else resources.live_domains
+                    pending = (
+                        resources.pending_release_global_domains
+                        if handle._global
+                        else resources.pending_release_domains
+                    )
+                    if live.get(handle.name) is handle:
+                        live.pop(handle.name)
+                    pending[:] = [entry for entry in pending if entry is not handle]
+                    resources.request_domains.discard(handle)
+                    resources.retained_domain_uses.pop(key, None)
 
             _raise_first(retire_domain, list(resources.retained_domain_uses.values()))
 
@@ -20320,6 +20395,8 @@ class Worker:
             error = self._cleanup_journal.drive({key})
             if error is not None:
                 raise error
+            if exit_error is None:
+                exit_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
         return exit_error
 
     def __enter__(self) -> Worker:

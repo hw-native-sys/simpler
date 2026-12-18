@@ -10,6 +10,7 @@
 
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -106,6 +107,10 @@ def _cross_l3_bound_tload(orch, args, cfg):
     if action in (1, 2):
         return
     domain = orch.get_domain("owned-l3" if action in (3, 4) else ref)
+    if args.scalar_count() > 9:
+        with socket.create_connection(("127.0.0.1", args.scalar(9)), timeout=15) as gate:
+            gate.sendall(b"A")
+            assert gate.recv(1) == b"G"
     target = args.scalar(1)
     if action == 4:
         actual = orch.copy_from_domain(domain, 0, COUNT * 4, buffer="result")
@@ -143,6 +148,98 @@ def _cross_l3_bound_tload(orch, args, cfg):
         orch.copy_to_domain(domain, rank, span[:4], buffer="input")
 
 
+@contextmanager
+def _paused_tload(worker, domain, dispatch):
+    """Rank 0 holds its borrowed window but has not launched the cross-rank read."""
+    with socket.socket() as server:
+        server.settimeout(15)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+
+        def read_peer(orch, _args, cfg):
+            assert orch.get_domain(domain.ref) is domain
+            dispatch(orch, cfg, domain.ref, 0, gate_port=server.getsockname()[1])
+
+        first = worker.submit(read_peer)
+        gate, _ = server.accept()
+        with gate:
+            gate.settimeout(15)
+            assert gate.recv(1) == b"A"
+            released = False
+
+            def resume():
+                nonlocal released
+                if not released:
+                    gate.sendall(b"G")
+                    released = True
+
+            control = worker._global_domain_control
+
+            def send(node, command, data, **kwargs):
+                # An early read would block on the paused rank. An early write reaches the idle peer.
+                if command == ControlName.COPY_FROM_DOMAIN:
+                    assert first.done, "read issued before prior TLOAD completion"
+                return control(node, command, data, **kwargs)
+
+            # A whole-run handoff would wait for the very signal emitted after submit.
+            blocked = AssertionError("domain reuse waited for the paused TLOAD run")
+            with (
+                patch.object(first, "_wait_for_handoff", side_effect=blocked),
+                patch.object(worker, "_global_domain_control", send),
+            ):
+                try:
+                    yield resume
+                finally:
+                    resume()
+        first.result()
+
+
+def _check_retained_reuse(worker, domain, dispatch):
+    def read_again(orch, _args, cfg):
+        assert orch.get_domain(domain.ref) is domain
+        dispatch(orch, cfg, domain.ref, 0)
+
+    with _paused_tload(worker, domain, dispatch):
+        second = worker.submit(read_again)
+    second.result()
+
+    payload = struct.pack(f"<{COUNT}f", *(x + 900 for x in _input_values(1)))
+
+    def check_result(orch):
+        actual = orch.copy_from_global_domain(domain, 0, len(payload), buffer="result")
+        result = struct.unpack(f"<{COUNT}f", actual)
+        assert result == _expected_values(2), result[:4]
+
+    def overwrite_peer(orch):
+        orch.copy_to_global_domain(domain, 1, payload, buffer="input")
+
+    def copy_behind_tload(operation):
+        def copy(orch, *_):
+            native = orch._o
+
+            def admit(run_id):
+                resume()
+                native.await_run_admission(run_id)
+
+            with patch.object(orch, "_o", wraps=native) as observed:
+                observed.await_run_admission.side_effect = admit
+                operation(orch)
+
+        worker.run(lambda orch, *_: orch.copy_to_global_domain(domain, 0, bytes(len(payload)), buffer="result"))
+        with _paused_tload(worker, domain, dispatch) as resume:
+            handle = worker.submit(copy)
+        handle.result()
+
+    copy_behind_tload(check_result)
+    copy_behind_tload(overwrite_peer)
+
+    def verify(orch, _args, _cfg):
+        check_result(orch)
+        assert orch.copy_from_global_domain(domain, 1, len(payload), buffer="input") == payload
+
+    worker.run(verify)
+
+
 def _cross_l3_domain_controller(context):
     from _task_interface import _MpiDirectProgress  # noqa: PLC0415 -- imported only in the MPI executor
 
@@ -168,7 +265,7 @@ def _cross_l3_domain_controller(context):
             retain_after_run=True,
         )
 
-    def dispatch(orch, cfg, ref, node, action=0):
+    def dispatch(orch, cfg, ref, node, action=0, *, gate_port=None):
         args = TaskArgs()
         args.add_scalar(ref.domain_id)
         args.add_scalar(0)
@@ -176,11 +273,15 @@ def _cross_l3_domain_controller(context):
         args.add_scalar(ref.generation)
         _add_digest_scalars(args, bytes(chip.digest))
         args.add_scalar(action)
+        if gate_port is not None:
+            args.add_scalar(gate_port)
         orch.submit_next_level(target, args, cfg, worker=node)
 
     def run_tload(orch, cfg, domain):
+        # The first kernel reads both ranks, so both inputs must be ready at dispatch.
         for node in range(2):
             orch.copy_to_global_domain(domain, node, struct.pack(payload_format, *_input_values(node)), buffer="input")
+        for node in range(2):
             dispatch(orch, cfg, domain.ref, node)
 
     def check_tload(orch, domain):
@@ -210,6 +311,7 @@ def _cross_l3_domain_controller(context):
             action(2)
             worker.run(lambda orch, _args, cfg: run_tload(orch, cfg, domain))
             worker.run(lambda orch, _args, _cfg: check_tload(orch, domain))
+            _check_retained_reuse(worker, domain, dispatch)
             domain.release()
         else:
             domain.release()
