@@ -13,10 +13,8 @@ L3+ tracking hooks the four dispatch entry points that hand a Tensor arg to anot
 ``Orchestrator.submit_next_level`` / ``.submit_next_level_group`` / ``.submit_sub`` /
 ``.submit_sub_group``, device-free via the same fake-C++-orchestrator harness
 ``test_child_addr_guard.py`` already established. L2's direct-chip dispatch
-(``_submit_l2_locked``) is a separate run-id namespace that never touches
-``_accepted_run_handles``/``_submit_mu`` at all, so it gets its own parallel tracking dict
-(``_chip_run_touched_identities``, mirroring ``_chip_runs``' own add/remove lifecycle) and its
-own independent check in ``release_buffer``.
+(``_submit_l2_locked``) tracks identities in ``_chip_run_touched_identities`` so
+``release_buffer`` can reject a live use even before the native run is accepted.
 """
 
 from __future__ import annotations
@@ -29,12 +27,13 @@ from unittest.mock import MagicMock
 import pytest
 from _task_interface import DataType, TensorArgType
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
-from ._harness import ObservedCondition, fake_chip_l3
+from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
 
 _F32 = 0  # DataType.FLOAT32 value
 _OID = mint_owner_instance_id()
@@ -411,46 +410,34 @@ class TestReleaseBuffer:
         assert not buf.closed  # correctly rejected once it could finally check -- not released mid-race
 
 
-class _FakeChipImpl:
-    """Stands in for ChipWorker._impl: records the dispatch, hands back a run object whose only
-    used surface is .wait() (never exercised by these tests, kept for interface completeness)."""
-
-    def __init__(self):
-        self.calls: list[tuple[int, object, object]] = []
-        self._execution_environment = None
-
-    def _submit_chip_run_direct(self, callable_id, chip_args, cfg):
-        self.calls.append((callable_id, chip_args, cfg))
-        return SimpleNamespace(wait=lambda timeout: True)
-
-    def _validate_execution_context(self):
-        pass
-
-
-def _l2_with_registered_buffer(nbytes: int = 64):
-    """An L2 Worker (its own chip, no fork needed) plus one buffer already registered in
-    w._buffers, the way Worker.create_buffer() would leave it."""
+@pytest.fixture
+def l2_buffer():
     w = Worker(level=2)
     w._chip_worker = _FakeChipImpl()
-    buf = w._create_buffer_locked(nbytes)
-    return w, buf
+    buf = w._create_buffer_locked(64)
+    yield w, buf
+    registry = w._chip_import_registry
+    w.close()
+    assert buf.closed and buf.unlinked
+    if registry is not None:
+        assert registry.host_mappings not in _live_registries
 
 
 class TestL2TouchedIdentityTracking:
-    def test_submit_l2_locked_records_touched_identity(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_submit_l2_locked_records_touched_identity(self, l2_buffer):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         assert handle._run_id is not None
         assert w._chip_run_touched_identities[handle._run_id] == {buf.identity}
 
-    def test_submit_l2_locked_with_no_args_is_empty(self):
-        w, _buf = _l2_with_registered_buffer()
+    def test_submit_l2_locked_with_no_args_is_empty(self, l2_buffer):
+        w, _buf = l2_buffer
         handle = w._submit_l2_locked(3, None, CallConfig())
         assert handle._run_id is not None
         assert w._chip_run_touched_identities[handle._run_id] == set()
 
-    def test_finalize_run_handle_clears_l2_touched_identities(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_finalize_run_handle_clears_l2_touched_identities(self, l2_buffer):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         run_id = handle._run_id
         assert run_id in w._chip_runs
@@ -460,33 +447,36 @@ class TestL2TouchedIdentityTracking:
         assert run_id not in w._chip_run_touched_identities
 
     @pytest.mark.parametrize("recovery_required", [False, True])
-    def test_failed_run_keeps_touched_identity_until_cleanup_proof(self, recovery_required):
-        w, buf = _l2_with_registered_buffer()
+    def test_failed_run_keeps_touched_identity_until_cleanup_proof(self, l2_buffer, recovery_required):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         run_id = handle._run_id
         assert run_id is not None
         native = w._chip_runs[run_id]
         native._owner_recovery_required = recovery_required
-        native.lane_poisoned = False
-        w._finalize_run_handle(handle, run_id, RuntimeError("device execution failed"))
+        assert not native.lane_poisoned
+        failure = RuntimeError("device execution failed")
+        w._finalize_run_handle(handle, run_id, failure)
         assert run_id not in w._chip_runs
         if recovery_required:
             assert w._chip_run_touched_identities[run_id] == {buf.identity}
             with pytest.raises(RuntimeError, match="in-flight L2 run"):
                 w.release_buffer(buf)
             assert not buf.closed
+            # The fake owner must close its context before releasing an unproven Host use.
+            w._ordered_cleanup_error = failure
         else:
             assert run_id not in w._chip_run_touched_identities
             w.release_buffer(buf)
             assert buf.closed
 
-    def test_publishes_touched_identities_before_dispatch_not_after(self):
+    def test_publishes_touched_identities_before_dispatch_not_after(self, l2_buffer):
         # _submit_l2_locked must publish _chip_run_touched_identities BEFORE calling
         # _submit_chip_run_direct, not after -- otherwise a release_buffer() landing in the
         # window between dispatch and publication would see no entry for a run already
         # running on the chip. Block dispatch mid-call and confirm release_buffer already
         # sees (and rejects on) the identity at that point, not only after dispatch returns.
-        w, buf = _l2_with_registered_buffer()
+        w, buf = l2_buffer
         entered_dispatch = threading.Event()
         proceed = threading.Event()
 
@@ -510,14 +500,14 @@ class TestL2TouchedIdentityTracking:
             submit_thread.join(timeout=5)
         assert not buf.closed
 
-    def test_publishes_touched_identities_before_materializing_not_after(self, monkeypatch):
+    def test_publishes_touched_identities_before_materializing_not_after(self, l2_buffer, monkeypatch):
         # _submit_l2_locked must publish _chip_run_touched_identities BEFORE calling
         # _materialize_l2_args, not just before dispatch -- _materialize_l2_args is what
         # populates self._chip_import_registry, the very cache release_buffer()'s broadcast
         # pops. A release racing the window between materialize and publication would see no
         # entry, pass its check, and pop a mapping a dispatch already in progress just cached.
         # Block materialize mid-call and confirm release_buffer already rejects at that point.
-        w, buf = _l2_with_registered_buffer()
+        w, buf = l2_buffer
         entered_materialize = threading.Event()
         proceed = threading.Event()
         real_materialize = Worker._materialize_l2_args
@@ -543,8 +533,8 @@ class TestL2TouchedIdentityTracking:
 
 
 class TestReleaseBufferL2InFlight:
-    def test_rejects_while_an_l2_run_is_in_flight(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_rejects_while_an_l2_run_is_in_flight(self, l2_buffer):
+        w, buf = l2_buffer
         w._chip_run_touched_identities[1] = {buf.identity}
         with pytest.raises(RuntimeError, match="in-flight L2 run"):
             w.release_buffer(buf)
@@ -552,8 +542,8 @@ class TestReleaseBufferL2InFlight:
         buffer_id = int(buf.identity.buffer_id)
         assert w._buffers.get(buffer_id) is buf  # rejection must not half-apply the registry drop
 
-    def test_succeeds_once_the_l2_run_is_gone(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_succeeds_once_the_l2_run_is_gone(self, l2_buffer):
+        w, buf = l2_buffer
         w._chip_run_touched_identities[1] = {buf.identity}
         del w._chip_run_touched_identities[1]
         w.release_buffer(buf)
