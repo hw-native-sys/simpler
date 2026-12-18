@@ -12,6 +12,7 @@
 #include "host_build_graph/host/heap_planner.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
@@ -99,46 +101,307 @@ struct BufferLifetime {
 
 // Bind rebuilds the task image even when consecutive calls have the same execution lifetimes.
 // Keep one address-independent placement per Host runtime library. The key contains every input to
-// placement, including search limits; full equality is required before applying any offsets.
+// placement, including search limits; pass 1 may speculatively rewrite matching prefixes, and
+// SpeculativeRewriteGuard rolls them back unless the full key matches.
 struct HeapPlacement {
     std::vector<uint64_t> key;
     std::vector<uint64_t> offsets;
+    std::vector<uint64_t> old_vaddrs;
+    std::vector<uint8_t> live_mask;
     uint64_t peak{0};
     uint64_t host_bytes{0};
     uint32_t reused{0};
 };
 
-std::vector<uint64_t> placement_key(
-    const std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, const HeapPlanOptions &options, uint64_t raw_bytes
+struct FlatHeapBuffer {
+    uint64_t vaddr{0};
+    uint64_t vsize{0};
+    int32_t owner_task{-1};
+    uint32_t user_count{0};
+    uint32_t user_offset{0};
+    uint8_t pinned{0};
+    uint8_t has_fallback_owner_user{0};
+};
+static_assert(sizeof(FlatHeapBuffer) == 32);
+
+struct TensorRewrite {
+    simpler::hbg::Tensor *tensor;
+    uint32_t buf_idx;
+};
+
+struct PredRewrite {
+    DispatchPredicate *pred;
+    uint32_t buf_idx;
+};
+
+struct UserPair {
+    uint32_t buf_idx;
+    int32_t task_id;
+};
+
+struct TaskBufSpan {
+    uint32_t first;
+    uint32_t count;
+};
+
+struct HeapPlanScratch {
+    std::vector<FlatHeapBuffer> buffers;
+    std::vector<uint8_t> ed_flags;
+    std::vector<uint8_t> is_completed;
+    std::vector<uint64_t> addresses;
+    std::vector<uint64_t> vaddrs;
+    std::vector<TaskBufSpan> task_buf_span;
+    std::vector<TensorRewrite> tensor_rewrites;
+    std::vector<simpler::hbg::Tensor *> zero_size_tensors;
+    std::vector<PredRewrite> pred_rewrites;
+    std::vector<UserPair> raw_users;
+    std::vector<int32_t> flat_users;
+    std::vector<uint32_t> user_cursor;
+    std::vector<uint64_t> buf_new_offset;
+    std::vector<uint64_t> buf_aligned_size;
+    std::vector<int32_t> local_out_indices;
+};
+
+// Fixed-slot scratch pool: returning a lease never allocates, so destruction is strictly noexcept.
+struct HeapPlanScratchPool {
+    static constexpr size_t kMaxSlots = 8;
+    std::mutex mu;
+    std::array<std::unique_ptr<HeapPlanScratch>, kMaxSlots> slots;
+
+    std::unique_ptr<HeapPlanScratch> acquire() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (slot) return std::move(slot);
+            }
+        }
+        return std::make_unique<HeapPlanScratch>();
+    }
+
+    void release(std::unique_ptr<HeapPlanScratch> item) noexcept {
+        if (!item) return;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &slot : slots) {
+                if (!slot) {
+                    slot = std::move(item);
+                    return;
+                }
+            }
+        }
+        item.reset();
+    }
+};
+
+struct HeapPlanScratchLease {
+    HeapPlanScratchPool &pool;
+    std::unique_ptr<HeapPlanScratch> item;
+
+    explicit HeapPlanScratchLease(HeapPlanScratchPool &p) :
+        pool(p),
+        item(p.acquire()) {}
+    ~HeapPlanScratchLease() noexcept { pool.release(std::move(item)); }
+    HeapPlanScratchLease(const HeapPlanScratchLease &) = delete;
+    HeapPlanScratchLease &operator=(const HeapPlanScratchLease &) = delete;
+};
+
+// Restores speculatively rewritten tensor addresses on any early exit, exception, or cache miss.
+struct SpeculativeRewriteGuard {
+    const std::vector<TensorRewrite> &rewrites;
+    const std::vector<FlatHeapBuffer> &buffers;
+    const uint64_t *prev_offsets{nullptr};
+    size_t &spec_rw_end;
+    bool &all_speculative;
+    bool committed{false};
+
+    void rollback() noexcept {
+        if (spec_rw_end == 0 || prev_offsets == nullptr) return;
+        const auto *rw_p = rewrites.data();
+        const auto *buf_p = buffers.data();
+        for (size_t k = 0; k < spec_rw_end; ++k) {
+            const uint32_t bi = rw_p[k].buf_idx;
+            rw_p[k].tensor->buffer.addr =
+                buf_p[bi].vaddr + (rw_p[k].tensor->buffer.addr - (HEAP_VIRTUAL_BASE + prev_offsets[bi]));
+        }
+        spec_rw_end = 0;
+        all_speculative = false;
+    }
+
+    void commit() noexcept { committed = true; }
+
+    ~SpeculativeRewriteGuard() noexcept {
+        if (!committed) rollback();
+    }
+};
+
+// Shared ownership-splitting rule for [base, end): sorts and deduplicates owned addresses and splits
+// [base, end) at each address when the smallest owned address starts at base; otherwise emits [base, end)
+// as a single fallback buffer and sets *used_fallback = true.
+template <typename EmitFn>
+bool split_owned_buffer_range(
+    uint64_t base, uint64_t end, uint64_t *addr_begin, size_t addr_count, EmitFn &&emit, bool *used_fallback = nullptr
 ) {
-    // Small graphs are cheap to pack. Bound the retained key and offsets together to 4 MiB per library.
+    if (used_fallback != nullptr) *used_fallback = false;
+    if (end <= base) return true;
+    if (addr_count == 0) {
+        if (used_fallback != nullptr) *used_fallback = true;
+        return emit(base, end - base, true);
+    }
+    if (addr_count == 1 && addr_begin[0] == base) {
+        return emit(base, end - base, false);
+    }
+    std::sort(addr_begin, addr_begin + addr_count);
+    addr_count = static_cast<size_t>(std::unique(addr_begin, addr_begin + addr_count) - addr_begin);
+    if (addr_begin[0] != base) {
+        if (used_fallback != nullptr) *used_fallback = true;
+        return emit(base, end - base, true);
+    }
+    for (size_t a = 0; a < addr_count; ++a) {
+        const uint64_t start = addr_begin[a];
+        const uint64_t next = (a + 1 < addr_count) ? addr_begin[a + 1] : end;
+        if (!emit(start, next - start, false)) return false;
+    }
+    return true;
+}
+
+std::vector<uint64_t> build_flat_placement_key(
+    const OrchestratorState &orch, int32_t total_tasks, const std::vector<FlatHeapBuffer> &buffers,
+    const std::vector<uint8_t> &ed_flags, const std::vector<int32_t> &flat_users, size_t total_fanin_edges,
+    const HeapPlanOptions &options, uint64_t raw_bytes
+) {
+    // Small graphs are cheap to pack. Bound the retained placement snapshot to 4 MiB per library.
     constexpr size_t min_buffers = 256;
     constexpr size_t max_words = (4 * 1024 * 1024) / sizeof(uint64_t);
-    if (buffers.size() < min_buffers || buffers.size() > max_words || fanins.size() > max_words) return {};
-    size_t words = 6 + 2 * fanins.size() + 4 * buffers.size();
-    for (const auto &deps : fanins)
-        words += deps.size();
-    for (const auto &buf : buffers)
-        words += buf.users.size();
-    if (words + buffers.size() > max_words) return {};
+    const size_t ntasks = static_cast<size_t>(total_tasks);
+    if (buffers.size() < min_buffers || buffers.size() > max_words || ntasks > max_words) return {};
+    const size_t words = 6 + 2 * ntasks + total_fanin_edges + 4 * buffers.size() + flat_users.size();
+    if (words + 2 * buffers.size() + (buffers.size() + 7) / 8 > max_words) return {};
 
-    std::vector<uint64_t> key;
-    key.reserve(words);
-    key.insert(
-        key.end(), {raw_bytes, options.respect_early_dispatch, options.max_host_bytes, options.max_conflict_checks,
-                    fanins.size(), buffers.size()}
-    );
-    for (size_t task = 0; task < fanins.size(); ++task) {
-        key.push_back(ed_flags[task]);
-        key.push_back(fanins[task].size());
-        key.insert(key.end(), fanins[task].begin(), fanins[task].end());
+    std::vector<uint64_t> key(words);
+    uint64_t *dst = key.data();
+    const auto push = [&](uint64_t v) {
+        *dst++ = v;
+    };
+    push(raw_bytes);
+    push(options.respect_early_dispatch ? 1ULL : 0ULL);
+    push(options.max_host_bytes);
+    push(options.max_conflict_checks);
+    push(ntasks);
+    push(buffers.size());
+    const auto *storage_base = orch.sm_header->tasks.task_storage;
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &payload = storage_base[i].payload;
+        push(ed_flags[static_cast<size_t>(i)]);
+        const int32_t fc = payload.fanin_count;
+        push(static_cast<uint64_t>(fc));
+        if (fc > 0) {
+            const int32_t *fanin_ptr = payload.fanin_data();
+            for (int32_t e = 0; e < fc; ++e)
+                push(static_cast<uint64_t>(static_cast<int64_t>(fanin_ptr[e])));
+        }
     }
+    const int32_t *users_base = flat_users.data();
     for (const auto &buf : buffers) {
-        key.insert(key.end(), {buf.vaddr, buf.vsize, buf.pinned, buf.users.size()});
-        key.insert(key.end(), buf.users.begin(), buf.users.end());
+        push(buf.vaddr);
+        push(buf.vsize);
+        push(buf.pinned ? 1ULL : 0ULL);
+        push(buf.user_count);
+        const int32_t *u = users_base + buf.user_offset;
+        for (uint32_t k = 0; k < buf.user_count; ++k)
+            push(static_cast<uint64_t>(static_cast<int64_t>(u[k])));
     }
     return key;
+}
+
+void scatter_flat_users(
+    std::vector<FlatHeapBuffer> &buffers, const std::vector<UserPair> &raw_users, size_t total_user_entries,
+    std::vector<int32_t> &flat_users, std::vector<uint32_t> &user_cursor
+) {
+    const size_t nbufs = buffers.size();
+    flat_users.resize(total_user_entries);
+    user_cursor.resize(nbufs);
+    uint32_t running_offset = 0;
+    for (size_t b = 0; b < nbufs; ++b) {
+        buffers[b].user_offset = running_offset;
+        uint32_t cursor = running_offset;
+        if (buffers[b].has_fallback_owner_user) flat_users[cursor++] = buffers[b].owner_task;
+        user_cursor[b] = cursor;
+        running_offset += buffers[b].user_count;
+    }
+    for (const auto &u : raw_users)
+        flat_users[user_cursor[u.buf_idx]++] = u.task_id;
+}
+
+bool verify_cached_placement_buffers(
+    const HeapPlacement &previous, size_t prev_pos, const std::vector<FlatHeapBuffer> &buffers,
+    const std::vector<int32_t> &flat_users
+) {
+    const size_t nbufs = buffers.size();
+    if (previous.key[5] != nbufs || previous.offsets.size() != nbufs ||
+        prev_pos + 4 * nbufs + flat_users.size() != previous.key.size()) {
+        return false;
+    }
+    const int32_t *users_base = flat_users.data();
+    const uint64_t *pk = previous.key.data() + prev_pos;
+    for (size_t b = 0; b < nbufs; ++b) {
+        const auto &buf = buffers[b];
+        if (pk[0] != buf.vaddr || pk[1] != buf.vsize || pk[2] != (buf.pinned ? 1ULL : 0ULL) ||
+            pk[3] != buf.user_count) {
+            return false;
+        }
+        pk += 4;
+        const int32_t *u = users_base + buf.user_offset;
+        for (uint32_t k = 0; k < buf.user_count; ++k) {
+            if (pk[k] != static_cast<uint64_t>(static_cast<int64_t>(u[k]))) return false;
+        }
+        pk += buf.user_count;
+    }
+    return true;
+}
+
+template <typename StorageT, typename LookupFn>
+void rewrite_task_packed_ranges(
+    StorageT *storage_base, int32_t total_tasks, bool has_graph_tasks, const std::vector<TaskBufSpan> &task_buf_span,
+    const std::vector<FlatHeapBuffer> &buffers, const uint64_t *offsets_ptr, const uint64_t *aligned_ptr,
+    LookupFn &&lookup_buffer
+) {
+    const auto buf_aligned = [&](size_t b) -> uint64_t {
+        if (aligned_ptr != nullptr) return aligned_ptr[b];
+        const auto &buf = buffers[b];
+        return (buf.pinned || buf.user_count > 0) ? CHIP_ALIGN_UP(buf.vsize, CHIP_ALIGN_SIZE) : 0;
+    };
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        auto &storage = storage_base[i];
+        auto &desc = storage.task;
+        if (has_graph_tasks && storage.slot.task_kind == TaskKind::GRAPH) {
+            if (desc.graph_execution_bytes != 0) {
+                const uint32_t ex = lookup_buffer(desc.graph_execution_address, -1);
+                always_assert(ex != UINT32_MAX);
+                desc.graph_execution_address = HEAP_VIRTUAL_BASE + offsets_ptr[ex];
+            }
+            const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+            const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+            if (end > base) {
+                const uint32_t out = lookup_buffer(base, i);
+                always_assert(out != UINT32_MAX);
+                desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + offsets_ptr[out]);
+                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + (end - base);
+                continue;
+            }
+        }
+        const size_t ui = static_cast<size_t>(i);
+        if (task_buf_span[ui].count == 1) {
+            const uint32_t bi = task_buf_span[ui].first;
+            const uint64_t aligned = buf_aligned(bi);
+            if (aligned > 0) {
+                desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + offsets_ptr[bi]);
+                desc.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + offsets_ptr[bi] + aligned);
+                continue;
+            }
+        }
+        desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
+        desc.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
+    }
 }
 
 uint64_t aligned_live_size(const HeapBuffer &buf) {
@@ -407,25 +670,19 @@ uint32_t count_reused_buffers(const std::vector<HeapBuffer> &buffers, const std:
 bool append_heap_buffers(
     std::vector<HeapBuffer> &buffers, uint64_t base, uint64_t end, std::vector<uint64_t> addresses
 ) {
-    if (end <= base) return false;
-    std::sort(addresses.begin(), addresses.end());
-    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-    if (addresses.empty() || addresses.front() != base) {
-        HeapBuffer buf{};
-        buf.vaddr = base;
-        buf.vsize = end - base;
-        buffers.push_back(std::move(buf));
-        return true;
-    }
-    for (size_t i = 0; i < addresses.size(); ++i) {
-        const uint64_t start = addresses[i];
-        const uint64_t next = (i + 1 < addresses.size()) ? addresses[i + 1] : end;
-        HeapBuffer buf{};
-        buf.vaddr = start;
-        buf.vsize = next - start;
-        buffers.push_back(std::move(buf));
-    }
-    return false;
+    bool used_fallback = false;
+    split_owned_buffer_range(
+        base, end, addresses.data(), addresses.size(),
+        [&](uint64_t start, uint64_t size, bool) {
+            HeapBuffer buf{};
+            buf.vaddr = start;
+            buf.vsize = size;
+            buffers.push_back(std::move(buf));
+            return true;
+        },
+        &used_fallback
+    );
+    return used_fallback;
 }
 
 HeapBuffer *find_heap_buffer(std::vector<HeapBuffer> &buffers, uint64_t addr) {
@@ -539,90 +796,406 @@ bool plan_and_rewrite_host_heap(
         return true;
     }
 
-    // Collect per-task fanins, early-dispatch flags, and owned heap buffers.
-    std::vector<HeapBuffer> buffers;
-    // A5 binds each Graph's execution state separately and shares one packed-output region among shells.
-    std::map<uint64_t, uint64_t> graph_output_ranges;
-    std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(total_tasks));
-    std::vector<uint8_t> ed_flags(static_cast<size_t>(total_tasks), 0);
-    std::vector<bool> is_completed(static_cast<size_t>(total_tasks), false);
+    static HeapPlanScratchPool scratch_pool;
+    HeapPlanScratchLease scratch_lease(scratch_pool);
+    HeapPlanScratch &scratch = *scratch_lease.item;
 
+    const size_t ntasks = static_cast<size_t>(total_tasks);
+    auto &buffers = scratch.buffers;
+    auto &ed_flags = scratch.ed_flags;
+    auto &is_completed = scratch.is_completed;
+    auto &addresses = scratch.addresses;
+    auto &task_buf_span = scratch.task_buf_span;
+    auto &tensor_rewrites = scratch.tensor_rewrites;
+    auto &zero_size_tensors = scratch.zero_size_tensors;
+    auto &pred_rewrites = scratch.pred_rewrites;
+    auto &raw_users = scratch.raw_users;
+    auto &local_out_indices = scratch.local_out_indices;
+
+    buffers.clear();
+    if (buffers.capacity() < ntasks + 16) buffers.reserve(ntasks + 16);
+    ed_flags.resize(ntasks);
+    is_completed.resize(ntasks);
+    task_buf_span.resize(ntasks);
+    addresses.clear();
+    if (addresses.capacity() < 8) addresses.reserve(8);
+    if (local_out_indices.capacity() < MAX_TENSOR_ARGS) local_out_indices.reserve(MAX_TENSOR_ARGS);
+    const size_t max_tensors_est = std::max<size_t>(ntasks * 4, static_cast<size_t>(orch.tensor_pool_cursor) + 16);
+    zero_size_tensors.clear();
+    pred_rewrites.clear();
+    if (tensor_rewrites.size() < max_tensors_est) tensor_rewrites.resize(max_tensors_est);
+    if (raw_users.size() < max_tensors_est + ntasks) raw_users.resize(max_tensors_est + ntasks);
+    size_t rw_len = 0;
+    size_t ru_len = 0;
+
+    // Concurrent binds can plan independently; an immutable snapshot stays live until its reader finishes.
+    static std::shared_ptr<const HeapPlacement> last_placement;
+    const auto previous = std::atomic_load(&last_placement);
+    const uint64_t *prev_key = nullptr;
+    size_t prev_key_size = 0;
+    size_t prev_pos = 6;
+    bool prev_match = false;
+    if (previous != nullptr && previous->key.size() >= 6 + 2 * ntasks) {
+        const uint64_t *pk = previous->key.data();
+        if (pk[0] == raw_heap_bytes && pk[1] == (options.respect_early_dispatch ? 1ULL : 0ULL) &&
+            pk[2] == options.max_host_bytes && pk[3] == options.max_conflict_checks && pk[4] == ntasks) {
+            prev_key = pk;
+            prev_key_size = previous->key.size();
+            prev_match = true;
+        }
+    }
+
+    std::map<uint64_t, uint64_t> graph_output_ranges;
+    size_t total_fanin_edges = 0;
+    size_t total_user_entries = 0;
+
+    bool already_sorted = true;
+    bool resolved_all_in_pass1 = true;
+    bool has_graph_tasks = false;
+    uint64_t prev_vaddr = 0;
+    uint64_t prev_end = 0;
+    const auto push_buffer = [&](const FlatHeapBuffer &buf) -> bool {
+        if (!buffers.empty()) {
+            if (buf.vaddr < prev_vaddr) {
+                already_sorted = false;
+                resolved_all_in_pass1 = false;
+            } else if (already_sorted && buf.vaddr < prev_end) {
+                return false;
+            }
+        }
+        prev_vaddr = buf.vaddr;
+        prev_end = buf.vaddr + buf.vsize;
+        buffers.push_back(buf);
+        return true;
+    };
+
+    const auto emit_owned_buffers = [&](uint64_t base, uint64_t end, int32_t owner_task, bool active,
+                                        uint64_t *addr_begin, size_t addr_count) -> bool {
+        return split_owned_buffer_range(
+            base, end, addr_begin, addr_count, [&](uint64_t start, uint64_t size, bool is_fallback) {
+                FlatHeapBuffer buf{};
+                buf.vaddr = start;
+                buf.vsize = size;
+                buf.owner_task = owner_task;
+                if (is_fallback && active) {
+                    buf.has_fallback_owner_user = 1;
+                    buf.user_count = 1;
+                    ++total_user_entries;
+                }
+                return push_buffer(buf);
+            }
+        );
+    };
+
+    const uint64_t *const prev_offsets = (prev_match && previous->old_vaddrs.size() == previous->offsets.size() &&
+                                          previous->live_mask.size() == previous->offsets.size()) ?
+                                             previous->offsets.data() :
+                                             nullptr;
+    const uint64_t *const prev_vaddrs = prev_offsets != nullptr ? previous->old_vaddrs.data() : nullptr;
+    const uint8_t *const prev_live = prev_offsets != nullptr ? previous->live_mask.data() : nullptr;
+    const size_t prev_nbufs = prev_offsets != nullptr ? previous->offsets.size() : 0;
+    bool all_speculative = (prev_offsets != nullptr);
+    size_t spec_rw_end = 0;
+    SpeculativeRewriteGuard spec_guard{tensor_rewrites, buffers, prev_offsets, spec_rw_end, all_speculative};
+
+    auto *storage_base = orch.sm_header->tasks.task_storage;
     for (int32_t i = 0; i < total_tasks; ++i) {
-        const auto &storage = orch.sm_header->tasks.storage_at(i);
+        if (i + 4 < total_tasks) {
+            __builtin_prefetch(&storage_base[i + 4], 0, 3);
+            __builtin_prefetch(&storage_base[i + 4].payload, 0, 3);
+        }
+        if (i + 2 < total_tasks) {
+            const auto &next_p = storage_base[i + 2].payload;
+            const int32_t ntc = next_p.tensor_count;
+            if (ntc > 0) {
+                const auto *nt = next_p.tensor_data();
+                if (nt != nullptr) {
+                    __builtin_prefetch(nt, 1, 3);
+                    if (ntc > 1) __builtin_prefetch(nt + 1, 1, 3);
+                    if (ntc > 2) __builtin_prefetch(nt + 2, 1, 3);
+                    if (ntc > 3) __builtin_prefetch(nt + 3, 1, 3);
+                    if (ntc > 4) __builtin_prefetch(nt + 4, 1, 3);
+                    if (ntc > 5) __builtin_prefetch(nt + 5, 1, 3);
+                }
+            }
+            if (next_p.fanin_count > 0) {
+                const auto *nf = next_p.fanin_data();
+                if (nf != nullptr) __builtin_prefetch(nf, 0, 3);
+            }
+        }
+        auto &storage = storage_base[i];
         const auto &desc = storage.task;
         const auto &slot = storage.slot;
-        const auto &payload = storage.payload;
+        auto &payload = storage.payload;
+        const size_t ui = static_cast<size_t>(i);
 
-        is_completed[i] = orch.sm_header->tasks.is_completed(i);
-        ed_flags[i] = slot.ed_flags;
+        const uint8_t completed = orch.sm_header->tasks.is_completed(i, std::memory_order_relaxed) ? 1u : 0u;
+        is_completed[ui] = completed;
+        const uint8_t ed = slot.ed_flags;
+        ed_flags[ui] = ed;
 
-        if (payload.fanin_count < 0 || payload.fanin_count > CHIP_MAX_FANIN) return false;
-        if (payload.fanin_count > 0) {
+        const int32_t fc = payload.fanin_count;
+        if (fc < 0 || fc > CHIP_MAX_FANIN) return false;
+        if (prev_match) {
+            if (prev_pos + 2 + static_cast<size_t>(fc) > prev_key_size || prev_key[prev_pos] != ed ||
+                prev_key[prev_pos + 1] != static_cast<uint64_t>(fc)) {
+                prev_match = false;
+            } else {
+                prev_pos += 2;
+            }
+        }
+        if (fc > 0) {
             const int32_t *fanin_ptr = payload.fanin_data();
             if (fanin_ptr == nullptr) return false;
-            fanins[i].assign(fanin_ptr, fanin_ptr + payload.fanin_count);
-            for (int32_t p : fanins[i]) {
-                if (p < 0 || p >= i) return false;
+            if (prev_match) {
+                for (int32_t e = 0; e < fc; ++e) {
+                    const int32_t p = fanin_ptr[e];
+                    if (p < 0 || p >= i) return false;
+                    if (prev_key[prev_pos + static_cast<size_t>(e)] != static_cast<uint64_t>(static_cast<int64_t>(p))) {
+                        prev_match = false;
+                    }
+                }
+                prev_pos += static_cast<size_t>(fc);
+            } else {
+                for (int32_t e = 0; e < fc; ++e) {
+                    const int32_t p = fanin_ptr[e];
+                    if (p < 0 || p >= i) return false;
+                }
+            }
+            total_fanin_edges += static_cast<size_t>(fc);
+        }
+
+        const bool is_graph = slot.task_kind == TaskKind::GRAPH;
+        const uint32_t buf_begin_idx = static_cast<uint32_t>(buffers.size());
+        if (is_graph) {
+            has_graph_tasks = true;
+            resolved_all_in_pass1 = false;
+            if (desc.graph_execution_bytes != 0) {
+                const uint64_t address = desc.graph_execution_address;
+                if (address < HEAP_VIRTUAL_BASE || address > HEAP_VIRTUAL_BASE + raw_heap_bytes ||
+                    desc.graph_execution_bytes > HEAP_VIRTUAL_BASE + raw_heap_bytes - address) {
+                    return false;
+                }
+                FlatHeapBuffer execution{};
+                execution.vaddr = address;
+                execution.vsize = desc.graph_execution_bytes;
+                execution.pinned = true;
+                if (!push_buffer(execution)) return false;
             }
         }
 
         const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
         const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
-        if (slot.task_kind == TaskKind::GRAPH && desc.graph_execution_bytes != 0) {
-            const uint64_t address = desc.graph_execution_address;
-            if (address < HEAP_VIRTUAL_BASE || address > HEAP_VIRTUAL_BASE + raw_heap_bytes ||
-                desc.graph_execution_bytes > HEAP_VIRTUAL_BASE + raw_heap_bytes - address)
-                return false;
-            HeapBuffer execution{};
-            execution.vaddr = address;
-            execution.vsize = desc.graph_execution_bytes;
-            execution.pinned = true;
-            buffers.push_back(std::move(execution));
-        }
         if (end < base) return false;
-        if (end == base) continue;
-        if (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY) return false;
-
-        const size_t before = buffers.size();
-        if (slot.task_kind == TaskKind::GRAPH) {
-            auto [range, inserted] = graph_output_ranges.emplace(base, end);
-            if (!inserted) {
-                if (range->second != end || desc.graph_execution_bytes == 0) return false;
-                continue;
-            }
-            HeapBuffer buf{};
-            buf.vaddr = base;
-            buf.vsize = end - base;
-            buf.pinned = true;
-            buf.owner_task = i;
-            if (!is_completed[i]) buf.users.push_back(i);
-            buffers.push_back(std::move(buf));
-        } else {
-            std::vector<uint64_t> addresses;
-            for (int32_t j = 0; j < payload.tensor_count; ++j) {
-                const auto &t = payload.tensor_data()[j];
-                if (t.buffer.size > 0 && t.owner_task_id.is_global() && t.owner_task_id.local_id() == i &&
-                    t.buffer.addr >= base && t.buffer.addr < end) {
-                    addresses.push_back(t.buffer.addr);
+        auto *tensors = payload.tensor_data();
+        const int32_t tcount = payload.tensor_count;
+        const bool active = (completed == 0);
+        const auto pass1_bsearch = [&](uint64_t addr) -> uint32_t {
+            if (buffers.empty() || addr < buffers.front().vaddr || addr >= prev_end) return UINT32_MAX;
+            size_t lo = 0;
+            size_t hi = buffers.size();
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo) >> 1);
+                if (buffers[mid].vaddr <= addr) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
-            const bool fallback = append_heap_buffers(buffers, base, end, std::move(addresses));
-            for (size_t b = before; b < buffers.size(); ++b)
-                buffers[b].owner_task = i;
-            if (fallback && !is_completed[i]) buffers.back().users.push_back(i);
+            if (lo == 0) return UINT32_MAX;
+            const uint32_t idx = static_cast<uint32_t>(lo - 1);
+            if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
+            return idx;
+        };
+
+        if (!is_graph && resolved_all_in_pass1) {
+            // Fused single pass over tensors[0..tcount): collect owned output buffer starts in [base, end)
+            // AND resolve all earlier-task heap tensors simultaneously without touching tensors twice.
+            if (end > base && (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY)) return false;
+            const size_t need_t = static_cast<size_t>(tcount > 0 ? tcount : 0);
+            if (rw_len + need_t > tensor_rewrites.size()) tensor_rewrites.resize((rw_len + need_t) * 2);
+            if (ru_len + need_t + 1 > raw_users.size()) raw_users.resize((ru_len + need_t + 1) * 2);
+            auto *rw_data = tensor_rewrites.data();
+            auto *ru_data = raw_users.data();
+            const auto record_matched_tensor = [&](simpler::hbg::Tensor &t, uint64_t addr, uint32_t matched) -> bool {
+                const uint64_t bv = buffers[matched].vaddr;
+                if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
+                rw_data[rw_len++] = {&t, matched};
+                if (all_speculative) {
+                    if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] && prev_live[matched] != 0) {
+                        t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
+                        spec_rw_end = rw_len;
+                    } else {
+                        all_speculative = false;
+                    }
+                }
+                if (active) {
+                    ++buffers[matched].user_count;
+                    ++total_user_entries;
+                    ru_data[ru_len++] = {matched, i};
+                }
+                return true;
+            };
+            uint64_t stack_addrs[16];
+            int32_t stack_addr_count = 0;
+            bool overflow_addrs = false;
+            local_out_indices.clear();
+            for (int32_t j = 0; j < tcount; ++j) {
+                if (j + 4 < tcount) __builtin_prefetch(&tensors[j + 4], 0, 0);
+                auto &t = tensors[j];
+                const uint64_t addr = t.buffer.addr;
+                if (addr < HEAP_VIRTUAL_BASE) continue;
+                if (t.buffer.size == 0) {
+                    zero_size_tensors.push_back(&t);
+                    continue;
+                }
+                if (end > base && addr >= base && addr < end) {
+                    if (t.owner_task_id.is_global() && t.owner_task_id.local_id() == i) {
+                        if (!overflow_addrs) {
+                            if (stack_addr_count < 16) {
+                                stack_addrs[stack_addr_count++] = addr;
+                            } else {
+                                addresses.assign(stack_addrs, stack_addrs + 16);
+                                addresses.push_back(addr);
+                                overflow_addrs = true;
+                            }
+                        } else {
+                            addresses.push_back(addr);
+                        }
+                    }
+                    local_out_indices.push_back(j);
+                    continue;
+                }
+                uint32_t matched = UINT32_MAX;
+                const int32_t hint = t.owner_task_id.is_global() ? t.owner_task_id.local_id() : -1;
+                if (hint >= 0 && hint < i) {
+                    const auto span = task_buf_span[static_cast<size_t>(hint)];
+                    const uint32_t b0 = span.first;
+                    const uint32_t bc = span.count;
+                    if (bc == 1) {
+                        const auto &b = buffers[b0];
+                        if (addr >= b.vaddr && addr - b.vaddr < b.vsize) matched = b0;
+                    } else if (bc > 1) {
+                        for (uint32_t k = b0; k < b0 + bc; ++k) {
+                            const auto &b = buffers[k];
+                            if (addr >= b.vaddr && addr - b.vaddr < b.vsize) {
+                                matched = k;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (matched == UINT32_MAX) {
+                    matched = pass1_bsearch(addr);
+                }
+                if (matched == UINT32_MAX) {
+                    resolved_all_in_pass1 = false;
+                    all_speculative = false;
+                } else if (!record_matched_tensor(t, addr, matched)) {
+                    return false;
+                }
+            }
+            if (end > base) {
+                uint64_t *a_begin = overflow_addrs ? addresses.data() : stack_addrs;
+                const size_t a_count = overflow_addrs ? addresses.size() : static_cast<size_t>(stack_addr_count);
+                if (!emit_owned_buffers(base, end, i, active, a_begin, a_count)) return false;
+            }
+            const uint32_t buf_end_idx = static_cast<uint32_t>(buffers.size());
+            task_buf_span[ui] = {buf_begin_idx, buf_end_idx - buf_begin_idx};
+            if (resolved_all_in_pass1 && !local_out_indices.empty()) {
+                const uint32_t bc = buf_end_idx - buf_begin_idx;
+                for (int32_t local_idx : local_out_indices) {
+                    auto &t = tensors[local_idx];
+                    const uint64_t addr = t.buffer.addr;
+                    uint32_t matched = UINT32_MAX;
+                    if (bc == 1) {
+                        const auto &b = buffers[buf_begin_idx];
+                        if (addr >= b.vaddr && addr - b.vaddr < b.vsize) matched = buf_begin_idx;
+                    } else {
+                        for (uint32_t k = buf_begin_idx; k < buf_end_idx; ++k) {
+                            const auto &b = buffers[k];
+                            if (addr >= b.vaddr && addr - b.vaddr < b.vsize) {
+                                matched = k;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched == UINT32_MAX) {
+                        resolved_all_in_pass1 = false;
+                        all_speculative = false;
+                        break;
+                    }
+                    if (!record_matched_tensor(t, addr, matched)) return false;
+                }
+            }
+            if (resolved_all_in_pass1 && payload.predicate.op != PredicateOp::NONE &&
+                payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
+                const uint32_t b = pass1_bsearch(payload.predicate.addr);
+                if (b == UINT32_MAX) {
+                    resolved_all_in_pass1 = false;
+                } else {
+                    const uint64_t width = static_cast<uint64_t>(payload.predicate.elem_size);
+                    if (width > buffers[b].vsize - (payload.predicate.addr - buffers[b].vaddr)) return false;
+                    pred_rewrites.push_back({&payload.predicate, b});
+                    if (active) {
+                        ++buffers[b].user_count;
+                        ++total_user_entries;
+                        ru_data[ru_len++] = {b, i};
+                    }
+                }
+            }
+        } else {
+            if (end > base) {
+                if (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY) return false;
+                if (is_graph) {
+                    const auto range = graph_output_ranges.find(base);
+                    if (range != graph_output_ranges.end()) {
+                        if (range->second != end || desc.graph_execution_bytes == 0) return false;
+                    } else {
+                        graph_output_ranges.emplace(base, end);
+                        FlatHeapBuffer buf{};
+                        buf.vaddr = base;
+                        buf.vsize = end - base;
+                        buf.owner_task = i;
+                        buf.pinned = true;
+                        buf.has_fallback_owner_user = active;
+                        if (active) {
+                            buf.user_count = 1;
+                            ++total_user_entries;
+                        }
+                        if (!push_buffer(buf)) return false;
+                    }
+                } else {
+                    addresses.clear();
+                    for (int32_t j = 0; j < tcount; ++j) {
+                        const auto &t = tensors[j];
+                        if (t.buffer.size > 0 && t.owner_task_id.is_global() && t.owner_task_id.local_id() == i &&
+                            t.buffer.addr >= base && t.buffer.addr < end) {
+                            addresses.push_back(t.buffer.addr);
+                        }
+                    }
+                    if (!emit_owned_buffers(base, end, i, active, addresses.data(), addresses.size())) return false;
+                }
+            }
+            const uint32_t buf_end_idx = static_cast<uint32_t>(buffers.size());
+            task_buf_span[ui] = {buf_begin_idx, buf_end_idx - buf_begin_idx};
         }
     }
 
+    tensor_rewrites.resize(rw_len);
+    raw_users.resize(ru_len);
     if (buffers.empty()) {
         finish_timing(stats);
         return true;
     }
 
-    host_bytes += static_cast<uint64_t>(buffers.size()) * (sizeof(HeapBuffer) + sizeof(BufferLifetime));
+    const size_t nbufs = buffers.size();
+    host_bytes += static_cast<uint64_t>(nbufs) * (sizeof(HeapBuffer) + sizeof(BufferLifetime));
     if (options.max_host_bytes > 0 && host_bytes > options.max_host_bytes) {
+        spec_guard.rollback();
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
+            stats->buffer_count = static_cast<uint32_t>(nbufs);
             stats->estimated_host_bytes = host_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
@@ -630,74 +1203,144 @@ bool plan_and_rewrite_host_heap(
         return true;
     }
 
-    // Sort buffers by virtual address because deferred-heap Graph tasks may allocate
-    // their backing storage after tasks with higher task IDs.
-    std::sort(buffers.begin(), buffers.end(), [](const HeapBuffer &a, const HeapBuffer &b) {
-        return a.vaddr < b.vaddr;
-    });
-    for (size_t i = 1; i < buffers.size(); ++i) {
-        if (buffers[i - 1].vaddr + buffers[i - 1].vsize > buffers[i].vaddr) return false;
-    }
+    auto &vaddrs = scratch.vaddrs;
+    const auto lookup_buffer = [&](uint64_t addr, int32_t owner_hint) -> uint32_t {
+        if (owner_hint >= 0 && owner_hint < total_tasks) {
+            const auto span = task_buf_span[static_cast<size_t>(owner_hint)];
+            const uint32_t b0 = span.first;
+            const uint32_t bc = span.count;
+            if (bc == 1) {
+                const auto &buf = buffers[b0];
+                if (addr >= buf.vaddr && addr - buf.vaddr < buf.vsize) return b0;
+            }
+        }
+        const auto it = std::upper_bound(vaddrs.begin(), vaddrs.end(), addr);
+        if (it == vaddrs.begin()) return UINT32_MAX;
+        const uint32_t idx = static_cast<uint32_t>((it - vaddrs.begin()) - 1);
+        if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
+        return idx;
+    };
 
-    std::vector<uint32_t> task_buffer_count(static_cast<size_t>(total_tasks), 0);
-    std::vector<size_t> task_single_buffer_idx(static_cast<size_t>(total_tasks), 0);
-    for (size_t b = 0; b < buffers.size(); ++b) {
-        const int32_t owner = buffers[b].owner_task;
-        if (owner >= 0 && owner < total_tasks) {
-            if (task_buffer_count[owner] == 0) task_single_buffer_idx[owner] = b;
-            task_buffer_count[owner]++;
+    if (!resolved_all_in_pass1) {
+        spec_guard.rollback();
+        // Fallback pass: sort if needed, validate non-overlap, and resolve all tensors & predicates.
+        if (!already_sorted) {
+            std::sort(buffers.begin(), buffers.end(), [](const FlatHeapBuffer &a, const FlatHeapBuffer &b) {
+                return a.vaddr < b.vaddr;
+            });
+        }
+        vaddrs.resize(nbufs);
+        task_buf_span.assign(ntasks, {0, 0});
+        total_user_entries = 0;
+        for (size_t b = 0; b < nbufs; ++b) {
+            vaddrs[b] = buffers[b].vaddr;
+            if (b > 0 && buffers[b - 1].vaddr + buffers[b - 1].vsize > buffers[b].vaddr) return false;
+            const int32_t owner = buffers[b].owner_task;
+            if (owner >= 0 && owner < total_tasks) {
+                auto &sp = task_buf_span[static_cast<size_t>(owner)];
+                if (sp.count == 0) sp.first = static_cast<uint32_t>(b);
+                ++sp.count;
+            }
+            buffers[b].user_count = buffers[b].has_fallback_owner_user ? 1u : 0u;
+            if (buffers[b].has_fallback_owner_user) ++total_user_entries;
+        }
+
+        tensor_rewrites.clear();
+        zero_size_tensors.clear();
+        pred_rewrites.clear();
+        raw_users.clear();
+        for (int32_t i = 0; i < total_tasks; ++i) {
+            auto &payload = storage_base[i].payload;
+            const bool active = is_completed[static_cast<size_t>(i)] == 0;
+            auto *tensors = payload.tensor_data();
+            for (int32_t j = 0; j < payload.tensor_count; ++j) {
+                auto &t = tensors[j];
+                if (t.buffer.addr < HEAP_VIRTUAL_BASE) continue;
+                if (t.buffer.size == 0) {
+                    zero_size_tensors.push_back(&t);
+                    continue;
+                }
+                const int32_t hint = t.owner_task_id.is_global() ? t.owner_task_id.local_id() : -1;
+                const uint32_t b = lookup_buffer(t.buffer.addr, hint);
+                if (b == UINT32_MAX || t.buffer.size > buffers[b].vsize - (t.buffer.addr - buffers[b].vaddr)) {
+                    return false;
+                }
+                tensor_rewrites.push_back({&t, b});
+                if (active) {
+                    ++buffers[b].user_count;
+                    ++total_user_entries;
+                    raw_users.push_back({b, i});
+                }
+            }
+            if (payload.predicate.op != PredicateOp::NONE && payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
+                const uint32_t b = lookup_buffer(payload.predicate.addr, -1);
+                const uint64_t width = static_cast<uint64_t>(payload.predicate.elem_size);
+                if (b == UINT32_MAX || width > buffers[b].vsize - (payload.predicate.addr - buffers[b].vaddr)) {
+                    return false;
+                }
+                pred_rewrites.push_back({&payload.predicate, b});
+                if (active) {
+                    ++buffers[b].user_count;
+                    ++total_user_entries;
+                    raw_users.push_back({b, i});
+                }
+            }
         }
     }
 
-    // Collect execution users across tensor arguments, views, and dispatch predicates.
-    for (int32_t i = 0; i < total_tasks; ++i) {
-        const auto &payload = orch.sm_header->tasks.storage_at(i).payload;
-        for (int32_t j = 0; j < payload.tensor_count; ++j) {
-            const auto &t = payload.tensor_data()[j];
-            if (t.buffer.addr < HEAP_VIRTUAL_BASE || t.buffer.size == 0) continue;
-            auto *buf = find_heap_buffer(buffers, t.buffer.addr);
-            if (buf == nullptr || t.buffer.size > buf->vsize - (t.buffer.addr - buf->vaddr)) return false;
-            if (!is_completed[i]) buf->users.push_back(i);
-        }
-        if (payload.predicate.op != PredicateOp::NONE && payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
-            auto *buf = find_heap_buffer(buffers, payload.predicate.addr);
-            const uint64_t width = static_cast<uint64_t>(payload.predicate.elem_size);
-            if (buf == nullptr || width > buf->vsize - (payload.predicate.addr - buf->vaddr)) return false;
-            if (!is_completed[i]) buf->users.push_back(i);
-        }
+    auto &flat_users = scratch.flat_users;
+    scatter_flat_users(buffers, raw_users, total_user_entries, flat_users, scratch.user_cursor);
+
+    const HeapPlacement *hit_entry = nullptr;
+    if (prev_match && verify_cached_placement_buffers(*previous, prev_pos, buffers, flat_users)) {
+        hit_entry = previous.get();
     }
 
-    // Concurrent binds can plan independently; an immutable snapshot stays live until its reader finishes.
-    static std::shared_ptr<const HeapPlacement> last_placement;
-    std::vector<uint64_t> key;
-    try {
-        key = placement_key(buffers, fanins, ed_flags, options, raw_heap_bytes);
-    } catch (const std::bad_alloc &) {
-        // An empty key skips both lookup and publication for this bind.
-    }
-    const auto previous = key.empty() ? nullptr : std::atomic_load(&last_placement);
     uint64_t planned_peak = 0;
     uint32_t reused_buffers = 0;
     bool fell_back_to_raw = false;
-    if (previous && key == previous->key) {
+    const uint64_t *offsets_ptr = nullptr;
+    const uint64_t *aligned_ptr = nullptr;
+    if (hit_entry != nullptr) {
         if (stats != nullptr) stats->placement_cache_hit = true;
-        for (size_t i = 0; i < buffers.size(); ++i) {
-            buffers[i].aligned_size = aligned_live_size(buffers[i]);
-            buffers[i].new_offset = previous->offsets[i];
-        }
-        planned_peak = previous->peak;
-        reused_buffers = previous->reused;
-        host_bytes = previous->host_bytes;
+        offsets_ptr = hit_entry->offsets.data();
+        planned_peak = hit_entry->peak;
+        reused_buffers = hit_entry->reused;
+        host_bytes = hit_entry->host_bytes;
     } else {
+        // Materialize per-task fanins and HeapBuffers only on cache miss.
+        std::vector<std::vector<int32_t>> fanins(ntasks);
+        for (int32_t i = 0; i < total_tasks; ++i) {
+            const auto &payload = storage_base[i].payload;
+            if (payload.fanin_count > 0) {
+                const int32_t *fanin_ptr = payload.fanin_data();
+                fanins[static_cast<size_t>(i)].assign(fanin_ptr, fanin_ptr + payload.fanin_count);
+            }
+        }
+        std::vector<HeapBuffer> plan_buffers(nbufs);
+        for (size_t b = 0; b < nbufs; ++b) {
+            auto &dst = plan_buffers[b];
+            const auto &src = buffers[b];
+            dst.vaddr = src.vaddr;
+            dst.vsize = src.vsize;
+            dst.owner_task = src.owner_task;
+            dst.pinned = src.pinned;
+            if (src.user_count > 0) {
+                const int32_t *u = flat_users.data() + src.user_offset;
+                dst.users.assign(u, u + src.user_count);
+            }
+        }
+
         CompAncGraph graph;
         if (!graph.init(total_tasks, fanins, ed_flags, options.respect_early_dispatch)) return false;
 
         std::vector<BufferLifetime> lifetimes;
         std::vector<size_t> order;
-        if (!prepare_buffers_and_order(buffers, graph, lifetimes, order, host_bytes, options.max_host_bytes)) {
+        if (!prepare_buffers_and_order(plan_buffers, graph, lifetimes, order, host_bytes, options.max_host_bytes)) {
+            spec_guard.rollback();
             if (stats != nullptr) {
                 stats->planned_heap_bytes = raw_heap_bytes;
-                stats->buffer_count = static_cast<uint32_t>(buffers.size());
+                stats->buffer_count = static_cast<uint32_t>(nbufs);
                 stats->estimated_host_bytes = host_bytes;
                 stats->fell_back_to_raw = true;
                 finish_timing(stats);
@@ -705,10 +1348,13 @@ bool plan_and_rewrite_host_heap(
             return true;
         }
 
-        if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
+        if (!pack_pure_dag(
+                plan_buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak
+            )) {
+            spec_guard.rollback();
             if (stats != nullptr) {
                 stats->planned_heap_bytes = raw_heap_bytes;
-                stats->buffer_count = static_cast<uint32_t>(buffers.size());
+                stats->buffer_count = static_cast<uint32_t>(nbufs);
                 stats->estimated_host_bytes = host_bytes;
                 stats->fell_back_to_raw = true;
                 finish_timing(stats);
@@ -719,88 +1365,81 @@ bool plan_and_rewrite_host_heap(
         // Monotonicity guard: never exceed the raw bump allocation.
         if (planned_peak > raw_heap_bytes) {
             fell_back_to_raw = true;
-            planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
+            planned_peak = restore_original_offsets(plan_buffers, HEAP_VIRTUAL_BASE);
         }
 
-        if (!fell_back_to_raw && stats != nullptr) reused_buffers = count_reused_buffers(buffers, lifetimes);
-        if (!fell_back_to_raw && !key.empty()) {
+        scratch.buf_aligned_size.resize(nbufs);
+        scratch.buf_new_offset.resize(nbufs);
+        for (size_t b = 0; b < nbufs; ++b) {
+            scratch.buf_aligned_size[b] = plan_buffers[b].aligned_size;
+            scratch.buf_new_offset[b] = plan_buffers[b].new_offset;
+        }
+        offsets_ptr = scratch.buf_new_offset.data();
+        aligned_ptr = scratch.buf_aligned_size.data();
+
+        if (!fell_back_to_raw && stats != nullptr) reused_buffers = count_reused_buffers(plan_buffers, lifetimes);
+        if (!fell_back_to_raw) {
             try {
-                HeapPlacement placement;
-                placement.key = std::move(key);
-                placement.peak = planned_peak;
-                placement.reused = stats != nullptr ? reused_buffers : count_reused_buffers(buffers, lifetimes);
-                placement.host_bytes = host_bytes;
-                placement.offsets.reserve(buffers.size());
-                for (const auto &buf : buffers)
-                    placement.offsets.push_back(buf.new_offset);
-                std::atomic_store(&last_placement, std::make_shared<const HeapPlacement>(std::move(placement)));
+                std::vector<uint64_t> key = build_flat_placement_key(
+                    orch, total_tasks, buffers, ed_flags, flat_users, total_fanin_edges, options, raw_heap_bytes
+                );
+                if (!key.empty()) {
+                    HeapPlacement placement;
+                    placement.key = std::move(key);
+                    placement.peak = planned_peak;
+                    placement.reused =
+                        stats != nullptr ? reused_buffers : count_reused_buffers(plan_buffers, lifetimes);
+                    placement.host_bytes = host_bytes;
+                    placement.offsets.assign(offsets_ptr, offsets_ptr + nbufs);
+                    placement.old_vaddrs.resize(nbufs);
+                    placement.live_mask.resize(nbufs);
+                    for (size_t b = 0; b < nbufs; ++b) {
+                        placement.old_vaddrs[b] = buffers[b].vaddr;
+                        placement.live_mask[b] = (buffers[b].pinned || buffers[b].user_count > 0) ? 1u : 0u;
+                    }
+                    std::atomic_store(&last_placement, std::make_shared<const HeapPlacement>(std::move(placement)));
+                }
             } catch (const std::bad_alloc &) {
-                // The previous snapshot stays published. This bind already owns its offsets in buffers.
+                // The previous snapshot stays published. This bind already owns its offsets in scratch.
             }
         }
     }
 
-    // Rewrite virtual heap addresses in place across task descriptors, tensors, and predicates.
-    for (int32_t i = 0; i < total_tasks; ++i) {
-        auto &storage = orch.sm_header->tasks.storage_at(i);
-        auto &desc = storage.task;
-        auto &payload = storage.payload;
-
-        for (int32_t j = 0; j < payload.tensor_count; ++j) {
-            auto &t = payload.tensor_data()[j];
-            if (t.buffer.addr < HEAP_VIRTUAL_BASE) continue;
-            if (t.buffer.size == 0) {
-                t.buffer.addr = HEAP_VIRTUAL_BASE;
-                continue;
-            }
-            const auto *buf = find_heap_buffer(buffers, t.buffer.addr);
-            always_assert(buf != nullptr);
-            if (buf->aligned_size == 0) {
+    // Rewrite virtual heap addresses directly via recorded pointers (no rescan of non-heap tensors).
+    for (auto *zt : zero_size_tensors)
+        zt->buffer.addr = HEAP_VIRTUAL_BASE;
+    const size_t rw_n = tensor_rewrites.size();
+    const auto *rw_ptr = tensor_rewrites.data();
+    const auto *buf_ptr = buffers.data();
+    if (hit_entry != nullptr && all_speculative && spec_rw_end == rw_n) {
+        spec_guard.commit();
+    } else {
+        spec_guard.rollback();
+        for (size_t k = 0; k < rw_n; ++k) {
+            if (k + 6 < rw_n) __builtin_prefetch(rw_ptr[k + 6].tensor, 1, 3);
+            const uint32_t bi = rw_ptr[k].buf_idx;
+            const auto &buf = buf_ptr[bi];
+            auto &t = *rw_ptr[k].tensor;
+            if (buf.user_count == 0 && !buf.pinned) {
                 t.buffer.addr = HEAP_VIRTUAL_BASE;
                 t.buffer.size = 0;
             } else {
-                t.buffer.addr = HEAP_VIRTUAL_BASE + buf->new_offset + (t.buffer.addr - buf->vaddr);
+                t.buffer.addr = HEAP_VIRTUAL_BASE + offsets_ptr[bi] + (t.buffer.addr - buf.vaddr);
             }
         }
-
-        if (payload.predicate.op != PredicateOp::NONE && payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
-            const auto *buf = find_heap_buffer(buffers, payload.predicate.addr);
-            always_assert(buf != nullptr);
-            payload.predicate.addr = HEAP_VIRTUAL_BASE + buf->new_offset + (payload.predicate.addr - buf->vaddr);
-        }
-
-        if (storage.slot.task_kind == TaskKind::GRAPH) {
-            if (desc.graph_execution_bytes != 0) {
-                const auto *execution = find_heap_buffer(buffers, desc.graph_execution_address);
-                always_assert(execution != nullptr);
-                desc.graph_execution_address = HEAP_VIRTUAL_BASE + execution->new_offset;
-            }
-            const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
-            const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
-            if (end > base) {
-                const auto *output = find_heap_buffer(buffers, base);
-                always_assert(output != nullptr);
-                desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + output->new_offset);
-                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + (end - base);
-                continue;
-            }
-        }
-        if (task_buffer_count[i] == 1) {
-            const auto &buf = buffers[task_single_buffer_idx[i]];
-            if (buf.aligned_size > 0) {
-                desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + buf.new_offset);
-                desc.packed_buffer_end =
-                    reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + buf.new_offset + buf.aligned_size);
-                continue;
-            }
-        }
-        desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
-        desc.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
     }
+    for (const auto &rw : pred_rewrites) {
+        const uint32_t bi = rw.buf_idx;
+        rw.pred->addr = HEAP_VIRTUAL_BASE + offsets_ptr[bi] + (rw.pred->addr - buffers[bi].vaddr);
+    }
+
+    rewrite_task_packed_ranges(
+        storage_base, total_tasks, has_graph_tasks, task_buf_span, buffers, offsets_ptr, aligned_ptr, lookup_buffer
+    );
 
     if (stats != nullptr) {
         stats->planned_heap_bytes = planned_peak;
-        stats->buffer_count = static_cast<uint32_t>(buffers.size());
+        stats->buffer_count = static_cast<uint32_t>(nbufs);
         stats->reused_buffer_count = reused_buffers;
         stats->estimated_host_bytes = host_bytes;
         stats->fell_back_to_raw = fell_back_to_raw;
