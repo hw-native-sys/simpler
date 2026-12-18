@@ -13,14 +13,15 @@ import struct
 from dataclasses import dataclass
 
 import numpy as np
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common.deployment import require_die
-from .....common.exchange import native
+from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16, validate
+from .....common.peer_binding import prepare_peers
 from .....common.tensor_transfer import Endpoint
-from .deploy import DOWN_WIDTHS, LOCAL_TOKENS, _launch, _upload
+from .deploy import DOWN_WIDTHS, LOCAL_TOKENS, ROUTED_DOWN_OWNERS, _upload
 
-HIDDEN_OWNERS = 80
 WIDTH = 64
 SLOTS = 4
 TOKENS = LOCAL_TOKENS
@@ -28,22 +29,38 @@ TOKENS = LOCAL_TOKENS
 
 @dataclass
 class Binding:
-    capacity: int
-    arenas: tuple
-    metadata: tuple
+    blocks: tuple
     outputs: dict
-    transfers: object
+    peers: object
+    source_count: int
     next_global_offset: int
 
-    def register(self, worker, program):
-        return dict(
-            core=program.register(worker, range(1, 31)),
-            exchange=program.exchange.register(worker, self.transfers.counts),
-        )
-
     def launch(self, orch, handles, config, *, dependencies=()):
-        ready = self.transfers.launch(orch, handles["exchange"], config, dependencies=dependencies)
-        return _launch(self, orch, handles["core"], 136, range(80), config, ready)
+        workers = list(range(len(self.blocks)))
+        publications = []
+        for child in workers:
+            args = TaskArgs()
+            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
+            args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
+            args.add_scalar(self.source_count)
+            for dependency in dependencies:
+                args.add_dep(dependency)
+            publications.append(args)
+        published = orch.submit_next_level_group(handles["publish"], publications, config, workers=workers)
+
+        arguments = []
+        for child, blocks in enumerate(self.blocks):
+            args = TaskArgs()
+            for arena, metadata, gather in blocks:
+                args.add_tensor(arena.tensor(), TensorArgType.INOUT)
+                args.add_tensor(metadata.tensor(), TensorArgType.INPUT)
+                args.add_tensor(gather, TensorArgType.INPUT)
+            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
+            args.add_tensor(self.peers.transport[child], TensorArgType.INPUT)
+            # TODO(sync issue #33): Subscribe to the actual producers instead of waiting for the full publication group.
+            args.add_dep(published)
+            arguments.append(args)
+        return orch.submit_next_level_group(handles["combine"], arguments, config, workers=workers)
 
 
 def _layout():
@@ -69,8 +86,8 @@ def _layout():
 
 
 def frame_bytes():
-    """Include the seven metadata words and the reserved argument views in _launch."""
-    return _layout()[2] + 7 * 8 + 64 + 32
+    """Include the seven metadata words bound to the Combine entry."""
+    return _layout()[2] + 7 * 8
 
 
 def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote):
@@ -86,8 +103,8 @@ def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, rem
         live.extend(("remote", ep) for ep in remote)
     span = frame_bytes()
     frames = []
-    for rank in range(HIDDEN_OWNERS):
-        core, child = divmod(rank, 4)
+    for rank in range(ROUTED_DOWN_OWNERS):
+        core, child = divmod(rank, len(memories))
         address = memories[child].get_base_addr(coreid=core) + sram_offset
         frames.append(Endpoint(address, span, child, core, device_ids[child]))
     validate(memories, device_ids, live=live, writes=[(f"combine[{i}]", ep) for i, ep in enumerate(frames)])
@@ -105,23 +122,23 @@ def _sources(outputs, routes, mixed, remote):
         sources.extend(endpoints)
 
     for slot, stride in enumerate(DOWN_WIDTHS):
-        add(f"rows_{slot}", outputs[slot], HIDDEN_OWNERS * WIDTH // stride, TOKENS * stride * 2)
+        add(f"rows_{slot}", outputs[slot], ROUTED_DOWN_OWNERS * WIDTH // stride, TOKENS * stride * 2)
     add("selection", routes["selection"], TOKENS, 48)
-    add("post_z", mixed["post_z"], HIDDEN_OWNERS, TOKENS * 4 * WIDTH * 2)
-    add("ffn_coeff", mixed["ffn_coeff"], HIDDEN_OWNERS, TOKENS * 24 * 4)
+    add("post_z", mixed["post_z"], ROUTED_DOWN_OWNERS, TOKENS * 4 * WIDTH * 2)
+    add("ffn_coeff", mixed["ffn_coeff"], ROUTED_DOWN_OWNERS, TOKENS * 24 * 4)
     if not isinstance(remote, np.ndarray):
-        add("remote", remote, HIDDEN_OWNERS, TOKENS * 3 * WIDTH * 2)
+        add("remote", remote, ROUTED_DOWN_OWNERS, TOKENS * 3 * WIDTH * 2)
     return sources, indices
 
 
 def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):
     memories = require_die(worker, device_ids)
     outputs = [experts[f"slot{slot}_result"] for slot in range(SLOTS)]
-    if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, HIDDEN_OWNERS * WIDTH):
+    if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, ROUTED_DOWN_OWNERS * WIDTH):
         raise ValueError("combine requires remote expert outputs [8,3,5120]")
     sizes, offsets, total = _layout()
     sources, indices = _sources(outputs, routes, mixed, remote)
-    arenas, metadata, receivers = [], [], []
+    local_inputs = []
     result = {"x": [], "pre_mix": []}
     frames = _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote)
     for block, frame in enumerate(frames):
@@ -151,7 +168,6 @@ def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offse
             spans.append((indices["remote"] + block, 0, offsets["remote"], sizes["remote"]))
         spans.append((indices["post_z"] + block, 0, offsets["post_z"], sizes["post_z"]))
         spans.append((indices["ffn_coeff"] + block, 0, offsets["coefficients"], sizes["coefficients"]))
-        receivers.append((block, arena, arena, spans))
         meta = frame.slice(total, 7 * 8)
         _upload(
             worker,
@@ -164,22 +180,44 @@ def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offse
                 ],
             ),
         )
-        arenas.append(arena)
-        metadata.append(meta)
+        local_inputs.append((arena, meta, spans))
         for name, values in result.items():
             values.append(fields[name])
-    transfers = native.prepare(
+    readers = [set() for _ in sources]
+    for arena, _, spans in local_inputs:
+        for source, source_offset, destination_offset, length in spans:
+            if source_offset + length > sources[source].nbytes or destination_offset + length > arena.nbytes:
+                raise ValueError("Combine segment exceeds its source or destination view")
+            readers[source].add(arena.device_id)
+    peers = prepare_peers(
         worker,
-        [dict(kind="segments", sources=sources, receivers=receivers)],
+        sources,
         memories,
-        global_offset=global_offset,
+        consumer_devices=device_ids,
+        consumer_devices_by_source=readers,
         device_ids=device_ids,
+        global_offset=global_offset,
     )
-    return Binding(
-        TOKENS,
-        tuple(arenas),
-        tuple(metadata),
-        {name: tuple(values) for name, values in result.items()},
-        transfers,
-        transfers.next_global_offset,
+    blocks, cursor = _bind_gathers(worker, memories, local_inputs, sources, peers.next_global_offset)
+    return Binding(blocks, {name: tuple(values) for name, values in result.items()}, peers, len(sources), cursor)
+
+
+def _gather_config(rank, source_count, extent, spans=()):
+    # Matches GatherConfig followed by exchange::Segment records in combine.cpp.
+    return struct.pack("<4I", rank, source_count, len(spans), extent) + b"".join(
+        struct.pack("<4I", *span) for span in spans
     )
+
+
+def _bind_gathers(worker, memories, local_inputs, sources, cursor):
+    gm = tuple(memory.get_base_addr(memory="global") for memory in memories)
+    max_source = max(source.nbytes for source in sources)
+    arguments = [[] for _ in memories]
+    for rank, (arena, metadata, spans) in enumerate(local_inputs):
+        payload = _gather_config(rank, len(sources), max(arena.nbytes, max_source), spans)
+        address = gm[arena.child] + cursor
+        upload(worker, address, payload)
+        cursor += (len(payload) + 63) // 64 * 64
+        config = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
+        arguments[arena.child].append((arena, metadata, config))
+    return tuple(map(tuple, arguments)), cursor

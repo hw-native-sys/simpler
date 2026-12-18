@@ -69,6 +69,7 @@ class Binding:
     runs: list = field(default_factory=list)
     outputs: dict = field(default_factory=dict)
     capture_prefix: str = ""
+    combine_entries: dict = field(default_factory=dict)
     stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
 
     def offset(self, name, default=None):
@@ -318,11 +319,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     binding.next_global_offset = outputs.next_global_offset
     handles = outputs.register(binding.worker, binding.built["ffn"])
     config = binding.config_for("ffn")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: outputs.launch(orch, handles, config)),
-        registrations=tuple(handle for group in handles.values() for handle in group.values()),
-    )
-    binding.outputs.update(outputs.resident_outputs())
+    registrations = tuple(handle for group in handles.values() for handle in group.values())
     if publish_layer_output:
         combined = ffn.prepare_combine(
             binding.worker,
@@ -336,13 +333,20 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         )
         binding.stages["combine"] = combined
         binding.next_global_offset = combined.next_global_offset
-        handles = combined.register(binding.worker, binding.built["combine"])
-        config = binding.config_for("combine")
-        binding.complete(
-            binding.worker.submit(lambda orch, _args, _config: combined.launch(orch, handles, config)),
-            registrations=tuple(handle for group in handles.values() for handle in group.values()),
-        )
+        combine_handles = {name: binding.worker.register(entry) for name, entry in binding.built["combine"].items()}
+        binding.combine_entries = combine_handles
+
+        def launch_ffn_combine(orch, _args, _config):
+            ready = outputs.launch(orch, handles, config)
+            return combined.launch(orch, combine_handles, config, dependencies=ready)
+
+        run = binding.worker.submit(launch_ffn_combine)
+        binding.complete(run, registrations=(*registrations, *combine_handles.values()))
         binding.outputs.update(combined.outputs)
+    else:
+        run = binding.worker.submit(lambda orch, _args, _config: outputs.launch(orch, handles, config))
+        binding.complete(run, registrations=registrations)
+    binding.outputs.update(outputs.resident_outputs())
     views = routed.resident_outputs()
     binding.outputs.update(
         selected=tuple(endpoint.slice(0, 24) for endpoint in views["selection"]),

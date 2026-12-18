@@ -44,7 +44,14 @@ the eight split K and scale owners and all 120 candidate copies. The independent
 
 ## MoE to the next layer frontend
 
-The complete Down Run on all four Devices precedes each layer's combine input transfers and computation. The 80 combine outputs use the HC layout. Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`. The next HC stage consumes those same SRAM views. See [task completion](../../common/tensor-shapes.md#task-completion).
+Each layer submits FFN Down, shared-GM publication and Combine in one Worker Run.
+FFN kernel 47 computes and packs the Down shards on 120 Cores. The 120-Core
+publication task depends on Down and copies inputs with foreign readers to shared GM.
+Combine kernel 136 depends on the grouped publication's completion across all four
+Devices. Its 80 Cores gather the required segments from source SRAM or shared GM
+into local SRAM and apply the expert weights. Rank `r` writes `x` and `pre_mix` on
+child `r % 4`, Core `r // 4`. The next HC stage consumes these SRAM views.
+[Task completion](../../common/tensor-shapes.md#task-completion).
 
 Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
 hold three routed shards of shape `[capacity,64]`. Ranks 80–119 hold

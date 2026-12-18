@@ -27,7 +27,7 @@ Producer-only members participate in the barriers with zero payload.
 
 Standalone `DOWN_GROUPS` place each output root first. Each lane supplies
 one contiguous column interval to the root through `gather_rows`. Resident
-Down shards use ascending rank order and retain all C rows. For Combine,
+Down shards use ascending rank order and retain all C rows. In FFN kernel 47,
 one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order. Each of 80 Combine Cores gathers three routed
 `[8,64]` shards and its own 64 columns of the shared `[8,128]` shard.

@@ -11,6 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "../../../../common/exchange/segments.cpp"
 #include "../../../../common/linx_core_context.h"
 
 using namespace pto;
@@ -27,6 +28,12 @@ struct Selection {
     float weights[top_k];
 };
 static_assert(sizeof(Selection) == 48);
+
+struct GatherConfig {
+    uint32_t rank, source_count, segment_count, extent;
+};
+static_assert(sizeof(GatherConfig) == 16);
+static_assert(sizeof(exchange::Segment) == 16);
 
 __attribute__((always_inline)) inline void load_bf16(Vec &values, BF *source) {
     BFVec bits;
@@ -131,15 +138,26 @@ T *pointer(int64_t argument) {
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
 }
 }  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
     auto *arena = pointer<uint8_t>(args[0]);
-    const auto *offset = pointer<uint64_t>(args[1]);
+    const auto *offset = pointer<const uint64_t>(args[1]);
+    const auto *gather = pointer<const GatherConfig>(args[2]);
+    const auto *endpoints = pointer<const peer::Endpoint>(args[3]);
+    const unsigned device = args[5], pe = get_pe_id();
+
     operator_linx::invoke(args, [&] {
+        auto group = peer::mixed_group(arena, gather->extent, gather->rank, gather->source_count, endpoints, device);
+        exchange::gather_segments(
+            group, pe, reinterpret_cast<const exchange::Segment *>(gather + 1), gather->segment_count
+        );
+        wse::init_block_group(args).sync();
+
         combine_expert_residual(
             reinterpret_cast<BF *const *>(arena + offset[0]),
             reinterpret_cast<const Selection *const *>(arena + offset[1]), reinterpret_cast<BF *>(arena + offset[2]),
             reinterpret_cast<BF *>(arena + offset[3]), reinterpret_cast<float *>(arena + offset[4]),
-            reinterpret_cast<BF *>(arena + offset[5]), reinterpret_cast<float *>(arena + offset[6]), get_pe_id()
+            reinterpret_cast<BF *>(arena + offset[5]), reinterpret_cast<float *>(arena + offset[6]), pe
         );
     });
 }

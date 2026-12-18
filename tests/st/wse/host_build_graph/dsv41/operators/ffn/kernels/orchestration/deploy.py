@@ -24,6 +24,7 @@ DOWN_GROUPS = tuple((root,) + tuple(block for block in range(80) if block != roo
     (90,) + tuple(block for block in range(80, 120) if block != 90),
 )
 DOWN_WIDTHS = (64, 64, 64, 128)
+ROUTED_DOWN_OWNERS = len(DOWN_GROUPS[0])
 
 
 def encode_weight(weight, slot):
@@ -182,7 +183,8 @@ class Binding:
                 barriers=True,
                 peers=self.gather_peers[slot],
             )
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
+        if not self.keep_down_shards:
+            ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
         ready = _launch(self, orch, handles["core"], 47, range(120), config, ready)
         if not self.keep_down_shards:
             ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)

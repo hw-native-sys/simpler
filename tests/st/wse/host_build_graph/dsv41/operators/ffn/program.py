@@ -19,7 +19,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.exchange import native
 from .kernels.orchestration.combine import prepare as prepare_combine
-from .kernels.orchestration.deploy import prepare
+from .kernels.orchestration.deploy import ROUTED_DOWN_OWNERS, prepare
 
 __all__ = ["Program", "build", "build_combine", "prepare", "prepare_combine"]
 
@@ -85,25 +85,42 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
 
 
 def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
-    """Compile the source's separate combine_expert_residual entry."""
+    """Build separate GM publication and Combine callables."""
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
-    core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 4,
-        binary=compiler.compile_incore(
-            str(root / "incore/combine.cpp"),
-            core_type="",
-            build_dir=build_dir,
-            pto_isa_root=pto_isa_root,
-            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-        ),
+    orchestration = compiler.compile_orchestration(
+        "host_build_graph", str(root / "orchestration/combine.cpp"), build_dir=build_dir
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
+
+    def build_core(source, signature):
+        return CoreCallable.build(
+            signature=signature,
+            binary=compiler.compile_incore(
+                str(root / "incore" / source),
+                core_type="",
+                build_dir=build_dir,
+                pto_isa_root=pto_isa_root,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+
+    publish_args = [D.IN, D.INOUT]
+    combine_block = [D.INOUT, D.IN, D.IN]
+    combine_shared = [D.IN, D.IN]
+    return dict(
+        publish=ChipCallable.build(
+            signature=[*publish_args, D.SCALAR],
+            func_name="publish_inputs",
+            config_name="publish_config",
+            binary=orchestration,
+            children=[(120, build_core("publish.cpp", [*publish_args, D.SCALAR, D.SCALAR]))],
         ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (136,),
+        combine=ChipCallable.build(
+            signature=combine_block * (ROUTED_DOWN_OWNERS // 4) + combine_shared,
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=orchestration,
+            children=[(136, build_core("combine.cpp", [*combine_block, *combine_shared, D.SCALAR]))],
+        ),
     )

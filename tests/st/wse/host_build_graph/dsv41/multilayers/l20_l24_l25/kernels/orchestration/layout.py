@@ -14,6 +14,7 @@ Dependency-private fields retain their original relative offsets. Every stage
 has independent storage through the final whole-chain observation.
 """
 
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration import deploy as ffn_deploy
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.kernels.orchestration import layout as hc_ffn_layout
 from tests.st.wse.host_build_graph.dsv41.operators.wo_input.kernels.orchestration import layout as wo_input_layout
 
@@ -29,7 +30,7 @@ STAGE_BYTES = {
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
         "gate": 411560,
-        "ffn": 2141504,
+        "ffn": None,
         "combine": 28728,
         "compressor": 190080,
         "q": 2 * 1024**2,
@@ -53,7 +54,7 @@ STAGE_BYTES = {
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
         "gate": 411560,
-        "ffn": 2141504,
+        "ffn": None,
         "combine": 28728,
         "q": 2 * 1024**2,
         "weights": 85504,
@@ -66,19 +67,20 @@ STAGE_BYTES = {
         "wo_projection": 1429504,
         "hc_ffn": hc_ffn_layout.ARENA,
         "gate": 411560,
-        "ffn": 2141504,
+        "ffn": None,
         "combine": 28728,
         "attention": 1024**2,
     },
 }
 
 
-def allocate():
+def allocate(ffn_capacities):
     """Return three independent 512-byte-aligned sets of component arenas."""
     cursor, offsets, ledger = 0, {}, []
     for layer in (20, 24, 25):
         offsets[layer] = {}
-        for name, nbytes in STAGE_BYTES[layer].items():
+        stage_bytes = dict(STAGE_BYTES[layer], ffn=ffn_deploy.frame_bytes(ffn_capacities[layer]))
+        for name, nbytes in stage_bytes.items():
             cursor = (cursor + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
             offsets[layer][name] = cursor
             reserved = (nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT

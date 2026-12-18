@@ -23,6 +23,7 @@ from .....common.tensor_transfer import Endpoint
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
 from .....layers.l25_c1_reuse import program as l25_program
+from .....operators.gate.kernels.orchestration.deploy import route_capacity
 from .layout import CODE_OFFSET, STACK_BYTES, STACK_OFFSET, allocate
 
 __all__ = ["deploy", "CODE_OFFSET", "STACK_OFFSET", "STACK_BYTES"]
@@ -155,7 +156,8 @@ def deploy(
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
     if values[20]["attention"]["pool"].shape != (256, 320) or values[20]["attention"]["table"].shape != (2,):
         raise ValueError("the original resident cache must retain its 256 rows and two main pages")
-    stage_offsets, ledger, _ = allocate()
+    ffn_capacities = {layer: route_capacity(sample["options"]["slot_rows"]) for layer, sample in values.items()}
+    stage_offsets, ledger, _ = allocate(ffn_capacities)
     _preflight(worker, tuple(device_ids), ledger)
     binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
     config = config or CallConfig()
