@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -84,7 +85,11 @@ def audit_events(path, cores, blocks):
     ],
 )
 def test_ss_kernel_and_independent_blocks(tmp_path, blocks, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     buffers = []
     try:
         worker.init()
@@ -128,7 +133,11 @@ def build_graph(platform):
 
 
 def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform))
@@ -181,7 +190,11 @@ def test_empty_graph_retires_all_members(tmp_path, st_platform):
         binary=compiler.compile_orchestration("host_build_graph", str(HERE / "kernels/empty_orch.cpp")),
         children=[],
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(chip)
@@ -206,7 +219,11 @@ def test_fixed_device_width_survives_reverse_wait(tmp_path, st_platform):
         binary=compiler.compile_orchestration("host_build_graph", str(HERE / "kernels/empty_orch.cpp")),
         children=[],
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(chip)

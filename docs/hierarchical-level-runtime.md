@@ -18,8 +18,7 @@ For details of each component's internals, see:
 - [scheduler.md](scheduler.md) — dispatch loop, queues, completion handling
 - [worker-manager.md](worker-manager.md) — WorkerThread pool, fork + mailbox
 - [task-flow.md](task-flow.md) — Callable / TaskArgs / CallConfig data flow, execution leaves
-- [remote-l3-worker-design.md](remote-l3-worker-design.md) — design proposal
-  for scheduling remote L3 workers as NEXT_LEVEL children
+- [Direct MPI](direct-mpi.md) — scheduling a tree of MPI ranks on one or more hosts
 
 For the L2 chip-level details (host `.so`, AICPU, AICore), see
 [chip-level-arch.md](chip-level-arch.md).
@@ -60,19 +59,16 @@ processor" and "which level".
   [chip-level-arch.md](chip-level-arch.md)). Communication via shared GM with
   atomics and barriers.
 - **L3–L6** (host/cluster): each level runs the same scheduling engine
-  composed of Orchestrator + Scheduler + Worker pool. Communication via IPC
-  (fork + shm for today's L3 and for local recursive L4+ composition).
-  Cross-host L4/L5/L6 composition, where a parent schedules a remote L3
-  endpoint over RoCE/HCCS/UB/sockets, now has the local endpoint/eligibility
-  boundary and socket-backed simulation session runner implemented; HCOMM
-  hardware profiles are still pending.
+  composed of Orchestrator + Scheduler + Worker pool. A declared tree uses
+  local mailboxes or Direct MPI. The scheduler can place each child
+  independently, so even an L3 can manage chips on several hosts.
 
-| Level | Workers it contains | Status |
-| ----- | ------------------- | ------ |
-| L3 (`node`) | `ChipWorker` ×N + `SubWorker` ×M | Implemented |
-| L4 (`network1`) | `Worker(level=3)` ×N + `SubWorker` ×M | Local implemented; remote sim implemented; HCOMM profiles pending |
-| L5 (`network2`) | `Worker(level=4)` ×N | Local L4 code path, untested; remote proposed |
-| L6 (`network3`) | `Worker(level=5)` ×N | Local L4 code path, untested; remote proposed |
+| Level | NEXT_LEVEL children | SUB children |
+| ----- | ------------------- | ------------ |
+| L3 (`node`) | L2 chip Workers | Python SubWorkers |
+| L4 (`network1`) | L3 Workers | Python SubWorkers |
+| L5 (`network2`) | L4 Workers | Python SubWorkers |
+| L6 (`network3`) | L5 Workers | Python SubWorkers |
 
 **This table is the one place the level words are mapped to physical entities.**
 Every word names a **topology position**, never a processor and never a
@@ -212,37 +208,28 @@ Communication channels:
 
 ## 4. Recursive Composition
 
-A higher-level `Worker` can register a lower-level `Worker` as a
-NEXT_LEVEL child through the same mailbox protocol L3 uses for chip
-children. The Python `Worker.add_worker(child)` stores an un-init'd child
-Worker; `init()` then eagerly forks a child process that recursively inits the
-inner Worker (bringing up its whole subtree before publishing `INIT_READY`)
-and enters a mailbox-polling loop (`_child_worker_loop`).
+[Declare a Worker tree](design/worker-declarations.md) by putting each
+direct child in the parent's `children` sequence. Here the L4 schedules
+one L3 by ID 7. That L3 owns a Python SubWorker with its own ID 7.
 
 ```python
-# L3 child: sub-only (or with chips via device_ids)
-l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda: verify_result())
+from simpler import Worker, WorkerSpec
 
-def my_l3_orch(orch, args, config):
-    orch.submit_sub(l3_sub_handle)
-
-# L4 parent
-w4 = Worker(level=4, num_sub_workers=0)
-l3_handle = w4.register(my_l3_orch)
-l3_worker_id = w4.add_worker(l3)
-w4.init()
-
-def my_l4_orch(orch, args, config):
-    orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-w4.run(my_l4_orch)
-w4.close()
+check = WorkerSpec(kind="sub", name="check", worker_id=7)
+node = WorkerSpec(3, name="node", worker_id=7, children=[check])
+pod = WorkerSpec(4, children=[node])
+worker = Worker(pod, transport="mailbox")
+try:
+    worker.init()
+finally:
+    worker.close()
 ```
 
-`l3_worker_id` is the local child worker id returned by `add_worker(...)`.
-It is a public worker id, not necessarily the child's C++ worker-thread
-vector index.
+With Direct MPI, the application joins as rank 0. Every other scheduler,
+chip and SubWorker has a rank with one parent. With local mailboxes, the parent
+forks each child scheduler. The child starts its subtree before publishing
+`INIT_READY`, then runs `_child_worker_loop`. The [task flow](task-flow.md)
+walkthrough shows how to register tasks on a nested scheduler with `subtree=`.
 
 When L4's `WorkerThread` writes a task frame to the L3 child's mailbox, the
 frame carries the callable hash digest plus `config` and `args_blob`. The child
@@ -345,4 +332,6 @@ device allocation algorithm.
 | `src/common/hierarchical/scope.{h,cpp}` | scope lifetime management |
 | `src/common/worker/chip_worker.{h,cpp}` | L2 `ChipWorker` (kernel-running leaf, runs in the forked chip child) |
 | `python/bindings/` | nanobind exposure of C++ engine to Python |
-| `python/simpler/worker.py` | Python `Worker` factory + lifecycle wrapper |
+| `python/simpler/worker_spec.py` | Immutable WorkerSpec declarations and WorkerTopology nodes |
+| `python/simpler/_worker_tree.py` | Host resolution, transport selection and MPI rank assignments |
+| `python/simpler/worker.py` | Python `Worker` lifecycle and dispatch |

@@ -39,6 +39,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -189,12 +191,10 @@ def run(platform: str, device_ids: list[int]) -> int:
     affine_cc = build_affine_callable(platform)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     allreduce_handle = worker.register(allreduce_cc)
     affine_handle = worker.register(affine_cc)
@@ -208,7 +208,7 @@ def run(platform: str, device_ids: list[int]) -> int:
                 worker_indices = DOMAINS[domain_name]
                 with orch.allocate_domain(
                     name=domain_name,
-                    workers=worker_indices,
+                    members=worker_indices,
                     window_size=WINDOW_SIZE,
                     buffers=_scratch_buffers(),
                 ) as handle:

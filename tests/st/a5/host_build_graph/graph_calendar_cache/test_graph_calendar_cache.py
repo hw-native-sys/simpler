@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -162,7 +163,7 @@ def _expect_static_calendar(log):
 
 @contextmanager
 def _calendar_worker(platform, device_id, **options):
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id, **options)
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph", **options)
     buffers = []
     try:
         worker.init()
@@ -303,10 +304,9 @@ def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids
     caplog.set_level(logging.INFO, logger="simpler")
     log_dir = Path(_bind_host_log_session_directory())
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=st_device_ids,
         disable_pgo=disable_at == "worker",
     )
     try:
@@ -647,7 +647,11 @@ def test_calendar_dfx_validates_outer_structure_and_rejects_cross_mode_hit(
 def test_local_group_plans_calendars_independently(st_platform, st_device_ids, caplog):
     caplog.set_level(logging.INFO, logger="simpler")
     log_dir = Path(_bind_host_log_session_directory())
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         handle = worker.register(_build_callable(st_platform, "aicpu_orchestration_entry_group"))
         worker.init()

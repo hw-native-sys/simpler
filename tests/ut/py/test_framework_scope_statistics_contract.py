@@ -226,7 +226,7 @@ def transport(consumer, monkeypatch):
     class Worker:
         closed = False
 
-        def __init__(self, *, runtime, **kwargs):
+        def __init__(self, spec, *, runtime, **kwargs):
             self.runtime = runtime
             workers.append(self)
 

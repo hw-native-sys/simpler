@@ -16,6 +16,8 @@ import json
 import os
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -96,7 +98,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     tickets, queued = [], []
     queue = os.environ.get("TASK_QUEUE_ENABLE", "1")
     try:

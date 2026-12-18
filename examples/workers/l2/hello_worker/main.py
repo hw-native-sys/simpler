@@ -26,6 +26,7 @@ Run:
 import argparse
 import sys
 
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 
@@ -52,14 +53,13 @@ def parse_args() -> argparse.Namespace:
 def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
 
-    # Worker(level=2, ...) wraps a single C++ ChipWorker. Construction does NOT
+    # An L2 Worker wraps a single C++ ChipWorker. Construction does NOT
     # load any binaries or touch the device — it just stashes config. The heavy
     # work happens in init().
     worker = Worker(
-        level=2,
+        WorkerSpec(2, device_id=device_id),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
     )
 
     # init() resolves ``build/lib/<platform>/tensormap_and_ringbuffer/*`` via

@@ -18,6 +18,7 @@ import os
 import struct
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker
@@ -153,10 +154,8 @@ def _read_message_payload(queue, message) -> bytes:
 def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
+        transport="mailbox",
         platform=platform,
         runtime=_RUNTIME,
     )

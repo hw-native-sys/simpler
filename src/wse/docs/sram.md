@@ -56,10 +56,10 @@ physical Device selectors, allocation, input binding and lifetime rules.
 
 ```python
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 
-worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0)
+worker = Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph")
 worker.init()
 try:
     memory = worker.device_memory()
@@ -80,20 +80,27 @@ finally:
 the window is unavailable.
 
 At L3, select a child explicitly with `worker.device_memory(worker_id=...)`.
-The rank indexes the configured Device list. For `device_ids=[3, 1]`,
-child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
-KV bytes in domain 0, and Device 1 accounts for its capacity.
+IDs are assigned in declaration order when no explicit IDs are given.
+Here child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same KV bytes in domain 0, and
+Device 1 accounts for its capacity.
 
 ```python
-kv_offset = 4096
-producer_kv = worker.device_memory(worker_id=0).get_base_addr(memory="global") + kv_offset
-consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") + kv_offset
+node = WorkerSpec(3, children=[WorkerSpec(2, device_id=3), WorkerSpec(2, device_id=1)])
+worker = Worker(node, platform="wsesim", runtime="host_build_graph")
+try:
+    worker.init()
+    kv_offset = 4096
+    producer_kv = worker.device_memory(worker_id=0).get_base_addr(memory="global") + kv_offset
+    consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") + kv_offset
+    # Build the Tensor arguments and submit tasks while both windows are live.
+finally:
+    worker.close()
 ```
 
 Build the producer's Tensor argument from `producer_kv` and the consumer's
 from `consumer_kv`. Each handle belongs to its child process. Order the
 consumer submission after producer completion when it needs the updated KV.
-For `device_ids=[3, 4]`, these queries select different home GM domains.
+If child 1 uses `device_id=4`, these queries select different home GM domains.
 Device 4 cannot read GM 0 without an explicit grant. Bind an existing source
 range through CommDomain before the root orchestration submits its first task:
 

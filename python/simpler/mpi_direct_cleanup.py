@@ -293,6 +293,7 @@ class _RankFailureDrain:
         self._reporter = reporter
         identity = reporter._identity  # noqa: SLF001 -- same authenticated cleanup channel
         self._identity = {"job_id": identity.job_id, "session_id": identity.session_id, "rank": identity.rank}
+        self._role = identity.role
         self._peer: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self.requested = threading.Event()
@@ -344,11 +345,13 @@ class _RankFailureDrain:
                         return
                     # Keep supervisor I/O off the C++ scheduler thread.
                     if self._transport_error is not None and (reason := self._transport_error()):
-                        self.request(RuntimeError(reason), operation="L4 root transport")
+                        self.request(RuntimeError(reason), operation=f"{self._role} root transport")
         except (OSError, ValueError):
             pass
 
-    def request(self, error: BaseException, *, operation: str = "L2 command loop") -> None:
+    def request(self, error: BaseException, *, operation: str | None = None) -> None:
+        if operation is None:
+            operation = f"{self._role} command loop"
         if self._reporter._request(  # noqa: SLF001 -- same authenticated cleanup channel
             {"identity": self._identity, "failure": cleanup_failure(operation, error)}
         ):

@@ -342,7 +342,7 @@ std::vector<HostStagingRange> plan_host_staging(
         const uint64_t size = tensor_extent_bytes(ref);
         auto direction = index < sidecar.host_directions.size() ? sidecar.host_directions[index] : ArgDirection::SCALAR;
         if (use_task_tags) {
-            // A RemoteCallable has no CHIP signature. Its caller declares which
+            // A scheduler callback has no CHIP signature. Its caller declares which
             // bytes the orchestration reads and which must be returned.
             switch (args.tag(i)) {
             case TensorArgType::INPUT:
@@ -728,6 +728,10 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         put_u32(out, binding.domain_rank);
         put_u32(out, binding.scalar_index);
     }
+    ensure(args.callable_refs.size() <= MAX_CALLABLE_REFERENCES, "remote_wire: too many callable references");
+    put_u32(out, static_cast<uint32_t>(args.callable_refs.size()));
+    for (const auto &ref : args.callable_refs)
+        put_bytes(out, ref.data(), ref.size());
     put_u32(out, static_cast<uint32_t>(args.inline_payload.size()));
     put_bytes(out, args.inline_payload.data(), args.inline_payload.size());
     return out;
@@ -775,6 +779,13 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     }
     validate_domain_contexts(args);
 
+    const auto ref_count = get_u32(data, size, offset);
+    ensure(ref_count <= MAX_CALLABLE_REFERENCES, "remote_wire: too many callable references");
+    const size_t ref_bytes = ref_count * sizeof(CallableReference);
+    ensure_available(size, offset, ref_bytes, "callable references");
+    args.callable_refs.resize(ref_count);
+    if (ref_bytes) std::memcpy(args.callable_refs.data(), data + offset, ref_bytes);
+    offset += ref_bytes;
     uint32_t inline_len = get_u32(data, size, offset);
     ensure(inline_len <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure_available(size, offset, inline_len, "inline payload");

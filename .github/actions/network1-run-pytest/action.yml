@@ -1,5 +1,5 @@
 name: Run network1 pytest across the pair
-description: Submit the peer daemon and local pytest through task-submit, then collect logs.
+description: Reserve both device pools through task-submit, launch Direct MPI from pytest and collect logs.
 
 inputs:
   pytest-args:
@@ -22,30 +22,21 @@ runs:
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'network1 job time expired before task submission' >&2; exit 1; }
         quote() { printf '%q' "$1"; }
-        port_open() { timeout 1 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "$REMOTE_DAEMON_HOST" "$NETWORK1_L3_DAEMON_PORT" 2>/dev/null; }
-        if port_open; then
-          echo 'network1 remote daemon port is already in use' >&2
-          exit 1
-        fi
-
         remote_logs="$REMOTE_WORKDIR/output/network1-ci/pytest/remote-task"
         remote_marker="$REMOTE_WORKDIR/output/network1-ci/remote-task.env"
+        # MPI launches ranks over SSH. The reservation holds the peer devices
+        # until the local task ends, including MPI teardown on the peer.
         remote_body=$(cat <<TASK
         set -eo pipefail
         : network1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-remote
         cd $(quote "$REMOTE_WORKDIR")
-        source $(quote "$NETWORK1_REMOTE_CANN_ENV")
-        source .venv/bin/activate
-        export PYTHONPATH='' CMAKE_PREFIX_PATH=''
-        export SIMPLER_SCHEDULER_TIMEOUT_MS=$(quote "$SIMPLER_SCHEDULER_TIMEOUT_MS")
-        export SIMPLER_OP_EXECUTE_TIMEOUT_US=$(quote "$SIMPLER_OP_EXECUTE_TIMEOUT_US")
-        export SIMPLER_STREAM_SYNC_TIMEOUT_MS=$(quote "$SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        export ASCEND_PROCESS_LOG_PATH=$(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/daemon-${NETWORK1_REMOTE_MACHINE}")
-        mkdir -p $(quote "$remote_logs") "\$ASCEND_PROCESS_LOG_PATH"
-        [ "\$(date +%s)" -lt $deadline ] || exit 124
-        printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker")
+        mkdir -p $(quote "$remote_logs") $(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/ranks")
         npu-smi info > $(quote "$remote_logs/before.log") 2>&1 || true
-        exec python -m simpler.remote_l3_worker --host $(quote "$REMOTE_DAEMON_HOST") --port $(quote "$NETWORK1_L3_DAEMON_PORT") > $(quote "$remote_logs/work.log") 2>&1
+        [[ -n "\$TASKQUEUE_TASK_ID" && -n "\$TASK_DEVICE" ]]
+        [ "\$(date +%s)" -lt $deadline ] || exit 124
+        printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker.tmp")
+        mv $(quote "$remote_marker.tmp") $(quote "$remote_marker")
+        exec sleep $remaining
         TASK
         )
         printf -v remote_command 'bash -lc %q' "$remote_body"
@@ -58,22 +49,17 @@ runs:
         while :; do
           status=$(network1_ssh "task-submit --status $remote_id")
           case "$status" in
-            running) break ;;
+            running)
+              if network1_ssh "grep -Fxq 'export TASKQUEUE_TASK_ID=$remote_id' $(quote "$remote_marker")"; then
+                break
+              fi
+              ;;
             pending) ;;
             *) echo "remote task exited before device grant: $status" >&2; exit 1 ;;
           esac
           (( $(date +%s) < deadline )) || { echo 'remote device queue exceeded job time' >&2; exit 1; }
           sleep 2
         done
-        ready_by=$(( $(date +%s) + NETWORK1_DAEMON_WAIT_S ))
-        while ! port_open; do
-          status=$(network1_ssh "task-submit --status $remote_id")
-          [[ "$status" == running ]] || { echo "remote daemon exited before readiness: $status" >&2; exit 1; }
-          (( $(date +%s) < ready_by && $(date +%s) < deadline )) || { echo 'remote daemon did not become ready' >&2; exit 1; }
-          sleep 2
-        done
-        status=$(network1_ssh "task-submit --status $remote_id")
-        [[ "$status" == running ]] || { echo "remote daemon exited before pytest: $status" >&2; exit 1; }
 
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'no time remains for local pytest' >&2; exit 1; }
@@ -87,7 +73,14 @@ runs:
         export SIMPLER_SCHEDULER_TIMEOUT_MS=$(quote "$SIMPLER_SCHEDULER_TIMEOUT_MS")
         export SIMPLER_OP_EXECUTE_TIMEOUT_US=$(quote "$SIMPLER_OP_EXECUTE_TIMEOUT_US")
         export SIMPLER_STREAM_SYNC_TIMEOUT_MS=$(quote "$SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        export NETWORK1_REMOTE_ENDPOINT=$(quote "$REMOTE_DAEMON_HOST:$NETWORK1_L3_DAEMON_PORT")
+        export NETWORK1_REMOTE_HOST=$(quote "$NETWORK1_REMOTE_HOST")
+        export NETWORK1_LOCAL_IP=$(quote "$NETWORK1_LOCAL_IP")
+        export NETWORK1_REMOTE_DEVICES=$(quote "$NETWORK1_REMOTE_DEVICES")
+        export NETWORK1_MPI_PYTHON=$(quote "$NETWORK1_MPI_PYTHON")
+        export HYDRA_LAUNCHER=ssh
+        export HYDRA_LAUNCHER_EXEC=$(quote "$RUNNER_TEMP/network1-hydra-ssh")
+        export NETWORK1_L3_SESSION_TIMEOUT_S=$(quote "$NETWORK1_L3_SESSION_TIMEOUT_S")
+        export RUN_DIR=$(quote "$RUN_DIR")
         left=\$(( $deadline - \$(date +%s) ))
         (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$RUN_DIR/local-task.env")
@@ -118,7 +111,7 @@ runs:
           fi
           [[ "$status" == pending || "$status" == running ]] || { echo "local task: $status" >&2; exit 1; }
           peer_status=$(network1_ssh "task-submit --status $remote_id")
-          [[ "$peer_status" == running ]] || { echo "remote daemon exited during pytest: $peer_status" >&2; exit 1; }
+          [[ "$peer_status" == running ]] || { echo "remote device reservation exited during pytest: $peer_status" >&2; exit 1; }
           (( $(date +%s) < deadline )) || { echo 'network1 job time expired' >&2; exit 1; }
           sleep 2
         done

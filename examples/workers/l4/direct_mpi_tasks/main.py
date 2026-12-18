@@ -20,10 +20,9 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep
 
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs, TaskCompletion
-from simpler.worker import RemoteCallable, Worker
 
-_MODULE = "examples.workers.l4.direct_mpi_tasks.main"
 _IDENTITY = ("request_id", "task_id", "task_type", "target_instance")
 
 
@@ -89,7 +88,7 @@ def observe(done, identity, submission_error, claim, publish, job_failed=lambda:
 def controller(worker, path):
     targets = {"compute": [0], "transfer": [1, 2]}
     handles = {
-        "compute": worker.register(RemoteCallable(f"{_MODULE}:compute"), workers=targets["compute"]),
+        "compute": worker.register(compute, workers=worker.topology.workers),
         "transfer": worker.register(transfer, workers=targets["transfer"]),
     }
     worker.init()
@@ -250,14 +249,16 @@ def main():
     if args.command == "client":
         client(args.socket, args.directory)
         return
-    deployment = {
-        "children": [
-            {"device_ids": [0, 1], "platform": "a2a3sim"},
-            {"role": "subworker", "platform": "a2a3sim"},
-            {"role": "subworker", "platform": "a2a3sim"},
-        ]
-    }
-    with Worker(level=4, deployment=deployment) as worker:
+    chips = [WorkerSpec(2, device_id=i) for i in (0, 1)]
+    root = WorkerSpec(
+        4,
+        children=[
+            WorkerSpec(3, children=chips),
+            WorkerSpec(kind="sub", worker_id=1),
+            WorkerSpec(kind="sub", worker_id=2),
+        ],
+    )
+    with Worker(root, platform="a2a3sim", transport="mpi") as worker:
         controller(worker, Path(args.socket))
 
 

@@ -24,6 +24,8 @@ import threading
 import weakref
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 HERE = Path(__file__).resolve().parent
 SHAPE = (64, 64)
 STRIDES = (96, 1)
@@ -163,7 +165,7 @@ def run(runtime, device, bridge_path, calls=3, *, platform="a2a3"):
     config = helpers._default_call_config()
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(_compile(runtime, platform=platform))
     worker.init(borrowed_context_generation=1)
     frames, queued, runs = [], [], []

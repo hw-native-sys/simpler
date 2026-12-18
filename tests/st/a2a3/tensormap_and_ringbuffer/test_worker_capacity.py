@@ -10,6 +10,7 @@
 """A worker snapshots capacity before the first task and reuses it on later runs."""
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import RuntimeEnv
 from simpler.worker import Worker
 
@@ -26,8 +27,7 @@ def test_worker_capacity_snapshot(st_platform, st_device_ids):
     chip_callable = scene.build_callable(st_platform)
     capacity = RuntimeEnv(ring_task_window=64)
     worker = Worker(
-        level=2,
-        device_id=int(st_device_ids[0]),
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
         platform=st_platform,
         runtime=_RUNTIME,
     )

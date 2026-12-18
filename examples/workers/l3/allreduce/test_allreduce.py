@@ -44,5 +44,5 @@ def test_allreduce(st_platform, st_device_ids, transport, require_mpi):
             fabric.require_a3_fabric(st_device_ids[0])
     # run() takes (device_ids, platform) — the reverse of the single-device
     # demos in this tree, which take (platform, device_id).
-    rc = run([int(d) for d in st_device_ids], platform=st_platform, l2_transport=transport)
+    rc = run([int(d) for d in st_device_ids], platform=st_platform, transport=transport)
     assert rc == 0

@@ -21,6 +21,7 @@ pages are written for that audience.
 
 | Document | What it covers |
 | -------- | -------------- |
+| [Declaring a Worker tree](../design/worker-declarations.md) | Compose and start local and remote Workers from one root |
 | [Python API](reference/python-api.md) | The types and methods you call: `Worker`, callables, task args, `CallConfig` |
 | [Command-line flags and tools](reference/cli.md) | pytest flags for platform/device/diagnostics, and the analysis CLIs |
 

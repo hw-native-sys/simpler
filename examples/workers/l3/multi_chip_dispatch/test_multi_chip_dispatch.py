@@ -18,6 +18,7 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import (
     CallConfig,
     DataType,
@@ -65,7 +66,9 @@ def test_exec_chips_compute_from_heap_slices(monkeypatch, st_platform, st_device
 
     for _ in range(3):
         direct = Worker(
-            level=2, platform=st_platform, runtime="tensormap_and_ringbuffer", device_id=int(st_device_ids[0])
+            WorkerSpec(2, device_id=int(st_device_ids[0])),
+            platform=st_platform,
+            runtime="tensormap_and_ringbuffer",
         )
         try:
             direct.init()
@@ -87,12 +90,16 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
         struct.pack_into("i", args[4].buffer, 0, 1)
 
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[
+                *(WorkerSpec(2, device_id=int(device)) for device in st_device_ids),
+                WorkerSpec(kind="sub"),
+            ],
+        ),
         platform=st_platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[int(device) for device in st_device_ids],
-        num_sub_workers=1,
-        l2_transport="mailbox",
+        transport="mailbox",
         heap_ring_size=512 * 1024,
     )
     chip_handle = worker.register(build_chip_callable(st_platform))
@@ -156,7 +163,7 @@ def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, requir
 @pytest.mark.device_count(2)
 def test_direct_mpi_two_local_chips(st_platform, st_device_ids, capsys, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys, l2_transport="mpi")
+    _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
 
 
 @pytest.mark.platforms(["a5sim", "a5"])
@@ -177,11 +184,16 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
         os.mkfifo(path)
     with (
         Worker(
-            level=3,
+            WorkerSpec(
+                3,
+                children=[
+                    WorkerSpec(2, device_id=int(st_device_ids[0])),
+                    WorkerSpec(kind="sub"),
+                    WorkerSpec(kind="sub"),
+                ],
+            ),
             platform=st_platform,
-            device_ids=[int(st_device_ids[0])],
-            subworker_ids=[0, 1],
-            subworker_ips=[None, None],
+            transport="mpi",
         ) as worker,
         os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
         os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
@@ -260,32 +272,38 @@ def test_direct_mpi_remote_host_buffer_reuse(
 ):
     require_mpi(native=True, default_mpich=True)
     controller_host, mpi_python = network1_mpi
-    remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    remote_host = st_network1_peer.host
     _check_direct_mpi_host_buffers(
         st_platform,
         [*st_device_ids, *st_network1_remote_device_ids],
         capsys,
-        controller_host=controller_host,
-        device_ips=[None, remote_host],
+        root_host=controller_host,
+        remote_host=remote_host,
         mpi_python_executable=mpi_python,
         startup_timeout_s=st_network1_peer.session_timeout_s,
     )
 
 
-def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
+def _check_direct_mpi_host_buffers(platform, device_ids, capsys, *, root_host="127.0.0.1", remote_host=None, **options):
     shape = (N_ROWS, N_COLS)
     count = N_ROWS * N_COLS
     payload = struct.Struct(f"{count}f")
     sentinel = payload.pack(*([-77.0] * count))
 
     program = build_chip_callable(platform)
-    with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
+    spec = WorkerSpec(
+        3,
+        host=root_host,
+        children=[
+            WorkerSpec(2, device_id=device, host=remote_host if i else None) for i, device in enumerate(device_ids)
+        ],
+    )
+    with Worker(spec, platform=platform, transport="mpi", **options) as worker:
         chip = worker.register(program)
         worker.init()
         launch = worker._owned_mpi_launch
         assert launch is not None
-        local_host = placement.get("controller_host", "127.0.0.1")
-        hosts = [host or local_host for host in placement.get("device_ips", [None] * len(device_ids))]
+        hosts = [child.host or root_host for child in spec.children if child.kind == "worker"]
         routes = {spec.worker_id: (spec.host, spec.device_ids[0]) for spec in launch.topology.executors}
         assert routes == dict(enumerate(zip(hosts, device_ids)))
 
@@ -353,7 +371,7 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
         print(f"Released and unlinked {len(buffers)} Host Buffers")
 
     if len(device_ids) == 2:
-        _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement)
+        _check_direct_mpi_group_after_restart(platform, spec, program, **options)
 
     captured = capsys.readouterr()
     assert "Worker.release_buffer(identity=" not in captured.err, captured.err
@@ -361,11 +379,11 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
         print(captured.out, end="")
 
 
-def _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement):
+def _check_direct_mpi_group_after_restart(platform, spec, program, **options):
     shape = (N_ROWS, N_COLS)
     count = N_ROWS * N_COLS
     payload = struct.Struct(f"{count}f")
-    with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
+    with Worker(spec, platform=platform, transport="mpi", **options) as worker:
         chip = worker.register(program)
         worker.init()
         staging = worker.create_buffer(payload.size)
@@ -414,8 +432,13 @@ def test_two_default_mpi_workers_run_independently(st_device_ids, require_mpi):
 
 def _check_two_mpi_workers(first_id, second_id):
     workers = [
-        Worker(level=3, platform="a2a3sim", device_ids=[first_id], collect_across_runs=True),
-        Worker(level=3, platform="a2a3sim", device_ids=[second_id], num_sub_workers=1),
+        Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=first_id)]), platform="a2a3sim", collect_across_runs=True
+        ),
+        Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=second_id), WorkerSpec(kind="sub", worker_id=1)]),
+            platform="a2a3sim",
+        ),
     ]
     shape = (N_ROWS, N_COLS)
     payload = struct.Struct(f"<{N_ROWS * N_COLS}f")
@@ -498,11 +521,16 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
     # The fixed-size kernel consumes the first tile of a staged input larger than 1 MiB.
     large_lhs = torch.full((1024 * 1024 // (N_COLS * lhs.element_size()) + 1, N_COLS), 3.0)
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[
+                WorkerSpec(2, device_id=device_id),
+                WorkerSpec(kind="sub", worker_id=1),
+                WorkerSpec(kind="sub", worker_id=2),
+            ],
+        ),
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=2,
     )
     chip = build_chip_callable(platform)
     first = worker.register(chip)

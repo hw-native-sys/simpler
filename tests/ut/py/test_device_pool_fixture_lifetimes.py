@@ -174,12 +174,12 @@ def worker_transport(monkeypatch):
         next_init_error = None
         next_close_error = None
 
-        def __init__(self, level, **config):
-            assert level == 2
+        def __init__(self, spec, **config):
+            assert spec.level == 2
             type(self).created += 1
             self.identity = type(self).created
             self._config = config
-            self.device = config["device_id"]
+            self.device = spec.device_id
             self.close_error = type(self).next_close_error
             self.init_error = type(self).next_init_error
             self.registrations = []

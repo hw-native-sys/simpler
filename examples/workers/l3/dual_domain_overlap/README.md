@@ -24,7 +24,7 @@ through both and then computes on the results.
 | Concept | How |
 | ------- | --- |
 | **Per-domain identity** | Chip 1 is rank 1 in `left` and rank 0 in `right`. The `workers` list order defines the dense rank, so the same chip legitimately holds a different rank in each domain. |
-| **Domains allocated inside the orch function** | `with orch.allocate_domain(name=..., workers=..., window_size=..., buffers=[CommBufferSpec(...)])` — created and released within one orchestration, not configured on the `Worker`. |
+| **Domains allocated inside the orch function** | `with orch.allocate_domain(name=..., members=..., window_size=..., buffers=[CommBufferSpec(...)])` — created and released within one orchestration, not configured on the `Worker`. |
 | **`submit_next_level_group`** | Both the peer-waiting allreduce and the affine stage submit one `TaskArgs` per member in a single call with `workers=worker_indices`. |
 | **Per-domain outputs on a shared chip** | `reduce_out` and `affine_out` are keyed by `(domain, chip)`, so chip 1 owns a separate buffer in each domain and writes a different value to each. `left`'s affine reads `reduce_out["left"][chip]`, so it cannot see `right`'s reduction. |
 

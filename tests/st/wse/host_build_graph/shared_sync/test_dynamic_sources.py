@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -118,7 +118,11 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
     gate_read, gate_write = os.pipe()
     gates = (arrival_read, arrival_write, gate_read, gate_write)
     devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4], st_device_ids[5]]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     publish, consume = register(worker, st_platform)
     try:
         worker.init()
@@ -256,7 +260,11 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
 
 def test_full_record_transfer_fanout_routes_pages_and_cached_release(tmp_path, st_platform, st_device_ids):
     devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4], st_device_ids[5]]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     native = tensor_transfer.build(st_platform)
     handles = native.register(worker, [1, 4])
     try:
@@ -364,7 +372,11 @@ def test_full_record_transfer_fanout_routes_pages_and_cached_release(tmp_path, s
 @pytest.mark.parametrize("overlap", ["swap", "partial", "disjoint"])
 def test_same_domain_transfer_preserves_sources(st_platform, st_device_ids, overlap):
     devices = [st_device_ids[i] for i in (3, 0, 1, 2)]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     if overlap == "disjoint":
         handles = tensor_transfer.build(st_platform).register(worker, [1])
     try:
@@ -398,7 +410,11 @@ def test_same_domain_transfer_preserves_sources(st_platform, st_device_ids, over
 @pytest.mark.parametrize("regions", [False, True], ids=["peer", "regions"])
 def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_platform, st_device_ids, regions):
     devices = [st_device_ids[i] for i in (3, 0, 1, 2)]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     _publish, consume = register(worker, st_platform)
     try:
         worker.init()
@@ -480,7 +496,11 @@ def _exchange_plan(worker, memories, devices, sources, receivers, kind, barriers
 @pytest.mark.parametrize("barriers", [False, True])
 def test_native_exchange_preserves_unread_sources(st_platform, st_device_ids, kind, barriers):
     devices = [st_device_ids[i] for i in (0, 3, 1, 2)]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         handles = native.build(st_platform).register(worker, [2 if barriers else 1])
         worker.init()
@@ -537,7 +557,9 @@ def test_native_exchange_retains_indirect_source(st_platform, st_device_ids, kin
 
         report, gate = pipe(), pipe()
         worker = Worker(
-            level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform=st_platform,
+            runtime="host_build_graph",
         )
         stack.callback(worker.close)
         handles = native.build(st_platform).register(worker, [1])

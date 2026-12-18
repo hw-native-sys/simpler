@@ -32,6 +32,7 @@ import os
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -122,7 +123,11 @@ def _run(worker, handle, block_num, gate_value):
 @pytest.mark.manual(["a5"])
 @pytest.mark.parametrize("gate_value", [pytest.param(1, marks=pytest.mark.manual(["a5sim"])), 0])
 def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, gate_value, capfd, drain_host_log):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -147,7 +152,11 @@ def test_the_same_predicate_on_one_block_runs(st_platform, st_device_ids, gate_v
     Without this the refusal above is satisfied by a build where predicates do
     not work at all, which is a different defect wearing the same message.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

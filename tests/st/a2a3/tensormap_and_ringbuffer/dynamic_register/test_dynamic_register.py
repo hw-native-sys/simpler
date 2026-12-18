@@ -27,6 +27,7 @@ import os
 import pytest
 import torch
 from _task_interface import MAX_REGISTERED_CALLABLE_IDS  # pyright: ignore[reportMissingImports]
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable
 from simpler.worker import Worker
@@ -132,10 +133,8 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )
@@ -208,10 +207,8 @@ def test_prepare_new_identity_after_start_parallel_broadcast(st_platform, st_dev
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
     device_ids = [int(d) for d in st_device_ids[:2]]
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )
@@ -263,12 +260,7 @@ def test_prepare_capacity_overflow_post_start(st_platform, st_device_ids):
     """
     chip_callable = _build_vector_callable(st_platform)
     worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        # A sub worker gives the LOCAL_PYTHON fillers below a valid resolver, so
-        # they exercise the shared capacity ceiling as eligible registrations
-        # (not inert ones) alongside the chip callable.
-        num_sub_workers=1,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0])), WorkerSpec(kind="sub", worker_id=1)]),
         platform=st_platform,
         runtime=_RUNTIME,
     )
@@ -314,10 +306,8 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
     """
     chip_callable = _build_vector_callable(st_platform)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )
@@ -385,10 +375,8 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
     chip_callable = _build_vector_callable(st_platform)
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )

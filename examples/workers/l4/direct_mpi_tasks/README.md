@@ -1,9 +1,26 @@
 # Independent Direct MPI tasks
 
-The server runs one L4 `Worker(deployment=...)` with a simulated two-device
-L3 (ID 0) and independent Host Subworkers (IDs 1 and 2). The server registers
-the same Python transfer function on both with `workers=[1, 2]`. Simpler
-starts the MPI ranks and handles shutdown.
+The server runs one L4 Worker with a simulated two-device L3 (ID 0) and
+two independent Python SubWorkers (IDs 1 and 2).
+
+```python
+from simpler import Worker, WorkerSpec
+
+chips = [WorkerSpec(2, device_id=i) for i in (0, 1)]
+root = WorkerSpec(
+    4,
+    children=[
+        WorkerSpec(3, children=chips),
+        WorkerSpec(kind="sub", worker_id=1),
+        WorkerSpec(kind="sub", worker_id=2),
+    ],
+)
+worker = Worker(root, platform="a2a3sim", transport="mpi")
+```
+
+The server registers `compute` on the L3 with `workers=worker.topology.workers`
+and `transfer` on both SubWorkers with `workers=[1, 2]`.
+Simpler starts the MPI ranks and handles shutdown.
 
 With MPI, `mpi4py` and the Simpler simulation runtime installed, create a private
 directory. Run the server and independent client in separate terminals.

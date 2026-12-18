@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.buffer import AccessMode
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
@@ -46,7 +46,11 @@ def read(worker, address, nbytes):
 )
 def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mode, capfd):
     devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = program.register(worker, st_platform)
     try:
         worker.init()
@@ -110,11 +114,16 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
     arrival_read, arrival_write = os.pipe()
     gate_read, gate_write = os.pipe()
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[
+                WorkerSpec(2, device_id=st_device_ids[3]),
+                WorkerSpec(2, device_id=st_device_ids[0]),
+                WorkerSpec(2, device_id=st_device_ids[4]),
+            ],
+        ),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=[st_device_ids[3], st_device_ids[0], st_device_ids[4]],
-        num_sub_workers=0,
     )
     entry = worker.register(
         build_callable(
@@ -185,7 +194,9 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
 def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, st_device_ids):
     devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 8192
@@ -263,7 +274,11 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
 
 def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_path, st_platform, st_device_ids):
     devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = program.register(worker, st_platform)
     try:
         worker.init()

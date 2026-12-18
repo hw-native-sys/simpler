@@ -6,11 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Network1 collection sentinel for tests/st.
-
-This intentionally re-runs the global_tload_mixed_l3 example path so network1 CI
-proves both `examples/` and `tests/st/` network1 tests are collected by marker.
-"""
+"""Check peer TLOAD over one local and one remote device."""
 
 import pytest
 
@@ -27,15 +23,26 @@ def _device_spec(device_ids) -> str:
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.direct_mpi
 def test_global_tload_mixed_l3_network1(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    network1_mpi,
+    require_mpi,
 ):
+    require_mpi(native=True, default_mpich=True)
+    host, python = network1_mpi
     rc = run(
-        remote=st_network1_peer.endpoint,
+        local_host=host,
+        remote_host=st_network1_peer.host,
+        python_executable=python,
         local_devices=_device_spec(st_device_ids),
         remote_devices=_device_spec(st_network1_remote_device_ids),
         platform=st_platform,
         session_timeout=st_network1_peer.session_timeout_s,
-        session_listen_host=st_network1_peer.session_listen_host,
+        startup_timeout=st_network1_peer.session_timeout_s,
     )
     assert rc == 0

@@ -10,6 +10,7 @@
 """Explicit communication access contracts at the orchestration boundary."""
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.comm_domain import DomainConfig
 from simpler.orchestrator import Orchestrator, _callback_run
@@ -19,7 +20,11 @@ from simpler.worker import Worker, _RunResources
 
 @pytest.fixture
 def declaration():
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1])
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     resources = _RunResources()
     worker._building_run_resources = resources
     domain = CommDomainHandle(

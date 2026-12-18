@@ -38,7 +38,8 @@ from multiprocessing.shared_memory import SharedMemory
 import pytest
 import simpler.worker as worker_mod
 from _task_interface import ChipCallable  # pyright: ignore[reportMissingImports]
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
+from simpler import WorkerSpec
+from simpler.worker import Worker
 
 from ._harness import SIM_PLATFORM, SIM_RUNTIME, TEST_WALL_BUDGET_S, ObservedCondition, install_fake_chip
 
@@ -78,12 +79,10 @@ def ready_worker(monkeypatch):
     """A READY L3 worker with one SUB child and a fake chip — no NPU required."""
     install_fake_chip(monkeypatch)
     w = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub", worker_id=1)]),
+        transport="mailbox",
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,
-        num_sub_workers=1,
         startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
     )
     w.init()
@@ -204,7 +203,7 @@ class TestRegisterAdmissionFence:
         assert ready_worker._live_handles == {}
 
     def test_l2_ready_registration_cannot_fall_back_to_new_after_close(self, monkeypatch):
-        worker = Worker(level=2)
+        worker = Worker(WorkerSpec(2, device_id=0))
         worker._lifecycle = worker_mod._Lifecycle.READY
         original_wait = worker._wait_out_init_locked
 
@@ -222,7 +221,7 @@ class TestRegisterAdmissionFence:
             worker.close()
 
     def test_l2_pre_start_register_unregister_stays_registry_only(self):
-        worker = Worker(level=2)
+        worker = Worker(WorkerSpec(2, device_id=0))
         try:
             handle = worker.register(_chip_callable("l2_pre_start"))
             worker.unregister(handle)
@@ -256,7 +255,7 @@ class TestUnregisterAdmissionFence:
         assert ready_worker._live_handles == {}
 
     def test_ready_unregister_cannot_fall_back_to_registry_only_after_close(self, monkeypatch):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         handle = worker.register(_chip_callable("unregister_close_crossover"))
         worker._lifecycle = worker_mod._Lifecycle.READY
         original_wait = worker._wait_out_init_locked
@@ -279,9 +278,9 @@ class TestUnregisterAdmissionFence:
             def remote_unregister(self, worker_id, *_args):
                 return type("RemoteResult", (), {"ok": True, "worker_id": worker_id})()
 
-        worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
+        child = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+        worker = Worker(WorkerSpec(4, children=[child]), platform="a2a3sim", transport="mpi")
+        handle = worker.register("builtins:len", workers=worker.topology.workers)
         worker._lifecycle = worker_mod._Lifecycle.READY
         worker._worker = RemoteWorker()  # type: ignore[assignment]
         try:
@@ -294,10 +293,10 @@ class TestUnregisterAdmissionFence:
             worker.close()
 
     def test_remote_pre_start_unregister_stays_registry_only(self):
-        worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        child = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+        worker = Worker(WorkerSpec(4, children=[child]), platform="a2a3sim", transport="mpi")
         try:
-            handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
+            handle = worker.register("builtins:len", workers=worker.topology.workers)
             worker.unregister(handle)
             assert worker._identity_registry == {}
             assert worker._live_handles == {}

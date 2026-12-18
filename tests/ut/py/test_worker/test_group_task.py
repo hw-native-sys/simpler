@@ -27,6 +27,7 @@ import os
 import struct
 from multiprocessing.shared_memory import SharedMemory
 
+from simpler import WorkerSpec
 from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited
 from simpler.task_interface import (
     TaskArgs,
@@ -79,7 +80,7 @@ class TestGroupBasic:
         lock_path = f"/tmp/simpler-group-{counter_name}.lock"
         open(lock_path, "a").close()
 
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")]))
 
         def inc(args):
             import fcntl  # noqa: PLC0415
@@ -116,7 +117,7 @@ class TestGroupBasic:
         counter = _alloc_counter()
         counter_name = counter.name
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
         def inc(args):
             shm = SharedMemory(name=counter_name)
@@ -167,7 +168,7 @@ class TestGroupDependency:
             db = dep_marker.buf
             assert gb is not None and db is not None
 
-            hw = Worker(level=3, num_sub_workers=3)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(3)]))
             group_handle = hw.register(lambda args: struct.pack_into("i", gb, 0, 1))
             dep_handle = hw.register(lambda args: struct.pack_into("i", db, 0, 1))
             hw.init()

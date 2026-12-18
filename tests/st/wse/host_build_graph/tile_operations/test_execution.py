@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -104,7 +105,11 @@ def prepare(worker, tensors):
     ],
 )
 def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, blocks):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(build_probe(st_platform))
@@ -134,7 +139,11 @@ def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, blocks):
 @pytest.mark.manual(["wsesim"])
 def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_independent_probe", 30)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         handle = worker.register(build_probe(st_platform))

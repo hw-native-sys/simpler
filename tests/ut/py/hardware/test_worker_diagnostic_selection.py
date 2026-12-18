@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
@@ -141,7 +142,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             device_acquired = True
             contexts = _CallerContexts(lib, device)
             contexts.open_alternate()
-        worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
         handle = worker.register(_callable(arch, runtime))
         worker.init(borrowed_context_generation=77 if borrowed else None)
         assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0

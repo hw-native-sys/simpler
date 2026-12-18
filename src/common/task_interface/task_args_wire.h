@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -72,10 +73,14 @@ struct TensorStorageReference {
     uint64_t nbytes;
 };
 
+using CallableReference = std::array<uint8_t, 32>;
+inline constexpr uint32_t MAX_CALLABLE_REFERENCES = 4096;
+
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
     std::vector<TensorTransfer> transfers_;
     std::vector<CcuTaskBinding> ccu_bindings_;
+    std::vector<CallableReference> callable_refs_;
     std::vector<std::optional<TensorStorageReference>> storage_references_;
 
 public:
@@ -173,7 +178,15 @@ public:
         ccu_bindings_ = std::move(bindings);
     }
 
+    const std::vector<CallableReference> &callable_refs() const { return callable_refs_; }
+    void add_callable_ref(const CallableReference &ref) {
+        if (callable_refs_.size() >= MAX_CALLABLE_REFERENCES)
+            throw std::invalid_argument("too many callable references");
+        callable_refs_.push_back(ref);
+    }
+
     void clear() {
+        callable_refs_.clear();
         storage_references_.clear();
         ccu_bindings_.clear();
         Base::clear();
@@ -203,6 +216,16 @@ struct TaskArgsView {
 
     uint32_t ccu_binding_count{0};
     const uint8_t *ccu_binding_bytes{nullptr};
+
+    uint32_t callable_ref_count{0};
+    const uint8_t *callable_ref_bytes{nullptr};
+
+    CallableReference callable_ref(uint32_t index) const {
+        if (index >= callable_ref_count) throw std::out_of_range("callable reference index");
+        CallableReference ref;
+        std::memcpy(ref.data(), callable_ref_bytes + index * sizeof(ref), sizeof(ref));
+        return ref;
+    }
 
     CcuTaskBinding ccu_binding(uint32_t index) const {
         if (index >= ccu_binding_count) throw std::out_of_range("CCU binding index");
@@ -256,13 +279,19 @@ struct TaskArgsView {
 
 inline constexpr size_t TASK_ARGS_BLOB_HEADER_SIZE = 8;
 
-// CCU submissions carry a versioned envelope; ordinary submissions retain the 8-byte header.
-inline constexpr int32_t TASK_ARGS_CCU_MAGIC = INT32_MIN;
-inline constexpr uint32_t TASK_ARGS_CCU_VERSION = 1;
-inline constexpr size_t TASK_ARGS_CCU_HEADER_SIZE = 24;
+// Extended submissions carry counts for CCU bindings and callable references.
+// The corresponding arrays follow the scalar payload in that order.
+inline constexpr int32_t TASK_ARGS_EXTENDED_MAGIC = INT32_MIN;
+inline constexpr uint32_t TASK_ARGS_EXTENDED_VERSION = 2;
+inline constexpr size_t TASK_ARGS_EXTENDED_HEADER_SIZE = 24;
+
+inline size_t task_args_header_size(const TaskArgs &a) {
+    return a.ccu_bindings().empty() && a.callable_refs().empty() ? TASK_ARGS_BLOB_HEADER_SIZE :
+                                                                   TASK_ARGS_EXTENDED_HEADER_SIZE;
+}
 
 inline size_t task_args_blob_size(const TaskArgs &a) {
-    return (a.ccu_bindings().empty() ? TASK_ARGS_BLOB_HEADER_SIZE : TASK_ARGS_CCU_HEADER_SIZE) +
+    return task_args_header_size(a) + a.callable_refs().size() * sizeof(CallableReference) +
            static_cast<size_t>(a.tensor_count()) * sizeof(Tensor) +
            static_cast<size_t>(a.scalar_count()) * sizeof(uint64_t) + a.ccu_bindings().size() * sizeof(CcuTaskBinding);
 }
@@ -272,17 +301,16 @@ inline size_t task_args_blob_size(const TaskArgs &a) {
 inline void write_blob(uint8_t *dst, const TaskArgs &a) {
     const int32_t T = a.tensor_count();
     const int32_t S = a.scalar_count();
-    const bool ccu = !a.ccu_bindings().empty();
-    const size_t header = ccu ? TASK_ARGS_CCU_HEADER_SIZE : TASK_ARGS_BLOB_HEADER_SIZE;
-    if (ccu) {
+    const size_t header = task_args_header_size(a);
+    if (header == TASK_ARGS_EXTENDED_HEADER_SIZE) {
         const uint32_t count = static_cast<uint32_t>(a.ccu_bindings().size());
-        const uint32_t reserved = 0;
-        std::memcpy(dst, &TASK_ARGS_CCU_MAGIC, 4);
-        std::memcpy(dst + 4, &TASK_ARGS_CCU_VERSION, 4);
+        const uint32_t refs = static_cast<uint32_t>(a.callable_refs().size());
+        std::memcpy(dst, &TASK_ARGS_EXTENDED_MAGIC, 4);
+        std::memcpy(dst + 4, &TASK_ARGS_EXTENDED_VERSION, 4);
         std::memcpy(dst + 8, &T, 4);
         std::memcpy(dst + 12, &S, 4);
         std::memcpy(dst + 16, &count, 4);
-        std::memcpy(dst + 20, &reserved, 4);
+        std::memcpy(dst + 20, &refs, 4);
     } else {
         std::memcpy(dst, &T, 4);
         std::memcpy(dst + 4, &S, 4);
@@ -295,10 +323,16 @@ inline void write_blob(uint8_t *dst, const TaskArgs &a) {
     }
     const size_t scalar_offset = header + static_cast<size_t>(T) * sizeof(Tensor);
     if (S > 0) std::memcpy(dst + scalar_offset, a.scalar_data(), static_cast<size_t>(S) * sizeof(uint64_t));
-    if (ccu)
+    if (!a.ccu_bindings().empty())
         std::memcpy(
             dst + scalar_offset + static_cast<size_t>(S) * sizeof(uint64_t), a.ccu_bindings().data(),
             a.ccu_bindings().size() * sizeof(CcuTaskBinding)
+        );
+    if (!a.callable_refs().empty())
+        std::memcpy(
+            dst + scalar_offset + static_cast<size_t>(S) * sizeof(uint64_t) +
+                a.ccu_bindings().size() * sizeof(CcuTaskBinding),
+            a.callable_refs().data(), a.callable_refs().size() * sizeof(CallableReference)
         );
 }
 
@@ -324,16 +358,17 @@ inline TaskArgsView read_blob(const uint8_t *src, size_t capacity) {
     std::memcpy(&S, src + 4, sizeof(S));
     size_t header = TASK_ARGS_BLOB_HEADER_SIZE;
     uint32_t bindings = 0;
-    if (T == TASK_ARGS_CCU_MAGIC) {
-        if (capacity < TASK_ARGS_CCU_HEADER_SIZE || static_cast<uint32_t>(S) != TASK_ARGS_CCU_VERSION)
-            throw std::runtime_error("invalid CCU argument envelope version or size");
-        uint32_t reserved = 0;
+    uint32_t refs = 0;
+    if (T == TASK_ARGS_EXTENDED_MAGIC) {
+        if (capacity < TASK_ARGS_EXTENDED_HEADER_SIZE || static_cast<uint32_t>(S) != TASK_ARGS_EXTENDED_VERSION)
+            throw std::runtime_error("invalid extended argument envelope version or size");
         std::memcpy(&T, src + 8, 4);
         std::memcpy(&S, src + 12, 4);
         std::memcpy(&bindings, src + 16, 4);
-        std::memcpy(&reserved, src + 20, 4);
-        if (reserved || !bindings) throw std::runtime_error("invalid CCU argument envelope");
-        header = TASK_ARGS_CCU_HEADER_SIZE;
+        std::memcpy(&refs, src + 20, 4);
+        if ((!bindings && !refs) || refs > MAX_CALLABLE_REFERENCES)
+            throw std::runtime_error("invalid extended argument envelope");
+        header = TASK_ARGS_EXTENDED_HEADER_SIZE;
     }
     if (T < 0 || S < 0) {
         throw std::runtime_error(
@@ -341,7 +376,8 @@ inline TaskArgsView read_blob(const uint8_t *src, size_t capacity) {
         );
     }
     const size_t needed = header + static_cast<size_t>(T) * sizeof(Tensor) + static_cast<size_t>(S) * sizeof(uint64_t) +
-                          static_cast<size_t>(bindings) * sizeof(CcuTaskBinding);
+                          static_cast<size_t>(bindings) * sizeof(CcuTaskBinding) +
+                          static_cast<size_t>(refs) * sizeof(CallableReference);
     if (needed > capacity) {
         throw std::runtime_error(
             "read_blob: header reports " + std::to_string(needed) + " bytes (T=" + std::to_string(T) +
@@ -356,6 +392,8 @@ inline TaskArgsView read_blob(const uint8_t *src, size_t capacity) {
         reinterpret_cast<const uint64_t *>(src + header + static_cast<size_t>(T) * sizeof(Tensor)),
         bindings,
         src + header + static_cast<size_t>(T) * sizeof(Tensor) + static_cast<size_t>(S) * sizeof(uint64_t),
+        refs,
+        src + needed - static_cast<size_t>(refs) * sizeof(CallableReference),
     };
 }
 

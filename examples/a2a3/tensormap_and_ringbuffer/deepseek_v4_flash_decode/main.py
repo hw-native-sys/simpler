@@ -65,6 +65,7 @@ import sys
 from pathlib import Path
 
 import torch
+from simpler import WorkerSpec
 from simpler.buffer import Buffer
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
@@ -754,7 +755,7 @@ def _submit(orch, chip_handle, params, whole, config, n_ranks: int, keepalive: l
     """
     with orch.allocate_domain(
         name="comm_d0",
-        workers=list(range(n_ranks)),
+        members=list(range(n_ranks)),
         window_size=_WINDOW_SIZE,
         buffers=[
             CommBufferSpec(name=name, dtype="opaque", count=count, nbytes=-(-count // 64) * 64)
@@ -847,10 +848,8 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
     if runtime == "host_build_graph":
         print(f"[dsv4] HBG heap capacity per context={_RUNTIME_ENV[runtime]['ring_heap']} bytes", flush=True)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime=runtime,
     )

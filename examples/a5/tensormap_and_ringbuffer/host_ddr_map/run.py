@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
@@ -60,11 +61,15 @@ def make_worker(devices, *, num_sub_workers=0):
     if len(devices) < 2 or len(set(devices)) != len(devices):
         raise ValueError("at least two distinct A5 devices are required")
     return Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[
+                *(WorkerSpec(2, device_id=device) for device in devices),
+                *(WorkerSpec(kind="sub") for _ in range(num_sub_workers)),
+            ],
+        ),
         platform="a5",
         runtime=RUNTIME,
-        device_ids=list(devices),
-        num_sub_workers=num_sub_workers,
     )
 
 

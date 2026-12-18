@@ -14,6 +14,7 @@ import os
 import struct
 from typing import Any
 
+from simpler import WorkerSpec
 from simpler.comm_region_template import SpscQueueEndpointBinding, _BoundSpscQueue
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
@@ -105,10 +106,8 @@ def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:
 
 def make_l3_worker(platform: str, device_id: int) -> tuple[Worker, Any]:
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
+        transport="mailbox",
         platform=platform,
         runtime=_RUNTIME,
     )

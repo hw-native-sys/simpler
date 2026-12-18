@@ -22,6 +22,8 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 # Keep two survivor replays and one separate unplayed model. The size of
 # the identity directory has no bearing on the number of retained graphs.
 _RETAINED_MODELS = 3
@@ -211,7 +213,7 @@ def _retained_child(args, example_path, roots, shim):
     callable = helpers._compile(args.runtime, args.platform)
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = worker_module.Worker(level=2, device_id=args.device, platform=args.platform, runtime=args.runtime)
+    worker = worker_module.Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime=args.runtime)
     roots.extend((worker, stream))
     handle = worker.register(callable)
     worker.init(borrowed_context_generation=1)

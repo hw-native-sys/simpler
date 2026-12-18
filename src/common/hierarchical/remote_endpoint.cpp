@@ -11,29 +11,21 @@
 
 #include "remote_endpoint.h"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
-#include <future>
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 #include "ring.h"
@@ -41,20 +33,6 @@
 namespace {
 
 using Deadline = std::chrono::steady_clock::time_point;
-
-struct TcpAddress {
-    int family{AF_UNSPEC};
-    int socktype{SOCK_STREAM};
-    int protocol{0};
-    sockaddr_storage addr{};
-    socklen_t addrlen{0};
-};
-
-struct ResolveTcpResult {
-    int error_code{0};
-    std::string error_message;
-    std::vector<TcpAddress> addresses;
-};
 
 // Only reachable element offsets participate in the copy. A sliding
 // window along each stride bounds sparse traversal by the staged extent.
@@ -124,11 +102,6 @@ void copy_host_view(
     }
 }
 
-uint32_t read_le_u32(const uint8_t *data) {
-    return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
-           (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
-}
-
 std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> digest_array(const uint8_t *digest) {
     if (digest == nullptr) throw std::invalid_argument("RemoteL3Endpoint: null callable digest");
     std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> out{};
@@ -174,130 +147,6 @@ double remaining_seconds(Deadline deadline, const std::string &message) {
     return std::chrono::duration<double>(deadline - now).count();
 }
 
-int timeout_to_poll_ms(double timeout_s) {
-    if (timeout_s <= 0.0) throw std::invalid_argument("RemoteL3SocketTransport: timeout must be positive");
-    int timeout_ms = static_cast<int>(timeout_s * 1000.0);
-    return timeout_ms > 0 ? timeout_ms : 1;
-}
-
-ResolveTcpResult resolve_tcp_addresses(const std::string &host, const std::string &port_s) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo *results = nullptr;
-
-    ResolveTcpResult result;
-    int rc = getaddrinfo(host.c_str(), port_s.c_str(), &hints, &results);
-    if (rc != 0) {
-        result.error_code = rc;
-        result.error_message = gai_strerror(rc);
-        return result;
-    }
-    for (addrinfo *ai = results; ai != nullptr; ai = ai->ai_next) {
-        if (ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
-        TcpAddress addr;
-        addr.family = ai->ai_family;
-        addr.socktype = ai->ai_socktype;
-        addr.protocol = ai->ai_protocol;
-        addr.addrlen = static_cast<socklen_t>(ai->ai_addrlen);
-        std::memcpy(&addr.addr, ai->ai_addr, ai->ai_addrlen);
-        result.addresses.push_back(addr);
-    }
-    freeaddrinfo(results);
-    return result;
-}
-
-std::vector<TcpAddress> resolve_tcp_addresses_with_timeout(
-    const std::string &host, const std::string &port_s, const std::string &label, Deadline deadline
-) {
-    auto promise = std::make_shared<std::promise<ResolveTcpResult>>();
-    std::future<ResolveTcpResult> future = promise->get_future();
-    std::thread([promise, host, port_s]() {
-        try {
-            promise->set_value(resolve_tcp_addresses(host, port_s));
-        } catch (...) {
-            promise->set_exception(std::current_exception());
-        }
-    }).detach();
-
-    double remaining = remaining_seconds(deadline, label + ": timed out resolving address");
-    if (future.wait_for(std::chrono::duration<double>(remaining)) != std::future_status::ready) {
-        throw std::runtime_error(label + ": timed out resolving address");
-    }
-    ResolveTcpResult result = future.get();
-    if (result.error_code != 0) {
-        throw std::runtime_error(
-            label + ": getaddrinfo failed for " + host + ":" + port_s + ": " + result.error_message
-        );
-    }
-    if (result.addresses.empty()) {
-        throw std::runtime_error(label + ": no TCP address found for " + host + ":" + port_s);
-    }
-    return result.addresses;
-}
-
-void configure_socket_no_sigpipe(int fd, const std::string &label) {
-#if defined(SO_NOSIGPIPE)
-    int one = 1;
-    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
-        throw std::runtime_error(label + ": setsockopt(SO_NOSIGPIPE) failed: " + std::strerror(errno));
-    }
-#else
-    (void)fd;
-    (void)label;
-#endif
-}
-
-ssize_t send_no_sigpipe(int fd, const uint8_t *data, size_t size) {
-    // The fd is O_NONBLOCK, so a send never blocks: it writes what fits and
-    // returns EAGAIN when the buffer is full, letting write_all re-poll under the
-    // deadline. MSG_NOSIGNAL only suppresses SIGPIPE on a closed peer.
-#if defined(MSG_NOSIGNAL)
-    return ::send(fd, data, size, MSG_NOSIGNAL);
-#else
-    return ::send(fd, data, size, 0);
-#endif
-}
-
-short poll_socket(
-    int fd, short events, Deadline deadline, const std::string &timeout_message, const std::string &poll_error_context
-) {
-    while (true) {
-        double remaining = remaining_seconds(deadline, timeout_message);
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = events;
-        int rc = ::poll(&pfd, 1, timeout_to_poll_ms(std::min(0.2, remaining)));
-        if (rc == 0) continue;
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(poll_error_context + ": " + std::strerror(errno));
-        }
-        if ((pfd.revents & POLLNVAL) != 0) {
-            throw std::runtime_error(poll_error_context + ": invalid file descriptor");
-        }
-        if ((pfd.revents & (events | POLLERR | POLLHUP)) != 0) {
-            return pfd.revents;
-        }
-    }
-}
-
-int wait_for_connect(int fd, Deadline deadline, const std::string &label) {
-    while (true) {
-        short revents =
-            poll_socket(fd, POLLOUT, deadline, label + ": connect timed out", label + ": poll(connect) failed");
-        int socket_error = 0;
-        socklen_t len = sizeof(socket_error);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &len) != 0) {
-            return errno;
-        }
-        if (socket_error == 0 && (revents & (POLLERR | POLLHUP)) != 0) {
-            return ECONNRESET;
-        }
-        return socket_error;
-    }
-}
-
 void validate_remote_buffer_relative_range(
     const char *op_name, const RemoteBufferHandle &handle, uint64_t offset, uint64_t size
 ) {
@@ -327,71 +176,6 @@ void validate_remote_buffer_export_range(
 std::chrono::steady_clock::time_point deadline_from_now(double timeout_s) {
     return std::chrono::steady_clock::now() +
            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout_s));
-}
-
-int connect_tcp_socket(const std::string &host, uint16_t port, const std::string &label, Deadline deadline) {
-    // The caller's absolute deadline is used verbatim for resolution and every
-    // per-address connect — never re-derived as now()+remaining, which would
-    // extend the hard wall if this thread is descheduled before entry.
-    std::string port_s = std::to_string(port);
-    std::vector<TcpAddress> addresses = resolve_tcp_addresses_with_timeout(host, port_s, label, deadline);
-    int fd = -1;
-    int last_errno = 0;
-    for (const TcpAddress &addr : addresses) {
-        (void)remaining_seconds(deadline, label + ": connect timed out");
-        int candidate = ::socket(addr.family, addr.socktype, addr.protocol);
-        if (candidate < 0) {
-            last_errno = errno;
-            continue;
-        }
-        try {
-            configure_socket_no_sigpipe(candidate, label);
-            int flags = ::fcntl(candidate, F_GETFL, 0);
-            if (flags < 0) {
-                last_errno = errno;
-                ::close(candidate);
-                continue;
-            }
-            if (::fcntl(candidate, F_SETFL, flags | O_NONBLOCK) != 0) {
-                last_errno = errno;
-                ::close(candidate);
-                continue;
-            }
-            int rc = ::connect(candidate, reinterpret_cast<const sockaddr *>(&addr.addr), addr.addrlen);
-            if (rc == 0) {
-                // Keep the fd O_NONBLOCK for its whole life: all frame I/O polls
-                // for readiness under a deadline, so recv/send never block (a
-                // blocking send of a large frame to a stalled reader would
-                // outlast the deadline, and MSG_DONTWAIT is not portable).
-                fd = candidate;
-                break;
-            }
-            if (errno != EINPROGRESS) {
-                last_errno = errno;
-                ::close(candidate);
-                continue;
-            }
-            int connect_error = wait_for_connect(candidate, deadline, label);
-            if (connect_error == 0) {
-                fd = candidate;
-                break;
-            }
-            last_errno = connect_error;
-            ::close(candidate);
-        } catch (...) {
-            ::close(candidate);
-            throw;
-        }
-    }
-    if (fd < 0) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            throw std::runtime_error(label + ": connect timed out to " + host + ":" + port_s);
-        }
-        throw std::runtime_error(
-            label + ": connect failed to " + host + ":" + port_s + ": " + std::strerror(last_errno)
-        );
-    }
-    return fd;
 }
 
 RemoteAddressSpace decode_remote_address_space(int32_t raw, const char *field_name) {
@@ -429,992 +213,6 @@ void validate_owner_buffer_handle(const RemoteBufferHandle &handle, size_t reque
 
 }  // namespace
 
-void RemoteL3Transport::submit_group_progress_frame(const std::vector<uint8_t> &frame, uint64_t, int32_t, int32_t) {
-    submit_progress_frame(frame);
-}
-
-RemoteL3SocketTransport::RemoteL3SocketTransport(
-    std::string host, uint16_t port, std::string health_host, uint16_t health_port, double attach_timeout_s,
-    double runtime_timeout_s
-) :
-    host_(std::move(host)),
-    port_(port),
-    health_host_(std::move(health_host)),
-    health_port_(health_port),
-    attach_timeout_s_(attach_timeout_s),
-    runtime_timeout_s_(runtime_timeout_s) {
-    if (host_.empty()) throw std::invalid_argument("RemoteL3SocketTransport: host must be non-empty");
-    if (port_ == 0) throw std::invalid_argument("RemoteL3SocketTransport: port must be non-zero");
-    if (health_host_.empty()) throw std::invalid_argument("RemoteL3SocketTransport: health host must be non-empty");
-    if (health_port_ == 0) throw std::invalid_argument("RemoteL3SocketTransport: health port must be non-zero");
-    if (attach_timeout_s_ <= 0.0)
-        throw std::invalid_argument("RemoteL3SocketTransport: attach timeout must be positive");
-    if (runtime_timeout_s_ <= 0.0)
-        throw std::invalid_argument("RemoteL3SocketTransport: runtime timeout must be positive");
-    // One absolute deadline for the whole attach phase; command-connect, the
-    // HELLO read, and health-connect all derive their remaining from it so the
-    // attach cannot exceed the caller's startup-budget slice.
-    attach_deadline_ =
-        std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                               std::chrono::duration<double>(attach_timeout_s_)
-                                           );
-    connect_socket();
-}
-
-RemoteL3SocketTransport::~RemoteL3SocketTransport() { close_socket(); }
-
-void RemoteL3SocketTransport::connect_socket() {
-    fd_ = connect_tcp_socket(host_, port_, "RemoteL3SocketTransport(command)", attach_deadline_);
-}
-
-void RemoteL3SocketTransport::close_socket() {
-    stop_health_monitor();
-    if (fd_ >= 0) {
-        ::shutdown(fd_, SHUT_RDWR);
-        ::close(fd_);
-        fd_ = -1;
-    }
-}
-
-void RemoteL3SocketTransport::mark_health_failed(const std::string &message) {
-    std::lock_guard<std::mutex> lk(health_mu_);
-    if (health_failed_.load(std::memory_order_acquire)) return;
-    health_error_ = message;
-    health_failed_.store(true, std::memory_order_release);
-}
-
-void RemoteL3SocketTransport::check_health() {
-    if (!health_failed_.load(std::memory_order_acquire)) return;
-    std::string message;
-    {
-        std::lock_guard<std::mutex> lk(health_mu_);
-        message = health_error_;
-    }
-    throw std::runtime_error("RemoteL3SocketTransport: health lane failed: " + message);
-}
-
-void RemoteL3SocketTransport::request_task_cancel(const remote_l3::FrameHeader &header) {
-    if (!accepts_cancel_ || health_stop_.load(std::memory_order_acquire) || cancel_wake_[1] < 0) return;
-    cancel_sequence_.store(header.sequence, std::memory_order_release);
-    // Only the health thread writes wire frames. A queued wake also covers a
-    // newer sequence, so the scheduler never waits for socket capacity.
-    const char wake = 1;
-    ssize_t rc;
-    do {
-        rc = ::send(cancel_wake_[1], &wake, 1, MSG_DONTWAIT);
-    } while (rc < 0 && errno == EINTR);
-    if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK) mark_health_failed("cancel wake send failed");
-}
-
-void RemoteL3SocketTransport::start_health_monitor(uint64_t session_id, int32_t worker_id) {
-    if (health_thread_.joinable()) return;
-    // Health-connect is the last attach-phase op, so it shares attach_deadline_.
-    health_fd_ = connect_tcp_socket(health_host_, health_port_, "RemoteL3SocketTransport(health)", attach_deadline_);
-    if (accepts_cancel_) {
-        if (::socketpair(AF_UNIX, SOCK_DGRAM, 0, cancel_wake_) != 0)
-            throw std::runtime_error("cancel socketpair failed");
-        for (int wake : cancel_wake_) {
-            if (::fcntl(wake, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cancel wake close-on-exec failed");
-        }
-    }
-    health_stop_.store(false, std::memory_order_release);
-    health_failed_.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(health_mu_);
-        health_error_.clear();
-    }
-    int fd = health_fd_;
-    // The health-monitor loop is a runtime lane; its per-frame read uses the
-    // runtime timeout, not the (spent) attach budget.
-    double timeout_s = runtime_timeout_s_;
-    health_thread_ = std::thread([this, fd, session_id, worker_id, timeout_s]() {
-        auto flush_cancel = [&]() {
-            uint64_t sequence = cancel_sequence_.exchange(0, std::memory_order_acq_rel);
-            if (sequence != 0) {
-                auto cancel =
-                    remote_l3::encode_frame({remote_l3::FrameType::CANCEL_TASK, session_id, worker_id, sequence}, {});
-                auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                           std::chrono::duration<double>(timeout_s)
-                                                       );
-                for (size_t off = 0; off < cancel.size();) {
-                    (void)poll_socket(fd, POLLOUT, deadline, "timed out sending CANCEL_TASK", "poll failed");
-                    ssize_t n = send_no_sigpipe(fd, cancel.data() + off, cancel.size() - off);
-                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-                    if (n <= 0) throw std::runtime_error("CANCEL_TASK send failed");
-                    off += static_cast<size_t>(n);
-                }
-            }
-        };
-        auto read_exact = [&](uint8_t *data, size_t size) -> bool {
-            size_t off = 0;
-            auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                       std::chrono::duration<double>(timeout_s)
-                                                   );
-            while (off < size) {
-                if (health_stop_.load(std::memory_order_acquire)) return false;
-                auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) throw std::runtime_error("timed out waiting for HEALTH frame");
-                pollfd inputs[] = {{fd, POLLIN, 0}, {cancel_wake_[0], POLLIN, 0}};
-                const int rc = ::poll(
-                    inputs, 2, timeout_to_poll_ms(remaining_seconds(deadline, "timed out waiting for HEALTH frame"))
-                );
-                if (rc < 0 && errno == EINTR) continue;
-                if (rc < 0) throw std::runtime_error(std::string("health poll failed: ") + std::strerror(errno));
-                if (health_stop_.load(std::memory_order_acquire)) return false;
-                if (inputs[1].revents & POLLIN) {
-                    char wake;
-                    if (::recv(cancel_wake_[0], &wake, 1, 0) < 0) {
-                        if (errno == EINTR) continue;
-                        throw std::runtime_error("cancel wake receive failed");
-                    }
-                    flush_cancel();
-                }
-                if (!inputs[0].revents) continue;
-                ssize_t n = ::recv(fd, data + off, size - off, 0);
-                if (n < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                    throw std::runtime_error(std::string("recv failed: ") + std::strerror(errno));
-                }
-                if (n == 0) throw std::runtime_error("health socket closed");
-                off += static_cast<size_t>(n);
-            }
-            return true;
-        };
-
-        try {
-            while (!health_stop_.load(std::memory_order_acquire)) {
-                std::vector<uint8_t> frame(remote_l3::FRAME_HEADER_BYTES);
-                if (!read_exact(frame.data(), remote_l3::FRAME_HEADER_BYTES)) return;
-                uint32_t payload_bytes = read_le_u32(frame.data() + 32);
-                if (payload_bytes > remote_l3::MAX_FRAME_PAYLOAD_BYTES) {
-                    throw std::runtime_error("HEALTH payload exceeds maximum");
-                }
-                frame.resize(remote_l3::FRAME_HEADER_BYTES + payload_bytes);
-                if (payload_bytes != 0 && !read_exact(frame.data() + remote_l3::FRAME_HEADER_BYTES, payload_bytes))
-                    return;
-                auto decoded = remote_l3::decode_frame(frame);
-                if (decoded.header.frame_type != remote_l3::FrameType::HEALTH) {
-                    throw std::runtime_error("non-HEALTH frame on health lane");
-                }
-                if (decoded.header.session_id != session_id || decoded.header.worker_id != worker_id) {
-                    throw std::runtime_error("HEALTH session or worker mismatch");
-                }
-            }
-        } catch (const std::exception &e) {
-            if (!health_stop_.load(std::memory_order_acquire)) mark_health_failed(e.what());
-        }
-    });
-}
-
-void RemoteL3SocketTransport::stop_health_monitor() {
-    health_stop_.store(true, std::memory_order_release);
-    if (cancel_wake_[1] >= 0) {
-        const char wake = 1;
-        ssize_t rc;
-        do {
-            rc = ::send(cancel_wake_[1], &wake, 1, MSG_DONTWAIT);
-        } while (rc < 0 && errno == EINTR);
-    }
-    if (health_fd_ >= 0) {
-        ::shutdown(health_fd_, SHUT_RDWR);
-    }
-    if (health_thread_.joinable()) {
-        health_thread_.join();
-    }
-    if (health_fd_ >= 0) {
-        ::close(health_fd_);
-        health_fd_ = -1;
-    }
-    for (int &wake : cancel_wake_) {
-        if (wake >= 0) ::close(wake);
-        wake = -1;
-    }
-}
-
-void RemoteL3SocketTransport::wait_readable(std::chrono::steady_clock::time_point deadline) {
-    while (true) {
-        check_health();
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) throw std::runtime_error("RemoteL3SocketTransport: timed out waiting for frame");
-        (void)poll_socket(
-            fd_, POLLIN, deadline, "RemoteL3SocketTransport: timed out waiting for frame",
-            "RemoteL3SocketTransport: poll(read) failed"
-        );
-        return;
-    }
-}
-
-void RemoteL3SocketTransport::wait_writable(std::chrono::steady_clock::time_point deadline) {
-    while (true) {
-        check_health();
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) throw std::runtime_error("RemoteL3SocketTransport: timed out writing frame");
-        (void)poll_socket(
-            fd_, POLLOUT, deadline, "RemoteL3SocketTransport: timed out writing frame",
-            "RemoteL3SocketTransport: poll(write) failed"
-        );
-        return;
-    }
-}
-
-void RemoteL3SocketTransport::write_all(
-    const uint8_t *data, size_t size, std::chrono::steady_clock::time_point deadline
-) {
-    size_t off = 0;
-    while (off < size) {
-        wait_writable(deadline);
-        ssize_t n = send_no_sigpipe(fd_, data + off, size - off);
-        if (n < 0) {
-            // EAGAIN/EWOULDBLOCK: the buffer filled (peer not draining) — re-poll
-            // under the deadline, which throws if the write outlasts it.
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            throw std::runtime_error(std::string("RemoteL3SocketTransport: send failed: ") + std::strerror(errno));
-        }
-        if (n == 0) throw std::runtime_error("RemoteL3SocketTransport: socket closed while writing");
-        off += static_cast<size_t>(n);
-    }
-}
-
-std::vector<uint8_t> RemoteL3SocketTransport::read_frame(std::chrono::steady_clock::time_point deadline) {
-    last_read_deadline_ = deadline;
-    std::vector<uint8_t> frame(remote_l3::FRAME_HEADER_BYTES);
-    size_t off = 0;
-    while (off < remote_l3::FRAME_HEADER_BYTES) {
-        wait_readable(deadline);
-        ssize_t n = ::recv(fd_, frame.data() + off, remote_l3::FRAME_HEADER_BYTES - off, 0);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            throw std::runtime_error(
-                std::string("RemoteL3SocketTransport: recv header failed: ") + std::strerror(errno)
-            );
-        }
-        if (n == 0) throw std::runtime_error("RemoteL3SocketTransport: socket closed while reading header");
-        off += static_cast<size_t>(n);
-    }
-    uint32_t payload_bytes = read_le_u32(frame.data() + 32);
-    if (payload_bytes > remote_l3::MAX_FRAME_PAYLOAD_BYTES) {
-        throw std::runtime_error("RemoteL3SocketTransport: frame payload exceeds maximum");
-    }
-    frame.resize(remote_l3::FRAME_HEADER_BYTES + payload_bytes);
-    off = remote_l3::FRAME_HEADER_BYTES;
-    while (off < frame.size()) {
-        wait_readable(deadline);
-        ssize_t n = ::recv(fd_, frame.data() + off, frame.size() - off, 0);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            throw std::runtime_error(
-                std::string("RemoteL3SocketTransport: recv payload failed: ") + std::strerror(errno)
-            );
-        }
-        if (n == 0) throw std::runtime_error("RemoteL3SocketTransport: socket closed while reading payload");
-        off += static_cast<size_t>(n);
-    }
-    return frame;
-}
-
-void RemoteL3SocketTransport::expect_hello_ready(
-    uint64_t session_id, int32_t worker_id, const std::string &comm_profile
-) {
-    // The HELLO read is an attach-phase op: it shares attach_deadline_ so the
-    // whole (possibly multi-recv) read cannot outlast the startup-budget slice.
-    auto frame = remote_l3::decode_frame(read_frame(attach_deadline_));
-    if (frame.header.frame_type != remote_l3::FrameType::HELLO) {
-        throw std::runtime_error("RemoteL3SocketTransport: expected HELLO frame");
-    }
-    auto hello = remote_l3::decode_hello(frame.payload.data(), frame.payload.size());
-    if (hello.session_id != session_id || hello.worker_id != worker_id) {
-        throw std::runtime_error("RemoteL3SocketTransport: HELLO session or worker mismatch");
-    }
-    if (hello.ready_state != remote_l3::ReadyState::READY) {
-        throw std::runtime_error("RemoteL3SocketTransport: HELLO did not report READY");
-    }
-    if (hello.comm_profile != comm_profile) {
-        throw std::runtime_error("RemoteL3SocketTransport: HELLO comm profile mismatch");
-    }
-    accepts_cancel_ = (hello.feature_flags & remote_l3::FEATURE_TASK_CANCEL) != 0;
-    start_health_monitor(session_id, worker_id);
-}
-
-void RemoteL3SocketTransport::submit_frame(const std::vector<uint8_t> &frame) {
-    if (fd_ < 0) throw std::runtime_error("RemoteL3SocketTransport: socket is closed");
-    if (progress_command_active_) {
-        throw std::logic_error("RemoteL3SocketTransport: progress command is active");
-    }
-    // Each runtime command gets a fresh runtime-timeout budget, independent of
-    // the (already-spent) attach deadline.
-    write_all(frame.data(), frame.size(), deadline_from_now(runtime_timeout_s_));
-}
-
-std::vector<uint8_t>
-RemoteL3SocketTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s) {
-    if (progress_command_active_) {
-        throw std::logic_error("RemoteL3SocketTransport: progress command is active");
-    }
-    auto frame_bytes = read_frame(deadline_from_now(timeout_s < 0.0 ? runtime_timeout_s_ : timeout_s));
-    auto frame = remote_l3::decode_frame(frame_bytes);
-    if (frame.header.frame_type != frame_type || frame.header.sequence != sequence) {
-        throw std::runtime_error("RemoteL3SocketTransport: reply frame type or sequence mismatch");
-    }
-    return frame_bytes;
-}
-
-void RemoteL3SocketTransport::submit_progress_frame(const std::vector<uint8_t> &frame) {
-    if (fd_ < 0) throw std::runtime_error("RemoteL3SocketTransport: socket is closed");
-    if (progress_command_active_) {
-        throw std::logic_error("RemoteL3SocketTransport: progress command is already active");
-    }
-    progress_write_ = frame;
-    progress_write_offset_ = 0;
-    progress_read_.assign(remote_l3::FRAME_HEADER_BYTES, 0);
-    progress_read_offset_ = 0;
-    progress_read_size_ = remote_l3::FRAME_HEADER_BYTES;
-    progress_deadline_ = deadline_from_now(runtime_timeout_s_);
-    progress_command_active_ = true;
-}
-
-bool RemoteL3SocketTransport::poll_progress_reply(
-    remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply
-) {
-    if (!progress_command_active_) {
-        throw std::logic_error("RemoteL3SocketTransport: no progress command is active");
-    }
-    try {
-        check_health();
-        if (std::chrono::steady_clock::now() >= progress_deadline_) {
-            throw std::runtime_error("RemoteL3SocketTransport: progress command timed out");
-        }
-
-        while (progress_write_offset_ < progress_write_.size()) {
-            ssize_t n = send_no_sigpipe(
-                fd_, progress_write_.data() + progress_write_offset_, progress_write_.size() - progress_write_offset_
-            );
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
-                throw std::runtime_error(
-                    std::string("RemoteL3SocketTransport: progress send failed: ") + std::strerror(errno)
-                );
-            }
-            if (n == 0) throw std::runtime_error("RemoteL3SocketTransport: socket closed while writing progress frame");
-            progress_write_offset_ += static_cast<size_t>(n);
-        }
-
-        while (progress_read_offset_ < progress_read_size_) {
-            ssize_t n = ::recv(
-                fd_, progress_read_.data() + progress_read_offset_, progress_read_size_ - progress_read_offset_, 0
-            );
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
-                throw std::runtime_error(
-                    std::string("RemoteL3SocketTransport: progress recv failed: ") + std::strerror(errno)
-                );
-            }
-            if (n == 0) throw std::runtime_error("RemoteL3SocketTransport: socket closed while reading progress frame");
-            progress_read_offset_ += static_cast<size_t>(n);
-            if (progress_read_offset_ == remote_l3::FRAME_HEADER_BYTES &&
-                progress_read_size_ == remote_l3::FRAME_HEADER_BYTES) {
-                uint32_t payload_bytes = read_le_u32(progress_read_.data() + 32);
-                if (payload_bytes > remote_l3::MAX_FRAME_PAYLOAD_BYTES) {
-                    throw std::runtime_error("RemoteL3SocketTransport: progress frame payload exceeds maximum");
-                }
-                progress_read_size_ += payload_bytes;
-                progress_read_.resize(progress_read_size_);
-            }
-        }
-
-        auto decoded = remote_l3::decode_frame(progress_read_);
-        if (decoded.header.frame_type != frame_type || decoded.header.sequence != sequence) {
-            throw std::runtime_error("RemoteL3SocketTransport: progress reply frame type or sequence mismatch");
-        }
-        reply = std::move(progress_read_);
-        reset_progress_command();
-        return true;
-    } catch (...) {
-        reset_progress_command();
-        throw;
-    }
-}
-
-void RemoteL3SocketTransport::reset_progress_command() noexcept {
-    progress_write_.clear();
-    progress_write_offset_ = 0;
-    progress_read_.clear();
-    progress_read_offset_ = 0;
-    progress_read_size_ = remote_l3::FRAME_HEADER_BYTES;
-    progress_command_active_ = false;
-}
-
-void RemoteL3SocketTransport::shutdown() { close_socket(); }
-
-MpiGroupMailboxChannel::MpiGroupMailboxChannel(
-    void *mailbox, size_t mailbox_bytes, int32_t world_size, int mpirun_pid, double runtime_timeout_s
-) :
-    mailbox_(static_cast<uint8_t *>(mailbox)),
-    mailbox_bytes_(mailbox_bytes),
-    world_size_(world_size),
-    mpirun_pid_(mpirun_pid),
-    runtime_timeout_s_(runtime_timeout_s) {
-    using namespace mpi_group_mailbox;
-    if (mailbox_ == nullptr) throw std::invalid_argument("MpiGroupMailboxChannel: null mailbox");
-    if (mailbox_bytes_ < MAILBOX_BYTES) throw std::invalid_argument("MpiGroupMailboxChannel: mailbox is too small");
-    if (world_size_ <= 0) throw std::invalid_argument("MpiGroupMailboxChannel: world_size must be positive");
-    rank_commands_.resize(world_size_);
-    if (!(runtime_timeout_s_ > 0.0)) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: runtime_timeout_s must be positive");
-    }
-    if (std::memcmp(mailbox_ + OFF_MAGIC, MAGIC, sizeof(MAGIC)) != 0) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: mailbox magic mismatch");
-    }
-    if (read_u32(OFF_HEADER_BYTES) != HEADER_BYTES) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: mailbox protocol mismatch");
-    }
-    if (read_u64(OFF_MAILBOX_BYTES) != MAILBOX_BYTES ||
-        read_u32(OFF_WORLD_SIZE) != static_cast<uint32_t>(world_size_)) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: mailbox layout or world size mismatch");
-    }
-    for (size_t offset = RESERVED_OFFSET; offset < HEADER_BYTES; ++offset) {
-        if (mailbox_[offset] != 0) {
-            throw std::invalid_argument("MpiGroupMailboxChannel: reserved header bytes must be zero");
-        }
-    }
-}
-
-int32_t MpiGroupMailboxChannel::load_i32(size_t offset) const {
-    int32_t value = 0;
-    __atomic_load(reinterpret_cast<const int32_t *>(mailbox_ + offset), &value, __ATOMIC_ACQUIRE);
-    return value;
-}
-
-void MpiGroupMailboxChannel::store_i32(size_t offset, int32_t value) {
-    __atomic_store(reinterpret_cast<int32_t *>(mailbox_ + offset), &value, __ATOMIC_RELEASE);
-}
-
-void MpiGroupMailboxChannel::wake_request_waiter() {
-    mpi_group_mailbox::wake_word(reinterpret_cast<int32_t *>(mailbox_ + mpi_group_mailbox::OFF_REQUEST_STATE));
-}
-
-uint32_t MpiGroupMailboxChannel::read_u32(size_t offset) const {
-    uint32_t value = 0;
-    std::memcpy(&value, mailbox_ + offset, sizeof(value));
-    return value;
-}
-
-uint64_t MpiGroupMailboxChannel::read_u64(size_t offset) const {
-    uint64_t value = 0;
-    std::memcpy(&value, mailbox_ + offset, sizeof(value));
-    return value;
-}
-
-void MpiGroupMailboxChannel::write_u32(size_t offset, uint32_t value) {
-    std::memcpy(mailbox_ + offset, &value, sizeof(value));
-}
-
-void MpiGroupMailboxChannel::write_u64(size_t offset, uint64_t value) {
-    std::memcpy(mailbox_ + offset, &value, sizeof(value));
-}
-
-std::string MpiGroupMailboxChannel::terminal_reason() const {
-    using namespace mpi_group_mailbox;
-    const bool exited = load_i32(OFF_LAUNCHER_EXITED) != 0;
-    const auto state = static_cast<RequestState>(load_i32(OFF_REQUEST_STATE));
-    std::string reason;
-    if (!exited || state == RequestState::TASK_FAILED) {
-        const size_t size = std::min(static_cast<size_t>(read_u32(OFF_ERROR_BYTES)), ERROR_BYTES);
-        reason.assign(reinterpret_cast<const char *>(mailbox_ + ERROR_OFFSET), size);
-    } else if (state == RequestState::TASK_ACCEPTED) {
-        const int32_t size = load_i32(OFF_FIRST_ERROR_BYTES);
-        if (size > 0 && static_cast<size_t>(size) <= ERROR_BYTES) {
-            reason.assign(reinterpret_cast<const char *>(mailbox_ + RESPONSE_OFFSET), size);
-        }
-    }
-    if (exited) {
-        if (!reason.empty()) reason += "; ";
-        reason += "mpirun exited unexpectedly with status " + std::to_string(load_i32(OFF_LAUNCHER_EXIT_STATUS));
-    }
-    return reason;
-}
-
-void MpiGroupMailboxChannel::mark_terminal(const std::string &reason) {
-    using namespace mpi_group_mailbox;
-    const size_t size = std::min(reason.size(), ERROR_BYTES);
-    if (size > 0) std::memcpy(mailbox_ + ERROR_OFFSET, reason.data(), size);
-    write_u32(OFF_ERROR_BYTES, static_cast<uint32_t>(size));
-    store_i32(OFF_GROUP_STATE, static_cast<int32_t>(GroupState::TERMINAL));
-    store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::TASK_FAILED));
-    wake_request_waiter();
-}
-
-void MpiGroupMailboxChannel::kill_mpirun_group() const {
-    if (mpirun_pid_ <= 0) return;
-    (void)::kill(-mpirun_pid_, SIGKILL);
-    (void)::kill(mpirun_pid_, SIGKILL);
-}
-
-bool MpiGroupMailboxChannel::terminal() const {
-    return load_i32(mpi_group_mailbox::OFF_GROUP_STATE) ==
-           static_cast<int32_t>(mpi_group_mailbox::GroupState::TERMINAL);
-}
-
-void MpiGroupMailboxChannel::request_task_cancel(int32_t rank, uint64_t command_sequence) {
-    std::lock_guard<std::mutex> lock(cancel_mu_);
-    auto &command = rank_commands_.at(rank);
-    command.cancelled = command_sequence;
-    if (command.active == command_sequence)
-        __atomic_store_n(
-            reinterpret_cast<uint64_t *>(mailbox_ + mpi_group_mailbox::OFF_CANCEL_SEQUENCE), active_task_sequence_,
-            __ATOMIC_RELEASE
-        );
-}
-
-std::vector<std::vector<uint8_t>> MpiGroupMailboxChannel::run_exchange(
-    const std::vector<std::vector<uint8_t>> &frames, mpi_group_mailbox::Opcode opcode, mpi_group_mailbox::Target target,
-    int32_t target_rank
-) {
-    using namespace mpi_group_mailbox;
-    if (frames.empty()) throw std::invalid_argument("MpiGroupMailboxChannel: request requires a payload");
-    if (target == Target::PER_RANK && frames.size() != static_cast<size_t>(world_size_)) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: per-rank request must include every rank");
-    }
-    if (target != Target::PER_RANK && frames.size() != 1) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: rank/group request requires one payload");
-    }
-    size_t encoded_request_bytes = 4 + 4 * frames.size();
-    for (const auto &frame : frames) {
-        if (frame.size() > UINT32_MAX || frame.size() > PAYLOAD_BYTES ||
-            encoded_request_bytes > PAYLOAD_BYTES - frame.size()) {
-            throw std::invalid_argument("MpiGroupMailboxChannel: request frame vector exceeds mailbox capacity");
-        }
-        encoded_request_bytes += frame.size();
-    }
-    if (target == Target::RANK && (target_rank < 0 || target_rank >= world_size_)) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: target rank is outside the group");
-    }
-    const auto group_state = static_cast<GroupState>(load_i32(OFF_GROUP_STATE));
-    if (group_state == GroupState::TERMINAL) {
-        throw std::runtime_error("MpiGroupMailboxChannel: group is terminal: " + terminal_reason());
-    }
-    if (group_state != GroupState::READY) {
-        throw std::runtime_error("MpiGroupMailboxChannel: group is not ready");
-    }
-    if (static_cast<RequestState>(load_i32(OFF_REQUEST_STATE)) != RequestState::IDLE) {
-        throw std::runtime_error("MpiGroupMailboxChannel: request lane is not idle");
-    }
-
-    const uint64_t sequence = next_sequence_++;
-    if (opcode == Opcode::TASK) {
-        // Translate each endpoint's ordered command number to the shared
-        // request number, including requests cancelled during group assembly.
-        std::lock_guard<std::mutex> lock(cancel_mu_);
-        active_task_sequence_ = sequence;
-        for (auto &command : rank_commands_)
-            command.active = 0;
-        uint64_t cancelled_sequence = 0;
-        for (size_t i = 0; i < frames.size(); ++i) {
-            auto &command = rank_commands_.at(target == Target::PER_RANK ? i : static_cast<size_t>(target_rank));
-            command.active = remote_l3::decode_frame_header(frames[i].data(), frames[i].size()).sequence;
-            if (command.active == command.cancelled) cancelled_sequence = sequence;
-        }
-        __atomic_store_n(
-            reinterpret_cast<uint64_t *>(mailbox_ + OFF_CANCEL_SEQUENCE), cancelled_sequence, __ATOMIC_RELEASE
-        );
-    }
-    const uint32_t count = static_cast<uint32_t>(frames.size());
-    std::memcpy(mailbox_ + REQUEST_OFFSET, &count, sizeof(count));
-    size_t request_offset = REQUEST_OFFSET + 4;
-    for (const auto &frame : frames) {
-        const uint32_t frame_size = static_cast<uint32_t>(frame.size());
-        std::memcpy(mailbox_ + request_offset, &frame_size, sizeof(frame_size));
-        request_offset += 4;
-    }
-    for (const auto &frame : frames) {
-        if (!frame.empty()) std::memcpy(mailbox_ + request_offset, frame.data(), frame.size());
-        request_offset += frame.size();
-    }
-    write_u64(OFF_SEQUENCE_ID, sequence);
-    write_u32(OFF_OPCODE, static_cast<uint32_t>(opcode));
-    write_u32(OFF_TARGET, static_cast<uint32_t>(target));
-    std::memcpy(mailbox_ + OFF_TARGET_RANK, &target_rank, sizeof(target_rank));
-    write_u32(OFF_REQUEST_COUNT, count);
-    write_u32(OFF_REQUEST_BYTES, static_cast<uint32_t>(encoded_request_bytes));
-    write_u32(OFF_RESPONSE_COUNT, 0);
-    write_u32(OFF_RESPONSE_BYTES, 0);
-    store_i32(OFF_FIRST_ERROR_BYTES, 0);
-    write_u32(OFF_ERROR_BYTES, 0);
-    const RequestState ready_state =
-        opcode == Opcode::SHUTDOWN ? RequestState::SHUTDOWN_READY : RequestState::REQUEST_READY;
-    store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(ready_state));
-    wake_request_waiter();
-
-    const Deadline deadline = deadline_from_now(runtime_timeout_s_);
-    while (true) {
-        const auto state = static_cast<RequestState>(load_i32(OFF_REQUEST_STATE));
-        if (state == RequestState::TASK_DONE && !terminal()) {
-            const uint32_t response_count = read_u32(OFF_RESPONSE_COUNT);
-            const size_t response_bytes = read_u32(OFF_RESPONSE_BYTES);
-            const uint32_t expected_count = target == Target::PER_RANK ? static_cast<uint32_t>(world_size_) : 1U;
-            const size_t prefix_bytes = 4 + 4 * static_cast<size_t>(response_count);
-            if (response_count != expected_count || response_bytes < prefix_bytes || response_bytes > PAYLOAD_BYTES) {
-                mark_terminal("MPI group mailbox returned an invalid response vector");
-                kill_mpirun_group();
-                throw std::runtime_error("MpiGroupMailboxChannel: invalid response vector");
-            }
-            uint32_t encoded_count = 0;
-            std::memcpy(&encoded_count, mailbox_ + RESPONSE_OFFSET, sizeof(encoded_count));
-            if (encoded_count != response_count) {
-                mark_terminal("MPI group mailbox response vector length mismatch");
-                kill_mpirun_group();
-                throw std::runtime_error("MpiGroupMailboxChannel: response vector length mismatch");
-            }
-            std::vector<uint32_t> payload_sizes(response_count);
-            size_t total_payload_bytes = 0;
-            for (uint32_t i = 0; i < response_count; ++i) {
-                std::memcpy(
-                    &payload_sizes[i], mailbox_ + RESPONSE_OFFSET + 4 + 4 * static_cast<size_t>(i),
-                    sizeof(payload_sizes[i])
-                );
-                total_payload_bytes += payload_sizes[i];
-            }
-            if (prefix_bytes + total_payload_bytes != response_bytes) {
-                mark_terminal("MPI group mailbox response vector length mismatch");
-                kill_mpirun_group();
-                throw std::runtime_error("MpiGroupMailboxChannel: response vector length mismatch");
-            }
-            std::vector<std::vector<uint8_t>> responses;
-            responses.reserve(response_count);
-            size_t response_offset = RESPONSE_OFFSET + prefix_bytes;
-            for (uint32_t payload_size : payload_sizes) {
-                std::vector<uint8_t> response(payload_size);
-                if (payload_size > 0) {
-                    std::memcpy(response.data(), mailbox_ + response_offset, payload_size);
-                }
-                response_offset += payload_size;
-                responses.push_back(std::move(response));
-            }
-            store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::IDLE));
-            return responses;
-        }
-        if (state == RequestState::SHUTDOWN_DONE && !terminal()) {
-            store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::IDLE));
-            return {{}};
-        }
-        if (state == RequestState::TASK_FAILED || terminal()) {
-            const std::string reason = terminal_reason();
-            if (!terminal()) store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::IDLE));
-            throw std::runtime_error(
-                "MpiGroupMailboxChannel: MPI group request failed" + (reason.empty() ? std::string() : ": " + reason)
-            );
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::string reason = "MPI group mailbox request timed out at sequence " + std::to_string(sequence);
-            const int32_t bytes = load_i32(OFF_FIRST_ERROR_BYTES);
-            if (bytes > 0 && static_cast<size_t>(bytes) <= ERROR_BYTES) {
-                reason = std::string(reinterpret_cast<const char *>(mailbox_ + RESPONSE_OFFSET), bytes) + "; " + reason;
-            }
-            mark_terminal(reason);
-            kill_mpirun_group();
-            throw std::runtime_error("MpiGroupMailboxChannel: " + reason);
-        }
-    }
-}
-
-std::vector<uint8_t> MpiGroupMailboxChannel::exchange(const std::vector<uint8_t> &frame, int32_t target_rank) {
-    std::lock_guard<std::mutex> lock(lane_mu_);
-    const auto decoded = remote_l3::decode_frame(frame);
-    mpi_group_mailbox::Opcode opcode = mpi_group_mailbox::Opcode::CONTROL;
-    mpi_group_mailbox::Target target = mpi_group_mailbox::Target::RANK;
-    if (decoded.header.frame_type == remote_l3::FrameType::TASK) {
-        opcode = mpi_group_mailbox::Opcode::TASK;
-    } else if (decoded.header.frame_type == remote_l3::FrameType::HEALTH) {
-        opcode = mpi_group_mailbox::Opcode::PING;
-        target = mpi_group_mailbox::Target::GROUP;
-        target_rank = -1;
-    } else if (decoded.header.frame_type == remote_l3::FrameType::CONTROL) {
-        if ((decoded.header.flags & remote_l3::FRAME_FLAG_GROUP_TARGET) != 0) {
-            target = mpi_group_mailbox::Target::GROUP;
-            target_rank = -1;
-        }
-    } else {
-        throw std::runtime_error("MpiGroupMailboxChannel: unsupported request frame type");
-    }
-    auto responses = run_exchange({frame}, opcode, target, target_rank);
-    return std::move(responses.front());
-}
-
-std::vector<uint8_t> MpiGroupMailboxChannel::exchange_group_task(
-    const std::vector<uint8_t> &frame, int32_t target_rank, uint64_t task_slot, int32_t group_size
-) {
-    if (group_size != world_size_) {
-        // Existing submit_next_level_group permits subsets. Keep that behavior
-        // as ordered rank-targeted requests; only a full MPI group is batched
-        // into one PER_RANK mailbox envelope.
-        return exchange(frame, target_rank);
-    }
-    if (target_rank < 0 || target_rank >= world_size_) {
-        throw std::invalid_argument("MpiGroupMailboxChannel: group task target rank is outside the group");
-    }
-
-    // Rendezvous timeouts fail only the waiting task: an incomplete arrival
-    // means the L4 dispatched an inconsistent group, not that a rank is
-    // wedged. Killing the mpirun process group is reserved for the mailbox
-    // round trip itself (run_exchange), which runs under lane_mu_.
-    const Deadline deadline = deadline_from_now(runtime_timeout_s_);
-    bool leader = false;
-    std::vector<std::vector<uint8_t>> frames;
-    {
-        std::unique_lock<std::mutex> lock(group_mu_);
-        while (group_active_ && group_task_slot_ != task_slot) {
-            if (group_cv_.wait_until(lock, deadline) == std::cv_status::timeout && group_active_ &&
-                group_task_slot_ != task_slot) {
-                throw std::runtime_error("MpiGroupMailboxChannel: timed out waiting for the prior group task batch");
-            }
-        }
-        if (!group_active_) {
-            group_active_ = true;
-            group_done_ = false;
-            group_leader_running_ = false;
-            group_task_slot_ = task_slot;
-            group_arrived_ = 0;
-            group_departed_ = 0;
-            group_frames_.assign(static_cast<size_t>(world_size_), {});
-            group_replies_.clear();
-            group_error_ = nullptr;
-        }
-        if (group_frames_.size() != static_cast<size_t>(world_size_)) {
-            throw std::runtime_error("MpiGroupMailboxChannel: group task batch already dispatched for this slot");
-        }
-        auto &rank_frame = group_frames_[static_cast<size_t>(target_rank)];
-        if (!rank_frame.empty()) {
-            throw std::runtime_error("MpiGroupMailboxChannel: duplicate rank in one MPI group task");
-        }
-        rank_frame = frame;
-        ++group_arrived_;
-        if (group_arrived_ == world_size_) {
-            leader = true;
-            group_leader_running_ = true;
-            frames = std::move(group_frames_);
-            group_frames_.clear();
-        }
-    }
-
-    if (leader) {
-        try {
-            std::lock_guard<std::mutex> lane_lock(lane_mu_);
-            auto replies =
-                run_exchange(frames, mpi_group_mailbox::Opcode::TASK, mpi_group_mailbox::Target::PER_RANK, -1);
-            std::lock_guard<std::mutex> group_lock(group_mu_);
-            group_replies_ = std::move(replies);
-            group_done_ = true;
-            group_leader_running_ = false;
-        } catch (...) {
-            std::lock_guard<std::mutex> group_lock(group_mu_);
-            group_error_ = std::current_exception();
-            group_done_ = true;
-            group_leader_running_ = false;
-        }
-        group_cv_.notify_all();
-    }
-
-    std::unique_lock<std::mutex> lock(group_mu_);
-    while (!group_done_) {
-        // A timed wait may reacquire the mutex after the leader has completed.
-        if (group_cv_.wait_until(lock, deadline) == std::cv_status::timeout && !group_done_) {
-            if (group_leader_running_) {
-                // All ranks arrived. Share the leader's bounded mailbox result,
-                // including any rank diagnostic published before a timeout. The
-                // leader's runtime timeout starts at the last arrival, so an early
-                // follower may wait nearly two runtime timeouts in total.
-                group_cv_.wait(lock, [this] {
-                    return group_done_;
-                });
-                break;
-            }
-            // No leader formed: withdraw this rank's frame for the next batch.
-            group_frames_[static_cast<size_t>(target_rank)].clear();
-            --group_arrived_;
-            if (group_arrived_ == 0) {
-                group_active_ = false;
-                group_replies_.clear();
-                group_error_ = nullptr;
-            }
-            lock.unlock();
-            group_cv_.notify_all();
-            throw std::runtime_error("MpiGroupMailboxChannel: group task batching timed out waiting for all ranks");
-        }
-    }
-    std::exception_ptr error = group_error_;
-    std::vector<uint8_t> reply;
-    if (error == nullptr) {
-        if (group_replies_.size() != static_cast<size_t>(world_size_)) {
-            error = std::make_exception_ptr(
-                std::runtime_error("MpiGroupMailboxChannel: MPI group task reply count mismatch")
-            );
-        } else {
-            reply = std::move(group_replies_[static_cast<size_t>(target_rank)]);
-        }
-    }
-    ++group_departed_;
-    if (group_departed_ == world_size_) {
-        group_active_ = false;
-        group_done_ = false;
-        group_frames_.clear();
-        group_replies_.clear();
-        group_error_ = nullptr;
-        group_cv_.notify_all();
-    }
-    lock.unlock();
-    if (error != nullptr) std::rethrow_exception(error);
-    return reply;
-}
-
-void MpiGroupMailboxChannel::shutdown(const std::vector<uint8_t> &frame) {
-    std::lock_guard<std::mutex> lock(lane_mu_);
-    if (shutdown_sent_ || terminal()) return;
-    shutdown_sent_ = true;
-    (void)run_exchange({frame}, mpi_group_mailbox::Opcode::SHUTDOWN, mpi_group_mailbox::Target::GROUP, -1);
-}
-
-MpiGroupMailboxTransport::MpiGroupMailboxTransport(
-    std::shared_ptr<MpiGroupMailboxChannel> channel, int32_t target_rank
-) :
-    channel_(std::move(channel)),
-    target_rank_(target_rank) {
-    if (!channel_) throw std::invalid_argument("MpiGroupMailboxTransport: null channel");
-    if (target_rank_ < 0) throw std::invalid_argument("MpiGroupMailboxTransport: target rank must be non-negative");
-}
-
-MpiGroupMailboxTransport::~MpiGroupMailboxTransport() {
-    {
-        std::lock_guard<std::mutex> lock(progress_mu_);
-        progress_stop_ = true;
-    }
-    progress_cv_.notify_all();
-    if (progress_thread_.joinable()) progress_thread_.join();
-}
-
-void MpiGroupMailboxTransport::submit_frame(const std::vector<uint8_t> &frame) {
-    if (pending_) throw std::runtime_error("MpiGroupMailboxTransport: a request is already pending");
-    pending_frame_ = frame;
-    pending_ = true;
-}
-
-std::vector<uint8_t>
-MpiGroupMailboxTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double) {
-    if (!pending_) throw std::runtime_error("MpiGroupMailboxTransport: no request is pending");
-    auto frame = std::move(pending_frame_);
-    pending_frame_.clear();
-    pending_ = false;
-    auto reply = channel_->exchange(frame, target_rank_);
-    auto decoded = remote_l3::decode_frame(reply);
-    if (decoded.header.frame_type != frame_type || decoded.header.sequence != sequence) {
-        throw std::runtime_error("MpiGroupMailboxTransport: reply frame type or sequence mismatch");
-    }
-    return reply;
-}
-
-void MpiGroupMailboxTransport::start_progress(ProgressRequest request) {
-    std::lock_guard<std::mutex> lock(progress_mu_);
-    if (progress_stop_) throw std::runtime_error("MpiGroupMailboxTransport: transport is shut down");
-    if (progress_active_) throw std::logic_error("MpiGroupMailboxTransport: progress command is already active");
-    if (!progress_thread_.joinable()) {
-        progress_thread_ = std::thread([this]() {
-            progress_worker();
-        });
-    }
-    progress_request_ = std::move(request);
-    progress_reply_.clear();
-    progress_error_ = nullptr;
-    progress_done_ = false;
-    progress_active_ = true;
-    progress_cv_.notify_all();
-}
-
-void MpiGroupMailboxTransport::progress_worker() {
-    for (;;) {
-        ProgressRequest request;
-        {
-            std::unique_lock<std::mutex> lock(progress_mu_);
-            progress_cv_.wait(lock, [this]() {
-                return progress_stop_ || (progress_active_ && !progress_done_);
-            });
-            if (progress_stop_) return;
-            request = progress_request_;
-        }
-        std::vector<uint8_t> reply;
-        std::exception_ptr error;
-        try {
-            reply =
-                request.group ?
-                    channel_->exchange_group_task(request.frame, target_rank_, request.task_slot, request.group_size) :
-                    channel_->exchange(request.frame, target_rank_);
-        } catch (...) {
-            error = std::current_exception();
-        }
-        {
-            std::lock_guard<std::mutex> lock(progress_mu_);
-            progress_reply_ = std::move(reply);
-            progress_error_ = error;
-            progress_done_ = true;
-        }
-        progress_cv_.notify_all();
-    }
-}
-
-void MpiGroupMailboxTransport::submit_progress_frame(const std::vector<uint8_t> &frame) {
-    ProgressRequest request;
-    request.frame = frame;
-    start_progress(std::move(request));
-}
-
-void MpiGroupMailboxTransport::submit_group_progress_frame(
-    const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t, int32_t group_size
-) {
-    ProgressRequest request;
-    request.frame = frame;
-    request.group = true;
-    request.task_slot = task_slot;
-    request.group_size = group_size;
-    start_progress(std::move(request));
-}
-
-bool MpiGroupMailboxTransport::poll_progress_reply(
-    remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply
-) {
-    std::exception_ptr error;
-    {
-        std::lock_guard<std::mutex> lock(progress_mu_);
-        if (!progress_active_) throw std::logic_error("MpiGroupMailboxTransport: no progress command is active");
-        if (!progress_done_) return false;
-        progress_active_ = false;
-        progress_done_ = false;
-        error = progress_error_;
-        progress_error_ = nullptr;
-        reply = std::move(progress_reply_);
-        progress_reply_.clear();
-    }
-    if (error != nullptr) std::rethrow_exception(error);
-    const auto decoded = remote_l3::decode_frame(reply);
-    if (decoded.header.frame_type != frame_type || decoded.header.sequence != sequence) {
-        throw std::runtime_error("MpiGroupMailboxTransport: reply frame type or sequence mismatch");
-    }
-    return true;
-}
-
-void MpiGroupMailboxTransport::shutdown() {
-    {
-        std::lock_guard<std::mutex> lock(progress_mu_);
-        progress_stop_ = true;
-    }
-    progress_cv_.notify_all();
-    if (!pending_) return;
-    auto frame = std::move(pending_frame_);
-    pending_frame_.clear();
-    pending_ = false;
-    channel_->shutdown(frame);
-}
-
 RemoteL3Endpoint::RemoteL3Endpoint(
     int32_t worker_id, uint64_t session_id, std::string transport_name, std::unique_ptr<RemoteL3Transport> transport,
     WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers, bool stage_l2_host_none, bool local_host
@@ -1440,14 +238,6 @@ RemoteL3Endpoint::RemoteL3Endpoint(
     }
 }
 
-MpiGroupMailboxEndpoint::MpiGroupMailboxEndpoint(
-    int32_t worker_id, uint64_t session_id, int32_t rank, std::shared_ptr<MpiGroupMailboxChannel> channel
-) :
-    RemoteL3Endpoint(
-        worker_id, session_id, "mpi-group-mailbox",
-        std::make_unique<MpiGroupMailboxTransport>(std::move(channel), rank), WorkerEndpointKind::MPI_GROUP_MAILBOX
-    ) {}
-
 remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks, HostStage &stage
 ) {
@@ -1466,6 +256,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     }
     payload.args.inline_payload = sidecar.inline_payload;
     payload.args.domain_contexts = sidecar.domain_contexts;
+    payload.args.callable_refs = a.callable_refs();
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
@@ -1943,14 +734,7 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         header.session_id = session_id_;
         header.worker_id = caps_.worker_id;
         header.sequence = sequence;
-        auto frame = remote_l3::encode_frame(header, payload);
-        if (slot->is_group() && transport_->supports_group_batch()) {
-            transport_->submit_group_progress_frame(
-                frame, static_cast<uint64_t>(dispatch.task_slot), dispatch.group_index, slot->group_size()
-            );
-        } else {
-            transport_->submit_progress_frame(frame);
-        }
+        transport_->submit_progress_frame(remote_l3::encode_frame(header, payload));
         pending_task_.occupied = true;
         pending_task_.dispatch = dispatch;
         pending_task_.sequence = sequence;
@@ -2370,7 +1154,7 @@ bool RemoteL3Endpoint::report_submission_error(const WorkerDispatch &dispatch, c
 }
 
 remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
-    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target, double timeout_s
+    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s
 ) {
     const auto sub_deadline =
         caps_.kind == WorkerEndpointKind::MPI_SUB ?
@@ -2392,7 +1176,7 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_
         );
     }
-    const bool lease = !group_target && control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
+    const bool lease = control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
     const bool send_command = !pending_lease_reply_;
     if (!send_command && (!lease || pending_lease_reply_->command_name != control_name ||
                           pending_lease_reply_->command_bytes != command_bytes)) {
@@ -2415,7 +1199,6 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             header.session_id = session_id_;
             header.worker_id = caps_.worker_id;
             header.sequence = sequence;
-            if (group_target) header.flags |= remote_l3::FRAME_FLAG_GROUP_TARGET;
             request = remote_l3::encode_frame(header, remote_l3::encode_control(control));
         } else {
             sequence = pending_lease_reply_->sequence;
@@ -2510,7 +1293,7 @@ DfxFlushReport RemoteL3Endpoint::control_dfx_flush(double timeout_s) {
     const double budget_ms = std::clamp(reply_ms - reply_margin_ms, 1.0, double(std::numeric_limits<int>::max()));
     std::vector<uint8_t> payload;
     put_u64(payload, static_cast<uint64_t>(budget_ms));
-    run_control(remote_l3::ControlName::FLUSH_DIAGNOSTICS, payload, false, reply_timeout);
+    run_control(remote_l3::ControlName::FLUSH_DIAGNOSTICS, payload, reply_timeout);
     return {};
 }
 
@@ -2560,7 +1343,7 @@ void RemoteL3Endpoint::control_generic(
         }
         close(fd);
     }
-    run_control(remote_l3::ControlName::MPI_SUB_CONTROL, command, false, timeout_s);
+    run_control(remote_l3::ControlName::MPI_SUB_CONTROL, command, timeout_s);
 }
 
 void RemoteL3Endpoint::control_prepare(const uint8_t *digest) {
@@ -2731,7 +1514,7 @@ void RemoteL3Endpoint::control_remote_release_import(const RemoteBufferHandle &h
 }
 
 std::vector<uint8_t> RemoteL3Endpoint::control_remote_domain(
-    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target
+    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
 ) {
     if (control_name == remote_l3::ControlName::RELEASE_HOST_FD) {
         const std::string key(command_bytes.begin(), command_bytes.end());
@@ -2739,12 +1522,12 @@ std::vector<uint8_t> RemoteL3Endpoint::control_remote_domain(
             std::lock_guard<std::mutex> lock(command_mu_);
             if (!host_imports_.count(key)) return {};
         }
-        run_control(control_name, command_bytes, false);
+        run_control(control_name, command_bytes);
         std::lock_guard<std::mutex> lock(command_mu_);
         host_imports_.erase(key);
         return {};
     }
-    return run_control(control_name, command_bytes, group_target).result_bytes;
+    return run_control(control_name, command_bytes).result_bytes;
 }
 
 void RemoteL3Endpoint::shutdown_child() {

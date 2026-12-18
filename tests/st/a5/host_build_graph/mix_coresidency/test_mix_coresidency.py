@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -179,7 +180,11 @@ def _assert_mix_was_coresident(host_out, context):
 @pytest.mark.runtime(RUNTIME)
 def test_mix_subtasks_run_together(st_platform, st_device_ids):
     """The baseline: nothing else competing, the 1C2V must still co-reside."""
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -206,7 +211,11 @@ def test_mix_subtasks_run_together_with_the_aivs_busy(st_platform, st_device_ids
     arriving a second later, because the AIC is holding its core while it
     waits.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

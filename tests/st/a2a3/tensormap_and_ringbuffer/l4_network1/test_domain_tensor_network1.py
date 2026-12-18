@@ -6,79 +6,43 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""The same domain Tensor and context flow on Fabric-local, TCP and MPI."""
+"""Run the domain Tensor and context flow on local Fabric and across two MPI hosts."""
 
 import pytest
-from simpler.worker import MpiL3GroupSpec, RemoteWorkerSpec, Worker
+from simpler import Worker, WorkerSpec
 
-from examples.workers.l3.multi_chip_dispatch.main import build_chip_callable
-from examples.workers.l4.global_tload_mixed_l3.main import _build_tload_callable
-from examples.workers.l4.global_tload_mpirun_l3.test_global_tload_mpirun_l3 import _require_mpirun_network1_env
 from simpler_setup import SceneTestLevel, scene_level
-from tests.st.worker.comm_domain.test_domain_tensor_remote import exercise_domain_tensors
-
-pytestmark = [
-    pytest.mark.platforms(["a2a3"]),
-    pytest.mark.runtime("tensormap_and_ringbuffer"),
-    pytest.mark.device_count(2),
-    pytest.mark.network1_remote_device_count(2),
-]
+from tests.st.worker.comm_domain.test_domain_tensor_remote import domain_node, exercise_domain_tensors
 
 
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.parametrize("topology", ["local", "tcp", "mpi"])
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.network1_remote_device_count(2)
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
 def test_domain_tensor_network1(
-    topology, st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs
+    transport,
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    network1_mpi,
+    require_mpi,
 ):
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=st_network1_peer.session_timeout_s)
-    local = None
-    if topology == "mpi":
-        mpirun, local_ip, python = _require_mpirun_network1_env()
-        remote_host, _port = st_network1_peer.endpoint.rsplit(":", 1)
-        nodes = worker.add_mpirun_worker_group(
-            MpiL3GroupSpec(
-                hosts=(local_ip, remote_host),
-                platform=st_platform,
-                device_ids_by_rank=(tuple(st_device_ids), tuple(st_network1_remote_device_ids)),
-                comm_profile="a3-fabric-v1",
-                global_device_ranks_by_rank=((0, 1), (2, 3)),
-                mpirun_path=mpirun,
-                mpirun_args=("-wdir", "/tmp"),
-                python_executable=python,
-            )
-        )
-    else:
-        child = Worker(
-            level=3,
-            platform=st_platform,
-            runtime="tensormap_and_ringbuffer",
-            device_ids=st_device_ids,
-            num_sub_workers=0,
-            comm_profile="a3-fabric-v1",
-            global_device_ranks=(0, 1),
-        )
-        chips = tuple(
-            child.register(obj)
-            for obj in (
-                build_chip_callable(st_platform),
-                _build_tload_callable(st_platform, "tensormap_and_ringbuffer"),
-            )
-        )
-        node = worker.add_worker(child)
-        local, nodes = (node, chips), [node]
-        if topology == "tcp":
-            nodes.append(
-                worker.add_remote_worker(
-                    RemoteWorkerSpec(
-                        endpoint=st_network1_peer.endpoint,
-                        platform=st_platform,
-                        device_ids=tuple(st_network1_remote_device_ids),
-                        comm_profile="a3-fabric-v1",
-                        global_device_ranks=(2, 3),
-                        session_listen_host=st_network1_peer.session_listen_host,
-                        allow_wildcard_session_bind=True,
-                    )
-                )
-            )
-    members = [(node, chip) for node in nodes for chip in range(2)]
-    exercise_domain_tensors(worker, members, st_platform, local=local)
+    host, python = network1_mpi
+    nodes = [domain_node(25, st_device_ids)]
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+        nodes.append(domain_node(7, st_network1_remote_device_ids, st_network1_peer.host))
+    worker = Worker(
+        WorkerSpec(4, host=host, children=nodes),
+        platform=st_platform,
+        transport=transport,
+        comm_profile="a3-fabric-v1",
+        mpi_python_executable=python if transport == "mpi" else None,
+        startup_timeout_s=st_network1_peer.session_timeout_s,
+        session_timeout_s=st_network1_peer.session_timeout_s,
+    )
+    exercise_domain_tensors(worker, st_platform)

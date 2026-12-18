@@ -28,6 +28,8 @@ import math
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -121,7 +123,7 @@ def check_outputs(outputs: list[torch.Tensor]) -> bool:
     return ok
 
 
-def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str = "mailbox", **placement) -> int:
+def run(device_ids: list[int], platform: str = "a2a3", *, transport: str = "mailbox", **placement) -> int:
     """Core logic — callable from both CLI and pytest."""
     nranks = len(device_ids)
     if not (2 <= nranks <= K_MAX_SUPPORTED_RANKS):
@@ -144,13 +146,11 @@ def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str = "m
     chip_callable = build_chip_callable(platform)
 
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport=transport,
         **placement,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     chip_handle = worker.register(chip_callable)
 

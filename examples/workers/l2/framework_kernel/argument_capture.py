@@ -25,6 +25,8 @@ import threading
 import weakref
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 from simpler_setup.tools.dfx_output import single_execution_directory
 
 HERE = Path(__file__).resolve().parent
@@ -240,7 +242,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(_compile(runtime, platform=platform))
     frames, queued, runs = [], [], []
     retired = False

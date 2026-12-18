@@ -37,6 +37,7 @@ import pytest
 import simpler.orchestrator as orch_mod
 import simpler.worker as worker_mod
 from _task_interface import MAX_REGISTERED_CALLABLE_IDS  # pyright: ignore[reportMissingImports]
+from simpler import WorkerSpec
 from simpler.callable_identity import (
     CallableHandle,
     build_chip_callable_descriptor,
@@ -628,11 +629,17 @@ def test_the_unobserved_completed_backlog_reads_zero_without_an_l2_chip_worker()
     diagnostic reads a caller may make at any point in a worker's life, including
     while deciding whether that life has started.
     """
-    hierarchical = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a5", runtime="host_build_graph")
+    hierarchical = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a5", runtime="host_build_graph"
+    )
     assert hierarchical.unobserved_completed_run_count == 0
     assert hierarchical.unobserved_completed_run_high_water == 0
 
-    unbound = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0)
+    unbound = Worker(
+        WorkerSpec(2, device_id=0),
+        platform="a5",
+        runtime="host_build_graph",
+    )
     assert unbound._chip_worker is None
     assert unbound.unobserved_completed_run_count == 0
     assert unbound.unobserved_completed_run_high_water == 0
@@ -650,7 +657,11 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
         unobserved_completed_run_count = 2
         unobserved_completed_run_high_water = 7
 
-    worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform="a5",
+        runtime="host_build_graph",
+    )
     worker._chip_worker = StubChipWorker()
     assert worker.unobserved_completed_run_count == 2
     assert worker.unobserved_completed_run_high_water == 7
@@ -686,13 +697,13 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             return object()
 
     worker = Worker(
-        level=3,
-        device_ids=[0, 1],
-        num_sub_workers=0,
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=i) for i in (0, 1)],
+        ),
         platform="a2a3" if onboard else "a2a3sim",
         runtime="host_build_graph",
-        device_ips=None,
-        l2_transport="mailbox",
+        transport="mailbox",
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
     grants = (4, 3) if onboard else (2, 1)
@@ -787,9 +798,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
             return object()
 
     worker = Worker(
-        level=3,
-        device_ids=[],
-        num_sub_workers=1,
+        WorkerSpec(3, children=[WorkerSpec(kind="sub")]),
         platform="a2a3",
         runtime="host_build_graph",
     )
@@ -830,8 +839,8 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
 
 def test_a_worker_above_l3_can_never_carry_device_ids():
     """The premise behind seeding unconditionally in `_start_hierarchical`."""
-    with pytest.raises(RuntimeError, match="device_ids are only supported on L3 Workers"):
-        Worker(level=4, device_ids=[0], num_sub_workers=0, platform="a2a3", runtime="host_build_graph").init()
+    with pytest.raises(ValueError, match="device_id belongs"):
+        WorkerSpec(4, device_id=0)
 
 
 class _FakeChipRun:
@@ -2953,28 +2962,28 @@ def _unique_chip_callable(index: int):
 
 class TestLifecycle:
     def test_init_close_no_workers(self):
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
         hw.close()
 
     def test_init_close_with_sub_workers(self):
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")]))
         hw.init()
         hw.close()
 
     def test_context_manager(self):
-        with Worker(level=3, num_sub_workers=1) as hw:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as hw:
             hw.register(lambda args: None)
         # close() called by __exit__, no exception
 
     def test_l2_rejects_python_callable(self):
-        hw = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        hw = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         with pytest.raises(TypeError, match="level 2 only supports ChipCallable"):
             hw.register(lambda args: None)
 
     def test_close_releases_registered_callables(self):
         # close() must drop every Worker-held reference to registered callables.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         handle = hw.register(lambda args: None)
         assert _slot_for(hw, handle) in hw._callable_registry
@@ -2988,7 +2997,7 @@ class TestLifecycle:
         # init() is eager, so there is no init-before-start window. A Python
         # callable registered before init() is frozen into the startup snapshot
         # and COW-inherited by the sub child during init — no run() needed.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3000,7 +3009,7 @@ class TestLifecycle:
         # A registration issued before init() takes the pre-start snapshot path
         # and must not attempt a control broadcast — there is no started
         # hierarchy to broadcast to yet.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
         def _trap(*_a, **_k):
             raise AssertionError("pre-init Python register must not broadcast")
@@ -3014,17 +3023,17 @@ class TestLifecycle:
             hw.close()
 
     def test_prepare_python_fn_after_start_no_python_children_raises(self):
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
         try:
             hw.run(lambda orch, args, cfg: None)
-            with pytest.raises(ValueError, match=r"\(needs a SUB or next-level child\)"):
+            with pytest.raises(ValueError, match=r"\(needs a direct SubWorker\)"):
                 hw.register(lambda args: None)
         finally:
             hw.close()
 
     def test_prepare_waits_for_first_startup_then_uses_post_start_path(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
             with hw._hierarchical_start_cv:
@@ -3075,7 +3084,7 @@ class TestLifecycle:
             hw.close()
 
     def test_unregister_waits_for_first_startup_then_uses_post_start_path(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3138,7 +3147,7 @@ class TestLifecycle:
         # A register that races an in-progress startup epoch (INITIALIZING) must
         # block on the lifecycle condition rather than mutate the registry, then
         # resolve via the post-start broadcast path once the epoch commits READY.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
             with hw._hierarchical_start_cv:
@@ -3209,7 +3218,11 @@ class TestLifecycle:
         install_fake_chip(monkeypatch)
         binaries = RuntimeBinaries(host_path=tmp_path / "host.so", aicpu_path=None, aicore_path=tmp_path / "core.so")
         monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda _builder, _runtime: binaries)
-        worker = Worker(level=2, platform="a5sim", runtime="host_build_graph", device_id=0)
+        worker = Worker(
+            WorkerSpec(2, device_id=0),
+            platform="a5sim",
+            runtime="host_build_graph",
+        )
         native_entered = threading.Event()
         release_native = threading.Event()
         second_progress = threading.Event()
@@ -3271,7 +3284,7 @@ class TestLifecycle:
         # This worker is chipless, so the post-init ChipCallable fails the
         # eligibility re-check before reaching the cid budget — eligibility
         # fires first by design (more actionable than "out of slots").
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         try:
             for i in range(MAX_REGISTERED_CALLABLE_IDS):
                 hw.register(_unique_py_callable(i))
@@ -3284,11 +3297,11 @@ class TestLifecycle:
     def test_unregister_rejects_raw_slot_id(self):
         # Public unregister is handle-based. Raw slot ids are internal and
         # should not be accepted as a compatibility alias.
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
         try:
             with pytest.raises(TypeError, match="CallableHandle returned by Worker.register"):
-                hw.unregister(999)
+                hw.unregister(999)  # pyright: ignore[reportArgumentType]
         finally:
             hw.close()
 
@@ -3310,7 +3323,7 @@ class TestLifecycle:
             assert _slot_for(hw, handle_b) == slot_a, "smallest-unused-cid policy should reuse the freed slot"
 
     def test_prepare_chip_callable_broadcast_runs_without_registry_lock(self):
-        hw = Worker(level=3, num_sub_workers=0, device_ids=[0])
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]))
         hw._lifecycle = worker_mod._Lifecycle.READY
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
         observed = {}
@@ -3332,7 +3345,7 @@ class TestLifecycle:
     def test_register_child_chip_broadcast_runs_without_registry_lock(self):
         from simpler.worker import _build_callable_registration  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=0, device_ids=[0])
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]))
         hw._lifecycle = worker_mod._Lifecycle.READY
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
         digest = _build_callable_registration(hw, callable_obj).digest
@@ -3359,9 +3372,9 @@ class TestLifecycle:
         assert hw._callable_registry[slot] is callable_obj
 
     def test_register_child_chip_rejects_tombstone_active_identity(self):
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         callable_obj = _unique_chip_callable(3)
-        digest = _chip_digest(callable_obj)
+        digest = _chip_digest(callable_obj, platform="a2a3", runtime="tensormap_and_ringbuffer")
         hw._register_child_chip(callable_obj, digest=digest)
         state = hw._identity_registry[digest]
         hw._pending_unregister_cids.add(state.slot_id)
@@ -3375,7 +3388,7 @@ class TestLifecycle:
     def test_startup_identity_snapshot_filters_by_target_namespace(self):
         from simpler.worker import _make_local_identity_tables  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         py_target = _unique_py_callable(1)
         chip_target = _unique_chip_callable(2)
         py_handle = hw.register(py_target)
@@ -3424,7 +3437,7 @@ class TestLifecycle:
                 return []
 
         fake = FakeControlWorker()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw._worker = fake
         digest = bytes([3]) * 32
 
@@ -3458,8 +3471,13 @@ class TestLifecycle:
 
     @pytest.mark.parametrize("raise_on_cleanup", [False, True])
     def test_subworker_register_and_rollback_errors_report_declared_ids(self, raise_on_cleanup):
-        # With one compute child, slots 1 and 2 belong to SubWorkers 15 and 1.
-        hw = Worker(level=3, device_ids=[0], subworker_ids=[15, 1], l2_transport="mailbox")
+        # With one compute child, slots 1 and 2 belong to SubWorkers 1 and 15.
+        hw = Worker(
+            WorkerSpec(
+                3, children=[WorkerSpec(2, device_id=0), *(WorkerSpec(kind="sub", worker_id=key) for key in [15, 1])]
+            ),
+            transport="mailbox",
+        )
         hw._lifecycle = worker_mod._Lifecycle.READY
         rolled_back = []
 
@@ -3478,14 +3496,14 @@ class TestLifecycle:
         with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
             hw.register(lambda args: None, workers=[15, 1])
         assert rolled_back == [2]
-        assert "SUB[15]: register failed" in str(exc.value)
-        assert "SUB[1]: rollback failed" in str(exc.value)
+        assert "SUB[1]: register failed" in str(exc.value)
+        assert "SUB[15]: rollback failed" in str(exc.value)
 
-    @pytest.mark.parametrize("pool, expected_id", [({"num_sub_workers": 1}, 0), ({"subworker_ids": [7]}, 7)])
-    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys, pool, expected_id):
+    @pytest.mark.parametrize("expected_id", [0, 7])
+    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys, expected_id):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, **pool)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub", worker_id=expected_id)]))
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
         calls = []
@@ -3518,7 +3536,7 @@ class TestLifecycle:
     def test_pending_unregister_cid_is_not_reused_until_broadcast_returns(self):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
 
@@ -3566,7 +3584,7 @@ class TestLifecycle:
         def target(args):
             return None
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(target)
         hw._lifecycle = worker_mod._Lifecycle.READY
 
@@ -3613,7 +3631,7 @@ class TestLifecycle:
         def target(args):
             return None
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         first = hw.register(target)
         second = hw.register(target)
         hw._lifecycle = worker_mod._Lifecycle.READY
@@ -3655,7 +3673,7 @@ class TestLifecycle:
         assert slot not in hw._pending_unregister_cids
 
     def test_child_digest_unregister_tombstone_error_does_not_decrement_refcount(self):
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         handle = hw.register(lambda args: None)
         slot = _slot_for(hw, handle)
         state = hw._identity_registry[handle.digest]
@@ -3672,7 +3690,7 @@ class TestLifecycle:
     def test_register_python_sub_callable_after_start_succeeds(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
 
@@ -3707,7 +3725,7 @@ class TestLifecycle:
 
         control_shm = SharedMemory(create=True, size=8)
         counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         run_errors: list[BaseException] = []
         register_errors: list[BaseException] = []
         dynamic_handles: list[CallableHandle] = []
@@ -3798,7 +3816,7 @@ class TestLifecycle:
     def test_post_start_unregister_pre_start_python_callable_removes_child_entry(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -3833,7 +3851,7 @@ class TestLifecycle:
     def test_post_start_unregister_post_start_python_callable_removes_child_entry(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
             hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
@@ -3868,7 +3886,7 @@ class TestLifecycle:
             counter_shm.unlink()
 
     def test_post_start_dynamic_python_callable_execute_failure_propagates(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3886,7 +3904,7 @@ class TestLifecycle:
     def test_broadcast_control_all_accepts_memoryview_payload(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
 
@@ -3924,7 +3942,7 @@ class TestLifecycle:
             counter_shm.unlink()
 
     def test_broadcast_control_all_reports_malformed_payload(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3939,7 +3957,7 @@ class TestLifecycle:
             hw.close()
 
     def test_broadcast_control_all_empty_payload_raises_before_fanout(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -4017,7 +4035,7 @@ class TestLifecycle:
                 next_shm.unlink()
 
     def test_broadcast_control_all_result_shape_for_register_and_unregister(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -4049,7 +4067,7 @@ class TestLifecycle:
 
     def test_nonserializable_dynamic_python_callable_does_not_consume_cid(self):
         lock = threading.Lock()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -4073,7 +4091,7 @@ class TestLifecycle:
                 calls.append(("binary_register", blob_size, digest))
                 return [_FakeControlResult("NEXT_LEVEL", 0, True)]
 
-        hw = Worker(level=3, num_sub_workers=1, device_ids=[0])
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub", worker_id=1)]))
         hw._lifecycle = worker_mod._Lifecycle.READY
         hw._worker = FakeWorker()
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
@@ -4108,7 +4126,7 @@ class TestLifecycle:
                 calls.append(("cleanup_one", worker_type, worker_id, sub_cmd, digest))
                 return _FakeControlResult("NEXT_LEVEL", worker_id, True)
 
-        hw = Worker(level=3, num_sub_workers=1, device_ids=[0])
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub", worker_id=1)]))
         hw._lifecycle = worker_mod._Lifecycle.READY
         hw._worker = FakeWorker()
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
@@ -4139,7 +4157,7 @@ class TestLifecycle:
                 calls.append(("cleanup", digest))
                 return ["cleanup failed"]
 
-        hw = Worker(level=3, num_sub_workers=1, device_ids=[0])
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub", worker_id=1)]))
         hw._lifecycle = worker_mod._Lifecycle.READY
         hw._worker = FakeWorker()
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
@@ -4158,7 +4176,7 @@ class TestLifecycle:
         # len(registry). The bug it guards against: fill slots 0/1/2,
         # unregister slot 1, next register would silently overwrite the
         # existing cid=2 under a `len(registry)` policy.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
             cb0 = _unique_py_callable(0)
@@ -4187,7 +4205,7 @@ class TestLifecycle:
         # The AICPU side reserves a fixed-size orch_so_table_[MAX_REGISTERED_CALLABLE_IDS];
         # Worker.register must surface the bound at register-time, not later when
         # DeviceRunner::register_callable rejects the private slot.
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         try:
             for i in range(MAX_REGISTERED_CALLABLE_IDS):
                 hw.register(_unique_py_callable(i))
@@ -4209,7 +4227,7 @@ class TestSingleSubTask:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -4228,7 +4246,7 @@ class TestSingleSubTask:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -4294,7 +4312,7 @@ class TestRunHandle:
                 assert run_id == 1
                 events.append("release")
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, NativeWorker())
         worker._orch = cast(Any, NativeOrchestrator())
         return worker, events
@@ -4564,7 +4582,7 @@ class TestRunHandle:
                     self.lifecycle_cv.armed = True
                 raise cancellation_error
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         lifecycle_cv = ArmableCV(worker._hierarchical_start_cv)
         worker._hierarchical_start_cv = cast(Any, lifecycle_cv)
         worker._worker = cast(Any, NativeWorker())
@@ -4597,7 +4615,7 @@ class TestRunHandle:
         _set_flag(state_buf, 0, 0)
         _set_flag(state_buf, 4, 0)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -4642,7 +4660,7 @@ class TestRunHandle:
         third_callback = threading.Event()
         third_result: dict[str, RunHandle] = {}
         submitter: Optional[threading.Thread] = None
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")]))
         try:
 
             def first_task(_args):
@@ -4712,7 +4730,7 @@ class TestRunHandle:
             state_shm.unlink()
 
     def test_graph_error_is_synchronous(self):
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
         try:
 
@@ -4728,7 +4746,7 @@ class TestRunHandle:
     def test_failed_run_does_not_poison_next_submit(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def fail(_args):
                 raise RuntimeError("first run failed")
@@ -4754,7 +4772,7 @@ class TestRunHandle:
         assert state_buf is not None
         _set_flag(state_buf, 0, 0)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -4833,7 +4851,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         native_worker = NativeWorker()
         native_orch = NativeOrchestrator()
         worker._worker = cast(Any, native_worker)
@@ -4889,7 +4907,7 @@ class TestRunHandle:
         callback_release = threading.Event()
         close_draining = threading.Event()
         result: dict[str, object] = {}
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
 
         def orch(_o, _args, _cfg):
@@ -4941,7 +4959,7 @@ class TestRunHandle:
         token = Keepalive()
         token_ref = weakref.ref(token)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -4980,7 +4998,7 @@ class TestRunHandle:
             return FakeHandle()
 
         monkeypatch.setattr(Worker, "submit", fake_submit)
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
 
         def callback(*_args):
             return None
@@ -4989,7 +5007,7 @@ class TestRunHandle:
         assert events == [("submit", callback, "args", "config"), ("wait",)]
 
     def test_serialization_drain_does_not_swallow_async_interrupt(self, monkeypatch):
-        handle = RunHandle._completed(Worker(level=3, num_sub_workers=0))
+        handle = RunHandle._completed(Worker(WorkerSpec(3)))
 
         def interrupted_wait(_self, _timeout=None):
             raise KeyboardInterrupt
@@ -5151,7 +5169,7 @@ class TestRunHandle:
                 self.observations += 1
                 return True
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         chip_run = CompletedChipRun()
         worker._chip_runs[1] = chip_run
         worker._chip_run_touched_identities[1] = set()
@@ -5282,7 +5300,7 @@ class TestRunHandle:
             def notify_all(self):
                 self._cv.notify_all()
 
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         handle = RunHandle(hw, 1, ())
         hw._accepted_run_handles.add(handle)
         hw._orch = cast(object, type("FakeOrch", (), {"_release_run": lambda self, run_id: None})())
@@ -5310,7 +5328,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
         resources = worker_mod._RunResources()
         resources.remote_slot_refs.append(cast(Any, SlotRef()))
@@ -5375,7 +5393,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
         handle = InterruptingHandle(worker, 1, ())
         worker._accepted_run_handles.add(handle)
@@ -5433,7 +5451,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
         handle = InterruptingHandle(worker, 1, ())
         worker._accepted_run_handles.add(handle)
@@ -5483,7 +5501,7 @@ class TestRunHandle:
             def _wait_run(self, run_id):
                 assert run_id == 1
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, NativeWorker())
         worker._orch = cast(Any, NativeOrchestrator())
         keepalive = object()
@@ -5539,7 +5557,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
         handle = RunHandle(worker, 1, ())
         handle._accept_wait_in_progress = True
@@ -5595,7 +5613,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
         resources = worker_mod._RunResources()
         resources.remote_slot_refs.append(cast(Any, SlotRef()))
@@ -5733,7 +5751,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 released_runs.append(run_id)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         worker._orch = cast(Any, NativeOrchestrator())
         resources = worker_mod._RunResources()
@@ -5813,7 +5831,7 @@ class TestRunHandle:
                     raise interrupt
                 self.value = value
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         retained = InterruptingRetainedHandle()
         retained_handles.append(retained)
@@ -5837,7 +5855,7 @@ class TestRunHandle:
         residual_probe_interrupt = KeyboardInterrupt("residual probe")
         teardown_calls: list[str] = []
         probe_calls: list[str] = []
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         keepalive = object()
         retained = RunHandle(worker, 1, (keepalive,))
@@ -5912,7 +5930,7 @@ class TestRunHandle:
                     raise terminal_interrupt
                 return super().__setattr__(name, value)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         handle = InterruptingHandle(worker, 1, (object(),))
         handle.interrupt_terminal = True
         worker._accepted_run_handles.add(handle)
@@ -5983,7 +6001,7 @@ class TestRunHandle:
                 _release_fn=lambda _handle: None,
             )
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         native_worker = NativeWorker()
         native_orch = NativeOrchestrator()
         worker._worker = cast(Any, native_worker)
@@ -6081,7 +6099,7 @@ class TestRunHandle:
             def _release_run(self, run_id):
                 raise AssertionError(f"ambiguous run {run_id} must stay owned until tree teardown")
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         native_worker = NativeWorker()
         worker._worker = cast(Any, native_worker)
         worker._orch = cast(Any, NativeOrchestrator())
@@ -6108,7 +6126,7 @@ class TestRunHandle:
         again, and _release_domain_handle has already dropped the handle from
         _live_domains, so close()'s live sweep cannot reach it either.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         worker._orch = cast(Any, type("FakeOrch", (), {"_release_run": lambda self, run_id: None})())
 
@@ -6160,7 +6178,7 @@ class TestRunHandle:
             def append(self, value):
                 raise interrupt
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         resources = worker_mod._RunResources()
         resources.pending_release_domains = cast(Any, InterruptingList())
@@ -6185,7 +6203,7 @@ class TestRunHandle:
 
     def test_interrupted_post_fence_domain_free_keeps_live_owners(self):
         interrupt = KeyboardInterrupt("post-fence domain free")
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         resources = worker_mod._RunResources(retired=True)
         handle = worker_mod.CommDomainHandle(
@@ -6218,7 +6236,7 @@ class TestRunHandle:
             def clear(self):
                 raise AssertionError("pending owners must stay published until backend success")
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         resources = worker_mod._RunResources()
         handle = worker_mod.CommDomainHandle(
@@ -6245,7 +6263,7 @@ class TestRunHandle:
 
     def test_failed_pending_domain_drain_retains_its_claim(self):
         interrupt = KeyboardInterrupt("pending domain free")
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         resources = worker_mod._RunResources()
         handle = worker_mod.CommDomainHandle(
@@ -6267,7 +6285,7 @@ class TestRunHandle:
 
     def test_domain_free_outcome_precedes_caller_interrupt(self, monkeypatch):
         interrupt = KeyboardInterrupt("after isolated domain free")
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         handle = worker_mod.CommDomainHandle(
             name="domain",
@@ -6298,7 +6316,7 @@ class TestRunHandle:
 
     def test_domain_free_interrupted_before_isolated_admission_is_retryable(self, monkeypatch):
         interrupt = KeyboardInterrupt("before isolated domain free admission")
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         handle = worker_mod.CommDomainHandle(
             name="domain",
@@ -6343,7 +6361,7 @@ class TestRunHandle:
                     raise publication_error
                 super().__setitem__(key, value)
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         worker._domain_free_results = cast(Any, InterruptingResults())
         handle = worker_mod.CommDomainHandle(
@@ -6378,7 +6396,7 @@ class TestRunHandle:
         Forced deterministically by parking the fence in its live-domain sweep,
         which holds no lock, while the releasing thread runs to completion.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         worker._orch = cast(Any, type("FakeOrch", (), {"_release_run": lambda self, run_id: None})())
 
@@ -6479,7 +6497,7 @@ class TestRunHandle:
         already safe: the sweep sets ``_released`` before freeing, which makes
         the later ``release()`` a no-op.)
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         entered, in_backend, let_go = self._gated_domain_worker(worker, target_id=7)
 
@@ -6513,7 +6531,7 @@ class TestRunHandle:
         mailboxes the in-flight release is still using, which is exactly what
         ``close()`` orders its domain sweep before ``_worker.close()`` to avoid.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         entered, in_backend, let_go = self._gated_domain_worker(worker, target_id=7)
         second_waiting = threading.Event()
@@ -6553,7 +6571,7 @@ class TestRunHandle:
         Failed releases remain journal-owned while close drains the tree;
         later callers must still observe the same failure.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         boom = RuntimeError("backend release failed")
         entered, in_backend, let_go = self._gated_domain_worker(worker, target_id=7, outcome=boom)
@@ -6579,7 +6597,7 @@ class TestRunHandle:
         assert not contested.freed and not worker._cleanup_journal.empty and entered == [7]
 
     def test_domain_release_marker_cleanup_error_marks_freed_and_never_replays_free(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._config = {"platform": "a5"}
         calls: dict[int, int] = {0: 0, 1: 0}
         ccu_bindings: dict[int, tuple[int, int]] = {11: (7, 0)}
@@ -6651,7 +6669,7 @@ class TestRunHandle:
         assert worker._free_domain_without_active_uses(handle) is True
         assert calls == {0: 1, 1: 1}
 
-        worker_close = Worker(level=3, num_sub_workers=0)
+        worker_close = Worker(WorkerSpec(3))
         worker_close._config = {"platform": "a5"}
         worker_close._worker = cast(Any, FakeControlWorker())
         worker_close._orch = worker._orch
@@ -6678,7 +6696,7 @@ class TestRunHandle:
 
     @pytest.mark.parametrize("outcome", ["reclaimed", "markers", "unconfirmed"])
     def test_native_mpi_release_lost_reply_uses_published_outcome_without_replaying(self, outcome):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._mpi_direct_worker_ids = [0]
         calls = []
 
@@ -6724,7 +6742,7 @@ class TestRunHandle:
 
     def test_domain_release_mixed_marker_cleanup_and_unconfirmed_or_missing_reply_stays_unfreed(self):
         for case in ("unconfirmed", "missing_reply"):
-            worker = Worker(level=3, num_sub_workers=0)
+            worker = Worker(WorkerSpec(3))
             worker._config = {"platform": "a5"}
             calls: dict[int, int] = {0: 0, 1: 0}
 
@@ -6787,7 +6805,7 @@ class TestRunHandle:
 
     def test_domain_release_child_exit_before_control_done_preserves_error_and_never_replays(self):
         for case in ("exit_before_status", "exit_after_status_before_control_done"):
-            worker = Worker(level=3, num_sub_workers=0)
+            worker = Worker(WorkerSpec(3))
             worker._config = {"platform": "a5"}
             calls: dict[int, int] = {0: 0, 1: 0}
 
@@ -6849,7 +6867,7 @@ class TestRunHandle:
             assert handle.freed is False
 
     def test_allocate_domain_outside_graph_construction_is_rejected(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         assert worker._building_run_resources is None
 
@@ -6871,7 +6889,7 @@ class TestRunHandle:
 class TestOrderedCleanupDegradation:
     @staticmethod
     def _worker():
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         return worker
 
@@ -7065,7 +7083,7 @@ class TestDirectControlOrdering:
 
     @pytest.mark.parametrize("admission_fails", [False, True])
     def test_control_inside_a_run_passes_admission_before_malloc(self, admission_fails):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         _, native = self._orch(worker)
 
         def await_admission(run_id):
@@ -7092,7 +7110,7 @@ class TestDirectControlOrdering:
         Their order is undefined, and two such pairs on different chips can
         each hold the mailbox the other is waiting for.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7103,7 +7121,7 @@ class TestDirectControlOrdering:
         assert native.malloc.call_count == 1
 
     def test_caught_submit_validation_failure_does_not_forbid_later_control(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7115,7 +7133,7 @@ class TestDirectControlOrdering:
         native.malloc.assert_called_once()
 
     def test_native_submit_attempt_forbids_later_control_even_when_it_raises(self, monkeypatch):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
         monkeypatch.setattr(
             orch_mod,
@@ -7134,7 +7152,7 @@ class TestDirectControlOrdering:
         native.malloc.assert_not_called()
 
     def test_each_run_starts_with_no_submissions_of_its_own(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, _native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7148,7 +7166,7 @@ class TestDirectControlOrdering:
         The inner run's context is not the outer one's: it must neither inherit
         the outer submission nor erase it on the way out.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, _native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7166,7 +7184,7 @@ class TestDirectControlOrdering:
         admitted and dispatch a task that races it — which is the whole thing
         the check was for. The serializer submission holds is held here too.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, _native = self._orch(worker)
 
         in_control = threading.Event()
@@ -7206,7 +7224,7 @@ class TestDirectControlOrdering:
         The serializer it takes is not re-entrant, so the inner call has to
         join the outer reservation rather than deadlock on it.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
 
         with worker._control_reservation("outer"), worker._control_reservation("inner"):
@@ -7222,9 +7240,9 @@ class TestDirectControlOrdering:
         B's own reservation, not wait on whatever B happens to call run 1, and
         certainly not skip B's admission because A has a run open.
         """
-        worker_a = Worker(level=3, num_sub_workers=0)
+        worker_a = Worker(WorkerSpec(3))
         worker_a._worker = cast(Any, object())
-        worker_b = Worker(level=3, num_sub_workers=0)
+        worker_b = Worker(WorkerSpec(3))
         worker_b._worker = cast(Any, object())
         orch_b, native_b = self._orch(worker_b)
 
@@ -7238,9 +7256,9 @@ class TestDirectControlOrdering:
         native_b.await_run_admission.assert_not_called()
 
     def test_a_reservation_on_one_worker_does_not_cover_another(self):
-        worker_a = Worker(level=3, num_sub_workers=0)
+        worker_a = Worker(WorkerSpec(3))
         worker_a._worker = cast(Any, object())
-        worker_b = Worker(level=3, num_sub_workers=0)
+        worker_b = Worker(WorkerSpec(3))
         worker_b._worker = cast(Any, object())
         orch_b, _native_b = self._orch(worker_b)
 
@@ -7259,7 +7277,7 @@ class TestDirectControlOrdering:
         the parent's own open callback would deadlock on.
         """
         parent, _, native_parent = TestRemoteControlOrdering._worker()
-        child = Worker(level=3, num_sub_workers=0)
+        child = Worker(WorkerSpec(3))
         _, native_child = self._orch(child)
 
         with orch_mod._callback_run(5, parent):
@@ -7275,7 +7293,7 @@ class TestDirectControlOrdering:
         Holding the FIFO head says nothing about whether this worker still has
         reclaimable device state, so the refusal is re-read on every call.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7291,7 +7309,7 @@ class TestDirectControlOrdering:
         A run whose own graph construction leaked device state must not keep
         putting work behind it.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         worker._ordered_cleanup_error = RuntimeError("region rollback leaked")
 
@@ -7300,7 +7318,7 @@ class TestDirectControlOrdering:
                 orch_mod._admit_task_submission(worker)
 
     def test_owner_less_control_is_refused_after_a_cleanup_failure(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, _native = self._orch(worker)
 
         worker._ordered_cleanup_error = RuntimeError("domain release failed")
@@ -7314,7 +7332,7 @@ class TestDirectControlOrdering:
         Answered from behind a run that is still allocating, the number
         describes neither the state before nor the state after.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
         if direct_mpi:
             worker._chip_shms = []
@@ -7337,7 +7355,7 @@ class TestDirectControlOrdering:
             worker.committed_device_memory(0)
 
     def test_device_memory_info_routes_logical_id_and_takes_mailbox_ordering(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
         worker._chip_shms = cast(Any, [object(), object()])
         expected = SimpleNamespace(free_bytes=1024, total_bytes=2048)
@@ -7350,7 +7368,7 @@ class TestDirectControlOrdering:
         native.await_run_admission.assert_called_once_with(12)
 
     def test_owner_less_control_is_refused_while_a_run_is_in_flight(self):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
 
         self._alloc(worker)  # quiescent: admitted
@@ -7375,7 +7393,7 @@ class TestDirectControlOrdering:
         """
         from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
         host = create_host_shared_buffer(16 * 4, mint_owner_instance_id(), buffer_id=1)
 
@@ -7399,7 +7417,7 @@ class TestDirectControlOrdering:
         Gating both layers would be harmless but would leave two choke points
         for one command; the fence is taken exactly once.
         """
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         orch, native = self._orch(worker)
 
         with orch_mod._callback_run(7, worker):
@@ -7419,7 +7437,7 @@ class TestRemoteControlOrdering:
     def _worker():
         from unittest.mock import MagicMock  # noqa: PLC0415
 
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4))
         native = MagicMock()
         native.remote_malloc.return_value = (0, 1, 1, 2, 4, 0, 0, 0)
         worker._worker = native
@@ -7471,7 +7489,7 @@ class TestRemoteControlOrdering:
         native.remote_free.assert_not_called()
 
     def test_interrupted_import_release_attempts_the_rest_without_losing_debt(self, monkeypatch):
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4))
         interrupt = KeyboardInterrupt("release import")
 
         def imported(buffer_id, import_id):
@@ -7524,7 +7542,7 @@ class TestRemoteControlOrdering:
         assert blocked_owner._live_import_refs == 1
 
     def test_post_rpc_import_retirement_interrupt_never_replays_the_debt(self, monkeypatch):
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4))
         interrupt = KeyboardInterrupt("owner reference retirement")
 
         class Owner:
@@ -7577,7 +7595,7 @@ class TestRemoteControlOrdering:
         assert worker._pending_remote_import_releases == [interrupted]
 
     def test_interrupted_owner_free_attempts_the_rest_without_losing_debt(self, monkeypatch):
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4))
         interrupt = SystemExit("remote free")
 
         def owner(buffer_id):
@@ -7619,7 +7637,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
     @staticmethod
     def _worker():
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._worker = cast(Any, object())
         return worker
 
@@ -9183,7 +9201,6 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         worker = self._worker()
         worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": [0]}
         worker._lifecycle = worker_mod._Lifecycle.READY
-        worker._next_level_worker_ids = [0]
         worker._validate_worker_chip_id = cast(Any, lambda _wid: None)
 
         def _interrupted(*_args):
@@ -9200,7 +9217,6 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         worker = self._worker()
         worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": [0]}
         worker._lifecycle = worker_mod._Lifecycle.READY
-        worker._next_level_worker_ids = [0]
         worker._validate_worker_chip_id = cast(Any, lambda _wid: None)
 
         def _failed(_worker_type, _worker_id, _sub_cmd, payload, _timeout):
@@ -9322,7 +9338,7 @@ class TestSubmitReturnValue:
     def test_submit_returns_none(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -9352,7 +9368,7 @@ class TestScope:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -9373,7 +9389,7 @@ class TestScope:
         try:
             # Use one sub worker so the increments serialize — _increment_counter
             # is a non-atomic RMW and races across parallel SubWorker processes.
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -9398,7 +9414,7 @@ class TestScope:
         assert hasattr(Orchestrator, "scope_begin")
         assert hasattr(Orchestrator, "scope_end")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.register(lambda args: None)
         hw.init()
 
@@ -9421,7 +9437,7 @@ class TestScope:
         """Three levels of nested scopes drain cleanly (no leaked refs)."""
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -9451,7 +9467,7 @@ class TestScope:
 
 class TestOrchAlloc:
     def test_only_zero_byte_alloc_returns_empty_buffer(self):
-        worker = Worker(level=3, num_sub_workers=1)
+        worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         try:
             worker.init()
 
@@ -9471,7 +9487,7 @@ class TestOrchAlloc:
         """alloc returns a Tensor whose data ptr is non-zero and writeable."""
         captured = []
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(lambda args: None)  # sub callable doesn't actually read
         hw.init()
 
@@ -9500,7 +9516,7 @@ class TestOrchAlloc:
         marker_shm, marker_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=2)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")]))
             producer_handle = hw.register(lambda args: _increment_counter(marker_buf))
             consumer_handle = hw.register(lambda args: _increment_counter(marker_buf))
             hw.init()
@@ -9537,7 +9553,7 @@ class TestOrchAlloc:
 
     def test_alloc_unused_freed_at_scope_end(self):
         """alloc that's never tagged still consumes cleanly via scope ref."""
-        hw = Worker(level=3, num_sub_workers=0)
+        hw = Worker(WorkerSpec(3))
         hw.init()
 
         def orch(o, args, cfg):
@@ -9555,7 +9571,7 @@ class TestOrchAlloc:
         marker_shm, marker_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             handle = hw.register(lambda args: _increment_counter(marker_buf))
             hw.init()
 
@@ -9587,7 +9603,7 @@ class TestSubCallableArgs:
 
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def check_args(args):
                 # Verify args decoded correctly: 1 tensor, shape (4,), and no scalars.
@@ -9620,7 +9636,7 @@ class TestSubCallableArgs:
         """Sub callable receives TaskArgs with a scalar value."""
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def check_scalar(args):
                 if args.scalar_count() == 1 and args.scalar(0) == 42:
@@ -9646,7 +9662,7 @@ class TestSubCallableArgs:
         """Sub callable receives empty TaskArgs when no args submitted."""
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
             def check_empty(args):
                 if args.tensor_count() == 0 and args.scalar_count() == 0:
@@ -10499,7 +10515,11 @@ def test_peer_cancel_before_activation_discards_unstarted_ccu(monkeypatch, peer_
 
 
 def test_public_run_identity_capacity_is_a_read_only_directory_limit():
-    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3", runtime="host_build_graph")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a2a3",
+        runtime="host_build_graph",
+    )
     # Querying directory capacity before init must not initialize devices or
     # claim that this many execution slots have been granted.
     assert worker.run_identity_capacity > 2
@@ -10508,5 +10528,9 @@ def test_public_run_identity_capacity_is_a_read_only_directory_limit():
 
 
 def test_public_run_identity_capacity_matches_bootstrap_grant_on_sim():
-    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a2a3sim",
+        runtime="host_build_graph",
+    )
     assert worker.run_identity_capacity == 2

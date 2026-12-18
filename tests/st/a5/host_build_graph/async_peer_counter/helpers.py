@@ -15,6 +15,7 @@ from functools import cache
 from pathlib import Path
 
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -146,11 +147,9 @@ class PeerCounterRunner:
         self.output = [empty_payload().share_memory_() for _ in range(2)]
         self.registration = [torch.full((DIAG_WORDS,), GUARD, dtype=torch.int64).share_memory_() for _ in range(2)]
         self.worker = Worker(
-            level=3,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device)) for device in devices[:2]]),
             platform=platform,
             runtime="host_build_graph",
-            device_ids=list(map(int, devices[:2])),
-            num_sub_workers=0,
         )
         try:
             self.callable_handle = self.worker.register(compile_peer_counter(platform))

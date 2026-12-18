@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 
 import main as reference
+from simpler import WorkerSpec
 
 _UNPROVEN = []
 _CALLERS = ("caller_A", "caller_B", "caller_A")
@@ -45,7 +46,7 @@ def run(runtime: str, device: int, bridge_path: Path, *, platform="a2a3"):
     frames, queued, runs, events, edges, submissions, weak_tensors = [], [], [], [], [], [], []
     retired = False
     try:
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         handle = worker.register(reference._compile(runtime, platform=platform))
         worker.init(borrowed_context_generation=1)
         for index, role in enumerate(_CALLERS):

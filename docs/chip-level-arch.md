@@ -184,14 +184,14 @@ level model (see [hierarchical-level-runtime.md](hierarchical-level-runtime.md))
 
 | Concept | L2 (Chip) type | L3+ (Distributed) type | Unified factory |
 | ------- | -------------- | ---------------------- | --------------- |
-| Worker | `ChipWorker` | `Worker` | `Worker(level=N)` |
+| Worker | `ChipWorker` | `Worker` | `Worker(spec)` |
 | Callable | `ChipCallable` | *(planned)* | — |
 | TaskArgs | `ChipStorageTaskArgs` | *(planned)* | — |
 | Config | `CallConfig` | `CallConfig` | — |
 
 `CallConfig` is the exception — same type used at every level, with no
 `Chip*` / unprefixed split (see [task-flow.md](task-flow.md) for details).
-The unified `Worker(level=N)` factory already routes to the correct backend.
+`Worker(spec)` selects the backend from the [declared tree](design/worker-declarations.md).
 When new level-specific types are added (e.g. `ChipCallable`), each concept
 should follow the same pattern: a `Chip*` concrete type for L2, a prefix-less
 concrete type for L3+, and optionally a factory function that routes by level.

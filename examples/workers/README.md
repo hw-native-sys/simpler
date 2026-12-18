@@ -9,8 +9,9 @@ the examples under `examples/a2a3/` and `examples/a5/`.
 
 If you want to **understand exactly what the framework does for you** — how a
 `ChipCallable` is built from source `.cpp` files, how `TaskArgs` map to device
-memory, how `Worker(level=N)` composes chips and sub-workers into a DAG — the
-examples here show the full lifecycle step by step.
+memory and how an orchestration function submits a DAG to chip Workers and
+SubWorkers — the examples here show the full lifecycle step by step.
+For the topology behind each example, see [Declaring a Worker tree](../../docs/design/worker-declarations.md).
 
 ## Audience
 
@@ -27,106 +28,73 @@ is the smallest possible correct program.
 ```text
 workers/
   l2/                       # Single-chip examples (one NPU device)
-    hello_worker/           # Worker(level=2).init().close(), no kernels
+    hello_worker/           # Single-chip initialization and shutdown, no kernels
     worker_malloc/          # malloc/copy_to/copy_from/free round-trip, no run()
     vector_add/             # One AIV kernel, TaskArgs, golden check
   l3/                       # Multi-chip examples (host-level DAG)
-    multi_chip_dispatch/    # Worker(level=3) + orchestration + SubWorker
+    multi_chip_dispatch/    # L3 orchestration with two chips and a SubWorker
     child_memory/           # one rank-local device allocation reused across tasks
     device_copy_offset/     # copy_to/copy_from with offsets across the fork, no kernels
-  l4/                       # Multi-machine examples (one L3 here, one over TCP or mpirun)
-    vector_add_mixed_l3/    # Worker(level=4) + add_remote_worker, golden checked on both sides
-    global_tload_mixed_l3/  # Global CommDomain build + cross-machine peer TLOAD on both ranks
-    compute_then_tload_mixed_l3/  # compute round on both L2s, then peer TLOAD through the same domain
-    global_tload_mpirun_l3/ # one mpirun launches an L3 rank per machine; MPI descriptor exchange
-    vector_add_mpi_direct_l3/ # L4 joins MPI rank 0 and controls both real L3 ranks through direct P2P
+  l4/
+    two_host.py                 # two L3 schedulers with one chip list per host
+    vector_add_mixed_l3/        # two-chip group on each host
+    global_tload_mixed_l3/      # peer TLOAD over one shared domain
+    compute_then_tload_mixed_l3/ # compute and then exchange in the same domain
+    vector_add_mpi_direct_l3/   # remote allocations and per-rank cleanup
+    direct_mpi_tasks/           # compute and Python SubWorker tasks
 ```
 
-Why no `tensormap_and_ringbuffer/` layer? Because every example here hard-codes
-`runtime="tensormap_and_ringbuffer"` in its `Worker(...)` call — that is the
-default user-facing runtime. The other runtime (`host_build_graph`) is
-covered by scene tests under `tests/st/`, not here.
+Use `WorkerSpec` to describe one chip or a complete tree. Pass the root
+to `Worker`, whose default runtime is `tensormap_and_ringbuffer`. The
+`host_build_graph` scene tests live under `tests/st/`.
 
 ## Examples that span two machines
 
 The [L3 Direct MPI example](l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts)
 uses one L3 Worker to drive a local L2 and a remote L2 on A2/A3 or A5.
 
-The L4 examples compose two L3 Workers. In the TCP examples, the parent
-forks a local L3 and attaches a second L3 running on the other host.
+The L4 examples share [two_host.py](l4/two_host.py). The application
+constructs one Worker from the full tree. A single `init()` places
+one L3 on each host with one L2 child per listed device.
 
 ```text
-L4 parent on machine B ─┬─ local  L3 on machine B  → its own NPUs
-                        └─ remote L3 on machine A  → machine A's NPUs
+L4 application @ 192.0.2.10
+|-- local  L3 @ 192.0.2.10
+|   `-- L2 @ 192.0.2.10 device=0
+`-- remote L3 @ 192.0.2.20
+    `-- L2 @ 192.0.2.20 device=0
 ```
 
-Two processes, then, not one: a **daemon** on the peer and a **parent** here.
-The daemon is `python -m simpler.remote_l3_worker --host H --port P` — generic,
-identical for every example, nothing to write. All an example ships is the
-parent side.
+Install matching MPICH, mpi4py and Simpler builds on both hosts.
+Use reachable IPv4 addresses and make sure MPICH can launch processes
+on the peer via SSH. The application and rank processes need the same
+Python modules. If the checkouts or virtual environments differ, put
+a wrapper at the same absolute path on both hosts and pass that path
+as `--python`. Each wrapper activates its local environment, enters
+the checkout and executes Python with the supplied arguments.
 
-`global_tload_mpirun_l3` is the one exception to the daemon shape: there the
-parent owns a single `mpirun` that launches an L3 rank on each machine
-(`add_mpirun_worker_group`), so no daemon runs on the peer — see that
-example's README for its extra prerequisites (`mpirun` + `mpi4py` on both
-machines).
+For example, on the application host run
 
-`vector_add_mpi_direct_l3` is the direct-MPI alternative: one supervisor
-launches L4 as MPI rank 0 and the two real L3 workers as ranks 1 and 2. It also
-needs `mpirun` and `mpi4py` on both machines, but task/control traffic is P2P
-between L4 and each L3 rather than passing through the PR2 group mailbox.
-
-### What a new L4 example needs
-
-```text
-l4/<your_example>/
-  README.md
-  kernels/aiv/*.cpp
-  kernels/orchestration/*.cpp
-  main.py                   # entry point: argparse + main() delegating to run()
-  test_<your_example>.py    # @scene_level(SceneTestLevel.NETWORK1) wrapper collected by network1 CI
-  run_parent.sh             # maps environment variables onto main.py's flags
+```bash
+python -m examples.workers.l4.global_tload_mixed_l3.main \
+    --local-host 192.0.2.10 --remote-host 192.0.2.20 \
+    --local-devices 0 --remote-devices 0 --python /opt/simpler/rank-python
 ```
 
-Copy [`vector_add_mixed_l3/`](l4/vector_add_mixed_l3/) and work outwards from
-it. Three things are load-bearing:
+| Option | Meaning |
+| ------ | ------- |
+| `--local-host`, `--remote-host` | Application and peer IPv4 addresses. |
+| `--local-devices`, `--remote-devices` | Comma-separated physical device IDs on each host. |
+| `--platform`, `--runtime` | Root execution settings. Defaults are `a2a3` and `tensormap_and_ringbuffer`. |
+| `--python` | Optional absolute interpreter or wrapper path on both hosts. |
+| `--startup-timeout`, `--session-timeout` | Startup and session budgets in seconds. The examples default to 180 and 120. |
 
-- **`main.py` must not be named `test_*.py`.** `pyproject.toml` sets
-  `testpaths = ["tests", "examples"]`, so pytest imports anything matching that
-  name. A file with no test functions collects as zero tests and looks
-  harmless — until someone adds one, and the single-machine scene-test job
-  starts trying to run a two-machine example.
-- **The remote imports your module by path.** `REMOTE_ORCH_TARGET` is a
-  `"package.module:function"` string the *peer* resolves, so renaming or moving
-  the file means updating that string in the same commit — nothing on the local
-  side will fail if you forget.
-- **Exit non-zero when the golden check fails.** CI reads the exit code and
-  nothing else.
-
-### The environment-variable contract
-
-`run_parent.sh` exists to turn environment variables into `main.py`'s flags for
-manual two-machine runs. Pick a prefix and read these five:
-
-| Variable | Meaning |
-| -------- | ------- |
-| `<PREFIX>_REMOTE` | The peer's daemon, as `host:port` |
-| `<PREFIX>_LOCAL_DEVICES` | Device ids the local L3 owns |
-| `<PREFIX>_REMOTE_DEVICES` | Device ids the peer's L3 owns |
-| `<PREFIX>_SESSION_TIMEOUT` | Seconds to wait on the remote session |
-| `<PREFIX>_SESSION_LISTEN_HOST` | Interface the parent's session runner binds |
-
-Anything else — platform, runtime — defaults inside `run_parent.sh`.
-
-### Running it in CI
-
-The `st-network1-onboard-a2a3` job runs L4 examples across a pair of a2a3 machines.
-The job runs one `pytest examples tests/st --level 4` sweep, so adding yours
-means adding a `test_*.py` wrapper carrying
-`@scene_level(SceneTestLevel.NETWORK1)`. Keep `network1_remote_device_count` when the peer
-side needs more than one remote device; it declares remote resource demand,
-not selection. Do not edit `_st-network1.yml`. The wiring and the log artifact are described in
-[`docs/ci.md`](../../docs/ci.md#multi-machine-network1-jobs).
+For CI, mark a test with `@scene_level(SceneTestLevel.NETWORK1)` and
+`@pytest.mark.direct_mpi`. Declare the local and remote device counts,
+call `require_mpi(native=True, default_mpich=True)` and read the host
+addresses and interpreter from `st_network1_peer.host` and `network1_mpi`.
+See the [Network1 test](l4/global_tload_mixed_l3/test_global_tload_mixed_l3.py)
+and [CI guide](../../docs/ci.md).
 
 ## Prerequisites
 
@@ -165,12 +133,7 @@ Flags:
 Simulator (`a2a3sim`) works on any Linux host with gcc; hardware platforms
 require an Ascend NPU box with `ASCEND_HOME_PATH` set.
 
-L2 and L3 examples follow that uniform CLI. **L4 examples do not** — they need
-a peer's address and a device split on each side, so they take `--remote`,
-`--local-devices` and `--remote-devices` instead of `-p`/`-d`. Each L4 example
-now also ships a `test_*.py` wrapper for pytest collection; CI uses that wrapper
-and `run_parent.sh` remains the manual entry point. See each L4 example's README
-for the two-machine sequence.
+For two-host L4 commands, see [Examples that span two machines](#examples-that-span-two-machines).
 
 ## Related documentation
 

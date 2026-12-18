@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -117,7 +118,11 @@ def _find_swimlane_records(output_prefix: Path) -> Path:
 def test_full_width_aiv_cohort_uses_every_aiv_once(
     st_platform, st_device_ids, tmp_path, assert_cohorts_were_coresident
 ):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     buffer = None
     try:
         handle = worker.register(_build_callable(st_platform))

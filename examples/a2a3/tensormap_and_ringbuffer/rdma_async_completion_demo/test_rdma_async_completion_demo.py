@@ -11,7 +11,7 @@
 
 import pytest
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
@@ -142,11 +142,10 @@ def test_mpi_rdma(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
     scene = TestRdmaAsyncCompletionDemo()
     with Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:2]]),
         platform=st_platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=list(st_device_ids[:2]),
-        l2_transport="mpi",
+        transport="mpi",
     ) as worker:
         entries = scene._compile_l3_callables(st_platform)  # noqa: SLF001
         entries["rdma"] = worker.register(entries["rdma"])

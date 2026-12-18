@@ -14,7 +14,7 @@ from collections import Counter
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
@@ -185,7 +185,11 @@ def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_dev
         kv_cores[0][0], kv_cores[0][7] = kv_cores[0][7], kv_cores[0][0]
     device_ids = tuple(st_device_ids)
     built = application.build_spec(st_platform, build_dir=str(tmp_path / "build"))
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         handles = program.register(worker, built)
         worker.init()

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -37,7 +38,11 @@ def build(platform):
 
 
 def start(platform):
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(
+        WorkerSpec(2, device_id=0),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     return worker
 

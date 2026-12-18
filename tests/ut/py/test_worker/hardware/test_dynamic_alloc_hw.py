@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 
 @pytest.mark.requires_hardware
@@ -68,7 +69,7 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
         captured: dict[str, object] = {}
         with orch.allocate_domain(
             name="tp",
-            workers=list(range(nranks)),
+            members=list(range(nranks)),
             window_size=4 * 1024 * 1024,
             buffers=[
                 CommBufferSpec(name="scratch", dtype="float32", count=16, nbytes=64),
@@ -97,12 +98,10 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
         captures.append(captured)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=st_platform,
         runtime=runtime,
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     try:
         worker.init()

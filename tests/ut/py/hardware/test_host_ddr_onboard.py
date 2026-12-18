@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 
 @pytest.mark.requires_hardware
@@ -111,7 +112,11 @@ def test_a5_host_map_caller_context(request, tmp_path):
 def _run_a5_host_context(device):
     from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=device)
+    worker = Worker(
+        WorkerSpec(2, device_id=device),
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     try:
         worker.init()
         chip = worker._chip_worker
@@ -236,7 +241,11 @@ def _run_a3_host_map(device: int, runtime: str) -> None:
     hbg = runtime == "host_build_graph"
     shape, multiplier = ((128, 128), 3) if hbg else ((128 * 128,), 2)
     entry = _build_a3_map_vector_add(runtime)
-    worker = Worker(level=2, platform="a2a3", runtime=runtime, device_id=device)
+    worker = Worker(
+        WorkerSpec(2, device_id=device),
+        platform="a2a3",
+        runtime=runtime,
+    )
     try:
         worker.init()
         handle = worker.register(entry)
@@ -300,7 +309,12 @@ def _check_shared_table(st_device_ids, transport):
     runtime = "tensormap_and_ringbuffer"
     shape = (128 * 128,)
     nbytes = shape[0] * np.dtype(np.float32).itemsize
-    worker = Worker(l2_transport=transport, level=3, platform="a2a3", runtime=runtime, device_ids=st_device_ids)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        transport=transport,
+        platform="a2a3",
+        runtime=runtime,
+    )
     entry = worker.register(_build_a3_map_vector_add(runtime))
     try:
         worker.init()

@@ -207,13 +207,13 @@ def test_sim_key_creation_failure_allows_same_worker_retry(arch, tmp_path):
     script = r"""
 import importlib
 import sys
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 arch = sys.argv[1]
 module = importlib.import_module(f"tests.st.{arch}.host_build_graph.graph_execution.test_graph_execution")
 cls = getattr(module, "TestGraphExecutionHostBuildGraph" + ("A5" if arch == "a5" else ""))
 scene = cls()
 compiled = scene.build_callable(arch + "sim")
-worker = Worker(level=2, device_id=0, platform=arch + "sim", runtime="host_build_graph")
+worker = Worker(WorkerSpec(2, device_id=0), platform=arch + "sim", runtime="host_build_graph")
 try:
     worker.init()
     try:

@@ -1,67 +1,41 @@
-# L4 direct MPI L3 vector add
+# L4 Direct MPI vector add
 
-This example launches one static MPI world across two machines. Rank 0 owns
-L4, each machine has an L3 rank, and each selected card has its own L2 rank.
-L4 sends SLR3 frames directly to both L3 ranks, which in turn dispatch to
-their L2 ranks over Direct MPI.
-
-```text
-L4 (rank 0)
-├── Direct MPI → L3 (machine A) → Direct MPI → per-card L2 ranks
-└── Direct MPI → L3 (machine B) → Direct MPI → per-card L2 ranks
-```
-
-The example validates direct MPI startup and teardown, remote memory copy,
-L3-to-L2 vector-add execution, result checking, and rank cleanup. Use
-`--no-direct-l2` to exercise the existing L4 Global CommDomain example with
-L2 workers inside each L3 rank.
-
-## Prerequisites beyond the sibling example
-
-- `mpirun`/`mpiexec` and `mpi4py` must be installed on **both** machines and
-  built against the **same** MPI implementation.
-- `mpirun` executes one identical command line on both machines, so `--python`
-  must name an interpreter path valid on BOTH. Point it at a per-machine
-  launcher script installed at one shared absolute path; each machine's copy
-  sources CANN, enters that machine's checkout, and execs its `.venv` Python:
-
-```bash
-cat > /tmp/simpler-mpi-python <<'EOF'
-#!/usr/bin/env bash
-source /usr/local/Ascend/cann/set_env.sh
-cd /path/to/this/machines/simpler
-exec /path/to/this/machines/simpler/.venv/bin/python "$@"
-EOF
-chmod +x /tmp/simpler-mpi-python
-```
+The application creates two L3 schedulers with [one Worker tree](../two_host.py).
+Each L3 has a separate L2 rank per device. The controller uses
+`remote_malloc` to allocate the operands and output on each L3, sends a
+vector addition to the first L2 on each host, and verifies both results.
+L4 registers the chip program on each L3 with `subtree=node`. Each
+submission carries the corresponding program handle and an L2 logical ID.
+The L3 function reads them with `args.handle(0)` and `args.scalar(0)`.
+The A3 example also allocates a global communication domain across the chips.
 
 ## Run on the L4 parent
 
-`192.0.2.10` / `192.0.2.20` are documentation placeholders. Hosts must be
-numeric IPs; the local host is where ranks 0 and 1 run:
+Follow the [two-host setup](../../README.md#examples-that-span-two-machines).
+On the application host, replace the example addresses and wrapper path
+and run
 
 ```bash
-source .venv/bin/activate
 python -m examples.workers.l4.vector_add_mpi_direct_l3.main \
-  --local-host 192.0.2.10 --remote-host 192.0.2.20 \
-  --python /tmp/simpler-mpi-python \
-  --local-devices 0,1 --remote-devices 0,1 \
-  --mpirun-path "$(command -v mpiexec)" \
-  --launcher-family mpich
+    --local-host 192.0.2.10 --remote-host 192.0.2.20 \
+    --local-devices 0,1 --remote-devices 0,1 \
+    --python /opt/simpler/rank-python
 ```
 
-Success requires the process to return status 0 after printing:
+`Worker.init()` starts a supervisor process on the application host. The
+application owns logical rank 0. The supervisor launches only the executor
+ranks and distributes their startup records. The caller provides a
+`WorkerSpec` tree and registrations before `init()`.
 
-```text
-vector_add_mpi_direct_l3 passed
-vector_add_mpi_direct_l3 cleanup reports passed
-```
+Pass `startup_hook` or `startup_artifacts` to the root `Worker` to prepare
+both L3 schedulers. These options require at least one scheduler below the
+root. With `transport="auto"` they select Direct MPI even on one host.
+An explicit `transport="mailbox"` rejects them. See the
+[startup hook example](../../../../docs/design/worker-declarations.md#prepare-all-direct-mpi-schedulers-below-the-root).
 
-Any failed vector validation exits non-zero.
-After the launcher succeeds, the example checks every expected L4/L3/L2 rank's
-job/session and worker/role identity, final sequence, shutdown observation,
-and successful local release result. A missing remote report fails the example
-even when its workload and launcher exit succeeded.
+The [Network1 test](test_vector_add_mpi_direct_l3.py) additionally checks
+the job, session and worker IDs, final sequence, shutdown command and
+successful cleanup for each expected MPI rank.
 
 ## A5 declarative compute tests
 
@@ -73,6 +47,36 @@ The Network1 tests use two hosts and one A5 device per host.
 | ---- | --------------- | --------- |
 | `two-l3` | L4, L3 and its L2 | L3 and its L2 |
 | `one-l3` | L4, L3 and its first L2 | The same L3's second L2 |
+
+To declare the `two-l3` layout through the Python Worker API, set the L4
+root's address and the remote L3's address. Each chip inherits its L3's host.
+
+```python
+from simpler import Worker, WorkerSpec
+
+local, peer = "192.0.2.10", "192.0.2.20"
+chip = WorkerSpec(2, device_id=0)
+pod = WorkerSpec(
+    4,
+    host=local,
+    children=[
+        WorkerSpec(3, name="node_a", children=[chip]),
+        WorkerSpec(3, name="node_b", host=peer, children=[chip]),
+    ],
+)
+worker = Worker(pod, platform="a5", transport="mpi")
+```
+
+For `one-l3`, move the remote address to the second L2.
+
+```python
+node = WorkerSpec(3, children=[chip, WorkerSpec(2, host=peer, device_id=0)])
+pod = WorkerSpec(4, host=local, children=[node])
+worker = Worker(pod, platform="a5", transport="mpi")
+```
+
+See [Declaring a Worker tree](../../../../docs/design/worker-declarations.md)
+for startup, shutdown and Python SubWorkers on both hosts.
 
 On the controller, prepare the callable, inputs and expected results before
 allocating either device. Use the same checkout and cache for execution.
@@ -95,45 +99,18 @@ cleanup report from every rank.
 
 ## Running it in CI
 
-The network1 job's `network1-stage` action writes the per-machine launcher on both
-machines at one shared path and exports it as `NETWORK1_MPI_PYTHON`; the
-`test_vector_add_mpi_direct_l3.py` wrapper reads it together with `NETWORK1_LOCAL_IP`
-and the standard network1 fixtures, and skips when `mpirun`, `mpi4py`, or either
-variable is absent.
+The Network1 workflow verifies MPICH and mpi4py on both hosts before
+reserving devices. It provides `NETWORK1_LOCAL_IP`, `NETWORK1_REMOTE_HOST`
+and `NETWORK1_MPI_PYTHON` to pytest. The rank wrapper at that shared
+absolute path loads the environment of the device reservation on its host.
 
 ## Transport and failure handling
 
-The MPI path carries the current SLR3 wire protocol through the existing
-`RemoteL3Transport` interface. MPI tags separate requests, replies, health,
-and lifecycle frames. Python checks tags and frame limits against the native
-extension before ranks enter MPI. The supervisor passes one inline manifest
-to every rank and releases the startup gate after the ranks have prepared their
-workers. L3 ranks fork local chip workers before the gate when using
-`--no-direct-l2`. Launch through the example CLI above or
-`simpler.mpi_direct_supervisor`.
-Configure the L4 controller's children as L3 executor ranks. In the default
-topology, each L3's `device_ids` expands to one MPI rank per card. An optional
-`device_ips` list places each card on the given host, with `null` selecting
-the L3's host. An L3 can also pair `subworker_ids` with `subworker_ips`,
-one address per Python SubWorker. An omitted IP list, a `null` entry, or
-a loopback address selects the L3's own host. Use `num_sub_workers` alone
-for an automatically numbered pool. Explicit IDs belong to the L3 and
-stay fixed when MPI ranks are grouped by host.
+See the [Direct MPI protocol](../../../../docs/direct-mpi/protocol.md) for
+task frames, staging and health checks. Workers poll for task progress,
+so an idle rank may occupy a CPU core. Heartbeats allow the controller
+to detect loss of progress, even when no task is active.
 
-MPI calls use `MPI_THREAD_SERIALIZED`. Controller progress and executor
-receive loops poll without sleeping on the task path; an idle rank can
-therefore occupy a CPU core. Startup retries and periodic heartbeats may
-block because they do not delay task dispatch. The controller detects a
-missing heartbeat after `health_timeout_s`, including while no task is active.
-Omitting this optional topology field or setting it to `null` uses
-`session_timeout_s` as the health timeout. `heartbeat_interval_s` must be shorter
-than the effective health timeout. The example's `--health-timeout` option sets
-this field independently of `--session-timeout`; for example, use
-`--session-timeout 120 --health-timeout 10` for commands that may take longer
-than the missing-heartbeat detection window. Healthy long-running commands
-continue while heartbeats arrive, but heartbeats do not extend command deadlines.
-The Worker's `remote_session_timeout_s` can further limit the command timeout.
-Changing the health timeout does not change the existing close wait budget.
 A fatal MPI progress error can abort the job. When the supervisor broadcasts
 a coordinated failure, rank 0 wakes pending operations and lets the supervisor
 wait for cleanup reports up to the job's cleanup deadline.
@@ -149,7 +126,7 @@ still enforces init-owner thread affinity and serializes close attempts.
 
 ### Per-rank close reports
 
-Each L3 reports `command=observed` only after validating its own `SHUTDOWN`
+Each executor (including each L2) reports `command=observed` only after validating its own `SHUTDOWN`
 frame. It reports `cleanup=succeeded` or `failed` after the command loop's
 buffer release, heartbeat channel close, and local `Worker.close()` attempt.
 Command-processing errors remain fatal runtime errors and do not by themselves
@@ -160,46 +137,25 @@ The L4 context reports its own close separately; its `command=not_observed`
 means close started locally, without an incoming shutdown command. An L4
 report does not acknowledge any L3's shutdown or release.
 
-Reports go directly to a separate TCP listener in the external supervisor,
-using the startup host and a port carried in the inline runtime manifest.
-All MPI hosts must be able to reach that listener. No shared filesystem or
-rank-0 gather is required, and task frames continue to use Direct MPI.
-The listener uses the existing startup token for authentication. Each rank
-sends at most two records, with a one-second total socket budget per record;
-an unavailable report channel leaves the corresponding observation unknown.
-Report delivery is acknowledged only after the receiver accepts the record.
+The controller and executors send cleanup records to a dedicated listener
+in the supervisor. Each host must be able to reach the controller host.
+The supervisor supplies the port and authentication token at startup.
+Task frames travel over Direct MPI.
 
-Schema 1 includes `job_id`, `session_id`, MPI `rank`, `worker_id` (`null` for
-L4), `role`, `sequence`, `command`, `cleanup`, and `failures`. Sequence 1
-records close entry and has no release result; sequence 2 records the local
-release result and repeats the command observation, so it remains usable if
-the first record is missing. A report is limited to 32 KiB of JSON, with at
-most eight failure details of 512 UTF-8 bytes each. The length-prefixed TCP
-envelope, including authentication, is bounded by the 64 KiB startup codec.
-Exact repeats are idempotent. Older sequences, conflicting repeats, unknown
-versions, wrong identities, extra fields, and incomplete records are rejected
-without overwriting accepted observations.
+The supervisor writes one JSON line per expected rank to standard output
+under the `mpi_direct_cleanup` key. The Network1 test captures this output
+after `Worker.close()` and checks each record against the declared topology.
 
-`run_supervisor(..., cleanup_reports=reports)` fills the supplied dictionary
-with immutable `MpiDirectCleanupReport` values keyed by MPI rank on return or
-exception. Every expected rank has a row: sequence 0 means nothing arrived,
-and sequence 1 with `cleanup=unknown` means close entry arrived without its
-release result. The supervisor also emits one JSON line per rank under the
-`mpi_direct_cleanup` key when the job ends. These are in-memory observations
-and output summaries, not a persistent recovery journal.
+| `sequence` | Meaning |
+| ---------- | ------- |
+| 0 | No report reached the supervisor. |
+| 1 | Close began. The release result is unknown. |
+| 2 | Close finished. Check `cleanup` and `failures` for the local release result. |
 
-`cleanup=succeeded` means the reporting process's local close operations
-returned successfully. It does not prove process exit or that every external
-resource disappeared. Rank reports cannot contain a process-exit claim;
-the supervisor summary labels that separate observation `process_exit=unknown`.
-The launcher's return code remains the job's return code, not a per-rank exit
-status. Ordinary L3 release errors, and L4 release errors after shutdown has
-been sent to all routes, are reported and return nonzero without an immediate
-MPI Abort; fatal communication failures still abort the world.
-A crash, Abort, or a close that hangs may leave only a command observation or
-no report at all. Independent shutdown deadlines, persistent report storage,
-output backpressure, and residual-resource recovery belong to the subsequent
-work tracked by #2659.
+A successful report describes local cleanup. Process exit is tracked
+separately as `process_exit=unknown`. The supervisor's exit code applies
+to the job as a whole. A crash, abort or stalled close may leave an
+incomplete report.
 
 ### Job failure handling
 
@@ -207,7 +163,7 @@ The supervisor owns the launcher process group; the launcher owns the MPI
 world. A rank failure, invalid frame, or shared credit/health timeout fails
 the whole world. Fatal runtime errors call `MPI_Abort`. A controller crash relies
 on the launcher's rank-failure cleanup. A network partition is detected through
-MPI errors or the finite session/heartbeat deadline, rather than a daemon lease.
+MPI errors or the finite session/heartbeat deadline.
 The supervisor runs on Python's main thread. On `SIGTERM` or `SIGHUP` it
 terminates the launcher's process group and restores the caller's signal
 handlers after cleanup. Each startup peer has one absolute read deadline,

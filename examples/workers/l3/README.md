@@ -1,10 +1,8 @@
 # L3 — Host-level multi-chip examples
 
-**L3 = HOST**: one host machine that drives multiple L2 chips plus M
-SubWorkers (plain Python callables), coordinated by an Orchestrator running in
-the host process. This is where you first see the *DAG* model — you submit a
-task per chip — each pinned to its target chip worker id — and each task
-carries a dependency graph via `orchestrator` APIs.
+An L3 scheduler manages L2 chips and Python SubWorkers. Its host-side
+orchestration function submits tasks to the DAG and names each target
+chip by its logical ID.
 
 See [`docs/hierarchical-level-runtime.md`](../../../docs/hierarchical-level-runtime.md)
 for the full L0–L6 diagram and [`docs/task-flow.md`](../../../docs/task-flow.md)
@@ -12,49 +10,44 @@ for data-flow end to end.
 
 ## Minimum Worker lifecycle
 
-L3 adds two steps before `init()`:
+This example uses two chips and a Python SubWorker on one host.
+The `children` sequence contains all three nodes. The two kinds use
+independent IDs, so a chip and the Python process can both have ID 7.
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
-worker = Worker(
-    level=3,
-    platform="a2a3sim",
-    runtime="tensormap_and_ringbuffer",
-    device_ids=[0, 1],        # two chips
-    num_sub_workers=1,        # one Python post-processing callable
+node = WorkerSpec(
+    3,
+    children=[
+        WorkerSpec(2, name="first", worker_id=7, device_id=0),
+        WorkerSpec(kind="sub", name="check", worker_id=7),
+        WorkerSpec(2, name="second", worker_id=25, device_id=1),
+    ],
 )
+worker = Worker(node, platform="a2a3sim", transport="mailbox")
 
-# 1. Register sub-worker callables BEFORE init (level >= 3 only).
-#    Returns an opaque handle you pass to orchestrator.submit_sub(...) later.
-postprocess_handle = worker.register(
-    lambda args: print("post-process received", args)
-)
-
-worker.init()                 # forks chip child processes + sub children,
-                              # then starts the C++ scheduler
+chip_handle = worker.register(chip_callable)
+postprocess_handle = worker.register(postprocess, workers=[worker.topology["check"]])
 
 def my_orch(orch, args, cfg):
-    # orch is the Orchestrator. Submit one task per chip + any sub work.
-    # orch.submit_next_level(..., worker=chip_id) targets one chip.
-    # orch.submit_sub(postprocess_handle, sub_args) schedules a Python callable.
-    ...
+    orch.submit_next_level(chip_handle, first_args, cfg, worker=orch.topology["first"])
+    orch.submit_next_level(chip_handle, second_args, cfg, worker=25)
+    orch.submit_sub(postprocess_handle, sub_args, worker=orch.topology["check"])
 
 try:
+    worker.init()
     worker.run(my_orch, my_args, my_config)
 finally:
-    worker.close()            # shuts down child processes and releases shm
+    worker.close()
 ```
 
-Two things to know before reading the example:
-
-1. **This example registers callables before `init()`**. That keeps startup
-   simple and lets chip children pre-warm their callable state before the
-   first DAG dispatch.
-2. **The orchestration function is a *plain Python function*, not a C++
-   kernel.** It runs in the host process and calls `orch.submit_*(...)` to
-   hand work to chip children. The children get the submitted `ChipCallable`
-   through shared-memory mailboxes.
+Registering before `init()` includes the callables in the startup snapshot.
+Each task's tensor arguments describe data dependencies. See
+[`multi_chip_dispatch`](multi_chip_dispatch/README.md) for building
+`sub_args` from the two chip outputs, and
+[Declaring a Worker tree](../../../docs/design/worker-declarations.md)
+for placing the same roles across hosts.
 
 ## What each example demonstrates
 
@@ -96,6 +89,7 @@ a serving loop rather than a batch DAG.
 
 Same as L2 (see [`../l2/README.md`](../l2/README.md)): venv + `pip install .`.
 
-Additionally, L3 runs real child processes via `fork()`. On macOS you *can*
-run the L3 sim path, but fork + Python state can surface issues that don't
-appear on Linux. When in doubt, run L3 examples on a Linux host.
+The mailbox transport uses local child processes. A standalone A2/A3 L3
+with chip children defaults to Direct MPI, including simulation. See
+[Building with MPI](../../../docs/developer-guide.md#building-with-mpi)
+for its Linux prerequisites.

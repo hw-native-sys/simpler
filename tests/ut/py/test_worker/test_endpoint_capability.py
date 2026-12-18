@@ -17,6 +17,7 @@ import ctypes
 import re
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -38,7 +39,7 @@ def _device_handle():
 
 def test_submit_sub_rejects_device_tensor():
     ran = []
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     sub = w.register(lambda args: None)
     w.init()
     try:
@@ -63,7 +64,7 @@ def test_submit_sub_accepts_host_tensor():
     def touch(args):
         args[0].buffer[:4] = b"\x2a\x00\x00\x00"
 
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     sub = w.register(touch)
     w.init()
     try:

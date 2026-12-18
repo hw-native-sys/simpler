@@ -19,6 +19,7 @@ import traceback
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -154,12 +155,13 @@ def discard_probe_session(session_id):
 def run_case(st_platform, st_device_ids, tmp_path, mode):
     configure_logging("error")
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(
+            3,
+            children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]],
+        ),
+        transport="mailbox",
         platform=st_platform,
         runtime=RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
     )
     domains = []
     outputs = []
@@ -175,7 +177,7 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
         def run(orch, _args, config):
             with orch.allocate_domain(
                 name="peer_failure",
-                workers=[0, 1],
+                members=[0, 1],
                 window_size=4096,
                 buffers=[CommBufferSpec("signals", "uint32", 32, 128)],
             ) as domain:

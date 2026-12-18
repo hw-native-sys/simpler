@@ -15,7 +15,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -44,7 +44,11 @@ def run(output, platform, device_ids):
     output.mkdir(parents=True, exist_ok=True)
     report_read, report_write = os.pipe()
     gates = [os.pipe() for _ in range(6)]
-    worker = Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     native = build_callable(
         platform,
         Path(__file__).parent / "kernels",

@@ -139,7 +139,7 @@ def allreduce_orch_fn(orch, callables, task_args, config):
 
     with orch.allocate_domain(
         name="default",
-        workers=list(range(nranks)),
+        members=list(range(nranks)),
         window_size=window_size,
         buffers=[CommBufferSpec(name="scratch", dtype="float32", count=float_elems, nbytes=scratch_nbytes)],
     ) as handle:
@@ -222,7 +222,7 @@ def generic_collective_orch_fn(
 
     with orch.allocate_domain(
         name="default",
-        workers=list(range(nranks)),
+        members=list(range(nranks)),
         window_size=window_size,
         buffers=[CommBufferSpec(name="scratch", dtype="float32", count=float_elems, nbytes=scratch_nbytes)],
     ) as handle:

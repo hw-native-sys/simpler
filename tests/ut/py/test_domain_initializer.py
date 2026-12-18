@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.orchestrator import _admit_task_submission
 from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskArgs, TensorArgType
@@ -29,12 +30,10 @@ from simpler.worker import Worker
 def host_domain_worker(request, monkeypatch, native_host_memory):
     platform = request.param
     worker = Worker(
-        l2_transport="mailbox",
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
     )
     try:
         worker.init()

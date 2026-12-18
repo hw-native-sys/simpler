@@ -254,6 +254,21 @@ def test_level_filters_are_mutually_exclusive():
         root_conftest._validate_level_filters(config)
 
 
+def test_network1_direct_mpi_uses_host_and_peer_device_pool(monkeypatch):
+    monkeypatch.setenv("NETWORK1_LOCAL_IP", "192.0.2.10")
+    monkeypatch.setenv("NETWORK1_REMOTE_HOST", "192.0.2.20")
+    monkeypatch.setenv("NETWORK1_REMOTE_DEVICES", "4-6")
+    monkeypatch.setenv("NETWORK1_MPI_PYTHON", "/opt/mpi-python")
+    monkeypatch.setenv("NETWORK1_L3_SESSION_TIMEOUT_S", "45")
+    peer = root_conftest.st_network1_peer.__wrapped__()
+    assert peer.host == "192.0.2.20"
+    assert peer.session_timeout_s == 45
+    assert root_conftest.network1_mpi.__wrapped__() == ("192.0.2.10", "/opt/mpi-python")
+    marker = _FakeMarker("network1_remote_device_count", 2)
+    request = SimpleNamespace(node=_FakeItem("tests::mpi", markers=[marker]))
+    assert root_conftest.st_network1_remote_device_ids.__wrapped__(request, peer) == [4, 5]
+
+
 def test_network1_logs_requires_network1_level(monkeypatch):
     @scene_level(SceneTestLevel.CHIP)
     def chip_fn():

@@ -12,7 +12,7 @@ import json
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
@@ -61,7 +61,9 @@ def check_dispatches(output, device_ids):
 @pytest.mark.parametrize("case", application.cases)
 def test_qa_norm(request, tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         handles = program.register(worker, st_platform, build_dir=tmp_path / "build")

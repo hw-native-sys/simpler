@@ -15,9 +15,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile
@@ -118,7 +118,11 @@ def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, s
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     domain = st_device_ids[0] // 4
     devices = [domain * 4 + 3, domain * 4 + 1]
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         memory = worker.device_memory(worker_id=0)
@@ -173,14 +177,14 @@ def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_devic
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     domain = st_device_ids[0] // 4
     first = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=[domain * 4 + 3], num_sub_workers=0
-    )
-    second = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=domain * 4 + 3)]),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=[domain * 4 + 3, st_device_ids[4]],
-        num_sub_workers=0,
+    )
+    second = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=domain * 4 + 3), WorkerSpec(2, device_id=st_device_ids[4])]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     directory = Path(__file__).parent / "kernels"
     producer = build_callable(
@@ -245,7 +249,9 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
         [("exchange.cpp", [D.IN] * 9 + [D.OUT] * 2)],
     )
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     handle = worker.register(callable_)
     try:
@@ -290,11 +296,9 @@ def test_one_worker_keeps_domain_addresses_and_identities_distinct(tmp_path, st_
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     base = st_device_ids[0] // 4 * 4
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=base), WorkerSpec(2, device_id=st_device_ids[4])]),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=[base, st_device_ids[4]],
-        num_sub_workers=0,
     )
     try:
         worker.init()
@@ -330,7 +334,9 @@ def test_eight_device_domain_admits_288_windows_and_reads_each_device(
     profile = build_profile(config, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         entry = worker.register(

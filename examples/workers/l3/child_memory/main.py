@@ -26,6 +26,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 # See the equivalent comment in ../multi_chip_dispatch/main.py — Linux is unaffected.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
@@ -103,16 +105,14 @@ def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[child_memory] platform={platform} device={device_id}")
 
-    # --- 1. Worker(level=3, ...) — single chip, no Python sub-workers. We
+    # --- 1. L3 Worker — single chip, no Python sub-workers. We
     # still need level=3 (not level=2) because orch.malloc + a device (DEVICE_MALLOC)
     # task arg require the L3 Orchestrator to reach into the chip child via mailbox.
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
     )
 
     print(f"[child_memory] compiling kernels for {platform}...")

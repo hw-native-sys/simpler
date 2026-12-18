@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 from _task_interface import _host_log_directory  # pyright: ignore[reportMissingImports]
+from simpler import WorkerSpec
 from simpler.task_interface import AddressSpace, CommBufferSpec, CommDomainRef, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -37,26 +38,19 @@ _FABRIC_EXPORT_UNSUPPORTED = re.compile(r"\[global domain rank \d+\] export Fabr
 def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
     chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
     with ExitStack() as cleanup:
-        children = []
-        for rank, device in enumerate(st_device_ids):
-            child = Worker(
-                level=3,
-                platform=st_platform,
-                runtime=_RUNTIME,
-                device_ids=[int(device)],
-                num_sub_workers=0,
-                comm_profile="a3-fabric-v1",
-                global_device_ranks=(rank,),
-                enable_sdma=True,
-            )
-            cleanup.callback(child.close)
-            children.append((child, child.register(chip)))
-
-        worker = Worker(level=4, num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
+        children = [WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device))]) for device in st_device_ids]
+        worker = Worker(
+            WorkerSpec(4, children=children),
+            platform=st_platform,
+            runtime=_RUNTIME,
+            comm_profile="a3-fabric-v1",
+            enable_sdma=True,
+        )
         cleanup.callback(worker.close)
-        nodes, forwards = [], []
-        for rank, (child, handle) in enumerate(children):
-            nodes.append(worker.add_worker(child))
+        nodes = worker.topology.workers
+        forwards = []
+        for rank, node in enumerate(nodes):
+            handle = worker.register(chip, subtree=node)
             forwards.append(worker.register(_forward_peer_fetch(handle, rank)))
         worker.register(chip)
         worker.init()
@@ -91,7 +85,7 @@ def _run_peer_fetch(worker, nodes, forwards, cleanup):
         domains.append(
             orch.allocate_domain(
                 name="sdma-local-l3",
-                members=[(node, 0) for node in nodes],
+                members=[(node.worker_id, 0) for node in nodes],
                 memory_source=AddressSpace.DEVICE,
                 window_size=len(_BUFFERS) * nbytes,
                 buffers=[CommBufferSpec(name, "float32", scene.N, nbytes) for name in _BUFFERS],

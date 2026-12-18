@@ -28,6 +28,7 @@ address meaningful as a signal.
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 
 
 def _make_sim_worker(*, enable_sdma: bool):
@@ -40,8 +41,7 @@ def _make_sim_worker(*, enable_sdma: bool):
     except FileNotFoundError as e:
         pytest.skip(f"a2a3sim runtime binaries unavailable: {e}")
     return Worker(
-        level=2,
-        device_id=0,
+        WorkerSpec(2, device_id=0),
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
         enable_sdma=enable_sdma,

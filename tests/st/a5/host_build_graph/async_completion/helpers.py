@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -261,7 +262,9 @@ class CounterRunner:
         ).share_memory_()
         self.initial_payload = torch.full((self.slots, PAYLOAD_WORDS), POISON, dtype=torch.int32).share_memory_()
         self.worker = Worker(
-            level=3, platform=platform, runtime=runtime, device_ids=[int(devices[0])], num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=int(devices[0]))]),
+            platform=platform,
+            runtime=runtime,
         )
         self.iteration = 0
         self._calendar_buckets = {}
@@ -459,11 +462,9 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
     results = [torch.full((allocated,), -999.0, dtype=torch.float32).share_memory_() for _ in range(2)]
     metadata = [torch.zeros(256, dtype=torch.int64).share_memory_() for _ in range(2)]
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device)) for device in devices[:2]]),
         platform=platform,
         runtime="host_build_graph",
-        device_ids=list(map(int, devices[:2])),
-        num_sub_workers=0,
     )
     callable_handle = worker.register(compiled)
     worker.init()

@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 import simpler.task_interface as task_interface_mod
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.buffer import AccessMode, AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import HostBufferMapping
 from simpler.orchestrator import _callback_run
@@ -39,7 +40,6 @@ from simpler.task_interface import (
     CommDomainHandle,
     CommTeardownDeferred,
     DataType,
-    GlobalCommDomainHandle,
     TaskArgs,
 )
 from simpler.worker import Worker
@@ -173,26 +173,19 @@ def test_rejected_collective_reads_the_inherited_native_process_sink(
 
 
 @contextmanager
-def _domain_worker(level):
-    child = Worker(
-        level=3,
-        l2_transport="mailbox",
+def _domain_worker(level, *, chip_ids=(0, 1), node_id=0):
+    chips = [WorkerSpec(2, worker_id=key, device_id=device) for device, key in enumerate(chip_ids)]
+    l3 = WorkerSpec(3, children=chips, worker_id=node_id if level == 4 else None)
+    worker = Worker(
+        WorkerSpec(4, children=[l3]) if level == 4 else l3,
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
         comm_profile="sim",
-        global_device_ranks=[10, 20],
     )
-    worker = child
-    members = [1, 0]
+    members = [(node_id, chip) for chip in reversed(chip_ids)] if level == 4 else list(reversed(chip_ids))
     try:
-        if level == 4:
-            worker = Worker(level=4, num_sub_workers=0)
-            node = worker.add_worker(child)
-            members = [(node, 1), (node, 0)]
-        deadline = time.monotonic() + 10 if level == "external-l3" else None
-        worker.init(_startup_deadline=deadline)
+        worker.init()
         yield worker, members
     finally:
         if getattr(worker, "_expected_domain_debt", False):
@@ -374,7 +367,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
 
     def first(orch, _args, _cfg):
         handle = orch.get_or_allocate_domain(**request)
-        assert type(handle) is CommDomainHandle is GlobalCommDomainHandle
+        assert type(handle) is CommDomainHandle
         assert orch.get_or_allocate_domain(**request) is handle
         assert orch.get_domain("tp") is handle
         assert orch.get_domain(handle.ref) is handle and not handle.borrowed
@@ -383,7 +376,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
         assert handle.buffers[0].dtype == "uint8" and handle.buffers[0].count == 32
         assert handle.requested_window_size == 4096
         assert handle.member(0).local_worker_id == 1
-        assert [handle.member(rank).global_device_rank for rank in range(2)] == [20, 10]
+        assert [handle.member(rank).global_device_rank for rank in range(2)] == [1, 0]
         orch.copy_to_domain(handle, 0, b"retained", buffer="payload", offset=3)
         saved.append((handle, orch))
 
@@ -525,12 +518,10 @@ def test_missing_lookup(domain_worker):
 
 def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch):
     worker = Worker(
-        l2_transport="mailbox",
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
     )
     try:
         worker.init()
@@ -554,7 +545,7 @@ def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypat
 
 
 def test_failed_creation_stays_cleanup_owned_without_becoming_public(monkeypatch):
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]))
     worker._worker = SimpleNamespace()
     worker._lifecycle = worker_mod._Lifecycle.READY
     resources = worker_mod._RunResources()
@@ -636,37 +627,6 @@ def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
     assert worker.live_domains == {}
 
 
-def test_legacy_entrypoints_share_reuse_and_release(domain_worker):
-    worker, members = domain_worker
-
-    def noop(_orch, _args, _cfg):
-        pass
-
-    task = worker.register(noop) if worker.level >= 4 else None
-
-    def build(orch, _args, _cfg):
-        request = _request(members)
-        if worker.level == 3:
-            with pytest.raises(RuntimeError, match="L4"):
-                orch.allocate_global_domain(**request)
-            request["workers"] = request.pop("members")
-            domain = orch.allocate_domain(**request)
-        else:
-            assert task is not None
-            orch.submit_next_level(task, TaskArgs(), worker=members[0][0])
-            with pytest.raises(TypeError, match="L3"):
-                orch.allocate_domain(**dict(request, workers=request["members"], members=None))
-            domain = orch.allocate_global_domain(**request)
-            orch.copy_to_global_domain(domain, 0, b"legacy", buffer="payload")
-            assert orch.copy_from_domain(domain, 0, 6, buffer="payload") == b"legacy"
-        assert orch.get_or_allocate_domain(**_request(members)) is domain
-        with pytest.raises(ValueError, match="already live"):
-            orch.allocate_domain(**_request(members))
-        orch.release_domain(domain)
-
-    worker.run(build)
-
-
 @pytest.mark.parametrize("release_api", ["handle", "orchestrator"])
 def test_retained_domain_release_after_run(domain_worker, release_api, monkeypatch):
     worker, members = domain_worker
@@ -689,7 +649,6 @@ def test_retained_domain_release_after_run(domain_worker, release_api, monkeypat
     assert domain.released and domain.freed and worker.live_domains == {}
     domain.release()
     orch.release_domain(domain)
-    orch.release_global_domain(domain)
     assert release_calls == [domain]
 
 
@@ -707,9 +666,9 @@ def test_success_held_domain_copy_is_rejected_before_use(domain_worker, writing)
 
     def copy(current, _args, _cfg):
         if writing:
-            current.copy_to_global_domain(domain, 0, b"modified", buffer="payload")
+            current.copy_to_domain(domain, 0, b"modified", buffer="payload")
         else:
-            current.copy_from_global_domain(domain, 0, 8, buffer="payload")
+            current.copy_from_domain(domain, 0, 8, buffer="payload")
 
     predecessor = worker.submit(lambda *_: None, completion_callback=fail_completion)
     try:
@@ -745,39 +704,41 @@ def test_global_domain_copy_cannot_block_behind_an_unresolved_successor():
         held.result()
 
 
-def test_retained_domain_serial_access_and_run_registration(domain_worker):
-    worker, members = domain_worker
-    saved = []
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))))
-    domain = saved[0]
-    orch = worker._orch
-    assert orch is not None
-    assert orch.get_domain("tp") is domain
-    assert domain.member(0).local_worker_id == 1
-    assert domain.buffer_range("payload") == (0, 64)
-    if worker.level == 3:
-        assert domain.local_context(0) is domain[1]
-    orch.copy_to_domain(domain, 0, b"serial", buffer="payload")
-    assert orch.copy_from_domain(domain, 0, 6, buffer="payload") == b"serial"
-    if worker.level >= 4:
-        orch.copy_to_global_domain(domain, 0, b"legacy", buffer="payload")
-        assert orch.copy_from_global_domain(domain, 0, 6, buffer="payload") == b"legacy"
-    assert not domain.released and not domain.freed
+@pytest.mark.parametrize("level", [3, 4])
+def test_retained_domain_serial_access_and_run_registration(level):
+    with _domain_worker(level, chip_ids=(5, 9), node_id=25) as (worker, members):
+        saved = []
+        worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))))
+        domain = saved[0]
+        orch = worker._orch
+        assert orch is not None
+        assert orch.get_domain("tp") is domain
+        assert domain.member(0).local_worker_id == 9
+        assert domain.buffer_range("payload") == (0, 64)
+        if worker.level == 3:
+            assert domain.workers == (9, 5)
+            assert domain.local_context(0) is domain[9]
+        else:
+            assert domain.member(0).node_worker_id == 25
+            assert {attachment.node_worker_id for attachment in domain.attachments} == {25}
+        orch.copy_to_domain(domain, 0, b"serial", buffer="payload")
+        assert orch.copy_from_domain(domain, 0, 6, buffer="payload") == b"serial"
+        assert not domain.released and not domain.freed
 
-    def lookup(orch, _args, _cfg):
-        current = orch.get_domain("tp")
-        assert current is domain
-        assert current.buffer_range("payload") == (0, 64)
-        resources = worker._building_run_resources
-        assert resources is not None
-        assert not resources.requires_ordered_cleanup
-        table = resources.live_domains if worker.level == 3 else resources.live_global_domains
-        assert table.get("tp") is current
+        def lookup(orch, _args, _cfg):
+            current = orch.get_domain("tp")
+            assert current is domain
+            assert current.buffer_range("payload") == (0, 64)
+            resources = worker._building_run_resources
+            assert resources is not None
+            assert not resources.requires_ordered_cleanup
+            table = resources.live_domains if worker.level == 3 else resources.live_global_domains
+            assert table.get("tp") is current
 
-    worker.run(lookup)
-    with domain as current:
-        assert current is domain
-    assert domain.freed
+        worker.run(lookup)
+        with domain as current:
+            assert current is domain
+        assert domain.freed
 
 
 def test_domain_request_spans_runs_and_copies(domain_worker):
@@ -1026,7 +987,7 @@ def test_release_admission_and_worker_ownership(domain_worker):
 
     worker, members = domain_worker
     domain = _retained(worker, members)
-    other = Worker(level=4, num_sub_workers=0)
+    other = Worker(WorkerSpec(4))
     with pytest.raises(ValueError, match="creating Worker"):
         Orchestrator(worker._orch._o, other).release_domain(domain)
     scope = domain._release_scope
@@ -1391,7 +1352,7 @@ def test_logical_buffer_registration_and_automatic_sidecar(mutation):
         _remote_sidecar_for,
     )
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = Worker(WorkerSpec(4))
     actual = wrap_vmm_window(4096, 64, b"node-own", 7, "L3")
     reference = buffer_reference(actual, owner_worker_id=3, remote_ref=(41, 2))
     assert reference.identity == actual.identity and reference.nbytes == actual.nbytes
@@ -1591,9 +1552,7 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
 
 
-@pytest.mark.parametrize(
-    ("domain_worker", "platform"), [(3, "a5"), (3, "a2a3"), ("external-l3", "a2a3")], indirect=["domain_worker"]
-)
+@pytest.mark.parametrize(("domain_worker", "platform"), [(3, "a5"), (3, "a2a3")], indirect=["domain_worker"])
 @pytest.mark.parametrize("fail_second_import", [False, True])
 def test_host_domain_wire_cpu_import_retention_and_rollback(
     domain_worker, monkeypatch, fail_second_import, native_host_memory, platform
@@ -2681,14 +2640,11 @@ def test_l3_domain_request_body_error_beats_interrupted_exit_drain(monkeypatch):
 
 def test_l3_close_surfaces_deferred_run_interrupt_when_teardown_retry_succeeds(monkeypatch):
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
         comm_profile="sim",
-        global_device_ranks=[10, 20],
     )
     members = [1, 0]
     interrupt = KeyboardInterrupt("ctrl-c during draining join before retry succeeds")
@@ -3239,7 +3195,7 @@ def test_l3_global_domain_handle_deferral_uses_retryable_journal(domain_worker, 
     domain = _retained(worker, members)
     res = worker_mod._RunResources()
     res.retired = True
-    handle = GlobalCommDomainHandle(
+    handle = CommDomainHandle(
         name="global_dom",
         members=(worker_mod.GlobalDomainMember(0, 0, members[0], 0),),
         buffers=(),

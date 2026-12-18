@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import pytest
 import simpler.worker as worker_mod
 from _task_interface import _MpiDirectTransportHub
+from simpler import WorkerSpec
 from simpler import comm_endpoints as ce
 from simpler.comm_region import MaterializationContext, MaterializationRefusal, _validate_registry_matches_worker
 from simpler.mpi_direct_topology import MpiDirectTopology
@@ -26,7 +27,7 @@ from test_mpi_direct import _topology_dict
 
 @pytest.fixture
 def session():
-    worker = worker_mod.Worker(level=4)
+    worker = worker_mod.Worker(WorkerSpec(4))
     topology = MpiDirectTopology.from_dict(_topology_dict())
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
     session_id = (1 << 64) - 1

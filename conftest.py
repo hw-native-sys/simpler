@@ -35,6 +35,8 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
+from simpler import WorkerSpec
+
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
 # pytest does `int(getattr(logging, level.upper(), level))`, so the value must
 # exist as a module attribute on `logging` (not just registered via
@@ -127,10 +129,9 @@ _device_pool: DevicePool | None = None
 
 
 class Network1Peer(typing.NamedTuple):
-    endpoint: str
+    host: str
     remote_device_ids: tuple[int, ...]
     session_timeout_s: float
-    session_listen_host: str
 
 
 @pytest.fixture
@@ -1982,7 +1983,7 @@ class _L2WorkerPool(dict):
 
             from simpler_setup.scene_test import _worker_init_options  # noqa: PLC0415
 
-            worker = Worker(level=2, device_id=ids[0], platform=platform, runtime=runtime)
+            worker = Worker(WorkerSpec(2, device_id=ids[0]), platform=platform, runtime=runtime)
             worker._st_device_id = ids[0]
             try:
                 worker.init(**_worker_init_options(capacity))
@@ -2117,10 +2118,10 @@ def network1_mpi():
 
 @pytest.fixture(scope="session")
 def st_network1_peer():
-    """Network1 endpoint and remote device pool from the network1 runner environment."""
-    endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT", "")
-    if not endpoint:
-        pytest.skip("NETWORK1_REMOTE_ENDPOINT is required for network1 tests")
+    """Network1 host and remote device pool from the network1 runner environment."""
+    host = os.environ.get("NETWORK1_REMOTE_HOST", "")
+    if not host:
+        pytest.skip("NETWORK1_REMOTE_HOST is required for network1 tests")
     remote_devices = os.environ.get("NETWORK1_REMOTE_DEVICES", "")
     if not remote_devices:
         pytest.skip("NETWORK1_REMOTE_DEVICES is required for network1 tests")
@@ -2128,12 +2129,10 @@ def st_network1_peer():
         session_timeout_s = float(os.environ.get("NETWORK1_L3_SESSION_TIMEOUT_S", "120"))
     except ValueError as e:
         pytest.fail(f"NETWORK1_L3_SESSION_TIMEOUT_S must be a float: {e}")
-    # The remote peer connects back to the parent session runner.
     return Network1Peer(
-        endpoint=endpoint,
+        host=host,
         remote_device_ids=tuple(_parse_device_range(remote_devices)),
         session_timeout_s=session_timeout_s,
-        session_listen_host=os.environ.get("NETWORK1_L3_SESSION_LISTEN_HOST", "0.0.0.0"),  # noqa: S104
     )
 
 
@@ -2159,7 +2158,7 @@ def st_network1_logs(request, monkeypatch):
         pytest.fail("st_network1_logs requires SceneTestLevel.NETWORK1")
     run_dir = os.environ.get("RUN_DIR", "")
     if not run_dir:
-        if not os.environ.get("NETWORK1_REMOTE_ENDPOINT") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
+        if not os.environ.get("NETWORK1_REMOTE_HOST") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
             pytest.skip("network1 runner environment is required for network1 tests")
         pytest.fail("RUN_DIR is required for network1 tests")
     machine = os.environ.get("NETWORK1_MACHINE", "parent")
@@ -2399,7 +2398,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
         from simpler.worker import Worker  # noqa: PLC0415
 
-        w = Worker(level=2, device_id=dev_id, platform=st_platform, runtime=runtime, enable_sdma=wants_sdma)
+        w = Worker(WorkerSpec(2, device_id=dev_id), platform=st_platform, runtime=runtime, enable_sdma=wants_sdma)
         w._st_device_id = dev_id
         w._st_runtime_capacity = capacity
         # First rebuild after a poison-and-heal lands here. On arches where the
@@ -2447,10 +2446,14 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         with ExitStack() as cleanup:
             cleanup.callback(device_pool.release, ids)
             w = Worker(
-                level=3,
-                l2_transport="mailbox",
-                device_ids=ids,
-                num_sub_workers=max_subs,
+                WorkerSpec(
+                    3,
+                    children=[
+                        *(WorkerSpec(2, device_id=device) for device in ids),
+                        *(WorkerSpec(kind="sub", worker_id=len(ids) + i) for i in range(max_subs)),
+                    ],
+                ),
+                transport="mailbox",
                 platform=st_platform,
                 runtime=runtime,
                 enable_sdma=wants_sdma,

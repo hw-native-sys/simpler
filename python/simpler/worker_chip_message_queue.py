@@ -123,10 +123,10 @@ def create_worker_chip_queue(
     output_arena_bytes: object,
 ) -> WorkerChipQueue:
     worker = orch._worker
-    worker_id = _require_worker_chip_id(worker_id)
-    worker._validate_worker_chip_id(worker_id)
+    slot: int = worker._next_level_slot(_require_worker_chip_id(worker_id))
+    worker._validate_worker_chip_id(slot)
     root_path = _format_worker_path(int(worker.level))
-    provider_path = _format_worker_path(2, parent_path=root_path, index=worker_id)
+    provider_path = _format_worker_path(2, parent_path=root_path, index=slot)
     host = at(root_path, HOST_CPU)
     peer = at(provider_path, DEVICE_AICPU)
     placement = _RegionTemplatePlacementRequest(

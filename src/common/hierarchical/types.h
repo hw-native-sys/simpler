@@ -202,7 +202,7 @@ struct RunState {
 // Task slot index type
 // =============================================================================
 
-static constexpr size_t CALLABLE_HASH_DIGEST_SIZE = 32;
+static constexpr size_t CALLABLE_HASH_DIGEST_SIZE = sizeof(CallableReference);
 
 enum class CallableKind : int32_t {
     CHIP_CALLABLE = 1,

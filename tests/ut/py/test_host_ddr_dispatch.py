@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import ImportContext, ImportRegistry
 from simpler.callable_identity import CallableHandle
 from simpler.comm_endpoints import DEVICE_AICPU
@@ -32,7 +33,11 @@ def _args(tensor):
 
 @pytest.fixture
 def l3(monkeypatch):
-    worker = Worker(level=3, device_ids=[0, 1], platform="a5", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(2, device_id=1)]),
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [None, None]
     events = []

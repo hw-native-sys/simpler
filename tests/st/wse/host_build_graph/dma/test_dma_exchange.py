@@ -13,6 +13,7 @@ from array import array
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -31,7 +32,11 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
     guard = -1.0
     initial = array("f", [guard]) * 112
     initial[111] = 21
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id)
+    worker = Worker(
+        WorkerSpec(2, device_id=device_id),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     worker.init()
     try:
         memory = worker.device_memory()
@@ -128,7 +133,7 @@ def test_dma_push(tmp_path, st_platform, st_device_ids, request):
     program = build_callable(
         st_platform, Path(__file__).parent / "kernels", "push_orchestration.cpp", signature, [("push.cpp", signature)]
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         memory = worker.device_memory()

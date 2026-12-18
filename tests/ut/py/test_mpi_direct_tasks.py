@@ -22,6 +22,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV
 from simpler.task_interface import TaskArgs, TaskCompletion
 from simpler.worker import Worker
@@ -218,7 +219,15 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
     def record_pid(args):
         (tmp_path / str(args.scalar(0))).write_text(str(os.getpid()))
 
-    with Worker(level=level, subworker_ids=[15, 0, 8]) as worker:
+    spec = WorkerSpec(
+        level,
+        children=[
+            WorkerSpec(kind="sub", worker_id=15),
+            WorkerSpec(kind="sub", worker_id=0),
+            WorkerSpec(kind="sub", worker_id=8),
+        ],
+    )
+    with Worker(spec, transport="mailbox") as worker:
         with pytest.raises(ValueError, match="direct Subworker IDs"):
             worker.register(record_pid, workers=[1])
         selected = worker.register(record_pid, workers=[15])
@@ -254,13 +263,17 @@ def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
         pytest.importorskip("mpi4py")
         if not (shutil.which("mpirun") or shutil.which("mpiexec")):
             pytest.skip("MPI launcher unavailable")
-    deployment = {"children": [{"device_ids": [0]}, {"role": "subworker"}]} if remote else None
+    children = [WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])] if remote else []
     first = 2 if remote else 0
+    subworkers = [WorkerSpec(kind="sub", worker_id=first), WorkerSpec(kind="sub", worker_id=first + 1)]
+    if remote:
+        subworkers.append(WorkerSpec(kind="sub", worker_id=1))
+    spec = WorkerSpec(4, children=[*children, *subworkers])
     gate, entered = tmp_path / "gate", tmp_path / "entered"
     for path in (gate, entered):
         os.mkfifo(path)
     with (
-        Worker(level=4, platform="a2a3sim", num_sub_workers=2, deployment=deployment) as worker,
+        Worker(spec, platform="a2a3sim", transport="mpi" if remote else "mailbox") as worker,
         os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
         os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
     ):

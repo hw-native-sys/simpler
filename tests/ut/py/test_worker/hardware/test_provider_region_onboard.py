@@ -14,7 +14,7 @@ from __future__ import annotations
 import ctypes
 
 import pytest
-from simpler import comm_region
+from simpler import WorkerSpec, comm_region
 from simpler import worker as worker_module
 from simpler.task_interface import DataType
 from simpler.worker import Worker
@@ -108,10 +108,8 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
     _require_runtime(st_platform)
     events = _install_lifecycle_spies(monkeypatch)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
     )

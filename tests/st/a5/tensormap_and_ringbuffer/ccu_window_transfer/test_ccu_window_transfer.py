@@ -13,6 +13,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -66,11 +67,9 @@ def _exercise_window_transfer(
     rounds = max(2 * len(member_sets), len(masks), rounds)
     target = _build_callable(tmp_path, source_root=Path(__file__).resolve().parent, runtime=runtime)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device)) for device in devices]),
         platform=st_platform,
         runtime=runtime,
-        device_ids=[int(d) for d in devices],
-        num_sub_workers=0,
     )
     retained = {}
     allocations = []

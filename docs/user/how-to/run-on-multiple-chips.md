@@ -11,28 +11,30 @@ enumerates what each one demonstrates.
 ## The lifecycle
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
-worker = Worker(
-    level=3,
-    platform="a2a3sim",
-    runtime="tensormap_and_ringbuffer",
-    device_ids=[0, 1],        # one chip child process per entry
-    num_sub_workers=1,        # optional host-side Python callables
+node = WorkerSpec(
+    3,
+    children=[
+        WorkerSpec(2, name="first", device_id=0),
+        WorkerSpec(2, name="second", device_id=1),
+        WorkerSpec(kind="sub", name="check"),
+    ],
 )
+worker = Worker(node, platform="a2a3sim", transport="mailbox")
 
 # These registrations enter the children's startup snapshot.
 chip_handle = worker.register(chip_callable)
 postprocess = worker.register(lambda args: print("post-process got", args))
 
-worker.init()                 # forks the chip children and sub children, starts the scheduler
-
 def my_orch(orch, args, cfg):
     # Plain Python, running in the host process — not a C++ kernel.
-    orch.submit_next_level(chip_handle, chip_args, worker=0)   # target a specific chip
-    orch.submit_sub(postprocess, sub_args)                     # schedule host-side work
+    for chip, task in zip(orch.topology.workers, chip_args):
+        orch.submit_next_level(chip_handle, task, worker=chip)
+    orch.submit_sub(postprocess, sub_args, worker=orch.topology["check"])
 
 try:
+    worker.init()
     worker.run(my_orch, args, config)
 finally:
     worker.close()            # shuts the children down and releases shared memory
@@ -40,8 +42,11 @@ finally:
 
 Three differences from L2 that trip people up:
 
-- **`device_ids` (plural), not `device_id`.** Each entry becomes its own forked
-  child process holding its own chip.
+- **Each chip gets a child ID.** The `device_id` on an L2 spec selects the
+  physical card. Use a child from `orch.topology` or its logical `worker_id`
+  when submitting tasks. Python children have a separate ID space. See
+  [Declaring a Worker tree](../../design/worker-declarations.md) for local
+  and remote examples.
 - **The orchestration function is Python and runs on the host.** At L2 the
   orchestration is a compiled `.cpp`; at L3 the top-level orchestration is a
   Python callable that hands compiled `ChipCallable`s down to the children.
@@ -64,7 +69,7 @@ rank:
 def orch_fn(orch, _args, cfg):
     with orch.allocate_domain(
         name="default",
-        workers=list(range(nranks)),
+        members=list(range(nranks)),
         window_size=window_size,
         buffers=[CommBufferSpec(name="scratch", dtype="float32",
                                 count=elems, nbytes=scratch_nbytes)],
@@ -94,12 +99,9 @@ implementations.
   under `rankN/dN`; cross-rank merging requires detail level `4` (the bare
   flag's default). Automatic merging across NETWORK1/L4 is rejected because
   those captures need a node namespace. See [Chip Swimlane Profiling](../../dfx/chip-swimlane-profiling.md).
-- **Multi-host (L4) remote L3 uses the shipped host_tcp data plane.** You
-  can register a remote worker, the remote side builds a genuine L3 subtree,
-  and remote buffers move through the host TCP session. The RoCE / HCCS / UB
-  peer-memory profiles are documented contracts, not working paths. See [Remote L3 Worker Design](../../remote-l3-worker-design.md)
-  and the [Capability Survey](../../capability-survey.md) before designing
-  against it.
+- **Multi-host launch uses Direct MPI.** Declare a remote chip under L3
+  or a remote subtree under L4 by setting the child's `host` to its IPv4
+  address. Use `transport="auto"` for this placement. See [Direct MPI](../../direct-mpi.md) for startup requirements.
 
 ## Running
 

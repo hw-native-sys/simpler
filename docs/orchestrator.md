@@ -163,21 +163,26 @@ submission and wait for that run to hold the FIFO head. Ownerless control
 requires the Worker's control reservation and quiescence. Device-touching
 run cleanup additionally retains its ordered-cleanup barrier until published.
 
-Remote L3 submit adds two hidden pieces of metadata: final eligible worker-id
-sets and optional `RemoteTaskArgsSidecar` entries aligned by tensor index.
-Python `RemoteCallable` handles supply callable eligibility, and
+For a Direct MPI child scheduler, submission carries the eligible Worker IDs
+and optional `RemoteTaskArgsSidecar` entries aligned by tensor index.
+The orchestration function's registration determines eligibility.
+`TaskArgs.add_handle(task)` passes a reference to a child registration
+that the destination callback resolves with `args.handle(0)`.
+
 `TaskArgs.add_tensor(RemoteTensorRef(...), tag)` supplies tensor sidecars. The
 Orchestrator validates exact placement, worker existence, local-vs-remote
 compatibility, remote handle access rights for the tensor tag, bare host
 pointers, and remote null OUTPUT tensors before committing the slot.
-For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker IDs.
-For SUB tasks, `register(fn, workers=[...])` and `submit_sub(..., worker=id)`
-use the parent's SubWorker IDs. Explicit IDs must be unique among that
-parent's SubWorkers and may overlap its NEXT_LEVEL IDs. Python maps each
-explicit ID to a dense native slot in declaration order after the compute
-children. Directed tasks use a per-target FIFO for a local SubWorker or a
-Direct MPI CPU rank on any declared host. Untargeted submissions with an
-unrestricted handle use the full SubWorker pool.
+For declared trees, `orch.topology` is the current scheduler's resolved
+subtree. Submit to a direct child node or its integer ID. The NEXT_LEVEL
+methods select `kind="worker"` children. `submit_sub` selects a
+`kind="sub"` child. Each kind has an independent ID space. For example,
+`orch.topology["chip"]` and `orch.topology["notify"]` can both have ID 0.
+For a registration on a descendant scheduler, `workers=` selects children of that scheduler.
+Python allocates dense native slots in ascending ID order, with SubWorkers after
+the compute children. Directed tasks use a per-target FIFO for a local
+SubWorker or a Direct MPI CPU rank on any declared host. Untargeted
+submissions with an unrestricted handle use the full SubWorker pool.
 
 ---
 

@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import inspect
 
-_COMMON = {"platform": "a2a3", "runtime": "host_build_graph"}
+from simpler import WorkerSpec
+
+_COMMON: dict = {"platform": "a2a3", "runtime": "host_build_graph"}
 
 
 def test_the_chip_child_entry_carries_no_management_request():
@@ -90,7 +92,7 @@ def test_the_level_two_route_no_longer_names_the_retired_keyword(monkeypatch):
         worker_mod, "_initialize_chip_runtime", lambda chip, device, bins, **options: chip.init(device, bins, **options)
     )
     monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-    worker = worker_mod.Worker(2, device_id=0, **_COMMON)
+    worker = worker_mod.Worker(WorkerSpec(2, device_id=0), **_COMMON)
     worker._init_level2()
 
     assert len(seen) == 1

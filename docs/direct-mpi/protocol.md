@@ -1,14 +1,9 @@
-# Remote L3 Protocol
+# Direct MPI protocol
 
-This document defines the remote wire protocol used by
-`RemoteL3Endpoint`. The local fork/shm path keeps the existing mailbox layout
-behind `LocalMailboxEndpoint`.
-
-The bootstrap socket carries only setup and HCOMM bring-up frames. After HCOMM
-RPC is ready, steady-state TASK, CONTROL, CONTROL_REPLY, COMPLETION, and
-SHUTDOWN frames travel through the HCOMM RPC adapter. ChipTensor data moves through
-the HCOMM data adapter and is referenced from TASK frames by descriptors, not
-by host pointers.
+[Direct MPI](../direct-mpi.md) routes frames between a scheduler and its
+children. The parent uses `RemoteL3Endpoint` and `MpiDirectTransport`.
+MPI tags separate requests, replies, health and lifecycle events. Local
+Mailbox uses `LocalMailboxEndpoint` and the [local mailbox layout](../worker-manager.md#34-frame-layout).
 
 ## Frames
 
@@ -18,7 +13,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 10
+  version = 11
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
     TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -33,11 +28,13 @@ Rules:
 
 - `magic` and `version` are validated before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
-- `worker_id` must match the logical endpoint selected by the parent scheduler.
-  In Direct MPI, each CPU SubWorker of an L3 or L4 has a level-0 rank and
-  its own command lane. Python maps a declared `subworker_id` to a dense
-  `worker_id` slot for registration and submission. Control errors and
-  cleanup reports identify the SubWorker by its declared ID.
+- `worker_id` names a dense endpoint slot within the parent scheduler.
+  Direct MPI carries the resolved NEXT_LEVEL ID in `logical_id` and the
+  SUB ID in `subworker_id` in its executor manifest. `name` and
+  `declaration_index` preserve named lookup and declaration order when
+  ranks are grouped by host. Each CPU SubWorker
+  gets a level-0 executor rank and a command lane. The Python layer maps
+  the two ID spaces to slots for registration and submission.
 - For parent-to-runner command requests, `sequence` is monotonic per endpoint
   on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
   and `SHUTDOWN`.
@@ -73,7 +70,7 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v10 encodes the following `CallConfigWire` fields in order.
+SLR3 v11 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
@@ -102,31 +99,42 @@ The local fork/shm mailbox (task protocol v11) copies all 1,072 bytes of
 `CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
 a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
 40. Writers must zero all four reserved bytes. C++ admission and the Python
-mailbox reader reject nonzero values. SLR3 v10 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
+mailbox reader reject nonzero values. SLR3 v11 omits this word.
+`enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
 24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
 1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
 
-A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
-payload below.
+The Local Mailbox argument blob starts with two `int32` counts for tensors
+and scalars. When either CCU bindings or callable references are present,
+the blob uses a 24-byte extended header instead. Its version is independent
+of the mailbox task protocol and the SLR3 frame version.
 
-The session runner decodes these wire records into a local `CallConfig` and a
-wire `TaskArgs` before calling `inner_worker.run()`. Each tensor becomes a
-`Tensor` over a backing the runner holds: the validated descriptor selects the
-entry in its buffer/import registry, and an interior range becomes the view's
-`byte_offset` over that whole backing rather than a second identity. An
-orchestration function therefore receives the same container at a remote L3 as
-at any other level and forwards its args to a child unchanged; the
-`ChipTensor` conversion happens where it does everywhere else, at the L2 leaf.
+```text
+magic: int32 = INT32_MIN
+version: uint32 = 2
+tensor_count: int32
+scalar_count: int32
+ccu_binding_count: uint32
+callable_ref_count: uint32
+```
+
+Both headers precede the tensor slots and `uint64` scalars. The extended
+form appends the CCU bindings (24 bytes each) and then the callable
+references (32 bytes each, at most 4,096). The reader rejects an extended
+header with both extension counts zero or an unsupported version.
+
+The Direct MPI session runner decodes the TASK payload into a local
+`CallConfig` and `TaskArgs` before invoking `inner_worker.run()`. The validated
+descriptor for each tensor selects an entry in the runner's buffer or import
+registry. An interior view retains the same backing and records its
+`byte_offset`. The L2 leaf converts these views to `ChipTensor` values.
 
 ## HELLO Payload
 
-`HELLO` is a post-prestart command-lane handshake. The session runner sends or
-accepts it only after it has read the bootstrap manifest from the daemon
-handoff, constructed `Worker(level=3)`, performed an explicit prestart that
-forks local chip/sub children, started the inner scheduler, installed bootstrap
-registries, initialized the buffer/import registry, and brought up the command
-and health lanes. `HELLO` does not carry the bootstrap manifest.
+A Direct MPI executor exchanges `HELLO` after reading its startup
+manifest, installing the initial registries and preparing its child routes.
+The message confirms that work can be submitted to this endpoint.
 
 ```text
 session_id
@@ -139,7 +147,7 @@ ready_state
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
 confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-protocol version 10 in both the frame header and the HELLO payload, and
+protocol version 11 in both the frame header and the HELLO payload, and
 compatible feature sets.
 
 `READY` is a scheduling barrier. A session that can answer liveness probes but
@@ -162,13 +170,10 @@ config: CallConfigWire
 args: RemoteTaskArgsWire
 ```
 
-The TASK payload has exactly these top-level fields: callable digest,
-`CallConfigWire`, and `RemoteTaskArgsWire`. `RemoteTaskArgsWire` then carries
-the argument tensors, remote tensor descriptors, scalars, domain context
-bindings, and optional inline bytes.
-
-TASK frames carry the raw digest from the submitted parent-facing
-`CallableHandle.hashid`. Parent-side dependency inference has already consumed
+The top-level `callable_hash_digest` selects the entry point to execute.
+It carries the raw digest from the submitted parent-facing `CallableHandle.hashid`.
+The argument block can carry additional digests for the selected scheduler's
+own child submissions. Parent-side dependency inference has already consumed
 `TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
 `HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
 inner orchestration.
@@ -185,18 +190,12 @@ The ordered `MPI_SUB_CONTROL` command carries the Python callable registration o
 unregistration before dispatch. CPU ranks may run on a different host from
 their direct parent. They own no devices and do not participate in Fabric domains.
 
-A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
-dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
-its private orchestration callable slot, materializes the remote arguments, and
-then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses
-the sidecar descriptors captured at submit time to name, on the session runner,
-the local backings the wire `TaskArgs` views.
-
-The current `RemoteL3Endpoint` implementation builds this payload from
-`TaskSlotState`, carrying each argument's `Tensor` verbatim, and submits the
-encoded frame through `RemoteL3Transport`. The simulation session runner
-resolves the digest in its dispatcher registry, materializes the sidecar
-descriptors, and calls `inner_worker.run()`.
+For a nested L3, `RemoteL3Endpoint` builds the payload from `TaskSlotState`
+and sends it through `MpiDirectTransport`. The receiving dispatcher resolves
+the entry point in its own registry. The embedded scheduler resolves each
+argument digest against its live local registrations. The runner materializes
+the tensor views and invokes `inner_worker.run()` with those local handles.
+An unknown reference fails the task before orchestration starts.
 
 `RemoteTaskArgsWire` contains the following fields.
 
@@ -208,6 +207,8 @@ remote_desc: OptionalRemoteTensorDescWire[tensor_count]
 scalars: uint64[scalar_count]
 domain_count: uint32
 domain_contexts: DomainContextBindingWire[domain_count]
+callable_ref_count: uint32
+callable_refs: uint8[callable_ref_count][32]
 inline_payload_bytes_len: uint32
 inline_payload_bytes: uint8[inline_payload_bytes_len]
 ```
@@ -229,9 +230,16 @@ generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
 the scalar array, must occur once at most, and must reference a zero scalar. The
 target L2 resolves that placeholder to its device-local communication context.
 
-For an unbound scalar `7` with no inline bytes, the bytes following the scalar
-array are `00 00 00 00` for `domain_count` and `00 00 00 00` for the inline
-length. To bind a single zero scalar, the same tail decodes as follows.
+Every argument block includes `callable_ref_count`, in the range 0–4,096.
+Each reference is a raw 32-byte digest in `TaskArgs.add_handle()` order.
+Only a child scheduler accepts these arguments. Its orchestration reads them
+through `args.handle(i)` with indices independent of `args.scalar(i)` and
+`args.tensor(i)`.
+
+For a single unbound scalar `7` with no handles or inline data, the scalar
+array is followed by three zero `uint32` values for the domain count, reference
+count, and inline length. Binding a single zero scalar yields the following
+tail after the scalar array.
 
 ```text
 01 00 00 00              domain_count = 1
@@ -240,6 +248,7 @@ length. To bind a single zero scalar, the same tail decodes as follows.
 02 00 00 00 00 00 00 00  generation = 2
 01 00 00 00              domain_rank = 1
 00 00 00 00              scalar_index = 0
+00 00 00 00              callable_ref_count = 0
 00 00 00 00              inline_payload_bytes_len = 0
 ```
 
@@ -361,7 +370,7 @@ Rules:
   `nbytes` bounds the descriptor and is kept for validation and future overlap
   detection, but it is not part of the first implementation's TensorMap lookup.
 - `offset + nbytes` must fit inside the referenced handle.
-- `generation` must match the parent registry entry and the remote daemon's
+- `generation` must match the parent registry entry and the executor's
   live handle entry.
 - For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit
   inside `inline_payload_bytes_len`. Ordinary staged views require
@@ -526,11 +535,12 @@ Required Global CommDomain controls:
 - `COPY_FROM_DOMAIN`
 
 `COMM_INIT` validates the cluster id, node identity, communication profile,
-global device ranks, and dense domain-rank table. `ALLOC_DOMAIN` is a
-transaction with `PREPARE_EXPORT`, `IMPORT`, `COMMIT`, and `ABORT` phases.
+global device ranks derived from the topology, and dense domain-rank table.
+`ALLOC_DOMAIN` has four phases, `PREPARE_EXPORT`, `IMPORT`, `COMMIT`, and
+`ABORT`.
 Each L2 exports its local transport descriptor during prepare. L4 assembles
-the complete rank-ordered table and sends it to every L3; each L3 forwards it
-to its L2 children for import. No domain becomes visible to a remote task
+the complete rank-ordered table and sends it to every L3. Each L3 forwards
+it to its L2 children for import. No domain becomes visible to a remote task
 before every node acknowledges `COMMIT`.
 
 `RELEASE_DOMAIN` is idempotent and normally runs after the L4 DAG drain.
@@ -548,6 +558,7 @@ The register-family controls are registry-scope-aware.
 target_registry:
   REMOTE_TASK_DISPATCHER
   INNER_L3_WORKER
+  REMOTE_CHIP_WORKER
 callable_kind:
   PYTHON_IMPORT
   CHIP_CALLABLE
@@ -557,16 +568,17 @@ payload_version: uint32
 payload bytes
 ```
 
-Valid target/kind combinations in protocol v1:
+The target registry determines the accepted callable kinds.
 
 | Target registry | Callable kind | Status |
 | --------------- | ------------- | ------ |
 | `REMOTE_TASK_DISPATCHER` | `PYTHON_IMPORT` | Required baseline. |
-| `REMOTE_TASK_DISPATCHER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
+| `REMOTE_TASK_DISPATCHER` | `PYTHON_SERIALIZED` | Invalid. |
 | `REMOTE_TASK_DISPATCHER` | `CHIP_CALLABLE` | Invalid. |
 | `INNER_L3_WORKER` | `PYTHON_IMPORT` | Required for inner Python callables. |
 | `INNER_L3_WORKER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
 | `INNER_L3_WORKER` | `CHIP_CALLABLE` | Required for inner chip callables. |
+| `REMOTE_CHIP_WORKER` | `CHIP_CALLABLE` | Used by the L2 executor. |
 
 Unsupported target/kind combinations are rejected during prepare and must not
 create a prepared hashid entry.
@@ -574,20 +586,21 @@ create a prepared hashid entry.
 Rules:
 
 - `REMOTE_TASK_DISPATCHER` registers callables that can be selected by future
-  parent TASK frames. Only Python callable kinds are valid in this parent-facing
-  registry.
-- `INNER_L3_WORKER` registers callables on the session runner's
-  `inner_worker = Worker(level=3)`. It is a remote-internal install target, not
-  a parent-facing `CallableHandle` resolver scope. Python callables become
-  valid targets for inner `submit_sub` / recursive orchestration;
-  `CHIP_CALLABLE` follows the existing prepare/register path for chip workers.
-  A successful inner registration never makes the hashid valid for parent TASK
-  frames.
-- Remote orchestration code resolves committed inner handles through the
-  session-runner-local `simpler.remote_l3_session.get_inner_handle(hashid)`
-  helper. The returned handle is owned by `inner_worker` and is valid only
-  inside that session process.
-- `PYTHON_IMPORT` payloads carry a bounded UTF-8 `module:qualname` string.
+  parent TASK frames. The dispatcher registry accepts `PYTHON_IMPORT` targets.
+- `INNER_L3_WORKER` installs live registrations for the scheduler's own
+  submissions. A successful registration in this scope leaves the parent
+  TASK dispatcher registry unchanged.
+- For example, `worker.register(plan, workers=[l3])` installs an orchestration
+  entry point in the L3 dispatcher. Before `init()`,
+  `chip = worker.register(program, subtree=l3)` installs a chip program for
+  that scheduler. When the parent calls `args.add_handle(chip)` and submits
+  the plan, the top-level digest selects `plan` and `callable_refs[0]`
+  identifies the chip program. The plan obtains its local registration
+  through `args.handle(0)`.
+- `PYTHON_IMPORT` payloads carry a UTF-8 JSON pair `["module:qualname", [7, 25]]`.
+  The second element lists the selected logical child IDs in ascending order.
+  Independent scopes of the same function have separate identities. An inner
+  Python import for a SubWorker uses an empty list.
   The payload parser trims surrounding ASCII whitespace, splits on exactly one
   colon, rejects empty parts, rejects relative module names, and rejects
   `<locals>`. Module and qualname components must be Python identifiers joined
@@ -604,6 +617,8 @@ Rules:
     uint32 callable_kind = 3  # PYTHON_IMPORT
     string module
     string qualname
+    uint32 scheduler_worker_count
+    uint32 logical_ids[scheduler_worker_count]
   ```
 
   PR866 adds `PYTHON_IMPORT` as a stable callable kind in the PR #891 identity
@@ -612,11 +627,8 @@ Rules:
   staging the import.
 - `PYTHON_SERIALIZED` payloads follow
   [../python-callable-serialization.md](../python-callable-serialization.md).
-  They are rejected in remote protocol v1 unless parent and session explicitly
-  negotiate serializer version, payload limits, Python ABI/runtime
-  compatibility, and dependency/runtime compatibility. Support is optional;
-  `PYTHON_IMPORT` remains the required baseline. Rejection happens before any
-  staged entry is published.
+  A selected scheduler can install them for its own Python SubWorkers
+  through a subtree registration before startup.
 - A session that does not advertise a requested callable kind rejects the
   control request before installing the hashid.
 - The endpoint recomputes the canonical descriptor hashid from the staged
@@ -632,7 +644,7 @@ Rules:
   and `callable_hash_digest` so cleanup is scoped to the intended registry.
 
 `CHIP_CALLABLE` remote payload version 1 uses either inline bytes for the
-simulation/small-payload path or a session-local staged blob reference for
+inline path or a session-local staged blob reference for
 large hardware payloads:
 
 ```text
@@ -666,7 +678,7 @@ Rules:
 - Staged bytes are owned by the prepare transaction. They are released after
   commit succeeds or after abort/cleanup confirms the hashid was not published.
 
-The current simulation implementation supports `INLINE_BLOB`. `STAGED_BLOB`
+Direct MPI supports `INLINE_BLOB`. `STAGED_BLOB`
 is rejected unless a staged-blob adapter has been negotiated for the session.
 
 Bootstrap manifest entries use the same validation model as
@@ -677,11 +689,17 @@ already-defined fields, not callable identity semantics:
 inner_l3_worker[]:
   hashid: lowercase hex sha256 digest, with or without "sha256:" prefix
   target_registry: "INNER_L3_WORKER"
-  kind: "PYTHON_IMPORT" | "CHIP_CALLABLE" | negotiated future kind
+  kind: "PYTHON_IMPORT" | "CHIP_CALLABLE" | "PYTHON_SERIALIZED"
   payload_version: uint32 = 1
 
   # PYTHON_IMPORT
   target: "module:qualname"
+  scheduler_workers: [7, 25]  # selected child schedulers
+  scheduler_workers: optional list of direct scheduler IDs
+
+  # PYTHON_SERIALIZED
+  payload_hex: hex(serialized Python callable)
+  eligible_worker_ids: list of direct SubWorker IDs
 
   # CHIP_CALLABLE
   payload_hex: hex(RemoteChipCallablePayloadWire v1)
@@ -690,8 +708,8 @@ inner_l3_worker[]:
 The runner rebuilds the register command from each manifest entry, applies the
 same descriptor/hash/platform/runtime checks as post-bootstrap controls, and
 installs successful entries into `inner_worker` before `HELLO READY`.
-Unsupported negotiated extensions, including `PYTHON_SERIALIZED` and
-`STAGED_BLOB`, are rejected rather than partially installed.
+The runner rejects `PYTHON_SERIALIZED` or `STAGED_BLOB` when the session
+lacks the corresponding capability.
 
 Multi-endpoint parent registration uses two-phase visibility:
 
@@ -820,10 +838,7 @@ ExportBufferResultWire v1:
 ```
 
 `export_id` is an opaque session-local capability issued by the owner worker.
-For the simulation profile it may be the only meaningful token. For RoCE/HCCS
-it identifies the HCOMM/RDMA memory registration described by
-`rkey_or_token` and `transport_descriptor`. For UB it may also carry a
-validated `ub_ldst_va`. `REMOTE_DEVICE` is not a valid export result address
+The active transport profile is `direct_mpi`. `REMOTE_DEVICE` is not a valid export result address
 space because peer workers consume the export through a window or UB mapping,
 not by dereferencing the owner's local device pointer.
 
@@ -1016,25 +1031,22 @@ All transports must provide the following visibility rules:
 - Health messages may be observed while a TASK is running, but they must not
   expose or mutate task, callable, buffer, or domain state.
 
-RoCE and HCCS can satisfy this with SEND/RECV ordering plus explicit flush or
-completion requirements. UB LD/ST paths require explicit memory fences around
-doorbell and completion state transitions.
-
 ## Bounds and Fuzz Tests
 
-The frame codec must reject:
+The frame codec rejects the following conditions.
 
-- bad magic or unsupported version;
-- payload length larger than configured maximum;
-- truncated frame headers or payloads;
-- tensor/scalar counts that overflow decoded payload size;
-- descriptor offsets outside the referenced handle;
-- `HOST_INLINE` payload offsets or lengths outside the inline byte arena;
-- non-`HOST_INLINE` descriptors with non-zero inline payload lengths;
+- bad magic or unsupported version.
+- payload length larger than configured maximum.
+- truncated frame headers or payloads.
+- tensor, scalar, or callable reference counts that exceed their bounds or
+  the remaining payload size.
+- descriptor offsets outside the referenced handle.
+- `HOST_INLINE` payload offsets or lengths outside the inline byte arena.
+- non-`HOST_INLINE` descriptors with non-zero inline payload lengths.
 - a remote TASK argument that carries a local backing (any `backend_kind` other
   than `REMOTE_SIDECAR`), or a Tensor whose `byte_offset + extent` exceeds its
-  whole backing;
-- stale generations;
-- unknown control names or control versions;
-- completion sequence mismatch;
+  whole backing.
+- stale generations.
+- unknown control names or control versions.
+- completion sequence mismatch.
 - control reply sequence or control-name mismatch.

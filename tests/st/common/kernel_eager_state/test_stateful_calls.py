@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -82,8 +83,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
     target = _compile(platform, runtime, host_controls)
     onboard = not platform.endswith("sim")
     owner = Worker(
-        level=2,
-        device_id=device,
+        WorkerSpec(2, device_id=device),
         platform=platform,
         runtime=runtime,
         **({"workspace_budget_bytes": workspace_budget} if workspace_budget else {}),

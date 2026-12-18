@@ -401,7 +401,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
             def first_graph(orch, _args, _cfg):
                 # Control before any submit: a task travels the ready queue and
                 # this travels the mailbox, so the two are not ordered.
-                with orch.allocate_domain(name="degrade", workers=[0], window_size=4096, buffers=[]):
+                with orch.allocate_domain(name="degrade", members=[0], window_size=4096, buffers=[]):
                     pass
                 orch.submit_sub(sub_handle)
 

@@ -34,6 +34,8 @@ import argparse
 import os
 import sys
 
+from simpler import WorkerSpec
+
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
@@ -137,12 +139,10 @@ def run(platform: str, device_ids: list[int]) -> int:
     }
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     print("[domain_rank_map] compiling communication kernel...")
     allreduce_handle = worker.register(build_allreduce_callable(platform))
@@ -163,10 +163,10 @@ def run(platform: str, device_ids: list[int]) -> int:
         distinct scratch pointers.
         """
         even = orch.allocate_domain(
-            name="even", workers=DOMAINS["even"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
+            name="even", members=DOMAINS["even"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
         )
         tail = orch.allocate_domain(
-            name="tail", workers=DOMAINS["tail"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
+            name="tail", members=DOMAINS["tail"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
         )
         try:
             for name, handle in (("even", even), ("tail", tail)):
@@ -199,7 +199,7 @@ def run(platform: str, device_ids: list[int]) -> int:
         def _orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
                 name=domain_name,
-                workers=DOMAINS[domain_name],
+                members=DOMAINS[domain_name],
                 window_size=WINDOW_SIZE,
                 buffers=_scratch_buffers(),
             ) as handle:

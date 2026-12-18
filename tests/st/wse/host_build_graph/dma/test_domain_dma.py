@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -39,7 +39,11 @@ def test_two_round_domain_dma_all_to_all(tmp_path, st_platform, st_device_ids, m
     devices = [st_device_ids[index] for index in order]
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = program.register(worker, st_platform)
     try:
         worker.init()
@@ -146,7 +150,11 @@ def test_domain_dma_push(tmp_path, st_platform, st_device_ids, monkeypatch):
     devices = [st_device_ids[i] for i in (2, 0, 3, 1)]
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     signature = [D.IN, D.INOUT, D.INOUT]
     entry = worker.register(
         build_callable(

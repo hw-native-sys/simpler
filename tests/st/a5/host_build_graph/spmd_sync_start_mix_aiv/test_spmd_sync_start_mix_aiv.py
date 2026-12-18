@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -191,7 +192,11 @@ def test_cohort_blocks_land_on_distinct_clusters(st_platform, st_device_ids, tmp
     different Mix slots, and the count would come up short by two.
     """
     blocks = COHORT_BLOCKS
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=RUNTIME,
+    )
     buffer = None
     try:
         handle = worker.register(_build_callable(st_platform))

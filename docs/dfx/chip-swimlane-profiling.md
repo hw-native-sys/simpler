@@ -432,10 +432,8 @@ parent-assigned node namespace:
         └── ...
 ```
 
-`nodeN` uses the stable worker id returned by `Worker.add_worker()`,
-`Worker.add_remote_worker()`, or `Worker.add_mpirun_worker_group()`; one
-counter serves all three, so a local child and a remote one never share a
-number. Local, TCP-remote, and MPI-launched L3 Workers follow the same layout,
+In a [declared Worker tree](../design/worker-declarations.md), `nodeN` uses
+the L3 child's resolved `worker_id`. Local Mailbox and Direct MPI use the same layout,
 so separately collected node subtrees can be placed below one run root without
 both claiming `rank0/d0`. A Worker that has no parent is the root of its
 capture tree and keeps the supplied prefix, preserving the direct-L3 layout

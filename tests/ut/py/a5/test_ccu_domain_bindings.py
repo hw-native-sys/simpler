@@ -17,6 +17,7 @@ from typing import cast
 
 import pytest
 import simpler.worker as worker_module
+from simpler import WorkerSpec
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
 from simpler.task_interface import CommDomainHandle, TaskArgs
 from simpler.worker import CallableHandle, Worker, _RunResources
@@ -26,6 +27,7 @@ def worker():
     owner = SimpleNamespace(
         level=3,
         _config={"platform": "a5"},
+        _next_level_slots={0: 0, 1: 1, 2: 2},
         _building_run_resources=_RunResources(),
         _resolve_handle=lambda *a, **k: SimpleNamespace(
             target=SimpleNamespace(ccu_module_count=1), eligible_worker_ids=(0, 2)
@@ -37,6 +39,7 @@ def worker():
         _control_admission=lambda api: nullcontext(),
         _operation_lease=lambda *a, **k: nullcontext(),
     )
+    owner._next_level_slot = Worker._next_level_slot.__get__(owner)
     return owner
 
 
@@ -76,11 +79,12 @@ def test_multidomain_bindings_ignore_repeated_scalar_contexts_and_preserve_argum
 
 def test_rank_plan_can_use_a_subset_without_launching_other_members():
     owner = worker()
-    binding = registration(owner, domain())
+    owner._next_level_slots = {0: 0, 1: 1, 25: 2}
+    binding = registration(owner, domain(), worker_id=25)
     actual = Worker._prepare_ccu_submission(
-        cast(Worker, owner), object(), [2, 0], [TaskArgs(), TaskArgs()], ccu_bindings={2: (binding, binding), 0: ()}
+        cast(Worker, owner), object(), [2, 0], [TaskArgs(), TaskArgs()], ccu_bindings={25: (binding, binding), 0: ()}
     )
-    assert actual[0].ccu_bindings() == [(7, 12, 0)]
+    assert actual[0].ccu_bindings() == [(7, 35, 0)]
     assert actual[1].ccu_bindings() == []
 
 
@@ -344,7 +348,7 @@ def test_callable_only_needs_to_be_available_on_registration_target():
 
 
 def test_registration_holds_worker_until_reply_and_cache_publication(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
+    owner = Worker(WorkerSpec(3))
     owner._config["platform"] = "a5"
     owner._lifecycle = worker_module._Lifecycle.READY
     dom = domain()

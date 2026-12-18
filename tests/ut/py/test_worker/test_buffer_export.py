@@ -8,12 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Public export recovery uses the same lease API as normal retirement."""
 
-import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from enum import IntEnum
+from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 import pytest
 from _task_interface import _DeviceLeaseControlNotSent, _DeviceLeaseReplyPending
-from simpler import remote_l3_protocol, remote_l3_session
+from simpler import WorkerSpec, remote_l3_protocol, remote_l3_session
 from simpler.buffer_export import (
     _MPI_LEASE_REQUEST,
     _SHARE,
@@ -35,7 +35,6 @@ from simpler.buffer_export import (
     _unpack_share,
 )
 from simpler.comm_domain import CommDomainRef
-from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
 from simpler.remote_l3_protocol import (
     CallableKind,
     ControlName,
@@ -43,12 +42,13 @@ from simpler.remote_l3_protocol import (
     FrameHeader,
     FrameType,
     RemoteAddressSpace,
+    RemoteTaskArgsWire,
+    TaskPayloadWire,
     decode_frame,
-    read_frame,
-    send_frame,
+    encode_frame,
 )
 from simpler.remote_l3_session import _RemoteBufferEntry
-from simpler.task_interface import CallConfig, CommDomainHandle, CommDomainMember, RunPreparationRefused, TaskArgs
+from simpler.task_interface import CallConfig, CommDomainHandle, CommDomainMember, RunPreparationRefused
 from simpler.worker import Worker, _Lifecycle, _MpiDirectSessionRuntime
 
 from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
@@ -276,11 +276,10 @@ def test_mpi_reclaims_unpublished_device_allocation(monkeypatch, bad_reply):
     with fake_chip_l3(monkeypatch) as owner:
         # Intercept transport at the controller boundary. A static MPI placement
         # lets the real public allocator run against replies from this fake rank.
-        topology = MpiDirectTopology.from_dict(
-            build_l3_mpi_topology(
-                "localhost", [("localhost", 0)], platform="a2a3", comm_profile="a3-fabric-v1", num_sub_workers=1
-            )
-        )
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")])
+        with Worker(spec, transport="mpi") as controller:
+            assert controller._mpi_direct_session is not None
+            topology = controller._mpi_direct_session.topology
         session = SimpleNamespace(parent_rank=0, topology=topology, job_failed=None)
         seen = []
         live = set()
@@ -332,11 +331,10 @@ def test_mpi_reclaims_unpublished_device_allocation(monkeypatch, bad_reply):
 )
 def test_mpi_invalid_allocation_reply_leaves_existing_export_releasable(monkeypatch, exportable, malformed_reply):
     with fake_chip_l3(monkeypatch) as owner:
-        topology = MpiDirectTopology.from_dict(
-            build_l3_mpi_topology(
-                "localhost", [("localhost", 0)], platform="a2a3", comm_profile="a3-fabric-v1", num_sub_workers=1
-            )
-        )
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")])
+        with Worker(spec, transport="mpi") as controller:
+            assert controller._mpi_direct_session is not None
+            topology = controller._mpi_direct_session.topology
         session = SimpleNamespace(parent_rank=0, topology=topology, job_failed=None)
         replies = iter(
             (struct.pack("<QQ", 1, 1), _pack_allocation(2, 1, _AllocationInfo(0, 123, 4096, 0), 512), malformed_reply)
@@ -389,6 +387,10 @@ def test_mpi_invalid_allocation_reply_leaves_existing_export_releasable(monkeypa
             assert not owner_leases
 
 
+def _decode_empty_task(digest):
+    return TaskPayloadWire(digest, CallConfig(), RemoteTaskArgsWire((), (), (), b""))
+
+
 def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
     digest = bytes.fromhex("ab" * 32)
     frames = iter(
@@ -400,20 +402,16 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
     )
     replies = []
     install_fake_chip(monkeypatch)
-    with Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner:
+    with Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner:
         owner.init()
         run = Mock(side_effect=[RunPreparationRefused("prepare refused before launch"), None])
         monkeypatch.setattr(owner, "run", run)
-        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
-        monkeypatch.setattr(
-            remote_l3_session,
-            "decode_task_payload",
-            lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
-        )
-        monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
+        monkeypatch.setattr(remote_l3_session, "decode_task_payload", _decode_empty_task)
         remote_l3_session._run_command_loop(
-            Mock(sendall=lambda packet: replies.append(decode_frame(packet))),
-            {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]"},
+            Mock(
+                receive_frame=frames.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+            ),
+            {"session_id": 1, "worker_id": 0},
             owner,
             {(CallableKind.CHIP_CALLABLE, digest): Mock()},
         )
@@ -451,7 +449,7 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
         )
     )
     install_fake_chip(monkeypatch)
-    owner = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    owner = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
     try:
         owner.init()
 
@@ -473,17 +471,13 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
                 raise RuntimeError("L2 task failed with a live external mapping")
 
         monkeypatch.setattr(owner, "run", fail_task)
-        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
-        monkeypatch.setattr(
-            remote_l3_session,
-            "decode_task_payload",
-            lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
+        monkeypatch.setattr(remote_l3_session, "decode_task_payload", _decode_empty_task)
+        connection = Mock(
+            receive_frame=frames.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
         )
-        monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
-        connection = Mock(sendall=lambda packet: replies.append(decode_frame(packet)))
         remote_l3_session._run_command_loop(
             connection,
-            {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": True},
+            {"session_id": 1, "worker_id": 0, "local_mpi_chip": True},
             owner,
             {(CallableKind.CHIP_CALLABLE, digest): Mock()},
         )
@@ -517,7 +511,11 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
 
 @pytest.mark.parametrize("token", [-1, 1 << 64])
 def test_invalid_forwarded_retirement_token_does_not_pin_close(monkeypatch, token):
-    worker = Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0]}]})
+    worker = Worker(
+        WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])]),
+        platform="a2a3sim",
+        transport="mpi",
+    )
     worker._lifecycle = _Lifecycle.READY
     with monkeypatch.context() as patch:
         patch.setattr(worker, "_require_remote_worker_started", lambda _: None)
@@ -532,7 +530,7 @@ def test_invalid_forwarded_retirement_token_does_not_pin_close(monkeypatch, toke
 
 
 def test_forwarded_retirement_pins_both_close_and_its_exact_identity(monkeypatch, shareable_storage):
-    worker = Worker(level=4)
+    worker = Worker(WorkerSpec(4))
     worker._lifecycle = _Lifecycle.READY
     monkeypatch.setattr(
         Worker,
@@ -632,7 +630,7 @@ def test_fabric_window_mapping_protects_its_owner_until_retirement(monkeypatch, 
     monkeypatch.setattr(native, "_buffer_mapped_base", lambda _: 60_000)
     closed = []
     monkeypatch.setattr(native, "_buffer_close_vmm", closed.append)
-    with Worker(level=level) as worker:
+    with Worker(WorkerSpec(level, device_id=0 if level == 2 else None)) as worker:
         worker.init()
         live = worker._live_domains if level == 3 else worker._live_global_domains
         domain = CommDomainHandle(
@@ -694,9 +692,9 @@ def test_unknown_export_retires_by_original_token_after_a_newer_export(monkeypat
             active.discard(token)
         return b""
 
-    topology = MpiDirectTopology.from_dict(
-        build_l3_mpi_topology("localhost", [("localhost", 7)], platform="a2a3", comm_profile="a3-fabric-v1")
-    )
+    with Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=7)]), transport="mpi") as controller:
+        assert controller._mpi_direct_session is not None
+        topology = controller._mpi_direct_session.topology
     with fake_chip_l3(monkeypatch) as worker, monkeypatch.context() as patch:
         patch.setattr(worker, "_mpi_direct_worker_ids", [0])
         patch.setattr(worker, "_mpi_direct_session", SimpleNamespace(parent_rank=0, topology=topology, job_failed=None))
@@ -783,7 +781,7 @@ def test_failed_unmap_keeps_export_until_retry(monkeypatch, shareable_storage, p
 
 @pytest.mark.parametrize(("fabric", "same_host"), [(True, True), (True, False), (False, True), (False, False)])
 def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabric, same_host):
-    """Drive the controller and L2 command loop through real frames over a socket pair."""
+    """Exercise wire encoding between the Direct MPI controller and L2 command loop."""
     handle = bytes(range(126)) + bytes(2)
     allocated = []
 
@@ -800,41 +798,38 @@ def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabri
         )
 
     monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate)
-    manifest = {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": same_host}
-    topology = MpiDirectTopology.from_dict(
-        build_l3_mpi_topology(
-            "controller", [("controller" if same_host else "peer", 0)], platform="a2a3", comm_profile="a3-fabric-v1"
-        )
+    manifest = {"session_id": 1, "worker_id": 0, "local_mpi_chip": same_host}
+    chip_spec = WorkerSpec(2, host=None if same_host else "192.0.2.2", device_id=0)
+    with Worker(WorkerSpec(3, host="192.0.2.1", children=[chip_spec]), transport="mpi") as tree:
+        assert tree._mpi_direct_session is not None
+        topology = tree._mpi_direct_session.topology
+    requests: Queue[bytes] = Queue()
+    replies: Queue[bytes] = Queue()
+    channel = Mock(
+        receive_frame=lambda: decode_frame(requests.get(timeout=10)),
+        send_frame=lambda header, payload: replies.put(encode_frame(header, payload)),
     )
-    client, server = socket.socketpair()
-    client.settimeout(10)
-    server.settimeout(10)
     sequence = 0
 
     def control(worker_id, command, payload):
         nonlocal sequence
         sequence += 1
-        send_frame(
-            client,
-            FrameHeader(FrameType.CONTROL, 1, worker_id, sequence),
-            struct.pack("<III", command, 1, len(payload)) + payload,
-        )
-        reply = read_frame(client)
+        header = FrameHeader(FrameType.CONTROL, 1, worker_id, sequence)
+        requests.put(encode_frame(header, struct.pack("<III", command, 1, len(payload)) + payload))
+        reply = decode_frame(replies.get(timeout=10))
         assert reply.header.sequence == sequence and reply.header.frame_type == FrameType.CONTROL_REPLY
         if struct.unpack_from("<i", reply.payload, 16)[0]:
             raise RuntimeError(reply.payload)
         return reply.payload[28:]
 
     with (
-        client,
-        server,
         fake_chip_l3(monkeypatch) as controller,
-        Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner,
+        Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner,
         ThreadPoolExecutor(1) as pool,
     ):
         owner.init()
-        future = pool.submit(remote_l3_session._run_command_loop, server, manifest, owner)
-        assert read_frame(client).header.frame_type == FrameType.HELLO
+        future = pool.submit(remote_l3_session._run_command_loop, channel, manifest, owner)
+        assert decode_frame(replies.get(timeout=10)).header.frame_type == FrameType.HELLO
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(controller, "_mpi_direct_worker_ids", [0])
@@ -875,5 +870,5 @@ def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabri
                 memory.free(memory.malloc(512, exportable=True))
                 assert not owner._vmm_buffers
         finally:
-            send_frame(client, FrameHeader(FrameType.SHUTDOWN, 1, 0, sequence + 1))
+            requests.put(encode_frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, sequence + 1), b""))
             future.result(timeout=10)

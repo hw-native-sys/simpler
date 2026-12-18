@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
@@ -129,7 +130,7 @@ def _run(arch, runtime, device, borrowed):
     device_buffers = []
     runs = []
     python_runs = []
-    handle_owner = Worker(level=2)
+    handle_owner = Worker(WorkerSpec(2, device_id=0))
     handle_owner._chip_worker = worker
     outputs = []
     size = 128 * 128

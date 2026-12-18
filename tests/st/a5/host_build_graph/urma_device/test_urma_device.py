@@ -31,7 +31,7 @@ def _transfer(orch, callables, inputs, config):
     ]
     with orch.allocate_domain(
         name="hbg_urma",
-        workers=[0, 1],
+        members=[0, 1],
         window_size=max(4 * 1024 * 1024, 8 * count),
         buffers=regions,
         workspace_engines={"urma": UrmaConfig(jetties_per_aiv=1)},

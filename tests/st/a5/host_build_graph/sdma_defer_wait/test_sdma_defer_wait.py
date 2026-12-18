@@ -24,7 +24,7 @@ def peer_fetch_orchestration(orch, callables, task_args, config):
     with orch.allocate_domain(
         workspace_engines=("sdma",),
         name="peer_fetch",
-        workers=list(range(ranks)),
+        members=list(range(ranks)),
         window_size=max(nbytes, 4096),
         buffers=[CommBufferSpec(name="input", dtype="float32", count=count, nbytes=nbytes)],
     ) as domain:

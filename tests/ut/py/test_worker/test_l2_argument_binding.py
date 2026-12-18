@@ -15,6 +15,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import AccessMode, Buffer, mint_owner_instance_id, wrap_device_malloc, wrap_fork_inherited
 from simpler.task_interface import (
     CallConfig,
@@ -30,7 +31,7 @@ from simpler.worker import Worker, _Lifecycle
 
 @pytest.fixture
 def l2():
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
     calls = []
     frees = []
     impl = SimpleNamespace(
@@ -353,7 +354,7 @@ def test_source_wrap_rejects_other_context_and_closed_incarnation(l2):
     worker, calls, _ = l2
     location = worker.device_location
     backing = Buffer.wrap(address=0x8000, nbytes=64, location=location)
-    other = Worker(level=2)
+    other = Worker(WorkerSpec(2, device_id=0))
     other._lifecycle = _Lifecycle.READY
     other._chip_worker = worker._chip_worker
     try:

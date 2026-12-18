@@ -94,10 +94,10 @@ TEST(RemoteWire, HelloRejectsEarlierFrameAndPayloadVersions) {
     header.worker_id = hello.worker_id;
     const auto frame = remote_l3::encode_frame(header, payload);
     const auto decoded = remote_l3::decode_frame(frame);
-    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 10u);
+    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 11u);
 
     // Both version fields are little-endian u32, after the magic and the HELLO identity respectively.
-    for (uint8_t version : {7, 8, 9}) {
+    for (uint8_t version : {7, 8, 9, 10}) {
         SCOPED_TRACE(version);
         auto old_frame = frame;
         old_frame.at(4) = version;
@@ -126,12 +126,11 @@ TEST(RemoteWire, FrameRejectsBadVersionFlagsAndUnknownType) {
     EXPECT_THROW((void)remote_l3::decode_frame(bad_type), std::runtime_error);
 
     auto bad_flags = encoded;
-    bad_flags[36] = static_cast<uint8_t>(remote_l3::FRAME_FLAGS_KNOWN + 1);
+    bad_flags[36] = 1;
     EXPECT_THROW((void)remote_l3::decode_frame(bad_flags), std::runtime_error);
 
-    auto group_flag = encoded;
-    group_flag[36] = remote_l3::FRAME_FLAG_GROUP_TARGET;
-    EXPECT_EQ(remote_l3::decode_frame(group_flag).header.flags, remote_l3::FRAME_FLAG_GROUP_TARGET);
+    header.flags = 1;
+    EXPECT_THROW((void)remote_l3::encode_frame(header, {}), std::runtime_error);
 }
 
 TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
@@ -148,12 +147,14 @@ TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
     validate_tensor(arg);
     payload.args.tensors.push_back(arg);
     payload.args.scalars.push_back(0xCAFE);
+    payload.args.callable_refs = {{7}, {25}};
 
     auto encoded = remote_l3::encode_task_payload(payload);
     auto decoded = remote_l3::decode_task_payload(encoded.data(), encoded.size());
     ASSERT_EQ(decoded.args.tensors.size(), 1u);
     EXPECT_EQ(decoded.callable_digest[0], 0xAB);
     EXPECT_EQ(decoded.args.scalars[0], 0xCAFEu);
+    EXPECT_EQ(decoded.args.callable_refs, payload.args.callable_refs);
 
     const Tensor &back = decoded.args.tensors[0];
     EXPECT_TRUE(back.buffer == arg.buffer);
@@ -542,7 +543,7 @@ TEST(RemoteWire, DomainContextsCarryIdentityInsteadOfAnAddress) {
     binding.domain_rank = 1;
     args.domain_contexts = {binding};
     const auto wire = remote_l3::encode_remote_task_args(args);
-    ASSERT_EQ(wire.size(), 56u);
+    ASSERT_EQ(wire.size(), 60u);
     const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
     ASSERT_EQ(decoded.domain_contexts.size(), 1u);
     EXPECT_EQ(decoded.domain_contexts[0].owner_instance_id, binding.owner_instance_id);

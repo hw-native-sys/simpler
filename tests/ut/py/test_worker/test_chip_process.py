@@ -18,7 +18,7 @@ from time import monotonic
 from unittest.mock import Mock, call
 
 import pytest
-from simpler import RuntimeEnv, chip_process
+from simpler import RuntimeEnv, WorkerSpec, chip_process
 from simpler._runtime_env import pack_runtime_env, unpack_runtime_env
 from simpler.chip_process import launch_chip
 from simpler.worker import Worker
@@ -74,11 +74,9 @@ def test_exec_child_uses_parent_import_order(monkeypatch, tmp_path):
     monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_without_site)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -115,11 +113,9 @@ def test_exec_startup_failure_reaps_created_chip(monkeypatch, child_bootstrap):
 
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_with_failure)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -147,11 +143,9 @@ def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
 
     monkeypatch.setattr(Worker, "_launch_chip_process", corrupt)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=4096,
         startup_timeout_s=30,
     )
@@ -170,11 +164,9 @@ def test_expired_bootstrap_rejects_without_initializing_chip(monkeypatch):
 
     monkeypatch.setattr(Worker, "_launch_chip_process", expired)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -190,11 +182,9 @@ def test_chip_killed_after_ready_is_reaped_by_existing_close(monkeypatch):
     monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_chip)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=4096,
         startup_timeout_s=30,
     )
@@ -256,7 +246,11 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 
     monkeypatch.setattr(chip_process, "launch_chip", lambda *_: 123)
     monkeypatch.setattr(os, "fork", lambda: 456)
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        platform=platform,
+        runtime=runtime,
+    )
     import simpler.worker as worker_module  # noqa: PLC0415
 
     worker._is_startup_root = True
@@ -286,12 +280,12 @@ def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
         lambda _platform: Mock(get_binaries=Mock(return_value=bins)),
     )
     runtime = "tensormap_and_ringbuffer"
-    direct = Worker(level=2, platform="a5", runtime=runtime, device_id=-1)
-    try:
-        with pytest.raises(RuntimeError, match="non-negative device_id"):
-            direct.init()
-    finally:
-        direct.close()
+    with pytest.raises(ValueError, match="device_id must be a non-negative"):
+        WorkerSpec(2, device_id=-1)
 
-    hierarchical = Worker(level=3, platform="a5", runtime=runtime, device_ids=[0])
+    hierarchical = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        platform="a5",
+        runtime=runtime,
+    )
     assert not hierarchical._uses_exec_chip()

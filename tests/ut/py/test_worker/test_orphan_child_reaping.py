@@ -47,9 +47,9 @@ NUM_SUB_WORKERS = 3
 _PARENT_SRC = textwrap.dedent(
     """
     import os, sys
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
-    worker = Worker(level=3, num_sub_workers=%d)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(%d)]))
     worker.register(lambda args: None)
     worker.init()
     with open(sys.argv[1], "w") as f:

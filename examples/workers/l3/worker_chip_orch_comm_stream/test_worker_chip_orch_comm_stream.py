@@ -19,6 +19,7 @@ import os
 import struct
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs
 from simpler.worker import Worker
@@ -109,10 +110,8 @@ def _assert_output_matches(output_tensor, expected: list[float]) -> None:
 def run_closed_loop_stream(platform: str, device_id: int) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
+        transport="mailbox",
         platform=platform,
         runtime=_RUNTIME,
     )

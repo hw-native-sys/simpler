@@ -27,6 +27,7 @@ import time
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
 
@@ -68,7 +69,7 @@ class TestSubWorkerException:
         def boom(args):
             raise SentinelError("boom-from-sub")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(boom)
         hw.init()
         try:
@@ -87,7 +88,7 @@ class TestSubWorkerException:
             hw.close()
 
     def test_sub_callable_missing_id_surfaces(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
 
@@ -108,7 +109,7 @@ class TestSubWorkerException:
 
 class TestScopeMidFailure:
     def test_orchestration_exception_is_synchronous(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
 
@@ -141,7 +142,7 @@ class TestScopeMidFailure:
             def boom(args):
                 raise SentinelError("first run failure")
 
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
             fail_handle = hw.register(boom)
             ok_handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
@@ -180,7 +181,7 @@ class TestScopeMidFailure:
         def boom(args):
             raise SentinelError("fail-fast")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         handle = hw.register(boom)
         hw.init()
         try:
@@ -227,20 +228,20 @@ class TestL4ChainedFailure:
         def boom_sub(args):
             raise SentinelError("l3-sub-boom")
 
-        l3 = Worker(level=3, num_sub_workers=1)
-        l3_sub_handle = l3.register(boom_sub)
+        l3 = WorkerSpec(3, name="node", children=[WorkerSpec(kind="sub")])
+        w4 = Worker(WorkerSpec(4, children=[l3]))
+        node = w4.topology["node"]
+        l3_sub_handle = w4.register(boom_sub, subtree=node)
 
         def l3_orch(orch, args, config):
             orch.submit_sub(l3_sub_handle)
 
-        w4 = Worker(level=4, num_sub_workers=0)
         l3_handle = w4.register(l3_orch)
-        l3_worker_id = w4.add_worker(l3)
         w4.init()
         try:
 
             def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
+                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=node)
 
             with pytest.raises(RuntimeError) as info:
                 w4.run(l4_orch)

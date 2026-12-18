@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 
 _ROOT = Path(__file__).resolve().parents[4]
 _RESIDENT_TIMEOUT_SIGNATURES = (
@@ -1370,7 +1371,7 @@ def _public_observer_probe(arch, runtime, device, output):
         chip, hashes = _callable(arch, runtime, "aicore", failure, directory)
         specs.append(chip)
         source_hashes.append(hashes)
-    worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
     handles = [worker.register(spec) for spec in specs]
     worker.init(borrowed_context_generation=1)
     buffers, task_args = [], []

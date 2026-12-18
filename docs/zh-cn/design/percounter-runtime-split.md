@@ -252,7 +252,9 @@ percounter runtime 编出来和 hbg 等价。这是一个可验证的中间态�
 simpler 这边是现成的——runtime 是一个直接对应目录名的字符串：
 
 ```python
-w = Worker(level=2, device_id=8, platform="a5", runtime="percounter")
+from simpler import Worker, WorkerSpec
+
+w = Worker(WorkerSpec(2, device_id=8), platform="a5", runtime="percounter")
 ```
 
 `discover_runtimes()` 扫目录，所以 Python API 一行都不用改。

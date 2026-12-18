@@ -139,7 +139,7 @@ def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, autom
     initialized = []
 
     class FakeWorker:
-        def __init__(self, **kwargs):
+        def __init__(self, spec, **kwargs):
             captured.append(kwargs)
 
         def init(self, *, runtime_env):

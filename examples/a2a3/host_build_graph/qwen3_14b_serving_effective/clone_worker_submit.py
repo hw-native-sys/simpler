@@ -29,6 +29,7 @@ from reference_worker_submit import (
     metrics,
     validate_kv,
 )
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
@@ -299,11 +300,9 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             for p in specs
         }
         worker = Worker(
-            level=3,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]),
             platform="a2a3",
             runtime="host_build_graph",
-            device_ids=[args.device],
-            num_sub_workers=0,
         )
         chip_handle = worker.register(chip)
         worker.init()

@@ -18,36 +18,31 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.comm_domain import CommDomainRef
 from simpler.global_comm_domain import GlobalDomainPhase, decode_domain_command
-from simpler.mpi_direct_cleanup import _decode_cleanup_report
-from simpler.mpi_direct_supervisor import run_supervisor
-from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
+from simpler.mpi_direct_cleanup import MpiDirectCleanupReport, _decode_cleanup_report
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, CommDomainHandle, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
-    _add_digest_scalars,
     _build_tload_callable,
     _expected_values,
     _input_values,
 )
-from simpler_setup import SceneTestLevel, scene_level
-
-from .main import (
+from examples.workers.l4.two_host import make_worker
+from examples.workers.l4.vector_add_mpi_direct_l3.main import (
     ELEMENTS,
     NBYTES,
-    REMOTE_ORCH_TARGET,
     _build_chip_callable,
-    _check_cleanup_reports,
-    _digest_from_args,
     remote_l3_vector_orch,
     run,
 )
+from simpler_setup import SceneTestLevel, scene_level
+
 from .prepare import RUNTIME, host_cases, prepared_cases
 
 _SCENE_MODULE = "examples.workers.l4.vector_add_mpi_direct_l3.test_vector_add_mpi_direct_l3"
@@ -61,7 +56,7 @@ class _CoexistingDomains:
     @contextmanager
     def task_scope(self, args):
         # Only the first L3 owns a second domain during this test.
-        action = args.scalar(8)
+        action = args.scalar(4)
         if action == 1:
 
             def allocate(orch, _args, _cfg):
@@ -103,12 +98,12 @@ def _tload_buffers():
 
 def _cross_l3_bound_tload(orch, args, cfg):
     ref = CommDomainRef(args.scalar(2).to_bytes(8, "little"), args.scalar(0), args.scalar(3))
-    action = args.scalar(8)
+    action = args.scalar(4)
     if action in (1, 2):
         return
     domain = orch.get_domain("owned-l3" if action in (3, 4) else ref)
-    if args.scalar_count() > 9:
-        with socket.create_connection(("127.0.0.1", args.scalar(9)), timeout=15) as gate:
+    if args.scalar_count() > 5:
+        with socket.create_connection(("127.0.0.1", args.scalar(5)), timeout=15) as gate:
             gate.sendall(b"A")
             assert gate.recv(1) == b"G"
     target = args.scalar(1)
@@ -135,13 +130,12 @@ def _cross_l3_bound_tload(orch, args, cfg):
         orch.copy_from_domain(domain, rank, 2, offset=2 * boundary - 1)
     with pytest.raises(ValueError, match="declared buffer slices"):
         orch.copy_to_domain(domain, rank, b"xx", offset=2 * boundary - 1)
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4, 8))
     chip_args = TaskArgs()
     for name, tag in (("input", TensorArgType.INPUT), ("result", TensorArgType.OUTPUT_EXISTING)):
         chip_args.add_tensor(buffers[name].tensor((COUNT,), DataType.FLOAT32), tag)
     chip_args.add_scalar(size)
     chip_args.add_domain_context(domain, rank)
-    orch.submit_next_level(get_inner_handle(digest.hex()), chip_args, cfg, worker=target)
+    orch.submit_next_level(args.handle(0), chip_args, cfg, worker=target)
     with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
         orch.copy_from_domain(domain, rank, 4, buffer="input")
     with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
@@ -206,12 +200,12 @@ def _check_retained_reuse(worker, domain, dispatch):
     payload = struct.pack(f"<{COUNT}f", *(x + 900 for x in _input_values(1)))
 
     def check_result(orch):
-        actual = orch.copy_from_global_domain(domain, 0, len(payload), buffer="result")
+        actual = orch.copy_from_domain(domain, 0, len(payload), buffer="result")
         result = struct.unpack(f"<{COUNT}f", actual)
         assert result == _expected_values(2), result[:4]
 
     def overwrite_peer(orch):
-        orch.copy_to_global_domain(domain, 1, payload, buffer="input")
+        orch.copy_to_domain(domain, 1, payload, buffer="input")
 
     def copy_behind_tload(operation):
         def copy(orch, *_):
@@ -225,7 +219,7 @@ def _check_retained_reuse(worker, domain, dispatch):
                 observed.await_run_admission.side_effect = admit
                 operation(orch)
 
-        worker.run(lambda orch, *_: orch.copy_to_global_domain(domain, 0, bytes(len(payload)), buffer="result"))
+        worker.run(lambda orch, *_: orch.copy_to_domain(domain, 0, bytes(len(payload)), buffer="result"))
         with _paused_tload(worker, domain, dispatch) as resume:
             handle = worker.submit(copy)
         handle.result()
@@ -235,29 +229,27 @@ def _check_retained_reuse(worker, domain, dispatch):
 
     def verify(orch, _args, _cfg):
         check_result(orch)
-        assert orch.copy_from_global_domain(domain, 1, len(payload), buffer="input") == payload
+        assert orch.copy_from_domain(domain, 1, len(payload), buffer="input") == payload
 
     worker.run(verify)
 
 
-def _cross_l3_domain_controller(context):
-    from _task_interface import _MpiDirectProgress  # noqa: PLC0415 -- imported only in the MPI executor
+def _cross_l3_domain_controller(worker, platform):
+    from _task_interface import _MpiDirectProgress  # noqa: PLC0415
 
-    assert isinstance(context._progress._native, _MpiDirectProgress)
-    worker = context.create_worker()
-    platform = context.topology.children_of(0)[0].platform
-    chip = worker.register(_build_tload_callable(platform, "tensormap_and_ringbuffer"))
-    target = worker.register(
-        RemoteCallable(f"{_cross_l3_bound_tload.__module__}:{_cross_l3_bound_tload.__name__}"), workers=[0, 1]
-    )
+    program = _build_tload_callable(platform, "tensormap_and_ringbuffer")
+    nodes = worker.topology.workers
+    chips = {node.worker_id: worker.register(program, subtree=node) for node in nodes}
+    target = worker.register(f"{_SCENE_MODULE}:_cross_l3_bound_tload", workers=nodes)
     worker.init()
+    assert isinstance(worker._owned_mpi_launch._progress._native, _MpiDirectProgress)
     control = worker._global_domain_control
     nbytes = COUNT * 4
     payload_format = f"<{COUNT}f"
     rollback = []
 
     def allocate(orch):
-        return orch.allocate_global_domain(
+        return orch.allocate_domain(
             name="cross-l3-tload",
             members=((0, 0), (1, 0)),
             window_size=1024 * 1024,
@@ -271,22 +263,22 @@ def _cross_l3_domain_controller(context):
         args.add_scalar(0)
         args.add_scalar(int.from_bytes(ref.owner_instance_id, "little"))
         args.add_scalar(ref.generation)
-        _add_digest_scalars(args, bytes(chip.digest))
         args.add_scalar(action)
         if gate_port is not None:
             args.add_scalar(gate_port)
+        args.add_handle(chips[node])
         orch.submit_next_level(target, args, cfg, worker=node)
 
     def run_tload(orch, cfg, domain):
         # The first kernel reads both ranks, so both inputs must be ready at dispatch.
         for node in range(2):
-            orch.copy_to_global_domain(domain, node, struct.pack(payload_format, *_input_values(node)), buffer="input")
+            orch.copy_to_domain(domain, node, struct.pack(payload_format, *_input_values(node)), buffer="input")
         for node in range(2):
             dispatch(orch, cfg, domain.ref, node)
 
     def check_tload(orch, domain):
         for node in range(2):
-            actual = orch.copy_from_global_domain(domain, node, nbytes, buffer="result")
+            actual = orch.copy_from_domain(domain, node, nbytes, buffer="result")
             assert struct.unpack(payload_format, actual) == _expected_values(2)
         assert domain.ref.domain_id > 0
 
@@ -364,27 +356,21 @@ def _cross_l3_domain_controller(context):
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi):
-    launcher = require_mpi(native=True)
-    topology = {
-        "controller_host": "127.0.0.1",
-        "startup_timeout_s": 50,
-        "session_timeout_s": 20,
-        "executor_ranks": [
-            {
-                "rank": worker + 1,
-                "worker_id": worker,
-                "host": "127.0.0.1",
-                "platform": "a2a3sim",
-                "comm_profile": "sim",
-                "device_ids": [device],
-            }
-            for worker, device in enumerate(st_device_ids)
-        ],
-    }
-    topology_path = tmp_path / "topology.json"
-    topology_path.write_text(json.dumps(topology), encoding="utf-8")
-    _run_cross_l3_topology(topology_path, sys.executable, mpirun_path=launcher)
+def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, capfd, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    hook = NodeStartupHook(f"{_SCENE_MODULE}:_coexisting_domain_hook")
+    nodes = [WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]) for device in st_device_ids]
+    with Worker(
+        WorkerSpec(4, children=nodes),
+        platform=st_platform,
+        transport="mpi",
+        startup_hook=hook,
+        startup_timeout_s=50,
+        session_timeout_s=20,
+    ) as worker:
+        launch = worker._owned_mpi_launch
+        _cross_l3_domain_controller(worker, st_platform)
+    _check_clean_shutdown(launch, capfd)
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -393,10 +379,10 @@ def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi)
 @pytest.mark.direct_mpi
 def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_device_ids, require_mpi, capfd):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"device_ids": st_device_ids, "platform": st_platform}]}
-    with Worker(level=4, deployment=deployment) as worker:
+    node = WorkerSpec(3, name="node", worker_id=7, children=[WorkerSpec(2, device_id=st_device_ids[0], worker_id=25)])
+    with Worker(WorkerSpec(4, children=[node]), platform=st_platform, transport="mpi") as worker:
         launch = worker._owned_mpi_launch
-        _run_l4_host_tasks(worker, _build_chip_callable(st_platform, RUNTIME), [(0, 0)], host_cases())
+        _run_l4_host_tasks(worker, _build_chip_callable(st_platform, RUNTIME), [(7, 25)], host_cases())
     _check_clean_shutdown(launch, capfd)
 
 
@@ -406,9 +392,10 @@ _intermediates = {}
 
 def _routed_vector_add(orch, args, cfg):
     session = orch._worker._mpi_direct_session
-    expected_chip = session.topology.executor_for_rank(args.scalar(6))
+    expected_chip = session.topology.executor_for_rank(args.scalar(2))
     assert session.parent_rank == expected_chip.parent_rank
-    owner = expected_chip.worker_id
+    owner = args.scalar(0)
+    assert owner == expected_chip.public_worker_id
     if not args.tensor_count():
         orch.free(_intermediates.pop(owner))
         return
@@ -421,27 +408,29 @@ def _routed_vector_add(orch, args, cfg):
     first.add_tensor(args.tensor(0), TensorArgType.INPUT)
     first.add_tensor(args.tensor(1), TensorArgType.INPUT)
     first.add_tensor(intermediate, TensorArgType.OUTPUT_EXISTING)
-    orch.submit_next_level(get_inner_handle(_digest_from_args(args).hex()), first, cfg, worker=args.scalar(4))
+    chip = args.handle(0)
+    orch.submit_next_level(chip, first, cfg, worker=owner)
     second = TaskArgs()
     second.add_tensor(intermediate, TensorArgType.INPUT)
     second.add_tensor(args.tensor(1), TensorArgType.INPUT)
     second.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
-    _add_digest_scalars(second, _digest_from_args(args))
-    second.add_scalar(args.scalar(4))
-    remote_l3_vector_orch(orch, second, cfg)
+    orch.submit_next_level(chip, second, cfg, worker=owner)
 
 
 def _run_l4_host_tasks(worker, program, routes, cases):
-    chip = worker.register(program)
+    programs = {node.worker_id: worker.register(program, subtree=node) for node in worker.topology.workers}
     topology = worker._owned_mpi_launch.topology
-    nodes = topology.children_of(0)
-    dispatcher = RemoteCallable(f"{_SCENE_MODULE}:_routed_vector_add")
-    target = worker.register(dispatcher, workers=[n.worker_id for n in nodes])
+    chips = {
+        (node.public_worker_id, chip.public_worker_id): chip
+        for node in topology.children_of(0)
+        for chip in topology.children_of(node.rank)
+    }
+    target = worker.register(f"{_SCENE_MODULE}:_routed_vector_add", workers=worker.topology.workers)
     worker.init()
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
     def graph(orch, args, cfg):
-        orch.submit_next_level(target, args, cfg, worker=args.scalar(5))
+        orch.submit_next_level(target, args, cfg, worker=args.scalar(1))
 
     for iteration in range(2):
         for index, (node, device) in enumerate(routes):
@@ -452,13 +441,13 @@ def _run_l4_host_tasks(worker, program, routes, cases):
                     view[:] = value
                 direction = TensorArgType.OUTPUT if position == 2 else TensorArgType.INPUT
                 task.add_tensor(buffer.tensor((ELEMENTS,), DataType.FLOAT32), direction)
-            expected = topology.children_of(nodes[node].rank)[device]
+            expected = chips[node, device]
             release = TaskArgs()
             for request in (task, release):
-                _add_digest_scalars(request, bytes(chip.digest))
                 request.add_scalar(device)
                 request.add_scalar(node)
                 request.add_scalar(expected.rank)
+                request.add_handle(programs[node])
             worker.run(graph, args=task)
             worker.run(graph, args=release)
             with buffers[2].host_view() as view:
@@ -466,6 +455,32 @@ def _run_l4_host_tasks(worker, program, routes, cases):
     for buffer in buffers:
         worker.release_buffer(buffer)
         assert buffer.closed
+
+
+def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:
+    expected = [(0, None, "L4"), *((spec.rank, spec.public_worker_id, spec.role) for spec in topology.executors)]
+    if set(reports) != {rank for rank, _worker_id, _role in expected}:
+        raise AssertionError(f"incomplete cleanup report ranks: {sorted(reports)}")
+    reference = reports[0]
+    if not reference.job_id or reference.session_id <= 0:
+        raise AssertionError("invalid cleanup job/session identity")
+    for rank, worker_id, role in expected:
+        report = reports[rank]
+        if (report.rank, report.worker_id, report.role, report.job_id, report.session_id) != (
+            rank,
+            worker_id,
+            role,
+            reference.job_id,
+            reference.session_id,
+        ):
+            raise AssertionError(f"rank {rank} cleanup identity mismatch: {report}")
+        if report.sequence != 2:
+            raise AssertionError(f"rank {rank} incomplete cleanup report: sequence={report.sequence}")
+        expected_command = "not_observed" if rank == 0 else "observed"
+        if report.command != expected_command:
+            raise AssertionError(f"rank {rank} shutdown command mismatch: {report.command}")
+        if report.cleanup != "succeeded" or report.failures:
+            raise AssertionError(f"rank {rank} cleanup did not succeed: {report}")
 
 
 def _check_clean_shutdown(launch, capfd):
@@ -490,15 +505,26 @@ def _check_l4_compute(
 ):
     local_device, remote_device = devices
     if split_l3:
-        children = [{"device_ids": [local_device]}, {"host": remote_host, "device_ids": [remote_device]}]
+        children = [
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=local_device)]),
+            WorkerSpec(3, host=remote_host, children=[WorkerSpec(2, device_id=remote_device)]),
+        ]
         routes = [(0, 0), (1, 0)]
     else:
-        children = [{"device_ids": [local_device, remote_device], "device_ips": [None, remote_host]}]
+        children = [
+            WorkerSpec(
+                3,
+                children=[
+                    WorkerSpec(2, device_id=local_device),
+                    WorkerSpec(2, device_id=remote_device, host=remote_host),
+                ],
+            )
+        ]
         routes = [(0, 0), (0, 1)]
     with Worker(
-        level=4,
+        WorkerSpec(4, host=controller_host, children=children),
         platform=platform,
-        deployment={"controller_host": controller_host, "children": children},
+        transport="mpi",
         mpi_python_executable=mpi_python_executable,
         startup_timeout_s=startup_timeout_s,
     ) as worker:
@@ -554,7 +580,7 @@ def test_network1_declarative_l4_compute(
         (st_device_ids[0], st_network1_remote_device_ids[0]),
         split_l3=split_l3,
         controller_host=controller_host,
-        remote_host=st_network1_peer.endpoint.rsplit(":", 1)[0],
+        remote_host=st_network1_peer.host,
         mpi_python_executable=mpi_python,
         startup_timeout_s=st_network1_peer.session_timeout_s,
     )
@@ -574,12 +600,12 @@ def _cleanup_rows(output):
 @pytest.mark.direct_mpi
 def test_l4_mpi_remote_registration_failure_closes_every_rank(st_platform, st_device_ids, require_mpi, capfd):
     require_mpi(native=True, default_mpich=True)
-    children = [{"device_ids": [device]} for device in st_device_ids]
-    with Worker(level=4, platform=st_platform, deployment={"children": children}) as worker:
+    children = [WorkerSpec(3, children=[WorkerSpec(2, device_id=d)]) for d in st_device_ids]
+    with Worker(WorkerSpec(4, children=children), platform=st_platform, transport="mpi") as worker:
         launch = worker._owned_mpi_launch
         assert launch is not None
-        worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[0])
-        worker.register(RemoteCallable(f"{_SCENE_MODULE}:missing_dispatcher"), workers=[1])
+        worker.register(remote_l3_vector_orch, workers=[0])
+        worker.register(f"{_SCENE_MODULE}:missing_dispatcher", workers=[1])
         with pytest.raises(RuntimeError, match="missing_dispatcher"):
             worker.init()
     _check_clean_shutdown(launch, capfd)
@@ -592,11 +618,14 @@ def _exit_l3(_orch, _args, _cfg):
 
 def _run_l4_executor_exit(device):
     worker = Worker(
-        level=4, platform="a5sim", deployment={"children": [{"device_ids": [device]}]}, remote_session_timeout_s=5
+        WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=device)])]),
+        platform="a5sim",
+        transport="mpi",
+        session_timeout_s=5,
     )
     launch = worker._owned_mpi_launch
     assert launch is not None
-    target = worker.register(RemoteCallable(f"{_SCENE_MODULE}:_exit_l3"), workers=[0])
+    target = worker.register(_exit_l3, workers=[0])
 
     def graph(orch, _args, cfg):
         orch.submit_next_level(target, TaskArgs(), cfg, worker=0)
@@ -628,25 +657,6 @@ def test_l4_mpi_executor_exit_fails_run_without_claiming_cleanup(st_device_ids, 
     assert l3["cleanup"] == "unknown"
 
 
-def _run_cross_l3_topology(topology_path, python_executable, *, mpirun_path="mpirun"):
-    topology = json.loads(topology_path.read_text(encoding="utf-8"))
-    reports = {}
-    assert (
-        run_supervisor(
-            str(topology_path),
-            f"{_SCENE_MODULE}:_cross_l3_domain_controller",
-            mpirun_path=mpirun_path,
-            python_executable=python_executable,
-            startup_by_rank={
-                1: {"startup_hook": NodeStartupHook(f"{_SCENE_MODULE}:_coexisting_domain_hook").to_manifest()}
-            },
-            cleanup_reports=reports,
-        )
-        == 0
-    )
-    _check_cleanup_reports(MpiDirectTopology.from_dict(expand_l4_mpi_topology(topology)[0]), reports)
-
-
 def _device_spec(device_ids) -> str:
     return ",".join(str(device_id) for device_id in device_ids)
 
@@ -665,19 +675,22 @@ def test_vector_add_mpi_direct_l3(
     st_network1_logs,
     require_mpi,
     network1_mpi,
+    capfd,
 ):
-    mpirun = require_mpi(native=True)
+    require_mpi(native=True, default_mpich=True)
     local_ip, mpi_python = network1_mpi
-    remote_host, _daemon_port = st_network1_peer.endpoint.rsplit(":", 1)
-    rc = run(
+    program = _build_chip_callable(st_platform, RUNTIME)
+    with make_worker(
         local_host=local_ip,
-        remote_host=remote_host,
+        remote_host=st_network1_peer.host,
         python_executable=mpi_python,
         local_devices=_device_spec(st_device_ids),
         remote_devices=_device_spec(st_network1_remote_device_ids),
         platform=st_platform,
+        runtime=RUNTIME,
         startup_timeout=st_network1_peer.session_timeout_s,
         session_timeout=st_network1_peer.session_timeout_s,
-        mpirun_path=mpirun,
-    )
-    assert rc == 0
+    ) as worker:
+        launch = worker._owned_mpi_launch
+        run(worker, program)
+    _check_clean_shutdown(launch, capfd)

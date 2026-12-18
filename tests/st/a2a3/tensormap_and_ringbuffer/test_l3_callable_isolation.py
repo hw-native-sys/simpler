@@ -35,6 +35,7 @@ import os
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable
 from simpler.worker import Worker
@@ -181,7 +182,10 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
     """One worker serves several callables, including a callable dispatched again later."""
     device = int(st_device_ids[0])
     worker = Worker(
-        l2_transport="mailbox", level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]),
+        transport="mailbox",
+        platform=st_platform,
+        runtime=_RUNTIME,
     )
     # Guard from construction, not from init(): a register() or init() that raises
     # still owes teardown. init() "raises after a bounded rollback that reaps the
@@ -226,10 +230,8 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_devi
     sequence = ["X", "Y", "X"]
     for i, kind in enumerate(sequence):
         worker = Worker(
-            l2_transport="mailbox",
-            level=3,
-            device_ids=[int(st_device_ids[0])],
-            num_sub_workers=0,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+            transport="mailbox",
             platform=st_platform,
             runtime=_RUNTIME,
         )

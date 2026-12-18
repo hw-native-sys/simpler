@@ -25,6 +25,8 @@ import threading
 import weakref
 from pathlib import Path
 
+from simpler import WorkerSpec
+
 HERE = Path(__file__).resolve().parent
 SHAPE = (128, 128)
 COUNT = 128 * 128
@@ -153,7 +155,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3", successor_runtime=None
     stream = torch.npu.Stream(device=device)
     helpers = _helpers()
     bridge = helpers._load_bridge(bridge_path)
-    first_worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    first_worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     state: dict = dict(device=device, frames=[], workers=[], callbacks=[], closed=[], context=_current_context())
     state["config"] = helpers._default_call_config()
     _UNPROVEN[id(state)] = state
@@ -171,7 +173,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3", successor_runtime=None
             worker = (
                 first_worker
                 if generation == 0
-                else Worker(level=2, device_id=device, platform=platform, runtime=runtimes[generation])
+                else Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtimes[generation])
             )
             state["workers"].append(worker)
             handles = {name: worker.register(specs[runtimes[generation]][name]) for name in order}
