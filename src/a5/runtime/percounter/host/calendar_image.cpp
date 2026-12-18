@@ -12,10 +12,7 @@
 #include "calendar_image.h"
 
 #include <algorithm>
-#include <charconv>
-#include <set>
 #include <string>
-#include <istream>
 #include <map>
 #include <unordered_set>
 #include <utility>
@@ -28,64 +25,9 @@
 
 namespace simpler::percounter {
 
-uint64_t CalendarClaimSignature::finish(const std::vector<std::vector<int32_t>> &fanins) {
-    // The heap planner may reuse storage between DAG-ordered calls. Only
-    // unordered overlaps can change the offline admission decision. Include
-    // read/read overlaps too: the packed payload no longer carries access tags.
-    std::vector<size_t> visited(fanins.size(), SIZE_MAX);
-    std::vector<int32_t> pending;
-    for (size_t t = 0; t < fanins.size(); ++t) {
-        pending = fanins[t];
-        while (!pending.empty()) {
-            const auto p = pending.back();
-            pending.pop_back();
-            if (visited[p] == t) continue;
-            visited[p] = t;
-            pending.insert(pending.end(), fanins[p].begin(), fanins[p].end());
-        }
-        for (size_t u = 0; u < t; ++u) {
-            if (visited[u] == t) continue;
-            for (size_t i = view_starts[t]; i < view_starts[t + 1]; ++i) {
-                for (size_t j = view_starts[u]; j < view_starts[u + 1]; ++j) {
-                    if (std::max(views[i][0], views[j][0]) < std::min(views[i][1], views[j][1])) {
-                        word(i);
-                        word(j);
-                    }
-                }
-            }
-        }
-    }
-    return hash;
-}
-
-bool read_calendar_claim_contract(
-    std::istream &input, uint64_t content_hash, uint64_t graph_hash, size_t calls, std::vector<bool> &movable
-) {
-    const auto parse_hash = [](const std::string &token, uint64_t &out) {
-        const char *end = token.data() + token.size();
-        const auto result = std::from_chars(token.data(), end, out, 16);
-        return token.size() == 16 && result.ec == std::errc{} && result.ptr == end;
-    };
-    std::string format, token, bits;
-    uint64_t declared = 0;
-    if (!(input >> format >> token) || format != "per-call-v1" || !parse_hash(token, declared) || !declared ||
-        declared != content_hash)
-        return false;
-    std::set<uint64_t> seen;
-    std::vector<bool> selected;
-    while (input >> token) {
-        uint64_t key = 0;
-        if (!parse_hash(token, key) || !seen.insert(key).second || !(input >> bits)) return false;
-        if (bits == "-") bits.clear();
-        if (bits.find_first_not_of("01") != std::string::npos) return false;
-        if (key != graph_hash) continue;
-        if (bits.size() != calls) return false;
-        for (char bit : bits)
-            selected.push_back(bit == '1');
-    }
-    if (input.bad() || !input.eof() || !seen.count(graph_hash)) return false;
-    movable = std::move(selected);
-    return true;
+bool calendar_call_is_movable(const TaskInput &task, bool early_dispatch) {
+    return task.active_mask && !early_dispatch && !task.has_predicate && !task.may_defer && !task.phase_anchor &&
+           !task.inline_completed;
 }
 
 namespace {
@@ -593,6 +535,7 @@ bool assemble_range_calendar(
     const uint32_t patch_offset = graphs.invocation_count == 0 ? 0 : image.allocate<CalendarDispatchPatch>(total_tasks);
     if (graphs.invocation_count != 0 && patch_offset == 0) return false;
 
+    constexpr bool enable_batch_dispatch = false;
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     const bool has_graph = graphs.invocation_count != 0;
     if (inputs.size() > CALENDAR_COUNT_MASK - workers || (!has_graph && inputs.size() > 1)) return false;
@@ -741,13 +684,19 @@ bool assemble_range_calendar(
                 no_counter[task] = true;
             }
         }
-        if (dynamic) {
-            // The template also cached the barrier-only shortcut in the physical producer rows.
+        if (!enable_batch_dispatch || dynamic) {
+            // Apply execution policy to the image copy, preserving the cached planning template.
             for (size_t i = 0; i < plan.rows.size(); ++i) {
-                if (!polled[percounter_order_task_id(plan.rows[i].entry)]) continue;
-                const auto offset = static_cast<uint32_t>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
+                const auto offset = static_cast<uint32_t>(rows_offset + i * sizeof(CalendarExecutionRow));
                 auto row = image.load<CalendarExecutionRow>(offset);
-                row.flags &= ~CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+                const bool needs_done = dynamic && polled[percounter_order_task_id(plan.rows[i].entry)];
+                const bool disable_window = !enable_batch_dispatch && percounter_window_row(row);
+                if (!disable_window && !needs_done) continue;
+                if (disable_window) {
+                    row.flags &= ~CALENDAR_EXEC_WINDOW;
+                    row.mix_delta &= ~(CALENDAR_WINDOW_MASK << CALENDAR_WINDOW_SHIFT);
+                }
+                if (needs_done) row.flags &= ~CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
                 image.store(offset, row);
             }
         }

@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
-#include <fstream>
+#include <string>
 #include <set>
 #include <map>
 #include <mutex>
@@ -290,65 +290,6 @@ struct CalendarTaskImage {
     }
 };
 
-// phase.task_ids are the global submission IDs, including gaps left by
-// dependency-only tasks. The phase stores predecessor indices locally.
-inline bool bind_claim_calls(
-    std::istream &contract, uint64_t callable, const CalendarPhase &phase,
-    const std::vector<SchedulerTaskMetadata> &metadata, SharedMemoryHandle &memory, std::vector<bool> &movable
-) {
-    CalendarClaimSignature graph;
-    graph.word(phase.task_ids.size());
-    if (!std::is_sorted(phase.task_ids.begin(), phase.task_ids.end())) return false;
-    std::vector<uint32_t> parents;
-    for (size_t i = 0; i < phase.task_ids.size(); ++i) {
-        const auto id = phase.task_ids[i];
-        const auto &m = metadata[id];
-        const auto &slot = memory.header->tasks.get_slot_state_by_task_id(id);
-        const auto &payload = slot.to_payload();
-        graph.word(id);
-        for (unsigned role = 0; role < 3; ++role) {
-            graph.word((m.active_mask.raw() & (1U << role)) ? 1U + m.kernel_ids[role] : 0);
-        }
-        graph.word(phase.tasks[i].block_num);
-        graph.word(slot.task_attrs.allow_early_resolve());
-        parents.clear();
-        for (int32_t p : phase.fanins[i])
-            parents.push_back(phase.task_ids[p]);
-        std::sort(parents.begin(), parents.end());
-        parents.erase(std::unique(parents.begin(), parents.end()), parents.end());
-        graph.word(parents.size());
-        for (auto p : parents)
-            graph.word(p);
-        graph.word(payload.tensor_count);
-        for (int32_t j = 0; j < payload.tensor_count; ++j) {
-            const auto &t = payload.tensor_data()[j];
-            for (const char *name = get_dtype_name(t.dtype); *name; ++name)
-                graph.word(*name);
-            graph.word(0);
-            graph.word(t.ndims);
-            graph.word(t.start_offset);
-            for (uint32_t axis = 0; axis < t.ndims; ++axis) {
-                graph.word(t.shapes[axis]);
-                graph.word(t.strides[axis]);
-            }
-            const auto width = get_element_size(t.dtype);
-            if (!width || t.start_offset > (UINT64_MAX - t.buffer.addr) / width) return false;
-            const uint64_t start = t.buffer.addr + t.start_offset * width;
-            const uint64_t extent = t.extent_elem();
-            if (extent > (UINT64_MAX - start) / width) return false;
-            graph.views.push_back({start, start + extent * width});
-        }
-        graph.view_starts.push_back(graph.views.size());
-    }
-    const auto key = graph.finish(phase.fanins);
-    if (read_calendar_claim_contract(contract, callable, key, phase.task_ids.size(), movable)) return true;
-    LOG_ERROR(
-        "A5 calendar: invalid claim contract for callable %016" PRIx64 " graph %016" PRIx64 " (%zu calls)", callable,
-        key, phase.task_ids.size()
-    );
-    return false;
-}
-
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
@@ -470,14 +411,26 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     std::vector<bool> movable;
-    if (const char *path = std::getenv("SIMPLER_CALENDAR_CLAIM_CONTRACT");
-        path && phases.size() == 1 && graph.invocations.empty()) {
-        std::ifstream contract(path);
-        if (!bind_claim_calls(
-                contract, runtime->callable_content_hash(), phases.front(), task_metadata, host_sm_handle, movable
-            )) {
-            return PTO_RUNTIME_ERR_INTERNAL;
+    if (phases.size() == 1 && graph.invocations.empty()) {
+        const auto &phase = phases.front();
+        movable.reserve(phase.task_ids.size());
+        const bool audit = std::getenv("SIMPLER_CALENDAR_CLAIM_AUDIT") != nullptr;
+        for (size_t i = 0; i < phase.task_ids.size(); ++i) {
+            const auto id = phase.task_ids[i];
+            const auto &task = phase.tasks[i];
+            const auto &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(id);
+            movable.push_back(calendar_call_is_movable(task, slot.task_attrs.allow_early_resolve()));
         }
+        if (audit) {
+            constexpr size_t calls_per_line = 128;
+            for (size_t first = 0; first < movable.size(); first += calls_per_line) {
+                std::string bits;
+                const auto end = std::min(first + calls_per_line, movable.size());
+                for (size_t i = first; i < end; ++i) bits.push_back(movable[i] ? '1' : '0');
+                LOG_INFO("PerCounter admission first=%zu total=%zu bits=%s", first, movable.size(), bits.c_str());
+            }
+        }
+        if (std::none_of(movable.begin(), movable.end(), [](bool value) { return value; })) movable.clear();
     }
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
     for (auto &phase : phases)

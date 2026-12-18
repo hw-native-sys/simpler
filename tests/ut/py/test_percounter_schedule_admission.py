@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A schedule supplies role IDs, while source, IR and rank checks still govern admission."""
+"""Offline comparisons check schedule role IDs against the captured graph, source and IR."""
 
 import json
 
@@ -62,7 +62,7 @@ def test_schedule_must_match_each_rank(tmp_path, change):
         schedule_shapes(path, graphs, {1: ("cube", "aiv"), 2: ("vec", "aiv")})
 
 
-def test_table_cli_without_ir_writes_a_fixed_contract(tmp_path, monkeypatch):
+def test_table_cli_without_ir_reports_unknown_kernel(tmp_path, monkeypatch):
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"incores": [{"func_id": 3, "name": "cube", "core_type": "aic"}]}))
     schedule = tmp_path / "calls.csv"
@@ -85,8 +85,6 @@ def test_table_cli_without_ir_writes_a_fixed_contract(tmp_path, monkeypatch):
             str(source),
             "--graphs",
             str(capture),
-            "--fingerprint",
-            "ab",
             "--wrappers",
             str(tmp_path),
             "--out",
@@ -95,4 +93,4 @@ def test_table_cli_without_ir_writes_a_fixed_contract(tmp_path, monkeypatch):
     )
     main()
     assert json.loads((out / "decisions.json").read_text())[0][0]["reason"] == "missing-implementation-ir"
-    assert (out / "contract.txt").read_text().splitlines()[1].split()[1] == "0"
+    assert list(out.iterdir()) == [out / "decisions.json"]

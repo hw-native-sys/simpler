@@ -2999,8 +2999,19 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         // One circular pass after the last local row and cooperative handoff.
         // A ticket that is still blocked remains the responsibility of its home row.
         if (pool && row_count && !boundaries.count) {
-            if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor)) return false;
-            if (cursor && !percounter_calendar_help_range(cfg, image, bytes, *pool, 0, cursor)) return false;
+            // EXIT can arrive while another lane is scanning a pool whose tickets are all settled.
+            // Stop lending, but still perform this lane's normal exit waits and retirement.
+            constexpr uint32_t chunk_size = 16;
+            uint64_t last_poll = get_sys_cnt_aicore() - PERCOUNTER_EXIT_POLL_CYCLES;
+            for (uint32_t left = pool->row_count; left && !percounter_exit_signalled(cfg, last_poll);) {
+                uint32_t count = pool->row_count - cursor;
+                if (count > left) count = left;
+                if (count > chunk_size) count = chunk_size;
+                if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor, count)) return false;
+                left -= count;
+                cursor += count;
+                if (cursor == pool->row_count) cursor = 0;
+            }
         }
     }
     if (!percounter_calendar_wait_exit(cfg, image, bytes, lane.exit_wait_offset, lane.exit_wait_count)) return false;

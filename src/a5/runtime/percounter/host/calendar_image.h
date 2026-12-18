@@ -11,7 +11,6 @@
 
 #pragma once
 
-#include <iosfwd>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -46,19 +45,7 @@ bool calendar_completion_guards_orderable(
     const CalendarPhase &phase, const CalendarPlan &plan, const std::vector<CalendarCompletionGuard> &guards
 );
 
-// Same word encoding as the offline admission generator. Absolute allocation
-// addresses may change across binds, including DAG-ordered heap reuse.
-struct CalendarClaimSignature {
-    uint64_t hash{0xcbf29ce484222325ULL};
-    std::vector<std::array<uint64_t, 2>> views;
-    std::vector<size_t> view_starts{0};
-    void word(uint64_t value) { hash = (hash ^ value) * 0x100000001b3ULL; }
-    uint64_t finish(const std::vector<std::vector<int32_t>> &fanins);
-};
-
-bool read_calendar_claim_contract(
-    std::istream &input, uint64_t content_hash, uint64_t graph_hash, size_t calls, std::vector<bool> &movable
-);
+bool calendar_call_is_movable(const TaskInput &task, bool early_dispatch);
 
 struct RangeCalendarInput {
     const CalendarPhase *phase;
@@ -68,8 +55,8 @@ struct RangeCalendarInput {
     // may read existing live templates for this bind, but must not write back
     // into phase_templates or admit full range_images.
     bool cacheable{true};
-    // Indexed by phase-local task. A set bit certifies that once all declared inputs are ready,
-    // each block can run early, on any same-role worker, with no hidden effects or waits.
+    // Phase-local candidates from launch attributes. Shape and readable input
+    // counters are checked when building claim tables. All waits must be declared.
     const std::vector<bool> *movable_tasks{nullptr};
 };
 

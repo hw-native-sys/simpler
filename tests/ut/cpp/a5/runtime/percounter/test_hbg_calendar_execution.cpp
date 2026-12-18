@@ -31,7 +31,6 @@
 #include <future>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -1101,48 +1100,20 @@ TEST_F(CalendarDeferTest, TwoSuccessorsSettleEveryDeferredGroupOnce) {
     EXPECT_GE(second_sample.defer_completion, second_sample.defer_register);
 }
 
-TEST(CalendarCompletionGuards, ContractSelectsIndividualCallsWithinOneMatchedGraph) {
-    const std::string header = "per-call-v1 0000000000abcdef ";
-    const std::string key = "0000000000001234";
-    std::vector<bool> mask;
-    // Forty invocations of the same kernel, three with conflicting views.
-    std::string calls(40, '1');
-    for (int i : {2, 15, 39})
-        calls[i] = '0';
-    std::istringstream good(header + "000000000000abcd 0 " + key + " " + calls);
-    ASSERT_TRUE(read_calendar_claim_contract(good, 0xabcdef, 0x1234, 40, mask));
-    ASSERT_EQ(mask.size(), 40U);
-    EXPECT_EQ(std::count(mask.begin(), mask.end(), true), 37);
-    for (int i : {2, 15, 39})
-        EXPECT_FALSE(mask[i]);
-    const auto accepted = mask;
-    for (const std::string invalid : {
-             "abcdef 1 3",
-             "per-call-v1 0000000000abcdee 0000000000001234 1",
-             "per-call-v1 0000000000abcdef 0000000000005678 1",
-             "per-call-v1 0000000000abcdef 0000000000001234 x",
-             "per-call-v1 0000000000abcdef 0000000000001234 10",
-             "per-call-v1 0000000000abcdef 0000000000001234 0 0000000000001234 1",
-             "per-call-v1 0000000000abcdef 0000000000001234 0 000000000000abcd",
-         }) {
-        std::istringstream stream(invalid);
-        EXPECT_FALSE(read_calendar_claim_contract(stream, 0xabcdef, 0x1234, 1, mask));
-        EXPECT_EQ(mask, accepted);
+TEST(CalendarCompletionGuards, AdmissionUsesOnlyTheCurrentLaunch) {
+    for (uint8_t mask : {1, 2, 3, 5, 6, 7}) {
+        EXPECT_TRUE(calendar_call_is_movable(task(mask, 4), false));
+        EXPECT_FALSE(calendar_call_is_movable(task(mask, 4), true));
     }
-}
-
-TEST(CalendarCompletionGuards, ContractLayoutAllowsOrderedHeapReuseAndBindsUnorderedOverlap) {
-    const auto signature = [](uint64_t a, uint64_t b, bool ordered) {
-        CalendarClaimSignature graph;
-        graph.views = {{a, a + 16}, {b, b + 8}};
-        graph.view_starts = {0, 1, 2};
-        std::vector<std::vector<int32_t>> fanins(2);
-        if (ordered) fanins[1] = {0};
-        return graph.finish(fanins);
-    };
-    EXPECT_EQ(signature(64, 8, false), signature(1024, 4096, false));
-    EXPECT_NE(signature(64, 8, false), signature(64, 72, false));
-    EXPECT_EQ(signature(64, 8, true), signature(64, 72, true));
+    auto candidate = task(2, 4);
+    for (auto field : {&TaskInput::phase_anchor, &TaskInput::may_defer, &TaskInput::has_predicate,
+                       &TaskInput::inline_completed}) {
+        candidate.*field = true;
+        EXPECT_FALSE(calendar_call_is_movable(candidate, false));
+        candidate.*field = false;
+    }
+    candidate.active_mask = 0;
+    EXPECT_FALSE(calendar_call_is_movable(candidate, false));
 }
 
 TEST(CalendarCompletionGuards, DynamicSuccessorAddsAReadableCounterAlongsideThePhysicalBarrier) {
@@ -1196,7 +1167,10 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
     RangeCalendarImage fixed;
     ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, 4, 2, &fixed));
     const auto fixed_header = fixed.load<CalendarRangeHeader>(0);
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phase, *plan, 2, prepared));
     size_t previously_batchable = 0;
+    size_t eligible_windows = 0, emitted_windows = 0;
     const auto header = image.load<CalendarRangeHeader>(0);
     std::array<std::vector<uint32_t>, 2> home, remote;
     std::array<uint32_t, 2> pool_offsets{};
@@ -1206,16 +1180,24 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
         ASSERT_NE(range.helper_range_offset, 0U);
         if (pool_offsets[role]) EXPECT_EQ(pool_offsets[role], range.helper_range_offset);
         pool_offsets[role] = range.helper_range_offset;
+        const auto fixed_lane = fixed.load<CalendarLane>(fixed_header.lanes_offset + worker * sizeof(CalendarLane));
+        ASSERT_EQ(fixed_lane.row_count, range.row_count);
         for (uint32_t i = 0; i < range.row_count; ++i) {
+            const auto fixed_row =
+                fixed.load<CalendarExecutionRow>(fixed_lane.rows_offset + i * sizeof(CalendarExecutionRow));
+            const auto before = prepared.row(plan->indices[worker] + i);
+            const auto fixed_count = calendar_window_length(fixed_row);
+            eligible_windows += percounter_window_row(before);
+            emitted_windows += percounter_window_row(fixed_row);
+            if (fixed_count) EXPECT_EQ(fixed_count, calendar_window_length(before));
             const auto offset = image.load<uint32_t>(range.claim_offsets_offset + i * sizeof(uint32_t));
             const auto row = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
             const auto count = calendar_window_length(row);
+            EXPECT_LE(count, fixed_count);
             ASSERT_LE(i + count, range.row_count);
             for (uint32_t j = i; j < i + count; ++j)
                 EXPECT_EQ(image.load<uint32_t>(range.claim_offsets_offset + j * sizeof(uint32_t)), 0U);
             if (offset) {
-                const auto original = fixed.load<CalendarLane>(fixed_header.lanes_offset + worker * sizeof(CalendarLane));
-                const auto before = fixed.load<CalendarExecutionRow>(original.rows_offset + i * sizeof(CalendarExecutionRow));
                 previously_batchable += percounter_window_row(before);
                 EXPECT_EQ(count, 0U);
             }
@@ -1229,6 +1211,8 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
         }
     }
     EXPECT_GT(previously_batchable, 0U);
+    EXPECT_TRUE(emitted_windows == 0 || emitted_windows == eligible_windows);
+    RecordProperty("fixed_batch_windows", static_cast<int>(emitted_windows));
     for (uint32_t role = 0; role < 2; ++role) {
         const auto pool = image.load<CalendarLane>(pool_offsets[role]);
         EXPECT_EQ(pool.row_count, role == 0 ? 2U : 3U);
@@ -2311,6 +2295,94 @@ TEST_F(CalendarDeferTest, RemoteCubeCompletionAdvancesHomeClusterProgressExactly
     EXPECT_EQ(done, 1U);
 }
 
+TEST_F(CalendarDeferTest, RemoteLastBlockMustReturnBeforeConsumerCanClaim) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[3];
+        CalendarDispatch dispatch[3];
+        CalendarBlockClaim claims[3];
+        uint32_t offsets[3];
+        CalendarWait consumer_wait;
+    } program{};
+    struct Observed {
+        std::atomic<bool> entered{false}, release{false};
+        unsigned writes[2]{}, consumer_runs{};
+    } seen;
+    DispatchPayload arguments{};
+    arguments.args[0] = reinterpret_cast<uint64_t>(&seen);
+    auto *image = reinterpret_cast<const uint8_t *>(&program);
+    for (unsigned i = 0; i < 3; ++i) {
+        program.rows[i].flags = 1;
+        program.rows[i].block_index = i == 1 ? 1 : 0;
+        program.rows[i].block_count = i == 2 ? 1 : 2;
+        program.rows[i].dispatch_and_barriers = offsetof(Program, dispatch) + i * sizeof(CalendarDispatch);
+        program.dispatch[i].args_address = reinterpret_cast<uint64_t>(&arguments);
+        program.offsets[i] = offsetof(Program, claims) + i * sizeof(CalendarBlockClaim);
+    }
+    program.dispatch[0].done_add_cmd = program.dispatch[1].done_add_cmd =
+        percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    static thread_local const LaneConfig *executing_lane;
+    program.dispatch[0].kernel_entry = program.dispatch[1].kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        auto &s = *reinterpret_cast<Observed *>(args[0]);
+        const auto block = executing_lane->lane_context->local.block_idx;
+        ASSERT_EQ(executing_lane->lane_context->local.block_num, 2U);
+        ASSERT_LT(block, 2U);
+        if (block == 1) {
+            s.entered = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!s.release.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            ASSERT_TRUE(s.release.load());
+        }
+        ++s.writes[block];
+    });
+    program.dispatch[2].kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        ++reinterpret_cast<Observed *>(args[0])->consumer_runs;
+    });
+    program.claims[2].wait_count = 1;
+    program.claims[2].waits_offset = offsetof(Program, consumer_wait);
+    program.consumer_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 2};
+    CalendarLane pool{};
+    pool.rows_offset = offsetof(Program, rows);
+    pool.claim_offsets_offset = offsetof(Program, offsets);
+    pool.row_count = 3;
+    PercounterSsbufRegion local{}, remote{};
+    producer.cluster_count = 2;
+    producer.aiv_per_cluster = 2;
+    producer.cluster_lane = 1;
+    producer.bind_ssbuf(&local);
+    LaneConfig helper = producer;
+    helper.cluster_index = 1;
+    helper.bind_ssbuf(&remote);
+    auto probe = [&](const LaneConfig &cfg, unsigned row) {
+        executing_lane = &cfg;
+        return percounter_calendar_help_range(cfg, image, sizeof(program), pool, row, 1);
+    };
+
+    ASSERT_TRUE(probe(producer, 0));
+    ASSERT_EQ(done, 1U);
+    std::thread worker([&] { EXPECT_TRUE(probe(helper, 1)); });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!seen.entered && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    if (!seen.entered) {
+        seen.release = true;
+        worker.join();
+        FAIL() << "Remote worker did not enter the last block";
+    }
+    EXPECT_TRUE(probe(producer, 1));  // The helper owns the running block.
+    EXPECT_TRUE(probe(producer, 2));
+    EXPECT_EQ(seen.consumer_runs, 0U);
+    EXPECT_EQ(done, 1U);
+    seen.release = true;
+    worker.join();
+    EXPECT_EQ(program.claims[1].state, calendar_claim_finished(helper));
+    EXPECT_EQ(done, 2U);
+    ASSERT_TRUE(probe(producer, 2));
+    ASSERT_TRUE(probe(helper, 2));
+    EXPECT_EQ(seen.writes[0], 1U);
+    EXPECT_EQ(seen.writes[1], 1U);
+    EXPECT_EQ(seen.consumer_runs, 1U);
+}
+
 TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
     struct Program {
         CalendarRangeHeader header;
@@ -2678,6 +2750,33 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_EQ(ticket_args.args[0], 2);
     EXPECT_GE(program.claims[0].state, 2U);
     EXPECT_EQ(program.claims[1].state, 0U);
+    EXPECT_GE(program.claims[2].state, 2U);
+    // The ready home row publishes EXIT before an otherwise useful retirement lap.
+    program.home_call.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        *reinterpret_cast<uint32_t *>(args[1]) = AICORE_LIFECYCLE_EXIT_BIT;
+    });
+    home_args.args[1] = reinterpret_cast<int64_t>(&lifecycle);
+    for (auto &claim : program.claims) claim = {};
+    lifecycle = done = 0;
+    ticket_args.args[0] = 0;
+    ASSERT_TRUE(run(one));
+    EXPECT_EQ(ticket_args.args[0], 0);
+    for (const auto &claim : program.claims) EXPECT_EQ(claim.state, 0U);
+
+    // EXIT arriving during the first chunk suppresses the wrapped chunk.
+    program.home_call.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    ticket_args.args[1] = reinterpret_cast<int64_t>(&lifecycle);
+    program.ticket_call.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        ++args[0];
+        *reinterpret_cast<uint32_t *>(args[1]) = AICORE_LIFECYCLE_EXIT_BIT;
+        const auto start = get_sys_cnt_aicore();
+        while (get_sys_cnt_aicore() - start < PERCOUNTER_EXIT_POLL_CYCLES) {}
+    });
+    lifecycle = 0;
+    ASSERT_TRUE(run(one));
+    EXPECT_EQ(ticket_args.args[0], 2);
+    EXPECT_EQ(program.claims[0].state, 0U);
+    EXPECT_GE(program.claims[1].state, 2U);
     EXPECT_GE(program.claims[2].state, 2U);
 }
 

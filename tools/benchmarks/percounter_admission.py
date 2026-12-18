@@ -6,17 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Generate a per-call admission contract and per-call report from a compiled graph.
+"""Compare captured calls against source and IR for offline diagnostics only.
 
-Run once per bound callable with its kernel catalog, orchestration, wrappers
-and one deps.json per rank. For a table-driven submit, pass the existing
-C/V/MIX schedule CSV and JSON incores catalog. Its kernel slots identify
-calls; only the orchestration and implementation checks can certify them.
-The callable fingerprint is an output binding supplied by the packer; it has
-no bearing on admission. Use a coherent capture of a single compilation and
-launch configuration, with all ranks' bound tensor views. Recompute on changes
-to layouts or communication contracts. Only plain generated wrappers and the
-documented subset of textual IR are analyzed; unsupported calls remain fixed.
+PerCounter builds its pools directly from the submitted graph on the host.
 """
 
 import argparse
@@ -170,8 +162,7 @@ def read_ir(path):
         }
 
 
-def ir_reason(name, files, wrapper, *, unit=None):
-    mix_role = unit is not None
+def ir_reason(name, files, wrapper, *, unit=None, preserve_subrole=False):
     unit = unit or name
     primary = files.get(f"ptoas/{unit}.pto")
     if primary is None:
@@ -201,7 +192,7 @@ def ir_reason(name, files, wrapper, *, unit=None):
         r"\w+ \w+ = static_cast<\w+>\(\w+->(?:shapes|strides)\[\d+\]\);",
         re.escape(name) + r"\([\w, ]*\);",
     ]
-    if mix_role:
+    if preserve_subrole:
         # Migration preserves AIV0 versus AIV1 within the destination cluster.
         plain_lines.append(r"int32_t \w+ = get_sub_block_id\(args\);")
     adapter = re.compile("|".join(f"(?:{rule})" for rule in plain_lines))
@@ -309,6 +300,15 @@ def extent(arg, bases):
     return lo, hi + width, arg["type"] != "INPUT"
 
 
+def implementation_units(ir):
+    units = defaultdict(list)
+    for path, body in ir.items():
+        if path.startswith("ptoas/"):
+            for name in re.findall(r"^\s*func\.func (?:private )?@(\w+)\([^\n]*\{\s*$", body, re.M):
+                units[name].append(Path(path).stem)
+    return units
+
+
 def analyze(graphs, catalog, sites, ir, wrappers):
     evidence = {}
     for k, (name, role) in catalog.items():
@@ -319,13 +319,7 @@ def analyze(graphs, catalog, sites, ir, wrappers):
             reason = ir_reason(name, ir, wrappers.get((role, name), ""))
         evidence[k] = reason
 
-    # A compiler can emit all physical roles into one .pto translation unit.
-    # Index definitions (not declarations or arbitrary references) by symbol.
-    units = defaultdict(list)
-    for path, body in ir.items():
-        if path.startswith("ptoas/"):
-            for symbol in re.findall(r"^\s*func\.func (?:private )?@(\w+)\([^\n]*\{\s*$", body, re.M):
-                units[symbol].append(Path(path).stem)
+    units = implementation_units(ir)
     for shape, calls in sites.items():
         if not isinstance(shape, tuple):
             continue
@@ -341,7 +335,7 @@ def analyze(graphs, catalog, sites, ir, wrappers):
                     reason = "ambiguous-ir-definition"
                 else:
                     unit = units[name][0] if units[name] else name
-                    reason = ir_reason(name, ir, wrappers.get((role, name), ""), unit=unit)
+                    reason = ir_reason(name, ir, wrappers.get((role, name), ""), unit=unit, preserve_subrole=True)
         evidence[shape] = reason
 
     reports = []
@@ -349,93 +343,6 @@ def analyze(graphs, catalog, sites, ir, wrappers):
         reasons, ids = analyze_rank(graph, catalog, evidence)
         reports.append([dict(task=t, kernels=ids[t], reason=reason) for t, reason in sorted(reasons.items())])
     return reports
-
-
-def graph_signature(graph):
-    """Mirror the single ordinary Calendar phase, using global submission IDs."""
-    tasks = {int(t["task_id"]): t for t in graph["tasks"]}
-    bases = {v["tensor_id"]: int(v["buffer_addr"]) for v in graph["tensors"]}
-    parents = defaultdict(set)
-    for edge in graph["edges"]:
-        parents[int(edge["succ"])].add(int(edge["pred"]))
-    # Calendar folds dependency-only nodes before making a phase. Their
-    # executable inputs remain visible even when the intermediate node is gone.
-    visible = {}
-    for t in TopologicalSorter(parents).static_order():
-        visible[t] = {t} if t in tasks else set().union(*(visible[u] for u in parents[t]))
-    digest = 0xCBF29CE484222325
-
-    def word(value):
-        nonlocal digest
-        digest = ((digest ^ value) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-
-    intervals = {}
-    index = 0
-    word(len(tasks))
-    for t, task in sorted(tasks.items()):
-        deps = sorted(set().union(*(visible[u] for u in parents[t])))
-        for value in (
-            t,
-            *[k + 1 for k in task["kernel_ids"]],
-            task["block_num"],
-            task["early_dispatch"],
-            len(deps),
-            *deps,
-        ):
-            word(value)
-        word(len(task["args"]))
-        intervals[t] = []
-        for arg in task["args"]:
-            for char in arg["dtype"].encode("ascii"):
-                word(char)
-            word(0)
-            word(len(arg["shape"]))
-            word(int(arg["start_offset"]))
-            for size, stride in zip(arg["shape"], arg["strides"], strict=True):
-                word(size)
-                word(stride)
-            start, end, _ = extent(arg, bases)
-            intervals[t].append((index, start, end))
-            index += 1
-
-    # The live heap may reuse physical storage between ordered calls. Match
-    # the pairs that overlap without a dependency path, jointly on all views.
-    ancestors = ancestry(graph)
-    previous = []
-    for t, views in intervals.items():
-        for u in previous:
-            if u in ancestors.get(t, ()):
-                continue
-            for i, lo, hi in views:
-                for j, other_lo, other_hi in intervals[u]:
-                    if max(lo, other_lo) < min(hi, other_hi):
-                        word(i)
-                        word(j)
-        previous.append(t)
-    return digest
-
-
-def claim_contract(graphs, reports, fingerprint):
-    # Identical layouts share a record. If their declarations differ, a bit
-    # is enabled only when every indistinguishable rank certified that call.
-    variants = {}
-    keys = []
-    for graph, rows in zip(graphs, reports, strict=True):
-        key = graph_signature(graph)
-        keys.append(key)
-        mask = [row["reason"] is None for row in rows]
-        if key in variants:
-            mask = [a and b for a, b in zip(variants[key], mask, strict=True)]
-        variants[key] = mask
-    for key, rows in zip(keys, reports, strict=True):
-        for row, allowed in zip(rows, variants[key], strict=True):
-            if row["reason"] is None and not allowed:
-                row["reason"] = "same-call-rejected-on-indistinguishable-rank"
-    lines = [f"per-call-v1 {fingerprint:016x}"]
-    for key, mask in sorted(variants.items()):
-        bits = "".join("1" if bit else "0" for bit in mask)
-        lines.append(f"{key:016x} {bits or '-'}")
-    return "\n".join(lines) + "\n"
 
 
 def analyze_rank(graph, catalog, evidence):
@@ -478,27 +385,20 @@ def analyze_rank(graph, catalog, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("config", "wrappers", "orchestration", "out"):
+    for flag in ("config", "wrappers", "out", "orchestration"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--schedule", type=Path, help="C/V/MIX schedule CSV for a table-driven submission site")
-    parser.add_argument("--ir", type=Path, help="PTO IR archive; calls without implementation evidence remain fixed")
-    parser.add_argument("--graphs", required=True, nargs="+", type=Path)
-    parser.add_argument("--fingerprint", required=True, type=lambda s: int(s, 16))
+    parser.add_argument("--ir", type=Path, help="PTO IR archive for the offline comparison")
+    parser.add_argument("--graphs", nargs="+", type=Path, required=True, help="captured rank graphs")
     args = parser.parse_args()
-    if not 0 < args.fingerprint < 2**64:
-        parser.error("expected a nonzero 64-bit callable fingerprint")
-    graphs = [json.loads(p.read_text()) for p in args.graphs]
     catalog = kernel_catalog(args.config)
-    shapes = schedule_shapes(args.schedule, graphs, catalog) if args.schedule else None
-    reports = analyze(
-        graphs,
-        catalog,
-        ordinary_submissions(args.orchestration.read_text(), table_shapes=shapes),
-        read_ir(args.ir) if args.ir else {},
-        {(p.parent.name, p.stem): p.read_text() for p in args.wrappers.glob("*/*.cpp")},
-    )
+    ir = read_ir(args.ir) if args.ir else {}
+    wrappers = {(p.parent.name, p.stem): p.read_text() for p in args.wrappers.glob("*/*.cpp")}
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "contract.txt").write_text(claim_contract(graphs, reports, args.fingerprint))
+    graphs = [json.loads(p.read_text()) for p in args.graphs]
+    shapes = schedule_shapes(args.schedule, graphs, catalog) if args.schedule else None
+    sites = ordinary_submissions(args.orchestration.read_text(), table_shapes=shapes)
+    reports = analyze(graphs, catalog, sites, ir, wrappers)
     (args.out / "decisions.json").write_text(json.dumps(reports, indent=2) + "\n")
     for rank, rows in enumerate(reports):
         print(rank, Counter(row["reason"] and row["reason"].split(":")[0] or "candidate" for row in rows))
