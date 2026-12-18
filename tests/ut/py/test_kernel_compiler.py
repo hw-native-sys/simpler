@@ -246,7 +246,7 @@ def test_incore_cache_includes_rdma_backend_by_architecture(monkeypatch, platfor
     assert compiler.incore_compile_cache_token("aiv") != default
 
 
-@pytest.mark.parametrize("platform", ["a5", "a2a3"])
+@pytest.mark.parametrize("platform", ["a5", "a2a3", "a6"])
 @pytest.mark.parametrize("link_fails", [False, True])
 def test_incore_linker_orders_entry_and_cleans_up(monkeypatch, tmp_path, platform, link_fails):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
@@ -260,6 +260,10 @@ def test_incore_linker_orders_entry_and_cleans_up(monkeypatch, tmp_path, platfor
     flags = token["flags"]
     assert isinstance(flags, list)
     assert "-ffunction-sections" in flags
+    backend = {"a2a3": "IN_DIE", "a5": "HNS_1825"}.get(platform)
+    assert [flag for flag in flags if flag.startswith("-DPTO_RDMA")] == (
+        ["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"] if backend else []
+    )
     linker = token["linker"]
     assert isinstance(linker, dict)
     scripts = []

@@ -185,3 +185,16 @@ class TestShlexJoinSafety:
         flags_arg = next(a for a in args if a.startswith("-DCMAKE_C_FLAGS="))
         # shlex.join must re-quote the path so CMake re-parses it as one token.
         assert "'/opt/my compilers/compat'" in flags_arg
+
+
+@pytest.mark.parametrize(("platform", "arch"), [("a5", "dav-c310"), ("a6", "dav-920r1")])
+@pytest.mark.parametrize(("core", "suffix"), [("aic", "cube"), ("aiv", "vec")])
+def test_calendar_incore_target(monkeypatch, tmp_path, platform, arch, core, suffix):
+    from simpler_setup import toolchain  # noqa: PLC0415
+
+    (tmp_path / "bin").mkdir()
+    for name in ("ccec", "ld.lld"):
+        (tmp_path / "bin" / name).touch()
+    monkeypatch.setattr(toolchain.env_manager, "get", lambda key: str(tmp_path))
+    flags = toolchain.CCECToolchain(platform).get_compile_flags(core)
+    assert f"--cce-aicore-arch={arch}-{suffix}" in flags

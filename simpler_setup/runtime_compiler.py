@@ -18,6 +18,7 @@ from typing import Callable, Optional, Union
 from simpler import env_manager
 
 from .environment import PROJECT_ROOT
+from .platform_info import parse_platform
 from .toolchain import Aarch64GxxToolchain, CCECToolchain, GxxToolchain, Toolchain
 
 logger = logging.getLogger(__name__)
@@ -150,19 +151,8 @@ class RuntimeCompiler:
         # by RuntimeBuilder (#1403) — never via os.environ.
         self.pto_isa_root: Optional[str] = None
 
-        # Map platform name to architecture path
-        if platform == "a2a3":
-            self.platform_dir = self.project_root / "src" / "a2a3" / "platform" / "onboard"
-        elif platform == "a2a3sim":
-            self.platform_dir = self.project_root / "src" / "a2a3" / "platform" / "sim"
-        elif platform == "a5":
-            self.platform_dir = self.project_root / "src" / "a5" / "platform" / "onboard"
-        elif platform == "a5sim":
-            self.platform_dir = self.project_root / "src" / "a5" / "platform" / "sim"
-        elif platform == "wsesim":
-            self.platform_dir = self.project_root / "src" / "wse" / "platform" / "sim"
-        else:
-            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, wsesim")
+        arch, variant = parse_platform(platform)
+        self.platform_dir = self.project_root / "src" / arch / "platform" / variant
 
         if not self.platform_dir.is_dir():
             raise ValueError(f"Platform '{platform}' not found at {self.platform_dir}")
@@ -171,14 +161,14 @@ class RuntimeCompiler:
             self._init_a2a3()
         elif platform == "a2a3sim":
             self._init_a2a3sim()
-        elif platform == "a5":
-            self._init_a5()
+        elif platform in ("a5", "a6"):
+            self._init_a5_or_a6()
         elif platform == "a5sim":
             self._init_a5sim()
         elif platform == "wsesim":
             self._init_wsesim()
         else:
-            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, wsesim")
+            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, a6, wsesim")
 
     def _init_a2a3(self):
         """Initialize toolchains for real a2a3 hardware."""
@@ -219,18 +209,17 @@ class RuntimeCompiler:
         self.aicpu_target = BuildTarget(gxx, str(self.platform_dir / "aicpu"), "libaicpu_kernel.so")
         self.host_target = BuildTarget(gxx, str(self.platform_dir / "host"), "libhost_runtime.so")
 
-    def _init_a5(self):
-        """Initialize toolchains for real a5 hardware."""
+    def _init_a5_or_a6(self):
+        """Build the selected architecture with its onboard toolchain."""
         env_manager.ensure("ASCEND_HOME_PATH")
-        # a5 onboard always embeds the PTO-ISA SDMA workspace. Use the pinned
+        # The onboard runtime embeds the PTO-ISA SDMA workspace. Use the pinned
         # managed checkout so build metadata and load-time validation match
         # the headers compiled into host_runtime (#1351, #1403).
         from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
         self.pto_isa_root = ensure_pto_isa_root(verbose=True)
 
-        # AICore: Bisheng CCE compiler with A5 platform
-        ccec = CCECToolchain(platform="a5")
+        ccec = CCECToolchain(platform=self.platform)
         self.aicore_target = BuildTarget(ccec, str(self.platform_dir / "aicore"), "aicore_kernel.o")
 
         # AICPU: aarch64 cross-compiler

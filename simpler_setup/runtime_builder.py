@@ -36,13 +36,13 @@ _DEFAULT_PROFILING_CONFIG = {
 def platform_embeds_pto_isa(platform: str) -> bool:
     """Return True when this platform's onboard host embeds PTO-ISA headers.
 
-    a2a3 and a5 onboard always embed a PTO-ISA async workspace. Simulation
+    a2a3, a5 and a6 onboard always embed a PTO-ISA async workspace. Simulation
     platforms do not embed PTO-ISA host headers.
     """
     arch, variant = parse_platform(platform)
     if variant != "onboard":
         return False
-    return arch in {"a2a3", "a5"}
+    return arch in {"a2a3", "a5", "a6"}
 
 
 _A5_CALENDAR_HOST_CONTRACT_VERSION = 1
@@ -311,9 +311,9 @@ class RuntimeBuilder:
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
         tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
         if tmr_uses_pto or (
-            self._arch == "a5"
+            self._arch in ("a5", "a6")
             and config_dir.name == "host_build_graph"
-            and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
+            and (target == "aicore" or (target == "aicpu" and self.platform in ("a5", "a6")))
         ):
             from .pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
@@ -326,7 +326,7 @@ class RuntimeBuilder:
     def _requires_pto_isa_metadata_validation(self) -> bool:
         """Return True when this runtime embeds PTO-ISA headers into host code.
 
-        Driven by :func:`platform_embeds_pto_isa`: a2a3 and a5 onboard always
+        Driven by :func:`platform_embeds_pto_isa`: a2a3, a5 and a6 onboard always
         embed async workspace backends; simulation platforms do not.
         """
         return platform_embeds_pto_isa(self.platform)
@@ -334,7 +334,7 @@ class RuntimeBuilder:
     def _resolve_build_pto_isa_commit(self) -> str:
         """Return the pinned pto-isa commit baked into this build.
 
-        When host code embeds pto-isa headers (a2a3 or a5 onboard), a pto-isa
+        When host code embeds pto-isa headers (a2a3, a5 or a6 onboard), a pto-isa
         bump must invalidate that build's
         cmake cache even when the runtime source content is unchanged (issue #1139:
         a stale host_runtime.so compiled against the old headers otherwise
