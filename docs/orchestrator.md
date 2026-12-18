@@ -187,6 +187,17 @@ This is the entry point for every task in the DAG. All submit variants share
 the same skeleton; `submit_next_level_group` and `submit_sub` differ only in
 how the slot is set up.
 
+Each submission records the Buffer identities of its current arguments for
+the run and checks device allocation ownership and liveness on the selected
+worker. Tensor placement and transfer requests determine which host mapping
+and device reference checks apply. An argument with a remote descriptor
+cannot also supply a local storage reference, even with `NO_DEP`.
+
+Debug diagnoses conflicting writes within a task. Release leaves that
+obligation to the caller. Both builds use overlapping views across tasks to
+establish ordering. See the
+[Buffer ABI](buffer-abi.md) for the argument validation rules.
+
 ```cpp
 SubmitResult Orchestrator::submit_next_level(const CallableIdentity &callable,
                                               TaskArgs args,

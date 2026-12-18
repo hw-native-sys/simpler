@@ -12807,14 +12807,9 @@ class Worker:
             raise RuntimeError(f"CCU registration rejected on worker {worker}; cleanup confirmed")
         return result
 
-    def _prepare_ccu_submission(self, callable_handle, worker_ids, args_list, *, ccu_bindings=None):
+    def _prepare_ccu_submission(self, worker_ids, args_list, *, ccu_bindings):
         from .ccu import CcuRegistrationHandle  # noqa: PLC0415
 
-        state = self._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP")
-        if ccu_bindings is None:
-            if getattr(state.target, "ccu_module_count", 0):
-                raise ValueError("CCU task requires explicit ccu_bindings")
-            return args_list
         if self.level != 3 or self._config.get("platform") != "a5":
             raise ValueError("CCU submissions require an L3 A5 Worker")
         resources = self._building_run_resources
@@ -15693,11 +15688,7 @@ class Worker:
         Host-backed refs (POSIX/fork shm) name nothing the owner allocation table holds and
         contribute nothing.
         """
-        return args.has_device_backed_tensor() or any(
-            (descriptor := args.tensor(index).buffer).address_space == AddressSpace.DEVICE
-            and descriptor.backend_kind == BackendKind.REMOTE_SIDECAR
-            for index in range(args.tensor_count())
-        )
+        return args.has_device_backed_tensor() or args._has_device_reference()
 
     def _mpi_native_domain_control(self, command, payload, register, revoke) -> bytes:
         """Serve a co-located L3's native collective. Only the L3 owns control mappings."""
@@ -15807,6 +15798,8 @@ class Worker:
 
     def _prepare_buffer_references(self, args, sidecar, target_worker_id: int):
         """Authorize registered address-free references under the provenance lock."""
+        if not args._has_device_reference():
+            return sidecar
         refs = list(sidecar.tensors) if sidecar is not None else [None] * args.tensor_count()
         for index in range(args.tensor_count()):
             tensor = args.tensor(index)
@@ -15855,6 +15848,8 @@ class Worker:
         The dispatch provenance lock protects allocation snapshots. The platform
         has already established each fixed window's visibility and identity.
         """
+        if not self._fixed_windows and not self._gm_source_references:
+            return args
         roots = {window.identity for window in self._fixed_windows.values()}
         references = {}
         for index in range(args.tensor_count()):
@@ -15960,7 +15955,11 @@ class Worker:
         receive CHIP tasks from their L3. Remote L3 dispatcher targets require
         a RemoteCallable and cannot receive a local-namespace handle here.
         """
-        if worker_id in self._remote_like_worker_ids() and not self._is_remote_chip(worker_id):
+        if (
+            worker_id in self._remote_worker_ids
+            or worker_id in self._mpi_worker_ids
+            or worker_id in self._mpi_direct_worker_ids
+        ) and not self._is_remote_chip(worker_id):
             raise ValueError(
                 f"orch.{api}: worker {worker_id} is a remote NEXT_LEVEL worker; a local callable "
                 f"must target a local child (remote workers only run RemoteCallable dispatches)"
@@ -17369,7 +17368,7 @@ class Worker:
             self._retain_mpi_chip_domains(worker_id)
         if args is None:
             return
-        has_map = any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count()))
+        has_map = args._has_map()
         frame = _callback_frame_for(self)
         if not device_target or self.level != 3 or frame is None:
             if has_map:
@@ -17908,18 +17907,16 @@ class Worker:
         return run, cancel.request
 
     def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
+        if cfg.outer_calendar_hash is not None or cfg.calendar_pgo_mode != 0 or self._disable_pgo:
+            return
         if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
             getattr(state, "target", None), ChipCallable
         ):
             return
+        if state.target.calendar_pgo_disabled():
+            return
         platform, runtime = _chip_descriptor_context(self)
-        if platform not in ("a5", "a5sim") or runtime != "host_build_graph":
-            return
-        if self._disable_pgo or state.target.calendar_pgo_disabled():
-            return
-        if cfg.calendar_pgo_mode != 0:
-            return
-        if cfg.outer_calendar_hash is None:
+        if platform in ("a5", "a5sim") and runtime == "host_build_graph":
             raise ValueError(
                 "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar PGO is enabled"
             )
@@ -18254,6 +18251,8 @@ class Worker:
 
     @staticmethod
     def _validate_map_aliases(target, args):
+        if not args._has_map():
+            return
         for i in range(args.tensor_count()):
             if args.transfer(i) != TensorTransfer.MAP:
                 continue
@@ -18306,7 +18305,7 @@ class Worker:
         if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
             raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
         _validate_host_control_access(self._callable_registry.get(callable_id), args)
-        if borrowed and any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count())):
+        if borrowed and args._has_map():
             raise ValueError("MAP requires an owning direct L2 Worker context")
         self._validate_map_aliases(self._callable_registry.get(callable_id), args)
         touched = self._identities_in_args(args)
@@ -18562,20 +18561,22 @@ class Worker:
 
     def _prepare_l3_host_args(self, args):
         host_args = TaskArgs() if args is None else args
-        maps = [
-            host_args.tensor(i).buffer
-            for i in range(host_args.tensor_count())
-            if host_args.transfer(i) == TensorTransfer.MAP
-        ]
+        has_map = host_args._has_map()
         if self.level == 3 and self._mpi_direct_worker_ids:
+            if not has_map:
+                return host_args, None, []
             session = self._mpi_direct_session
-            if maps and (
-                session is None
-                or not any(session.topology.supports_host_map(spec) for spec in self._mpi_direct_worker_specs)
+            if session is None or not any(
+                session.topology.supports_host_map(spec) for spec in self._mpi_direct_worker_specs
             ):
                 raise ValueError("Direct MPI MAP requires a same-host A3 chip target with TMR")
             # MPI pins outer MAP inputs for the Run. Only actual child submissions
             # select a target and register a device mapping on its L2.
+            maps = [
+                host_args.tensor(i).buffer
+                for i in range(host_args.tensor_count())
+                if host_args.transfer(i) == TensorTransfer.MAP
+            ]
             return host_args, None, maps
         supported = (
             self.level == 3
@@ -18583,7 +18584,7 @@ class Worker:
             and self._config.get("runtime") == "tensormap_and_ringbuffer"
             and bool(self._config.get("device_ids", ()))
         )
-        mappings = self._l3_host_mappings() if maps or supported else self._host_group_mappings
+        mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
         return host_args, mappings, []
 
     def _acquire_l3_host_args(self, run_id, resources, host_args, mappings, mpi_maps):
@@ -19078,7 +19079,7 @@ class Worker:
 
     def _run_l2_materialized(self, callable_id: int, args, cfg) -> None:
         """Materialize an L2 leaf's tensor args and run the kernel to completion."""
-        if args is not None and any(args.transfer(i) == TensorTransfer.MAP for i in range(args.tensor_count())):
+        if args is not None and args._has_map():
             raise ValueError("MAP requires Worker.run/submit lifetime reservations")
         _validate_host_control_access(self._callable_registry.get(callable_id), TaskArgs() if args is None else args)
         chip_args = self._materialize_l2_args(args)

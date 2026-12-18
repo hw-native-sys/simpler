@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,13 +39,6 @@ def cached_domain(monkeypatch, request):
         orch_mod, "_require_handle", lambda *_args, **_kwargs: (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", [])
     )
 
-    # The fixture supplies callable identity above. The CCU path added later
-    # also asks the Worker to resolve the ordinary, non-CCU callable.
-    def resolve_callable(_handle, *, expected_namespace):
-        assert expected_namespace == "LOCAL_CHIP"
-        return SimpleNamespace(target=SimpleNamespace(ccu_module_count=0))
-
-    monkeypatch.setattr(worker, "_resolve_handle", resolve_callable)
     monkeypatch.setattr(orch_mod, "_admit_task_submission", lambda _worker: None)
     args = TaskArgs()
     args.add_tensor(buffer.tensor([16], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)

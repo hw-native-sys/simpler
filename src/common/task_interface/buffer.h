@@ -52,11 +52,8 @@
 
 #include "tensor_geometry.h"
 
-// Leading sentinel of a BufferDescriptor, NOT a version. A descriptor decoder needs a cheap
-// leading discriminator because `TaskArgs.add_tensor` accepts raw bytes; the sentinel rejects most
-// non-descriptor input before any field is trusted. It does not by itself prove the bytes are a
-// descriptor — every other field is still validated. There is no multi-version wire: every endpoint
-// of a run is built from one `pip install`, and build skew is caught by SIMPLER_BUILD_COMMIT.
+// A descriptor decoder checks this sentinel before validating the remaining fields.
+// All endpoints use the same wire format. SIMPLER_BUILD_COMMIT detects build skew.
 inline constexpr uint16_t BUFFER_DESCRIPTOR_MAGIC = 0x5342;  // 'BS' little-endian
 
 // owner_instance_id is a fixed-width opaque nonce (compared bytewise; no integer/endianness meaning).
@@ -371,10 +368,9 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
 /**
  * Reject any Tensor whose fields are not self-consistent, BEFORE any of them is trusted.
  *
- * This is the single implementation behind the trust boundaries that build or decode a Tensor —
- * construction and the builder (`TaskArgs.add_tensor`, which accepts raw bytes) today, blob decode
- * on receipt when the wire carries a Tensor — so they can never drift apart. Throws
- * `std::invalid_argument` naming the field.
+ * Tensor construction and mailbox decoding both validate the view here. The Python
+ * TaskArgs.add_tensor binding takes a Tensor and repeats this check in Debug builds.
+ * Throws `std::invalid_argument` naming the field.
  *
  * Materialization is NOT behind this gate yet: `ImportRegistry.materialize` takes an already-decoded
  * descriptor and adds no endpoint check, so nothing there refuses a DEVICE backing handed to a host

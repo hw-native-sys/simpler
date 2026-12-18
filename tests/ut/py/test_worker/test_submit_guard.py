@@ -6,13 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Submit-time argument guard: access ⊆ granted, and no overlapping writes within one task.
+"""L3 enforces grants in every build and diagnoses intra-task write overlap in Debug."""
 
-Both are checked where the values are final. `access ⊆ granted` cannot be trusted from add time
-because a tag stays mutable afterwards; overlapping writes cannot be caught later because the two
-args belong to one task node, so there is no order between them to express.
-"""
-
+import _task_interface
 import pytest
 from simpler.buffer import AccessMode, BackendKind, mint_owner_instance_id, wrap_fork_inherited
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
@@ -55,7 +51,7 @@ def test_set_tag_cannot_smuggle_a_write_past_the_add_time_check():
         _run(orch)
 
 
-def test_overlapping_writes_in_one_task_rejected():
+def test_overlapping_writes_in_one_task_follow_the_native_build_mode():
     rw = _rw_handle()
 
     def orch(o, sub):
@@ -65,7 +61,10 @@ def test_overlapping_writes_in_one_task_rejected():
         ta.add_tensor(rw.tensor(shapes=(16,), dtype=DataType.FLOAT32, byte_offset=32), TensorArgType.OUTPUT_EXISTING)
         o.submit_sub(sub, ta)
 
-    with pytest.raises(ValueError, match="overlapping bytes"):
+    if _task_interface._debug_submit_checks:
+        with pytest.raises(ValueError, match="overlapping bytes"):
+            _run(orch)
+    else:
         _run(orch)
 
 
