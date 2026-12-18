@@ -21,13 +21,9 @@
  * - Per-task spinlocks for concurrent fanout updates
  * - Orchestrator-Scheduler decoupling via shared memory
  *
- * Usage:
- *   1. Create runtime: RuntimeContext create methods
- *   2. Build task graph in orchestration function:
- *      - begin_scope() / end_scope()
- *      - submit_task()
- *   3. Mark orchestration complete: mark_done()
- *   4. Destroy runtime
+ * Each instance owns fixed links to its backing. Each execution resets
+ * mutable state and binds the current device operations and core counts.
+ * The storage owner releases the backing after the last user retires.
  *
  * Based on: docs/RUNTIME_LOGIC.md
  */
@@ -94,7 +90,7 @@ struct RuntimeOps {
     TaskOutputTensors (*alloc_tensors)(RuntimeContext *rt, const CoreTaskArgs &args);
     TaskOutputTensors (*submit_dummy_task)(RuntimeContext *rt, const CoreTaskArgs &args);
 
-    // This-run core geometry from runtime_finalize_after_wire: MIX clusters
+    // This-run core geometry from runtime_bind_execution: MIX clusters
     // (one AIC each) and standalone AIV cores.
     int32_t (*available_cluster_count)(RuntimeContext *rt);
     int32_t (*available_aiv_count)(RuntimeContext *rt);
@@ -120,9 +116,7 @@ struct ArenaSizingKey {
  * Offset half of the runtime-arena layout: every sub-region offset
  * (sm_handle wrapper / orchestrator / scheduler / runtime header / AICore
  * mailbox) plus the committed arena byte size. The *output* of
- * runtime_reserve_layout; consumed by runtime_init_data_from_layout and
- * runtime_wire_arena_pointers (the AICPU re-wires arena-internal pointers
- * from these after rtMemcpy).
+ * runtime_reserve_layout; consumed by runtime_init_instance and per-execution reset.
  */
 struct ArenaOffsets {
     size_t off_sm_handle{0};
@@ -141,7 +135,7 @@ struct ArenaOffsets {
  * distinct lifetimes/semantics: `sizing` is the layout-defining input
  * (capacities + scheduler timeout), `offsets` is the computed sub-region
  * offsets + arena size. Produced once on the host by runtime_reserve_layout();
- * consumed by runtime_init_data_from_layout and runtime_wire_arena_pointers.
+ * consumed by runtime_init_instance and per-execution reset.
  */
 struct RuntimeArenaLayout {
     ArenaSizingKey sizing;
@@ -199,14 +193,7 @@ struct RuntimeContext {
     // Statistics
     int64_t total_cycles;
 
-    // Prebuilt-arena fast path metadata. Carries every offset
-    // wire_arena_pointers needs at AICPU boot so the AICPU can reconstruct
-    // all arena-internal pointer fields without re-running init_data. The
-    // device base of the runtime arena travels separately on the host-side
-    // Runtime (Runtime::prebuilt_arena_base_), since the AICPU needs it
-    // *before* dereferencing this image. Populated on host by
-    // runtime_init_data_from_layout + runtime_wire_arena_pointers; read by
-    // aicpu_executor.cpp.
+    // Immutable geometry for per-execution reset.
     RuntimeArenaLayout prebuilt_layout;
 };
 
@@ -215,11 +202,10 @@ struct RuntimeContext {
 // =============================================================================
 
 /**
- * Phase 1 — declare every sub-region (sm_handle wrapper, orchestrator /
+ * Declare every sub-region (sm_handle wrapper, orchestrator /
  * scheduler / tensor_map / mailbox / RuntimeContext header) on the supplied
  * arena. Pure arithmetic; does not touch device memory and may run on host.
- * Returns the layout descriptor; caller commits/attaches the arena before
- * Phase 2/3.
+ * The caller commits or attaches the arena before instance initialization.
  */
 RuntimeArenaLayout runtime_reserve_layout(
     DeviceArena &arena, uint64_t task_window_size, int32_t dep_pool_capacity = CHIP_DEP_LIST_POOL_SIZE
@@ -229,64 +215,21 @@ RuntimeArenaLayout runtime_reserve_layout(
     const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]
 );
 
-/**
- * Phase 2 — write the data half of the runtime arena: standalone fields,
- * memset'd arena regions, sub-structure initializers, and SM-side device
- * pointers. The arena must already be committed (or attached); writes go
- * into arena.base() + sub-region offsets.
- *
- * `sm_dev_base` / `gm_heap_dev_base` are device addresses; we only store
- * them (never dereference). Safe to run on a host arena that owns a host
- * mirror of the runtime image — the resulting buffer is rtMemcpy-ready.
- *
- * Returns the RuntimeContext* that sits at layout.off_runtime within the arena.
- * Caller must follow up with runtime_wire_arena_pointers; rt->ops and the
- * AICore-side count fields are left untouched and must be filled by the
- * AICPU at boot.
- */
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t sm_size,
-    void *gm_heap_dev_base, uint64_t heap_size
-);
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t sm_size,
-    void *gm_heap_dev_base, const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
+// Construct in local storage with all links pointing into the final target.
+// Both arenas refer to the same memory for in-place recovery. The instance
+// owns no external allocations and expires with its last backing owner.
+RuntimeContext *runtime_init_instance(
+    DeviceArena &arena, DeviceArena &target, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base,
+    void *gm_heap_dev_base
 );
 
-/**
- * Phase 3 — wire every arena-internal pointer field (rt->sm_handle,
- * rt->aicore_mailbox, orchestrator.{scope_tasks, scope_begins, scheduler,
- * tensor_map.*, rings[].fanin_pool.base}, scheduler.{ready_queues, dep_pool})
- * so each holds arena.base() + offset. Idempotent — runs on
- * both host (writing host-mirror addresses) and AICPU (writing device
- * addresses) sides.
- */
-// Rebuild mutable arena state using the stable host-provided recipe. The
-// caller owns the arena exclusively and has already cleared readiness.
+// With exclusive access, check the selected backing and restart this invocation.
+bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base);
 RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm);
-
-void runtime_wire_arena_pointers(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt);
-bool runtime_reset_for_reuse(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt);
-// Requires a Host-validated prepared layout matching this image's sizing.
-bool runtime_reset_for_reuse_prepared(const RuntimeArenaLayout &layout, RuntimeContext *rt);
 bool build_prepared_run_layout(const ArenaSizingKey &sizing, PreparedRunLayout &out);
 
-/**
- * AICPU-only Phase 4 — fill in the few fields the host could not know at
- * prebuilt-image build time: the ops table (s_runtime_ops is a device-side
- * file-local global, host cannot resolve its device address) and the
- * orchestrator's core counts (depend on the executor's scheduler context).
- * Call once per boot after runtime_wire_arena_pointers.
- */
-void runtime_finalize_after_wire(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count);
-
-/**
- * Destroy runtime. With the prebuilt-arena fast path the arena buffer is
- * pooled across runs by DeviceRunner, so we never call arena.release()
- * here — the destructor only forgets sub-structure pointers (idempotent
- * cleanup).
- */
-void runtime_destroy(RuntimeContext *rt, DeviceArena &arena);
+// Device-local ops and core counts are supplied by each execution.
+void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count);
 
 /**
  * Set execution mode

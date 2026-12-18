@@ -246,7 +246,7 @@ TEST(KernelError, FailureWakesAlreadyWaitingOrchestrator) {
     ASSERT_TRUE(rt->scheduler.init_data_from_layout(sched_layout, runtime_arena, sm->sm_base));
     rt->scheduler.wire_arena_pointers(sched_layout, runtime_arena);
     rt->orchestrator.wire_arena_pointers(orch_layout, runtime_arena, &rt->scheduler);
-    runtime_finalize_after_wire(rt.get(), 1, 1);
+    runtime_bind_execution(rt.get(), 1, 1);
     rt->orchestrator.begin_scope();
     uint32_t shape[] = {1};
     TensorCreateInfo info(shape, 1, DataType::INT32);
@@ -323,7 +323,7 @@ TEST(KernelError, OrchestrationStopObservesSharedFailure) {
     auto rt = std::make_unique<RuntimeContext>();
     auto header = std::make_unique<SharedMemoryHeader>();
     rt->orchestrator.sm_header = header.get();
-    runtime_finalize_after_wire(rt.get(), 1, 1);
+    runtime_bind_execution(rt.get(), 1, 1);
     EXPECT_FALSE(rt->ops->is_fatal(rt.get()));
     header->orch_error_code.store(106, std::memory_order_release);
     EXPECT_TRUE(rt->ops->is_fatal(rt.get()));

@@ -896,12 +896,12 @@ TEST_F(WiringTest, RingReuseResetsPublicationShadow) {
     rss.last_task_alive = 17;
     rss.last_published_to_sm = 16;
 
-    auto *orch_err = sm_layout::orch_error_code_addr(sm_handle->sm_base);
-    rss.reset_for_reuse(sm_handle->sm_base, 0, orch_err);
+    ASSERT_TRUE(rss.publication_batching_enabled);
+    rss.reset_for_reuse();
 
     EXPECT_EQ(rss.last_task_alive, 0);
     EXPECT_EQ(rss.last_published_to_sm, 0);
-    EXPECT_FALSE(rss.publication_batching_enabled);
+    EXPECT_TRUE(rss.publication_batching_enabled);
     EXPECT_EQ(rss.ring, sm_layout::ring_header_addr(sm_handle->sm_base, 0));
 }
 

@@ -580,7 +580,7 @@ struct SchedulerState {
         // the device address of the SM ring header — computed via offset
         // arithmetic, no SM dereference.
         bool init_data_from_layout(void *sm_dev_base, int32_t ring_id);
-        void reset_for_reuse(void *sm_dev_base, int32_t ring_id, std::atomic<int32_t> *orch_err);
+        void reset_for_reuse();
         void destroy();
 
         void sync_to_sm(bool force = false) {
@@ -1426,13 +1426,13 @@ struct SchedulerState {
     // scheduler only needs the SM header / ring header base addresses,
     // both window-size-independent.)
     bool init_data_from_layout(const SchedulerLayout &layout, DeviceArena &arena, void *sm_dev_base);
-    void reset_for_reuse(const SchedulerLayout &layout, void *sm_dev_base);
+    void reset_for_reuse();
 
-    // Phase 3b: write the arena-internal pointer fields
-    // (ready_queues[].slots, dummy_ready_queue.slots, and dep_pool base plus
-    // reclaim-publication pointers for each ring). Called on both host and
-    // device sides.
-    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena);
+    // Bind queues and dependency pools to the target instance during construction.
+    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena, SchedulerState *target);
+    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena) {
+        wire_arena_pointers(layout, arena, this);
+    }
 
     // Forget per-region pointers; arena owns the backing memory.
     void destroy();

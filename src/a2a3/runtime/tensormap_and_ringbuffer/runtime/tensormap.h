@@ -453,8 +453,7 @@ struct ChipTensorMap {
     void reset_for_reuse(const ChipTensorMapLayout &layout);
 
     /**
-     * Phase 3b: write the arena-internal pointer fields. Idempotent;
-     * called once on the host arena and once on the AICPU after attach.
+     * Bind map storage to the target arena during instance construction.
      */
     void wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArena &arena);
 

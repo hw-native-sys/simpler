@@ -149,13 +149,18 @@ public:
         heap_base_ = heap_base;
         heap_size_ = heap_size;
         error_code_ptr_ = error_code_ptr;
+        reclaim_request_mask_ = nullptr;
+        reclaim_ack_mask_ = nullptr;
+        reset_for_reuse(initial_local_task_id);
+    }
+
+    // The instance retains its ring and heap bindings across invocations.
+    void reset_for_reuse(int32_t initial_local_task_id = 0) {
         local_task_id_ = initial_local_task_id;
         heap_top_ = 0;
         heap_tail_ = 0;
         last_alive_seen_ = 0;
         heap_rebase_anchor_task_id_ = -1;
-        reclaim_request_mask_ = nullptr;
-        reclaim_ack_mask_ = nullptr;
     }
 
     void set_reclaim_publication_request(std::atomic<uint32_t> *request_mask, std::atomic<uint32_t> *ack_mask) {
@@ -620,13 +625,12 @@ struct FaninPool {
         return reclaim_request_mask == request_mask && reclaim_ack_mask == ack_mask && ring_id == expected_ring_id;
     }
 
-    void reset_for_reuse(std::atomic<int32_t> *in_error_code_ptr) {
+    void reset_for_reuse() {
         top = 1;
         tail = 1;
         high_water = 0;
         reclaim_task_cursor = 0;
         base[0].clear();
-        error_code_ptr = in_error_code_ptr;
     }
 
     void reclaim(SharedMemoryRingHeader &ring, int32_t sm_last_task_alive);
@@ -818,14 +822,13 @@ struct DepListPool {
         return reclaim_request_mask == request_mask && reclaim_ack_mask == ack_mask && ring_id == expected_ring_id;
     }
 
-    void reset_for_reuse(std::atomic<int32_t> *in_error_code_ptr) {
+    void reset_for_reuse() {
         top = 1;
         tail = 1;
         high_water = 0;
         last_reclaimed = 0;
         base[0].slot_state = nullptr;
         base[0].next = nullptr;
-        error_code_ptr = in_error_code_ptr;
     }
 
     /**

@@ -373,13 +373,8 @@ static const RuntimeOps s_runtime_ops = {
 // Runtime Lifecycle (AICPU-only fixup)
 // =============================================================================
 //
-// Layout / init_data / wire / destroy live in
-// runtime/shared/runtime_init.cpp so the host build can pre-populate the
-// prebuilt arena image. The pieces below — wiring the ops table and the
-// SPMD core counts — depend on the device-side s_runtime_ops global and the
-// AICPU SchedulerContext respectively, so they remain in the AICPU build.
-
-void runtime_finalize_after_wire(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count) {
+// The device ops table and handshake-derived core counts belong to this invocation.
+void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count) {
     rt->ops = &s_runtime_ops;
     rt->orchestrator.total_cluster_count = aic_count;
     rt->orchestrator.total_aiv_count = aiv_count;

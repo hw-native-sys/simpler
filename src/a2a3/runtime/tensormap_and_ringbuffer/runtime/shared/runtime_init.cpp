@@ -8,16 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-/**
- * Host/AICPU shared runtime-arena layout, init_data and wire implementations.
- *
- * Lives under runtime/shared/ so it is included in both the host_runtime.so
- * build (host pre-populates the prebuilt arena image) and the aicpu_runtime
- * build (AICPU runs wire_arena_pointers + reset_for_reuse after attach). The
- * device-only parts of runtime_core.cpp / orchestrator.cpp / scheduler.cpp
- * (ops table, scope/submit/dispatch business logic, profiling) stay in their
- * original files and the aicpu build only.
- */
+// Instance construction writes the local image and encodes its final addresses.
+// Execution reset preserves the instance's internal links.
 
 #include <stdlib.h>
 #include <string.h>
@@ -131,21 +123,15 @@ bool SchedulerState::RingSchedState::init_data_from_layout(void *sm_dev_base, in
     return true;
 }
 
-void SchedulerState::RingSchedState::reset_for_reuse(
-    void *sm_dev_base, int32_t ring_id, std::atomic<int32_t> *orch_err
-) {
-    auto *expected_ring = sm_layout::ring_header_addr(sm_dev_base, ring_id);
-    if (ring != expected_ring) {
-        ring = expected_ring;
-    }
+void SchedulerState::RingSchedState::reset_for_reuse() {
     if (last_task_alive != 0) {
         last_task_alive = 0;
     }
     if (advance_lock.load(std::memory_order_relaxed) != 0) {
         advance_lock.store(0, std::memory_order_relaxed);
     }
-    if (!dep_pool.is_clean_for_reuse(orch_err)) {
-        dep_pool.reset_for_reuse(orch_err);
+    if (!dep_pool.is_clean_for_reuse()) {
+        dep_pool.reset_for_reuse();
     }
 #if SIMPLER_DFX
     if (dep_pool_snapshot_tail.load(std::memory_order_relaxed) != 1) {
@@ -254,18 +240,20 @@ bool SchedulerState::init_data_from_layout(const SchedulerLayout &layout, Device
     return true;
 }
 
-void SchedulerState::reset_for_reuse(const SchedulerLayout &layout, void *sm_dev_base) {
+void SchedulerState::reset_for_reuse() {
     SchedulerState *sched = this;
-    sched->sm_header = reinterpret_cast<SharedMemoryHeader *>(sm_dev_base);
     sched->advance_pending_mask.store(0, std::memory_order_relaxed);
 #if SIMPLER_SCHED_PROFILING
     sched->tasks_completed.store(0, std::memory_order_relaxed);
     sched->tasks_consumed.store(0, std::memory_order_relaxed);
 #endif
 
-    auto *orch_err = sm_layout::orch_error_code_addr(sm_dev_base);
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        sched->ring_sched_states[r].reset_for_reuse(sm_dev_base, r, orch_err);
+        auto &state = sched->ring_sched_states[r];
+        // Repair a detached ring without disturbing a clean dependency pool.
+        auto *expected = sm_layout::ring_header_addr(sched->sm_header, r);
+        if (state.ring != expected) state.ring = expected;
+        state.reset_for_reuse();
     }
 
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
@@ -281,7 +269,6 @@ void SchedulerState::reset_for_reuse(const SchedulerLayout &layout, void *sm_dev
     sched->early_sync_start_queue.reset_for_reuse();
 
     sched->async_wait_list.reset_for_reuse();
-    (void)layout;
 }
 
 void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena) {
@@ -465,21 +452,8 @@ bool OrchestratorState::init_data_from_layout(
     return true;
 }
 
-template <bool Prepared>
-static bool reset_orchestrator(
-    OrchestratorState *orch, const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap,
-    const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
-    const PreparedRunLayout *prepared
-) {
-    orch->sm_header = reinterpret_cast<SharedMemoryHeader *>(sm_dev_base);
-    orch->gm_heap_base = gm_heap;
-    uint64_t total_heap_size = 0;
-    if constexpr (Prepared) {
-        total_heap_size = prepared->heap_bytes;
-    } else if (!sum_ring_heap_sizes(heap_sizes, &total_heap_size)) {
-        return false;
-    }
-    orch->gm_heap_size = total_heap_size;
+void OrchestratorState::reset_for_reuse(const OrchestratorLayout &layout) {
+    auto *orch = this;
     orch->fatal = false;
     orch->inline_completed_tasks = 0;
     // The wait_reach entries are not cleared here: every slot publishes its
@@ -499,34 +473,10 @@ static bool reset_orchestrator(
     }
     orch->fanin_seen_current_epoch = next_epoch;
 
-    auto *orch_err = sm_layout::orch_error_code_addr(sm_dev_base);
-    uint64_t heap_offset = 0;
-    char *sm = static_cast<char *>(sm_dev_base);
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        void *ring_heap_base = reinterpret_cast<char *>(gm_heap) + heap_offset;
-        TaskDescriptor *task_descs_dev = nullptr;
-        ChipTaskSlotState *slot_states_dev = nullptr;
-        if constexpr (Prepared) {
-            task_descs_dev = reinterpret_cast<TaskDescriptor *>(sm + prepared->rings[r].descriptors);
-            slot_states_dev = reinterpret_cast<ChipTaskSlotState *>(sm + prepared->rings[r].slot_states);
-        } else {
-            task_descs_dev = sm_layout::ring_task_descriptors_addr(sm_dev_base, task_window_sizes, r);
-            slot_states_dev = sm_layout::ring_slot_states_addr(sm_dev_base, task_window_sizes, r);
-        }
-        auto *cur_idx_dev = sm_layout::ring_current_task_index_addr(sm_dev_base, r);
-        auto *last_alive_dev = sm_layout::ring_last_task_alive_addr(sm_dev_base, r);
-        if (!orch->rings[r].task_allocator.is_clean_for_reuse(
-                task_descs_dev, static_cast<int32_t>(task_window_sizes[r]), cur_idx_dev, last_alive_dev, ring_heap_base,
-                heap_sizes[r], orch_err, slot_states_dev, 0, static_cast<uint8_t>(r)
-            )) {
-            orch->rings[r].task_allocator.init(
-                task_descs_dev, static_cast<int32_t>(task_window_sizes[r]), cur_idx_dev, last_alive_dev, ring_heap_base,
-                heap_sizes[r], orch_err, slot_states_dev, 0, static_cast<uint8_t>(r)
-            );
-        }
-        heap_offset += heap_sizes[r];
-        if (!orch->rings[r].fanin_pool.is_clean_for_reuse(orch_err)) {
-            orch->rings[r].fanin_pool.reset_for_reuse(orch_err);
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        orch->rings[r].task_allocator.reset_for_reuse();
+        if (!orch->rings[r].fanin_pool.is_clean_for_reuse()) {
+            orch->rings[r].fanin_pool.reset_for_reuse();
         }
     }
 
@@ -543,21 +493,6 @@ static bool reset_orchestrator(
     orch->buffers_allocated = 0;
     orch->bytes_allocated = 0;
 #endif
-    return true;
-}
-
-bool OrchestratorState::reset_for_reuse(
-    const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap, const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH],
-    const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
-) {
-    return reset_orchestrator<false>(this, layout, sm_dev_base, gm_heap, heap_sizes, task_window_sizes, nullptr);
-}
-
-bool OrchestratorState::reset_for_reuse_prepared(
-    const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap, const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH],
-    const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
-) {
-    return reset_orchestrator<true>(this, layout, sm_dev_base, gm_heap, heap_sizes, task_window_sizes, &prepared);
 }
 
 void OrchestratorState::wire_arena_pointers(
@@ -633,22 +568,12 @@ RuntimeArenaLayout runtime_reserve_layout(
     return layout;
 }
 
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t /*sm_size*/,
-    void *gm_heap_dev_base, uint64_t heap_size
-) {
-    uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        heap_sizes[r] = heap_size;
-    }
-    return runtime_init_data_from_layout(arena, layout, mode, sm_dev_base, 0, gm_heap_dev_base, heap_sizes);
-}
-
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t /*sm_size*/,
-    void *gm_heap_dev_base, const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
+RuntimeContext *runtime_init_instance(
+    DeviceArena &arena, DeviceArena &target, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base,
+    void *gm_heap_dev_base
 ) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
+    const auto &heap_sizes = layout.sizing.heap_sizes;
     auto *rt = ::new (arena.region_ptr(layout.offsets.off_runtime)) RuntimeContext{};
 
     auto *sm_wrap = static_cast<SharedMemoryHandle *>(arena.region_ptr(layout.offsets.off_sm_handle));
@@ -657,11 +582,10 @@ RuntimeContext *runtime_init_data_from_layout(
     // rt->ops is filled by the AICPU at boot.
     rt->mode = mode;
     rt->gm_heap = gm_heap_dev_base;
-    uint64_t total_heap_size = 0;
-    if (!sum_ring_heap_sizes(heap_sizes, &total_heap_size)) {
-        return nullptr;
-    }
-    rt->gm_heap_size = total_heap_size;
+    rt->prebuilt_layout = layout;
+    auto &prepared = rt->prebuilt_layout.prepared;
+    if (!build_prepared_run_layout(layout.sizing, prepared)) return nullptr;
+    rt->gm_heap_size = prepared.heap_bytes;
     rt->gm_heap_owned = false;
     rt->total_cycles = 0;
 
@@ -677,76 +601,45 @@ RuntimeContext *runtime_init_data_from_layout(
     static_assert(std::is_trivially_destructible_v<AICoreCompletionMailbox>);
     ::new (arena.region_ptr(layout.offsets.off_mailbox)) AICoreCompletionMailbox{};
 
+    rt->sm_handle = static_cast<SharedMemoryHandle *>(target.region_ptr(layout.offsets.off_sm_handle));
+    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(target.region_ptr(layout.offsets.off_mailbox));
+    auto *scheduler = static_cast<SchedulerState *>(
+        target.region_ptr(layout.offsets.off_runtime + offsetof(RuntimeContext, scheduler))
+    );
+    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, target, scheduler);
+    rt->scheduler.wire_arena_pointers(layout.offsets.sched, target);
     return rt;
 }
 
 RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
-    const auto &layout = bootstrap.layout;
-    RuntimeContext *rt = runtime_init_data_from_layout(
-        arena, layout, MODE_EXECUTE, sm, layout.prepared.sm_bytes, reinterpret_cast<void *>(bootstrap.gm_heap_addr),
-        layout.sizing.heap_sizes
+    return runtime_init_instance(
+        arena, arena, bootstrap.layout, MODE_EXECUTE, sm, reinterpret_cast<void *>(bootstrap.gm_heap_addr)
     );
-    if (rt != nullptr) rt->prebuilt_layout = layout;
-    return rt;
 }
 
-void runtime_wire_arena_pointers(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt) {
-    rt->sm_handle = static_cast<SharedMemoryHandle *>(arena.region_ptr(layout.offsets.off_sm_handle));
-    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(arena.region_ptr(layout.offsets.off_mailbox));
-    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, arena, &rt->scheduler);
-    rt->scheduler.wire_arena_pointers(layout.offsets.sched, arena);
-}
-
-template <bool Prepared>
-static bool reset_runtime(const RuntimeArenaLayout &layout, RuntimeContext *rt) {
-    if (rt == nullptr) {
+bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base) {
+    if (rt == nullptr || rt->sm_handle == nullptr || sm_base == nullptr || sm_base != rt->orchestrator.sm_header ||
+        rt->gm_heap != rt->orchestrator.gm_heap_base) {
         return false;
     }
+    const auto &layout = rt->prebuilt_layout;
+    const auto &sizing = layout.sizing;
+    // The shared header has an independent lifetime. Its geometry and error tail
+    // determine whether the flow-control counters alone can be reset.
+    if (!rt->sm_handle->reset_or_init_prepared(
+            sm_base, layout.prepared.sm_bytes, sizing.task_window_sizes, sizing.heap_sizes, layout.prepared
+        ))
+        return false;
 
+    // No producers have started. Discard abandoned completions while retaining
+    // the resident mailbox's ticket sequence. Each slot checks its exact ticket.
+    auto &mailbox = *rt->aicore_mailbox;
+    mailbox.tail.store(mailbox.head.load(std::memory_order_acquire), std::memory_order_release);
     rt->pending_scope_mode = ScopeMode::AUTO;
     rt->total_cycles = 0;
     rt->gm_heap_owned = false;
-
-    uint64_t total_heap_size = 0;
-    if constexpr (Prepared) {
-        total_heap_size = layout.prepared.heap_bytes;
-    } else if (!sum_ring_heap_sizes(layout.sizing.heap_sizes, &total_heap_size)) {
-        return false;
-    }
-    rt->gm_heap_size = total_heap_size;
-
-    if constexpr (Prepared) {
-        if (!rt->orchestrator.reset_for_reuse_prepared(
-                layout.offsets.orch, rt->sm_handle->sm_base, rt->gm_heap, layout.sizing.heap_sizes,
-                layout.sizing.task_window_sizes, layout.prepared
-            ))
-            return false;
-    } else {
-        if (!rt->orchestrator.reset_for_reuse(
-                layout.offsets.orch, rt->sm_handle->sm_base, rt->gm_heap, layout.sizing.heap_sizes,
-                layout.sizing.task_window_sizes
-            )) {
-            return false;
-        }
-    }
-    rt->scheduler.reset_for_reuse(layout.offsets.sched, rt->sm_handle->sm_base);
+    rt->gm_heap_size = rt->orchestrator.gm_heap_size;
+    rt->orchestrator.reset_for_reuse(layout.offsets.orch);
+    rt->scheduler.reset_for_reuse();
     return true;
-}
-
-bool runtime_reset_for_reuse(DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeContext *rt) {
-    (void)arena;
-    return reset_runtime<false>(layout, rt);
-}
-
-bool runtime_reset_for_reuse_prepared(const RuntimeArenaLayout &layout, RuntimeContext *rt) {
-    return reset_runtime<true>(layout, rt);
-}
-
-void runtime_destroy(RuntimeContext *rt, DeviceArena & /*arena*/) {
-    // Arena buffer is pooled across runs by DeviceRunner — never freed here.
-    if (!rt) return;
-    rt->scheduler.destroy();
-    rt->orchestrator.destroy();
-    rt->aicore_mailbox = nullptr;
-    rt->sm_handle = nullptr;
 }

@@ -652,14 +652,8 @@ TEST_F(OrchestratorFaninTest, RuntimeReuseOverwritesStaleSlotBitmap) {
     orch.wait_reach[0][0].seq = 1234;
 
     ASSERT_TRUE(sm_handle->init(sm_handle->sm_base, sm_handle->sm_size, CHIP_TASK_WINDOW_SIZE, 4096));
-    uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
-    uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        heap_sizes[r] = 4096;
-        task_window_sizes[r] = CHIP_TASK_WINDOW_SIZE;
-    }
-    ASSERT_TRUE(orch.reset_for_reuse(orch_layout, sm_handle->sm_base, gm_heap.data(), heap_sizes, task_window_sizes));
-    sched.reset_for_reuse(sched_layout, sm_handle->sm_base);
+    orch.reset_for_reuse(orch_layout);
+    sched.reset_for_reuse();
 
     EXPECT_EQ(orch.wait_reach[0][0].ancestors, std::numeric_limits<uint64_t>::max());
     orch.begin_scope();
