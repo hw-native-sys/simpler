@@ -37,7 +37,7 @@ What is checked, for exactly the runs each case submitted:
   attributed an SDK stream failure names its observing call; propagated lane failure is
              distinguished from kernel attribution — with the join for *that exact
              pair* asserted, so the case cannot pass under serial submission.
-  refused    a worker holding a live comm resource establishes no joined launch at all.
+  refused    a Host-source communication domain retains serial launch.
   control    conflicting chip swimlane settings keep the two launches serial.
 
 **No device stream waits on the markers.** Recording an event is not a wait, so they add no
@@ -76,6 +76,7 @@ import torch
 from simpler.task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
+    AddressSpace,
     DataType,
     TaskArgs,
     TensorArgType,
@@ -1222,7 +1223,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
         self.test_each_endpoint_enqueues_early("a5", worker)
-        self.test_a_live_comm_domain_refuses_the_join("a5", worker)
+        self.test_a_host_domain_refuses_the_join("a5", worker)
 
     @pytest.mark.platforms(["a5"])
     def test_each_endpoint_enqueues_early(self, st_platform, st_worker):
@@ -1244,17 +1245,10 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
             self._assert_two_run_window(st_worker, f"a5 TMR endpoint {chip_index}", chip_index=chip_index)
 
     @pytest.mark.platforms(["a5"])
-    def test_a_live_comm_domain_refuses_the_join(self, st_platform, st_worker):
-        """A worker holding a live comm resource establishes no joined launch.
+    def test_a_host_domain_refuses_the_join(self, st_platform, st_worker):
+        """Host windows keep both dispatches on the serial path while the domain is live.
 
-        The single cross-endpoint interaction on this path, and the reason a multi-chip collective
-        workload does not overlap at all: ``permits_joined_launch`` ends with
-        ``!holds_live_comm_resources()``, which covers comm sessions, global domains and live
-        exported device regions. A child releases those before its device reset, so a run ordered
-        behind another while one is live would be ordered across that release.
-
-        Driven here rather than in its own class because the realistic shape of the gate is a
-        domain that actually spans this Worker's endpoints, and the two devices are already booked.
+        Only Device domains with fully borrowed backing and no auxiliary workspace qualify for a join.
         """
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
@@ -1290,11 +1284,12 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
                         groups.append(group)
 
                     def graph(orch, _args, _cfg):
-                        # Both runs are dispatched from inside the domain's lifetime, so the gate
-                        # is live for the whole window in which a join could have been authorized.
-                        # Both go to endpoint 0: the claim is about one worker's own two runs while
-                        # it holds a comm resource, and the domain is what makes it hold one.
-                        with orch.allocate_domain(name="early_enqueue", workers=[0, 1], window_size=4096):
+                        with orch.allocate_domain(
+                            name="early_enqueue",
+                            workers=[0, 1],
+                            window_size=4096,
+                            memory_source=AddressSpace.HOST,
+                        ):
                             for group in groups:
                                 orch.submit_next_level(
                                     handle,
@@ -1324,7 +1319,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
         records: list[dict] = []
         _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
         assert not _established_pairs(records, case_runs, pid), (
-            f"a joined launch was established while a comm domain was live: {records}"
+            f"a joined launch was established while a Host domain was live: {records}"
         )
 
 

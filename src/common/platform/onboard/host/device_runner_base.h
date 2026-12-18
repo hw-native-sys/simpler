@@ -38,6 +38,8 @@
 
 #pragma once
 #include "host/aligned_image_storage.h"
+#include "host/executor_binary_abi.h"
+#include "native_execution_gate.h"
 
 #include <runtime/rt.h>
 
@@ -1104,6 +1106,7 @@ public:
      * `aicore_kernel_binary_`.
      */
     void set_executors(std::vector<uint8_t> aicpu_so_binary, std::vector<uint8_t> aicore_kernel_binary) {
+        simpler::executor_abi::validate(aicpu_so_binary, aicore_kernel_binary);
         aicpu_so_binary_ = std::move(aicpu_so_binary);
         aicore_kernel_binary_ = std::move(aicore_kernel_binary);
     }
@@ -1621,6 +1624,9 @@ public:
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
+            execution_gate(std::move(other.execution_gate)),
+            gate_swimlane_admitted(other.gate_swimlane_admitted),
+            gate_swimlane_withdrawn(other.gate_swimlane_withdrawn),
             prepared_use(std::move(other.prepared_use)),
             urma_report_source(std::exchange(other.urma_report_source, 0)),
             urma_report_target(std::exchange(other.urma_report_target, nullptr)),
@@ -1675,6 +1681,9 @@ public:
         int num_aicore{0};
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
+        std::shared_ptr<NativeExecutionGate> execution_gate;
+        bool gate_swimlane_admitted{false};
+        bool gate_swimlane_withdrawn{false};
         std::shared_ptr<PreparedRunUse> prepared_use;
         uint64_t urma_report_source{0};
         void *urma_report_target{nullptr};
@@ -1744,6 +1753,16 @@ public:
     // Passive timestamps are recorded and read while this execution still holds its slot.
     int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
     RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
+
+    virtual bool supports_execution_gate() const { return false; }
+    virtual int bind_execution_gate(PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+    int prepare_execution_gate(PreparedExecution &prepared);
+    int rollback_unsubmitted_execution_gate(PreparedExecution &prepared);
+    bool execution_gate_diagnostics_eligible(const PreparedExecution &prepared) const;
+    int withdraw_gate_cancelled_swimlane(PreparedExecution &prepared);
+    int release_execution_gate(PreparedExecution &prepared, ExecutionGateDecision decision);
+    int retire_execution_gate(PreparedExecution &prepared, bool complete);
+    int validate_execution_gate(PreparedExecution &prepared);
 
     virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
@@ -3471,6 +3490,8 @@ protected:
     // Keep every unreturned lease available for checked context close, including
     // failed preparations whose native carrier has already been destroyed.
     std::unordered_set<OnboardRunResultHandle> outstanding_results_;
+    std::mutex execution_gates_mu_;
+    std::unordered_set<std::shared_ptr<NativeExecutionGate>> execution_gates_;
     mutable std::mutex run_result_mu_;
     // AICPU runtime registration and entry handles are ready.
     bool aicpu_runtime_registered_{false};

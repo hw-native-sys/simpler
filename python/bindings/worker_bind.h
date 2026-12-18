@@ -582,7 +582,20 @@ inline void bind_worker(nb::module_ &m) {
         .def("_scope_end", &Orchestrator::scope_end)
         .def_prop_ro("_admissible_depth", &Orchestrator::admissible_depth, "Current FIFO admission capacity.")
         .def_prop_ro("_active_run_id", &Orchestrator::active_run_id, "Current active run, or INVALID_RUN_ID.")
-        .def("_begin_run", &Orchestrator::begin_run, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "_begin_run", &Orchestrator::begin_run, nb::arg("hold_activation") = false,
+            nb::arg("enqueue_before_success") = false, nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def("_resolve_held_run", &Orchestrator::resolve_held_run, nb::call_guard<nb::gil_scoped_release>())
+        .def("_wait_any_run", &Orchestrator::wait_any_run, nb::call_guard<nb::gil_scoped_release>())
+        .def("_wake_wait_any", &Orchestrator::wake_wait_any)
+        .def("_cancel_wait_any", &Orchestrator::cancel_wait_any)
+        .def("_set_comm_execution_fence", &Orchestrator::set_comm_execution_fence)
+        .def(
+            "_seal_run_resources", &Orchestrator::seal_run_resources, nb::arg("run_id"),
+            nb::arg("domain_allocation_ids"), nb::arg("complete") = false
+        )
+        .def("_run_activation_authorized", &Orchestrator::run_activation_authorized)
         .def(
             "_request_parent_cancel", &Orchestrator::request_parent_cancel, nb::arg("run_id"),
             nb::call_guard<nb::gil_scoped_release>()
@@ -1206,6 +1219,8 @@ inline void bind_worker(nb::module_ &m) {
         static_cast<uint64_t>(offsetof(MailboxRunEntry, admissible_run_resource_sets));
     entry_offsets["observation_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, observation_requested));
     entry_offsets["peer_cancel_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, peer_cancel_requested));
+    entry_offsets["prepare_ordered"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, prepare_ordered));
+    entry_offsets["enqueue_before_success"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, enqueue_before_success));
     m.attr("MAILBOX_RUN_ENTRY_OFFSETS") = entry_offsets;
     nb::dict frame_offsets;
     frame_offsets["entry_index"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_INDEX);
@@ -1268,6 +1283,7 @@ inline void bind_worker(nb::module_ &m) {
     mailbox_states["FRAME_STAGED"] = static_cast<int32_t>(MailboxState::FRAME_STAGED);
     mailbox_states["TASK_LAUNCHED"] = static_cast<int32_t>(MailboxState::TASK_LAUNCHED);
     mailbox_states["TASK_ENDED"] = static_cast<int32_t>(MailboxState::TASK_ENDED);
+    mailbox_states["CANCEL_STAGED"] = static_cast<int32_t>(MailboxState::CANCEL_STAGED);
     mailbox_states["TASK_FAILED"] = static_cast<int32_t>(MailboxState::TASK_FAILED);
     mailbox_states["ACTIVATE"] = static_cast<int32_t>(MailboxState::ACTIVATE);
     mailbox_states["PREPARE_READY"] = static_cast<int32_t>(MailboxState::PREPARE_READY);

@@ -65,9 +65,8 @@ What is checked, for exactly the runs each case submitted:
   closed     a run is left outstanding and the fixture's own ``close()`` is what drains it.
   control    conflicting chip swimlane settings keep the two launches serial.
 
-Comm resources are deliberately outside this capability: ``permits_joined_launch`` ends with
-``!holds_live_comm_resources()``, so a worker holding one establishes no joined launch at all, and
-the a5 TMR suite drives that gate.
+Ordered launch requires both runs to retain the same complete domain snapshot. A Host-source
+domain keeps launch serial, as exercised by the A5 TMR suite.
 
 **No device stream waits on the markers.** Recording an event is not a wait, so they add no
 ordering to the streams they sit in and cannot make a missing production wait look satisfied.

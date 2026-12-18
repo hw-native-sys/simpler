@@ -90,6 +90,20 @@ extern "C" int dep_gen_host_graph_take(simpler::dfx::host_graph::HostGraphExport
 
 namespace {
 
+void trace_execution_gate(const char *name, const NativeRunIdentity &identity, uint64_t begin, int rc) noexcept {
+    try {
+        if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
+        char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+        const int size = std::snprintf(
+            attrs, sizeof(attrs), "gen=%llu disp=%llu slot=%u rc=%d",
+            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
+            identity.pipeline_slot, rc
+        );
+        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) return;
+        STRACE_HOST_SPAN_AT_A(name, begin, STRACE_NOW_NS() - begin, 1, attrs);
+    } catch (...) {}
+}
+
 void trace_event_return(const char *name, void *event, int rc, bool status_valid, int status, int timeout_ms) {
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
@@ -370,10 +384,15 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     outcome.progress = transaction.progress;
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
-        if (!outcome.prepared->diagnostic_window_open)
-            withdraw_unlaunched_collectors_for_run(
+        if (!outcome.prepared->diagnostic_window_open) {
+            const bool withdrawn = withdraw_unlaunched_collectors_for_run(
                 outcome.prepared->dfx, outcome.prepared->kernel_args.args.dfx_recording_key
             );
+            if (outcome.prepared->execution_gate) {
+                if (withdrawn) outcome.prepared->gate_swimlane_admitted = false;
+                else outcome.rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            }
+        }
         bool caller_retired = false;
         try {
             caller_retired = submission_storage_[outcome.prepared->pipeline_slot]->caller_order->retire(
@@ -400,6 +419,139 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
         } catch (...) {}
     }
     return outcome;
+}
+
+int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
+    if (!supports_execution_gate() || prepared.caller_stream != nullptr || prepared.caller_owns_submission ||
+        prepared.identity.dispatch_id == 0 || prepared.identity.generation == 0 ||
+        !execution_gate_diagnostics_eligible(prepared) || dma_workspace_handle_ != nullptr ||
+        timeout_config_.stream_sync_timeout_ms <= 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (prepared.execution_gate) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int rc = enter_run_thread();
+    if (rc != 0) return rc;
+    const uint64_t gate_begin = STRACE_NOW_NS();
+    auto gate_trace = RAIIScopeGuard([&] {
+        trace_execution_gate("chip.run.gate.prepare", prepared.identity, gate_begin, rc);
+    });
+    auto gate = std::make_shared<NativeExecutionGate>(prepared.identity, timeout_config_.stream_sync_timeout_ms);
+    {
+        // An unfenced initialization or release remains reachable through confirmed reset.
+        std::lock_guard<std::mutex> lock(execution_gates_mu_);
+        execution_gates_.insert(gate);
+    }
+    prepared.execution_gate = gate;
+    rc = gate->initialize();
+    if (rc != 0) {
+        if (gate->retire(false) == 0) {
+            std::lock_guard<std::mutex> lock(execution_gates_mu_);
+            execution_gates_.erase(prepared.execution_gate);
+            prepared.execution_gate.reset();
+        } else {
+            mark_device_unusable(rc);
+        }
+        return rc;
+    }
+    rc = bind_execution_gate(prepared);
+    if (rc != 0) {
+        const int rollback_rc = rollback_unsubmitted_execution_gate(prepared);
+        if (rollback_rc != 0) return rollback_rc;
+    }
+    return rc;
+}
+
+bool DeviceRunnerBase::execution_gate_diagnostics_eligible(const PreparedExecution &prepared) const {
+    const auto &dfx = prepared.dfx;
+    if (!dfx.diagnostics_any()) return true;
+    return dfx.chip_swimlane_enabled() && !dfx.core_swimlane_enabled() && !dfx.dump_args_enabled() &&
+           !dfx.pmu_enabled && !dfx.dep_gen_enabled && !dfx.scope_stats_enabled &&
+           chip_swimlane_collector_.retains_runs();
+}
+
+int DeviceRunnerBase::rollback_unsubmitted_execution_gate(PreparedExecution &prepared) {
+    if (!prepared.execution_gate) return 0;
+    if (!prepared.execution_gate->never_submitted() || prepared.gate_swimlane_admitted)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    const int rc = retire_execution_gate(prepared, false);
+    if (rc != 0) return rc;
+    prepared.execution_gate.reset();
+    prepared.kernel_args.args.execution_gate_address = 0;
+    prepared.kernel_args.args.execution_gate_identity = 0;
+    prepared.kernel_args.args.execution_gate_generation = 0;
+    prepared.gate_swimlane_admitted = false;
+    return 0;
+}
+
+int DeviceRunnerBase::withdraw_gate_cancelled_swimlane(PreparedExecution &prepared) {
+    if (!prepared.execution_gate || !prepared.execution_gate->cancelled()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!prepared.dfx.diagnostics_any() || prepared.gate_swimlane_withdrawn) return 0;
+    if (!execution_gate_diagnostics_eligible(prepared) || !prepared.gate_swimlane_admitted ||
+        !prepared.physical_complete || prepared.runtime == nullptr)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    bool aic = false;
+    bool aiv = false;
+    for (int index = 0; index < prepared.num_aicore; ++index) {
+        aic = aic || prepared.runtime->core_type_rule(index) == CoreType::AIC;
+        aiv = aiv || prepared.runtime->core_type_rule(index) == CoreType::AIV;
+    }
+    const uint64_t withdrawal_begin = STRACE_NOW_NS();
+    int withdrawal_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+    auto withdrawal_trace = RAIIScopeGuard([&] {
+        trace_execution_gate(
+            "chip.run.gate.never_started.withdraw", prepared.identity, withdrawal_begin, withdrawal_rc
+        );
+    });
+    const auto proof = prepared.execution_gate->prove_producer_never_started(prepared.identity, aic, aiv);
+    if (!proof) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!chip_swimlane_collector_.withdraw_never_started_run(prepared.kernel_args.args.dfx_recording_key, *proof)) {
+        mark_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    dfx_execution_.cancel(prepared.kernel_args.args.dfx_recording_key);
+    prepared.gate_swimlane_withdrawn = true;
+    withdrawal_rc = 0;
+    return 0;
+}
+
+int DeviceRunnerBase::release_execution_gate(PreparedExecution &prepared, ExecutionGateDecision decision) {
+    const auto &gate = prepared.execution_gate;
+    const auto &identity = prepared.identity;
+    if (!gate || gate->identity() != identity) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const uint64_t release_begin = STRACE_NOW_NS();
+    int rc = enter_run_thread();
+    if (rc == 0) rc = gate->release(decision);
+    trace_execution_gate(
+        decision == ExecutionGateDecision::Go ? "chip.run.gate.go" : "chip.run.gate.cancel", identity, release_begin, rc
+    );
+    return rc;
+}
+
+int DeviceRunnerBase::validate_execution_gate(PreparedExecution &prepared) {
+    if (!prepared.execution_gate) return 0;
+    bool aic = false;
+    bool aiv = false;
+    for (int index = 0; index < prepared.num_aicore; ++index) {
+        aic = aic || prepared.runtime->core_type_rule(index) == CoreType::AIC;
+        aiv = aiv || prepared.runtime->core_type_rule(index) == CoreType::AIV;
+    }
+    const uint64_t validation_begin = STRACE_NOW_NS();
+    const int rc = prepared.execution_gate->validate_completed(aic, aiv);
+    trace_execution_gate("chip.run.gate.release_complete", prepared.identity, validation_begin, rc);
+    return rc;
+}
+
+int DeviceRunnerBase::retire_execution_gate(PreparedExecution &prepared, bool complete) {
+    if (!prepared.execution_gate) return 0;
+    if (prepared.execution_gate->cancelled() && prepared.gate_swimlane_admitted && !prepared.gate_swimlane_withdrawn)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    const int rc = prepared.execution_gate->retire(complete);
+    if (rc != 0) {
+        mark_device_unusable(rc);
+        return rc;
+    }
+    std::lock_guard<std::mutex> lock(execution_gates_mu_);
+    execution_gates_.erase(prepared.execution_gate);
+    return 0;
 }
 
 DeviceRunnerBase::DeviceRunnerBase() {
@@ -3540,6 +3692,19 @@ int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
 int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
+    if (abandon_device_resources) {
+        std::lock_guard<std::mutex> lock(execution_gates_mu_);
+        if (!execution_gates_.empty() && !terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        for (auto it = execution_gates_.begin(); it != execution_gates_.end();) {
+            const int rc = (*it)->abandon_after_device_reset();
+            if (rc != 0) return rc;
+            it = execution_gates_.erase(it);
+        }
+    }
+    if (!abandon_device_resources) {
+        std::lock_guard<std::mutex> lock(execution_gates_mu_);
+        if (!execution_gates_.empty()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     if (abandon_device_resources) {
         if (!prepared_resources_can_abandon()) return PTO_RUNTIME_ERR_INVALID_STATE;
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);

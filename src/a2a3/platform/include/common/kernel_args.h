@@ -159,7 +159,7 @@ struct KernelArgs {
     // 32-bit tail.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
 
-    // Keep the common 192-byte header span; runtime-specific information
+    // Keep the common 256-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
     uint64_t dfx_recording_key{0};
     uint64_t dfx_execution_control{0};
@@ -168,6 +168,10 @@ struct KernelArgs {
 
     uint32_t runtime_descriptor_bytes{0};
     RuntimeDescriptorSection runtime_section{};
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address{};
+    uint64_t execution_gate_identity{};
+    uint64_t execution_gate_generation{};
 };
 
 static_assert(offsetof(KernelArgs, runtime_args) == 0, "KernelArgs::runtime_args offset drift");
@@ -188,7 +192,10 @@ static_assert(
 static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
 static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
 static_assert(offsetof(KernelArgs, runtime_section) == 176, "runtime descriptor section offset drift");
-static_assert(sizeof(KernelArgs) == 184, "KernelArgs launch-payload size drift");
+static_assert(offsetof(KernelArgs, execution_gate_address) == 184);
+static_assert(offsetof(KernelArgs, execution_gate_identity) == 192);
+static_assert(offsetof(KernelArgs, execution_gate_generation) == 200);
+static_assert(sizeof(KernelArgs) == 208, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
 // No conditional members: the struct body carries no preprocessor branch, so
 // these values are the same in every translation unit that sees this header.
@@ -204,13 +211,13 @@ static_assert(
 /**
  * AicoreLaunchArgs - the AICore entry's launch argument block.
  *
- * Mirrors `KERNEL_ENTRY(aicore_kernel)`'s parameter list field for field: ccec
+ * Mirrors `KERNEL_ENTRY(aicore_kernel_abi2)`'s parameter list field for field: ccec
  * demotes a struct parameter to a hidden pointer, so the entry takes a flat
  * scalar list and this is the host-side image of it. Changing either without
  * the other silently mis-decodes the block.
  *
  * Every address an AICore entry needs is here, so the entry publishes its
- * per-core state from these values alone and reads no GM to do it. The driver
+ * per-core state once an optional gate permits execution. The driver
  * copies the block during the launch call, so the host builds it after
  * collector arming and these are this run's final values.
  */
@@ -219,9 +226,16 @@ struct AicoreLaunchArgs {
     uint32_t enable_profiling_flag;
     uint64_t ffts_base_addr;
     uint64_t chip_swimlane_aicore_rotation_table;
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address;
+    uint64_t execution_gate_identity;
+    uint64_t execution_gate_generation;
 };
 
-static_assert(sizeof(AicoreLaunchArgs) == 32, "AicoreLaunchArgs size drift");
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_address) == 32);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_identity) == 40);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_generation) == 48);
+static_assert(sizeof(AicoreLaunchArgs) == 56, "AicoreLaunchArgs size drift");
 
 /**
  * Fill the `AicoreLaunchArgs` fields every architecture shares, from the
@@ -230,6 +244,9 @@ static_assert(sizeof(AicoreLaunchArgs) == 32, "AicoreLaunchArgs size drift");
 inline void fill_shared_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_args) {
     args.runtime_args = k_args.runtime_descriptor_bytes == 0 ? reinterpret_cast<uint64_t>(k_args.runtime_args) : 0;
     args.enable_profiling_flag = k_args.enable_profiling_flag;
+    args.execution_gate_address = k_args.execution_gate_address;
+    args.execution_gate_identity = k_args.execution_gate_identity;
+    args.execution_gate_generation = k_args.execution_gate_generation;
 }
 
 /**

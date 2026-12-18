@@ -115,7 +115,8 @@ L3 creation and staging precede its first submission; a reuse hit performs no de
 A successful run preserves domains created with `retain_after_run=True`.
 An L3 run that only reuses an existing retained domain can prepare ahead of
 its predecessor. Per-run use records keep the backing alive through every
-accepted consumer's native fence; whole-parent FIFO still orders execution.
+accepted consumer's native fence. Whole-parent FIFO orders execution unless
+the run supplies the complete memory-access contract described below.
 Initial allocation, nonretained domains and explicit release retain their
 ordered cleanup, and Host staging/reset follows the existing direct-control
 ordering. Failed uses revoke new submissions before deferred physical release.
@@ -134,6 +135,30 @@ accepted in-callback release mark. If all ranks defer collective teardown
 retries teardown; after a terminal cleanup failure, subsequent `release()` returns without
 re-running backend teardown. Check `handle.freed` for physical reclamation, while any
 unconfirmed cleanup obligation remains tracked for `Worker.close()`.
+
+For L3 Device domains without auxiliary workspaces, preallocate a separate
+retained domain for each in-flight request before starting the pipeline. Inside
+each request callback, call `orch.declare_comm_domains([domain, ...])` with all
+domains it may access. This is an explicit contract: all implicit communication
+accesses, including scalar context pointers, are confined to those domains;
+every other memory access is represented by the actual TaskArgs tensors and
+their access tags. Hidden global pointers outside that contract are unsupported.
+Declarations accumulate within the callback and are sealed when submission
+closes. Declaring a domain also retains it through this run's native fence.
+
+The runtime compares each candidate against every unfinished predecessor. A
+shared domain always conflicts, even when different named buffers are passed.
+Tensor resources use their canonical allocation identities and conservative
+byte ranges; shared reads are allowed, while overlapping writes retain ordering.
+Unknown or undeclared resources, MAP, CCU, remote and SubWorker tasks keep the
+conservative admission path. Host tensors are tracked over their whole backing.
+The caller must keep their backing and contents consistent with the access tags
+until completion, including read-only Host control inputs.
+
+Return a pooled domain only after the whole parent run completes, never on
+submit return or one rank's local completion. Failure without confirmed device
+termination must not return the domain to the pool. Pool exhaustion applies
+backpressure; it does not justify aliasing an unfinished run's windows.
 Only the creating Worker owns release. Lookup, creation, publication and release share
 the callback serializer; concurrent matching requests share one transaction and conflicts fail.
 `Worker.close()` attempts to free remaining owned domains after its existing lease/fence drain.
@@ -1223,7 +1248,11 @@ Failed-initialization markers and A2/A3 Host-SDMA `host_window` retirement
 require separate qualification. Concurrent first-time CCU registration on a
 single Worker also requires separate bootstrap synchronization coverage.
 
-Native domain storage is enrolled in the device context only after the communication backend attests its allocation-owned context and window extents. Mutable CommContext fields are not allocation evidence. These grants share caller-storage run loans and producer fences, but cannot be freed through the caller allocator. Explicit allocation release and implicit session close revoke new uses before checking outstanding loans; unconfirmed backend release quarantines the grants instead of retrying a possibly consumed handle. Existing native-run reclamation checks and the separate live-communication joined-launch restriction remain in effect.
+### Native domain ownership and retained uses
+
+Native domain storage is enrolled in the device context only after the communication backend attests its allocation-owned context and window extents. Mutable CommContext fields are not allocation evidence. These grants share caller-storage run loans and producer fences, but cannot be freed through the caller allocator. Explicit allocation release and implicit session close revoke new uses before checking outstanding loans; unconfirmed backend release quarantines the grants instead of retrying a possibly consumed handle. Native joined launch accepts Device-source domains with no auxiliary communication workspace when every allocation has an attested owner. Domain rank count alone does not prohibit admission. Each admitted run borrows the context and window extents of all eligible domains, including contexts passed as scalars. The successor must borrow the current resource-set generation; the predecessor retains the resources its launch borrowed. Allocation, release, or session changes invalidate older snapshots for new admission. Global domains, exported regions, Host mappings, legacy windows, auxiliary communication workspaces, and incomplete allocation records retain serial launch. CCU activation follows its separate protocol. Unknown spans remain ineligible for native concurrent admission.
+
+Joined submission queues a successor behind the predecessor's local whole-operator completion boundary; it does not permit concurrent kernel execution on that chip. Local completion is not a whole-parent fence: another rank may still read this chip's communication window. While a communication execution constraint is registered, early activation requires a sealed complete resource declaration for the successor and every earlier parent, with independent domain identities and no overlapping tensor interval involving a writer. Unknown or conflicting resources retain the whole-parent physical END fence. This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
 
 The query `comm_query_domain_allocation` takes a communication session and an allocation ID and returns the address ranges for that allocation's context and windows. The Worker uses those ranges to associate a task's device span with its allocation and holds a loan through the task's last use. A supported runtime that omits all six native domain-owner entry points uses the existing serial fallback for untracked domain spans. A runtime that exports any of the six must export all six plus `comm_query_domain_allocation`. Initialization rejects an incomplete set.
 

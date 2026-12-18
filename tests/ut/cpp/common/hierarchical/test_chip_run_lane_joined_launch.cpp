@@ -15,8 +15,8 @@
  * The front is the oldest launched run, not the only one: everything behind it
  * that is activated, natively prepared and in scope follows it onto the device
  * while it is still executing. These tests pin the scope the lane enforces —
- * host-space tensors, exclusive diagnostics, no live communication or exported
- * device resource — the silent fallback when a backend declines, and that a
+ * host or borrowed tensors, matching diagnostics and known domain ownership
+ * with no exported device region — the silent fallback when a backend declines, and that a
  * second launched run does not let a successor be reported finished ahead of
  * the run it was ordered behind.
  */
@@ -58,12 +58,12 @@ extern "C" void fail_chip_run_allocation_after(int count);
 namespace {
 
 std::unordered_map<void *, uint32_t> g_slots;
-std::array<bool, 3> g_complete{};
+std::array<bool, 4> g_complete{};
 int g_wait_rc{0};
 int g_completion_rc{0};
-std::array<int, 3> g_launch_rc{};
-std::array<int, 3> g_prepare_rc{};
-std::array<bool, 3> g_joinable_boundary_requested{};
+std::array<int, 4> g_launch_rc{};
+std::array<int, 4> g_prepare_rc{};
+std::array<bool, 4> g_joinable_boundary_requested{};
 int g_joined_rc{0};
 bool g_joined_throws{false};
 bool g_supports_joined{true};
@@ -1832,7 +1832,7 @@ protected:
             *ctx = 0x8000;
             *base = 0xA000;
             *size = 4096;
-            return 0;
+            return g_domain_backend_rc;
         };
         worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t capacity,
                                                      size_t *count) {
@@ -1902,6 +1902,20 @@ protected:
         worker.native_runs_.insert(entry);
         return entry;
     }
+    void enable_run_borrows() {
+        worker.device_borrow_caller_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
+                                                         uint64_t identity) {
+            std::vector<CallerDeviceBuffers::Span> views;
+            for (uint32_t i = 0; i < count; ++i)
+                views.push_back({spans[i].addr, spans[i].bytes});
+            return static_cast<CallerDeviceBuffers *>(ctx)->borrow(identity, views.data(), views.size()) ?
+                       0 :
+                       PTO_RUNTIME_ERR_INVALID_STATE;
+        };
+        worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t identity, int keep) {
+            static_cast<CallerDeviceBuffers *>(ctx)->release(identity, keep != 0);
+        };
+    }
     void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
     void grant() {
         const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
@@ -1909,12 +1923,208 @@ protected:
     }
 };
 
+TEST_F(ChipWorkerDomainOwnersTest, JoinedRunsBorrowContextEvenWithoutDeviceTensorOperands) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    auto args = host_args();
+    ChipRun first = submit(lane, 101, 0, true, args);
+    ChipRun second = submit(lane, 102, 1, false, args);
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    g_complete[1] = true;
+    EXPECT_TRUE(second.done());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 1);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, LatePredecessorErrorDoesNotReleaseAnUnrelatedJoinedConsumersLoan) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    ASSERT_TRUE(second.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    g_wait_rc = -7;
+    EXPECT_THROW(first.wait_until(ChipRunLane::Deadline::max()), std::runtime_error);
+    EXPECT_FALSE(g_complete[1]);
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    EXPECT_EQ(g_domain_destroy_calls, 0);
+    EXPECT_FALSE(owners.begin_domain_release(session, 11));
+    g_wait_rc = 0;
+    g_complete[1] = true;
+    EXPECT_THROW(lane.close(), std::runtime_error);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, UnknownDrainRetainsBothJoinedConsumersAndSession) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    ASSERT_TRUE(second.launched());
+    g_completion_rc = -6;
+    g_wait_rc = -7;
+    g_finalize_rc = -5;
+    EXPECT_THROW(first.wait_until(ChipRunLane::Deadline::max()), std::runtime_error);
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
+    EXPECT_THROW(worker.finalize(), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    EXPECT_EQ(g_domain_destroy_calls, 0);
+    EXPECT_FALSE(owners.begin_domain_release(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, PartialJoinedLaunchKeepsDomainUntilLastUseIsProven) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    g_joined_throws = true;
+    g_wait_rc = -7;
+    g_finalize_rc = -5;
+    second.activate();
+    EXPECT_TRUE(lane.poisoned());
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    EXPECT_FALSE(owners.begin_domain_release(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, RejectedJoinFallsBackWithoutLosingDomainOwnership) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    g_joined_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(lane.poisoned());
+    EXPECT_FALSE(owners.begin_domain_release(session, 11));
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(second.launched());
+    second.wait_until(ChipRunLane::Deadline::max());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 1);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, AnUnattestedAllocationBlocksJoinsBesideAnOwnedDomain) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    allocate();
+    enable_run_borrows();
+    worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *, size_t, size_t *) {
+        return -1;
+    };
+    EXPECT_THROW(worker.comm_alloc_domain_windows(session, 12, {0}, 0, 4096, 0), std::runtime_error);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    lane.close();
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, RejectedAllocationLeavesTheNextDomainEligibleToJoin) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    enable_run_borrows();
+    g_domain_backend_rc = COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
+    EXPECT_THROW(worker.comm_alloc_domain_windows(session, 10, {0}, 0, 4096, 0), std::runtime_error);
+    g_domain_backend_rc = 0;
+    allocate();
+    EXPECT_NE(worker.joined_comm_generation(), 0u);
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, NewAllocationCannotJoinAnOlderResourceSnapshot) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    allocate();
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, WorkspaceDomainsKeepSerialLaunch) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);
+    worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 1);
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    lane.close();
+}
+
 TEST_F(ChipWorkerDomainOwnersTest, AllocationEnrollsBackendAttestedViews) {
     allocate();
     EXPECT_TRUE(owners.has_domain_owner(session, 11));
     EXPECT_TRUE(owners.resolve(0x8000, 128, nullptr));
     EXPECT_TRUE(owners.resolve(0xA000, 4096, nullptr));
     EXPECT_EQ(owners.caller_allocation_count(), 0u);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, PeerOnlyRunHoldsHostDomainUntilCompletion) {
+    worker.comm_alloc_host_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
+                                                   uint32_t, const char *, uint64_t *ctx, uint64_t *base, size_t *size,
+                                                   const CommWorkspaceConfig *) {
+        *ctx = 0x8000;
+        *base = 0xA000;
+        *size = 4096;
+        return 0;
+    };
+    worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t capacity,
+                                                 size_t *count) {
+        *count = 3;
+        if (spans == nullptr && capacity == 0) return 0;
+        if (capacity < 3) return -1;
+        spans[0] = {0x8000, 128};
+        spans[1] = {0xA000, 4096};
+        spans[2] = {0x2000, 4096};  // The only tensor in device_args() points into the peer window.
+        return 0;
+    };
+    worker.comm_alloc_domain_windows(session, 11, {0, 1}, 0, 4096, 0, nullptr, "host");
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun run = submit(lane, 101, 0, true, device_args());
+    ASSERT_TRUE(run.launched());
+    ASSERT_FALSE(run.done());
+    EXPECT_FALSE(owners.begin_domain_release(session, 11));
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 2, 0), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    g_complete[0] = true;
+    ASSERT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 2, 0));
+    EXPECT_EQ(g_domain_release_calls, 1);
+    lane.close();
 }
 
 TEST_F(ChipWorkerDomainOwnersTest, LoanWithoutNativeTokenStillBlocksExplicitRelease) {
@@ -2326,6 +2536,453 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
     EXPECT_TRUE(second.context_destroyed);
     EXPECT_EQ(worker.native_runs_.count(entry), 0u);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
+}
+
+std::map<uint32_t, uint32_t> g_gate_decisions;
+std::vector<std::pair<uint32_t, uint32_t>> g_gate_claims;
+int g_gate_enqueue_rc{0};
+int g_gate_cancel_result{SIMPLER_NATIVE_RUN_CANCELLED};
+int enqueue_held(void *, void *runtime, void *predecessor) {
+    const auto slot = slot_of(runtime);
+    g_events.push_back("held" + std::to_string(slot));
+    if (g_gate_enqueue_rc != 0) return g_gate_enqueue_rc;
+    if (predecessor != nullptr) EXPECT_NE(slot, slot_of(predecessor));
+    g_gate_claims.emplace_back(slot, predecessor != nullptr ? slot_of(predecessor) : UINT32_MAX);
+    g_gate_decisions[slot] = 0;
+    return 0;
+}
+int release_gate(void *, void *runtime, uint32_t decision) {
+    const auto slot = slot_of(runtime);
+    auto &current = g_gate_decisions.at(slot);
+    if (current != 0 && current != decision) return PTO_RUNTIME_ERR_INVALID_STATE;
+    current = decision;
+    g_events.push_back((decision == 1 ? "go" : "cancel") + std::to_string(slot));
+    return 0;
+}
+int finalize_gate(void *ctx, void *runtime, int deliver) {
+    const auto slot = slot_of(runtime);
+    const auto gate = g_gate_decisions.find(slot);
+    if (gate == g_gate_decisions.end()) return finalize_run(ctx, runtime, deliver);
+    if (gate->second == 0) {
+        EXPECT_EQ(deliver, 0);
+        release_gate(ctx, runtime, 2);
+    }
+    g_events.push_back("drain" + std::to_string(slot));
+    if (gate->second == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (gate->second == 2) {
+        EXPECT_EQ(deliver, 0);
+        return g_gate_cancel_result;
+    }
+    return 0;
+}
+void prime_gate(ChipWorker &worker, uint32_t granted_sets = 2) {
+    prime_worker(worker, granted_sets);
+    g_gate_decisions.clear();
+    g_gate_claims.clear();
+    g_gate_enqueue_rc = 0;
+    g_gate_cancel_result = SIMPLER_NATIVE_RUN_CANCELLED;
+    worker.supports_execution_gate_fn_ = supports_successor;
+    worker.enqueue_run_held_fn_ = enqueue_held;
+    worker.release_execution_gate_fn_ = release_gate;
+    worker.finalize_run_fn_ = finalize_gate;
+}
+
+TEST(ChipRunLaneGate, DirectStagingRequiresExplicitActivationAndNeverUsesMailboxGrants) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = lane.submit(1, host_args(), CallConfig{});
+    auto second = lane.submit(
+        1, host_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, ChipRunOwner::Lane, nullptr, /*defer_launch=*/true
+    );
+    ASSERT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    EXPECT_FALSE(second.enqueue_held());
+    EXPECT_TRUE(g_gate_claims.empty());
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    EXPECT_FALSE(second.launched());
+    second.activate();
+    ASSERT_TRUE(second.launched());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "launch1"), 1);
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, LateDispatchCannotInterposeBeforeAHeldHeadOrSuccessor) {
+    ChipWorker worker;
+    prime_gate(worker, 3);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 103, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    EXPECT_THROW(submit(lane, 102, 2, false, host_args()), RunPreparationRefused);
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    EXPECT_THROW(submit(lane, 102, 2, false, host_args()), RunPreparationRefused);
+    second.abandon();
+    EXPECT_FALSE(second.enqueue_held());
+    EXPECT_EQ(g_gate_decisions.at(1), 2u);
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, ActivationCannotReleaseGoBeforeExecutionFront) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    EXPECT_FALSE(second.launched());
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    EXPECT_EQ(g_gate_decisions.at(1), 0u);
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    (void)second.done();
+    EXPECT_TRUE(second.launched());
+    EXPECT_EQ(g_gate_decisions.at(1), 1u);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "launch1"), 0);
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, AbandonCancelsAndDrainsWithoutWaitingForPredecessor) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    EXPECT_NO_THROW(second.abandon());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(second.lane_poisoned());
+    EXPECT_LT(
+        std::find(g_events.begin(), g_events.end(), "cancel1"), std::find(g_events.begin(), g_events.end(), "drain1")
+    );
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "go1"), 0);
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, InvalidEntryOutcomeIsNotSwallowedAsCancellation) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    g_gate_cancel_result = PTO_RUNTIME_ERR_INVALID_STATE;
+    EXPECT_THROW(second.abandon(), std::runtime_error);
+    EXPECT_TRUE(second.lane_poisoned());
+    EXPECT_THROW(submit(lane, 103, 1, false, host_args()), std::runtime_error);
+    EXPECT_THROW(lane.close(), std::runtime_error);
+}
+
+TEST(ChipRunLaneGate, UnsupportedEnqueuePreservesOrdinaryPreparedRun) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    g_gate_enqueue_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    EXPECT_FALSE(second.enqueue_held());
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    EXPECT_TRUE(g_gate_decisions.empty());
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, LaneCloseCancelsUnactivatedHeldRun) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    EXPECT_NO_THROW(lane.close());
+    EXPECT_EQ(g_gate_decisions.at(1), 2u);
+    EXPECT_FALSE(second.launched());
+}
+
+TEST(ChipRunLaneGate, NewRunResourceSnapshotDoesNotRequirePredecessorToBorrowIt) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    worker.advance_comm_join_generation();
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    second.abandon();
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, PendingIntermediateCannotBeSkippedToAcquireExecutionClaim) {
+    ChipWorker worker;
+    prime_gate(worker, 3);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto intermediate = submit(lane, 102, 1, false, host_args());
+    auto successor = submit(lane, 103, 2, false, host_args());
+    successor.prepare_front();
+    EXPECT_FALSE(successor.enqueue_held());
+    EXPECT_TRUE(g_gate_decisions.empty());
+    successor.activate();
+    EXPECT_FALSE(successor.launched());
+    successor.abandon();
+    intermediate.abandon();
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, SwimlaneOnlyMayBeHeldButOtherDeviceDiagnosticsStayConservative) {
+    for (bool other_diagnostic : {false, true}) {
+        ChipWorker worker;
+        prime_gate(worker);
+        ChipRunLane lane(worker);
+        CallConfig config;
+        config.enable_chip_swimlane = 1;
+        config.enable_pmu = other_diagnostic ? 1 : 0;
+        std::strcpy(config.output_prefix, "gate-lane-swimlane");
+        auto first = submit(lane, 101, 0, true, host_args(), config);
+        auto second = submit(lane, 102, 1, false, host_args(), config);
+        second.prepare_front();
+        EXPECT_EQ(second.enqueue_held(), !other_diagnostic);
+        EXPECT_FALSE(second.launched());
+        second.abandon();
+        lane.close();
+    }
+}
+
+TEST(ChipRunLaneGate, SdmaWorkerSkipsHeldBackendAndLaunchesAfterPredecessor) {
+    ChipWorker worker;
+    prime_gate(worker);
+    worker.worker_sdma_enabled_ = true;
+    g_gate_enqueue_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    EXPECT_FALSE(second.enqueue_held());
+    EXPECT_FALSE(second.enqueue_held());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "held1"), 0);
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    second.activate();
+    (void)second.done();
+    EXPECT_TRUE(second.launched());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "launch1"), 1);
+    g_complete[1] = true;
+    EXPECT_TRUE(second.done());
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, HeldCapacityRefusalDoesNotResubmitWithoutNewCredit) {
+    ChipWorker worker;
+    prime_gate(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    second.prepare_front();
+    g_gate_enqueue_rc = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    EXPECT_FALSE(second.enqueue_held());
+    const auto attempts = std::count(g_events.begin(), g_events.end(), "held1");
+    EXPECT_FALSE(second.enqueue_held());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "held1"), attempts);
+    second.abandon();
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, DiagnosticCapacityCountsGatesUntilRetirement) {
+    ChipWorker worker;
+    prime_gate(worker, 4);
+    worker.retained_epoch_limit_granted_ = 2;
+    ChipRunLane lane(worker);
+    CallConfig cfg;
+    cfg.enable_chip_swimlane = 1;
+    std::strcpy(cfg.output_prefix, "gate-lane-swimlane");
+    auto first = submit(lane, 101, 0, true, host_args(), cfg);
+    auto second = submit(lane, 102, 1, false, host_args(), cfg);
+    auto third = submit(lane, 103, 2, false, host_args(), cfg);
+    auto fourth = submit(lane, 104, 3, false, host_args(), cfg);
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    third.prepare_front();
+    ASSERT_EQ(third.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    EXPECT_FALSE(third.enqueue_held());
+    EXPECT_EQ(g_gate_claims.size(), 1u);
+
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    ASSERT_TRUE(third.enqueue_held());
+    fourth.prepare_front();
+    ASSERT_EQ(fourth.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    EXPECT_FALSE(fourth.enqueue_held());
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(fourth.enqueue_held());
+    EXPECT_EQ(g_gate_claims.size(), 2u);
+
+    third.abandon();
+    EXPECT_EQ(g_gate_decisions.at(2), 2u);
+    ASSERT_TRUE(fourth.enqueue_held());
+    EXPECT_LT(
+        std::find(g_events.begin(), g_events.end(), "drain2"), std::find(g_events.begin(), g_events.end(), "held3")
+    );
+    EXPECT_EQ(g_gate_claims, (std::vector<std::pair<uint32_t, uint32_t>>{{1, 0}, {2, 1}, {3, 1}}));
+    fourth.abandon();
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, SingleGrantAllowsHeldFrontAndRejectsSecondLeaseUntilRetirement) {
+    ChipWorker worker;
+    prime_gate(worker, 1);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, false, host_args());
+    first.prepare_front();
+    ASSERT_TRUE(first.enqueue_held());
+    EXPECT_THROW(submit(lane, 102, 0, false, host_args()), RunPreparationRefused);
+    EXPECT_FALSE(first.launched());
+    first.activate();
+    ASSERT_TRUE(first.launched());
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    auto next = submit(lane, 103, 0, false, host_args());
+    next.prepare_front();
+    ASSERT_TRUE(next.enqueue_held());
+    next.abandon();
+    EXPECT_EQ(g_gate_decisions.at(0), 2u);
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, ThreeHeldSuccessorsUseGrantedSlotsAndGoOnlyAtExecutionFront) {
+    ChipWorker worker;
+    prime_gate(worker, 4);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    auto third = submit(lane, 103, 2, false, host_args());
+    auto fourth = submit(lane, 104, 3, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    EXPECT_EQ(third.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    third.prepare_front();
+    ASSERT_TRUE(third.enqueue_held());
+    EXPECT_EQ(fourth.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    fourth.prepare_front();
+    ASSERT_TRUE(fourth.enqueue_held());
+    EXPECT_EQ(g_gate_claims, (std::vector<std::pair<uint32_t, uint32_t>>{{1, 0}, {2, 1}, {3, 2}}));
+    third.activate();
+    fourth.activate();
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(third.launched());
+    EXPECT_FALSE(fourth.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(third.launched());
+    g_complete[1] = true;
+    ASSERT_TRUE(second.done());
+    EXPECT_TRUE(third.launched());
+    EXPECT_FALSE(fourth.launched());
+    g_complete[2] = true;
+    ASSERT_TRUE(third.done());
+    EXPECT_TRUE(fourth.launched());
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, ReverseCancellationDrainsIndependentHeldRunsAndRestoresClaimTail) {
+    ChipWorker worker;
+    prime_gate(worker, 3);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    auto third = submit(lane, 103, 2, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    third.prepare_front();
+    ASSERT_TRUE(third.enqueue_held());
+    EXPECT_THROW(submit(lane, 104, 1, false, host_args()), RunPreparationRefused);
+    EXPECT_EQ(g_gate_claims.size(), 2u);
+    third.abandon();
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_EQ(g_gate_decisions.at(1), 0u);
+    second.abandon();
+    auto later = submit(lane, 105, 1, false, host_args());
+    later.prepare_front();
+    ASSERT_TRUE(later.enqueue_held());
+    EXPECT_EQ(g_gate_claims.back(), (std::pair<uint32_t, uint32_t>{1, 0}));
+    later.abandon();
+    lane.close();
+}
+
+TEST(ChipRunLaneGate, HeldClaimPermissionDoesNotBroadenOrdinaryJoinedOrProbeOperations) {
+    using Op = ChipWorker::NativeRunOp;
+    using Phase = ChipWorker::NativeRunPhase;
+    EXPECT_TRUE(ChipWorker::native_run_op_admits_phase(Op::HeldClaimPredecessor, Phase::ENQUEUED_HELD));
+    EXPECT_TRUE(ChipWorker::native_run_op_admits_phase(Op::HeldClaimPredecessor, Phase::LAUNCHED));
+    EXPECT_FALSE(ChipWorker::native_run_op_admits_phase(Op::HeldClaimPredecessor, Phase::PREPARED));
+    EXPECT_FALSE(ChipWorker::native_run_op_admits_phase(Op::Predecessor, Phase::ENQUEUED_HELD));
+    EXPECT_FALSE(ChipWorker::native_run_op_admits_phase(Op::Probe, Phase::ENQUEUED_HELD));
+}
+
+TEST(ChipRunLaneGate, CapacityRefusalOfThirdRunLeavesHeldPredecessorAndRetriesOnCredit) {
+    uint64_t credit = 1;
+    ChipWorker worker;
+    prime_gate(worker, 3);
+    struct ResetContext {
+        ChipWorker &worker;
+        ~ResetContext() { worker.device_ctx_ = nullptr; }
+    } reset_context{worker};
+    worker.device_ctx_ = &credit;
+    worker.credit_generation_fn_ = [](void *ctx) {
+        return *static_cast<uint64_t *>(ctx);
+    };
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    auto third = submit(lane, 103, 2, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    third.prepare_front();
+    g_gate_enqueue_rc = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    EXPECT_FALSE(third.enqueue_held());
+    EXPECT_EQ(g_gate_decisions.at(1), 0u);
+    EXPECT_EQ(g_gate_claims.size(), 1u);
+    g_gate_enqueue_rc = 0;
+    EXPECT_FALSE(third.enqueue_held());
+    ++credit;
+    ASSERT_TRUE(third.enqueue_held());
+    EXPECT_EQ(g_gate_claims.back(), (std::pair<uint32_t, uint32_t>{2, 1}));
+    third.abandon();
+    second.abandon();
+    lane.close();
+    worker.device_ctx_ = nullptr;
+}
+
+TEST(ChipRunLaneGate, LateFailureOfActiveFrontCancelsWholeHeldChain) {
+    ChipWorker worker;
+    prime_gate(worker, 3);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 101, 0, true, host_args());
+    auto second = submit(lane, 102, 1, false, host_args());
+    auto third = submit(lane, 103, 2, false, host_args());
+    second.prepare_front();
+    ASSERT_TRUE(second.enqueue_held());
+    third.prepare_front();
+    ASSERT_TRUE(third.enqueue_held());
+    g_wait_rc = -992;
+    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_EQ(g_gate_decisions.at(1), 2u);
+    EXPECT_EQ(g_gate_decisions.at(2), 2u);
+    EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(third.launched());
 }
 
 }  // namespace

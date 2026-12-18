@@ -41,7 +41,7 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec thread writes its own phase slot with
+// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
 // plain stores. The final thread publishes whether the tail was used, allowing
 // the host to skip that D2H when no task was tagged.
 
@@ -160,9 +160,13 @@ struct CoreSwimlaneEntry {
     }
 };
 
-extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    if (args->execution_gate_address != 0 || args->execution_gate_identity != 0 ||
+        args->execution_gate_generation != 0) {
+        return -1;
+    }
     RuntimeLaunchView runtime_view;
     auto *runtime = runtime_view.bind(*args);
     const bool rejected_payload = runtime == nullptr;

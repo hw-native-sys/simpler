@@ -4141,6 +4141,7 @@ NB_MODULE(_task_interface, m) {
         .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
         .def("_prepare_front", &ChipRun::prepare_front)
         .def("activate", &ChipRun::activate)
+        .def("_enqueue_held", &ChipRun::enqueue_held, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "bind_peer_cancel",
             [](ChipRun &self, uint64_t address) {

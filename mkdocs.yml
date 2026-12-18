@@ -133,6 +133,7 @@ nav:
       - A5 HBG Calendar 的 Graph 全展开设计: zh-cn/design/a5-hbg-calendar-graph-expansion.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
+      - Hierarchical success dependencies: design/hierarchical-success-dependencies.md
       - Native framework submission: design/native-framework-submission.md
       - Native CCU ABI: design/ccu-native-abi.md
       - CCU Window Validation: design/ccu-window-validation.md

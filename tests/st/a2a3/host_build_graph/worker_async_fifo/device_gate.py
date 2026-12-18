@@ -69,11 +69,14 @@ class DeviceGate:
                 self.rank, self.host.to_descriptor(), self.device.to_descriptor(), 8, offset, offset
             )
 
+    def entry_count(self):
+        self._copy(to_device=False, offset=0)
+        return struct.unpack_from("q", self.host.shm.buf, 0)[0]
+
     def wait_entered(self, timeout=10.0):
         deadline = time.monotonic() + timeout
         while True:
-            self._copy(to_device=False, offset=0)
-            state = struct.unpack_from("q", self.host.shm.buf, 0)[0]
+            state = self.entry_count()
             assert state != -1, "the device gate expired before release"
             if state == 1:
                 return

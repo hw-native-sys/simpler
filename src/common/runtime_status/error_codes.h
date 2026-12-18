@@ -85,6 +85,8 @@ enum {
     SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION = PTO_RUNTIME_ERR_BASE - 11,
     /* The Run has no valid URMA retirement proof. Queue and operand ownership stays unresolved. */
     SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED = PTO_RUNTIME_ERR_BASE - 12,
+    /* A cancelled gate drained without entering user execution. */
+    SIMPLER_NATIVE_RUN_CANCELLED = PTO_RUNTIME_ERR_BASE - 13,
 };
 
 /**

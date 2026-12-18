@@ -47,7 +47,7 @@ enum class GraphSectionSource : uint32_t {
 };
 
 /** Fixed cache-line-multiple header span and control-prefix offset. */
-inline constexpr size_t LAUNCH_ENVELOPE_HEADER_BYTES = 192;
+inline constexpr size_t LAUNCH_ENVELOPE_HEADER_BYTES = 256;
 
 // The descriptor is at a fixed offset in every RTS-owned runtime packet.
 // The runtime-specific bytes follow its cache-line-aligned prefix.

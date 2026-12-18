@@ -302,6 +302,15 @@ void prime(ChipWorker &worker, uint32_t depth = 2) {
     g_comm_stream_rc = 0;
     g_comm_alloc_calls = 0;
     g_comm_abort_calls = 0;
+    worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t,
+                                                 size_t *count) {
+        *count = 1;
+        if (spans != nullptr) *spans = {0x200, 4096};
+        return 0;
+    };
+    worker.device_register_domain_owner_ctx_fn_ = [](void *, uint64_t, uint64_t, const CallerBufferSpan *, uint32_t) {
+        return 0;
+    };
     worker.initialized_ = true;
     // The stubs ignore it, but teardown refuses to run without one, which is the production
     // guard against closing a worker that never reached a device.
@@ -2524,4 +2533,119 @@ TEST(NativeRunOperationLeaseTest, FinalizeSurfacesSessionMarkerCleanupErrorAfter
     // Destructor after finalized_ = true must not re-destroy or notify peers.
     EXPECT_EQ(destroyed_order.size(), 2U);
     EXPECT_TRUE(notified_handles.empty());
+}
+
+TEST(NativeRunOperationLeaseTest, SessionReleaseConfirmsOnlyKnownReclamationAfterHandleConsumption) {
+    for (const bool reclaimed : {true, false}) {
+        ChipWorker worker;
+        prime(worker);
+        worker.finalize_device_fn_ = stub_finalize_device;
+        worker.comm_destroy_fn_ = stub_destroy_comm;
+        worker.destroy_comm_stream_fn_ = stub_destroy_comm_stream;
+        worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        static int outcome;
+        outcome = -1;
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int status) {
+            outcome = status;
+            return 0;
+        };
+        int comm_placeholder = 0;
+        int stream_placeholder = 0;
+        const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+        ASSERT_NE(worker.create_comm_session(&comm_placeholder, &stream_placeholder, true), nullptr);
+        worker.base_comm_handle_ = comm;
+        g_comm_rc = reclaimed ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : -1;
+        EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+        EXPECT_EQ(worker.find_comm_session(comm), nullptr);
+        EXPECT_EQ(worker.base_comm_handle_, 0u);
+        EXPECT_EQ(outcome, reclaimed ? SIMPLER_DOMAIN_RELEASE_CONFIRMED : SIMPLER_DOMAIN_RELEASE_UNCONFIRMED);
+        EXPECT_EQ(g_comm_stream_free_calls, reclaimed ? 1 : 0);
+        EXPECT_EQ(worker.communication_cleanup_confirmed(), reclaimed);
+        if (reclaimed) {
+            EXPECT_NO_THROW(worker.finalize());
+        } else {
+            EXPECT_THROW(worker.finalize(), std::runtime_error);
+        }
+        EXPECT_EQ(g_comm_free_calls, 1);
+        EXPECT_EQ(g_device_finalize_calls, reclaimed ? 1 : 0);
+        EXPECT_EQ(g_destroy_context_calls, reclaimed ? 1 : 0);
+    }
+}
+
+TEST(NativeRunOperationLeaseTest, SerialDomainAllocationWorksWithoutOwnerHooks) {
+    ChipWorker worker;
+    prime(worker);
+    worker.comm_alloc_domain_windows_fn_ = stub_alloc_domain;
+    uint64_t ownership = 0;
+    const auto allocation_query = worker.comm_query_domain_allocation_fn_;
+    worker.comm_query_domain_allocation_fn_ = nullptr;
+    EXPECT_THROW(worker.comm_alloc_domain_windows(1, 1, {0}, 0, 4096, 0, &ownership), UnsupportedRuntimeOperation);
+    EXPECT_EQ(g_comm_alloc_calls, 0);
+    EXPECT_EQ(ownership, 0u);
+    worker.comm_query_domain_allocation_fn_ = allocation_query;
+    worker.device_register_domain_owner_ctx_fn_ = nullptr;
+    worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t bytes,
+                                              uint32_t, uint64_t *ctx, uint64_t *base, size_t *actual,
+                                              const CommWorkspaceConfig *) {
+        *ctx = 0x100;
+        *base = 0x200;
+        *actual = bytes;
+        return g_comm_rc;
+    };
+    worker.comm_release_domain_windows_fn_ = stub_release_domain;
+    int comm_placeholder = 0;
+    const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+    ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+    g_comm_rc = -1;
+    EXPECT_THROW(worker.comm_alloc_domain_windows(comm, 1, {0}, 0, 4096, 0, &ownership), std::runtime_error);
+    EXPECT_EQ(ownership, COMM_DOMAIN_REJECTED);
+    EXPECT_TRUE(worker.joined_domain_spans_.empty());
+    g_comm_rc = 0;
+    EXPECT_NO_THROW(worker.comm_alloc_domain_windows(comm, 2, {0}, 0, 4096, 0, &ownership));
+    EXPECT_EQ(ownership, COMM_DOMAIN_OWNED);
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(comm, 2, 1, 0));
+    EXPECT_TRUE(worker.joined_domain_spans_.empty());
+}
+
+TEST(NativeRunOperationLeaseTest, DomainRankArgumentErrorsLeaveReleaseAndAbortRetryable) {
+    for (bool abort : {false, true}) {
+        ChipWorker worker;
+        prime(worker);
+        worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t bytes,
+                                                  uint32_t, uint64_t *ctx, uint64_t *base, size_t *actual,
+                                                  const CommWorkspaceConfig *) {
+            *ctx = 0x100;
+            *base = 0x200;
+            *actual = bytes;
+            return 0;
+        };
+        worker.device_domain_owner_registered_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 1;
+        };
+        worker.device_begin_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t, int reclaimed) {
+            return reclaimed ? 0 : -1;
+        };
+        const auto release = [](void *, uint64_t, size_t count, uint32_t rank) {
+            ++g_comm_free_calls;
+            return count == 1 && rank == 0 ? 0 : -1;
+        };
+        worker.comm_release_domain_windows_fn_ = release;
+        worker.comm_abort_domain_windows_fn_ = release;
+        ASSERT_NO_THROW(worker.comm_alloc_domain_windows(1, 7, {0}, 0, 4096, 0));
+        const auto dispose = [&](size_t count, uint32_t rank) {
+            if (abort) worker.comm_abort_domain_windows(1, 7, count, rank);
+            else worker.comm_release_domain_windows(1, 7, count, rank);
+        };
+        EXPECT_THROW(dispose(2, 0), std::invalid_argument);
+        EXPECT_THROW(dispose(1, 1), std::invalid_argument);
+        EXPECT_EQ(g_comm_free_calls, 0);
+        EXPECT_NO_THROW(dispose(1, 0));
+        EXPECT_EQ(g_comm_free_calls, 1);
+    }
 }

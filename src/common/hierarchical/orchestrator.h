@@ -40,6 +40,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -164,8 +165,24 @@ public:
     // Submit a group of SUB tasks: N args -> N workers, 1 DAG node.
     SubmitResult submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list);
 
-    // Only the calling orchestration thread builds a run at a time.
-    RunId begin_run();
+    // Only the calling orchestration thread builds a run at a time. INVALID_RUN_ID
+    // asks the caller to resolve the full FIFO's held head and retry admission.
+    RunId begin_run(bool hold_activation = false, bool enqueue_before_success = false);
+    // Resolve an explicitly requested predecessor-success dependency. Failure
+    // cancels staged descriptors before their native launch or output delivery.
+    void resolve_held_run(RunId run_id, bool success);
+    RunId wait_any_run(const std::vector<RunId> &run_ids, double timeout_seconds);
+    void wake_wait_any();
+    void cancel_wait_any();
+    // Multi-rank windows require whole-parent execution order. Preparation is
+    // independent of this fence; only confirmed physical release removes it.
+    // Enable at the FIFO head before submitting its first task. An execution
+    // authorization already published to a child cannot be revoked here.
+    void set_comm_execution_fence(uint64_t allocation_id, bool enabled);
+    // Caller promises every opaque communication access belongs to these whole
+    // domains. Actual Tensor arguments are collected independently by submit.
+    // Seal once after scope_end and before close_run_submission.
+    void seal_run_resources(RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete = false);
 
     /**
      * Size the lease pool before admission using the endpoints' common grant.
@@ -245,6 +262,9 @@ public:
 
     // All consecutive, leased PREPARED runs behind the active head.
     std::vector<RunId> preparable_run_ids() const;
+    // Only the FIFO head has proof that no earlier dispatch can still arrive.
+    RunId preparation_ordered_run_id() const;
+    std::vector<RunId> held_enqueue_run_ids() const;
 
     // Scheduler-only: staging must follow every earlier run's publication on
     // this endpoint, including its dependency-blocked singles and groups.
@@ -331,6 +351,8 @@ private:
     mutable std::mutex runs_mu_;
     bool cancel_cleanup_failed_ = false;  // Protected by runs_mu_. Only whole-worker teardown can recover.
     std::condition_variable runs_cv_;
+    bool completion_wait_wake_{false};
+    bool completion_wait_cancelled_{false};
     std::unordered_map<RunId, std::shared_ptr<RunState>> runs_;
     std::deque<RunId> run_fifo_;
     RunResourceArena run_resources_{kDefaultRunResourceSets};
@@ -345,6 +367,8 @@ private:
     std::unordered_map<int32_t, uint32_t> endpoint_capacity_;
     // Only for detecting newly authorized successors and waking the scheduler.
     RunId last_authorized_successor_{INVALID_RUN_ID};
+    RunId last_held_enqueue_{INVALID_RUN_ID};
+    std::unordered_set<uint64_t> comm_execution_fences_;
     RunId next_run_id_{1};
     RunId building_run_id_{INVALID_RUN_ID};
     RunId active_run_id_{INVALID_RUN_ID};
@@ -404,7 +428,7 @@ private:
     static bool all_dispatches_accepted(const std::shared_ptr<RunState> &run);
 
     /**
-     * Recompute the authorized early-launch prefix and report whether it added
+     * Recompute the ordinary and held launch grants and report whether they added
      * a run. The caller owes the scheduler a wake on true, outside `runs_mu_`.
      *
      * Called at every transition that can change the answer: the last
@@ -418,6 +442,13 @@ private:
     // Number of consecutive runs eligible for activation, including the
     // active head. Both the scheduler and observation path hold runs_mu_.
     size_t launchable_prefix_size_locked() const;
+    void collect_run_resources(
+        const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
+        const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &worker_ids,
+        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
+    );
+    bool independent_resources_locked(const RunState &successor, size_t index) const;
+    RunId held_enqueue_prefix_locked(std::vector<RunId> *grants) const;
     void activate_fifo_head();
     void retire_terminal_run(const std::shared_ptr<RunState> &run);
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);

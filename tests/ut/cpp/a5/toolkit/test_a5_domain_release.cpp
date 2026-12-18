@@ -84,6 +84,42 @@ extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     return HCCL_SUCCESS;
 }
 
+TEST(A5DomainReleaseHelper, AllocationQueryIncludesMappedHostPeerDeviceAddress) {
+    CommHandle_ handle{};
+    auto owner = std::make_unique<DomainAllocation>();
+    CommContext ctx{};
+    auto *const local_window = reinterpret_cast<void *>(0x1000000);
+    auto *const peer_host = reinterpret_cast<void *>(0x2000000);
+    auto *const peer_device = reinterpret_cast<void *>(0x3000000);
+    owner->nranks = 2;
+    owner->initialized = true;
+    owner->device_ctx = &ctx;
+    owner->local_buf = local_window;
+    owner->mapping_size = 4096;
+    owner->host_peer_windows.push_back({reinterpret_cast<uint64_t>(peer_device), peer_host, true});
+    ctx.windowsIn[1] = reinterpret_cast<uint64_t>(peer_device);
+    handle.domain_allocations.emplace(7, std::move(owner));
+
+    size_t count = 0;
+    ASSERT_EQ(comm_query_domain_allocation(&handle, 7, nullptr, 0, &count), 0);
+    ASSERT_EQ(count, 3u);
+    std::vector<CommAllocationSpan> spans(count);
+    ASSERT_EQ(comm_query_domain_allocation(&handle, 7, spans.data(), spans.size(), &count), 0);
+    EXPECT_EQ(spans.back().addr, ctx.windowsIn[1]);
+    EXPECT_EQ(spans.back().bytes, 4096u);
+    CallerDeviceBuffers owners;
+    std::vector<CallerDeviceBuffers::Span> views;
+    for (const auto &span : spans)
+        views.push_back({span.addr, span.bytes});
+    ASSERT_TRUE(owners.register_domain_owner(1, 7, views.data(), views.size()));
+    const CallerDeviceBuffers::Span peer_only{ctx.windowsIn[1], 64};
+    ASSERT_TRUE(owners.borrow(11, &peer_only, 1));
+    EXPECT_FALSE(owners.begin_domain_release(1, 7));
+    owners.release(11, false);
+    EXPECT_TRUE(owners.begin_domain_release(1, 7));
+    EXPECT_TRUE(owners.finish_domain_release(1, 7));
+}
+
 TEST(A5DomainReleaseHelper, MarkerUnlinkFailureAllowsBaseTeardownButKeepsAdmissionStopped) {
     const auto directory = std::filesystem::temp_directory_path() / ("simpler_a5_unlink_" + std::to_string(getpid()));
     ASSERT_TRUE(std::filesystem::create_directory(directory));

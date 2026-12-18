@@ -86,6 +86,7 @@ enum class MailboxState : int32_t {
     PREPARE_READY = 12,
     TASK_ENDED = 13,
     ACTIVE_PREPARE_READY = 14,
+    CANCEL_STAGED = 15,
 };
 
 enum class MailboxPreparationDisposition : int32_t {
@@ -183,6 +184,13 @@ struct MailboxRunEntry {
     int32_t observation_requested;
     /* Parent, identity-checked while occupied. Read by the child's native wait. */
     int32_t peer_cancel_requested;
+    /* Parent, identity-checked: no earlier dispatch can still arrive. This
+       permits native preparation only; activation has its own protocol. */
+    int32_t prepare_ordered;
+    /* Per generation the parent grants held enqueue after resource sealing
+       (0 -> 1). The child acknowledges successful device submission (1 -> 2).
+       Both nonzero values preserve the grant until the entry is retired. */
+    int32_t enqueue_before_success;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
@@ -587,7 +595,10 @@ public:
     virtual size_t available_request_transport();
     virtual size_t available_staging_transport() { return available_request_transport(); }
     virtual bool poll_progress(WorkerEndpointProgress &progress);
+    virtual void cancel_staged_progress(RunId run_id);
     virtual bool activate_progress(RunId run_id);
+    virtual bool authorize_preparation(RunId run_id);
+    virtual bool authorize_held_enqueue(RunId run_id);
     virtual void request_progress_stop() noexcept;
     virtual void request_observation(RunId) {}
     virtual void request_peer_cancel(RunId) {}
@@ -688,7 +699,10 @@ public:
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     size_t available_request_transport() override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
+    void cancel_staged_progress(RunId run_id) override;
     bool activate_progress(RunId run_id) override;
+    bool authorize_preparation(RunId run_id) override;
+    bool authorize_held_enqueue(RunId run_id) override;
     void request_progress_stop() noexcept override;
     void request_observation(RunId run_id) override;
     void request_peer_cancel(RunId run_id) override;
@@ -806,6 +820,7 @@ private:
         bool accepted_reported{false};
         bool ended_reported{false};
         bool activation_requested{false};
+        bool cancellation_requested{false};
         bool activation_published{false};
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
@@ -923,6 +938,9 @@ public:
     // still needs its conservative terminal fallback.
     void complete_unpublished(WorkerDispatch d, const std::string &error_message);
     bool has_staged_run(RunId run_id) const;
+    void cancel_staged_run(RunId run_id);
+    bool authorize_preparation(RunId run_id);
+    bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared(RunId run_id);
     bool activate_active_cohort(RunId run_id);
     void release_active_cohort();
@@ -1221,6 +1239,9 @@ public:
     bool any_sub_busy() const;
     size_t cohort_prepare_worker_count() const;
     bool has_staged_run(RunId run_id) const;
+    void cancel_staged_run(RunId run_id);
+    bool authorize_preparation(RunId run_id);
+    bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared_run(RunId run_id);
     bool activate_active_cohort(RunId run_id);
     void release_all_active_cohorts();
