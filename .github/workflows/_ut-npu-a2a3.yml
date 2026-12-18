@@ -27,18 +27,23 @@ on:
         required: false
         default: false
         type: boolean
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
+        type: number
 
 jobs:
   run:
     name: ut-a2a3
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 45
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -46,6 +51,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up environment
+        timeout-minutes: 15
         id: setup
         uses: ./.github/actions/setup-venv
         with:
@@ -56,6 +62,7 @@ jobs:
           source-cann: "true"
 
       - name: Run SDK Python unit tests on the host (a2a3)
+        timeout-minutes: 20
         id: sdk_py
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk }}
         run: |
@@ -63,6 +70,7 @@ jobs:
           .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a2a3 -v
 
       - name: Build and run SDK C++ unit tests on the host (a2a3)
+        timeout-minutes: 30
         id: sdk_cpp
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk && hashFiles('tests/ut/cpp/a2a3/toolkit/**/test_*.cpp') != '' }}
         run: |
@@ -73,6 +81,7 @@ jobs:
             --output-on-failure --timeout 300 --no-tests=error
 
       - name: Build hardware C++ unit tests (a2a3)
+        timeout-minutes: 30
         id: hardware_cpp
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && hashFiles('tests/ut/cpp/a2a3/hardware/**/test_*.cpp') != '' }}
         run: |
@@ -88,7 +97,8 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
             --run "bash tools/run_hardware_ut.sh a2a3 $RUN_CPP"
 
       # Every tool under tools/cann-examples, discovered rather than named, and
@@ -103,5 +113,6 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && inputs.include_cann_examples }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 1 \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 1 \
             --run "tools/build_cann_examples.sh dav-c220-cube --run \$TASK_DEVICE"

@@ -153,7 +153,7 @@ def run(platform, changes):
     targets, probes = select_tests(platform, changes)
     session = int(os.environ["SESSION_TIMEOUT_S"])
     device_time = int(os.environ.get("DEVICE_TIMEOUT_S") or session + 600)
-    client_time = int(os.environ.get("CLIENT_TIMEOUT_S") or device_time + 1500)
+    queue_time = int(os.environ["QUEUE_TIMEOUT_S"])
     with tempfile.TemporaryDirectory(prefix="capture-probes-") as directory:
         output = Path(directory).resolve()
         prepare(output, platform, selected=probes)
@@ -173,7 +173,7 @@ def run(platform, changes):
                 "--device-num",
                 "1",
                 "--timeout",
-                str(client_time),
+                str(queue_time),
                 "--max-time",
                 str(device_time),
                 "--env",
