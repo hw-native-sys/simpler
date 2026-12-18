@@ -1266,7 +1266,7 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         );
     }
 
-    // 10. Invalid args pointer or out-of-range tensor_count_ rejected cleanly.
+    // 11. Invalid args pointer or out-of-range tensor_count_ rejected cleanly.
     {
         EXPECT_EQ(validate_program_tensor_transfers(nullptr, true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
         ChipStorageTaskArgs invalid;

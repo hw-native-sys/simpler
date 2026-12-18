@@ -13,7 +13,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <atomic>
 #include <future>
+#include <thread>
+#if __has_include("aicpu_launch_state_cache.h")
+#define SIMPLER_TEST_HAS_A5_AICPU_CACHE 1
+#include "aicpu_launch_state_cache.h"
+#endif
 #include "aicpu/hbg_execution_image.h"
 #include "aicpu/runtime_launch_view.h"
 #include "host/platform_compile_info.h"
@@ -2497,5 +2503,206 @@ TEST_F(NativeAdmissionTest, PinnedUpgradeRollbackPreservesUnpinnedHostOnSampleDe
         control().fail_allocation = 0;
     }
 }
+
+#if defined(SIMPLER_TEST_HAS_A5_AICPU_CACHE)
+TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRecoveryAndRejectsSubsequentWork) {
+    ASSERT_EXIT(
+        {
+            struct A5TwoSlotLaunchPlanCacheRunner final : public Runner {
+                std::atomic<bool> device_unusable{false};
+                std::atomic<int> probe_calls{0};
+                std::atomic<int> plan_builds{0};
+                std::atomic<int> inject_slot0_drain_error{0};
+                std::atomic<bool> hold_slot1_after_acquire{false};
+                simpler::a5::AicpuLaunchStateCache cache;
+                simpler::a5::AicpuTopology test_topology{};
+
+                std::promise<void> slot1_acquired;
+                std::promise<void> release_slot1;
+                std::future<void> slot1_ready = slot1_acquired.get_future();
+                std::future<void> allow_slot1 = release_slot1.get_future();
+
+                std::vector<int32_t> slot1_observed_allowed_cpus;
+                std::string slot1_observed_soc_name;
+                int32_t slot1_observed_active_count{0};
+                int32_t slot1_observed_launch_count{0};
+                size_t slot1_observed_sched_cpu_count{0};
+
+                A5TwoSlotLaunchPlanCacheRunner() {
+                    test_topology.soc_name = "Ascend950PR_two_slot";
+                    test_topology.source = simpler::a5::AicpuTopologySource::kDriver;
+                    test_topology.scenario_type = simpler::a5::AicpuScenarioType::kFg;
+                    for (int32_t cpu = 0; cpu < 8; ++cpu) {
+                        test_topology.os_schedulable_cpus.push_back(
+                            simpler::a5::AicpuLogicalCpu{cpu, cpu, 0, cpu / 2, cpu / 4}
+                        );
+                    }
+                    test_topology.device_occupancy.occupy = 0xffU;
+                    test_topology.device_occupancy.occupy_valid = true;
+                }
+
+                bool can_accept_run() const override { return !device_unusable.load(std::memory_order_acquire); }
+                bool ready_to_join_launch() const override { return can_accept_run(); }
+
+                void mark_device_unusable(int rc) override {
+                    device_unusable.store(true, std::memory_order_release);
+                    quarantine_rc = rc;
+                    ++quarantine_calls;
+                }
+
+                void recover_device_or_mark_unusable(int rc) override {
+                    mark_device_unusable(rc);
+                    recovery_rc = rc;
+                    ++recovery_calls;
+                    cache.clear();
+                }
+
+                int prepare_execution(
+                    Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+                    std::unique_ptr<PreparedExecution> *out
+                ) override {
+                    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+                    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> launch_state;
+                    const int plan_rc = cache.acquire_launch_state(
+                        launch_state,
+                        [this](simpler::a5::AicpuTopology &topology) -> int {
+                            probe_calls.fetch_add(1, std::memory_order_relaxed);
+                            topology = test_topology;
+                            return 0;
+                        },
+                        [this](const simpler::a5::AicpuTopology &topology, simpler::a5::AicpuLaunchPlan &plan) -> int {
+                            plan_builds.fetch_add(1, std::memory_order_relaxed);
+                            std::string err;
+                            return simpler::a5::build_aicpu_launch_plan(topology, plan, err) ? 0 :
+                                                                                               PTO_RUNTIME_ERR_INTERNAL;
+                        },
+                        [this]() {
+                            return device_unusable.load(std::memory_order_acquire);
+                        }
+                    );
+                    if (plan_rc != 0 || launch_state == nullptr) {
+                        return plan_rc != 0 ? plan_rc : PTO_RUNTIME_ERR_INTERNAL;
+                    }
+
+                    if (slot == 1 && hold_slot1_after_acquire.exchange(false, std::memory_order_acq_rel)) {
+                        slot1_acquired.set_value();
+                        allow_slot1.wait();
+                    }
+
+                    const auto &topology = launch_state->topology;
+                    const auto &launch_plan = launch_state->plan;
+                    const auto &allowed = launch_plan.allowed_cpus;
+                    const size_t cap = runtime.aicpu_allowed_cpus_capacity();
+                    if (allowed.size() > cap) return PTO_RUNTIME_ERR_INTERNAL;
+                    int32_t *allowed_cpus = runtime.get_aicpu_allowed_cpus();
+                    for (size_t i = 0; i < allowed.size(); ++i)
+                        allowed_cpus[i] = allowed[i];
+                    runtime.set_aicpu_allowed_cpu_count(static_cast<int32_t>(allowed.size()));
+                    runtime.set_aicpu_launch_count(launch_plan.launch_count);
+                    runtime.set_aicpu_thread_num(launch_plan.effective_active_count);
+                    if (slot == 1) {
+                        slot1_observed_allowed_cpus = allowed;
+                        slot1_observed_soc_name = topology.soc_name;
+                        slot1_observed_active_count = launch_plan.effective_active_count;
+                        slot1_observed_launch_count = launch_plan.launch_count;
+                        slot1_observed_sched_cpu_count = topology.os_schedulable_cpus.size();
+                    }
+                    return Runner::prepare_execution(runtime, config, slot, identity, out);
+                }
+
+                DrainOutcome drain_execution(ActiveExecution &active) override {
+                    const int injected = inject_slot0_drain_error.load(std::memory_order_acquire);
+                    if (injected != 0 && active.prepared != nullptr && active.prepared->pipeline_slot == 0) {
+                        ++drain_calls;
+                        recover_device_or_mark_unusable(injected);
+                        return DrainOutcome::device_error(injected);
+                    }
+                    return Runner::drain_execution(active);
+                }
+            };
+
+            auto run_case = []() {
+                A5TwoSlotLaunchPlanCacheRunner runner;
+                simpler::a5::AicpuLaunchPlan expected_plan;
+                std::string expected_err;
+                ASSERT_TRUE(simpler::a5::build_aicpu_launch_plan(runner.test_topology, expected_plan, expected_err));
+                ASSERT_FALSE(expected_plan.allowed_cpus.empty());
+
+                // Slot 0 warms the cached AICPU launch state and launches onto the device.
+                Attempt slot0(runner, 0, 5001);
+                slot0.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot0.args.tensor(0).transfer = TensorTransfer::NONE;
+                ASSERT_EQ(slot0.prepare(), 0);
+                ASSERT_EQ(simpler_launch_run(&runner, slot0.storage), 0);
+                EXPECT_TRUE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.cache.generation(), 0u);
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+
+                // Thread B prepares slot 1 and blocks deterministically right after
+                // acquiring the immutable snapshot, before reading allowed_cpus/topology.
+                Attempt slot1(runner, 1, 5002);
+                slot1.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot1.args.tensor(0).transfer = TensorTransfer::NONE;
+                runner.hold_slot1_after_acquire.store(true, std::memory_order_release);
+
+                int slot1_prepare_rc = -1;
+                std::thread slot1_thread([&]() {
+                    slot1_prepare_rc = slot1.prepare();
+                });
+                runner.slot1_ready.wait();
+
+                // Thread A injects slot 0's drain failure -> Program recovery poisons
+                // the runner and clears the shared cache while thread B is still parked.
+                runner.inject_slot0_drain_error.store(-507018, std::memory_order_release);
+                EXPECT_EQ(simpler_wait_run(&runner, slot0.storage), -507018);
+                EXPECT_FALSE(runner.can_accept_run());
+                EXPECT_FALSE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.cache.generation(), 1u);
+
+                // Release thread B: its retained immutable snapshot must remain valid
+                // and uncorrupted throughout its read of allowed_cpus and topology.
+                runner.release_slot1.set_value();
+                slot1_thread.join();
+
+                EXPECT_EQ(slot1_prepare_rc, 0);
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+                EXPECT_EQ(runner.slot1_observed_allowed_cpus, expected_plan.allowed_cpus);
+                EXPECT_EQ(runner.slot1_observed_soc_name, runner.test_topology.soc_name);
+                EXPECT_EQ(runner.slot1_observed_active_count, expected_plan.effective_active_count);
+                EXPECT_EQ(runner.slot1_observed_launch_count, expected_plan.launch_count);
+                EXPECT_EQ(runner.slot1_observed_sched_cpu_count, runner.test_topology.os_schedulable_cpus.size());
+
+                // Slot 1 cannot launch on the poisoned runner.
+                if (slot1_prepare_rc == 0) {
+                    EXPECT_EQ(simpler_launch_run(&runner, slot1.storage), PTO_RUNTIME_ERR_INTERNAL);
+                }
+
+                // Subsequent work on the poisoned runner is rejected and never repopulates the cache.
+                Attempt slot_after(runner, 0, 5003);
+                slot_after.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot_after.args.tensor(0).transfer = TensorTransfer::NONE;
+                EXPECT_EQ(slot_after.prepare(), PTO_RUNTIME_ERR_INTERNAL);
+                EXPECT_TRUE(slot_after.empty());
+                EXPECT_FALSE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+
+                EXPECT_EQ(simpler_finalize_run(&runner, slot0.storage), -507018);
+                EXPECT_EQ(simpler_finalize_run(&runner, slot1.storage), 0);
+                // Exit before ~Runner() runs ordinary finalize_common() on the
+                // intentionally quarantined device allocations from slot 0's failed drain.
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+            };
+
+            run_case();
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
+}
+#endif
 
 }  // namespace native_admission_test
