@@ -14,7 +14,7 @@ import json
 from ..common.golden import layer_math
 from ..gate import golden as gate
 from .context_inputs import START_128K, source_inputs, window
-from .context_selection import c1_full, c2_outputs, cpu_inputs, cpu_predecessor, reindex_sample
+from .context_selection import c1_full, cpu_inputs, cpu_predecessor, reindex_sample
 from .l0_swa import golden as swa
 from .l2_c2_full import golden as c2
 from .l20_c1_full import golden as c1
@@ -43,8 +43,10 @@ def _native_inputs(inp, layer, source):
 
 
 def make_inputs(layer, case):
-    if layer in (0, 2) and case == "with_engram":
-        return (swa if layer == 0 else c2).make_inputs(case)
+    if layer == 0 and case == "with_engram":
+        return swa.make_inputs(case)
+    if layer == 2 and case in ("with_engram", "cross_page_top512"):
+        return c2.make_inputs(case)
     name = case.removesuffix("_128k")
     standalone = name.endswith("_standalone")
     source = {3: 2, 24: 20, 25: 20}.get(layer, layer)
@@ -71,13 +73,15 @@ def make_inputs(layer, case):
 
 def reference(inputs):
     layer = inputs.options["layer"]
-    if layer in (3, 24):
+    if layer == 3:
+        return layer_math.layer_reference(cpu_inputs(inputs), wse_mhc=True)
+    if layer in (2, 14):
+        # Match the 80 WSE owner reductions, as in L24. A5 uses the dense Recipes path.
+        return layer_math.layer_reference(inputs, wse_mhc=True)
+    if layer == 24:
         return layer_math.layer_reference(cpu_inputs(inputs))
-    if inputs.options.get("index_start") == START_128K:
-        if layer == 2:
-            return c2_outputs(inputs)
-        if layer == 20:
-            return layer_math.layer_outputs(inputs, c1_full(inputs))
+    if inputs.options.get("index_start") == START_128K and layer == 20:
+        return layer_math.layer_outputs(inputs, c1_full(inputs))
     return layer_math.layer_reference(inputs)
 
 

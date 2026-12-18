@@ -15,9 +15,8 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CoreCallable
 from simpler.wse import SramBinding
 
-from simpler_setup.kernel_compiler import KernelCompiler
-
 from ...common import indexer_exchange, indexer_runtime
+from ...common.compiler import compiler_with_flags
 from ..qa_norm import program as qa_norm
 from .kernels.orchestration import deploy
 from .kernels.orchestration.qa_norm_input import pending_source, wait_for_source
@@ -25,18 +24,10 @@ from .kernels.orchestration.qa_norm_input import pending_source, wait_for_source
 __all__ = ["prepare", "build"]
 
 
-class Compiler(KernelCompiler):
-    def _sim_incore_compile_flags(self, core_type):
-        return [
-            *super()._sim_incore_compile_flags(core_type),
-            "-ffp-contract=off",
-        ]
-
-
-def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform)
+    compiler = compiler_with_flags(platform, "-ffp-contract=off", *(["-DDSV41_C2_FUSED_Q"] if fused_q else []))
     return CoreCallable.build(
         signature=[D.INOUT, D.IN, D.IN, D.SCALAR],
         binary=compiler.compile_incore(

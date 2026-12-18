@@ -17,8 +17,8 @@
 #   --out "$RECIPES_OUT" --compat-unused-indexer-imports
 
 The target is the default Atlas A5 ascendc OpKernel.indexer_prolog_qw.
-Head weights gate acceptance. Query codes and scales remain diagnostic while
-WSE pairs adjacent RoPE channels and the fused operator pairs the two halves.
+The C2 fused path checks query bytes, scales and head weights. The original
+C1 WSE case keeps its separate interleaved RoPE contract.
 """
 
 import argparse
@@ -46,12 +46,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.window_qkv.recipes import Recipes
 
 LAYER = 24  # only names the production modules; the operator has no layer state
 RULES = dict(index_q=tolerances.INDEX_QUERY, index_scale=tolerances.INDEX_QUERY, index_weights=tolerances.INDEX_WEIGHTS)
-QUERY = ("index_q", "index_scale")
 
 
 def prepare(case):
     data = golden.make_inputs(case)
-    packet, weight = query_and_weight(data)
+    packet, weight = query_and_weight(data, fused_q=True)
     packet = packet.reshape(8, 32, 68)
     logical = dict(
         x=data["x"],
@@ -87,7 +86,7 @@ def production_indexer(engine, inputs):
             raise ValueError(f"{name}: fixture {value.shape} != Recipes {template.shape}")
         setattr(module, name, torch.nn.Parameter(value, requires_grad=False))
 
-    config, _, infer = production_config(len(inputs["x"]))
+    config, _, infer = production_config(len(inputs["x"]), rms_norm_eps=getattr(engine, "rms_norm_eps", 1e-6))
     # The indexer is constructed for the reindex layer, which rescans a
     # candidate pool published by layer 20.
     config.candidate_source_layer = 20
@@ -192,8 +191,7 @@ def main():
         with engine.torch.inference_mode():
             actual = execute(engine, logical)
     results = {name: tolerances.measure(actual[name], expected[name], rules[name]) for name in expected}
-    diagnostics = {name: results.pop(name) for name in QUERY}
-    passed = results["index_weights"]["passed"]
+    passed = all(result["passed"] for result in results.values())
     np.savez_compressed(
         args.out / "observations.npz", **actual, **{"golden_" + name: value for name, value in expected.items()}
     )
@@ -210,10 +208,7 @@ def main():
         device=engine.torch.npu.get_device_name(0),
         results=results,
         production_operator="OpKernel.indexer_prolog_qw",
-        known_differences=dict(
-            note="Fused RoPE pairs the two halves of the query tail. WSE pairs adjacent channels.", results=diagnostics
-        ),
-        pending=list(QUERY),
+        pending=[],
         passed=passed,
     )
     text = json.dumps(report, indent=2) + "\n"

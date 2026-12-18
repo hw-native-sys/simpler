@@ -17,6 +17,7 @@ from .....common.deployment import pack_core_list
 
 PROJECTION = struct.Struct("<16I")
 POST = struct.Struct("<9If24x")
+FUSED_Q = 3
 ABSENT = 0xFFFFFFFF
 FIELDS = 3
 SCALARS = 6
@@ -29,7 +30,7 @@ def projection(count, width, channel, weight, scales, sine, cosine, rows):
 
 
 def post(count, heads, profile, rope, record, hadamard, weight, missing, factor):
-    if not 1 <= heads <= 32 or profile not in (0, 1, 2) or not 0 <= missing < 1 << (2 * heads):
+    if not 1 <= heads <= 32 or profile not in (0, 1, 2, FUSED_Q) or not 0 <= missing < 1 << (2 * heads):
         raise ValueError("invalid Q postprocessing head table")
     return POST.pack(count, heads, profile, rope, record, hadamard, weight, missing & 0xFFFFFFFF, missing >> 32, factor)
 
@@ -59,7 +60,10 @@ def arguments(stages, kernel):
 class Frame:
     """One projection and/or one postprocessing role at an actual Core."""
 
-    def __init__(self, rank, query, tokens, *, local_weight, transform):
+    def __init__(self, rank, query, tokens, *, local_weight, transform, fused_q=False):
+        if fused_q and transform:
+            raise ValueError("fused C2 Q requires direct quantization")
+        self.half_bytes = 256 if fused_q else 128
         self.rank = rank
         self.query = query
         self.offsets = {}
@@ -77,20 +81,20 @@ class Frame:
             reserve("qb_ctl", PROJECTION.size)
             reserve("weight", 81920)
             reserve("scales", 2560)
-            if rank % 2:
+            if rank % 2 and not fused_q:
                 reserve("sine", 4096)
                 reserve("cosine", 4096)
             others = [t for t in tokens if query is None or t != query[0]]
             for i, t in enumerate(others):
-                self.outputs[t] = self.extent + 128 * i
-            reserve("other", 128 * len(others))
+                self.outputs[t] = self.extent + self.half_bytes * i
+            reserve("other", self.half_bytes * len(others))
         self.qb_extent = self.extent
         if query is not None:
             self.payload_start = self.extent
             if rank is not None:
-                self.outputs[query[0]] = self.extent + 128 * rank
-                self.qb_extent += 8192
-            reserve("rope", 8192)
+                self.outputs[query[0]] = self.extent + self.half_bytes * rank
+                self.qb_extent += 64 * self.half_bytes
+            reserve("rope", 64 * self.half_bytes)
             if transform:
                 reserve("rope_tail", 8192)
             reserve("record", 2176)
@@ -98,6 +102,8 @@ class Frame:
                 reserve("weight_row", 64)
             self.payload_size = self.extent - self.payload_start
             reserve("post_ctl", POST.size)
+            if fused_q:
+                reserve("angles", 2 * 64 * 4)
             if transform:
                 reserve("hadamard", 32768)
             reserve("inputs", 40 * (64 - int(rank is not None) + int(not local_weight)))
@@ -106,7 +112,7 @@ class Frame:
         return self.arena.slice(self.offsets[name], self.sizes[name])
 
     def half(self, t):
-        return self.arena.slice(self.outputs[t], 128)
+        return self.arena.slice(self.outputs[t], self.half_bytes)
 
     def projection_control(self):
         offsets = self.offsets

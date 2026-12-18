@@ -31,14 +31,19 @@ using namespace pto;
 template <class F>
 inline __attribute__((always_inline)) void store_q_rope(F &values, uint8_t *out, const uint32_t *offsets) {
     using Source = VecTileM16<float, 16, 64, DYNAMIC, 64>;
+#ifdef DSV41_C2_FUSED_Q
+    constexpr unsigned half_bytes = 64 * sizeof(float);
+#else
+    constexpr unsigned half_bytes = 64 * sizeof(__bf16);
     using Output = VecTileM16<__bf16, 16, 64, DYNAMIC, 64>;
+#endif
     for (int begin = 0; begin < 8;) {
         if (offsets[begin] == UINT32_MAX) {
             ++begin;
             continue;
         }
         int end = begin + 1;
-        while (end < 8 && offsets[end] == offsets[begin] + 128u * (end - begin))
+        while (end < 8 && offsets[end] == offsets[begin] + half_bytes * (end - begin))
             ++end;
         const int count = end - begin;
         Source bounded(count);
@@ -51,10 +56,15 @@ inline __attribute__((always_inline)) void store_q_rope(F &values, uint8_t *out,
             TSHUF(selected, values, controls, 3ull | (3ull << 8));
             bounded.data() = selected.data();
         }
+#ifdef DSV41_C2_FUSED_Q
+        global_tensor<float, RowMajor<16, 64>> go(reinterpret_cast<float *>(out + offsets[begin]));
+        TSTORE(go, bounded);
+#else
         Output rounded(count);
         TCVT(rounded, bounded);
         global_tensor<__bf16, RowMajor<16, 64>> go(reinterpret_cast<__bf16 *>(out + offsets[begin]));
         TSTORE(go, rounded);
+#endif
         begin = end;
     }
 }
@@ -149,8 +159,11 @@ __attribute__((noinline)) void project_qb_rope(
         }
     }
 
-    // No intermediate projection store/reload or PE redistribution before RoPE.
+#ifdef DSV41_C2_FUSED_Q
+    if (get_thread_idx() == 0) store_q_rope(result, out, offsets);
+#else
     rope_q_tile(result, out, sine, cosine, offsets, channel);
+#endif
 }
 
 }  // namespace dsv41_q_path

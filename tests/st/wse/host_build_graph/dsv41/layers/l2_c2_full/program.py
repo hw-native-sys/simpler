@@ -58,14 +58,16 @@ def build(
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
         compensated_wo_a=True,
+        recipes_bf16=True,
+        flash_norm=True,
     )
     options = dict(platform=platform, pto_isa_root=pto_isa_root)
     programs["children"] = checked_children(
         [
-            *mla_program.children(build_dir=root / "front", **options),
-            *compressor.children(build_dir=root / "compressor", **options),
-            *index_key.children(build_dir=root / "key", k_postprocess=k_postprocess, **options),
-            *qw_children(build_dir=root / "index_project", **options),
+            *mla_program.children(build_dir=root / "front", flash_norm=True, **options),
+            *compressor.children(build_dir=root / "compressor", flash_norm=True, **options),
+            *index_key.children(build_dir=root / "key", k_postprocess=k_postprocess, fused_k=True, **options),
+            *qw_children(build_dir=root / "index_project", fused_q=True, **options),
             *retrieval.children(build_dir=root / "scan", pto_isa_root=pto_isa_root),
             *attention.children(build_dir=root / "attention", **options),
             *compile_children(programs["_layer"], include_front=False),
@@ -98,7 +100,7 @@ def _compile(binding):
 
 def _prepare(binding, inputs, sources, placement):
     batch = binding.batch
-    front = prepare_front(binding, inputs, scan_plan=placement)
+    front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=placement)
     _validate_attention_residual(binding, inputs, front.outputs, edge.cache_frames)
     cache = cache_producers.prepare(
         batch,
@@ -118,6 +120,7 @@ def _prepare(binding, inputs, sources, placement):
         scan_plan=placement,
         device_ids=binding.device_ids,
         q_placement=placement.q_placement,
+        fused_q=True,
         group_ids=(3, 4),
     )
     binding.stages.update(

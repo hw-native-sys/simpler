@@ -60,12 +60,16 @@ def _compile(built, plan):
         ),
     )
     options = dict(platform=built.platform, pto_isa_root=built.pin)
-    children = [(62, exchange), *key.children(build_dir=root / "key", k_postprocess=built.post, **options)]
+    fused = plan.keys[0].rows == 4
+    children = [
+        (62, exchange),
+        *key.children(build_dir=root / "key", k_postprocess=built.post, fused_k=fused, **options),
+    ]
     if plan.compressor is not None:
         module = c1 if plan.keys[0].rows == 8 else c2
         children.extend(module.children(build_dir=root / "compressor", **options))
     if plan.projection is not None:
-        children.extend(qw_children(build_dir=root / "projection", **options))
+        children.extend(qw_children(build_dir=root / "projection", fused_q=fused, **options))
         children.extend(retrieval.children(build_dir=root / "scan", pto_isa_root=built.pin))
     binary = compiler.compile_orchestration(
         "host_build_graph",

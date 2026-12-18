@@ -164,10 +164,12 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
         );
         TLOAD(s, sine);
         TLOAD(c, cosine);
+#ifndef DSV41_C2_FUSED_K
         TCVT<LINX_RNE>(rounded, s);
         TCVT(s, rounded);
         TCVT<LINX_RNE>(rounded, c);
         TCVT(c, rounded);
+#endif
         TMUL(base, value, c);
         TMUL(cross, swapped, s);
         TSUB(minus, base, cross);
@@ -253,10 +255,12 @@ k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded
         );
         TLOAD(s, sine);
         TLOAD(c, cosine);
+#ifndef DSV41_C2_FUSED_K
         TCVT<LINX_RNE>(rounded, s);
         TCVT(s, rounded);
         TCVT<LINX_RNE>(rounded, c);
         TCVT(c, rounded);
+#endif
         TMUL(base, value, c);
         TMUL(cross, swapped, s);
         TSUB(minus, base, cross);

@@ -34,6 +34,9 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_outp
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
         compensated_wo_a=True,
+        recipes_bf16=True,
+        flash_norm=True,
+        c2_reuse_mla=True,
     )
 
 

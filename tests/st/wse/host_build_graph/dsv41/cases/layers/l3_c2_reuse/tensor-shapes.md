@@ -5,6 +5,8 @@ on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
 
 See [the Simpler case](application.py) and [its CPU reference](golden.py).
 
+WSE compensates WO-A panel sums before BF16 rounding. The CPU reference uses the dense Recipes projection.
+
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
 Device IDs come from the selected ordered Device list. Dense Q/W and
@@ -26,7 +28,7 @@ balanced expert contract; roots 0, 30, 60, 90 occupy four different Devices.
 
 Original comparisons stay unchanged: weights, C2 state and route weights
 use atol=1e-5, rtol=1e-4, max_nrms=0.008; expert results use atol=0.002,
-rtol=0.016, max_nrms=0.008; every other field, including selected IDs,
+rtol=0.016, max_nrms=0.008. Every other field, including selected IDs,
 uses exact equality. Owner axes remain ordered. Complete dimensions and
 padding come from the original golden rather than reduced diagnostic cases.
 
@@ -50,3 +52,38 @@ A busy or released lease cannot be borrowed again.
 
 File-backed native handoffs use `native-layer.json`. The raw verifier's
 `execution.json` has its own validation path.
+
+## A5 Recipes replay
+
+Run both commands from the root of cann-recipes-infer at
+`2239704f489094605cf6db9bf9d5837841754c1c` with the production DS4.1
+operators installed and one A5 visible. Use a Python environment with
+simpler and its test dependencies installed. The `tests.st.wse` imports
+must resolve to the simpler checkout. Check for a conflicting top-level
+`tests` package if either module fails to load.
+
+```bash
+export SIMPLER_ROOT=/path/to/simpler
+export PYTHONPATH="$SIMPLER_ROOT:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export DSV41_FIXTURES=/path/to/fixtures
+export OUT="$(mktemp -d)"
+cases=tests.st.wse.host_build_graph.dsv41.cases
+python -m "$cases.c2_reuse_fa.recipes" --out "$OUT/fa"
+```
+
+Standalone attention uses the `fixed_batch` fixture and runs independently
+of L2. For L3, point `DSV41_RUN_ROOT` at the simulation directory containing
+the verified `layers/l2_c2_full/run` export. L3 records the origin of the
+compressed pool, page table and selected positions in its report.
+The A5 execution consumes those verified inputs. The CPU Golden rebuilds
+the L2 cache and selected positions from the logical inputs independently.
+
+```bash
+export DSV41_RUN_ROOT=/path/to/simulation
+python -m "$cases.layers.l3_c2_reuse.recipes" --out "$OUT/l3"
+```
+
+If the single-device image lacks the unused experimental indexer packages,
+append `--compat-unused-indexer-imports` to each command. Each replay creates
+a fresh output directory with `report.json` for the comparison results and
+`observations.npz` for the A5 and golden tensors.

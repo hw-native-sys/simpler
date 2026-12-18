@@ -9,6 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+
+#ifndef DSV41_LAYER_RMS_NORM_EPS
+#define DSV41_LAYER_RMS_NORM_EPS 1e-6f
+#endif
 #include <pto/pto-inst.hpp>
 #include "../../../../common/shared_relay.h"
 
@@ -115,7 +119,7 @@ normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, B
     TADD(local, first_sum, second_sum);
     dsv41::sum_core4_ordered(sum, local);
     TMULS(mean, sum, 1.f / Channels);
-    TADDS(stabilized, mean, 1e-6f);
+    TADDS(stabilized, mean, DSV41_LAYER_RMS_NORM_EPS);
     TSQRT(root, stabilized);
     TRECIP(inverse, root);
 

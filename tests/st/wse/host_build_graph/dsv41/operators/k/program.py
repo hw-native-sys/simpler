@@ -144,16 +144,18 @@ def prepare(
 
 
 class Compiler(KernelCompiler):
-    def __init__(self, platform, *, k_postprocess="single_pe_sram"):
+    def __init__(self, platform, *, k_postprocess="single_pe_sram", fused_k=False):
         super().__init__(platform)
         if k_postprocess not in ("single_pe_sram", "four_pe"):
             raise ValueError("K postprocess must be single_pe_sram or four_pe")
         self.k_postprocess = k_postprocess
+        self.fused_k = fused_k
 
     def _sim_incore_compile_flags(self, core_type):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
+            *(["-DDSV41_C2_FUSED_K"] if self.fused_k else []),
             *(["-DDSV41_K_SINGLE_PE_SRAM"] if self.k_postprocess == "single_pe_sram" else []),
         ]
 
@@ -173,8 +175,8 @@ def _kernel(compiler, name, signature, build_dir, pto_isa_root):
     )
 
 
-def children(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
-    compiler = Compiler(platform, k_postprocess=k_postprocess)
+def children(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", fused_k=False):
+    compiler = Compiler(platform, k_postprocess=k_postprocess, fused_k=fused_k)
     pipeline = _kernel(compiler, "pipeline.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 10, build_dir, pto_isa_root)
     return [(132, pipeline)]
 

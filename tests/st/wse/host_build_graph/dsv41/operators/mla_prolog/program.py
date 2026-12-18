@@ -79,13 +79,14 @@ def binding_header(binding, build_dir):
     return output
 
 
-def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm=False):
     root = Path(__file__).parent / "kernels"
     compiler = KernelCompiler(platform)
     children = []
     for name, program in (("hc", hc_qa), ("qa", qa_norm), ("qkv", window_qkv), ("cache", window_cache)):
         directory = None if build_dir is None else str(Path(build_dir) / name)
-        children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root)
+        flags = {"flash_norm": flash_norm} if program is qa_norm else {}
+        children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root, **flags)
     for kernel_id, source, signature in (
         (229, "hidden.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
         (226, "qr.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),

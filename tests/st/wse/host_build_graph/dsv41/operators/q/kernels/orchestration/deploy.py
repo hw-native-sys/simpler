@@ -550,7 +550,7 @@ def _post_group(arguments, post_group, post, devices):
                 args.add_scalar(value)
 
 
-def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=None):
+def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=None, fused_q=False):
     """Reserve the shared producer/consumer fields selected by the real QR and Scan roles."""
     devices = tuple(device_ids)
     memories = require_die(batch.worker, devices)
@@ -566,7 +566,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
     result = weights.weight
     home = (result.child, result.core)
     frames = {
-        p: L.Frame(ranks.get(p), sites.get(p), tokens, local_weight=p == home, transform=transform)
+        p: L.Frame(ranks.get(p), sites.get(p), tokens, local_weight=p == home, transform=transform, fused_q=fused_q)
         for p in sorted(ranks.keys() | sites.keys())
     }
     rows = [[k for c, k in frames if c == child] for child in range(4)]
@@ -595,7 +595,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         write(f, "qb_ctl", f.projection_control())
         write(f, "weight", inputs["weight_payload"][64 * j : 64 * (j + 1)].tobytes())
         write(f, "scales", inputs["weight_scales"][64 * j : 64 * (j + 1)].tobytes())
-        if j % 2:
+        if j % 2 and not fused_q:
             for name in ("sine", "cosine"):
                 write(f, name, inputs[name][:16].tobytes())
         projecting[x.child].append((x.core, f.arena.slice(0, f.qb_extent).tensor(), x.tensor, sx.tensor))
@@ -619,7 +619,9 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         operands["scan_weights"][key] = _operand(batch, w, shapes=(1, 32), dtype=DataType.BFLOAT16)
         for views in operands.values():
             batch.indirect_input(views[key])
-        write(f, "post_ctl", f.post_control(mode, inputs["sine"][8, 0]))
+        write(f, "post_ctl", f.post_control(L.FUSED_Q if fused_q else mode, inputs["sine"][8, 0]))
+        if fused_q:
+            write(f, "angles", inputs["sine"][t].tobytes() + inputs["cosine"][t].tobytes())
         if transform:
             readonly.append(f.endpoint("rope_tail"))
             batch.input(_operand(batch, f.endpoint("rope_tail")), data=0)
@@ -630,7 +632,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         table = prepare_sram_peers(
             batch, name="Q post", sources=[_operand(batch, e) for e in peers], targets=[_operand(batch, target)]
         )
-        ctl = f.arena.slice(f.offsets["post_ctl"], L.POST.size + f.sizes.get("hadamard", 0))
+        ctl = f.arena.slice(f.offsets["post_ctl"], f.offsets["inputs"] - f.offsets["post_ctl"])
         payload = f.arena.slice(f.payload_start, f.payload_size)
         post[c].append((k, payload.tensor(), table.endpoints[0], ctl.tensor()))
     arguments = L.arguments((projecting, post), inputs["kernel_id"])

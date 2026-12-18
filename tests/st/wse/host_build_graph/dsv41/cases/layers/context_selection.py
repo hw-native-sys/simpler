@@ -49,18 +49,19 @@ def _source_scores(cfg, index, hidden, qr, cache):
 
 def _c2_source(inputs):
     cfg = dict(inputs.options, layer=2)
-    _, mix, _, qr = layer_math.front(cfg, inputs.front)
-    cache = layer_math.source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
-    scores = _source_scores(cfg, inputs.index, mix["norm"], qr, cache)
-    ids = [ordered_ids(row, np.arange(len(row), dtype="<i4"), 512, threshold_last=True) for row in scores]
+    hidden, qr = _c1_front(inputs)
+    cache = layer_math._recipes_source_cache(cfg, hidden, inputs.attention, inputs.index)
+    ids = layer_math._recipes_select_ids(
+        cfg,
+        qr,
+        hidden,
+        inputs.index,
+        cache["split_k"],
+        cache["split_s"],
+        inputs.index["history"][0],
+        None,
+    )
     return cache, ids
-
-
-def c2_outputs(inputs):
-    """Run L2 with its full-history Top-512 and updated source cache."""
-    cache, ids = _c2_source(inputs)
-    result = layer_math.evaluate(inputs, cache=cache, selected=ids)
-    return layer_math.layer_outputs(inputs, result)
 
 
 def _candidate_blocks(scores):
@@ -112,7 +113,7 @@ def cpu_predecessor(inputs):
             index_cache_basis=cfg["index_history_basis"],
         )
     reindex = reindex_sample(index, cfg["index_seed"] + 4)
-    ids = layer_math._recipes_select_ids(dict(cfg, layer=24), qr, hidden, reindex, None, None, None, scan, layer=24)
+    ids = layer_math._recipes_select_ids(dict(cfg, layer=24), qr, hidden, reindex, None, None, None, scan)
     return dict(pool=cache["pool"], table=table, ids=ids)
 
 

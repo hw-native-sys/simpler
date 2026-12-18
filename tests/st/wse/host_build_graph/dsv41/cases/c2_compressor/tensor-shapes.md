@@ -57,3 +57,5 @@ The two-batch path preserves distinct prefix allocations and one local forty-byt
 per second prefix. The first set of normalized rows drains before a second pooling pass
 reuses the private seven-shard storage. This adds one Group round to the composed double batch.
 Independent calls retain their single final latent and the 1024-byte backing contract.
+
+The standalone operator uses RMSNorm epsilon `1e-6`. [C2 Full](../layers/l2_c2_full/tensor-shapes.md) builds this kernel with `DSV41_LAYER_RMS_NORM_EPS=1e-20f` to match the Flash checkpoint.

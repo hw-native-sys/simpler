@@ -29,7 +29,11 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.cases.c1_reindex_fa import recipes as reindex
 from tests.st.wse.host_build_graph.dsv41.cases.c1_retrieval import recipes as retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import decode, sylvester
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_replay import replay_layer_index
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import (
+    decode,
+    sylvester,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import recipes as ffn
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import recipes as hc
 from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import recipes as qkv
@@ -37,6 +41,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.wo_projection import golden as wo
 
 
 class Recipes(qkv.Recipes):
+    rms_norm_eps = hc.Recipes.rms_norm_eps
     rms = hc.Recipes.rms
     hc_pre = hc.Recipes.hc_pre
 
@@ -135,7 +140,7 @@ def select_and_attend(engine, inputs, qr, hidden, query, window):
     if cfg["layer"] == 20:
         # QLI consumes split physical pages; L24 receives the separately packed pages.
         split = inputs.index["history"][0]
-        actual = retrieval.replay_layer_index(
+        actual = replay_layer_index(
             engine,
             dict(shared, **cache, split_pages=split, query_codes=packet, scan_weights=engine.host(weight)),
         )
@@ -160,7 +165,7 @@ def select_and_attend(engine, inputs, qr, hidden, query, window):
     return cache, actual["attention"]
 
 
-def execute(engine, inputs):
+def execute(engine, inputs, *, index_stage=select_and_attend, observations=None):
     from models.deepseek_v4_1.models.modules.op_impls.gate_topk import gate_topk_ascendc
     from models.deepseek_v4_1.models.modules.op_impls.mhc import hc_post_ascendc
 
@@ -184,9 +189,11 @@ def execute(engine, inputs):
     slots = np.fromfile(cache_dir / "slots.bin", "<u4")
     engine.model.Attention.update_win_kv(SimpleNamespace(head_dim=512), kv, engine.tensor(slots, torch.int32), window)
     window = window.view(torch.uint8).cpu().numpy()
-    data, fa = select_and_attend(engine, inputs, qr, hidden, engine.host(q), window)
+    data, fa = index_stage(engine, inputs, qr, hidden, engine.host(q), window)
 
-    out = output_projection(engine, fa, cos, sin)
+    out = output_projection(engine, fa, cos, sin, attention_type=f"c{cfg['index_ratio']}a")
+    if observations is not None:
+        observations["attention_out"] = engine.host(out)
     z = hc_post_ascendc(out, x, coeff[:, 4:8].contiguous(), coeff[:, 8:].reshape(-1, 4, 4).contiguous())
     native = Path(cfg["native_root"])
     pre_dir = native / "ffn-hc-950"
@@ -220,14 +227,14 @@ def execute(engine, inputs):
     return layer_math.layer_outputs(inputs, data)
 
 
-def output_projection(engine, fa, cos, sin):
+def output_projection(engine, fa, cos, sin, *, attention_type="c1a"):
     """Run the pinned model's inverse RoPE and output projection for the layer."""
     from module.quantization.utils.quant_utils import reshape_mx_scale
 
     torch = engine.torch
     weights = wo.logical_inputs(wo.make_inputs("fixed_batch"))
     context = SimpleNamespace(
-        attention_type="c1a",
+        attention_type=attention_type,
         partial_slice=[448, 512],
         num_groups_per_rank=8,
         mm_quant_mode="w8a8mxfloat8",
@@ -267,7 +274,7 @@ def expert_results(engine, inputs, shared, mapping):
     operands = dict(
         options={"seed": inputs.options.get("expert_seed", 41112)}, shards=shards, expert_weights=inputs.expert_weights
     )
-    experts = ffn.load_experts(operands, *ffn.production_config(len(shared)))
+    experts = ffn.load_experts(operands, *ffn.production_config(len(shared), rms_norm_eps=engine.rms_norm_eps))
     actual = ffn.replay(operands, *experts)
     return [actual[slot][2] if route else np.empty((0, 5120), "f4") for slot, route in enumerate(mapping)]
 

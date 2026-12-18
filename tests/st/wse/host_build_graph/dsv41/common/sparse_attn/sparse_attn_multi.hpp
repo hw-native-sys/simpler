@@ -292,8 +292,10 @@ void sparse_attn_partial_matmul(
     TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
     global_tensor<float, RowMajor<1, kKeysPerBlock>> maskView(mask);
     VecTileM16<float, 1, kKeysPerBlock> maskTile;
+#ifndef DSV41_C2_REUSE_MLA
     TLOAD(maskTile, maskView);
     TCOLEXPANDADD(scores, scores, maskTile);
+#endif
 
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // gather_rows copies this PE's eight floats from each peer into all_stats.
@@ -308,10 +310,15 @@ void sparse_attn_partial_matmul(
         TLOAD(values, source);
     };
     tileReduce reduce;
+    // A5 includes padded zeros in partial tile peaks, but never in the mass.
     TROWMAX(reduce, scores);
+#ifdef DSV41_C2_REUSE_MLA
+    TLOAD(maskTile, maskView);
+    TCOLEXPANDADD(scores, scores, maskTile);
+#endif
     TSTORE(gReduce, reduce);
     for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
+        local_stat[8 * pe + r] = valid_count ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
     gather_stats(-1);
     // Rank i uses the maximum through i. At the merge its contribution
     // is added after rescaling the previous prefix into these units.

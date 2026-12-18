@@ -35,11 +35,18 @@ inline void post(const Post &p, uint8_t *base, uint8_t *sources, uint8_t *contro
     const unsigned pe = get_pe_id();
     const auto *table = reinterpret_cast<const peer::Endpoint *>(sources);
     uint8_t *rope = (p.missing[0] || p.missing[1] || p.weight != Absent) ? base : sources;
+#ifdef DSV41_C2_FUSED_Q
+    if (p.profile != 3) __builtin_trap();
+    constexpr unsigned half_bytes = 64 * sizeof(float);
+#else
+    constexpr unsigned half_bytes = 64 * sizeof(__bf16);
+#endif
     const auto offset = p.rope;
     unsigned peer = 0;
     for (unsigned half = 0; half < 2 * p.heads; ++half) {
         if (!((p.missing[half / 32] >> (half % 32)) & 1u)) continue;
-        if (peer % 4 == pe) exchange::read_indexed_row(table[peer], 0, 128, 1, rope + offset + 128 * half);
+        if (peer % 4 == pe)
+            exchange::read_indexed_row(table[peer], 0, half_bytes, 1, rope + offset + half_bytes * half);
         ++peer;
     }
     if (p.weight != Absent && !pe) exchange::read_indexed_row(table[peer], 0, 64, 1, base + p.weight);
@@ -47,8 +54,12 @@ inline void post(const Post &p, uint8_t *base, uint8_t *sources, uint8_t *contro
         pipe_sync();
         block.sync();
     }
-    auto *input = reinterpret_cast<__bf16 *>(rope + offset);
     auto *output = base + p.record;
+#ifdef DSV41_C2_FUSED_Q
+    auto *sine = reinterpret_cast<float *>(control + sizeof(Post));
+    dsv41_q_path::quantize_fused_q(output, reinterpret_cast<float *>(rope + offset), p.heads, sine, sine + 64);
+#else
+    auto *input = reinterpret_cast<__bf16 *>(rope + offset);
     if (p.profile == 2) dsv41_q_path::quantize_roped_q(output, input, p.heads);
     else if (p.profile == 0)
         dsv41_q_path::hadamard_quant_q<true>(
@@ -59,6 +70,7 @@ inline void post(const Post &p, uint8_t *base, uint8_t *sources, uint8_t *contro
             output, input, reinterpret_cast<__bf16 *>(control + p.hadamard), p.heads, p.factor
         );
     else __builtin_trap();
+#endif
 }
 }  // namespace dsv41_frontend
 

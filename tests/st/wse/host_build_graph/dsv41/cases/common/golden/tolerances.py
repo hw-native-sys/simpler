@@ -34,6 +34,19 @@ class Rule(NamedTuple):
     max_diff_hd: Optional[float] = None
 
 
+EXACT = Rule(
+    "exact",
+    source="PyPTO-Lib exact cache/index/position comparisons",
+)
+
+SPARSE_ATTENTION = Rule(
+    "allclose",
+    atol=0.003,
+    rtol=0.03,
+    max_error_ratio=0.0,
+    source="PyPTO-Lib sparse_attention.py:3009",
+)
+
 # cann-recipes-infer ops/ascendc/examples/test_npu_moe_gating_top_k.py:207.
 GATE_WEIGHT = Rule(
     "allclose",

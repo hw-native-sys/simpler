@@ -118,7 +118,7 @@ def _front(batch, front, devices):
     return tuple(norm), tuple(qr)
 
 
-def prepare(batch, inputs, front, *, scan_plan, device_ids, q_placement=None, group_ids=(3, 4)):
+def prepare(batch, inputs, front, *, scan_plan, device_ids, q_placement=None, group_ids=(3, 4), fused_q=False):
     devices = tuple(device_ids)
     require_die(batch.worker, devices)
     if tuple(group_ids) != (3, 4):
@@ -129,7 +129,7 @@ def prepare(batch, inputs, front, *, scan_plan, device_ids, q_placement=None, gr
     params = index_projection(inputs)
     return indexer_qw.prepare_rows(
         batch,
-        dict(params, options=options),
+        dict(params, options=options, fused_q=fused_q),
         device_ids=devices,
         active=active,
         qr=qr,

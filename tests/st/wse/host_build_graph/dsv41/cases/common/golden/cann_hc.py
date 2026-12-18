@@ -17,6 +17,8 @@ import numpy as np
 
 from .numerics import bf16, rms_norm
 
+RMS_NORM_EPS = 1e-20
+
 
 def hf32(fn):
     # Quantize magnitudes on their binary exponent grid, independently of the
@@ -27,13 +29,19 @@ def hf32(fn):
     return np.copysign(rounded * step, fn).astype("<f4")
 
 
-def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
+def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6, cube_projection=False):
     """Return the BF16 pre-mix and FP32 coefficients from HcPreV2."""
     flat = bf16(x).reshape(len(x), -1)
     weight = hf32(fn).reshape(len(fn), -1)
-    # Accumulate the long dot without host FP32 BLAS reduction-order error.
-    # The mHC coefficient epilogue still consumes one FP32 projection result.
-    mix = (flat.astype(np.float64) @ weight.astype(np.float64).T).astype(np.float32)
+    if cube_projection:
+        # Model the A5 reduction in K16 fragments. Rounding only once after
+        # the full projection can change the next layer's MXFP8 input codes.
+        lhs = flat.reshape(len(flat), -1, 16)
+        rhs = weight.reshape(len(weight), -1, 16)
+        fragments = np.einsum("ilk,jlk->lij", lhs, rhs, dtype=np.float64)
+        mix = np.add.accumulate(fragments.astype(np.float32), axis=0)[-1]
+    else:
+        mix = (flat.astype(np.float64) @ weight.astype(np.float64).T).astype(np.float32)
     mean_square = np.mean(flat * flat, axis=1, keepdims=True)
     rstd = np.float32(1) / np.sqrt(mean_square + np.float32(norm_eps))
     mix *= rstd
