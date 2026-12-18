@@ -33,6 +33,10 @@ SimplerHostLogState test_log_state{};
 bool guard_acl = false;
 std::array<int, 8> forbidden_calls{};
 int forced_current_device = -2;
+int (*real_acl_init)(const char *) = nullptr;
+int (*real_acl_set_device)(int) = nullptr;
+int (*real_rt_reset_device)(int) = nullptr;
+int (*real_acl_reset_device)(int) = nullptr;
 int (*real_get_device)(int *) = nullptr;
 int (*real_set_device)(int) = nullptr;
 int (*real_set_op_timeout)(uint64_t, uint64_t *) = nullptr;
@@ -141,11 +145,11 @@ extern "C" int fatal_drain_count() { return device_drain_calls; }
 
 extern "C" int aclInit(const char *config) {
     if (guard_acl) return forbidden(0);
-    return reinterpret_cast<int (*)(const char *)>(dlsym(RTLD_NEXT, "aclInit"))(config);
+    return real_acl_init != nullptr ? real_acl_init(config) : -4323;
 }
 extern "C" int aclrtSetDevice(int device) {
     if (guard_acl) return forbidden(1);
-    return reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "aclrtSetDevice"))(device);
+    return real_acl_set_device != nullptr ? real_acl_set_device(device) : -4323;
 }
 extern "C" int rtSetDevice(int device) {
     if (guard_acl) return forbidden(6);
@@ -249,13 +253,14 @@ bool reset_should_fail() {
 }
 // Count the owner's request once even when ACL delegates to the RT entry.
 thread_local unsigned reset_depth = 0;
-int reset_device(const char *symbol, int device) {
+int reset_device(const char *symbol, int device, int (*bound_reset)(int)) {
     const bool outermost = reset_depth++ == 0;
     if (outermost && reset_should_fail()) {
         --reset_depth;
         return -4321;
     }
-    const int rc = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, symbol))(device);
+    auto reset = bound_reset != nullptr ? bound_reset : reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, symbol));
+    const int rc = reset != nullptr ? reset(device) : -4323;
     --reset_depth;
     return rc;
 }
@@ -263,7 +268,7 @@ int reset_device(const char *symbol, int device) {
 
 extern "C" int aclrtResetDevice(int device) {
     if (guard_acl) return forbidden(2);
-    return reset_device("aclrtResetDevice", device);
+    return reset_device("aclrtResetDevice", device, real_acl_reset_device);
 }
 extern "C" int aclrtResetDeviceForce(int device) {
     if (guard_acl) return forbidden(3);
@@ -275,7 +280,7 @@ extern "C" int aclFinalize() {
 }
 extern "C" int rtDeviceReset(int device) {
     if (guard_acl) return forbidden(5);
-    return reset_device("rtDeviceReset", device);
+    return reset_device("rtDeviceReset", device, real_rt_reset_device);
 }
 extern "C" int aclrtSynchronizeDeviceWithTimeout(int32_t timeout) {
     if (fake_device_drain) {
@@ -293,10 +298,19 @@ extern "C" int bind_test_owner(void *symbol) {
     return 0;
 }
 
+extern "C" int bind_test_acl(void *runtime) {
+    real_acl_init = reinterpret_cast<decltype(real_acl_init)>(dlsym(runtime, "aclInit"));
+    real_acl_set_device = reinterpret_cast<decltype(real_acl_set_device)>(dlsym(runtime, "aclrtSetDevice"));
+    real_rt_reset_device = reinterpret_cast<decltype(real_rt_reset_device)>(dlsym(runtime, "rtDeviceReset"));
+    real_acl_reset_device = reinterpret_cast<decltype(real_acl_reset_device)>(dlsym(runtime, "aclrtResetDevice"));
+    return real_acl_init && real_acl_set_device && real_acl_reset_device && real_rt_reset_device ? 0 : -1;
+}
+
 extern "C" int bind_test_rts(void *runtime) {
     if (bind_test_owner(dlsym(runtime, "create_device_context")) != 0) return -1;
     // ACL is a dependency of the RTLD_LOCAL component and need not be in the
     // preload shim's RTLD_NEXT lookup scope.
+    if (bind_test_acl(runtime) != 0) return -1;
     real_get_device = reinterpret_cast<int (*)(int *)>(dlsym(runtime, "aclrtGetDevice"));
     real_capture_info = reinterpret_cast<decltype(real_capture_info)>(dlsym(runtime, "aclmdlRICaptureGetInfo"));
     real_set_device = reinterpret_cast<int (*)(int)>(dlsym(runtime, "rtSetDevice"));
