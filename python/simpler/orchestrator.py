@@ -444,6 +444,7 @@ class Orchestrator:
             if worker is not None and needs_prov:
                 worker._child_prov_check_dispatch_locked(c_args, cpp_worker_id, api="submit_next_level")
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
+                c_args = worker._bind_fixed_storage_references(c_args)
             if remote_chip or (
                 target_namespace == "REMOTE_TASK_DISPATCHER"
                 and worker is not None
@@ -602,6 +603,7 @@ class Orchestrator:
                 prepared = worker._prepare_buffer_references(
                     c_args, remote_sidecars[index] if remote_sidecars is not None else None, worker_ids[index]
                 )
+                c_args_list[index] = worker._bind_fixed_storage_references(c_args)
                 if remote_sidecars is not None:
                     remote_sidecars[index] = prepared
                     worker_id_sets[index] = _remote_data_eligible_worker_ids(
@@ -710,13 +712,14 @@ class Orchestrator:
         *,
         name: str,
         members: Sequence | None = None,
-        window_size: int,
+        window_size: int | None = None,
         buffers: Sequence[CommBufferSpec] = (),
         retain_after_run: bool = False,
         workers: Sequence[int] | None = None,
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
 
@@ -747,6 +750,16 @@ class Orchestrator:
         Only L3 Host-source domains support it. It must return None and may not
         submit tasks, issue Worker/control operations, or release the domain.
         Failure rolls back creation; live CPU exports can defer physical cleanup.
+
+        On L3 wsesim, ``bindings={name: {"source": gm_tensor, "reader_ranks": [...]}}``
+        maps existing home-GM pages read-only into selected members instead of allocating.
+        Reader ranks index ``members``. Sources must be contiguous, exclusive, exact
+        page-aligned ranges. This mode cannot combine with window_size, buffers,
+        workspaces or an initializer; it neither copies nor clears source data.
+        Bind before the first task. Use the returned member buffers as ordinary
+        input Tensors; inferred dependencies retain the original source identity.
+        Retained handles reuse only identical sources/ranges/permissions/readers.
+        Release refuses new uses immediately and unmaps after in-flight uses drain.
         """
         if (members is None) == (workers is None):
             raise TypeError("provide exactly one of members or legacy workers")
@@ -761,6 +774,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            bindings=bindings,
             reuse=False,
         )
 
@@ -769,12 +783,13 @@ class Orchestrator:
         *,
         name: str,
         members: Sequence,
-        window_size: int,
+        window_size: int | None = None,
         buffers: Sequence[CommBufferSpec] = (),
         retain_after_run: bool = False,
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
 
@@ -793,6 +808,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            bindings=bindings,
             reuse=True,
         )
 
@@ -807,6 +823,7 @@ class Orchestrator:
         workspace_engines=(),
         memory_source=AddressSpace.DEVICE,
         initializer=None,
+        bindings=None,
         reuse,
     ):
         if self._worker is None:
@@ -821,7 +838,19 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            bindings=bindings,
         )
+
+    def _retain_device_inputs(self, inputs: tuple[tuple[int, TaskArgs], ...]) -> None:
+        """Pin indirect device operands through this run's fence, without submitting a task."""
+        worker = self._worker
+        if worker is None or worker._building_run_resources is None:
+            raise RuntimeError("indirect inputs require an active graph callback")
+        with worker._child_prov_lock:
+            for child, args in inputs:
+                worker._child_prov_check_dispatch_locked(args, child, api="retain_device_inputs")
+            for _, args in inputs:
+                worker._record_touched_identities(args, provenance_locked=True)
 
     def get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         """Look up an owned domain by name or ref, or borrow an already-granted domain by ref."""

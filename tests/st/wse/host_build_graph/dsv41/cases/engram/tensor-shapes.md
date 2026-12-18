@@ -35,8 +35,8 @@ publish their packets. All HC owners then gather, project and publish
 partial statistics. The four lane roots reduce and publish the sums.
 All owners consume the sums and update the residual. Each invocation
 depends on completion of the preceding group. Device-local groups 0
-through 3 cover the corresponding PE in logical block order. Local
-readers use source SRAM and foreign readers use shared home GM.
+through 3 cover the corresponding PE in logical block order. All
+same-domain readers use source SRAM directly.
 Each Core retains its two BF16 V halves in SRAM across reduction.
 
 ## Whole cases

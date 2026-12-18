@@ -55,7 +55,8 @@ The C2 writeback case separately checks direct RoPE midpoints.
 For cache-bound launches, the final Block barrier joins four record
 writers on the result owner. A dependent native transfer fans out each
 row's 64 code bytes and four E8M0 bytes to every replica. Each source
-interval needs at most one GM publication for all foreign consumers.
+interval is read directly by every visible consumer. Only cross-domain
+readers need an explicitly granted GM publication.
 The split and combined layouts use independent 128-row page maps.
 Each combined block stores eight code rows followed by eight scale rows
 in 544 bytes. Every destination write completes before consumers read

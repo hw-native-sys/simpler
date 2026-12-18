@@ -28,7 +28,7 @@ void must_reject(Action action) {
 
 int main() {
     using namespace wse;
-    std::array<uint8_t, 32> src{}, dst{};
+    std::array<uint8_t, 32> src{}, dst{}, peer{}, foreign{};
     std::array<uint8_t, 64> gm{};
     dst.fill(0xff);
     for (size_t i = 0; i < src.size(); ++i)
@@ -37,10 +37,15 @@ int main() {
         gm[i] = 100 + i;
     const uint64_t from = reinterpret_cast<uint64_t>(src.data());
     const uint64_t to = reinterpret_cast<uint64_t>(dst.data());
-    const std::vector<MemoryWindow> windows{{from, src.size()}, {to, dst.size()}};
+    const std::vector<SramAllocation> windows{
+        {from, src.size(), 0, 8},
+        {to, dst.size(), 1, 8},
+        {reinterpret_cast<uint64_t>(peer.data()), peer.size(), 3, 11},
+        {reinterpret_cast<uint64_t>(foreign.data()), foreign.size(), 4, 12}
+    };
     // Adjacent 32-byte home and peer domains share one host mapping.
     const MemoryWindow home_gm{reinterpret_cast<uint64_t>(gm.data()), gm.size() / 2};
-    DmaEngine engine(1, windows, home_gm);
+    DmaEngine engine(1, windows, home_gm, 4);
     auto port = engine.port();
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord done[DmaSlotsPerCore]{};
@@ -142,7 +147,7 @@ int main() {
     must_reject([&] {
         port.test(port.engine, first);
     });
-    DmaEngine other(1, windows, {});
+    DmaEngine other(1, windows, {}, 4);
     auto other_port = other.port();
     must_reject([&] {
         other_port.test(other_port.engine, reused);
@@ -154,4 +159,60 @@ int main() {
             assert(dst[row * prefetch.dst_stride_bytes + i] == gm[12 + row * prefetch.src_stride_bytes + i]);
         assert(dst[row * prefetch.dst_stride_bytes + 4] == 0xff && dst[row * prefetch.dst_stride_bytes + 5] == 0xff);
     }
+    peer.fill(42);
+    dst.fill(0xff);
+    unsigned seen = 0;
+    engine.bind(slots, done, {notify, sizeof(notices)}, [&](const DmaTraceEntry &e) {
+        assert(e.src_device == 11 && e.src_core == 1 && e.core == 1 && e.src_offset == 3 && e.dst_offset == 2);
+        ++seen;
+    });
+    const DmaTransfer remote{to + 2, reinterpret_cast<uint64_t>(peer.data()) + 3, 2, 4, 8, 6, notify, 17};
+    const auto unchanged = dst;
+    for (unsigned kind = 0; kind < 5; ++kind) {
+        auto invalid_remote = remote;
+        if (kind == 0) invalid_remote.src = reinterpret_cast<uint64_t>(foreign.data());
+        if (kind == 1) invalid_remote.src = reinterpret_cast<uint64_t>(peer.data()) + peer.size() - 3;
+        if (kind == 2) invalid_remote.dst = reinterpret_cast<uint64_t>(peer.data());
+        if (kind == 3) invalid_remote.notify_address = reinterpret_cast<uint64_t>(peer.data());
+        if (kind == 4) invalid_remote.src = to;
+        must_reject([&] {
+            port.submit(port.engine, 0, invalid_remote);
+        });
+        assert(dst == unchanged && seen == 0);
+    }
+    const auto remote_event = port.submit(port.engine, 0, remote);
+    port.wait(port.engine, remote_event);
+    port.release(port.engine, remote_event);
+    engine.unbind();
+    assert(seen == 3);
+    assert(notices[0] == 17);
+    for (size_t i = 0; i < 32; ++i)
+        assert(dst[i] == ((i >= 2 && i < 6) || (i >= 8 && i < 12) ? 42 : 0xff));
+    engine.bind(slots, done, {notify, sizeof(notices)}, [&](const DmaTraceEntry &e) {
+        assert(e.src_device == 11 && e.src_core == 1 && e.src_offset == 28 && e.dst_offset == 28);
+    });
+    DmaTransfer edge{to + 28, reinterpret_cast<uint64_t>(peer.data()) + 28, 1, 4, 4, 4};
+    auto beyond = edge;
+    ++beyond.src;
+    must_reject([&] {
+        port.submit(port.engine, 3, beyond);
+    });
+    beyond = edge;
+    ++beyond.dst;
+    must_reject([&] {
+        port.submit(port.engine, 3, beyond);
+    });
+    const auto edge_event = port.submit(port.engine, 3, edge);
+    port.wait(port.engine, edge_event);
+    port.release(port.engine, edge_event);
+    engine.unbind();
+    for (size_t i = 28; i < 32; ++i)
+        assert(dst[i] == 42);
+    DmaEngine narrow(1, windows, home_gm, 3);
+    narrow.bind(slots, done, {notify, sizeof(notices)});
+    auto narrow_port = narrow.port();
+    must_reject([&] {
+        narrow_port.submit(narrow_port.engine, 0, remote);
+    });
+    narrow.unbind();
 }

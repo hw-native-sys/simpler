@@ -116,7 +116,7 @@ bool DmaTrace::write(std::ostream &out) const {
             const auto &t = e.transfer;
             out << ",\"slot\":" << e.event.slot;
             if (e.src_core == GLOBAL_MEMORY) out << ",\"src_gm_domain_id\":" << gm_domain_id;
-            else out << ",\"src_core\":" << e.src_core;
+            else out << ",\"src_core\":" << e.src_core << ",\"src_device_id\":" << e.src_device;
             out << ",\"src_offset\":" << e.src_offset << ",\"dst_offset\":" << e.dst_offset << ",\"rows\":" << t.rows
                 << ",\"row_bytes\":" << t.row_bytes << ",\"src_stride_bytes\":" << t.src_stride_bytes
                 << ",\"dst_stride_bytes\":" << t.dst_stride_bytes;

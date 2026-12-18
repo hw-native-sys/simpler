@@ -98,15 +98,15 @@ def test_sram_native_contracts(tmp_path, global_bytes):
     compiler = KernelCompiler("wsesim")
     root = compiler.project_root
     cores = 40
-    capacities = ",".join(str(v) for v in [1024, 2048] + [1024] * 38)
-    reserves = ",".join(str(v) for v in [256, 512] + [256] * 38)
+    capacities = ",".join(str(v) for v in [16384, 32768] + [16384] * 38)
+    reserves = ",".join(str(v) for v in [4096, 8192] + [4096] * 38)
     (tmp_path / "hardware_defaults.h").write_text(
         "#pragma once\n#include <cstdint>\nnamespace wse {\n"
         f"constexpr unsigned DEFAULT_CORES = {cores};\n"
         "constexpr unsigned DEFAULT_PES = 4;\n"
         "constexpr uint32_t DEVICES_PER_GM_DOMAIN = 3;\n"
-        "constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 256;\n"
-        "constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = 256;\n"
+        "constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 4096;\n"
+        "constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = 4096;\n"
         f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
         f"constexpr uint64_t DEFAULT_CAPACITIES[] = {{{capacities}}};\n"
         f"constexpr uint64_t DEFAULT_RESERVES[] = {{{reserves}}};\n}}\n"
@@ -148,12 +148,13 @@ void check_group_memory(const char *directory) {
     const auto other = separate.global_memory_backing();
     assert(other.domain_id == 7 && other.charge_capacity && other.file_inode == shared.file_inode);
     const auto windows = reader.global_memory_windows();
-    assert(windows.size() == 2 && windows[0].domain_id == 1 && windows[1].domain_id == 7);
+    assert(windows.size() == 1 && windows[0].domain_id == 1 && windows[0].mapping_id == 0);
     assert(windows[0].file_offset == 0 && windows[0].window.base == reader.window(wse::GLOBAL_MEMORY).base);
     const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const auto stride = (wse::DEFAULT_GLOBAL_MEMORY_BYTES + page - 1) / page * page;
-    assert(windows[1].file_offset == stride);
-    assert(separate.global_memory_windows()[1].window.base == separate.window(wse::GLOBAL_MEMORY).base);
+    assert(separate.global_memory_windows().size() == 1);
+    assert(separate.global_memory_windows()[0].file_offset == stride);
+    assert(separate.global_memory_windows()[0].window.base == separate.window(wse::GLOBAL_MEMORY).base);
     const auto charged = reader.committed_bytes();
     assert(writer.committed_bytes() == charged + wse::DEFAULT_GLOBAL_MEMORY_BYTES);
 
@@ -161,15 +162,22 @@ void check_group_memory(const char *directory) {
     if (writer_window.bytes) {
         std::memcpy(reinterpret_cast<void *>(writer_window.base), "KV17", 4);
         assert(std::memcmp(reinterpret_cast<void *>(reader.window(wse::GLOBAL_MEMORY).base), "KV17", 4) == 0);
-        const auto peer = reinterpret_cast<void *>(windows[1].window.base);
+        const auto peer = reinterpret_cast<void *>(separate.window(wse::GLOBAL_MEMORY).base);
         assert(std::memcmp(peer, "KV17", 4) != 0);
         std::memcpy(peer, "PEER", 4);
         assert(std::memcmp(reinterpret_cast<void *>(separate.window(wse::GLOBAL_MEMORY).base), "PEER", 4) == 0);
-        rejected([&] { reader.check_application(windows[1].window.base, 1); });
+        rejected([&] { reader.check_application(separate.window(wse::GLOBAL_MEMORY).base, 1); });
+        const auto granted = reader.import_gm(17, 21, 0, page);
+        reader.check_application(granted.base, page);
+        rejected([&] { reader.check_application(granted.base, 1, true); });
+        assert(std::memcmp(reinterpret_cast<void *>(granted.base), "PEER", 4) == 0);
+        reader.unmap_gm(17);
+        assert(reader.global_memory_windows().size() == 1);
+        rejected([&] { reader.check_application(granted.base, 1); });
         reader.check_application(windows[0].window.base, wse::DEFAULT_GLOBAL_MEMORY_BYTES);
         rejected([&] { reader.check_application(windows[0].window.base + windows[0].window.bytes - 1, 2); });
     }
-    const auto file = std::filesystem::directory_iterator(directory)->path();
+    const auto file = std::filesystem::path(directory) / "gm";
     assert(std::filesystem::file_size(file) == 2 * stride);
     std::filesystem::resize_file(file, 2 * stride + 1);
     rejected([&] { wse::SramStorage({directory, devices, 4}).bind_group_memory(4); });
@@ -183,7 +191,10 @@ void check_group_memory(const char *directory) {
     if (writer_window.bytes) {
         const auto base = reader.window(wse::GLOBAL_MEMORY).base;
         assert(std::memcmp(reinterpret_cast<void *>(base), "KV17", 4) == 0);
-        const auto peer = reader.global_memory_windows()[1].window.base;
+        assert(reader.global_memory_windows().size() == 1);
+        rejected([&] { reader.import_gm(18, 21, 0, page); });
+        assert(reader.global_memory_windows().size() == 1);
+        const auto peer = separate.window(wse::GLOBAL_MEMORY).base;
         assert(std::memcmp(reinterpret_cast<void *>(peer), "PEER", 4) == 0);
     }
 }
@@ -197,18 +208,18 @@ int main(int argc, char **argv) {
     assert(storage.global_memory_backing().domain_id==2);
     const auto regions=storage.regions();
     assert(regions.size()==40);
-    assert(regions[1].base==regions[0].base+1024);
-    assert(regions[2].base==regions[1].base+2048);
-    assert(regions[0].runtime_base==regions[0].base+768);
-    assert(regions[1].runtime_base==regions[1].base+1536);
-    assert(storage.committed_bytes()==41*1024+wse::DEFAULT_GLOBAL_MEMORY_BYTES+wse::DEFAULT_KERNEL_SYNC_BYTES+wse::DEFAULT_CALENDAR_SYNC_BYTES);
+    assert(regions[1].base==regions[0].base+16384);
+    assert(regions[2].base==regions[1].base+32768);
+    assert(regions[0].runtime_base==regions[0].base+12288);
+    assert(regions[1].runtime_base==regions[1].base+24576);
+    assert(storage.committed_bytes()==41*16384+wse::DEFAULT_GLOBAL_MEMORY_BYTES+wse::DEFAULT_KERNEL_SYNC_BYTES+wse::DEFAULT_CALENDAR_SYNC_BYTES);
     const auto local=storage.window(0);
-    assert(local.base==regions[0].base && local.bytes==768);
+    assert(local.base==regions[0].base && local.bytes==12288);
     storage.check_application(local.base+local.bytes-1,1);
     rejected([&]{storage.check_application(local.base+local.bytes-1,2);});
     rejected([&]{storage.check_application(regions[0].runtime_base,1);});
     const auto chip=storage.sync_region();
-    assert(chip.capacity==512 && chip.runtime_base==chip.base+256 && chip.reserve==256);
+    assert(chip.capacity==8192 && chip.runtime_base==chip.base+4096 && chip.reserve==4096);
     rejected([&]{storage.window(-2);});
     rejected([&]{storage.check_application(chip.base,1);});
     rejected([&]{storage.check_application(chip.runtime_base,1);});
@@ -222,17 +233,17 @@ int main(int argc, char **argv) {
         assert(!global.base);
     }
     auto *data=reinterpret_cast<unsigned char *>(local.base);
-    std::memset(data,37,768);
-    std::memset(reinterpret_cast<void *>(regions[1].base),19,1536);
+    std::memset(data,37,12288);
+    std::memset(reinterpret_cast<void *>(regions[1].base),19,24576);
     storage.initialize(6);
     assert(storage.window(0).base==local.base && data[0]==37);
     auto allocations=storage.allocations();
-    assert(allocations.size()==40 && allocations[1].owner==1 && allocations[1].bytes==1536);
-    storage.set_runtime_used(std::vector<uint64_t>(40,128));
+    assert(allocations.size()==40 && allocations[1].owner==1 && allocations[1].bytes==24576);
+    storage.set_runtime_used(std::vector<uint64_t>(40,2048));
     rejected([&]{storage.set_runtime_used({257,0});});
-    auto excess=std::vector<uint64_t>(40,128);excess[0]=257;
+    auto excess=std::vector<uint64_t>(40,2048);excess[0]=4097;
     rejected([&]{storage.set_runtime_used(excess);});
-    assert(storage.info(0)[6]==128);
+    assert(storage.info(0)[6]==2048);
     storage.reset_runtime_used();assert(storage.info(0)[6]==0);
     wse::SramStorage other;other.initialize(0);
     assert(other.window(0).base!=local.base);

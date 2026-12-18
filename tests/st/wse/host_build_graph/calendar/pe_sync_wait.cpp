@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
                                     if (event->phase == wse::BarrierEventPhase::RELEASE) ++c.releases;
                                 }};
     execution = wse_create_run_with_gm_windows(
-        &d, core_count, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
+        &d, core_count, regions, core_count, 1, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
         nullptr, &trace
     );
     if (!execution) {

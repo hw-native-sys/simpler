@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -62,10 +63,20 @@ struct CcuTaskBinding {
 };
 static_assert(sizeof(CcuTaskBinding) == 24 && std::is_trivially_copyable_v<CcuTaskBinding>);
 
+// Submit-side storage origin, separate from the operand's authorization handle.
+// It is consumed by local dependency inference and never enters the device wire.
+struct TensorStorageReference {
+    CanonicalIdentity identity;
+    int32_t source_worker_id;
+    uint64_t byte_origin;
+    uint64_t nbytes;
+};
+
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
     std::vector<TensorTransfer> transfers_;
     std::vector<CcuTaskBinding> ccu_bindings_;
+    std::vector<std::optional<TensorStorageReference>> storage_references_;
 
 public:
     using Base::add_dep;
@@ -118,6 +129,29 @@ public:
             throw std::invalid_argument(error);
         }
         tensors_.at(i) = value;
+        if (i < storage_references_.size()) storage_references_[i].reset();
+    }
+
+    void set_storage_reference(
+        size_t index, const CanonicalIdentity &identity, int32_t source_worker_id, uint64_t byte_origin, uint64_t nbytes
+    ) {
+        const auto &value = tensors_.at(index);
+        if (source_worker_id < 0 || byte_origin > nbytes || value.buffer.nbytes > nbytes - byte_origin)
+            throw std::invalid_argument("storage reference does not cover the operand backing");
+        storage_references_.resize(tensors_.size());
+        storage_references_[index] = TensorStorageReference{identity, source_worker_id, byte_origin, nbytes};
+    }
+
+    const TensorStorageReference *storage_reference(size_t index) const {
+        if (index >= tensors_.size()) throw std::out_of_range("TaskArgs tensor index");
+        if (index >= storage_references_.size() || !storage_references_[index]) return nullptr;
+        return &*storage_references_[index];
+    }
+
+    bool has_storage_references() const {
+        for (const auto &entry : storage_references_)
+            if (entry) return true;
+        return false;
     }
 
     TensorTransfer transfer(int32_t i) const {
@@ -140,6 +174,7 @@ public:
     }
 
     void clear() {
+        storage_references_.clear();
         ccu_bindings_.clear();
         Base::clear();
         transfers_.clear();
@@ -372,9 +407,23 @@ inline bool tag_writes(TensorArgType tag) {
  * write carries data or only ordering is not visible here, so the caller owns it.
  */
 inline void validate_submit_args(const std::vector<TaskArgs> &args_list) {
+    const auto storage_view = [](const TaskArgs &args, int32_t index) {
+        Tensor view = args.tensor(index);
+        if (const auto *storage = args.storage_reference(static_cast<size_t>(index))) {
+            view.buffer.identity = storage->identity;
+            view.buffer.nbytes = storage->nbytes;
+            view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
+        }
+        return view;
+    };
     for (const TaskArgs &args : args_list) {
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             (void)args.transfer(i);  // Mutable C++ views may have changed location since add_tensor.
+            if (const auto *storage = args.storage_reference(static_cast<size_t>(i))) {
+                if (storage->byte_origin > storage->nbytes ||
+                    args.tensor(i).buffer.nbytes > storage->nbytes - storage->byte_origin)
+                    throw std::invalid_argument("storage reference no longer covers the operand backing");
+            }
             if (!access_permits(args.tensor(i).buffer.access, args.tag(i))) {
                 throw std::invalid_argument(
                     "submit: an argument's TensorArgType requests access the backing does not grant"
@@ -386,7 +435,7 @@ inline void validate_submit_args(const std::vector<TaskArgs> &args_list) {
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             if (!tag_writes(args.tag(i))) continue;
             for (int32_t j = i + 1; j < args.tensor_count(); ++j) {
-                if (!tensors_overlap(args.tensor(i), args.tensor(j))) continue;
+                if (!tensors_overlap(storage_view(args, i), storage_view(args, j))) continue;
                 // A read-only H2D input is snapshotted before Host orchestration.
                 // It may follow a HOST/NONE writer just as it may precede one.
                 if (args.tag(j) == TensorArgType::INPUT && args.transfer(j) == TensorTransfer::H2D &&

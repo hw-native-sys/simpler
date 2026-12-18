@@ -43,17 +43,40 @@ simpler::hbg::Tensor global_tensor(
         elements *= shape[i];
     }
     for (const auto &mapping : state.global_windows) {
-        if (mapping.domain_id != domain_id) continue;
+        if (mapping.domain_id != domain_id || mapping.mapping_id) continue;
         const auto &window = mapping.window;
         if (byte_offset > window.bytes || elements * width > window.bytes - byte_offset) break;
         return simpler::hbg::make_tensor_external(
             reinterpret_cast<void *>(window.base + byte_offset), shape, ndims, dtype
         );
     }
+    std::fprintf(stderr, "WSE GM %u has no mapped window covering this tensor\n", domain_id);
     ctx->orchestrator->report_fatal(
         SIMPLER_ERROR_INVALID_ARGS, __func__, "GM %u has no mapped window covering this tensor", domain_id
     );
     return {};
+}
+
+uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_offset, uint32_t width) {
+    const auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    if (active_graph_recording(ctx->orchestrator) || (width != 1 && width != 2 && width != 4 && width != 8) ||
+        byte_offset % width) {
+        ctx->orchestrator->report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE Kernel Sync binding or Graph capture"
+        );
+        return 0;
+    }
+    for (const auto &mapping : state.sync_windows) {
+        if (mapping.device_id != device) continue;
+        if (byte_offset <= mapping.window.bytes && width <= mapping.window.bytes - byte_offset)
+            return mapping.window.base + byte_offset;
+        break;
+    }
+    ctx->orchestrator->report_fatal(
+        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device %u has no application Kernel Sync word covering this binding",
+        device
+    );
+    return 0;
 }
 
 void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMember> &members) {
@@ -162,6 +185,14 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                 const auto &tensor = input->tensor(i).ref();
                 if (tensor.address_space != AddressSpace::DEVICE || tensor.dtype != first->tensor(i).ref().dtype)
                     throw std::invalid_argument("WSE Block Tensor signature or address space mismatch");
+                if (input->tag(i) != TensorArgType::INPUT)
+                    for (const auto &mapping : state.global_windows) {
+                        const auto &window = mapping.window;
+                        if (mapping.read_only && tensor.buffer.addr >= window.base &&
+                            tensor.buffer.addr - window.base < window.bytes &&
+                            tensor.buffer.size <= window.bytes - (tensor.buffer.addr - window.base))
+                            throw std::invalid_argument("WSE Block cannot write a read-only GM grant");
+                    }
                 block.tensors[i].copy(tensor);
                 block.directions.push_back(input->tag(i));
                 if (recording) {
@@ -221,6 +252,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         dest.emplace(result.task_id().local_id(), std::move(captured));
         return result;
     } catch (const std::exception &error) {
+        std::fprintf(stderr, "WSE launch rejected: %s\n", error.what());
         orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s", error.what());
         return {};
     }
@@ -231,6 +263,7 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;
     ops.device_id = state.device_id;
     ops.global_tensor = global_tensor;
+    ops.kernel_sync_address = kernel_sync_address;
     ops.define_group = define_group;
     ops.submit_wse = submit;
     ops.launch_state = &state;

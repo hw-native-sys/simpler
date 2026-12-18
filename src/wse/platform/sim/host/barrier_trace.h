@@ -47,7 +47,7 @@ public:
             }
             path.erase(0, path.rfind('/') + 1);
             filename_ = std::move(path);
-            std::fputs("{\"record\":\"header\",\"version\":1,\"clock\":\"CLOCK_MONOTONIC\",\"capture_id\":", file_);
+            std::fputs("{\"record\":\"header\",\"version\":2,\"clock\":\"CLOCK_MONOTONIC\",\"capture_id\":", file_);
             quoted(std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"));
             identity();
             std::fputs("}\n", file_);
@@ -116,10 +116,11 @@ private:
             std::fprintf(
                 file_,
                 ",\"monotonic_ns\":%llu,\"task_id\":%llu,\"block_idx\":%u,\"core_id\":%u,"
-                "\"pe_id\":%u,\"group_id\":%u,\"group_generation\":%llu,\"epoch\":%llu,\"rank\":%u,\"member_count\":%u",
+                "\"pe_id\":%u,\"group_id\":%u,\"group_generation\":%llu,\"epoch\":%llu,\"rank\":%u,\"member_count\":%u,"
+                "\"group_root_device\":%u,\"group_device_count\":%u",
                 static_cast<unsigned long long>(r.monotonic_ns), static_cast<unsigned long long>(r.task), r.block,
                 r.core, r.pe, r.id, static_cast<unsigned long long>(r.group_generation),
-                static_cast<unsigned long long>(r.epoch), r.rank, r.count
+                static_cast<unsigned long long>(r.epoch), r.rank, r.count, r.group_root_device, r.group_device_count
             );
             if (error) {
                 std::fputs(",\"error\":", file_);

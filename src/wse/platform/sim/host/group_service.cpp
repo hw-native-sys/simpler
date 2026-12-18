@@ -45,18 +45,38 @@ struct GroupService::Arrival {
 struct GroupService::Slot {
     Key key;
     uint64_t generation;
-    uint32_t active, count, joined, ready, finished, expected, failed;
+    uint32_t active, count, joined, ready, finished, expected, failed, root;
+    uint64_t root_generation;
+    pid_t participant_pid;
     char error[512];
 };
 struct GroupService::Header {
     uint64_t magic, session;
-    uint32_t capacity, cores, devices;
+    uint32_t capacity, cores, devices, domain_width;
     pthread_mutex_t mutex;
     pthread_cond_t changed;
-    Slot slots[WSE_GROUP_COUNT];
+    Key owner_key;
+    uint32_t owner_valid, owner_device;
 };
 namespace {
-constexpr uint64_t Magic = 0x5753454752500004ull;
+bool process_exited(pid_t pid) noexcept {
+    if (pid == getpid()) return false;
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    // An unreaped child still answers kill(pid, 0), but its pidfd is readable at exit.
+    const int fd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+    if (fd >= 0) {
+        pollfd peer{fd, POLLIN, 0};
+        const bool exited = poll(&peer, 1, 0) > 0 && (peer.revents & (POLLIN | POLLHUP));
+        close(fd);
+        return exited;
+    }
+#endif
+    siginfo_t info{};
+    if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid) return true;
+    return kill(pid, 0) == -1 && errno == ESRCH;
+}
+
+constexpr uint64_t Magic = 0x5753454752500006ull;
 timespec deadline() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -75,35 +95,50 @@ uint64_t now_ns() {
     return uint64_t(t.tv_sec) * 1000000000ull + t.tv_nsec;
 }
 }  // namespace
-GroupService::GroupService(std::string directory, std::vector<int32_t> devices, uint32_t cores, uint32_t device) :
+GroupService::GroupService(
+    std::string directory, std::vector<int32_t> devices, uint32_t cores, uint32_t device, uint32_t domain_width
+) :
     root_directory_(directory),
     directory_(std::move(directory)),
     cores_(cores),
     device_(device),
+    domain_width_(domain_width),
     devices_(std::move(devices)) {
     if (devices_.empty()) devices_.push_back(device);
     std::sort(devices_.begin(), devices_.end());
-    if (!cores || std::adjacent_find(devices_.begin(), devices_.end()) != devices_.end() ||
+    if (!cores || !domain_width ||
+        std::any_of(
+            devices_.begin(), devices_.end(),
+            [](int32_t id) {
+                return id < 0;
+            }
+        ) ||
+        std::adjacent_find(devices_.begin(), devices_.end()) != devices_.end() ||
         std::find(devices_.begin(), devices_.end(), int32_t(device)) == devices_.end())
         throw std::invalid_argument("invalid WSE group topology");
-    if (!directory_.empty()) directory_ += "/device-" + std::to_string(device_);
+    for (const auto id : devices_)
+        if (uint32_t(id) / domain_width == device / domain_width) domain_devices_.push_back(id);
+    if (!directory_.empty()) directory_ += "/domain-" + std::to_string(device_ / domain_width);
 }
 void GroupService::initialize_storage() {
     std::lock_guard setup(setup_mutex_);
     if (header_) return;
-    if (cores_ > UINT32_MAX / PE_PER_CORE) throw std::invalid_argument("WSE group capacity overflow");
+    if (domain_devices_.size() > 32 || cores_ > UINT32_MAX / PE_PER_CORE / domain_devices_.size())
+        throw std::invalid_argument("WSE collective domain capacity overflow");
     const auto &directory = directory_;
     const auto cores = cores_;
-    capacity_ = cores * PE_PER_CORE;
+    capacity_ = cores * PE_PER_CORE * domain_devices_.size();
+    const size_t slots = domain_devices_.size() * WSE_GROUP_COUNT;
     const size_t prefix =
-        (sizeof(Header) + devices_.size() * sizeof(int32_t) + alignof(Arrival) - 1) & ~(alignof(Arrival) - 1);
-    if (capacity_ > (SIZE_MAX - prefix) / WSE_GROUP_COUNT / sizeof(Arrival))
+        (sizeof(Header) + domain_devices_.size() * sizeof(int32_t) + alignof(Slot) - 1) & ~(alignof(Slot) - 1);
+    if (slots > (SIZE_MAX - prefix) / (sizeof(Slot) + size_t(capacity_) * sizeof(Arrival)))
         throw std::overflow_error("WSE group storage size overflow");
-    bytes_ = prefix + WSE_GROUP_COUNT * capacity_ * sizeof(Arrival);
+    bytes_ = prefix + slots * (sizeof(Slot) + size_t(capacity_) * sizeof(Arrival));
     static_assert(std::is_trivially_copyable_v<Key> && std::is_standard_layout_v<Key>);
     static_assert(std::is_trivially_copyable_v<Slot> && std::is_standard_layout_v<Slot>);
     static_assert(std::is_trivially_copyable_v<Arrival> && std::is_standard_layout_v<Arrival>);
     static_assert(std::is_trivially_copyable_v<Header> && std::is_standard_layout_v<Header>);
+    static_assert(alignof(Slot) >= alignof(Arrival) && sizeof(Slot) % alignof(Arrival) == 0);
     int fd = -1;
     try {
         if (!directory.empty()) {
@@ -151,14 +186,17 @@ void GroupService::initialize_storage() {
             }
             header_->capacity = capacity_;
             header_->cores = cores;
-            header_->devices = devices_.size();
-            std::copy(devices_.begin(), devices_.end(), reinterpret_cast<int32_t *>(header_ + 1));
+            header_->devices = domain_devices_.size();
+            header_->domain_width = domain_width_;
+            std::copy(domain_devices_.begin(), domain_devices_.end(), reinterpret_cast<int32_t *>(header_ + 1));
+            for (uint32_t i = 0; i < slots; ++i)
+                new (&slot(i)) Slot{};
             header_->session = now_ns() ^ uint64_t(getpid());
             header_->magic = Magic;
         }
         if (header_->magic != Magic || header_->capacity != capacity_ || header_->cores != cores_ ||
-            header_->devices != devices_.size() ||
-            !std::equal(devices_.begin(), devices_.end(), reinterpret_cast<const int32_t *>(header_ + 1)))
+            header_->devices != domain_devices_.size() || header_->domain_width != domain_width_ ||
+            !std::equal(domain_devices_.begin(), domain_devices_.end(), reinterpret_cast<const int32_t *>(header_ + 1)))
             throw std::invalid_argument("WSE group topology mismatch");
         if (fd >= 0) {
             flock(fd, LOCK_UN);
@@ -178,29 +216,107 @@ GroupService::~GroupService() {
 uint32_t GroupService::device_bit(uint32_t d) const {
     if (std::find(devices_.begin(), devices_.end(), int32_t(d)) == devices_.end())
         throw std::invalid_argument("WSE group member device is outside this Worker system");
-    if (d != device_) throw std::invalid_argument("WSE Group members must belong to the executing Device");
-    return 1;
+    const auto member = std::find(domain_devices_.begin(), domain_devices_.end(), int32_t(d));
+    if (member == domain_devices_.end()) throw std::invalid_argument("WSE Group members cross a GM domain");
+    return uint32_t(1) << std::distance(domain_devices_.begin(), member);
 }
-
+uint32_t GroupService::resource(uint32_t device, uint32_t id) const {
+    (void)device_bit(device);
+    return std::distance(
+               domain_devices_.begin(), std::find(domain_devices_.begin(), domain_devices_.end(), int32_t(device))
+           ) * WSE_GROUP_COUNT +
+           id;
+}
+GroupService::Slot &GroupService::slot(uint32_t index) const {
+    const size_t prefix =
+        (sizeof(Header) + domain_devices_.size() * sizeof(int32_t) + alignof(Slot) - 1) & ~(alignof(Slot) - 1);
+    return reinterpret_cast<Slot *>(static_cast<char *>(mapping_) + prefix)[index];
+}
 GroupService::Arrival *GroupService::arrivals(uint32_t id) const {
     const size_t prefix =
-        (sizeof(Header) + devices_.size() * sizeof(int32_t) + alignof(Arrival) - 1) & ~(alignof(Arrival) - 1);
-    return reinterpret_cast<Arrival *>(static_cast<char *>(mapping_) + prefix) + id * capacity_;
+        (sizeof(Header) + domain_devices_.size() * sizeof(int32_t) + alignof(Slot) - 1) & ~(alignof(Slot) - 1);
+    return reinterpret_cast<Arrival *>(
+               static_cast<char *>(mapping_) + prefix + domain_devices_.size() * WSE_GROUP_COUNT * sizeof(Slot)
+           ) +
+           size_t(id) * capacity_;
 }
-void GroupService::lock() {
+void GroupService::release(uint32_t index) noexcept {
+    auto &root = slot(index);
+    for (uint32_t i = 0; i < domain_devices_.size() * WSE_GROUP_COUNT; ++i) {
+        auto &lease = slot(i);
+        if (lease.active && lease.root == index && lease.root_generation == root.generation) lease.active = 0;
+    }
+}
+void GroupService::claim(const Key &key) noexcept {
+    header_->owner_key = key;
+    header_->owner_device = device_;
+    header_->owner_valid = 1;
+}
+void GroupService::collect_dead_members(uint32_t index) noexcept {
+    const auto current = getpid();
+    bool changed = false;
+    const auto count = domain_devices_.size() * WSE_GROUP_COUNT;
+    const auto first = index == UINT32_MAX ? 0 : index;
+    const auto end = index == UINT32_MAX ? count : std::min<size_t>(count, size_t(index) + 1);
+    for (uint32_t i = first; i < end; ++i) {
+        auto &root = slot(i);
+        if (!root.active || root.root != i) continue;
+        for (uint32_t d = 0; d < domain_devices_.size(); ++d) {
+            const uint32_t bit = uint32_t(1) << d;
+            if (!(root.joined & bit) || root.finished & bit) continue;
+            const auto pid = slot(d * WSE_GROUP_COUNT + i % WSE_GROUP_COUNT).participant_pid;
+            if (pid > 0 && pid != current && process_exited(pid)) {
+                fail(root, "WSE Group Device process exited before collective completion");
+                root.finished |= bit;
+                changed = true;
+            }
+        }
+        if (root.failed && root.finished == root.joined) {
+            release(i);
+            changed = true;
+        }
+    }
+    if (changed) wake();
+}
+void GroupService::recover_owner() noexcept {
+    if (!header_->owner_valid) return;
+    const auto dead = std::find(domain_devices_.begin(), domain_devices_.end(), int32_t(header_->owner_device));
+    const uint32_t bit =
+        dead == domain_devices_.end() ? 0u : uint32_t(1) << std::distance(domain_devices_.begin(), dead);
+    for (uint32_t i = 0; i < domain_devices_.size() * WSE_GROUP_COUNT; ++i) {
+        auto &root = slot(i);
+        if (root.active && root.root == i && root.key == header_->owner_key &&
+            (root.key.owner || uint32_t(domain_devices_[i / WSE_GROUP_COUNT]) == header_->owner_device)) {
+            fail(root, "WSE group process died while owning the control mutex");
+            root.finished |= root.joined & bit;
+            if (root.finished == root.joined) release(i);
+        }
+    }
+    for (uint32_t i = 0; i < domain_devices_.size() * WSE_GROUP_COUNT; ++i) {
+        auto &lease = slot(i);
+        if (lease.active && lease.key == header_->owner_key &&
+            (!slot(lease.root).active || slot(lease.root).generation != lease.root_generation))
+            lease.active = 0;
+    }
+    header_->owner_valid = 0;
+    wake();
+}
+void GroupService::lock(const Key &key) {
     const int rc = pthread_mutex_lock(&header_->mutex);
 #if defined(__linux__)
     if (rc == EOWNERDEAD) {
-        for (auto &slot : header_->slots)
-            if (slot.active) fail(slot, "WSE group process died while owning the control mutex");
+        recover_owner();
         pthread_mutex_consistent(&header_->mutex);
-        wake();
-        return;
-    }
+    } else
 #endif
-    if (rc) throw std::system_error(rc, std::generic_category(), "lock WSE groups");
+        if (rc)
+        throw std::system_error(rc, std::generic_category(), "lock WSE groups");
+    claim(key);
 }
-void GroupService::unlock() noexcept { pthread_mutex_unlock(&header_->mutex); }
+void GroupService::unlock() noexcept {
+    header_->owner_valid = 0;
+    pthread_mutex_unlock(&header_->mutex);
+}
 void GroupService::wake() noexcept { pthread_cond_broadcast(&header_->changed); }
 void GroupService::fail(Slot &slot, const char *reason) noexcept {
     if (slot.failed) return;
@@ -211,16 +327,18 @@ void GroupService::fail(Slot &slot, const char *reason) noexcept {
     slot.error[i] = 0;
 }
 void GroupService::missing(uint32_t id, uint64_t epoch, char *output, size_t bytes) const noexcept {
-    const auto &slot = header_->slots[id];
+    const auto &slot = this->slot(id);
     int used = std::snprintf(
-        output, bytes, "WSE group timeout: group=%u run=%llu task=%llu epoch=%llu missing=", id,
+        output, bytes, "WSE group timeout: group=%u run=%llu task=%llu epoch=%llu missing=", id % WSE_GROUP_COUNT,
         static_cast<unsigned long long>(slot.key.run), static_cast<unsigned long long>(slot.key.task),
         static_cast<unsigned long long>(epoch)
     );
     for (uint32_t i = 0; i < slot.count && used >= 0 && size_t(used) < bytes; ++i) {
         const auto &arrival = arrivals(id)[i];
-        const auto device = std::find(devices_.begin(), devices_.end(), int32_t(arrival.member.device_id));
-        const auto bit = device == devices_.end() ? 0u : 1u;
+        const auto member =
+            std::find(domain_devices_.begin(), domain_devices_.end(), int32_t(arrival.member.device_id));
+        const auto bit =
+            member == domain_devices_.end() ? 0u : uint32_t(1) << std::distance(domain_devices_.begin(), member);
         if ((!epoch && !(slot.ready & bit)) || (epoch && arrival.epoch < epoch))
             used += std::snprintf(
                 output + used, bytes - used, "(device=%u,core=%u,pe=%u)", arrival.member.device_id,
@@ -228,7 +346,8 @@ void GroupService::missing(uint32_t id, uint64_t epoch, char *output, size_t byt
             );
     }
 }
-void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end) {
+void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const Key &key) {
+    header_->owner_valid = 0;
 #if defined(__APPLE__)
     timespec current{};
     clock_gettime(CLOCK_MONOTONIC, &current);
@@ -246,14 +365,16 @@ void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end) {
 #if defined(__linux__)
     if (rc == EOWNERDEAD) {
         pthread_mutex_consistent(&header_->mutex);
-        for (auto &slot : header_->slots)
-            if (slot.active) fail(slot, "WSE group control owner died");
+        recover_owner();
+        claim(key);
         wake();
         return;
     }
 #endif
+    claim(key);
+    collect_dead_members(id);
     if (rc == ETIMEDOUT) {
-        auto &slot = header_->slots[id];
+        auto &slot = this->slot(id);
         bool ready = !epoch ? slot.ready == slot.expected : true;
         if (epoch)
             for (uint32_t m = 0; m < slot.count; ++m)
@@ -270,13 +391,14 @@ void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end) {
 
 class GroupService::Guard {
 public:
-    explicit Guard(GroupService &service) :
-        service_(service) {
+    explicit Guard(GroupService &service, const Key &key) :
+        service_(service),
+        key_(key) {
         lock();
     }
     ~Guard() { unlock(); }
     void lock() {
-        service_.lock();
+        service_.lock(key_);
         owned_ = true;
     }
     void unlock() noexcept {
@@ -290,15 +412,16 @@ public:
 
 private:
     GroupService &service_;
+    Key key_;
     bool owned_ = false;
 };
 
-// Parent admission spans the submitted Devices; Group ID leases remain Device-local.
+// Parent admission spans submitted Devices, including peers with no Group binding.
 struct GroupService::Invocation {
     struct State {
         uint64_t magic;
         Key key;
-        uint32_t count, topology_count, cores, failed, ready, done;
+        uint32_t count, topology_count, cores, failed, ready, done, contracts, domain_width;
         pthread_mutex_t mutex;
         pthread_cond_t changed;
         char error[512];
@@ -308,6 +431,11 @@ struct GroupService::Invocation {
         pid_t pid;
         uint32_t registered, ready, done;
     };
+    struct Contract {
+        uint32_t root_device, id, expected, ready;
+        uint64_t generation;
+    };
+    static_assert(std::is_trivially_copyable_v<Contract> && std::is_standard_layout_v<Contract>);
     static_assert(std::is_trivially_copyable_v<State> && std::is_standard_layout_v<State>);
     static_assert(std::is_trivially_copyable_v<Peer> && std::is_standard_layout_v<Peer>);
     State *state = nullptr;
@@ -317,7 +445,15 @@ struct GroupService::Invocation {
     uint32_t participant = 0;
     bool owned = false;
     Peer *peers() const { return reinterpret_cast<Peer *>(state + 1); }
-    int32_t *topology() const { return reinterpret_cast<int32_t *>(peers() + state->count); }
+    static size_t contract_offset(uint32_t count) {
+        return (sizeof(State) + size_t(count) * sizeof(Peer) + alignof(Contract) - 1) & ~(alignof(Contract) - 1);
+    }
+    Contract *contracts() const {
+        return reinterpret_cast<Contract *>(reinterpret_cast<char *>(state) + contract_offset(state->count));
+    }
+    int32_t *topology() const {
+        return reinterpret_cast<int32_t *>(contracts() + size_t(state->count) * WSE_GROUP_COUNT);
+    }
     void fail_locked(const char *reason) noexcept {
         if (state->failed) return;
         state->failed = 1;
@@ -362,22 +498,6 @@ struct GroupService::Invocation {
     void finish_locked() noexcept {
         if (owned) finish_peer_locked(participant);
     }
-    static bool process_exited(pid_t pid) noexcept {
-        if (pid == getpid()) return false;
-#if defined(__linux__) && defined(SYS_pidfd_open)
-        // An unreaped child still answers kill(pid, 0), but its pidfd is readable at exit.
-        const int fd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
-        if (fd >= 0) {
-            pollfd peer{fd, POLLIN, 0};
-            const bool exited = poll(&peer, 1, 0) > 0 && (peer.revents & (POLLIN | POLLHUP));
-            close(fd);
-            return exited;
-        }
-#endif
-        siginfo_t info{};
-        if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid) return true;
-        return kill(pid, 0) == -1 && errno == ESRCH;
-    }
     Invocation(GroupService &service, const Key &key, const NativeRunDescriptor &native) {
         const bool grouped = key.owner && native.provenance.group_size;
         const uint32_t count = grouped ? native.provenance.group_size : 1;
@@ -395,7 +515,7 @@ struct GroupService::Invocation {
             if (count == 1) name << "-device-" << service.device_;
             path = name.str();
         }
-        const size_t prefix = sizeof(State) + size_t(count) * sizeof(Peer);
+        const size_t prefix = contract_offset(count) + size_t(count) * WSE_GROUP_COUNT * sizeof(Contract);
         if (service.devices_.size() > UINT32_MAX || service.devices_.size() > (SIZE_MAX - prefix) / sizeof(int32_t))
             throw std::overflow_error("WSE admission topology size overflow");
         const size_t requested = prefix + service.devices_.size() * sizeof(int32_t);
@@ -424,6 +544,7 @@ struct GroupService::Invocation {
                 state->count = count;
                 state->topology_count = service.devices_.size();
                 state->cores = service.cores_;
+                state->domain_width = service.domain_width_;
                 pthread_mutexattr_t ma;
                 pthread_mutexattr_init(&ma);
                 pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
@@ -457,6 +578,7 @@ struct GroupService::Invocation {
                 Lock lock(*this);
                 if (!(state->key == key) || bytes != requested || state->count != count ||
                     state->topology_count != service.devices_.size() || state->cores != service.cores_ ||
+                    state->domain_width != service.domain_width_ ||
                     !std::equal(service.devices_.begin(), service.devices_.end(), topology())) {
                     fail_locked("conflicting WSE submission identity or topology");
                     throw std::invalid_argument(state->error);
@@ -503,6 +625,29 @@ struct GroupService::Invocation {
             fail_locked(reason);
         } catch (...) {}
     }
+    void register_group(uint32_t root_device, uint32_t id, uint64_t generation, uint32_t expected) {
+        Lock lock(*this);
+        if (state->failed) throw std::runtime_error(state->error);
+        if (expected > state->count) throw std::invalid_argument("WSE Group members require a joint submission");
+        for (uint32_t i = 0; i < state->contracts; ++i)
+            if (contracts()[i].root_device == root_device && contracts()[i].id == id &&
+                contracts()[i].generation == generation)
+                return;
+        if (size_t(state->contracts) == size_t(state->count) * WSE_GROUP_COUNT)
+            throw std::runtime_error("WSE Group admission capacity exceeded");
+        new (&contracts()[state->contracts++]) Contract{root_device, id, expected, 0, generation};
+    }
+    void prepared_group(uint32_t root_device, uint32_t id, uint64_t generation) {
+        Lock lock(*this);
+        for (uint32_t i = 0; i < state->contracts; ++i) {
+            auto &contract = contracts()[i];
+            if (contract.root_device == root_device && contract.id == id && contract.generation == generation) {
+                ++contract.ready;
+                return;
+            }
+        }
+        throw std::logic_error("unregistered WSE Group admission contract");
+    }
     void prepared() {
         Lock lock(*this);
         if (state->failed) throw std::runtime_error(state->error);
@@ -511,6 +656,10 @@ struct GroupService::Invocation {
             peer.ready = 1;
             ++state->ready;
         }
+        if (state->ready == state->count)
+            for (uint32_t i = 0; i < state->contracts; ++i)
+                if (contracts()[i].ready != contracts()[i].expected)
+                    fail_locked("WSE Group has missing Device bindings");
         finish_locked();
         pthread_cond_broadcast(&state->changed);
     }
@@ -633,17 +782,17 @@ std::unique_ptr<GroupRun> GroupService::prepare(
                 throw std::invalid_argument("invalid WSE group ID or member count");
             const auto *members = table<GroupMember>(d, def.members_offset, def.member_count);
             bool local = false;
-            std::vector<std::pair<uint32_t, uint32_t>> declared;
+            std::vector<GroupMember> declared;
             for (uint32_t m = 0; m < def.member_count; ++m) {
                 (void)device_bit(members[m].device_id);
                 if (members[m].core_id >= cores_ || members[m].pe_id >= PE_PER_CORE)
                     throw std::invalid_argument("invalid WSE group endpoint");
+                for (const auto &member : declared)
+                    if (std::memcmp(&member, &members[m], sizeof(GroupMember)) == 0)
+                        throw std::invalid_argument("duplicate WSE group member");
+                declared.push_back(members[m]);
                 if (members[m].device_id == device_) {
                     local = true;
-                    const auto endpoint = std::make_pair(members[m].core_id, members[m].pe_id);
-                    if (std::find(declared.begin(), declared.end(), endpoint) != declared.end())
-                        throw std::invalid_argument("duplicate WSE group member");
-                    declared.push_back(endpoint);
                     const auto &list = bound[def.id];
                     if (std::count(list.begin(), list.end(), std::make_pair(members[m].core_id, members[m].pe_id)) != 1)
                         throw std::invalid_argument(
@@ -662,47 +811,67 @@ std::unique_ptr<GroupRun> GroupService::prepare(
             run->trace_ = std::make_unique<BarrierTrace>(output, native, device_);
             run->trace_port_ = run->trace_->port();
         }
-        for (const auto &[id, members] : run->groups_)
+        for (const auto &[id, members] : run->groups_) {
+            const auto leader = std::min_element(members.begin(), members.end(), [](const auto &a, const auto &b) {
+                                    return a.device_id < b.device_id;
+                                })->device_id;
             run->generations_.emplace(id, 0);
+            run->slot_indices_.emplace(id, resource(leader, id));
+        }
         {
-            Guard guard(*this);
+            Guard guard(*this, run->key_);
+            collect_dead_members();
             for (const auto &[id, members] : run->groups_) {
-                auto &s = header_->slots[id];
-                if (s.active && (!run->key_.owner || !(s.key == run->key_)))
-                    throw std::runtime_error("WSE group ID is occupied by another collective invocation");
-                if (s.active && s.failed) throw std::runtime_error(s.error);
-                if (s.active && (s.count != members.size() ||
-                                 std::memcmp(&arrivals(id)[0].member, &members[0], sizeof(GroupMember)) != 0)) {
-                    fail(s, "conflicting WSE group definitions");
-                    throw std::invalid_argument(s.error);
+                const auto index = run->slot_indices_.at(id);
+                const auto &root = slot(index);
+                for (const auto &member : members) {
+                    const auto &lease = slot(resource(member.device_id, id));
+                    if (lease.active && (!run->key_.owner || !(lease.key == run->key_) || lease.root != index ||
+                                         lease.root_generation != root.generation))
+                        throw std::runtime_error("WSE group ID is occupied by another collective invocation");
                 }
-                if (s.active)
+                if (root.active && root.failed) throw std::runtime_error(root.error);
+                if (root.active) {
+                    if (root.count != members.size()) throw std::invalid_argument("conflicting WSE group definitions");
                     for (size_t m = 0; m < members.size(); ++m)
-                        if (std::memcmp(&arrivals(id)[m].member, &members[m], sizeof(GroupMember)) != 0) {
-                            fail(s, "conflicting ordered WSE group membership");
-                            throw std::invalid_argument(s.error);
-                        }
+                        if (std::memcmp(&arrivals(index)[m].member, &members[m], sizeof(GroupMember)) != 0)
+                            throw std::invalid_argument("conflicting ordered WSE group membership");
+                } else if (root.generation == UINT64_MAX) throw std::overflow_error("WSE group generation exhausted");
                 run->invocation_->check();
             }
             for (const auto &[id, members] : run->groups_) {
-                auto &s = header_->slots[id];
-                if (!s.active) {
-                    const uint64_t generation = s.generation + 1;
-                    if (!generation) throw std::overflow_error("WSE group generation exhausted");
-                    s = {};
-                    s.key = run->key_;
-                    s.active = 1;
-                    s.generation = generation;
-                    s.count = members.size();
+                const auto index = run->slot_indices_.at(id);
+                auto &root = slot(index);
+                if (!root.active) {
+                    const auto generation = root.generation + 1;
+                    root = {};
+                    root.key = run->key_;
+                    root.generation = root.root_generation = generation;
+                    root.root = index;
+                    root.count = members.size();
                     for (size_t m = 0; m < members.size(); ++m) {
-                        new (&arrivals(id)[m]) Arrival{members[m], false, 0};
-                        s.expected |= device_bit(members[m].device_id);
+                        new (&arrivals(index)[m]) Arrival{members[m], false, 0};
+                        root.expected |= device_bit(members[m].device_id);
+                        const auto resource_index = resource(members[m].device_id, id);
+                        if (resource_index != index) {
+                            auto &lease = slot(resource_index);
+                            lease.key = run->key_;
+                            lease.root = index;
+                            lease.root_generation = generation;
+                            lease.participant_pid = 0;
+                            lease.active = 1;
+                        }
                     }
+                    root.active = 1;
                 }
-                if (s.joined & device_bit(device_))
+                if (root.joined & device_bit(device_))
                     throw std::runtime_error("WSE group device has a conflicting live binding");
-                run->generations_.at(id) = s.generation;
-                s.joined |= device_bit(device_);
+                run->generations_.at(id) = root.generation;
+                slot(resource(device_, id)).participant_pid = getpid();
+                root.joined |= device_bit(device_);
+                run->invocation_->register_group(
+                    domain_devices_[index / WSE_GROUP_COUNT], id, root.generation, __builtin_popcount(root.expected)
+                );
             }
             wake();
             return run;
@@ -755,16 +924,19 @@ GroupPort GroupRun::port() {
     };
 }
 void GroupRun::prepared() {
+    if (prepared_) return;
     auto &s = service_;
     if (!generations_.empty()) {
-        GroupService::Guard guard(s);
+        GroupService::Guard guard(s, key_);
+        s.collect_dead_members();
         for (const auto &[id, generation] : generations_) {
-            auto &slot = s.header_->slots[id];
+            auto &slot = s.slot(slot_indices_.at(id));
             if (slot.active && slot.key == key_ && slot.generation == generation) {
                 if (slot.failed) {
                     invocation_->fail(slot.error);
                     throw std::runtime_error(slot.error);
                 }
+                invocation_->prepared_group(s.domain_devices_[slot_indices_.at(id) / WSE_GROUP_COUNT], id, generation);
                 slot.ready |= s.device_bit(s.device_);
             }
         }
@@ -774,12 +946,17 @@ void GroupRun::prepared() {
     prepared_ = true;
 }
 void GroupRun::await_ready(const int32_t *cancel_request) {
-    invocation_->await_ready(cancel_request);
+    try {
+        invocation_->await_ready(cancel_request);
+    } catch (const std::exception &error) {
+        abort(error.what());
+        throw;
+    }
     if (generations_.empty()) return;
     auto &s = service_;
-    GroupService::Guard guard(s);
+    GroupService::Guard guard(s, key_);
     for (const auto &[id, generation] : generations_) {
-        auto &slot = s.header_->slots[id];
+        auto &slot = s.slot(slot_indices_.at(id));
         if (slot.failed && slot.key == key_ && slot.generation == generation) invocation_->fail(slot.error);
         invocation_->check();
         if (slot.failed || !slot.active || !(slot.key == key_) || slot.generation != generation ||
@@ -813,7 +990,9 @@ void GroupRun::trace(
             BarrierKind::GROUP,
             error                             ? BarrierEventPhase::ABORT :
             std::strcmp(phase, "arrive") == 0 ? BarrierEventPhase::ARRIVE :
-                                                BarrierEventPhase::RELEASE
+                                                BarrierEventPhase::RELEASE,
+            uint32_t(service_.domain_devices_[slot_indices_.at(id) / WSE_GROUP_COUNT]),
+            uint32_t(__builtin_popcount(service_.slot(slot_indices_.at(id)).expected))
         };
         trace_port_.record(trace_port_.context, &record, error);
     } catch (...) {
@@ -823,13 +1002,14 @@ void GroupRun::trace(
 void GroupRun::sync(uint32_t id, uint32_t core, uint32_t pe) {
     const auto r = rank(id, core, pe);
     auto &s = service_;
-    GroupService::Guard guard(s);
-    auto &slot = s.header_->slots[id];
+    GroupService::Guard guard(s, key_);
+    s.collect_dead_members(slot_indices_.at(id));
+    auto &slot = s.slot(slot_indices_.at(id));
     if (slot.failed && slot.key == key_ && slot.generation == generations_.at(id)) invocation_->fail(slot.error);
     if (!slot.active || !(slot.key == key_) || slot.generation != generations_.at(id) || slot.failed ||
         invocation_->failed())
         throw std::runtime_error(slot.error[0] ? slot.error : "stale WSE group binding");
-    auto *arrivals = s.arrivals(id);
+    auto *arrivals = s.arrivals(slot_indices_.at(id));
     const auto end = deadline();
     barrier_round(
         r, slot.count,
@@ -847,7 +1027,7 @@ void GroupRun::sync(uint32_t id, uint32_t core, uint32_t pe) {
                     s.wake();
                     return;
                 }
-            s.wait(id, epoch, end);
+            s.wait(slot_indices_.at(id), epoch, end, key_);
         },
         [&] {
             s.wake();
@@ -864,15 +1044,15 @@ void GroupRun::sync(uint32_t id, uint32_t core, uint32_t pe) {
 }
 void GroupRun::depart(uint32_t group_mask, uint32_t core, uint32_t pe) {
     auto &s = service_;
-    GroupService::Guard guard(s);
+    GroupService::Guard guard(s, key_);
     for (const auto &[id, generation] : generations_) {
         if (!(group_mask & (1u << id))) continue;
-        const auto &slot = s.header_->slots[id];
+        const auto &slot = s.slot(slot_indices_.at(id));
         if (!slot.active || !(slot.key == key_) || slot.generation != generation) continue;
-        auto *arrivals = s.arrivals(id);
+        auto *arrivals = s.arrivals(slot_indices_.at(id));
         for (uint32_t i = 0; i < slot.count; ++i) {
             const auto &member = arrivals[i].member;
-            if (member.core_id == core && member.pe_id == pe) {
+            if (member.device_id == s.device_ && member.core_id == core && member.pe_id == pe) {
                 arrivals[i].departed = true;
                 break;
             }
@@ -887,9 +1067,10 @@ void GroupRun::abort(const char *reason) noexcept {
         {
             if (invocation_) invocation_->fail(reason);
             if (!s.header_) return;
-            GroupService::Guard guard(s);
+            GroupService::Guard guard(s, key_);
+            s.collect_dead_members();
             for (const auto &[id, generation] : generations_) {
-                auto &slot = s.header_->slots[id];
+                auto &slot = s.slot(slot_indices_.at(id));
                 if (generation && slot.active && slot.key == key_ && slot.generation == generation)
                     s.fail(slot, reason);
             }
@@ -905,15 +1086,18 @@ GroupRun::~GroupRun() {
     if (!prepared_) abort("WSE collective local preparation failed");
     try {
         auto &s = service_;
+        const bool admission_failed = invocation_->failed();
         invocation_->finish();
         if (generations_.empty()) return;
-        GroupService::Guard guard(s);
+        GroupService::Guard guard(s, key_);
+        s.collect_dead_members();
         for (const auto &[id, generation] : generations_) {
-            auto &slot = s.header_->slots[id];
+            auto &slot = s.slot(slot_indices_.at(id));
             if (generation && slot.active && slot.key == key_ && slot.generation == generation) {
+                if (admission_failed) s.fail(slot, "WSE submission admission failed");
                 if (slot.failed) invocation_->fail(slot.error);
                 slot.finished |= s.device_bit(s.device_);
-                if (slot.finished == (slot.failed ? slot.joined : slot.expected)) slot.active = 0;
+                if (slot.finished == (slot.failed ? slot.joined : slot.expected)) s.release(slot_indices_.at(id));
             }
         }
         s.wake();

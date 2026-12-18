@@ -59,13 +59,30 @@ int main() {
     alignas(uint32_t) std::byte sync_storage[128]{};
     const uint64_t sync_base = reinterpret_cast<uintptr_t>(sync_storage);
     wse::SramRegion sync_region{sync_base, sizeof(sync_storage), sizeof(sync_storage), sync_base};
+    // Stop at the next validation step without dereferencing the test region table.
+    const auto check_domain = [](size_t count, uint32_t width, bool fits) {
+        WseGraphDescriptor invalid{};
+        wse::SramRegion windows[36 * 9]{};
+        char error[256]{};
+        auto *run = wse_create_run_with_gm_windows(
+            &invalid, 36, windows, count, width, nullptr, 0, nullptr, 0, error, sizeof(error)
+        );
+        const std::string_view expected =
+            fits ? "WSE descriptor lacks per-PE calendar header" : "invalid WSE SRAM run descriptor";
+        return !run && error == expected;
+    };
+    if (!check_domain(252, 8, true) || !check_domain(288, 8, true) || !check_domain(324, 8, false) ||
+        !check_domain(288, 4, false) || !check_domain(36, 0, false) || !check_domain(37, 8, false) ||
+        !check_domain(size_t{UINT32_MAX} + 1, UINT32_MAX, false))
+        return 1;
     const auto admit = [&](const char *name) {
         std::vector<WseSyncWord> words;
         wse::HostCalendarSyncLayout layout{sync_region, words};
         auto binding = layout.binding();
         char error[256]{};
-        auto *run =
-            wse_create_run_with_gm_windows(&descriptor, 2, regions, 2, nullptr, 0, &binding, 0, error, sizeof(error));
+        auto *run = wse_create_run_with_gm_windows(
+            &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, error, sizeof(error)
+        );
         std::printf("%s %s\n", name, run ? "accepted" : "rejected");
         if (!run) std::fprintf(stderr, "%s\n", error);
         const auto idle_usage = run ? wse_runtime_used(run, 1) : 0;
@@ -127,7 +144,7 @@ int main() {
     auto binding = layout.binding();
     char sync_error[256]{};
     auto *pair = wse_create_run_with_gm_windows(
-        &descriptor, 2, regions, 2, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
+        &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
     );
     if (!pair || words.size() != 1) return 1;
     wse_destroy_run(pair);
@@ -137,7 +154,7 @@ int main() {
     words.clear();
     binding = layout.binding();
     auto *overflow = wse_create_run_with_gm_windows(
-        &descriptor, 2, regions, 2, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
+        &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
     );
     if (overflow || std::string_view(sync_error).find("sync SRAM capacity exhausted") == std::string_view::npos)
         return 1;

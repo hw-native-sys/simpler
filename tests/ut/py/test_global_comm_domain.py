@@ -45,6 +45,7 @@ from simpler.global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_IMPORT,
     CTRL_GLOBAL_DOMAIN_PREPARE,
     CTRL_GLOBAL_DOMAIN_RELEASE,
+    CTRL_GLOBAL_DOMAIN_UNMAP,
     GLOBAL_DOMAIN_BUFFER_REF_BYTES,
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
     GLOBAL_DOMAIN_MAX_ATTACHMENTS,
@@ -1773,7 +1774,18 @@ def test_local_and_remote_l3_build_and_copy_global_domain_without_mpirun():
 
 
 def test_global_domain_control_ids_do_not_overlap_worker_controls():
-    from simpler.worker import _CTRL_COMMITTED_DEVICE_MEMORY, _CTRL_GLOBAL_DOMAIN_NODE  # noqa: PLC0415
+    from simpler.worker import (  # noqa: PLC0415
+        _CTRL_BUFFER_EXPORT,
+        _CTRL_CCU_DOMAIN,
+        _CTRL_COMMITTED_DEVICE_MEMORY,
+        _CTRL_DELEGATED_REGION,
+        _CTRL_DEVICE_MEMORY_INFO,
+        _CTRL_DFX_FLUSH,
+        _CTRL_FIXED_MEMORY_WINDOW,
+        _CTRL_GLOBAL_DOMAIN_NODE,
+        _CTRL_HOST_DDR,
+        _CTRL_WSE_GM_RANGE,
+    )
 
     control_ids = (
         _CTRL_COMMITTED_DEVICE_MEMORY,
@@ -1783,6 +1795,15 @@ def test_global_domain_control_ids_do_not_overlap_worker_controls():
         CTRL_GLOBAL_DOMAIN_COPY_TO,
         CTRL_GLOBAL_DOMAIN_COPY_FROM,
         _CTRL_GLOBAL_DOMAIN_NODE,
+        _CTRL_DEVICE_MEMORY_INFO,
+        _CTRL_DELEGATED_REGION,
+        _CTRL_DFX_FLUSH,
+        _CTRL_CCU_DOMAIN,
+        _CTRL_HOST_DDR,
+        _CTRL_BUFFER_EXPORT,
+        _CTRL_FIXED_MEMORY_WINDOW,
+        CTRL_GLOBAL_DOMAIN_UNMAP,
+        _CTRL_WSE_GM_RANGE,
     )
 
     assert len(control_ids) == len(set(control_ids))

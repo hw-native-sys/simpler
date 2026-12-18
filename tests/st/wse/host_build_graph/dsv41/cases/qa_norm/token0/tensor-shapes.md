@@ -24,5 +24,4 @@ contains `0xA5`, so projection must use the gathered producer bytes.
 The exact checks cover QA and Gamma input readback, the ten producer code and
 scale shards, both Q projection inputs, and Q records, guards and observed
 state. The verifier must also reject the eleven single-byte corruptions used
-by the source check. The gather records verify that the execution used both
-same-Device SRAM and foreign GM routes.
+by the source check. The gather uses same-Device and same-domain peer SRAM sources.

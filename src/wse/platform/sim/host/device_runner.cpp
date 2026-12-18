@@ -10,6 +10,7 @@
  */
 #include "device_runner.h"
 #include "dma_trace.h"
+#include "hardware_defaults.h"
 #include "barrier_trace.h"
 #include <cstdlib>
 #include "calendar_sync_records.h"
@@ -127,8 +128,26 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_wind
                  : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_peer_window(uint64_t owner, uint32_t device, int32_t core, uint64_t base, uint64_t bytes) {
+    asm volatile("" : : "r"(owner), "r"(device), "r"(core), "r"(base), "r"(bytes) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
 wse_memory_gm_window(uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset) {
     asm volatile("" : : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_gm_grant(
+    uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset, uint64_t mapping_id,
+    uint64_t source_byte_origin, uint64_t source_capacity
+) {
+    asm volatile(""
+                 :
+                 : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset), "r"(mapping_id),
+                   "r"(source_byte_origin), "r"(source_capacity)
+                 : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_gm_unmap(uint64_t owner, uint64_t mapping_id) {
+    asm volatile("" : : "r"(owner), "r"(mapping_id) : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_close(uint64_t owner) {
     asm volatile("" : : "r"(owner) : "memory");
@@ -161,7 +180,8 @@ void DeviceRunner::bind_group_memory(int32_t id) {
     sram_.bind_group_memory(id);
     const auto group = sram_.device_group();
     group_service_ = std::make_unique<wse::GroupService>(
-        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id
+        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id,
+        wse::DEVICES_PER_GM_DOMAIN
     );
 }
 DeviceRunner::DeviceRunner() = default;
@@ -177,14 +197,13 @@ void DeviceRunner::initialize_fixed_memory() {
         const auto cores = sram_.core_count();
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, cores);
-        std::vector<wse::MemoryWindow> windows;
-        windows.reserve(cores);
+        const auto windows = sram_.allocations();
         dma_engines_.reserve(cores);
-        for (uint32_t core = 0; core < cores; ++core)
-            windows.push_back(sram_.window(core));
         const auto home_gm = sram_.window(wse::GLOBAL_MEMORY);
         for (uint32_t core = 0; core < cores; ++core)
-            dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows, home_gm));
+            dma_engines_.push_back(
+                std::make_unique<wse::DmaEngine>(core, windows, home_gm, wse::DEVICES_PER_GM_DOMAIN)
+            );
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -192,6 +211,14 @@ void DeviceRunner::initialize_fixed_memory() {
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
             if (core >= 0 && window.bytes) wse_memory_window(owner, core, window.base, window.bytes, window.bytes, 0);
         }
+        for (const auto &source : sram_.allocations())
+            if (source.device_id != uint32_t(device_id_))
+                wse_memory_peer_window(owner, source.device_id, source.owner % cores, source.base, source.bytes);
+        for (const auto &source : sram_.kernel_sync_windows())
+            if (source.device_id != uint32_t(device_id_))
+                wse_memory_peer_window(
+                    owner, source.device_id, SYNC_TRACE_WINDOW, source.window.base, source.window.bytes
+                );
         for (const auto &gm : sram_.global_memory_windows()) {
             if (gm.window.bytes)
                 wse_memory_gm_window(owner, gm.domain_id, gm.window.base, gm.window.bytes, gm.file_offset);
@@ -209,12 +236,40 @@ void DeviceRunner::initialize_fixed_memory() {
 void DeviceRunner::clear_fixed_memory() {
     dma_engines_.clear();
     if (!sram_.committed_bytes()) return;
+    for (const auto &window : sram_.global_memory_windows())
+        if (window.mapping_id) release_gm_range(window.mapping_id);
     for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
         const auto window = sram_.window(core);
         if (window.bytes) caller_device_buffers_.forget_if_unborrowed(reinterpret_cast<void *>(window.base));
     }
     wse_memory_close(sram_.window(0).base);
     sram_.clear();
+}
+
+wse::MemoryWindow
+DeviceRunner::import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes) {
+    const auto previous = sram_.global_memory_windows();
+    const auto result = sram_.import_gm(token, source_device, offset, bytes);
+    const bool existed = std::any_of(previous.begin(), previous.end(), [token](const auto &window) {
+        return window.mapping_id == token;
+    });
+    if (!existed)
+        for (const auto &window : sram_.global_memory_windows())
+            if (window.mapping_id == token)
+                wse_memory_gm_grant(
+                    sram_.window(0).base, window.domain_id, window.window.base, window.window.bytes, window.file_offset,
+                    token, window.source_byte_origin, sram_.window(wse::GLOBAL_MEMORY).bytes
+                );
+    return result;
+}
+
+void DeviceRunner::release_gm_range(uint64_t token) {
+    const auto previous = sram_.global_memory_windows();
+    sram_.unmap_gm(token);
+    if (std::any_of(previous.begin(), previous.end(), [token](const auto &window) {
+            return window.mapping_id == token;
+        }))
+        wse_memory_gm_unmap(sram_.window(0).base, token);
 }
 
 void *DeviceRunner::allocate_graph_storage(size_t bytes) { return host_graph_storage_.alloc(bytes); }
@@ -225,12 +280,12 @@ void *DeviceRunner::acquire_child_memory_host_view(void *ptr, size_t bytes) {
     return ptr;
 }
 int DeviceRunner::device_memset(void *ptr, int value, size_t bytes) {
-    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
+    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes, true);
     return WseHostRunner::device_memset(ptr, value, bytes);
 }
 void DeviceRunner::free_tensor(void *ptr) { host_graph_storage_.free(ptr); }
 int DeviceRunner::copy_to_device(void *ptr, const void *host, size_t bytes) {
-    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
+    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes, true);
     const int rc = WseHostRunner::copy_to_device(ptr, host, bytes);
     if (!rc && bytes) wse_memory_copy(true, ptr, bytes);
     return rc;
@@ -345,9 +400,9 @@ int DeviceRunner::prepare_execution(
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
-        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), allocations.data(),
-        allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error), ports.data(),
-        global_windows.data(), global_windows.size(), &group_port, &trace_port
+        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
+        allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
+        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -387,8 +442,8 @@ int DeviceRunner::prepare_execution(
             );
     }
     std::vector<uint64_t> used;
-    used.reserve(regions.size());
-    for (uint32_t core = 0; core < regions.size(); ++core)
+    used.reserve(sram_.core_count());
+    for (uint32_t core = 0; core < sram_.core_count(); ++core)
         used.push_back(runtime_used_(run->state, core));
     sram_.set_runtime_used(used);
     run->owner = prepared.get();
@@ -523,6 +578,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                    << ",\"runtime_base\":" << sram_.regions()[core].runtime_base << ",\"runtime_used\":" << info[6]
                    << ",\"control_address\":" << control_address_(active_run_->state, core) << "}";
         }
+        memory << "],\"sram_domain_windows\":[";
+        bool first_sram = true;
+        for (const auto &allocation : sram_.allocations()) {
+            memory << (first_sram ? "" : ",") << "{\"device_id\":" << allocation.device_id
+                   << ",\"core\":" << allocation.owner % sram_.core_count() << ",\"base\":" << allocation.base
+                   << ",\"bytes\":" << allocation.bytes << "}";
+            first_sram = false;
+        }
         const auto global = sram_.window(wse::GLOBAL_MEMORY);
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, sram_.core_count());
@@ -532,7 +595,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         for (const auto &gm : sram_.global_memory_windows()) {
             if (!gm.window.bytes) continue;
             memory << (first_gm ? "" : ",") << "{\"gm_domain_id\":" << gm.domain_id << ",\"base\":" << gm.window.base
-                   << ",\"bytes\":" << gm.window.bytes << ",\"backing_offset\":" << gm.file_offset << "}";
+                   << ",\"bytes\":" << gm.window.bytes << ",\"backing_offset\":" << gm.file_offset
+                   << ",\"mapping_id\":" << gm.mapping_id << ",\"source_byte_origin\":" << gm.source_byte_origin
+                   << ",\"read_only\":" << gm.read_only << "}";
             first_gm = false;
         }
         memory << "],\"sync_memory\":{\"base\":" << sync.base << ",\"bytes\":" << sync.capacity

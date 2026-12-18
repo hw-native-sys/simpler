@@ -1,18 +1,20 @@
-# In-kernel groups and deferred peer SRAM DMA
+# In-kernel groups and peer SRAM DMA
 
-Device-local Groups and Block groups are implemented for `wsesim` /
-`host_build_graph`. **Peer-Device SRAM DMA is deferred**: `wse/dma.h` still
-supports home GM and same-device remote-Core SRAM sources, not another Device’s Local SRAM.
+Same-GM-domain explicit Groups and local Block groups are implemented for `wsesim` /
+`host_build_graph`. The DMA engine accepts home GM and application SRAM from
+another Core on the same Device or a peer Device in its physical GM domain.
 Group synchronization does not move payload data or make peer SRAM addressable.
 
 ## Eight IDs per Device and membership
 
 `wse/group.h` defines `WSE_GROUP_COUNT` as **8 per physical Device**.
-D0, D1, D2 and D3 each own independent IDs **0 through 7**, including when
-they share GM storage. A Group cannot contain PEs from different Devices.
-Control storage and leases are scoped by Worker and physical Device ID;
-child worker indexes and GM domain membership do not select the Group namespace.
-Inter-Device data publication and completion must be coordinated separately.
+D0, D1, D2 and D3 each own independent IDs **0 through 7**. A same-domain
+cross-Device Group reserves its ID on every participating physical Device and
+points those leases at one shared barrier instance. Independent local Groups and
+Groups on disjoint Device sets may use the same ID concurrently. Group resources
+are scoped to the Worker session and actual configured GM domain; child indexes
+never select a physical domain. Cross-domain Group membership is rejected even
+when an application has mapped another domain's GM.
 
 Orchestration defines an ordered list of `(device_id, core_id, pe_id)` members.
 The position determines `Group::rank()`; `size()` counts participating PEs.
@@ -49,9 +51,16 @@ launch.group_ids = {0};
 rt_submit_wse_task(0, task, launch);
 ```
 
-Each Device declares the complete ordered membership of its local Group. The runtime captures definitions and launch bindings by value. It
+Each participating Device declares the same complete ordered membership of its Group. The runtime captures definitions and launch bindings by value. It
 rejects duplicates, unknown devices, missing PE bindings and conflicting lists.
 `rt_wse_device_id()` returns the executing device's physical ID.
+
+For a same-domain cross-Device Group, D0 and D3 both define
+`{{0, 2, 2}, {0, 2, 3}, {3, 2, 2}, {3, 2, 3}}` and place their own Core2.PE2/PE3.
+Submit them in one L3 `submit_next_level_group`. A D4 ordinary call may join the
+submission without joining this barrier. The executable example and admission
+negative cases are in `groups/test_domain_groups.py`; all payload checks use real
+native in-core tasks. Source dimensions and rank ordering remain caller choices.
 
 For four independent lanes, use four IDs and select all four PEs in the launch:
 
@@ -132,13 +141,15 @@ The final barrier protecting a producer buffer must follow all relevant reads.
 Every Device in a grouped submission, including ordinary SS calls with no Group
 bindings, registers before Host orchestration and must finish validation, PE-image
 admission and input staging before any submitted kernel launches. An invalid placement or local member list
-aborts that whole submission. Each Device retains its own Group namespace. Payload handoff between Devices uses the Host
-submission dependencies and shared GM.
+aborts that whole submission. Before releasing any peer, including ordinary SS
+calls, admission also verifies that every physical Device named by each Group has
+prepared the matching ordered binding. Same-domain SRAM payloads may be accessed
+directly; a Group does not bind those data operands or replace reuse dependencies.
 The backend carries services in GlobalContext and current task/Block/PE
 bindings in LocalContext. It verifies actual placements rather than assuming all
 configured Cores execute the same kernel.
 
-Admission records are separate from Device-local Group leases and track each
+Admission records are separate from per-Device Group leases and track each
 submitted Device without a fixed participant bitmask. Successful records are
 removed after every local prepare acknowledges completion, including mixed
 Group/ordinary submissions. Failed records remain until all expected prepares
@@ -161,12 +172,16 @@ reported on supported Linux hosts. Incomplete local prepare never publishes read
 member errors also remain in the original process error output. Group error paths
 retain raw synchronization records rather than manufacturing successful releases.
 
-## Observation and deferred DMA
+## Observation and DMA
 
 With `--enable-sync-trace`, each dispatch creates an exclusive
 `wse_barriers.*.jsonl` file. The PE recording lists its files in
 `metadata.barrier_files` so repeated descriptors can share a directory. Records retain Worker owner, run, dispatch, pipeline generation, task,
-Group binding/generation, barrier round, logical rank and physical Device/Core/PE.
+Group binding/generation, root Device, participating Device count, barrier round,
+logical rank and physical Device/Core/PE. Cross-Device records join by common parent
+invocation and barrier instance, while each member retains its own dispatch/kernel
+identity. The merged export validates member kernels before adding shared-round
+flows; `metadata.domain_barrier_evidence` reports their completeness.
 In an L2 capture that reuses one output directory, each dispatch retains its
 chip recording and the usual `chip_swimlane_records.json` points to the most
 recent one. The exporter joins the dispatches from that capture.
@@ -195,16 +210,14 @@ released members. Inspect `metadata.status` and `metadata.diagnostics` before
 treating a recording as complete; aborted/incomplete captures retain their raw records.
 All times use the functional simulator's Host monotonic clock, not hardware cycles.
 
-Partition operator work between Devices before defining local Groups. Use Host
-dependencies for inter-Device producer/consumer phases and buffer reuse. Within
-each Device retain the required `block.sync()` and `lane.sync()` boundaries.
-Supported GM-to-Local-SRAM DMA carries payloads; `Group` does not expose peer
-Local SRAM or perform inter-Device synchronization.
+Partition work before defining ordered Group membership. Concurrent peers can
+synchronize in a declared same-domain Group. Separate task phases use completion
+dependencies. In either case, bind the actual source Tensor and retain it through
+the last read. Use a direct PTO load when the consumer needs no local staging.
 
-A future peer SRAM API needs owner-scoped exports, bounded `(device, Core, export,
-offset, extent, generation)` references, peer SRAM backing mappings and a typed
-DMA source. It must retain the same event-slot lifecycle and source-reuse protocol.
-These changes are not implemented by the group feature. See the
+[Peer DMA](sram.md#asynchronous-dma-reads-into-local-sram) copies into the issuing
+Core's application SRAM. Wait for completion before consuming that copy and
+release its event slot separately. See the
 [implementation status](groups-and-peer-dma-implementation.md).
 
 ## Native LINX execution and local store ordering

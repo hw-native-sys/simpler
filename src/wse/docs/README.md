@@ -1,7 +1,8 @@
 # WSE simulation
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
-[in-kernel groups](groups-and-peer-dma.md). Peer-Device SRAM DMA remains deferred.
+[in-kernel groups](groups-and-peer-dma.md). For direct DMA from same-domain peer SRAM,
+see [DMA sources and completion](sram.md#asynchronous-dma-reads-into-local-sram).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
@@ -150,7 +151,7 @@ The WSE test runner and the Qwen decode example accept three independent switche
 | ------ | ------------ | ------ |
 | `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
 | `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
-| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and Device-local Group barrier rounds. | The same Perfetto trace |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and same-domain Group barrier rounds. | The same Perfetto trace |
 
 For example, run the cross-core exchange with all three enabled.
 

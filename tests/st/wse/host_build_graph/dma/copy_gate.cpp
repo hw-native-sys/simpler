@@ -1,0 +1,37 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#include <dlfcn.h>
+#include <poll.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+// Hold Core 6 before it dequeues the transfer. A compiler can inline memcpy.
+// Both Device processes inherit the gate, so leave its release byte readable.
+extern "C" int pthread_setname_np(pthread_t thread, const char *name) noexcept {
+    static auto set_name = reinterpret_cast<decltype(&pthread_setname_np)>(dlsym(RTLD_NEXT, "pthread_setname_np"));
+    const auto status = set_name(thread, name);
+    const auto *gate = std::getenv("SIMPLER_DMA_TEST_GATE_FD");
+    if (gate && pthread_equal(thread, pthread_self()) && std::strcmp(name, "wse-dma-6") == 0) {
+        pollfd fd{std::atoi(gate), POLLIN, 0};
+        if (poll(&fd, 1, 90000) != 1 || !(fd.revents & POLLIN)) _exit(91);
+    }
+    return status;
+}
+
+// Announce only after the native engine has accepted the request.
+extern "C" void wse_dma_submitted(bool complete) {
+    const auto *arrival = std::getenv("SIMPLER_DMA_TEST_ARRIVAL_FD");
+    const uint64_t pid = complete ? 0 : getpid();
+    if (!arrival || write(std::atoi(arrival), &pid, sizeof(pid)) != sizeof(pid)) _exit(92);
+}

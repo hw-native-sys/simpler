@@ -97,6 +97,9 @@ def _metadata(headers, kernels, rounds, issues):
         "startup_rounds": sum(r["key"][1] == "startup" for r in rounds),
         "member_waits": sum(len(r["arrivals"]) for r in rounds if r["key"][1] == "group"),
         "group_ids_per_device": 8,
+        "kernel_bindings": [
+            {"dispatch": key[0], "task_id": key[1], "block_idx": key[2], "endpoint": key[3]} for key in kernels
+        ],
     }
 
 
@@ -175,7 +178,7 @@ def append_barrier_events(trace, directory, capture, *, folders=None):
     if selection:
         rows = [r for r in rows if r["task_id"] in selection]
         observed = [o for o in observed if o[0][0] in selection]
-    kernels, rounds = associate(rows, issues, observed=observed, chip=chip)
+    kernels, rounds = associate(rows, issues, observed=observed, chip=chip, include_domain=False)
     rows = [row for row in rows if kernel_key(row) in kernels]
     origin = min([metadata["timeline_origin_ns"], *(r["monotonic_ns"] for r in rows)])
     delta = metadata["timeline_origin_ns"] - origin
@@ -213,6 +216,47 @@ def append_barrier_events(trace, directory, capture, *, folders=None):
             e["id"] += next_flow
     trace["traceEvents"].extend(events)
     metadata["barrier_evidence"] = _metadata(headers, kernels, rounds, issues)
+    return trace
+
+
+def append_domain_barriers(trace, directory):
+    """Join shared Group rounds after each Device's kernel evidence has been validated."""
+    rows, headers, issues = read_records(directory, capture_id=trace["metadata"]["memory_capture_id"])
+    bindings = {
+        (tuple(binding["dispatch"]), binding["task_id"], binding["block_idx"], tuple(binding["endpoint"]))
+        for evidence in trace["metadata"]["barrier_evidence"]
+        for binding in evidence["kernel_bindings"]
+    }
+    rows = [
+        r
+        for r in rows
+        if (r["kind"] == "group" and r["group_device_count"] > 1)
+        or (r["kind"] == "kernel" and kernel_key(r) in bindings)
+    ]
+    kernels, rounds = associate(rows, issues)
+    rounds = [r for r in rounds if r["key"][1] == "group"]
+    if not rounds:
+        return trace
+    lanes = {}
+    for event in trace["traceEvents"]:
+        if event.get("cat") == "wse.kernel" and event["ph"] == "X":
+            args = event["args"]
+            lane = tuple(args.get(k) for k in ("device_id", "core_id", "pe_id"))
+            if None not in lane:
+                lanes[lane] = event["pid"], event["tid"]
+    for row in rows:
+        if row["kind"] == "group" and endpoint(row) not in lanes:
+            issues.append(
+                {"status": "mismatched", "message": f"Group endpoint has no physical PE track: {endpoint(row)}"}
+            )
+    origin = trace["metadata"]["timeline_origin_ns"]
+    events = _events(rows, kernels, rounds, lanes, origin, include_kernels=False, bound_only=True)
+    offset = max((e["id"] for e in trace["traceEvents"] if isinstance(e.get("id"), int)), default=0)
+    for event in events:
+        if "id" in event:
+            event["id"] += offset
+    trace["traceEvents"].extend(events)
+    trace["metadata"]["domain_barrier_evidence"] = _metadata(headers, kernels, rounds, issues)
     return trace
 
 

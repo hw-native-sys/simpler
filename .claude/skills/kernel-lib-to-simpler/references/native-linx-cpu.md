@@ -50,11 +50,14 @@ liveness bounded across loops and helper calls.
 
 Ordinary Tensors still bind each Core's actual SRAM slice. A global view does
 not transfer data or imply a shared-GM allocation. The selected wsesim can issue
-direct PTO loads/stores to admitted SRAM of another Core on the same Device;
-the memory_access ST scene demonstrates both directions. Use WSE Group/BlockGroup
+direct PTO loads/stores to admitted SRAM of another Core on the same Device
+or another Device in the same physical memory domain;
+the memory_access ST scene demonstrates same-Device reads/writes, and shared_sram
+demonstrates peer-Device access. Use WSE Group/BlockGroup
 readiness and reuse boundaries. DMA is an option when local staging is needed,
-not a mandatory GM round trip for same-Device communication. Other Devices'
-SRAM is not mapped by this backend.
+not a mandatory GM round trip for same-domain communication. Cross-domain
+SRAM remains inaccessible. DMA may pull same-domain peer SRAM into the
+issuer's own application SRAM. Imported foreign GM is invalid for DMA.
 
 Inspect the actual launch adapter before retaining a Core4 instruction. At the
 recorded pin, `GMOV` is available in the CPU headers but exchanging with another

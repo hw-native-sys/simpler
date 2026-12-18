@@ -112,7 +112,7 @@ def test_group_rejects_invalid(tmp_path, mode, capfd, st_platform):
     captured = capfd.readouterr()
     expected = {
         2: "duplicate",
-        3: "executing Device",
+        3: "ordered WSE group membership",
         5: "ID in [0,8)",
         6: "injected group member failure",
         9: "concurrently resident",

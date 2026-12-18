@@ -24,8 +24,13 @@ Worker and each new L3 Worker initializes its own storage.
 
 During local L3 startup the parent creates a private directory and passes its
 path and the physical Device list to each child. After fork, the WSE runtime
-uses its compiled spec to map the participating GM domains at distinct offsets
-in the group's sparse backing file. The parent retains the directory through
+uses its compiled spec to reserve one agreed address space for the participating
+domains. A child maps only its home GM and same-domain application SRAM/Kernel Sync;
+foreign domains remain inaccessible reservation holes. GM domains occupy distinct
+offsets in the group's sparse backing file. An `address-space` agreement records
+the common base, extent and model/topology fingerprint. An occupied address or
+incompatible model fails attachment without replacing unrelated mappings.
+The parent retains the directory through
 Worker execution for lazily created collective control and failure records,
 then removes it after child teardown. Startup rollback also removes it after
 reaping the children. Their GM mappings remain valid
@@ -43,6 +48,9 @@ words from the start of the calendar region. Its tail holds one DMA completion
 word per submission slot, separately from application notification words. The platform initializes the memory when
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
+
+See [same-domain SRAM addressing](sram-domain.md) for active Device mappings and reserved slots,
+physical Device selectors, allocation, input binding and lifetime rules.
 
 ## Worker usage
 
@@ -85,26 +93,50 @@ consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") +
 Build the producer's Tensor argument from `producer_kv` and the consumer's
 from `consumer_kv`. Each handle belongs to its child process. Order the
 consumer submission after producer completion when it needs the updated KV.
-For `device_ids=[3, 4]`, the same Host queries select GM 0 and GM 1.
-Every child maps both domains during Worker startup. A deployment identifies a
-KV page by its physical GM domain, byte offset, shape and element type. A WSE
-Host orchestration resolves that location in the executing Device's address
-space and passes it to the kernel as an ordinary Tensor.
+For `device_ids=[3, 4]`, these queries select different home GM domains.
+Device 4 cannot read GM 0 without an explicit grant. Bind an existing source
+range through CommDomain before the root orchestration submits its first task:
 
-```cpp
-// On Device 4, read one 4 KiB page from Device 3's home GM.
-uint32_t shape[] = {1024};
-auto kv = rt_global_tensor(0, 4096, shape, 1, DataType::INT32);
-task.add_input(kv);
+```python
+# Host preparation: reserve and populate an exclusive page in child 0's home GM.
+source = (worker.device_memory(worker_id=0).get_base_addr(memory="global") + 4096).tensor(
+    shapes=(1024,), dtype=DataType.INT32,
+)
+
+def root(orch, _args, _config):
+    grant = orch.allocate_domain(
+        name="kv", members=[0, 1],
+        bindings={"kv": {"source": source, "reader_ranks": [1]}},
+    )
+    kv = grant.member(1).buffers["kv"].tensor(shapes=(1024,), dtype=DataType.INT32)
+    args = TaskArgs()
+    args.add_tensor(kv, TensorArgType.INPUT)
+    # Add the consumer's other operands before this single root's submission.
+    orch.submit_next_level(read_handle, args, worker=1)
 ```
 
-The PE can issue a normal `TLOAD` from this input and another from the same
-offset in its home GM. An inactive domain or a Tensor extending past its
-domain's capacity fails during orchestration. Mapping establishes
-addressability. For HBG dependency inference on overlapping ranges, resolve
-one Tensor for the allocation and derive its views from that Tensor so they
-share a buffer identity. The example waits for both producers to finish before
-submitting the consumer.
+The grant maps the actual existing pages read-only, without clearing, copying
+or charging GM capacity again. Source and extent must be page-aligned; callers
+reserve exclusive complete pages instead of rounding a small payload outward.
+Only selected reader ranks receive a Buffer. Local import addresses may differ,
+but dependency inference uses the original storage identity and byte origin.
+Mapping permits access; producer completion still orders when data can be read.
+Bind every candidate of an indirect address table and keep its domain alive
+through the last consumer. A raw scalar pointer does not declare a dependency.
+
+`retain_after_run=True` permits exact-configuration reuse. Release immediately
+rejects new views/submissions and revokes mappings only after accepted readers
+drain. Source GM remains valid. A grant does not enable remote SRAM, Kernel Sync,
+Group synchronization or cross-Device DMA. `rt_global_tensor` resolves only
+home GM even while a foreign grant is active. Native Block admission rejects
+writable operands backed by imported read-only pages before launching kernels.
+The ordinary Host-copy API accepts the granted member Buffer; this binding mode
+does not allocate symmetric communication contexts or workspaces.
+
+Capture records distinguish each grant's source domain, original byte origin,
+mapping identity, permission and map/unmap times. Access offsets name the source
+storage; `mapping_offset` is relative to the imported range. Retired mappings
+remain in report history, and multiple aliases never add physical GM capacity.
 
 Address arithmetic and copy offsets are in bytes. A derived address retains
 its original window identity and available length. Copies must fit in that
@@ -123,10 +155,19 @@ in `sync_memory`. Engines sleep while idle and are joined before the Worker
 releases its memory.
 
 A kernel includes `wse/dma.h`. The source can be its Device's home GM or
-another Core's application SRAM on the same Device. The destination is the
+another Core's application SRAM on this Device or another Device in its
+physical GM domain. Source Device/Core identity comes from the native SRAM
+table; remote windows do not create extra local engines. The destination is the
 issuing Core's application SRAM. On Device 4, for example, a PE can prefetch
 a KV page from GM 1. A DMA request using mapped GM 0 as its source is rejected
 at submission. That page remains accessible to a direct `TLOAD`.
+
+Bind the real source Tensor as an input and preserve producer-ready and
+last-consumer dependencies. The request does not make the producer ready;
+releasing its event frees only a descriptor slot. Same-domain peer SRAM is
+copied directly into the issuer's SRAM, without a GM payload publication.
+Kernel Sync SRAM, runtime reserve and foreign-domain SRAM are not sources.
+Notification addresses remain in the issuing Device's application sync SRAM.
 
 This example reads three 64-byte rows starting 256 bytes apart into three
 adjacent local rows.
@@ -295,12 +336,12 @@ python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.js
 python -m simpler_setup.tools.wse.memory_report "$view"
 ```
 
-For a local L3 Worker, the view root contains the shared GM report. Each
+For a local L3 Worker, the view root reports SRAM and shared GM traffic. Each
 `rankN/dN` directory contains one dispatch's execution records. Run the
 converter on each file to generate `merged_swimlane.json` beside it. The
 converter finds the view's decoded memory file two levels up and overlays the
 events for that Device and dispatch. Host transfers have process-wide scope.
-The root GM report requires the default all-access capture with measured operands.
+The detailed root report requires the default all-access capture with measured operands.
 
 ```bash
 for records in "$view"/rank*/d*/chip_swimlane_records.json; do
@@ -381,7 +422,11 @@ python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
 
 Open `wse_memory_report.html` for each domain's capacity, declared objects
 and measured reads and writes by Host, PE or DMA engine. DMA traffic retains its requesting PE.
-`wse_gm_layout.json` contains the same figures. Declare the KV once with its
+The SRAM table identifies the physical target Device and Core separately from
+the issuer. A Device 3 read of Device 0 SRAM therefore appears alongside Device 4
+GM reads without increasing GM traffic. Measured bytes count repeated accesses,
+while touched ranges show their union. `wse_gm_layout.json` records these tables
+under `sram_traffic` and `domains`. Declare the KV once with its
 `gm_domain_id`, offset and length. Capacity and occupied ranges are counted
 once per domain, while traffic includes each executed read or write.
 Repeat with `--devices 3 4` in a fresh directory. In that run Device 4,

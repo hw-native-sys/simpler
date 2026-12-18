@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYTES
+
 from ....common.deployment import LI_GROUPS
 from ....common.host_binding import same_span, tensor_endpoint
 from ....common.sparse_attn.fetch import FIELDS
@@ -119,9 +121,11 @@ def verify_resident(binding, inputs):
         memory = binding.worker.device_memory(worker_id=child)
         for name, peer in zip(("split_k", "split_s"), scan.peer_bindings, strict=True):
             source = l20.outputs["index_cache"][name]["endpoints"][token]
-            sram, published, size, device, core = struct.unpack_from("<QQQII", peer.payloads[child], 32 * token)
+            sram, published, size, device, core, direct, _reserved = struct.unpack_from(
+                "<QQQIIII", peer.payloads[child], ENDPOINT_BYTES * token
+            )
             assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
-            assert bool(published) == (source.child != child)
+            assert direct and not published
         for stripe, owner in enumerate(group):
             args = scan.task_args[child]
             first = 5 * (15 * (token % 2) + stripe)

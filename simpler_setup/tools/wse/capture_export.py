@@ -53,6 +53,8 @@ def _native_trace(capture):
             if source["memory"] == "local"
             else {"src_gm_domain_id": source["gm_domain_id"]}
         )
+        if "source_device_id" in source:
+            target["src_device_id"] = source["source_device_id"]
         events.append(
             {
                 "ph": "i",

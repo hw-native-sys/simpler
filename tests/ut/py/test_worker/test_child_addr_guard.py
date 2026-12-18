@@ -908,6 +908,7 @@ class TestDomainReleaseOrdering:
             _domain_ranks={0: 0, 1: 1},
             _allocation_pending=False,
             _host_mappings=[],
+            _backend_release=None,
         )
         return w, handle, bufs
 
