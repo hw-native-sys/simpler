@@ -899,28 +899,28 @@ the GM heap, the shared-memory rings and the runtime arena. The arena holds
 the orchestrator, scheduler, pools and completion mailbox. The run retains
 the addresses it uses through the last execution or model reference.
 
-Two facts have different owners and lifetimes.
+Worker initialization creates the first instance. A retained recording can
+require an independent set of addresses while another instance is still in
+use. Before exposing any new set, the platform sends its three addresses and
+layout as RTS arguments to `simpler_aicpu_init_instance` on the worker's
+control stream. The AICPU constructs the runtime, connects its internal
+pointers and initializes the shared memory. The platform waits for construction
+to finish. Failed construction cannot publish an instance. Unconfirmed
+completion makes the context unusable.
 
-- **The platform has installed the bootstrap.** For new storage the host
-  writes `RuntimeArenaBootstrap` immediately before `RuntimeContext`.
-  It supplies the layout, the GM heap address and a clear readiness flag.
-  The run descriptor supplies the shared-memory address, arena base and
-  runtime offset. Reusing the same backing requires no host write. Replacing
-  storage requires a fresh bootstrap, even at the same numerical address.
-  Cancelling before launch leaves the recipe valid for the next device user.
-- **The AICPU has a reusable instance.** After the predecessor's
-  whole-operator boundary, the orchestrator reads and clears readiness before
-  mutating the instance. A clear flag on entry triggers construction in place
-  from the recipe, including all internal pointers. This covers first use and
-  recovery after interruption. A set flag lets the device reuse the wiring.
-  Every invocation resets the shared-memory headers and per-run state,
-  discards abandoned mailbox entries and binds the current execution.
-  Successful retirement and unbinding publish readiness for the next user.
+An ordered successor can prepare while the predecessor still executes.
+Its device entry waits for the predecessor's whole-operator boundary.
+Only then can reset discard any remaining queue entries and mailbox messages,
+reset the ring and dependency state and bind the current operation. This also
+covers speculative dispatch entries left over after normal task completion.
+The reset preserves the instance addresses and the user heap. Both initial
+execution and graph replay use this same entry.
 
-The physical execution fence excludes prior device users. It cannot establish
-successful teardown. An interrupted invocation can therefore require a rebuild
-even after the fence completes. Device health and outstanding storage references
-still govern whether another execution is allowed.
+The boundary establishes that previous users have exited. Error reporting
+and device health remain independent. A recoverable failure can leave work
+queued, so reset releases pending cells without dereferencing their task
+pointers. Fatal faults and uncertain retirement remain subject to the context
+recovery and quarantine rules. A reset never authorizes reuse on its own.
 
 ## Borrowed TMR eager invocation ownership
 

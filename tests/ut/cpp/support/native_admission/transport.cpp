@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -32,6 +33,7 @@ Control &control() {
 namespace {
 std::unordered_map<void *, size_t> allocations;
 std::unordered_set<void *> streams;
+thread_local std::optional<void *> instance_stream;
 }  // namespace
 namespace native_admission_transport {
 void release_provider_state() {
@@ -41,6 +43,7 @@ void release_provider_state() {
     for (void *stream : streams)
         std::free(stream);
     streams.clear();
+    instance_stream.reset();
     control().registered_binaries.clear();
     control().bytes = 0;
 }
@@ -164,7 +167,13 @@ int rtStreamDestroy(rtStream_t p) {
 int rtStreamQuery(rtStream_t) { return 0; }
 int rtStreamSynchronize(rtStream_t stream) {
     auto &control = native_admission_transport::control();
-    control.observed_streams.push_back(stream);
+    // Observe the one-shot control command separately from run completion.
+    if (instance_stream && *instance_stream == stream) {
+        instance_stream.reset();
+        control.instance_sync_streams.push_back(stream);
+    } else {
+        control.observed_streams.push_back(stream);
+    }
     if (control.stream_sync_hook) control.stream_sync_hook();
     return control.stream_sync_rc;
 }
@@ -319,6 +328,13 @@ int LoadAicpuOp::Init(const std::vector<std::string> &) {
 }
 int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
     auto &c = native_admission_transport::control();
+    if (name == KernelNames::InitInstanceName) {
+        if (args == nullptr || bytes == 0) return -1;
+        if (c.instance_init_rc != 0) return c.instance_init_rc;
+        instance_stream = stream;
+        c.instance_init_streams.push_back(stream);
+        return 0;
+    }
     if (name == KernelNames::RunName) {
         if (args == nullptr) return -1;
         auto &copy = c.aicpu_argument_copies.emplace_back(bytes);

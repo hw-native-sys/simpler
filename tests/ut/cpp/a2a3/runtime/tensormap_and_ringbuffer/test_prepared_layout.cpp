@@ -236,15 +236,15 @@ TEST_F(PreparedRuntime, ResidentInstanceRestartsAllocatorAtSameAddresses) {
 }
 }  // namespace
 
-TEST_F(PreparedRuntime, ColdStartNeedsOnlyBootstrapInUninitializedStorage) {
+TEST_F(PreparedRuntime, CreateInstanceInitializesUnwrittenStorageBeforeFirstReset) {
     std::memset(arena.base(), 0xa5, arena.total_size());
-    layout.prepared = {};
-    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
-    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(heap.data())};
-    ASSERT_FALSE(bootstrap->begin());
-    rt = runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
-    ASSERT_NE(rt, nullptr);
-    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    RuntimeInstanceArgs args{
+        reinterpret_cast<uint64_t>(arena.base()), reinterpret_cast<uint64_t>(sm),
+        reinterpret_cast<uint64_t>(heap.data()), layout
+    };
+    args.layout.prepared = {};
+    ASSERT_EQ(runtime_create_instance(args), 0);
+    rt = static_cast<RuntimeContext *>(arena.region_ptr(layout.offsets.off_runtime));
     EXPECT_EQ(rt->scheduler.ready_queues[0].slots[1].sequence.load(), 1);
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0u);
     EXPECT_EQ(
@@ -252,42 +252,30 @@ TEST_F(PreparedRuntime, ColdStartNeedsOnlyBootstrapInUninitializedStorage) {
     );
     EXPECT_EQ(rt->gm_heap, heap.data());
     EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
-    bootstrap->complete(true);
-    EXPECT_TRUE(bootstrap->begin());
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    check_header();
 }
 
-TEST_F(PreparedRuntime, InterruptedArenaRebuildUsesIndependentRecipeAndPreservesUserHeap) {
-    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
-    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(heap.data()), 1};
+TEST_F(PreparedRuntime, AbortedExecutionReleasesMixDemandAndPreservesInstance) {
     std::fill(heap.begin(), heap.end(), char{0x5a});
-    ASSERT_TRUE(bootstrap->begin());
-    // Model an interrupted execution: none of its mutable context is trusted.
-    rt->prebuilt_layout = {};
-    rt->gm_heap = nullptr;
-    rt->orchestrator.fanin_seen_current_epoch = 123;
-    rt->scheduler.ring_sched_states[0].last_task_alive = 13;
-    bootstrap->complete(false);
-    ASSERT_FALSE(bootstrap->begin());
-    rt = runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
-    ASSERT_NE(rt, nullptr);
-    EXPECT_EQ(rt->prebuilt_layout.offsets.off_runtime, layout.offsets.off_runtime);
-    EXPECT_EQ(rt->gm_heap, heap.data());
-    EXPECT_EQ(rt->scheduler.ring_sched_states[0].last_task_alive, 0);
-    EXPECT_EQ(rt->orchestrator.fanin_seen_current_epoch, 1u);
-    EXPECT_EQ(bootstrap->ready, 0u);
-    ASSERT_EQ(rt->sm_handle, arena.region_ptr(layout.offsets.off_sm_handle));
-    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
-    EXPECT_EQ(rt->scheduler.ready_queues[0].slots, arena.region_ptr(layout.offsets.sched.off_ready_queue_slots[0]));
     ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    auto &queue = rt->scheduler.ready_queues[static_cast<int>(ResourceShape::MIX)];
+    auto *const slots = queue.slots;
+    ChipTaskSlotState slot{};
+    slot.active_mask = LaneMask::all();
+    ASSERT_TRUE(queue.push_mix(&slot));
+    ASSERT_TRUE(queue.mix_demand().is_full());
+    rt->scheduler.ring_sched_states[0].last_task_alive = 13;
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    EXPECT_TRUE(queue.mix_demand().is_empty());
+    EXPECT_EQ(queue.slots, slots);
+    EXPECT_EQ(queue.size(), 0u);
+    EXPECT_EQ(rt->scheduler.ring_sched_states[0].last_task_alive, 0);
+    EXPECT_EQ(rt->gm_heap, heap.data());
+    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
     EXPECT_TRUE(std::all_of(heap.begin(), heap.end(), [](char value) {
         return value == char{0x5a};
     }));
-    bootstrap->complete(true);
-    EXPECT_TRUE(bootstrap->begin());
-    EXPECT_EQ(bootstrap->ready, 0u);
-    ASSERT_EQ(rt->sm_handle, arena.region_ptr(layout.offsets.off_sm_handle));
-    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
-    EXPECT_EQ(rt->scheduler.ready_queues[0].slots, arena.region_ptr(layout.offsets.sched.off_ready_queue_slots[0]));
 }
 
 TEST_F(PreparedRuntime, ResetOrInitPreparedRestoresHeaderOnReuseAndFallback) {

@@ -443,13 +443,13 @@ struct ChipTensorMap {
     reserve_layout_default(DeviceArena &arena, const int32_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 
     // Initialize map storage before binding its arena pointers.
-    bool init_data_from_layout(const ChipTensorMapLayout &layout, DeviceArena &arena);
+    bool init_data_from_layout(const ChipTensorMapLayout &layout, DeviceArenaView arena);
     void reset_for_reuse(const ChipTensorMapLayout &layout);
 
     /**
      * Bind map storage to the target arena during instance construction.
      */
-    void wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArena &arena);
+    void wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArenaView arena);
 
     /**
      * Tear down state. Does not free memory — the arena owns the backing

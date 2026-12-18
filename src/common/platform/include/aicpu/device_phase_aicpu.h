@@ -179,7 +179,7 @@ inline void aicpu_task_timing_finish(int slot, int thread_idx) {
  * path (including an early `return`) records the end:
  *
  *     {
- *         AicpuPhaseScope _g(AicpuPhase::ArenaWire);
+ *         AicpuPhaseScope _g(AicpuPhase::SmReset);
  *         ...                              // end stamped at the closing }
  *     }
  *

@@ -766,7 +766,11 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     if (observation_probe) observation_core_stream = stream;
     return step("core", stream);
 }
-int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &) {
+int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
+    if (name == host::KernelNames::InitInstanceName) {
+        assert(args && bytes > 0);
+        return 0;
+    }
     if (capture && capture_kernel_packet) {
         assert(bytes >= sizeof(KernelArgs));
         const auto &header = *static_cast<const KernelArgs *>(args);
@@ -2654,10 +2658,9 @@ static int check_capture_submission(bool borrowed, int fault) {
     const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     assert(prepare(&runner, storage, 1, &args, &config, &descriptor) == 0);
     std::vector<void *> expected_uploads;
-    const bool tmr_bootstrap = std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0;
     const bool snapshot =
         std::strcmp(get_platform(), "a5") == 0 && std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
-    if (borrowed && (tmr_bootstrap || snapshot))
+    if (borrowed && snapshot)
         expected_uploads.push_back(runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu));
     assert(private_upload_streams == expected_uploads);
     assert(capture_mode_exchanges == prior_exchanges);

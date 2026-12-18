@@ -232,6 +232,7 @@ public:
     int finalize_impl() override { return finalize_common(); }
     AutoAdmissionState::SlotPlan plan(uint32_t slot) const { return auto_admission_.plan(slot); }
     RunResourceCost admission_proven_cost(uint32_t slot) const { return auto_admission_.proven_cost(slot); }
+    size_t spare_count() const { return spare_submission_storage_.size(); }
     size_t charged() const { return workspace_.reserved_bytes(); }
     bool set_workspace_limit(uint64_t limit) { return workspace_.set_limit(limit); }
     size_t bank_region_size(uint32_t bank, size_t region) const {

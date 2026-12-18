@@ -289,7 +289,7 @@ public:
     uint32_t get_entry_tensor_count() const;
     uint32_t get_entry_scalar_count() const;
 
-    // AICPU finds the bootstrap immediately before the context at runtime_off.
+    // The launch addresses the initialized context at arena_base + runtime_off.
     void set_prebuilt_arena(void *arena_base, size_t runtime_off);
     void *get_prebuilt_arena_base() const;
     size_t get_prebuilt_runtime_offset() const;

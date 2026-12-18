@@ -223,11 +223,8 @@ struct HostApiOps {
     void *(*acquire_pooled_gm_heap)(void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank);
     void *(*acquire_pooled_gm_sm)(void *runner_ctx, uint32_t arena_bank);
     void *(*acquire_pooled_runtime_arena)(void *runner_ctx, uint32_t arena_bank);
-    // Copy the construction recipe once per runtime backing. The device owns
-    // the mutable state, including the recovery flag, after this returns.
-    int (*initialize_runtime_arena)(
-        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
-    );
+    // Construct the runtime in new device storage before it can be bound to an execution.
+    int (*initialize_runtime_arena)(void *runner_ctx, uint32_t arena_bank, const void *args, size_t size);
     // Single-shot upload of the entire ChipCallable buffer. `callable` is a
     // `const ChipCallable *` (declared void* to avoid pulling task_interface
     // headers into this header). DeviceRunner walks child_offsets_ to compute
@@ -522,8 +519,8 @@ public:
     }
     void *acquire_pooled_gm_sm() const { return ops_->acquire_pooled_gm_sm(runner_ctx_, banks_.sm); }
     void *acquire_pooled_runtime_arena() const { return ops_->acquire_pooled_runtime_arena(runner_ctx_, banks_.image); }
-    int initialize_runtime_arena(void *target, const void *bootstrap, size_t size) const {
-        return ops_->initialize_runtime_arena(runner_ctx_, pipeline_slot_, banks_.image, target, bootstrap, size);
+    int initialize_runtime_arena(const void *args, size_t size) const {
+        return ops_->initialize_runtime_arena(runner_ctx_, banks_.image, args, size);
     }
     uint64_t upload_chip_callable_buffer(const void *callable) const {
         return ops_->upload_chip_callable_buffer(runner_ctx_, callable);

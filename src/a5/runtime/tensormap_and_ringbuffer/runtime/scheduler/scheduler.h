@@ -171,7 +171,19 @@ struct alignas(64) ChipReadyQueue {
         return (e >= d) ? (e - d) : 0;
     }
 
-    void reset_for_reuse() {}
+    // The prior execution has no remaining producers or consumers. An abort
+    // can leave ready tasks and a completed task can still have a speculative
+    // entry. Return those cells without following pointers into reused slots.
+    void reset_for_reuse() {
+        const uint64_t end = enqueue_pos.load(std::memory_order_relaxed);
+        const uint64_t begin = dequeue_pos.load(std::memory_order_relaxed);
+        if (begin == end) return;
+        for (uint64_t i = begin; i != end; ++i) {
+            slots[i & mask].sequence.store(static_cast<int64_t>(i + capacity), std::memory_order_relaxed);
+        }
+        dequeue_pos.store(end, std::memory_order_relaxed);
+        lane_demand_.reset();
+    }
 
     // An untagged push carries the reserved sentinel: only the queues that pop
     // with a tag ever read this field, and all of them push with one, so an
@@ -510,10 +522,10 @@ size_t ready_queue_reserve_layout(DeviceArena &arena, uint64_t capacity);
 // does NOT store the pointer in `queue->slots`. Call
 // `ready_queue_wire_arena_pointers` afterwards to set the field itself.
 bool ready_queue_init_data_from_layout(
-    ChipReadyQueue *queue, DeviceArena &arena, size_t slots_off, uint64_t capacity, bool track_mix_resources = false
+    ChipReadyQueue *queue, DeviceArenaView arena, size_t slots_off, uint64_t capacity, bool track_mix_resources = false
 );
 // Stores queue->slots = arena.region_ptr(slots_off). Idempotent.
-void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArena &arena, size_t slots_off);
+void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArenaView arena, size_t slots_off);
 void ready_queue_destroy(ChipReadyQueue *queue);
 
 /**
@@ -574,11 +586,8 @@ struct SchedulerState {
         std::atomic<int32_t> dep_pool_snapshot_top;
 #endif
 
-        // Initialize arena-internal data + arena-external pointers; does NOT
-        // store dep_pool.base (that lives in the runtime arena and is wired
-        // by SchedulerState::wire_arena_pointers). The `ring` field stores
-        // the device address of the SM ring header — computed via offset
-        // arithmetic, no SM dereference.
+        // Bind the SM ring header by offset. SchedulerState::init_data_from_layout
+        // initializes the dependency pool separately with dep_pool.init().
         bool init_data_from_layout(void *sm_dev_base, int32_t ring_id);
         void reset_for_reuse();
         void destroy();
@@ -1419,11 +1428,11 @@ struct SchedulerState {
     static SchedulerLayout reserve_layout(DeviceArena &arena, const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]);
 
     // Record the SM header addresses before the first SM reset.
-    bool init_data_from_layout(const SchedulerLayout &layout, DeviceArena &arena, void *sm_dev_base);
+    bool init_data_from_layout(const SchedulerLayout &layout, DeviceArenaView arena, void *sm_dev_base);
     void reset_for_reuse();
 
     // Bind each queue to its slot array in this arena.
-    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena);
+    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArenaView arena);
 
     // Forget per-region pointers; arena owns the backing memory.
     void destroy();

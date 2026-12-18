@@ -163,17 +163,17 @@ struct OrchestratorState {
 
     // Bind SM addresses and ring capacities for the lifetime of this instance.
     bool init_data_from_layout(
-        const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
+        const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
         uint64_t task_window_size
     );
     bool init_data_from_layout(
-        const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap,
+        const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap,
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
     );
     void reset_for_reuse(const OrchestratorLayout &layout);
 
     // Bind the scheduler and the arena-owned maps and pools.
-    void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArena &arena, SchedulerState *scheduler);
+    void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArenaView arena, SchedulerState *scheduler);
 
     // Forget pointers; arena owns the backing buffers.
     void destroy();

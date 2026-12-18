@@ -6204,7 +6204,11 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     env.ring_task_window[0] = 0;
     EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_EQ(runner.runtime_env().ring_task_window[0], 8u);
-    EXPECT_EQ(runner.bank_region_size(0, 0), 0u);
+    if (primary_entry_points() == nullptr) {
+        EXPECT_EQ(runner.bank_region_size(0, 0), test_heap_capacity() * RUNTIME_ENV_RING_COUNT);
+    } else {
+        EXPECT_EQ(runner.bank_region_size(0, 0), 0u);
+    }
     Attempt attempt(runner, 0, 94000);
     ASSERT_EQ(attempt.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
@@ -6595,12 +6599,22 @@ TEST_F(NativeAdmissionTest, FiveLiveCallerRunsKeepDistinctRtsSnapshotsUntilFinal
     cleanup.dismiss();
 }
 
+static size_t mandatory_kernel_bytes() {
+    ColdKernelRunner sizing;
+    EXPECT_EQ(initialize_cold_kernel_runner(sizing, 2), 0);
+    const size_t bytes = control().bytes - sizing.spare_count() * sizeof(RuntimeSharedState);
+    EXPECT_EQ(sizing.finalize(), 0);
+    EXPECT_EQ(control().bytes, 0u);
+    return bytes;
+}
+
 TEST_F(NativeAdmissionTest, PrivateWorkerInitializationFailureLeavesThePreparedPeerUsable) {
     ColdKernelRunner runner;
     // Limit initialization to the mandatory generations to exercise expansion.
     const auto limit = control().ceiling;
-    control().ceiling = 2 * sizeof(RuntimeSharedState);
+    control().ceiling = mandatory_kernel_bytes();
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
+    ASSERT_EQ(runner.spare_count(), 0u);
     control().ceiling = limit;
     ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
     Attempt old(runner, 1, 10130), peer(runner, 0, 10131), replacement(runner, 1, 10132);
@@ -6654,17 +6668,8 @@ TEST_F(NativeAdmissionTest, SpareWorkerBatchRetainsPendingStorageOnPartialFailur
     EXPECT_EQ(control().bytes, 0u);
 }
 
-TEST_F(NativeAdmissionTest, KernelInitConsumesOnlyMandatorySharedStateBytes) {
-    size_t mandatory_bytes = 0;
-    {
-        ColdKernelRunner sizing;
-        ASSERT_EQ(initialize_cold_kernel_runner(sizing, 2), 0);
-        for (uint32_t slot = 0; slot < 2; ++slot)
-            mandatory_bytes +=
-                sizing.result_storage(slot).args.shared_state != nullptr ? sizeof(RuntimeSharedState) : 0;
-        ASSERT_EQ(sizing.finalize(), 0);
-    }
-    ASSERT_EQ(control().bytes, 0u);
+TEST_F(NativeAdmissionTest, KernelInitPrioritizesMandatoryResourcesBeforeSpares) {
+    const size_t mandatory_bytes = mandatory_kernel_bytes();
     ASSERT_GT(mandatory_bytes, 0u);
     control().ceiling = mandatory_bytes;
     control().allocation_failure_rc = 207001;
@@ -7278,8 +7283,7 @@ TEST_F(NativeAdmissionTest, KernelContextControlsPrecedeActivePrepareOnTheActual
     // Variable runtime uploads are separate from the fixed Ctrl image.
     EXPECT_EQ(uploads_to(reinterpret_cast<void *>(runner.ctrl_table())), 1u);
     EXPECT_GE(control().uploads.size(), copies);
-    if (runner.result_storage().args.device_snapshot ||
-        std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer") {
+    if (runner.result_storage().args.device_snapshot) {
         ASSERT_EQ(control().observed_streams.size(), syncs + 1);
         EXPECT_EQ(control().observed_streams.back(), runner.hidden_control_stream());
         ASSERT_EQ(control().private_upload_streams.size(), 1u);
@@ -7846,7 +7850,7 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
 }
 
 namespace {
-// Include copies at nonzero offsets. Only the bootstrap may enter the arena.
+// Count copies anywhere in the allocation, including a partial initialization upload.
 size_t arena_upload_count(Runner &runner) {
     const auto base = reinterpret_cast<uintptr_t>(runner.acquire_pooled_runtime_arena(0));
     const size_t bytes = runner.bank_region_size(0, 2);
@@ -7923,14 +7927,14 @@ TEST_F(NativeAdmissionTest, ProgramPreparationInitializesArenaWithoutManualOptIn
     ASSERT_EQ(first.prepare(), 0);
     const void *arena = runner.acquire_pooled_runtime_arena(0);
     ASSERT_NE(arena, nullptr);
-    ASSERT_EQ(arena_upload_count(runner), 1u);
+    ASSERT_EQ(arena_upload_count(runner), 0u);
     ASSERT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
 
     Attempt second(runner, 0, 2);
     ASSERT_EQ(second.prepare(), 0);
     EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
 }
@@ -7943,7 +7947,7 @@ TEST_F(NativeAdmissionTest, RetiredProgramRunWithLateSuccessKeepsArenaReuse) {
     ASSERT_EQ(first.prepare(), 0);
     const void *arena = runner.acquire_pooled_runtime_arena(0);
     ASSERT_NE(arena, nullptr);
-    ASSERT_EQ(arena_upload_count(runner), 1u);
+    ASSERT_EQ(arena_upload_count(runner), 0u);
     ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
     ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     ASSERT_EQ(runner.native_run_claim_count(), 0u);
@@ -7951,10 +7955,10 @@ TEST_F(NativeAdmissionTest, RetiredProgramRunWithLateSuccessKeepsArenaReuse) {
     Attempt second(runner, 0, 2);
     ASSERT_EQ(second.prepare(), 0);
     ASSERT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
     ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
 }
 
@@ -7978,78 +7982,90 @@ TEST_F(NativeAdmissionTest, LateErrorDoesNotOverwriteAnAlreadyPreparedSuccessor)
     ASSERT_TRUE(runner.accepts_new_run());
     ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
     EXPECT_EQ(*arena, 0xA5);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     EXPECT_EQ(simpler_finalize_run(&runner, first.storage), -735);
     ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
 }
 
-TEST_F(NativeAdmissionTest, FailedBootstrapIsRetriedEvenWhenBackingIsReused) {
+TEST_F(NativeAdmissionTest, WorkerCreatesTmrInstanceBeforeBindingAnyCallable) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    for (bool kernel : {false, true}) {
+        ColdKernelRunner runner;
+        control().instance_init_streams.clear();
+        control().instance_sync_streams.clear();
+        if (kernel) {
+            ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
+            ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+        } else {
+            control().loader_start_rc = 0;
+            const auto env = test_runtime_env();
+            const uint8_t binary = 1;
+            ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, &env, 0, nullptr, 0), 0);
+        }
+        ASSERT_EQ(control().instance_init_streams.size(), 1u);
+        ASSERT_NE(control().instance_init_streams.front(), nullptr);
+        EXPECT_EQ(control().instance_sync_streams, control().instance_init_streams);
+        if (kernel) {
+            EXPECT_EQ(
+                control().instance_init_streams.front(),
+                runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu)
+            );
+        }
+        const auto *arena = runner.acquire_pooled_runtime_arena(0);
+        ASSERT_NE(arena, nullptr);
+        Attempt attempt(runner, 0, 1);
+        if (kernel) use_caller_preparation(attempt);
+        ASSERT_EQ(attempt.prepare(), 0);
+        EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+        EXPECT_EQ(control().instance_init_streams.size(), 1u);
+        EXPECT_EQ(arena_upload_count(runner), 0u);
+        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, WorkerInitializationPropagatesInstanceLaunchFailure) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    ColdKernelRunner runner;
+    control().instance_init_rc = -733;
+    EXPECT_EQ(initialize_cold_kernel_runner(runner, 2), -733);
+    EXPECT_FALSE(runner.kernel_execution_state().accepts_dispatch());
+    EXPECT_TRUE(control().instance_init_streams.empty());
+    EXPECT_EQ(arena_upload_count(runner), 0u);
+}
+
+TEST_F(NativeAdmissionTest, FailedInstanceCreationDoesNotPublishUnconstructedStorage) {
     if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
     Runner runner;
     ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
     ASSERT_EQ(runner.setup_static_arena(0, 1024, 1024, 1024), 0);
-    auto *arena = static_cast<uint8_t *>(runner.acquire_pooled_runtime_arena(0));
-    ASSERT_NE(arena, nullptr);
-    const uint64_t recipe = 42;
-    auto seed = [&] {
-        return runner.initialize_runtime_arena(0, 0, arena + 64, &recipe, sizeof(recipe));
+    const uint64_t args = 42;
+    auto create = [&] {
+        return runner.initialize_runtime_arena(0, &args, sizeof(args));
     };
-    control().copy_rc = -42;
-    EXPECT_EQ(seed(), -42);
-    control().copy_rc = 0;
-    ASSERT_EQ(seed(), 0);
-    EXPECT_EQ(std::memcmp(arena + 64, &recipe, sizeof(recipe)), 0);
-    arena[64] = 123;
-    ASSERT_EQ(seed(), 0);
-    EXPECT_EQ(arena[64], 123);
-    EXPECT_EQ(arena_upload_count(runner), 2u);
-    EXPECT_NE(runner.initialize_runtime_arena(0, 0, arena + 1023, &recipe, sizeof(recipe)), 0);
+    control().instance_init_rc = -42;
+    EXPECT_EQ(create(), -42);
+    control().instance_init_rc = 0;
+    ASSERT_EQ(create(), 0);
+    ASSERT_EQ(create(), 0);
+    EXPECT_EQ(control().instance_init_streams.size(), 1u);
     ASSERT_EQ(runner.setup_static_arena(0, 2048, 1024, 1024), 0);
-    ASSERT_EQ(seed(), 0);
-    EXPECT_EQ(arena_upload_count(runner), 3u);
+    ASSERT_EQ(create(), 0);
+    EXPECT_EQ(control().instance_init_streams.size(), 2u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
 }
 
-TEST_F(NativeAdmissionTest, PrivateBootstrapFailureDrainsBeforeWorkerRetry) {
+TEST_F(NativeAdmissionTest, UnconfirmedInstanceCreationQuarantinesTheDestination) {
     if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
     ColdKernelRunner runner;
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
-    Attempt first(runner, 0, 1);
-    use_caller_preparation(first);
-    control().private_upload_rc = -733;
-    EXPECT_EQ(first.prepare(), -733);
-    EXPECT_TRUE(first.consume_release());
-    EXPECT_FALSE(runner.result_storage().args.private_initialization_pending);
-    ASSERT_FALSE(control().observed_streams.empty());
-    EXPECT_EQ(
-        control().observed_streams.back(), runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu)
-    );
-    EXPECT_TRUE(runner.accepts_new_run());
-    control().private_upload_rc = 0;
-    Attempt next(runner, 1, 2);
-    use_caller_preparation(next);
-    ASSERT_EQ(next.prepare(), 0);
-    EXPECT_EQ(control().private_upload_streams.size(), 2u);
-    EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
-    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
-}
-
-TEST_F(NativeAdmissionTest, UndrainedBootstrapFailureQuarantinesTheDestination) {
-    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
-    ColdKernelRunner runner;
-    ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
-    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
-    ASSERT_EQ(runner.setup_static_arena(0, 1024, 1024, 1024), 0);
-    auto *arena = static_cast<uint8_t *>(runner.acquire_pooled_runtime_arena(0));
-    ASSERT_NE(arena, nullptr);
-    const uint64_t recipe = 42;
-    control().private_upload_rc = -733;
+    ASSERT_EQ(runner.setup_static_arena(1, 1024, 1024, 1024), 0);
+    const uint64_t args = 42;
     control().stream_sync_rc = -734;
-    EXPECT_EQ(runner.initialize_runtime_arena(0, 0, arena + 64, &recipe, sizeof(recipe)), -733);
-    EXPECT_TRUE(runner.result_storage().args.private_initialization_pending);
+    EXPECT_EQ(runner.initialize_runtime_arena(1, &args, sizeof(args)), -734);
     EXPECT_FALSE(runner.accepts_new_run());
     EXPECT_EQ(runner.quarantine_rc, -734);
-    control().private_upload_rc = control().stream_sync_rc = 0;
+    control().stream_sync_rc = 0;
 }
 
 TEST_F(NativeAdmissionTest, WorkspacePressureCannotWaitForAnExternallyRetiredModel) {
@@ -8138,7 +8154,7 @@ TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindI
     const auto *sm = runner.acquire_pooled_gm_sm(0);
     const auto *arena = runner.acquire_pooled_runtime_arena(0);
     ASSERT_NE(arena, nullptr);
-    ASSERT_EQ(arena_upload_count(runner), 1u);
+    ASSERT_EQ(arena_upload_count(runner), 0u);
     control().trace_stream_events = true;
     ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &pred_caller, nullptr), 0);
     auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
@@ -8153,7 +8169,7 @@ TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindI
     EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
     const auto &args = runner.result_storage(1).args;
     EXPECT_EQ(args.staged_launch_metadata.size(), 0u);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     using Op = native_admission_transport::StreamEvent::Op;
     const auto &events = control().stream_events;
     const auto before_join = events.size();
@@ -8196,7 +8212,7 @@ TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindI
     EXPECT_EQ(runner.last_join.predecessor_owner, pred_state);
     EXPECT_TRUE(runner.last_join.predecessor_identity == identity);
     EXPECT_EQ(runner.native_run_claim_count(), 2u);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
 
     ASSERT_EQ(simpler_wait_run(&runner, pred.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
@@ -8236,7 +8252,7 @@ TEST_F(NativeAdmissionTest, LateKernelErrorKeepsSuccessorOrderedAndDoesNotRepubl
     ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &caller, nullptr), 0);
     ASSERT_EQ(succ.prepare(), 0);
     ASSERT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
-    ASSERT_EQ(arena_upload_count(runner), 1u);
+    ASSERT_EQ(arena_upload_count(runner), 0u);
     const auto submissions = runner.launch_calls;
 
     // Observe a retired run's error while its newer predecessor is still Running.
@@ -8248,7 +8264,7 @@ TEST_F(NativeAdmissionTest, LateKernelErrorKeepsSuccessorOrderedAndDoesNotRepubl
     ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &caller, pred.storage), 0);
     EXPECT_EQ(runner.launch_calls, submissions + 1);
     EXPECT_EQ(runner.cross_run_waits, 1u);
-    EXPECT_EQ(arena_upload_count(runner), 1u);
+    EXPECT_EQ(arena_upload_count(runner), 0u);
     EXPECT_EQ(simpler_finalize_run(&runner, old.storage), -735);
     ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
     ASSERT_EQ(simpler_wait_run(&runner, succ.storage), 0);

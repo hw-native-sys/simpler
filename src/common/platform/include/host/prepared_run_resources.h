@@ -77,7 +77,7 @@ public:
         size_t cached_size{0};
         // A worker can order more invocations against the same instance.
         // A caller can retain and replay its instance independently.
-        std::optional<WorkspaceRun::RetirementOwner> bootstrap_owner;
+        std::optional<WorkspaceRun::RetirementOwner> instance_owner;
     };
 
     struct ArenaBank {

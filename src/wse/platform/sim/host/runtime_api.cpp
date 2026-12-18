@@ -768,7 +768,6 @@ static void emit_device_phase_markers(WseHostRunner *runner) {
         {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
         {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
         {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::ArenaWire, "chip.run.runner_run.device_wall.arena_wire"},
         {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
         {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
         {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},

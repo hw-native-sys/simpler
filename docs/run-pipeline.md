@@ -89,14 +89,12 @@ heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
 of equal capacity.
 
 TMR declares its GM heap, shared-memory rings and runtime arena as scratch.
-It delivers each run's task arguments separately. The host computes the
-layout from the worker's ring capacities and installs a small bootstrap in
-each new arena. The bootstrap holds the layout, heap address and initial
-readiness flag. The AICPU builds the instance directly in device memory
-on first use. A successful invocation leaves its internal pointers ready
-for reuse. Every invocation resets execution state and binds the current
-operations and core counts. If teardown was interrupted, the next device
-entry reconstructs the instance from the same bootstrap. See
+The worker creates the initial instance before accepting calls. An
+independent model may need a separate instance. For each new allocation the
+host passes the layout and addresses through a single RTS control command.
+The AICPU initializes the arena and shared memory in place. Every invocation
+resets the execution state and binds the current operations and core counts.
+The run's launch package carries the invocation arguments. See
 [TMR arena lifetime](design/run-completion-fence.md#tmr-arena-lifetime).
 
 Resource class and delivery carrier are separate. Kernel-mode Runtime control
@@ -152,9 +150,9 @@ diagnostic record or other resource is unavailable, the lane keeps FIFO
 order until progress is safe.
 
 For TMR on both architectures, a successor can bind to the same scratch
-while the predecessor is active. Preparation leaves the existing bootstrap
-and device state intact. The predecessor's whole-operator boundary orders
-the successor's device entry before it can reset or reconstruct the instance.
+while the predecessor is active. Preparation leaves the resident instance
+untouched. The predecessor's whole-operator boundary orders the successor's
+device entry before it can reset the instance.
 Caller-owned models retain their selected backing through the last recorded
 and in-flight use.
 

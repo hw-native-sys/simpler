@@ -166,9 +166,6 @@ struct AicpuExecutor {
     std::atomic<int32_t> normal_path_claims_{0};
     RunTerminalPublisher terminal_publisher_;
 
-    // Non-owning view for first use and recovery. Keep the region table off the AICPU stack.
-    DeviceArena instance_arena_;
-
     // Entry-arg ChipTaskArgs built (via create_from_entry_storage) from get_orch_args()
     // before scheduler init; consumed by the (*p_func)(orch_args_cached_) below.
     ChipTaskArgs orch_args_cached_;
@@ -695,40 +692,17 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             sm_ptr = runtime->get_gm_sm_ptr();
         }
 
-        // The host publishes the recipe once. First use and interrupted runs share the same construction path.
         {
-            AicpuPhaseScope select_instance(AicpuPhase::ArenaWire);
-            void *prebuilt_arena = runtime->get_prebuilt_arena_base();
-            size_t off_runtime = runtime->get_prebuilt_runtime_offset();
-            if (prebuilt_arena == nullptr || sm_ptr == nullptr ||
-                reinterpret_cast<uintptr_t>(prebuilt_arena) % DeviceArena::kDefaultBaseAlign != 0 ||
-                off_runtime < sizeof(RuntimeArenaBootstrap) || off_runtime % CHIP_ALIGN_SIZE != 0) {
+            AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
+            void *const base = runtime->get_prebuilt_arena_base();
+            const size_t offset = runtime->get_prebuilt_runtime_offset();
+            if (base == nullptr || reinterpret_cast<uintptr_t>(base) % DeviceArena::kDefaultBaseAlign != 0 ||
+                offset < sizeof(SharedMemoryHandle) || offset % CHIP_ALIGN_SIZE != 0) {
                 LOG_ERROR("Thread %d: invalid runtime arena descriptor", thread_idx);
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
-            auto *bootstrap = runtime_arena_bootstrap(prebuilt_arena, off_runtime);
-            cache_invalidate_range(bootstrap, sizeof(*bootstrap));
-            // The previous operator's fence excludes all arena users. Clear
-            // readiness before mutating the scratch and restore it only after
-            // successful teardown. An interrupted run retains the recipe.
-            const bool ready = bootstrap->begin();
-            cache_flush_range(&bootstrap->ready, sizeof(bootstrap->ready));
-            if (ready) {
-                rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(prebuilt_arena) + off_runtime);
-            } else {
-                instance_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
-                rt = runtime_rebuild_prebuilt_arena(instance_arena_, *bootstrap, sm_ptr);
-            }
-            if (rt == nullptr) {
-                LOG_ERROR("Thread %d: runtime instance construction failed", thread_idx);
-                runtime_init_ready_.store(true, std::memory_order_release);
-                return -1;
-            }
-        }
-
-        {
-            AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
+            rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(base) + offset);
             if (!runtime_reset_for_reuse(rt, sm_ptr)) {
                 LOG_ERROR("Thread %d: runtime_reset_for_reuse failed", thread_idx);
                 rt = nullptr;
@@ -1044,12 +1018,6 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                     bind(nullptr);
                 }
             }
-            if (terminal_publisher_.snapshot_is_ok()) {
-                auto *bootstrap =
-                    runtime_arena_bootstrap(runtime->get_prebuilt_arena_base(), runtime->get_prebuilt_runtime_offset());
-                bootstrap->complete(true);
-                cache_invalidate_range(&bootstrap->ready, sizeof(bootstrap->ready));
-            }
             rt = nullptr;
         }
     });
@@ -1168,6 +1136,15 @@ void AicpuExecutor::deinit(Runtime *runtime) {
 }
 
 // ===== Public Entry Point =====
+
+// Each invocation owns a new allocation. Construction can overlap other
+// instances and never borrows the active executor's per-run state.
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_init_instance(void *arg) {
+    if (arg == nullptr) return -1;
+    RuntimeInstanceArgs args;
+    std::memcpy(&args, arg, sizeof(args));
+    return runtime_create_instance(args);
+}
 
 // Device orchestration SO registration entry. Exported directly by the runtime
 // (not via a platform forwarding shell): registration is a TMARB-only ability,
