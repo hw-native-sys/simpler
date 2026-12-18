@@ -1183,12 +1183,13 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
     EXPECT_LT(reinterpret_cast<uint64_t>(heap_resident) + nbytes, HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY);
 }
 
-// A hidden-alloc task's payload passes through TaskPayload::init() and nothing
-// else — unlike an ordinary task, no dispatch-predicate assignment follows it,
-// and unlike an outer GRAPH task, no graph_reset_outer_payload precedes it. So
-// init() is where its predicate has to acquire a defined value: the ring's payload
-// storage is reused raw memory that no constructor runs over, and compact_live_image
-// translates every submitted slot's predicate.addr as a graph-heap address.
+// A hidden-alloc task's payload is initialized directly by alloc_tensors() —
+// unlike an ordinary task, no resolved dispatch predicate is copied into it,
+// and unlike an outer GRAPH task, no graph_reset_outer_payload precedes it.
+// alloc_tensors() must still give payload.predicate a defined value: the ring's
+// payload storage is reused raw memory that no constructor runs over, and
+// compact_live_image translates every submitted slot's predicate.addr as a
+// graph-heap address.
 TEST_F(HbgGraphSubmitFailureTest, AHiddenAllocTaskLeavesItsDispatchPredicateDefined) {
     ChipTaskStorage *storage = sm_handle->header->tasks.task_storage;
     ASSERT_NE(storage, nullptr);

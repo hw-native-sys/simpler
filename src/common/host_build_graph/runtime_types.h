@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 #include "assert_compat.h"
@@ -491,8 +492,9 @@ struct TaskPayload {
      * @param args                Task arguments (tensors + scalars)
      * @param result  Materialized output tensors (from TensorCreateInfo path)
      */
-    void
-    init(const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, OutputLayout &layout) {
+    void init(
+        const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, const OutputLayout &layout
+    ) {
         tensor_count = args.tensor_count();
         scalar_count = args.scalar_count();
 
@@ -525,8 +527,8 @@ struct TaskPayload {
         // runs over, so an unset predicate reads back as whatever the slot last held —
         // and compact_live_image translates predicate.addr as a graph-heap address
         // for every submitted slot. An ordinary task overwrites this right
-        // after init(); a hidden-alloc task has nothing following it, so this is
-        // the only value its predicate ever gets.
+        // after init(); alloc_tensors() initializes its hidden-alloc payload
+        // directly without calling init().
         predicate = DispatchPredicate{};
         dump_metadata = {};
 #if SIMPLER_DFX

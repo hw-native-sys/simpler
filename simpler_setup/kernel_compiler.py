@@ -473,6 +473,17 @@ class KernelCompiler:
     def _orchestration_compile_flags(self, toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
         return [*toolchain.get_compile_flags(), *self._sanitizer_flags(toolchain)]
 
+    def _orchestration_runtime_compile_flags(
+        self, toolchain: Union[GxxToolchain, Aarch64GxxToolchain], runtime_name: str
+    ) -> list[str]:
+        flags = self._orchestration_compile_flags(toolchain)
+        if getattr(toolchain, "is_host", False) and runtime_name == "host_build_graph":
+            # Keep generated host_build_graph orchestration .so code compact for L1I/L2
+            # with -Os and -fvisibility-inlines-hidden; omit -DNDEBUG so debug_assert stays active.
+            flags = ["-Os" if flag == "-O3" else flag for flag in flags]
+            flags = [*flags, "-fvisibility-inlines-hidden"]
+        return flags
+
     @staticmethod
     def _orchestration_link_flags(toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
         """Return the link flags every orchestration ``.so`` carries on this host.
@@ -498,7 +509,7 @@ class KernelCompiler:
             "logic": _artifact_logic_token(),
             "orchestration": {
                 "identity": _executable_cache_identity(orchestration.cxx_path),
-                "compile_flags": self._orchestration_compile_flags(orchestration),
+                "compile_flags": self._orchestration_runtime_compile_flags(orchestration, runtime_name),
                 "link_flags": self._orchestration_link_flags(orchestration),
             },
             "incore": {
@@ -942,6 +953,7 @@ class KernelCompiler:
             extra_include_dirs=include_dirs,
             extra_sources=orch_sources or None,
             build_dir=build_dir,
+            runtime_name=runtime_name,
         )
 
     def _compile_orchestration_shared_lib(
@@ -951,6 +963,7 @@ class KernelCompiler:
         extra_include_dirs: Optional[list[str]] = None,
         extra_sources: Optional[list[str]] = None,
         build_dir: Optional[str] = None,
+        runtime_name: str = "",
     ) -> bytes:
         """Compile an orchestration function to a shared library (.so).
 
@@ -976,7 +989,7 @@ class KernelCompiler:
 
         cmd = [
             toolchain.cxx_path,
-            *self._orchestration_compile_flags(toolchain),
+            *self._orchestration_runtime_compile_flags(toolchain, runtime_name),
             *self._orchestration_link_flags(toolchain),
         ]
 

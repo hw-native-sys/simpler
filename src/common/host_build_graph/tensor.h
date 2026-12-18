@@ -165,10 +165,10 @@ struct alignas(64) Tensor : TensorData {
         // Single reverse pass: write shapes, accumulate row-major stride, and
         // track numel — `s` ends as prod(shapes) which is also extent_elem
         // for a contiguous view.
-        uint32_t s = 1;
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
             shapes[i] = in_shapes[i];
-            strides[i] = s;
+            strides[i] = static_cast<uint32_t>(s);
             s *= in_shapes[i];
         }
         extent_elem_cache = s;
@@ -219,27 +219,28 @@ struct alignas(64) Tensor : TensorData {
     Tensor view(const uint32_t view_shapes[], const uint32_t view_offsets[], bool in_manual_dep = false) const {
         Tensor result;
         result.init_geometry_from(*this);
+        const uint32_t n = ndims;
         bool empty = false;
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (view_shapes[i] == 0) {
-                empty = true;
-                break;
-            }
-        }
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (!empty) {
-                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
-                result.start_offset += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(strides[i]);
-            }
-            result.shapes[i] = view_shapes[i];
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t vs = view_shapes[i];
+            result.shapes[i] = vs;
             result.strides[i] = strides[i];
+            if (__builtin_expect(vs == 0, 0)) {
+                empty = true;
+            }
         }
         result.manual_dep = in_manual_dep;
-        result.refresh_derived();
-        if (empty) {
+        if (__builtin_expect(empty, 0)) {
             result.is_contiguous = true;
             result.extent_elem_cache = 0;
         } else {
+            uint64_t off_delta = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
+                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(result.strides[i]);
+            }
+            result.start_offset += off_delta;
+            result.refresh_derived();
             result.assert_in_buffer_bounds();
         }
         return result;
@@ -321,11 +322,11 @@ struct alignas(64) Tensor : TensorData {
         result.init_geometry_from(*this);
         result.ndims = new_ndims;
         result.manual_dep = in_manual_dep;
-        // Single reverse pass: write new shapes, accumulate row-major stride, track numel.
-        uint32_t s = 1;
+        // Single reverse pass: write new shapes, accumulate row-major stride, track numel in 64-bit.
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(new_ndims) - 1; i >= 0; --i) {
             result.shapes[i] = new_shapes[i];
-            result.strides[i] = s;
+            result.strides[i] = static_cast<uint32_t>(s);
             s *= new_shapes[i];
         }
         result.is_contiguous = true;
@@ -445,9 +446,14 @@ private:
 
     /// Assert the view stays inside the underlying buffer (byte-range safety).
     void assert_in_buffer_bounds() const {
+#ifndef NDEBUG
         const uint64_t elem_size = get_element_size(dtype);
-        const uint64_t buffer_elems = buffer.size / elem_size;
+        debug_assert(elem_size != 0);
+        const uint64_t buffer_elems = (elem_size != 0 && (elem_size & (elem_size - 1)) == 0) ?
+                                          (buffer.size >> __builtin_ctzll(elem_size)) :
+                                          (buffer.size / elem_size);
         debug_assert(start_offset + extent_elem_cache <= buffer_elems);
+#endif
     }
 
     // Friends that need to construct ChipTensors

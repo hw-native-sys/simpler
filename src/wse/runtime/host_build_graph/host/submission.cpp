@@ -35,7 +35,7 @@ simpler::hbg::Tensor global_tensor(
     }
     uint64_t elements = 1;
     for (uint32_t i = 0; i < ndims; ++i) {
-        // TensorData::refresh_row_major_derived accumulates the contiguous extent in uint32_t.
+        // TensorData::strides stores per-dimension element strides in uint32_t.
         if (!shape[i] || elements > UINT32_MAX / shape[i]) {
             ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor shape");
             return {};

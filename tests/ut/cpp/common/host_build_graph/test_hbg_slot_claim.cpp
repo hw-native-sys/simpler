@@ -290,3 +290,39 @@ TEST_F(HbgSlotClaimTest, ReexecutionRestoresProgressAndPreservesPreparedArgument
             EXPECT_EQ(mask.load(), 0U);
     }
 }
+
+TEST_F(HbgSlotClaimTest, DefaultAttrConsumerOfAllocTensorsGetsEarlyDispatchQualificationAndSortedFanin) {
+    uint32_t shape[] = {16};
+    orch.begin_scope();
+    TensorCreateInfo created(shape, 1, DataType::FLOAT32);
+    CoreTaskArgs alloc_a;
+    alloc_a.add_output(created);
+    const auto a = orch.alloc_tensors(alloc_a);
+    ASSERT_TRUE(a.task_id().is_valid());
+
+    CoreTaskArgs alloc_b;
+    alloc_b.add_output(created);
+    const auto b = orch.alloc_tensors(alloc_b);
+    ASSERT_TRUE(b.task_id().is_valid());
+
+    // Default-attribute consumer (no explicit set_allow_early_resolve) reading [B, A].
+    CoreTaskArgs consumer_args;
+    consumer_args.add_input(b.get_ref(0));
+    consumer_args.add_input(a.get_ref(0));
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    const auto consumer = orch.submit_task(kernels, consumer_args);
+    ASSERT_TRUE(consumer.task_id().is_valid());
+    orch.end_scope();
+
+    auto &tasks = sm_handle->header->tasks;
+    const auto &slot_a = tasks.storage_at(a.task_id().local_id()).slot;
+    const auto &slot_b = tasks.storage_at(b.task_id().local_id()).slot;
+    const auto &cons_storage = tasks.storage_at(consumer.task_id().local_id());
+    EXPECT_NE(cons_storage.slot.ed_flags & ED_FLAG_CANDIDATE, 0);
+    EXPECT_NE(slot_a.ed_flags & ED_FLAG_TRACKED, 0);
+    EXPECT_NE(slot_b.ed_flags & ED_FLAG_TRACKED, 0);
+    ASSERT_EQ(cons_storage.payload.fanin_count, 2);
+    EXPECT_EQ(cons_storage.payload.fanin_data()[0], a.task_id().local_id());
+    EXPECT_EQ(cons_storage.payload.fanin_data()[1], b.task_id().local_id());
+}

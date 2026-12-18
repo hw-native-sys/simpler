@@ -165,7 +165,13 @@ struct alignas(64) ChipTensorMapEntry {
      */
     void copy_from_tensor(const simpler::hbg::Tensor &tensor) {
         memcpy(this, &tensor, 64);
-        extent_elem_cache = copy_tensor_view_strides(tensor, strides);
+        static_assert(
+            offsetof(ChipTensorMapEntry, strides) == offsetof(ChipTensorMapEntry, extent_elem_cache) + 8 &&
+                offsetof(simpler::hbg::TensorData, strides) ==
+                    offsetof(simpler::hbg::TensorData, extent_elem_cache) + 8,
+            "extent_elem_cache and strides must be contiguous for direct copy"
+        );
+        memcpy(&extent_elem_cache, &tensor.extent_elem_cache, sizeof(extent_elem_cache) + sizeof(strides));
     }
 
     /**
@@ -207,6 +213,33 @@ struct alignas(64) ChipTensorMapEntry {
             return OverlapStatus::OTHER;
         }
 
+        // Fast path: identical non-empty strictly row-major zero-offset full-buffer views
+        // (common case in HBG orchestration). Requires every dim > 0, exact standard row-major
+        // strides (so length-1 dims with arbitrary strides fall through to L2), and a
+        // non-overflowing element product matching buffer.size.
+        if (start_offset == 0 && input.start_offset == 0 && is_contiguous && input.is_contiguous &&
+            input.dtype == dtype && input.ndims == ndims && ndims > 0 && extent_elem_cache != 0 &&
+            input.extent_elem_cache == extent_elem_cache) {
+            bool strict_row_major = true;
+            uint64_t expected_stride = 1;
+            for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
+                const uint32_t dim = shapes[i];
+                if (dim == 0 || input.shapes[i] != dim || strides[i] != expected_stride ||
+                    input.strides[i] != expected_stride || expected_stride > UINT64_MAX / dim) {
+                    strict_row_major = false;
+                    break;
+                }
+                expected_stride *= dim;
+            }
+            if (strict_row_major && expected_stride == extent_elem_cache) {
+                const uint64_t elem_size = get_element_size(dtype);
+                if (elem_size != 0 && expected_stride <= input.buffer.size / elem_size &&
+                    expected_stride * elem_size == input.buffer.size) {
+                    return OverlapStatus::COVERED;
+                }
+            }
+        }
+
         // -------- L1: byte-range intersection (O(1) fast reject) --------
         const uint64_t in_begin = input.start_offset;
         const uint64_t in_end = input.start_offset + input.extent_elem();
@@ -222,74 +255,108 @@ struct alignas(64) ChipTensorMapEntry {
         if (input.dtype != dtype || input.ndims != ndims || ndims == 0) {
             return OverlapStatus::OTHER;
         }
+        if (strides[ndims - 1] != 1) return OverlapStatus::OTHER;
         for (uint32_t i = 0; i < ndims; i++) {
             if (input.strides[i] != strides[i]) return OverlapStatus::OTHER;
         }
-        // strides[ndims-1] must be 1 and strides[i-1] must be an integer
-        // multiple of strides[i] for the row-major reference-shape derivation
-        // below to hold. This rejects slice-with-step (strides[d] != prev factor)
-        // and any view chain that scrambles the axis order. (strides is
-        // uint32_t with the > 0 invariant enforced at construction, so no
-        // sign check needed.)
-        if (strides[ndims - 1] != 1) return OverlapStatus::OTHER;
-        for (uint32_t i = 1; i < ndims; i++) {
-            if (strides[i - 1] % strides[i] != 0) return OverlapStatus::OTHER;
-        }
 
-        // Derive reference shape A from stride. By construction stride is
-        // row-major over A: strides[i] = prod(A[i+1..ndims-1]). So
-        //   A[i] = strides[i-1] / strides[i]   for i >= 1
-        //   A[0] = (buffer.size / dtype_bytes) / strides[0]
-        // input.buffer.size is the storage size; entry shares the same buffer
-        // (debug-asserted by buffer.addr equality at the top), so we read it
-        // from input rather than mirroring buffer.size into the entry.
-        //
-        // Note on buffer padding: runtime allocators may over-allocate
-        // `buffer.size` (cache-line / 1024B alignment, ring-buffer slot
-        // rounding, etc). When that happens, `numel_storage` is larger than
-        // the true logical extent and `ref_shapes[0]` ends up generously over-
-        // sized. This is intentional: ref_shapes is only used as an *upper
-        // bound* in the in-bounds checks below; the actual overlap test (the
-        // per-dim line-segment intersection on the real start_offset /
-        // shapes / stride further down) is unaffected. A larger-than-truth
-        // ref_shapes[0] simply makes the bounds check more permissive — it
-        // can never cause a false NO_OVERLAP nor a false COVERED.
-        uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
-        for (uint32_t i = 1; i < ndims; i++) {
-            ref_shapes[i] = strides[i - 1] / strides[i];
-        }
         const uint64_t elem_size = get_element_size(dtype);
         if (elem_size == 0) return OverlapStatus::OTHER;
-        const uint64_t numel_storage = input.buffer.size / elem_size;
-        const uint32_t stride0 = strides[0];  // > 0 by simpler::hbg::Tensor invariant
-        if (numel_storage % stride0 != 0) return OverlapStatus::OTHER;
-        ref_shapes[0] = static_cast<uint32_t>(numel_storage / stride0);
+        const uint64_t numel_storage = (elem_size & (elem_size - 1)) == 0 ?
+                                           (input.buffer.size >> __builtin_ctzll(elem_size)) :
+                                           (input.buffer.size / elem_size);
 
-        // Decompose start_offset into row-major multi-dim offsets. By the same
-        // relation strides[i] = prod(ref_shapes[i+1..]) so dividing by strides[i]
-        // (no inner loop) yields each axis offset directly.
+        // 1D stride-1 fast path: algebraically identical to L2 below with zero divisions.
+        if (ndims == 1) {
+            const uint32_t ref0 = static_cast<uint32_t>(numel_storage);
+            const uint32_t in_off0 = static_cast<uint32_t>(in_begin);
+            const uint32_t ent_off0 = static_cast<uint32_t>(ent_begin);
+            if (static_cast<uint64_t>(in_off0) + input.shapes[0] > ref0 ||
+                static_cast<uint64_t>(ent_off0) + shapes[0] > ref0) {
+                return OverlapStatus::OTHER;
+            }
+            const Segment in_seg{in_off0, static_cast<uint64_t>(in_off0) + input.shapes[0]};
+            const Segment ent_seg{ent_off0, static_cast<uint64_t>(ent_off0) + shapes[0]};
+            if (!in_seg.line_segment_intersection(ent_seg)) {
+                return OverlapStatus::NO_OVERLAP;
+            }
+            return in_seg.contains(ent_seg) ? OverlapStatus::COVERED : OverlapStatus::OTHER;
+        }
+
+        // Derive reference shape A from stride (strides[i] = prod(A[i+1..ndims-1])).
+        // For contiguous views strides[i-1] == shapes[i] * strides[i], so checking
+        // the multiply avoids integer division on every inner axis.
+        uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+        for (uint32_t i = 1; i < ndims; i++) {
+            const uint32_t prev = strides[i - 1];
+            const uint32_t curr = strides[i];
+            if (static_cast<uint64_t>(shapes[i]) * curr == prev) {
+                ref_shapes[i] = shapes[i];
+            } else {
+                const uint32_t q = prev / curr;
+                if (q * curr != prev) return OverlapStatus::OTHER;
+                ref_shapes[i] = q;
+            }
+        }
+        const uint32_t stride0 = strides[0];  // > 0 by simpler::hbg::Tensor invariant
+        if (static_cast<uint64_t>(shapes[0]) * stride0 == numel_storage) {
+            ref_shapes[0] = shapes[0];
+        } else if (stride0 == 1) {
+            ref_shapes[0] = static_cast<uint32_t>(numel_storage);
+        } else {
+            const uint64_t q0 = numel_storage / stride0;
+            if (q0 * stride0 != numel_storage) return OverlapStatus::OTHER;
+            ref_shapes[0] = static_cast<uint32_t>(q0);
+        }
+
+        // Zero-offset fast path: both views start at origin 0 on every axis, so
+        // offset decomposition is trivially zero with no divisions.
+        if (in_begin == 0 && ent_begin == 0) {
+            for (uint32_t i = 0; i < ndims; i++) {
+                if (input.shapes[i] > ref_shapes[i] || shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+            }
+            bool input_contains_entry = true;
+            for (uint32_t i = 0; i < ndims; i++) {
+                if (input.shapes[i] == 0 || shapes[i] == 0) return OverlapStatus::NO_OVERLAP;
+                if (input.shapes[i] < shapes[i]) input_contains_entry = false;
+            }
+            return input_contains_entry ? OverlapStatus::COVERED : OverlapStatus::OTHER;
+        }
+
+        // Decompose start_offset into row-major multi-dim offsets. Skip division
+        // when the remaining offset is already zero or the axis stride is 1.
         uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
         uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
-        uint64_t in_remain = input.start_offset;
-        uint64_t ent_remain = start_offset;
+        uint64_t in_remain = in_begin;
+        uint64_t ent_remain = ent_begin;
         for (uint32_t i = 0; i < ndims; i++) {
             const uint32_t s = strides[i];
-            in_offsets[i] = static_cast<uint32_t>(in_remain / s);
-            ent_offsets[i] = static_cast<uint32_t>(ent_remain / s);
-            in_remain %= s;
-            ent_remain %= s;
+            if (s == 1) {
+                in_offsets[i] = static_cast<uint32_t>(in_remain);
+                ent_offsets[i] = static_cast<uint32_t>(ent_remain);
+                in_remain = 0;
+                ent_remain = 0;
+            } else {
+                if (in_remain != 0) {
+                    const uint64_t q = in_remain / s;
+                    in_offsets[i] = static_cast<uint32_t>(q);
+                    in_remain -= q * s;
+                }
+                if (ent_remain != 0) {
+                    const uint64_t q = ent_remain / s;
+                    ent_offsets[i] = static_cast<uint32_t>(q);
+                    ent_remain -= q * s;
+                }
+            }
         }
         if (in_remain != 0 || ent_remain != 0) return OverlapStatus::OTHER;
 
-        // Validate that each side fits within ref_shapes (defense in depth —
-        // a well-formed view always satisfies this).
+        // Validate that each side fits within ref_shapes and run per-dim L2 check.
+        bool input_contains_entry = true;
         for (uint32_t i = 0; i < ndims; i++) {
             if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
             if (static_cast<uint64_t>(ent_offsets[i]) + shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
         }
-
-        // -------- L2 core: per-dim line-segment intersection --------
-        bool input_contains_entry = true;
         for (uint32_t i = 0; i < ndims; i++) {
             Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
             Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + shapes[i]};
@@ -332,6 +399,7 @@ struct ChipTensorMap {
     // Hash table buckets (fixed size, power of 2). An empty bucket is nullptr.
     std::unique_ptr<ChipTensorMapEntry *[]> buckets;
     int32_t num_buckets{0};  // Must be power of 2 for fast modulo
+    uint32_t bucket_shift{0};
 
     // Entry pool: bump allocation plus reuse of explicitly removed entries. A
     // linked entry is reached by pointer, so the pool is allocated once at
@@ -417,7 +485,9 @@ struct ChipTensorMap {
      * and pool sizes are exact; task-head storage retains its largest capacity.
      * A smaller active task domain never shrinks or reconstructs the entry pool.
      *
-     * Clearing retained storage is O(num_buckets + task_entry_capacity). A fresh
+     * Clearing retained storage delegates to reset(): O(next_entry_idx) on the
+     * sparse path (dense_slots >= 1024 && next_entry_idx < dense_slots / 4) or
+     * O(num_buckets + task_entry_capacity) dense memset otherwise. A fresh
      * entry pool also constructs every TaskId; new_entry() puts each slot into
      * the clean unlinked state on first use, and free_entry_list is a stack
      * meaningful only below free_num.
@@ -428,10 +498,12 @@ struct ChipTensorMap {
      * Empty an already-initialized map without touching its allocations.
      *
      * Same post-state as init(): every bucket and task-chain head null, both pool
-     * cursors at zero, the entry pool left to init-on-write. Costs
-     * O(num_buckets + task_entry_capacity) stores against pages that are already
-     * resident, where init() pays the allocation and the first touch of each. A
-     * caller that records one body after another on the same map uses this.
+     * cursors at zero, the entry pool left to init-on-write. Uses sparse
+     * O(next_entry_idx) clearing when dense_slots >= 1024 and
+     * next_entry_idx < dense_slots / 4, falling back to O(num_buckets +
+     * task_entry_capacity) dense memset against pages that are already resident
+     * where init() pays the allocation and the first touch of each. A caller that
+     * records one body after another on the same map uses this.
      *
      * Keeps the bucket count and task-chain count init() reserved. Taking a new
      * count here would have to be checked against the reserved length rather than
@@ -472,6 +544,7 @@ struct ChipTensorMap {
 
         while (cur_entry != nullptr) {
             ChipTensorMapEntry *next_entry = cur_entry->next_in_bucket;
+            if (next_entry != nullptr) __builtin_prefetch(next_entry, 0, 1);
 
 #if SIMPLER_TENSORMAP_PROFILING
             chain_len++;
@@ -508,6 +581,93 @@ struct ChipTensorMap {
     }
 
     /**
+     * Fast-path lookup for unannotated read-only INPUT tensors:
+     * - Skips overlap computation when producer_task_id was already recorded for this consumer.
+     * - For non-empty same-dtype/ndims contiguous views, L1 byte-range intersection on cache
+     *   line 1 is exact (dense contiguous intervals that intersect always overlap in L2),
+     *   avoiding cache-line-2 stride reads and multi-dim divisions.
+     */
+    template <typename AlreadySeenFn, typename Fn>
+    void lookup_input_fast(const simpler::hbg::Tensor &tensor, AlreadySeenFn &&already_seen, Fn &&on_match) {
+#if SIMPLER_TENSORMAP_PROFILING
+        lookup(tensor, [&](ChipTensorMapEntry &entry, OverlapStatus) -> bool {
+            if (already_seen(entry.producer_task_id)) return true;
+            return on_match(entry);
+        });
+        return;
+#endif
+        uint32_t bucket_index = hash(tensor.buffer.addr);
+        ChipTensorMapEntry *cur_entry = buckets[bucket_index];
+        if (cur_entry == nullptr) return;
+
+        const bool in_contig = tensor.is_contiguous;
+        const uint64_t in_begin = tensor.start_offset;
+        uint64_t in_end = in_begin;
+        bool in_exact = false;
+        if (in_contig && tensor.ndims > 0) {
+            uint64_t n = 1;
+            bool ok = true;
+            const uint32_t nd = tensor.ndims;
+            for (uint32_t i = 0; i < nd; ++i) {
+                const uint32_t dim = tensor.shapes[i];
+                if (dim == 0 || n > UINT64_MAX / dim) {
+                    ok = false;
+                    break;
+                }
+                n *= dim;
+            }
+            if (ok && n <= UINT64_MAX - in_begin) {
+                in_end = in_begin + n;
+                in_exact = true;
+            }
+        }
+        const bool in_l1_exact = in_exact;
+
+        while (cur_entry != nullptr) {
+            ChipTensorMapEntry *next_entry = cur_entry->next_in_bucket;
+            if (next_entry != nullptr) __builtin_prefetch(next_entry, 0, 1);
+
+            if (tensor.buffer.addr == cur_entry->buffer_addr) {
+                debug_assert(tensor.version >= cur_entry->version);
+                if (!already_seen(cur_entry->producer_task_id)) {
+                    bool overlaps = false;
+                    if (in_l1_exact && cur_entry->is_contiguous && tensor.dtype == cur_entry->dtype &&
+                        tensor.ndims == cur_entry->ndims) {
+                        if (tensor.version > cur_entry->version) {
+                            overlaps = true;
+                        } else {
+                            const uint64_t ent_begin = cur_entry->start_offset;
+                            uint64_t ent_n = 1;
+                            bool ent_ok = true;
+                            const uint32_t nd = cur_entry->ndims;
+                            for (uint32_t i = 0; i < nd; ++i) {
+                                const uint32_t dim = cur_entry->shapes[i];
+                                if (dim == 0 || ent_n > UINT64_MAX / dim) {
+                                    ent_ok = false;
+                                    break;
+                                }
+                                ent_n *= dim;
+                            }
+                            if (ent_ok && ent_n <= UINT64_MAX - ent_begin) {
+                                const uint64_t ent_end = ent_begin + ent_n;
+                                overlaps = (in_end > ent_begin) && (ent_end > in_begin);
+                            } else {
+                                overlaps = (cur_entry->check_overlap(tensor) != OverlapStatus::NO_OVERLAP);
+                            }
+                        }
+                    } else {
+                        overlaps = (cur_entry->check_overlap(tensor) != OverlapStatus::NO_OVERLAP);
+                    }
+                    if (overlaps) {
+                        if (!on_match(*cur_entry)) return;
+                    }
+                }
+            }
+            cur_entry = next_entry;
+        }
+    }
+
+    /**
      * Insert a new entry (called when task produces output)
      *
      * Allocates from the fixed pool or its explicit-removal free list. A live
@@ -533,7 +693,7 @@ struct ChipTensorMap {
      * addr_to_slot over this table's bucket count, which is a power of two so its
      * trailing-zero count is log2 of it.
      */
-    uint32_t hash(uint64_t key) { return addr_to_slot(key, static_cast<uint32_t>(__builtin_ctz(num_buckets))); }
+    uint32_t hash(uint64_t key) const { return addr_to_slot(key, bucket_shift); }
 
     /**
      * Link an initialized entry into bucket and task chains.

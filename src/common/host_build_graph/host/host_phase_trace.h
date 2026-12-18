@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
+
 #include "common/host_span.h"
 
 /**
@@ -84,10 +86,18 @@ bool host_phase_breakdown_enabled();
  */
 bool host_phase_records_enabled();
 
+// Fast-path flag checked inline by ORCH_PHASE_START / ORCH_PHASE_END so disabled
+// tracing skips both timestamp capture and host_phase_record().
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+extern std::atomic<bool>
+    g_host_phase_trace_active;
+
+inline bool host_phase_trace_is_active() { return g_host_phase_trace_active.load(std::memory_order_relaxed); }
+
 /**
- * Host monotonic nanoseconds, or 0 when this bind records nothing — which is
- * what keeps the orchestrator's per-operation hooks down to two calls returning
- * a constant.
+ * Host monotonic nanoseconds, or 0 when this bind records nothing.
  */
 uint64_t host_phase_now_ns();
 

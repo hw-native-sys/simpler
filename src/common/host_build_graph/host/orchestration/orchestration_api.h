@@ -120,9 +120,6 @@ static inline void rt_graph_commit();
 // four-Graph DeepSeek-V4 decode was a third of the orchestration window.
 static inline TaskOutputTensors alloc_tensors(const CoreTaskArgs &args) {
     OrchContext *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) {
-        return TaskOutputTensors{};
-    }
     return ctx->ops->alloc_tensors(ctx, args);
 }
 
@@ -170,9 +167,6 @@ static inline TaskOutputTensors alloc_tensors(const CIs &...cis) {
 
 static inline TaskOutputTensors rt_submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
     OrchContext *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) {
-        return TaskOutputTensors{};
-    }
     return ctx->ops->submit_task(ctx, mixed_kernels, args);
 }
 
@@ -203,9 +197,6 @@ static inline TaskOutputTensors rt_submit_aiv_task(int32_t kernel_id, const Core
  */
 static inline TaskOutputTensors rt_submit_dummy_task(const CoreTaskArgs &args) {
     OrchContext *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) {
-        return TaskOutputTensors{};
-    }
     return ctx->ops->submit_dummy_task(ctx, args);
 }
 

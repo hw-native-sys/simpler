@@ -22,11 +22,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <vector>
 
 #include "host_build_graph/host/tensormap.h"
+#include "host_build_graph/host/dep_compute.h"
 #include "host_build_graph/task_id.h"
+#include "task_interface/assert_compat.h"
 
 namespace {
 // Only nothrow array allocations in this executable participate. The counter
@@ -325,4 +328,386 @@ TEST(HbgTensorMapReuse, FailedFirstAllocationLeavesAnEmptyOwnerAndCanBeRetried) 
         ASSERT_TRUE(map.init(16, 64, 32));
         EXPECT_EQ(map.current_used(), 0);
     }
+}
+
+namespace {
+OverlapStatus reference_check_overlap(const ChipTensorMapEntry &entry, const simpler::hbg::Tensor &input) {
+    if (input.version > entry.version) return OverlapStatus::OTHER;
+    const uint64_t in_begin = input.start_offset;
+    const uint64_t in_end = input.start_offset + input.extent_elem();
+    const uint64_t ent_begin = entry.start_offset;
+    const uint64_t ent_end = entry.start_offset + entry.effective_extent_elem();
+    if (!(in_end > ent_begin && ent_end > in_begin)) return OverlapStatus::NO_OVERLAP;
+    if (input.dtype != entry.dtype || input.ndims != entry.ndims || entry.ndims == 0) return OverlapStatus::OTHER;
+    for (uint32_t i = 0; i < entry.ndims; ++i)
+        if (input.strides[i] != entry.strides[i]) return OverlapStatus::OTHER;
+    if (entry.strides[entry.ndims - 1] != 1) return OverlapStatus::OTHER;
+    for (uint32_t i = 1; i < entry.ndims; ++i)
+        if (entry.strides[i - 1] % entry.strides[i] != 0) return OverlapStatus::OTHER;
+    uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+    for (uint32_t i = 1; i < entry.ndims; ++i)
+        ref_shapes[i] = entry.strides[i - 1] / entry.strides[i];
+    const uint64_t elem_size = get_element_size(entry.dtype);
+    if (elem_size == 0) return OverlapStatus::OTHER;
+    const uint64_t numel_storage = input.buffer.size / elem_size;
+    if (numel_storage % entry.strides[0] != 0) return OverlapStatus::OTHER;
+    ref_shapes[0] = static_cast<uint32_t>(numel_storage / entry.strides[0]);
+    uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
+    uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+    uint64_t in_remain = input.start_offset;
+    uint64_t ent_remain = entry.start_offset;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        const uint32_t st = entry.strides[i];
+        in_offsets[i] = static_cast<uint32_t>(in_remain / st);
+        ent_offsets[i] = static_cast<uint32_t>(ent_remain / st);
+        in_remain %= st;
+        ent_remain %= st;
+    }
+    if (in_remain != 0 || ent_remain != 0) return OverlapStatus::OTHER;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+        if (static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+    }
+    bool contains = true;
+    for (uint32_t i = 0; i < entry.ndims; ++i) {
+        Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
+        Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i]};
+        if (!in_seg.line_segment_intersection(ent_seg)) return OverlapStatus::NO_OVERLAP;
+        if (!in_seg.contains(ent_seg)) contains = false;
+    }
+    return contains ? OverlapStatus::COVERED : OverlapStatus::OTHER;
+}
+}  // namespace
+
+TEST(HbgTensorMapOverlap, FastPathsMatchReferenceAcross1DAndMultiDimViews) {
+    const DataType dtypes[] = {DataType::INT8, DataType::FLOAT16, DataType::FLOAT32, DataType::INT64};
+    for (const DataType dtype : dtypes) {
+        // 1D contiguous & sliced views with exact and over-allocated buffer sizes
+        const uint32_t s1[] = {32};
+        auto base1 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x4000), s1, 1, dtype, false, 0);
+        for (const uint64_t pad : {0ULL, 64ULL}) {
+            auto b = base1;
+            b.buffer.size += pad;
+            const uint32_t offs[] = {0, 4, 8, 16};
+            const uint32_t lens[] = {4, 8, 16};
+            for (uint32_t eo : offs) {
+                for (uint32_t el : lens) {
+                    if (eo + el > 32) continue;
+                    const uint32_t es[] = {el};
+                    const uint32_t eoff[] = {eo};
+                    auto ent_t = b.view(es, eoff);
+                    ChipTensorMapEntry entry{};
+                    entry.copy_from_tensor(ent_t);
+                    for (uint32_t io : offs) {
+                        for (uint32_t il : lens) {
+                            if (io + il > 32) continue;
+                            const uint32_t is[] = {il};
+                            const uint32_t ioff[] = {io};
+                            auto in_t = b.view(is, ioff);
+                            EXPECT_EQ(entry.check_overlap(in_t), reference_check_overlap(entry, in_t));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3D row-major views covering zero-offset, sub-tile, singleton-dim, and padded buffers
+        const uint32_t s3[] = {4, 6, 8};
+        auto base3 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x8000), s3, 3, dtype, false, 0);
+        for (const uint64_t pad : {0ULL, 128ULL}) {
+            auto b = base3;
+            b.buffer.size += pad;
+            const std::vector<std::pair<std::array<uint32_t, 3>, std::array<uint32_t, 3>>> views = {
+                {{4, 6, 8}, {0, 0, 0}}, {{2, 3, 4}, {0, 0, 0}}, {{4, 3, 4}, {0, 0, 0}}, {{2, 3, 4}, {1, 2, 2}},
+                {{2, 3, 4}, {2, 3, 4}}, {{1, 1, 4}, {0, 0, 0}}, {{1, 6, 8}, {3, 0, 0}},
+            };
+            for (const auto &ev : views) {
+                auto ent_t = b.view(ev.first.data(), ev.second.data());
+                ChipTensorMapEntry entry{};
+                entry.copy_from_tensor(ent_t);
+                for (const auto &iv : views) {
+                    auto in_t = b.view(iv.first.data(), iv.second.data());
+                    EXPECT_EQ(entry.check_overlap(in_t), reference_check_overlap(entry, in_t));
+                }
+            }
+        }
+    }
+}
+
+TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDepCompute) {
+    // Empty view (shape=[0,4], stride=[4,1], buffer.size=4) must report NO_OVERLAP.
+    // Singleton dim with non-standard stride (shape=[1,4], stride=[8,1], buffer.size=4) must report OTHER.
+    const uint32_t s_empty[] = {0, 4};
+    const uint32_t st_empty[] = {4, 1};
+    auto t_empty = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(0x9000), s_empty, st_empty, 2, DataType::INT8, false, 0
+    );
+    t_empty.buffer.size = 4;
+    ChipTensorMapEntry e_empty{};
+    e_empty.copy_from_tensor(t_empty);
+    EXPECT_EQ(e_empty.check_overlap(t_empty), OverlapStatus::NO_OVERLAP);
+    EXPECT_EQ(e_empty.check_overlap(t_empty), reference_check_overlap(e_empty, t_empty));
+
+    const uint32_t s_len1[] = {1, 4};
+    const uint32_t st_len1[] = {8, 1};
+    auto t_len1 = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(0xA000), s_len1, st_len1, 2, DataType::INT8, false, 0
+    );
+    t_len1.buffer.size = 4;
+    ChipTensorMapEntry e_len1{};
+    e_len1.copy_from_tensor(t_len1);
+    EXPECT_EQ(e_len1.check_overlap(t_len1), OverlapStatus::OTHER);
+    EXPECT_EQ(e_len1.check_overlap(t_len1), reference_check_overlap(e_len1, t_len1));
+
+    // Verify INPUT fanin via dep_compute (empty view must add 0 fanin edges) and
+    // INOUT entry retention (len-1 non-standard stride must NOT retire prior writer entry).
+    ChipTensorMap tm;
+    ASSERT_TRUE(tm.init(64, 64, 64));
+    tm.insert(t_empty, TaskId::make_global(1));
+    tm.insert(t_len1, TaskId::make_global(2));
+    ASSERT_EQ(tm.current_used(), 2);
+
+    // INPUT on empty [0,4]: lookup_input_fast and compute_task_fanin must produce 0 fanins.
+    {
+        std::vector<TaskId> deps;
+        tm.lookup_input_fast(
+            t_empty,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(deps.empty());
+
+        TensorRef refs[1];
+        refs[0] = &t_empty;
+        TensorArgType tags[1] = {TensorArgType::INPUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+        std::vector<TaskId> dep_ids;
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [&](TaskId pid) {
+            dep_ids.push_back(pid);
+            return true;
+        }));
+        EXPECT_TRUE(dep_ids.empty());
+    }
+
+    // INOUT on [1,4] stride=[8,1]: returns OTHER, emits producer 2, and retains entry in TensorMap.
+    {
+        TensorRef refs[1];
+        refs[0] = &t_len1;
+        TensorArgType tags[1] = {TensorArgType::INOUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+        std::vector<TaskId> dep_ids;
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [&](TaskId pid) {
+            dep_ids.push_back(pid);
+            return true;
+        }));
+        ASSERT_EQ(dep_ids.size(), 1U);
+        EXPECT_EQ(dep_ids[0], TaskId::make_global(2));
+        EXPECT_EQ(tm.current_used(), 2);
+    }
+
+    // Direct lookup_input_fast on non-empty contiguous views + already_seen skip.
+    {
+        const uint32_t s1[] = {16};
+        auto t_ok = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xB000), s1, 1, DataType::FLOAT32);
+        tm.insert(t_ok, TaskId::make_global(3));
+        std::vector<TaskId> seen_deps;
+        tm.lookup_input_fast(
+            t_ok,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        ASSERT_EQ(seen_deps.size(), 1U);
+        EXPECT_EQ(seen_deps[0], TaskId::make_global(3));
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_ok,
+            [](TaskId pid) {
+                return pid == TaskId::make_global(3);
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+
+        // Version monotonicity must still be enforced even when already_seen skips the producer.
+        const TaskId ver_prod = TaskId::make_global(4);
+        auto t_v2 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xB800), s1, 1, DataType::FLOAT32);
+        t_v2.version = 2;
+        tm.insert(t_v2, ver_prod);
+
+        auto t_v3 = t_v2;
+        t_v3.version = 3;
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v2,
+            [](TaskId) {
+                return false;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        ASSERT_EQ(seen_deps.size(), 1U);
+        EXPECT_EQ(seen_deps[0], ver_prod);
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v2,
+            [&](TaskId pid) {
+                return pid == ver_prod;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+
+        seen_deps.clear();
+        tm.lookup_input_fast(
+            t_v3,
+            [&](TaskId pid) {
+                return pid == ver_prod;
+            },
+            [&](ChipTensorMapEntry &e) {
+                seen_deps.push_back(e.producer_task_id);
+                return true;
+            }
+        );
+        EXPECT_TRUE(seen_deps.empty());
+
+#ifndef NDEBUG
+        auto t_v1 = t_v2;
+        t_v1.version = 1;
+        EXPECT_THROW(
+            tm.lookup_input_fast(
+                t_v1,
+                [&](TaskId pid) {
+                    return pid == ver_prod;
+                },
+                [](ChipTensorMapEntry &) {
+                    return true;
+                }
+            ),
+            AssertionError
+        );
+#endif
+    }
+
+#if SIMPLER_TENSORMAP_PROFILING
+    // Verify Level-4 TensorMap profiling counts match with dep-graph recording off vs on.
+    {
+        const uint32_t s1[] = {8};
+        auto t_prof = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xC000), s1, 1, DataType::FLOAT32);
+        tm.insert(t_prof, TaskId::make_global(5));
+        TensorRef refs[1];
+        refs[0] = &t_prof;
+        TensorArgType tags[1] = {TensorArgType::INPUT};
+        DepInputs di{1, refs, tags, 0, nullptr};
+
+        // chip_tensormap_get_profiling() reads and resets the global counters.
+        (void)chip_tensormap_get_profiling();
+        EXPECT_TRUE(compute_task_fanin(di, tm, false, [](TaskId) {
+            return true;
+        }));
+        const auto prof_plain = chip_tensormap_get_profiling();
+        EXPECT_EQ(prof_plain.lookup_count, 1ULL);
+        EXPECT_EQ(prof_plain.overlap_hits, 1ULL);
+        EXPECT_GE(prof_plain.lookup_chain_total, 1ULL);
+
+        struct DummyAnnotate {
+            void creator(int32_t, const simpler::hbg::Tensor &, TaskId) const {}
+            void tensormap(int32_t, const simpler::hbg::Tensor &, const ChipTensorMapEntry &, OverlapStatus) const {}
+        };
+        EXPECT_TRUE(compute_task_fanin(
+            di, tm, false,
+            [](TaskId) {
+                return true;
+            },
+            DummyAnnotate{}
+        ));
+        const auto prof_annotated = chip_tensormap_get_profiling();
+        EXPECT_EQ(prof_plain.lookup_count, prof_annotated.lookup_count);
+        EXPECT_EQ(prof_plain.overlap_hits, prof_annotated.overlap_hits);
+        EXPECT_EQ(prof_plain.lookup_chain_total, prof_annotated.lookup_chain_total);
+    }
+#endif
+}
+
+TEST(HbgTensorMapReuse, SparseResetClearsAllBucketsAndHighTaskHeadsAfterFreeListReuse) {
+    ChipTensorMap map;
+    // dense_slots = 1024 + 256 = 1280 >= 1024; sparse threshold = 1280 / 4 = 320.
+    ASSERT_TRUE(map.init(1024, 256, 256));
+
+    // Populate multiple buckets and task IDs above 64, including multi-entry task
+    // chains and bucket collisions.
+    const int32_t task_ids[] = {0, 17, 63, 64, 65, 128, 199, 255};
+    for (int32_t i = 0; i < 8; ++i) {
+        const uint64_t addr = 0x100000ULL + static_cast<uint64_t>(i) * 0x1000ULL;
+        map.insert(make_test_tensor(addr, 64), TaskId::make_global(task_ids[i]));
+        // Second entry in the same bucket and on a high task chain.
+        map.insert(make_test_tensor(addr, 32), TaskId::make_global(200 + i));
+    }
+    ASSERT_EQ(map.current_used(), 16);
+    ASSERT_EQ(map.next_entry_idx, 16);
+    ASSERT_EQ(map.free_num, 0);
+
+    // Remove a subset (including a sole high-task entry and bucket heads) to populate free_entry_list.
+    ASSERT_NE(map.task_entry_heads[255], nullptr);
+    map.remove_entry(*map.task_entry_heads[255]);
+    ASSERT_NE(map.task_entry_heads[199], nullptr);
+    map.remove_entry(*map.task_entry_heads[199]);
+    ASSERT_NE(map.task_entry_heads[203], nullptr);
+    map.remove_entry(*map.task_entry_heads[203]);
+    ASSERT_NE(map.task_entry_heads[65], nullptr);
+    map.remove_entry(*map.task_entry_heads[65]);
+    ASSERT_EQ(map.free_num, 4);
+    ASSERT_EQ(map.current_used(), 12);
+
+    // Re-insert from the free list into fresh buckets and high task IDs (>64).
+    map.insert(make_test_tensor(0x300000ULL, 64), TaskId::make_global(70));
+    map.insert(make_test_tensor(0x305000ULL, 64), TaskId::make_global(250));
+    ASSERT_EQ(map.free_num, 2);
+    ASSERT_EQ(map.next_entry_idx, 16);
+    ASSERT_LT(map.next_entry_idx, (map.num_buckets + map.task_entry_capacity) / 4);
+
+    // Re-init with smaller max_tasks=64 keeps storage and triggers sparse reset().
+    ASSERT_TRUE(map.init(1024, 256, 64));
+    EXPECT_EQ(map.max_tasks, 64);
+    EXPECT_EQ(map.task_entry_capacity, 256);
+    EXPECT_EQ(map.current_used(), 0);
+    EXPECT_EQ(map.next_entry_idx, 0);
+    EXPECT_EQ(map.free_num, 0);
+    for (int32_t b = 0; b < 1024; ++b) {
+        EXPECT_EQ(map.buckets[b], nullptr) << "bucket " << b;
+    }
+    for (int32_t t = 0; t < 256; ++t) {
+        EXPECT_EQ(map.task_entry_heads[t], nullptr) << "task head " << t;
+    }
+
+    // Map remains cleanly usable after sparse reset.
+    auto fresh = make_test_tensor(0x100000ULL, 64);
+    TestLookupResult empty_lookup;
+    run_lookup(map, fresh, empty_lookup);
+    EXPECT_EQ(empty_lookup.count, 0);
+
+    map.insert(fresh, TaskId::make_global(12));
+    TestLookupResult after_insert;
+    run_lookup(map, fresh, after_insert);
+    ASSERT_EQ(after_insert.count, 1);
+    EXPECT_EQ(after_insert.entries[0].entry->producer_task_id, TaskId::make_global(12));
 }

@@ -49,19 +49,29 @@ private:
 /**
  * Assertion failure handler.
  */
+#if defined(__GNUC__) || defined(__clang__)
+[[noreturn]] __attribute__((cold)) void assert_impl(const char *condition, const char *file, int line);
+#else
 [[noreturn]] void assert_impl(const char *condition, const char *file, int line);
+#endif
 
 /**
  * debug_assert macro:
  * checks the condition in debug builds and throws with a stack trace on failure.
  * It is a no-op in release builds (NDEBUG).
  */
+#if defined(__GNUC__) || defined(__clang__)
+#define SIMPLER_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define SIMPLER_UNLIKELY(x) (x)
+#endif
+
 #ifdef NDEBUG
 #define debug_assert(cond) ((void)0)
 #else
 #define debug_assert(cond)                          \
     do {                                            \
-        if (!(cond)) {                              \
+        if (SIMPLER_UNLIKELY(!(cond))) {            \
             assert_impl(#cond, __FILE__, __LINE__); \
         }                                           \
     } while (0)
@@ -73,7 +83,7 @@ private:
  */
 #define always_assert(cond)                         \
     do {                                            \
-        if (!(cond)) {                              \
+        if (SIMPLER_UNLIKELY(!(cond))) {            \
             assert_impl(#cond, __FILE__, __LINE__); \
         }                                           \
     } while (0)
