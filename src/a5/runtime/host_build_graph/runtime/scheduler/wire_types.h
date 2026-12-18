@@ -305,7 +305,7 @@ static_assert(
     offsetof(PercounterControl, dma_workspace) + sizeof(PercounterControl::dma_workspace) <=
     offsetof(PercounterControl, cluster_count) + 64
 );
-static_assert(sizeof(PercounterControl) == 1280);
+static_assert(sizeof(PercounterControl) == 1152);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

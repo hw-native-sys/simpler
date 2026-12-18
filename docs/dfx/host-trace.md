@@ -528,17 +528,27 @@ python -m simpler_setup.tools.host_trace server.log host_logs/ \
 
 Only the logs and output path are required. `--runtime` names the L2 Host
 thread for HBG or TMR. Repeated `--run-id` selects native runs across cards
-when all selected invocations map to one parent process. Use `--native-pid` to
-select one worker or disambiguate unrelated processes. Engine, L3 Worker
-and L2 Chip Worker Host processes have separate groups. Recorded operations and
-buffer details share the same physical TID. `--buffer-detail omit` produces a
-compact pipeline view from the same capture. The exporter creates its output
-exclusively and leaves an existing file intact.
+when each selected pipeline identity has dispatch evidence and all matching
+dispatches come from one parent process. A SubTask can add a dispatch and a
+Prepare retry can add a chip invocation. Their counts need not match.
+Use `--native-pid` to select one worker or disambiguate unrelated processes.
+
+Engine, L3 Worker and L2 Chip Worker Host processes have separate groups.
+Recorded operations and buffer details share the same physical TID.
+`--buffer-detail omit` produces a compact pipeline view from the same capture.
+The exporter creates its output exclusively and leaves an existing file intact.
 
 All Host operations stay on their recorded PID/TID. The slot and generation
 are event attributes. The launch-to-completion intervals in
 `metadata.host_async.runs` provide correlation evidence without creating
 overlapping slices on a thread or additional tracks per slot.
+
+A cross-process link requires one dispatch and one chip invocation for the
+recorded run, dispatch ID, pipeline slot and generation before filtering.
+Dispatch IDs are local to a worker. Completion arrows and lifetimes require
+one matching completion in the same parent process with the same run ID,
+dispatch ID, worker ID, task slot and group index. Missing or ambiguous
+evidence leaves the measured intervals visible without an inferred link.
 
 Each dispatch links to the most recent submission for the same process,
 worker level, run and task slot. A grouped submission with `group_index=-1`

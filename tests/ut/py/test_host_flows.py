@@ -27,11 +27,12 @@ def bar(pid, tid, name, start, dur, **args):
 
 
 def test_same_dispatch_links_across_processes_and_keeps_input_immutable():
+    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
     source = dict(
         traceEvents=[
             bar(10, 11, "node.submit", 1, 1, dispatch_id=8),
-            bar(10, 12, "node.dispatch", 3, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(10, 12, "node.activate", 5, 1, dispatch_id=8, slot_id=0, generation=2),
+            bar(10, 12, "node.dispatch", 3, 1, slot_id=0, generation=2, **task),
+            bar(10, 12, "node.activate", 5, 1, **task),
             bar(20, 21, "chip.run.bind", 7, 2, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
         ],
         metadata={},
@@ -82,11 +83,12 @@ def test_each_flow_endpoint_is_inside_its_named_block():
 
 
 def test_duplicate_parent_dispatch_is_not_guessed():
+    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
     source = dict(
         traceEvents=[
-            bar(10, 11, "node.dispatch", 1, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(11, 12, "node.dispatch", 1, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(10, 11, "node.activate", 3, 1, dispatch_id=8, slot_id=0, generation=2),
+            bar(10, 11, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
+            bar(11, 12, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
+            bar(10, 11, "node.activate", 3, 1, **task),
             bar(20, 21, "chip.run.bind", 5, 1, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
         ],
         metadata={},
@@ -155,12 +157,13 @@ def test_crossing_physical_intervals_keep_blocks_and_omit_ambiguous_flow_binding
 
 
 def test_reused_native_dispatch_identity_in_two_children_is_not_guessed():
+    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
     identity = dict(dispatch_id=8, slot_id=0, generation=2, host_invocation=9)
     trace = add_host_flows(
         dict(
             traceEvents=[
-                bar(10, 11, "node.dispatch", 1, 1, dispatch_id=8, slot_id=0, generation=2),
-                bar(10, 11, "node.activate", 3, 1, dispatch_id=8, slot_id=0, generation=2),
+                bar(10, 11, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
+                bar(10, 11, "node.activate", 3, 1, **task),
                 bar(20, 21, "chip.run.bind", 5, 1, **identity),
                 bar(30, 31, "chip.run.bind", 5, 1, **identity),
             ],
