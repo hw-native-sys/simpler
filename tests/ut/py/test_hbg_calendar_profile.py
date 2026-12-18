@@ -456,6 +456,7 @@ def test_l2_function_span_crosses_remote_return_without_splitting_or_double_coun
         ("initial_ready", {"wait_check_rounds": 1}, "Inputs ready on first check"),
         ("ssbuf_mix_release", {}, "SSBUF release"),
         ("hardware_barrier", {}, "HWTS input barrier"),
+        ("hscb_group", {}, "HSCB group wait"),
         ("deferred_completion", {}, "Deferred completion"),
     ],
 )

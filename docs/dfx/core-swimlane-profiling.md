@@ -28,10 +28,9 @@ the per-pipe, per-instruction zoom that sits one level below an L2 task
 block.
 
 A task may be a single kernel or a **mix** — multiple sub-task kernels
-sharing one `args[]` on the 1C2V cluster (1 AIC + up to 2 AIV). Core swimlane
-replays the **whole task together**: a mix runs its AIC + AIV0 + AIV1
-kernels in one combined op, so the trace shows all the cluster's
-sub-cores side by side, not one kernel in isolation.
+sharing one `args[]` on a cluster. One launch replays all participating
+members together, up to one AIC and two AIVs on A2/A3 and A5, or one
+AIC and one AIV on A6.
 
 The hard part of an isolated replay is rebuilding the task's exact
 `args[]` — Tensor descriptors (shape / dtype / strides / start_offset)
@@ -70,7 +69,7 @@ captured args — zero hand-written shapes or scalars.
   source line. Off by default.
 - **Sim or onboard capture** — with a sim `--platform` (`a2a3sim` /
   `a5sim`) the dump runs with no NPU; with an onboard `--platform`
-  (`a2a3` / `a5`) it runs on a real device. The dump only needs arg
+  (`a2a3` / `a5` / `a6`) it runs on a real device. The dump only needs arg
   **geometry**, which sim captures identically to onboard, and the
   replay is camodel either way — so `a2a3sim` is the default and needs
   no NPU and no arch-precheck. Use onboard only for a kernel whose sync
@@ -165,6 +164,28 @@ holds a pointer, so `--set-arg` fills its buffer (`--set-arg 4=512`). See
 Use `--restore-arg 6` instead when a tensor contains a non-uniform
 structure or lookup table that a single fill value cannot represent.
 
+### A6 calendar replay
+
+Use an A6 `host_build_graph` args dump and the matching test file. This
+example builds one 1C1V task offline. Replace the member IDs and grid width
+with those from the selected task.
+
+```bash
+python -m simpler_setup.tools.core_swimlane --platform a6 \
+    --test path/to/test_case.py --dump-json path/to/args_dump.json \
+    --func-id 0,1 --spmd-block-num 54 --no-collect
+```
+
+The wrapper uses the calendar Tensor layout and initializes each member's
+SSBUF context for block zero. The grid width controls the SPMD code path.
+It does not launch 54 blocks. Tensor data starts at zero unless overridden
+with `--set-arg`. A6 does not support `--restore-arg` yet.
+
+Remove `--no-collect` to request a trace with a complete `dav_9201`
+simulator installation, including its matching camodel driver. A successful
+build alone does not verify trace collection. The offline hardware capture
+converter remains A5-only.
+
 ### 3.3 Key flags
 
 | Flag | Meaning |
@@ -172,13 +193,13 @@ structure or lookup table that a single fill value cannot represent.
 | `--test <file.py>` | SceneTest test file (required) |
 | `--func-id A[,B,C]` | The task's **member set** (comma-separated func_ids), required. `--func-id 0` traces the single-kernel task `{0}`; `--func-id 0,1,2` traces that 3-way mix. The set must exactly match a dispatched task's `func_id` array (you wrote the orchestration, so you know the members) |
 | `--task-id <hex>` | Which task instance to replay (default: lowest). Instances of the same mix shape are structurally identical |
-| `--platform <p>` | Dump platform → arch / compile / SoC params (default `a2a3sim`). Sim (`a2a3sim` / `a5sim`) dumps with no NPU; onboard (`a2a3` / `a5`) dumps on `$TASK_DEVICE` (wrap the tool in `task-submit`). The replay is camodel regardless; geometry is identical, so prefer sim. Tensor restoration is supported only on `a2a3` / `a2a3sim` |
+| `--platform <p>` | Dump platform → arch / compile / SoC params (default `a2a3sim`). Sim (`a2a3sim` / `a5sim`) dumps with no NPU; onboard (`a2a3` / `a5` / `a6`) dumps on `$TASK_DEVICE` (wrap the tool in `task-submit`). The replay is camodel regardless; geometry is identical, so prefer sim. Tensor restoration is supported only on `a2a3` / `a2a3sim` |
 | `--device <ID>` | NPU device for an onboard dump + collect. **Auto-supplied** — `task-submit` appends `--device <id>` (also `$TASK_DEVICE`). Sim platforms ignore it |
 | `--case <NAME>` | Pin the dump to one `CASES[*].name`. Omitting it auto-pins the first case that lists `--platform`; pass it to target a smaller case when that first one overflows the camodel. Accepts `ClassName::Case` |
 | `--dump-json <path>` | Reuse an existing `args_dump.json`, skipping the dump re-run. `--restore-arg` requires its selected record payload and sibling `args.bin` |
 | `--restore-arg SLOT` | Restore one tensor's captured `before_dispatch` payload on `a2a3` / `a2a3sim`. Repeatable. The tensor must already be marked with `CoreTaskArgs::dump(...)` in orchestration; scalar/output-only/unmarked/truncated slots are rejected. Cannot target the same slot as `--set-arg`. Do not use with a5 payloads while #1560 is open |
 | `--set-arg SLOT=VALUE` | Override an arg by `args[]` slot. Scalar slot → rewrite value; tensor slot → fill its buffer (integer dtypes). Shrinks a loop count without distortion. Repeatable. By default scalars retain dump values and tensor payloads are zero-filled |
-| `--spmd-block-num N` | `block_num` written into the synthesized SPMD context (slot 48). Default: 1 |
+| `--spmd-block-num N` | `block_num` written into the synthesized SPMD context (TMR slot 48 or A6 SSBUF). Default: 1 |
 | `--debug-line` / `-g` | Compile with `-g` (skip strip) so the trace carries `debug_line` → Insight maps instructions to source lines |
 | `--no-collect` | Stop after workspace generation and smoke build; an onboard dump still uses its locked NPU |
 | `--max-time <sec>` | `task-submit` budget (default 1800) |

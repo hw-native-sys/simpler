@@ -302,6 +302,26 @@ def test_get_or_run_dump_uses_hybrid_without_payload_selector(tmp_path, monkeypa
     assert manifest.name == "args_dump.json"
 
 
+def test_a6_replay_uses_calendar_context_and_one_vector_lane(tmp_path):
+    cfg = core_swimlane.ARCH_CONFIG["a6"]
+    cube = {"name": "cube", "func_id": 0, "core_type": "aic", "source": "cube.cpp"}
+    vec = {"name": "vec", "func_id": 1, "core_type": "aiv", "source": "vec.cpp"}
+    ws = tmp_path / "mix"
+    core_swimlane.generate_workspace(ws, "a6", cfg, [cube, vec], "mix", 0, [], "/pto", block_num=54)
+    kernel = (ws / "replay_kernel.cpp").read_text()
+    assert kernel.count("kernel_entry(args)") == 2
+    assert "percounter_current_context()" in kernel and "local.block_num = 54" in kernel
+    assert "get_subblockid()" not in kernel
+    host = (ws / "replay_host.cpp").read_text()
+    assert "make_tensor_strided" in host and "h_args[48]" not in host
+    cmake = (ws / "CMakeLists.txt").read_text()
+    assert "src/a6/runtime/host_build_graph/runtime" in cmake
+    assert "dav_9201" in cmake and "--cce-aicore-arch=dav-920r1" in cmake
+    # Reusing one V binary twice still requires two physical lanes.
+    with pytest.raises(ValueError, match="1C1V"):
+        core_swimlane.emit_replay_kernel_combined([cube, vec, vec], cfg)
+
+
 def test_replay_cmake_includes_shared_platform_headers():
     cmake = core_swimlane.emit_cmakelists(
         "a2a3",

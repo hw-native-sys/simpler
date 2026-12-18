@@ -2643,9 +2643,9 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     const std::string *aicore_tasks_extension = extension(ChipSwimlaneExtensionSection::AicoreTasks);
     const std::string *scheduler_tasks_extension = extension(ChipSwimlaneExtensionSection::SchedulerTasks);
     const std::string *aicpu_lifecycle_extension = extension(ChipSwimlaneExtensionSection::AicpuLifecycleRecords);
-    constexpr bool calendar =
-        std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
-        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
+    constexpr std::string_view platform{SIMPLER_PLATFORM_NAME};
+    constexpr bool calendar = std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
+                              (platform == "a5" || platform == "a5sim" || platform == "a6");
 
     // Every stream is independently useful for DFX. In particular, a legal
     // HBG can contain only host-side dummy/hidden-allocation records and no
@@ -2734,10 +2734,10 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     // clock_freq_hz drives the cycles→µs conversion (a2a3 = 50 MHz, a5 =
     // 1 GHz — must come from the host, not be hardcoded in python).
     outfile << "  \"metadata\": {\n";
-    // Which runtime minted the records. A task_id carries whichever TaskId layout its
-    // runtime uses and nothing in the value says which, so a reader that decodes one
-    // has to be told; the name is a compile-time property of this host_runtime.so.
+    // The runtime selects the task_id layout. A6 metadata distinguishes 1C1V
+    // from 1C2V when both platforms use the calendar scheduler.
     outfile << "    \"runtime\": \"" << SIMPLER_RUNTIME_NAME << "\",\n";
+    if constexpr (platform == "a6") outfile << "    \"platform\": \"a6\",\n";
     if constexpr (calendar) outfile << "    \"scheduler_model\": \"calendar\",\n";
     if (data.collection.present) {
         outfile << "    \"collection\": {\n";

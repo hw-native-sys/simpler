@@ -123,9 +123,7 @@ KARGS_SLOTS = 50  # MAX_TENSOR_ARGS(16) + MAX_SCALAR_ARGS(32) + 2
 # --cce-aicore-arch (single mix-arch, no -cube/-vec suffix); cce / npu_arch are
 # the standalone-compile prologue macros the kernel headers expect.
 # aiv_lanes_per_block = AIV lanes per AICore cluster (the hardware subblockdim).
-# Both a2a3 and a5 are 1C2V (1 AIC + 2 AIV per cluster), so this is 2; it sizes
-# the AIV context rows in the mix replay. It is a hardware constant, not a
-# per-kernel property — hence it lives here, not in the test.
+# A6 uses a single vector lane and the host_build_graph invocation ABI.
 ARCH_CONFIG = {
     "a2a3": {
         "soc": "dav_2201",
@@ -133,6 +131,14 @@ ARCH_CONFIG = {
         "cce": 220,
         "npu_arch": "PTO_NPU_ARCH_A2A3",
         "aiv_lanes_per_block": 2,
+    },
+    "a6": {
+        "soc": "dav_9201",
+        "aicore_arch": "dav-920r1",
+        "cce": 920,
+        "npu_arch": "PTO_NPU_ARCH_A6",
+        "aiv_lanes_per_block": 1,
+        "runtime": "host_build_graph",
     },
     "a5": {
         "soc": "dav_3510",
@@ -144,22 +150,10 @@ ARCH_CONFIG = {
 }
 
 # --- SPMD context + mix detection (no per-test markers needed) --------------
-# SPMD kernels read an execution context at args slots 48/49 —
-# LocalContext{block_idx, block_num} (48) and GlobalContext{sub_block_id} (49) —
-# which the orchestration builds per dispatch. core_swimlane runs an isolated
-# replay (no orchestration), so it SYNTHESIZES that context host-side. None of
-# its inputs need a per-test marker; they are all derived:
-#   * is-mix      — a cooperative mix kernel is the SAME source compiled for both
-#                   sub-cores, so it appears as an (aic, aiv) incore PAIR sharing
-#                   one source. Detected by load_kernel_meta; everything else
-#                   (incl. independent kernels packed into a mix dispatch, like
-#                   mixed_example) goes through the AIC/AIV-only path.
-#   * block_num   — the selected SPMD task's logical grid width, from
-#                   `--spmd-block-num` (defaults to 1). The args dump does not
-#                   carry slot-48 context; read the real value from the
-#                   orchestration, where it may be task-specific or derived
-#                   from rt_available_cluster_count().
-#   * aiv_lanes_per_block      — the arch's hardware subblockdim (ARCH_CONFIG).
+# Reconstruct block 0 using --spmd-block-num for the logical grid width.
+# TMR passes the contexts in slots 48/49. A6 HBG reads them from each
+# participating lane's SSBUF, so the replay entry initializes them on device.
+# The dump records the actual mix members, including repeated function IDs.
 # The mix path additionally needs ONE incore to declare the full tensor
 # `signature` (so the dump captures the shared args) — a standard CALLABLE
 # field, not a tool-specific one.
@@ -174,7 +168,7 @@ def _first_platform_case(cls, platform):
     always dumps with `--manual include`). None if no case lists the platform.
     Auto-pinning one case makes the dump deterministic (no "run all cases,
     reconstruct from the newest dump dir" ambiguity), and ties the synthesized
-    slot-48 replay to the SAME case the dump ran."""
+    SPMD replay to the SAME case the dump ran."""
     for c in getattr(cls, "CASES", []):
         if platform in c.get("platforms", []):
             return c.get("name")
@@ -589,7 +583,7 @@ def _member_entry_symbol(m):
     return f"l0_f{m['func_id']}_entry"
 
 
-def emit_replay_kernel_combined(members, cfg) -> str:
+def emit_replay_kernel_combined(members, cfg, block_num: int = 1) -> str:
     """Combined replay_entry for a whole mix task (mix-together).
 
     `members` is the mix's incore metadata in func_id (slot) order — each
@@ -601,12 +595,9 @@ def emit_replay_kernel_combined(members, cfg) -> str:
       `#include`d under `#if defined(__DAV_CUBE__)`, the AIV member under
       `#if defined(__DAV_VEC__)`. Different arch variants of one mix-arch
       compile, so the two `kernel_entry`/`get_num_tiles` definitions never
-      clash. The simulator runs both sub-cores from one `<<<1>>>` launch (one
-      block = 1 AIC + 2 AIV), giving a combined swimlane. With one AIV member
-      the vec body has no per-lane guard, so BOTH AIV lanes run it — redundant
-      for a 1-AIV mix, but the faithful behavior for an SPMD mix whose two AIV
-      lanes legitimately run the same kernel (a duplicate func_id collapsed
-      above), each lane differing only by `get_subblockid()`.
+      clash. One launch runs the C and V programs together. On 1C2V
+      hardware a shared V program runs on both lanes, distinguished by
+      get_subblockid(). A6 has only one V lane.
 
     * **B-tier (2 AIV)** — still ONE translation unit, but the two AIV `.cpp`
       share file-scope names (`static get_num_tiles`, `extern "C" kernel_entry`),
@@ -621,6 +612,9 @@ def emit_replay_kernel_combined(members, cfg) -> str:
     in this isolated replay, so inter-core waits are optimistic.
     """
     aic, aiv = _split_cores(members)
+    lanes = cfg["aiv_lanes_per_block"]
+    if lanes == 1 and len(aiv) > lanes:
+        raise ValueError(f"1C{lanes}V cannot replay {len(aic)} AIC and {len(aiv)} AIV members in one task")
     # Two AIV members that share ONE source are the same program on both lanes —
     # whether the orchestration gave them the same func_id (spmd_paged_attention_highperf:
     # aiv0 = aiv1 = PA_AIV → dump `[0,1,1]`) or two distinct func_ids that compile
@@ -633,18 +627,33 @@ def emit_replay_kernel_combined(members, cfg) -> str:
     seen_aiv = set()
     aiv = [m for m in aiv if not (m["source"] in seen_aiv or seen_aiv.add(m["source"]))]
     if len(aic) > 1:
-        raise NotImplementedError(f"{len(aic)} AIC members in one task; 1C2V has a single AIC sub-core")
-    if len(aiv) > 2:
-        raise NotImplementedError(f"{len(aiv)} distinct AIV members in one task; 1C2V has at most 2 AIV sub-cores")
+        raise NotImplementedError(f"{len(aic)} AIC members in one task; 1C{lanes}V has a single AIC sub-core")
+    if len(aiv) > lanes:
+        raise NotImplementedError(
+            f"{len(aiv)} distinct AIV members in one task; 1C{lanes}V has at most {lanes} AIV sub-cores"
+        )
 
     if len(aiv) <= 1:
         # A-tier: single-TU #include path (cube=AIC variant, vec=AIV variant).
+        context = ""
+        context_include = ""
+        if cfg.get("runtime") == "host_build_graph":
+            context_include = '#include "intrinsic.h"\n'
+            context = f"""    auto *ctx = simpler::percounter::percounter_current_context();
+    ctx->local.block_idx = 0;
+    ctx->local.block_num = {block_num};
+    ctx->global.sub_block_id = 0;
+    ctx->global.async_present = 0;
+    ctx->async_touched = 0;
+"""
+
         def arch_section(arch_macro, member):
             if member is None:
                 return "", f"#if defined({arch_macro})\n    // no member on this sub-core.\n#endif"
-            inc = f'#if defined({arch_macro})\n{_prologue(cfg)}#include "{member["source"]}"\n#endif\n'
+            inc = f'#if defined({arch_macro})\n{_prologue(cfg)}{context_include}#include "{member["source"]}"\n#endif\n'
             body = (
                 f"#if defined({arch_macro})\n"
+                f"{context}"
                 f"    kernel_entry(args);  // func_id={member['func_id']} {member['name']} ({member['core_type']})\n"
                 f"#endif"
             )
@@ -823,7 +832,75 @@ def _emit_tensor_alloc_descs(args):
     return alloc, descs, argrow, frees
 
 
-def emit_replay_host(tensor_count: int, args, block_num: int = 1) -> str:
+_HBG_DESCRIPTOR = """\
+#include "host_build_graph/tensor.h"
+
+static_assert(sizeof(simpler::hbg::Tensor) == 128);
+static void make_desc(void *dst128, uint64_t dev_addr, uint64_t buf_bytes,
+                      uint64_t start_offset, const uint32_t *shapes,
+                      const uint32_t *strides, uint32_t ndims, uint8_t dtype_raw,
+                      uint8_t) {
+    auto desc = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(dev_addr), shapes, strides, ndims, static_cast<DataType>(dtype_raw));
+    desc.start_offset = start_offset;
+    desc.buffer.size = buf_bytes;
+    memcpy(dst128, &desc, sizeof(desc));
+}
+"""
+
+_TMR_DESCRIPTOR = """\
+// 128B TMR Tensor descriptor:
+//   buffer.addr@0 buffer.size@8 start_offset@24 ndims@36 dtype@40
+//   is_contiguous@42 shapes@44 strides@72.
+static void make_desc(void *dst128, uint64_t dev_addr, uint64_t buf_bytes,
+                      uint64_t start_offset, const uint32_t *shapes,
+                      const uint32_t *strides, uint32_t ndims, uint8_t dtype_raw,
+                      uint8_t is_contig) {
+    uint8_t b[128];
+    memset(b, 0, sizeof(b));
+    *reinterpret_cast<uint64_t *>(b + 0) = dev_addr;
+    *reinterpret_cast<uint64_t *>(b + 8) = buf_bytes;
+    *reinterpret_cast<uint64_t *>(b + 24) = start_offset;
+    *reinterpret_cast<int32_t *>(b + 32) = 0;
+    *reinterpret_cast<uint32_t *>(b + 36) = ndims;
+    b[40] = dtype_raw;
+    b[42] = is_contig;
+    for (uint32_t i = 0; i < ndims; ++i)
+        *reinterpret_cast<uint32_t *>(b + 44 + 4 * i) = shapes[i];
+    for (uint32_t i = 0; i < ndims; ++i)
+        *reinterpret_cast<uint32_t *>(b + 72 + 4 * i) = strides[i];
+    memcpy(dst128, b, sizeof(b));
+}
+"""
+
+
+def _tmr_context(block_num):
+    return f"""\
+    // SPMD context at slots 48/49 — built unconditionally. Harmless for
+    // positional kernels (they ignore 48/49); required for SPMD kernels that
+    // read get_block_idx / get_block_num / get_sub_block_id, which would
+    // otherwise dereference a null context. block_idx=0 traces a representative
+    // block. block_num={block_num} comes from --spmd-block-num; 1 models a
+    // single-block path, while SPMD branch/grid-stride fidelity requires the
+    // real grid width.
+    uint8_t h_local[64] = {{0}};   // LocalContext: block_idx@0, block_num@4
+    *reinterpret_cast<int32_t *>(h_local + 0) = 0;
+    *reinterpret_cast<int32_t *>(h_local + 4) = {block_num};
+    uint8_t h_global[16] = {{0}};  // GlobalContext: sub_block_id@0 = 0
+    void *d_local = nullptr, *d_global = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_local, sizeof(h_local), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemcpy(d_local, sizeof(h_local), h_local, sizeof(h_local), ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMalloc(&d_global, sizeof(h_global), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemcpy(d_global, sizeof(h_global), h_global, sizeof(h_global), ACL_MEMCPY_HOST_TO_DEVICE));
+    h_args[48] = (int64_t)(uintptr_t)d_local;
+    h_args[49] = (int64_t)(uintptr_t)d_global;
+"""
+
+
+def emit_replay_host(tensor_count: int, args, block_num: int = 1, *, hbg: bool = False) -> str:
+    descriptor = _HBG_DESCRIPTOR if hbg else _TMR_DESCRIPTOR
+    context = "" if hbg else _tmr_context(block_num)
+    context_free = "" if hbg else "    aclrtFree(d_local);\n    aclrtFree(d_global);"
     alloc, descs, argrow, free_list = _emit_tensor_alloc_descs(args)
     for a in args:
         if a["kind"] == "scalar":
@@ -850,29 +927,7 @@ def emit_replay_host(tensor_count: int, args, block_num: int = 1) -> str:
         }}                                                                     \\
     }} while (0)
 
-// 128B TMR Tensor descriptor:
-//   buffer.addr@0 buffer.size@8 start_offset@24 ndims@36 dtype@40
-//   is_contiguous@42 shapes@44 strides@72.
-static void make_desc(void *dst128, uint64_t dev_addr, uint64_t buf_bytes,
-                      uint64_t start_offset, const uint32_t *shapes,
-                      const uint32_t *strides, uint32_t ndims, uint8_t dtype_raw,
-                      uint8_t is_contig) {{
-    uint8_t b[128];
-    memset(b, 0, sizeof(b));
-    *reinterpret_cast<uint64_t *>(b + 0) = dev_addr;
-    *reinterpret_cast<uint64_t *>(b + 8) = buf_bytes;
-    *reinterpret_cast<uint64_t *>(b + 24) = start_offset;
-    *reinterpret_cast<int32_t *>(b + 32) = 0;
-    *reinterpret_cast<uint32_t *>(b + 36) = ndims;
-    b[40] = dtype_raw;
-    b[42] = is_contig;
-    for (uint32_t i = 0; i < ndims; ++i)
-        *reinterpret_cast<uint32_t *>(b + 44 + 4 * i) = shapes[i];
-    for (uint32_t i = 0; i < ndims; ++i)
-        *reinterpret_cast<uint32_t *>(b + 72 + 4 * i) = strides[i];
-    memcpy(dst128, b, sizeof(b));
-}}
-
+{descriptor}
 extern "C" void launch_replay(void *args, void *stream);
 
 int main() {{
@@ -899,25 +954,7 @@ int main() {{
     std::vector<int64_t> h_args(kArgsSlots, 0);
 {chr(10).join(argrow)}
 
-    // SPMD context at slots 48/49 — built unconditionally. Harmless for
-    // positional kernels (they ignore 48/49); required for SPMD kernels that
-    // read get_block_idx / get_block_num / get_sub_block_id, which would
-    // otherwise dereference a null context. block_idx=0 traces a representative
-    // block. block_num={block_num} comes from --spmd-block-num; 1 models a
-    // single-block path, while SPMD branch/grid-stride fidelity requires the
-    // real grid width.
-    uint8_t h_local[64] = {{0}};   // LocalContext: block_idx@0, block_num@4
-    *reinterpret_cast<int32_t *>(h_local + 0) = 0;
-    *reinterpret_cast<int32_t *>(h_local + 4) = {block_num};
-    uint8_t h_global[16] = {{0}};  // GlobalContext: sub_block_id@0 = 0
-    void *d_local = nullptr, *d_global = nullptr;
-    ACL_CHECK(aclrtMalloc(&d_local, sizeof(h_local), ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMemcpy(d_local, sizeof(h_local), h_local, sizeof(h_local), ACL_MEMCPY_HOST_TO_DEVICE));
-    ACL_CHECK(aclrtMalloc(&d_global, sizeof(h_global), ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMemcpy(d_global, sizeof(h_global), h_global, sizeof(h_global), ACL_MEMCPY_HOST_TO_DEVICE));
-    h_args[48] = (int64_t)(uintptr_t)d_local;
-    h_args[49] = (int64_t)(uintptr_t)d_global;
-
+{context}
     void *d_args = nullptr;
     ACL_CHECK(aclrtMalloc(&d_args, kArgsSlots * sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMemcpy(d_args, kArgsSlots * sizeof(int64_t), h_args.data(),
@@ -929,8 +966,7 @@ int main() {{
 
 {frees}
     aclrtFree(d_tensors);
-    aclrtFree(d_local);
-    aclrtFree(d_global);
+{context_free}
     aclrtFree(d_args);
     aclrtDestroyStream(stream);
     aclrtResetDevice(device_id);
@@ -945,6 +981,8 @@ def emit_cmakelists(arch: str, name: str, cfg, debug: bool = False, extra_includ
     # debug_line survives -> Insight can map instructions to source lines.
     link_opts = "-Wl,-z,relro -Wl,-z,now" if debug else "-s -Wl,-z,relro -Wl,-z,now"
     dbg_flag = "\n    -g" if debug else ""
+    runtime = cfg.get("runtime", "tensormap_and_ringbuffer")
+    hbg_include = "\n    ${REPO_ROOT}/src/common" if runtime == "host_build_graph" else ""
     extra_includes = "\n".join(f'    "{include_dir}"' for include_dir in (extra_include_dirs or []))
     return f"""\
 cmake_minimum_required(VERSION 3.16)
@@ -995,10 +1033,10 @@ set(CMAKE_CPP_COMPILE_OPTIONS
 set(COMMON_INCLUDES
     ${{PTO_ISA_ROOT}}/include
     ${{PTO_ISA_ROOT}}/include/pto
-    ${{REPO_ROOT}}/src/{arch}/runtime/tensormap_and_ringbuffer/runtime
-    ${{REPO_ROOT}}/src/{arch}/runtime/tensormap_and_ringbuffer/common
+    ${{REPO_ROOT}}/src/{arch}/runtime/{runtime}/runtime
+    ${{REPO_ROOT}}/src/{arch}/runtime/{runtime}/common
     ${{REPO_ROOT}}/src/common/platform/include
-    ${{REPO_ROOT}}/src/common/task_interface
+    ${{REPO_ROOT}}/src/common/task_interface{hbg_include}
     ${{REPO_ROOT}}/src/{arch}/platform/include
     ${{REPO_ROOT}}/simpler_setup/incore
     ${{ASCEND_HOME_PATH}}/pkg_inc
@@ -1102,11 +1140,12 @@ def generate_workspace(  # noqa: PLR0913
     ws.mkdir(parents=True, exist_ok=True)
     # One combined replay_entry for the whole mix task (cube=AIC member, vec=AIV
     # member), driven by ONE shared args[] and a single-block `<<<1>>>` launch
-    # (one block = 1 AIC + 2 AIV sub-cores). A single-kernel task is just a mix
-    # of size 1.
-    (ws / "replay_kernel.cpp").write_text(emit_replay_kernel_combined(members, cfg))
+    # using the selected architecture's vector lane count.
+    (ws / "replay_kernel.cpp").write_text(emit_replay_kernel_combined(members, cfg, block_num))
     (ws / "replay_launch.cpp").write_text(emit_replay_launch())
-    (ws / "replay_host.cpp").write_text(emit_replay_host(tensor_count, args, block_num))
+    (ws / "replay_host.cpp").write_text(
+        emit_replay_host(tensor_count, args, block_num, hbg=cfg.get("runtime") == "host_build_graph")
+    )
     extra_include_dirs = list(
         dict.fromkeys(include_dir for member in members for include_dir in member.get("extra_include_dirs", []))
     )
@@ -1431,7 +1470,7 @@ def _replay_main(argv: list[str]) -> None:
         default="a2a3sim",
         help="dump platform (default a2a3sim). Sim variants "
         "(a2a3sim/a5sim) need no NPU. Onboard variants "
-        "(a2a3/a5) run the dump on a real device — wrap the "
+        "(a2a3/a5/a6) run the dump on a real device — wrap the "
         "whole tool in task-submit so the dump and collect "
         "share the locked $TASK_DEVICE. Required for kernels "
         "whose sync idiom (e.g. manual prod.record()) only "
@@ -1497,7 +1536,7 @@ def _replay_main(argv: list[str]) -> None:
         default=None,
         metavar="N",
         help="block_num written into the synthesized SPMD LocalContext "
-        "(slot 48). Default: 1. The args dump does not carry this context. "
+        "(TMR slot 48 or A6 SSBUF). Default: 1. The args dump does not carry this context. "
         "For kernels that branch/stride on block_num, pass the selected "
         "task's real logical grid width from its orchestration.",
     )
@@ -1537,8 +1576,12 @@ def _replay_main(argv: list[str]) -> None:
     cfg = ARCH_CONFIG.get(arch)
     if cfg is None:
         ap.error(f"unsupported arch {arch} (from {args.platform}); supported: {', '.join(ARCH_CONFIG)}")
-    if restore_slots and arch == "a5":
-        ap.error("--restore-arg does not support a5/a5sim tensor payload while #1560 is open")
+    restore_errors = {
+        "a5": "--restore-arg does not support a5/a5sim tensor payload while #1560 is open",
+        "a6": "--restore-arg requires validated A6 tensor payloads; use metadata-only replay",
+    }
+    if restore_slots and arch in restore_errors:
+        ap.error(restore_errors[arch])
 
     func_id_list = [int(x) for x in args.func_id.split(",")]
     meta = load_kernel_meta(test_path, func_id_list[0], args.platform)
@@ -1553,7 +1596,7 @@ def _replay_main(argv: list[str]) -> None:
     selected_case = args.case or meta["auto_case"]
     if not args.case and meta["auto_case"]:
         print(f"[core_swimlane] no --case; auto-pinned first {args.platform} case: {meta['auto_case']}")
-    # block_num for the synthesized slot-48 LocalContext. An SPMD cohort sizes
+    # block_num for the synthesized LocalContext. An SPMD cohort sizes
     # itself from rt_available_cluster_count() on device, so its width is not
     # readable from the test file; pass --spmd-block-num to replay one. Default
     # 1 is a non-SPMD single block.
