@@ -118,6 +118,8 @@ struct OrchestratorState final {
     std::vector<int32_t> phase_anchors;
     std::vector<TaskClusterAffinity> cluster_affinities;
     bool supports_cluster_affinity{false};
+    std::vector<DirectRunChainRegistration> direct_run_chains;
+    std::vector<DirectRunRoleShapeV1> direct_run_role_shapes;
 
     // === ARGUMENT POOLS (host-only) ===
     // The mirror's three argument pools and the next free element in each. A submit

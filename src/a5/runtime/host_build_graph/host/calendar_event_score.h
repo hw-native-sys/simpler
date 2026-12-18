@@ -54,6 +54,7 @@ struct CalendarEventLayout {
     const std::vector<CalendarLocalJoin> &joins;
     const range_calendar_detail::CalendarWaitPlan &waits;
     const std::vector<CalendarRowProtocol> &protocol;
+    const std::vector<bool> *direct_interior_rows{nullptr};  // p > 0 inside an active CalendarDirectRun (0 CALLR tax)
 };
 
 struct CalendarCriticalPathBreakdown {
@@ -508,11 +509,23 @@ inline bool replay_calendar_events(
             const size_t entry = graph.add_event();
             const size_t occupancy_end = graph.add_event();
             const size_t retire = graph.add_event();
-            graph.link(previous_retire, arrival, costs.row_prepare_cycles, CalendarEventEdgeKind::Wrapper);
+            const bool direct_interior = execution != nullptr && execution->direct_interior_rows != nullptr &&
+                                         i < execution->direct_interior_rows->size() &&
+                                         (*execution->direct_interior_rows)[i];
+            graph.link(
+                previous_retire, arrival, direct_interior ? 0ULL : costs.row_prepare_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::Wrapper
+            );
             const auto row_duration = row_cost(row_costs, plan.logical_row_by_packed[i]);
-            graph.link(ready, entry, costs.entry_cycles, CalendarEventEdgeKind::WrapperEntry);
+            graph.link(
+                ready, entry, direct_interior ? 0ULL : costs.entry_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::WrapperEntry
+            );
             graph.link(entry, occupancy_end, row_duration.occupancy_cycles, CalendarEventEdgeKind::Service);
-            graph.link(occupancy_end, retire, costs.retire_after_occupancy_cycles, CalendarEventEdgeKind::Wrapper);
+            graph.link(
+                occupancy_end, retire, direct_interior ? 0ULL : costs.retire_after_occupancy_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::Wrapper
+            );
             size_t protocol_gate = initial;
             if (execution != nullptr) {
                 const auto &signals = execution->protocol[i];

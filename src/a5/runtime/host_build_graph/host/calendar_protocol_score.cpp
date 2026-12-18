@@ -116,7 +116,7 @@ bool evaluate_calendar_protocol(
 bool evaluate_calendar_dual_pass_lp(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, CalendarDualPassLpMetrics *metrics, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared, const std::vector<bool> *direct_interior_rows
 ) {
     using namespace range_calendar_detail;
     calendar_detail::Shape shape;
@@ -132,7 +132,7 @@ bool evaluate_calendar_dual_pass_lp(
     std::vector<CalendarRowProtocol> rows;
     if (!build_calendar_row_protocols(phase, clusters, plan, *prepared, rows)) return false;
     const auto &layout = prepared->layout;
-    const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};
+    const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows, direct_interior_rows};
     return calendar_detail::replay_calendar_dual_pass_lp(
         phase.tasks, clusters, plan, costs, shape, events, allow_fused_fanins, &executable, *metrics
     );

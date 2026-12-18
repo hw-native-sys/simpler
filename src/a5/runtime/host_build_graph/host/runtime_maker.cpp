@@ -1209,6 +1209,8 @@ int32_t run_host_orchestration(
     plan.total_tasks = total_tasks;
     plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.cluster_affinities = std::move(orchestrator.cluster_affinities);
+    plan.direct_run_chains = std::move(orchestrator.direct_run_chains);
+    plan.direct_run_role_shapes = std::move(orchestrator.direct_run_role_shapes);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64

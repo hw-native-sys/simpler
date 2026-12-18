@@ -318,6 +318,78 @@ static const OrchOps s_orch_ops = {
             entry.lease_space_mask = space_mask;
             aff.push_back(entry);
         },
+    .register_direct_run_chain =
+        [](OrchContext *ctx, uint32_t entry_func_id, uint16_t role, uint32_t run_flags, const int64_t *task_ids,
+           uint16_t count) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain",
+                    "DirectRun chain registration is not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain",
+                    "DirectRun chain registration is not supported on this backend"
+                );
+                return;
+            }
+            if (task_ids == nullptr || count < 2) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain", "invalid chain task list (count=%u)",
+                    static_cast<unsigned>(count)
+                );
+                return;
+            }
+            DirectRunChainRegistration reg{};
+            reg.entry_func_id = entry_func_id;
+            reg.role = role;
+            reg.run_flags = run_flags;
+            reg.task_ids.reserve(count);
+            for (uint16_t i = 0; i < count; ++i) {
+                if (task_ids[i] < 0 || task_ids[i] > INT32_MAX) {
+                    ctx->orchestrator->report_fatal(
+                        SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain", "invalid task_id=%" PRId64,
+                        task_ids[i]
+                    );
+                    return;
+                }
+                reg.task_ids.push_back(static_cast<int32_t>(task_ids[i]));
+            }
+            ctx->orchestrator->direct_run_chains.push_back(std::move(reg));
+        },
+    .set_direct_run_role_shape_v1 =
+        [](OrchContext *ctx, uint32_t entry_func_id, uint32_t role_program, const char *json, uint32_t bytes) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "DirectRun role shape registration is not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "DirectRun role shape registration is not supported on this backend"
+                );
+                return;
+            }
+            if (json == nullptr || bytes == 0 || bytes > (1U << 20)) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "invalid role shape JSON payload (bytes=%u)", bytes
+                );
+                return;
+            }
+            DirectRunRoleShapeV1 shape{};
+            shape.entry_func_id = entry_func_id;
+            shape.role_program = role_program;
+            shape.json.assign(json, bytes);
+            ctx->orchestrator->direct_run_role_shapes.push_back(std::move(shape));
+        },
 };
 
 // =============================================================================

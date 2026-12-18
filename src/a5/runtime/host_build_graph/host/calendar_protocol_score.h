@@ -26,7 +26,8 @@ bool evaluate_calendar_protocol(
 bool evaluate_calendar_dual_pass_lp(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, CalendarDualPassLpMetrics *metrics, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared = nullptr
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared = nullptr,
+    const std::vector<bool> *direct_interior_rows = nullptr
 );
 
 }  // namespace simpler::percounter

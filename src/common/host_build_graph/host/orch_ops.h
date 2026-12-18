@@ -110,4 +110,11 @@ struct OrchOps {
     void (*set_task_cluster_lease)(
         OrchContext *ctx, int64_t consumer_task_id, int64_t producer_task_id, uint8_t space_mask
     ){nullptr};
+    void (*register_direct_run_chain)(
+        OrchContext *ctx, uint32_t entry_func_id, uint16_t role, uint32_t run_flags, const int64_t *task_ids,
+        uint16_t count
+    ){nullptr};
+    void (*set_direct_run_role_shape_v1)(
+        OrchContext *ctx, uint32_t entry_func_id, uint32_t role_program, const char *json, uint32_t bytes
+    ){nullptr};
 };

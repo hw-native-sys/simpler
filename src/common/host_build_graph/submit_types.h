@@ -18,6 +18,11 @@
 
 #pragma once
 
+#ifdef __cplusplus
+#include <string>
+#include <vector>
+#endif
+
 #include <stdint.h>
 
 #include "common/lane_mask.h"
@@ -216,4 +221,21 @@ struct TaskClusterAffinity {
     bool fixed_cluster{false};
     int32_t lease_producer{-1};
     uint8_t lease_space_mask{0};
+};
+
+// Additive per-role direct-call chain registration (RUN_ABI v1).
+// Original DAG, TaskId, and typed kernel ABI remain untouched; runtime verifies
+// physical lane placement and falls back cleanly before START if any condition fails.
+struct DirectRunChainRegistration {
+    uint32_t entry_func_id{0};
+    uint16_t role{0};
+    uint32_t run_flags{0};
+    std::vector<int32_t> task_ids;
+};
+
+// Compiler-emitted role-program shape and prefetch validation record (RUN_ABI v1).
+struct DirectRunRoleShapeV1 {
+    uint32_t entry_func_id{0};
+    uint32_t role_program{0};
+    std::string json;
 };
