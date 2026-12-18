@@ -169,7 +169,8 @@ from the endpoint grant.
 - The **active lane** accepts ordinary tasks from the FIFO head.
   `idle()` refers to this lane.
 - A **staged lane** holds an eligible single NEXT_LEVEL task from a
-  prepared successor. Staging follows FIFO order on the target worker.
+  prepared successor Run or a ready task within a nested L3 Run.
+  Staging follows FIFO order on the target worker.
   Early activation preserves the task's staged lane while the predecessor
   owns the active lane. FIFO promotion moves the task to the active lane.
 - Groups dispatch together after FIFO promotion.
@@ -243,8 +244,9 @@ Resource reports can tighten or widen admission within that bound at
 physical retirement. See [automatic admission](task-flow.md#automatic-run-admission).
 
 A nested Worker follows its own runtime grant. Remote endpoints have one
-ordered command lane. Standalone A2/A3 Direct MPI L2 endpoints with a TMR
-or HBG grant above one can also stage up to `grant - 1` successors.
+ordered command lane. A2/A3 Direct MPI L2 endpoints with a TMR or HBG
+grant above one can also stage up to `grant - 1` successors under a
+standalone or nested L3.
 The scheduler tracks capacity by logical worker ID and uses the minimum
 across devices. See [Direct MPI L2 staging](remote-l3-worker-design/protocol.md#direct-mpi-l2-staging).
 

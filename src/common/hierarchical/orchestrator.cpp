@@ -748,6 +748,18 @@ RunId Orchestrator::active_run_id() const {
     return active_run_id_;
 }
 
+uint32_t Orchestrator::nested_depth(RunId id) const {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    if (run_fifo_.size() != 1 || !dispatchable_locked(id)) return 0;
+    const auto &run = *runs_.at(id);
+    std::lock_guard<std::mutex> run_lk(run.completion_mu);
+    if (!run.submission_closed || run.submission_failed || run.first_error || run.cancel_cleanup_failed) return 0;
+    // Run retirement normally folds these reports. A long parent request
+    // needs the latest physical credit before it has itself retired.
+    const auto sets = folded_endpoint_capacity_locked();
+    return sets ? std::min(sets, run_resources_.granted()) : admission_depth_;
+}
+
 bool Orchestrator::preparable_locked(const RunState &run) const {
     return run.phase.load(std::memory_order_acquire) == RunPhase::PREPARED &&
            !run.parent_cancel_requested.load(std::memory_order_acquire) && run_resources_.owns(run.lease);

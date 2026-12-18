@@ -207,6 +207,8 @@ def test_l4_deployment_declares_callable_targets_before_init(platform, runtime, 
             assert child.platform == chip.platform == platform
             assert child.runtime == chip.runtime == runtime
             assert child.comm_profile == chip.comm_profile == profile
+            assert not runtime_mod._supports_l2_staging(launch.topology, child)
+            assert runtime_mod._supports_l2_staging(launch.topology, chip) == (platform in ("a2a3", "a2a3sim"))
         declaration["children"].clear()
         worker.register(ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[]))
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
@@ -1319,6 +1321,7 @@ def test_mpi_staging_grant_accounts_for_local_ranks_shared_memory_and_receipts(m
     shm = SimpleNamespace(f_bavail=7, f_frsize=budget)
     monkeypatch.setattr(limits.os, "statvfs", lambda _path: shm, raising=False)
     assert limits.mpi_staging_limit(2, budget) == 8
+    assert limits.mpi_staging_limit(2, budget, host_routes=4) == 4
     assert limits.mpi_staging_limit(2, budget, executor=True) == 3
     assert limits.mpi_staging_limit(2, 2 * (limits.FRAME_HEADER_BYTES + 1)) == 2
     shm.f_bavail = 1
