@@ -7,11 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Real resident MLA component chain, explicitly outside full-layer acceptance."""
+"""Standalone MLA Prolog on four Devices with resident replay and parallel QA and KV dispatch."""
 
 import json
 from collections import Counter
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,7 +18,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.mla_prolog import application, golden
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import FIELDS as HC_FIELDS
@@ -37,32 +36,15 @@ pytestmark = [
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),
 ]
-SHAPES = dict(
-    y=((8, 64), "bf16"),
-    norm=((8, 64), "bf16"),
-    qa=((8, 1280), "bf16"),
-    coefficients=((8, 24), "f4"),
-    qr_codes=((128,), "u1"),
-    qr_scales=((4,), "u1"),
-    projected_query=((8, 512), "bf16"),
-    kv_codes=((8, 128), "u1"),
-    kv_scales=((8, 4), "u1"),
-    kv_sum=((8, 512), "f4"),
-    query=((32, 512), "bf16"),
-    window=((256, 544), "u1"),
-)
 
 
-def _window_override(inputs, directory):
-    directory.mkdir()
-    options = inputs["options"]
-    original = Path(options["cache_capture"]) / "initial.bin"
-    initial = np.roll(np.fromfile(original, "u1").reshape(256, 544), 1, axis=0)
-    initial.tofile(directory / "initial.bin")
-    slots = np.array([17, 21, 0, 255, 15, 2, 8, 17], dtype="<u4")
-    slots.tofile(directory / "slots.bin")
-    inputs["options"] = dict(options, layer=0, rotated_cache_by_layer={"0": directory})
-    return initial, slots
+def _read_outputs(worker, binding):
+    # The public qr_scales endpoint holds the gathered Q input. Also read the producer's four-byte shards.
+    endpoints = dict(binding.outputs, qr_scale_shards=binding.qa.output_endpoints["qr_scales"])
+    return {
+        name: {rank: read(worker, endpoint, dtype, shape) for rank, endpoint in endpoints[name].items()}
+        for name, (_, shape, dtype) in golden.OUTPUTS.items()
+    }
 
 
 def _check_placement(worker, binding, device_ids, qa_cores, kv_cores):
@@ -147,107 +129,102 @@ def _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode
     assert seen == {(digest, device): count for digest, (count, _) in launches.items() for device in device_ids}
 
 
-def _check_window_writeback(worker, shards, windows, initial, slots):
-    kv = np.stack([read(worker, shards[rank], "u1", (136,)) for rank in range(32)]).reshape(8, 4, 136)
-    records = np.concatenate((kv[:, :, :128].reshape(8, 512), kv[:, :, 128:].reshape(8, 32)), axis=1)
-    assert not np.array_equal(records[0], records[-1])
-    updated = initial.copy()
-    for slot, record in zip(slots, records, strict=True):
-        updated[slot] = record
-    for window in windows.values():
-        np.testing.assert_array_equal(window, updated)
+def _run_twice(worker, handles, binding, tmp_path, device_ids, qa_cores, kv_cores, query_mode, chip_level):
+    _check_placement(worker, binding, device_ids, qa_cores, kv_cores)
+    assert "qr" not in binding.qa.output_endpoints
+    assert binding.qa.input_endpoints["qa"] == binding.front.output_endpoints["qa"]
+    assert binding.cache.input_endpoints["kv_sum"] == {
+        rank: binding.qkv.output_endpoints["kv_sum"][rank] for rank in range(32)
+    }
+    assert binding.cache.input_endpoints["rotation"] == binding.qkv.output_endpoints["kv_rotation"]
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    previous = None
+    for iteration in range(2):
+        trace = tmp_path / "trace" / str(iteration)
+        config.output_prefix = str(trace)
+        run = program.launch(worker, handles, binding, config)
+        run.wait(timeout=3600)
+        if chip_level:
+            _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, query_mode)
+        codes = binding.qa.output_endpoints["qr_codes"]
+        scales = binding.qa.output_endpoints["qr_scales"]
+        source = program.qr_source(codes, dict(reversed(tuple(scales.items()))), run)
+        assert source["shards"] == [
+            dict(owner=rank, row=rank // 10, column=128 * (rank % 10), payload=codes[rank], scale=scales[rank])
+            for rank in range(80)
+        ]
+        actual = _read_outputs(worker, binding)
+        if previous is not None:
+            for name, owners in actual.items():
+                assert owners.keys() == previous[name].keys()
+                for rank, value in owners.items():
+                    np.testing.assert_array_equal(value, previous[name][rank], err_msg=f"{name}[{rank}]")
+        previous = actual
+    return previous
 
 
-@pytest.mark.parametrize("case", (*application.cases, "duplicate_window_slots", "swapped_cores"))
-def test_mla_prolog_component_chain(request, case, tmp_path, native_profile, st_platform, st_device_ids):
-    duplicate_slots = case == "duplicate_window_slots"
-    swapped = case == "swapped_cores"
-    inputs = golden.make_inputs("component_chain" if duplicate_slots or swapped else case)
+def _check_overwritten_shard(case, views):
+    # Token 7 overwrites token 0 at slot 17. Corrupt only token 0, keeping every final window intact.
+    shards = views["kv_shards"].copy()
+    assert not np.array_equal(shards[0], shards[28])
+    np.testing.assert_array_equal(views["window"][FA_GROUPS[0][0]][17, :128], shards[28][:128])
+    shards[0] = shards[0].copy()
+    shards[0][0] ^= 1
+    errors, _ = application.final_checks["operator_precision"](case, dict(views, kv_shards=shards))
+    assert len(errors) == 1 and "kv_shards" in errors[0], errors
+
+
+@pytest.mark.parametrize("case", application.cases)
+def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_device_ids):
     qa_cores = [list(range(20)) for _ in range(4)]
     kv_cores = [list(range(20, 30)) for _ in range(4)]
+    swapped = case == "swapped_cores"
     if swapped:
         qa_cores[0][0], qa_cores[0][12] = qa_cores[0][12], qa_cores[0][0]
         kv_cores[0][0], kv_cores[0][7] = kv_cores[0][7], kv_cores[0][0]
     device_ids = tuple(st_device_ids)
-    if duplicate_slots:
-        initial, slots = _window_override(inputs, tmp_path / "cache_override")
-    built = program.build(st_platform, build_dir=str(tmp_path / "build"))
+    built = application.build_spec(st_platform, build_dir=str(tmp_path / "build"))
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
     try:
         handles = program.register(worker, built)
         worker.init()
-        placement = dict(qa_cores=qa_cores, kv_cores=kv_cores) if swapped else {}
-        binding = program.deploy(worker, inputs, built=built, device_ids=device_ids, **placement)
-        _check_placement(worker, binding, device_ids, qa_cores, kv_cores)
-        assert "qr" not in binding.qa.output_endpoints
-        assert binding.qa.input_endpoints["qa"] == binding.front.output_endpoints["qa"]
-        assert binding.cache.input_endpoints["kv_sum"] == {
-            rank: binding.qkv.output_endpoints["kv_sum"][rank] for rank in range(32)
-        }
-        assert binding.cache.input_endpoints["rotation"] == binding.qkv.output_endpoints["kv_rotation"]
-        expected = golden.reference(inputs)
-        previous = None
-        config = CallConfig()
-        config.enable_chip_swimlane = requested_chip_level(request)
-        for iteration in range(2):
-            trace = tmp_path / "trace" / str(iteration)
-            config.output_prefix = str(trace)
-            run = program.launch(worker, handles, binding, config)
-            run.wait(timeout=3600)
-            if config.enable_chip_swimlane:
-                _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, 137 if binding.compensated else 17)
-            codes = binding.qa.output_endpoints["qr_codes"]
-            scales = binding.qa.output_endpoints["qr_scales"]
-            source = program.qr_source(codes, dict(reversed(tuple(scales.items()))), run)
-            assert source["shards"] == [
-                dict(owner=rank, row=rank // 10, column=128 * (rank % 10), payload=codes[rank], scale=scales[rank])
-                for rank in range(80)
-            ]
-            actual = {
-                name: {
-                    rank: read(worker, endpoint, dtype, shape)
-                    for rank, endpoint in (
-                        binding.qa.output_endpoints[name]
-                        if name in ("qr_codes", "qr_scales")
-                        else binding.outputs[name]
-                    ).items()
-                }
-                for name, (shape, dtype) in SHAPES.items()
-            }
-            results = golden.check(actual, expected)
-            assert all(result["passed"] for result in results.values()), json.dumps(
-                {name: value for name, value in results.items() if not value["passed"]}
+        views = {}
+        chip_level = requested_chip_level(request)
+        groups = {}
+
+        def run(inputs):
+            placement = dict(qa_cores=qa_cores, kv_cores=kv_cores) if swapped else {}
+            binding = application.deploy(worker, inputs, built=built, device_ids=device_ids, **placement)
+            query_mode = 137 if inputs["compensated_wq_b"] else 17
+            actual = _run_twice(
+                worker, handles, binding, tmp_path, device_ids, qa_cores, kv_cores, query_mode, chip_level
             )
-            if duplicate_slots:
-                _check_window_writeback(worker, binding.outputs["kv_shards"], actual["window"], initial, slots)
-            qr_codes = np.stack([actual["qr_codes"][rank] for rank in range(80)]).reshape(8, 1280)
-            qr_scales = np.stack([actual["qr_scales"][rank] for rank in range(80)]).reshape(8, 40)
-            assert set(binding.outputs["qr_input"]) == set(range(64))
-            assert set(binding.outputs["qr_scales"]) == set(range(64))
-            for owner in range(64):
-                np.testing.assert_array_equal(
-                    read(worker, binding.outputs["qr_input"][owner], "u1", (8, 1280)), qr_codes
-                )
-                np.testing.assert_array_equal(
-                    read(worker, binding.outputs["qr_scales"][owner], "u1", (8, 40)), qr_scales
-                )
-            if previous is not None:
-                assert all(
-                    np.array_equal(value, previous[name][owner])
-                    for name, owners in actual.items()
-                    for owner, value in owners.items()
-                )
-            previous = actual
+            views.update(actual)
+            return views
+
+        def compare(actual, *, final_check):
+            name = next(name for name, value in views.items() if value is actual)
+            groups.setdefault(final_check, []).append(name)
+
+        application.example(case, run, compare)
+        assert groups.keys() == application.final_checks.keys()
+        results = {}
+        checks = check_groups(case, application.final_checks, groups, views, observations=results)
+        if case == "duplicate_window_slots":
+            _check_overwritten_shard(case, views)
         (tmp_path / "validation.json").write_text(
             json.dumps(
                 dict(
-                    scope="MLA component chain; not full L25",
+                    scope="MLA Prolog",
                     case=case,
                     device_ids=device_ids,
                     qa_cores=qa_cores,
                     kv_cores=kv_cores,
                     repetitions=2,
+                    checks=checks,
                     results=results,
+                    chip_swimlane_level=chip_level,
                 ),
                 indent=2,
             )

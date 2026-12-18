@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Issue two remote reads on the same Core DMA and consume each from a different PE."""
+"""Exercise PE consumption of DMA pulls and pushes within one Device."""
 
 import json
 from array import array
@@ -121,6 +121,32 @@ def write_annotations(output):
 
 def test_dma_exchange(tmp_path, st_platform, st_device_ids, request):
     run_case(tmp_path, st_platform, st_device_ids[0], chip_level=requested_chip_level(request, 2))
+
+
+def test_dma_push(tmp_path, st_platform, st_device_ids, request):
+    signature = [D.IN, D.INOUT, D.INOUT]
+    program = build_callable(
+        st_platform, Path(__file__).parent / "kernels", "push_orchestration.cpp", signature, [("push.cpp", signature)]
+    )
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker.init()
+    try:
+        memory = worker.device_memory()
+        args = TaskArgs()
+        for core in (0, 6, 29):
+            window = memory.get_base_addr(coreid=core)
+            values = array("f", range(128)) if core == 0 else array("f", [-1]) * 160
+            worker.copy_to(window, values)
+            args.add_tensor(
+                window.tensor(shapes=(len(values),), dtype=DataType.FLOAT32),
+                TensorArgType.INPUT if core == 0 else TensorArgType.INOUT,
+            )
+        config = CallConfig()
+        config.enable_chip_swimlane = requested_chip_level(request, 2)
+        config.output_prefix = str(tmp_path)
+        worker.run(worker.register(program), args, config)
+    finally:
+        worker.close()
 
 
 if __name__ == "__main__":

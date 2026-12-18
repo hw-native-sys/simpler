@@ -215,4 +215,41 @@ int main() {
         narrow_port.submit(narrow_port.engine, 0, remote);
     });
     narrow.unbind();
+
+    // The same descriptor used for the pull above now runs on its producer.
+    DmaEngine producer(0, windows, home_gm, 4);
+    auto sender = producer.port();
+    dst.fill(0xff);
+    notices[0] = 0;
+    producer.bind(slots, done, {notify, sizeof(notices)}, [&](const DmaTraceEntry &e) {
+        assert(e.core == 0 && e.src_core == 0 && e.src_device == 8);
+        assert(e.dst_core == 1 && e.dst_device == 8 && e.dst_offset == 0);
+    });
+    const auto reject = [&](DmaTransfer transfer) {
+        must_reject([&] {
+            sender.submit(sender.engine, 0, transfer);
+        });
+    };
+    reject({from, from, 1, 4, 0, 0});
+    reject({to, home_gm.base, 1, 4, 0, 0});
+    reject({home_gm.base, from, 1, 4, 0, 0});
+    reject({to, windows[2].base, 1, 4, 0, 0});
+    reject({windows[3].base, from, 1, 4, 0, 0});
+    reject({to + 23, from, 2, 4, 8, 6});
+    reject({to, from, 2, 4, 8, 3});
+    reject({to, from, 1, 4, 0, 0, to, 1});
+    const auto pushed = sender.submit(sender.engine, 0, a);
+    sender.wait(sender.engine, pushed);
+    assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 7);
+    for (size_t i = 0; i < dst.size(); ++i)
+        assert(dst[i] == (i < 18 && i % 6 < 4 ? src[i / 6 * 8 + i % 6] : 0xff));
+    sender.release(sender.engine, pushed);
+    const auto reused_push = sender.submit(sender.engine, 0, a);
+    assert(reused_push.slot == pushed.slot && reused_push.id != pushed.id);
+    must_reject([&] {
+        sender.test(sender.engine, pushed);
+    });
+    sender.wait(sender.engine, reused_push);
+    sender.release(sender.engine, reused_push);
+    producer.unbind();
 }

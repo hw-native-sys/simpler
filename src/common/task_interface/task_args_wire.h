@@ -144,8 +144,9 @@ public:
 
     const TensorStorageReference *storage_reference(size_t index) const {
         if (index >= tensors_.size()) throw std::out_of_range("TaskArgs tensor index");
-        if (index >= storage_references_.size() || !storage_references_[index]) return nullptr;
-        return &*storage_references_[index];
+        if (index >= storage_references_.size()) return nullptr;
+        const auto &reference = storage_references_[index];
+        return reference ? &*reference : nullptr;
     }
 
     bool has_storage_references() const {

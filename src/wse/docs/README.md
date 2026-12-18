@@ -2,7 +2,7 @@
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 [in-kernel groups](groups-and-peer-dma.md). For direct DMA from same-domain peer SRAM,
-see [DMA sources and completion](sram.md#asynchronous-dma-reads-into-local-sram).
+see [DMA sources and completion](sram.md#asynchronous-dma-pulls-and-pushes).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.

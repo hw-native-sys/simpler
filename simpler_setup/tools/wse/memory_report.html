@@ -584,10 +584,11 @@
       }
       frames.sort((x, y) => x.stamp - y.stamp);
       const accessAt = (frame) => accesses[frames[frame - 1]?.record - 1];
+      const dmaRoute = (dma) => windowName(dma.read.window) + " → " + windowName(dma.write.window);
       function operation(a) {
         if (a.actor === "dma") {
           const endpoint = a.op === "read" ? "source read" : "destination write";
-          return `DMA #${a.request_id} · ${windowName(dmaCopy(a).read.window)} → Core ${a.core} · ${endpoint}`;
+          return `DMA #${a.request_id} · ${dmaRoute(dmaCopy(a))} · ${endpoint}`;
         }
         if (a.actor === "host") return a.op === "write" ? "worker.copy_to()" : "worker.copy_from()";
         if (a.footprint_bytes !== undefined) return a.instruction;
@@ -1062,7 +1063,7 @@
             actor = issuer(a);
           const dma = dmaCopy(a);
           $("route").textContent = dma
-            ? windowName(dma.read.window) + " → " + windowName(dma.write.window) + " · DMA #" + a.request_id
+            ? dmaRoute(dma) + " · DMA #" + a.request_id
             : a.op === "write"
               ? actor + " → " + target + " · Write " + names(a)
               : target + " → " + actor + " · Read " + names(a);

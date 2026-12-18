@@ -7,11 +7,20 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""MLA has no original standalone golden; these are explicitly component-chain cases."""
+"""Standalone MLA Prolog fixture, native deployment and whole-operator acceptance."""
 
 from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog import program
 
 from . import golden
 
-cases = ("component_chain", "compensated_component_chain")
-__all__ = ["program", "golden", "cases"]
+INTERFACE_VERSION = 2
+cases = golden.CASES
+final_checks = {"operator_precision": golden.check_precision}
+build_spec = program.build
+deploy = program.deploy
+
+
+def example(case, run, compare):
+    actual = run(golden.make_inputs(case))
+    for name in golden.OUTPUTS:
+        compare(actual[name], final_check="operator_precision")

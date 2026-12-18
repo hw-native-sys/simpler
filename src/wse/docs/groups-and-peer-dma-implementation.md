@@ -145,7 +145,11 @@ regression coverage. The output bundle records the exact executed checks.
 The [two-round exchange](../../../tests/st/wse/host_build_graph/dma/test_domain_dma.py)
 covers same-domain SRAM sources on four Devices, including reordered physical IDs.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
-holds the producer through a delayed copy and a timed-out wait. Capture attributes
-reads to the physical source Device and Core. The destination and any completion
-notification remain local to the issuer. Cross-domain SRAM and imported GM are
-invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-reads-into-local-sram).
+holds the producer through a delayed copy and a timed-out wait.
+
+In the [single-Device push test](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py),
+Core 0 pushes four rows to Core 29. The receiving PE acquires the notification,
+checks every row and padding element, then acknowledges consumption before
+the sender releases its slots. The four-Device test also covers a strided
+write to the next Device. The checking PE and notification stay on the
+issuing Device. Cross-domain SRAM and imported GM are invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).

@@ -108,21 +108,25 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     std::lock_guard lock(mutex_);
     if (!accepting_ || pe >= PE_PER_CORE) throw std::logic_error("WSE DMA port is unavailable");
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
-    if (!fits({windows_[core_].base, windows_[core_].bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes))
-        throw std::out_of_range("WSE DMA destination exceeds local application SRAM");
-    const auto fits_source = [&](MemoryWindow window) {
-        return fits(window, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
+    const auto sram_window = [&](uint64_t address, uint64_t stride, const char *error) -> int32_t {
+        const auto matches = [&](const SramAllocation &window) {
+            return window.device_id / domain_width_ == windows_[core_].device_id / domain_width_ &&
+                   fits({window.base, window.bytes}, address, t.rows, t.row_bytes, stride);
+        };
+        if (matches(windows_[core_])) return static_cast<int32_t>(core_);
+        const auto it = std::find_if(windows_.begin(), windows_.end(), matches);
+        if (it == windows_.end()) throw std::out_of_range(error);
+        return static_cast<int32_t>(it - windows_.begin());
     };
-    int32_t src_window = GLOBAL_MEMORY;
-    if (!fits_source(home_gm_)) {
-        const auto source = std::find_if(windows_.begin(), windows_.end(), [&](const auto &source) {
-            return source.device_id / domain_width_ == windows_.front().device_id / domain_width_ &&
-                   fits_source({source.base, source.bytes});
-        });
-        if (source == windows_.end() || source == windows_.begin() + core_)
-            throw std::out_of_range("WSE DMA source must fit in home GM or one remote Core's application SRAM");
-        src_window = static_cast<int32_t>(source - windows_.begin());
-    }
+    const auto dst_window = sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination exceeds application SRAM");
+    const int32_t src_window =
+        fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes) ?
+            GLOBAL_MEMORY :
+            sram_window(t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or application SRAM");
+    // The issuer owns exactly one endpoint. Home GM can only be pulled.
+    const auto local = static_cast<int32_t>(core_);
+    if ((src_window == local) == (dst_window == local))
+        throw std::invalid_argument("WSE DMA requires exactly one endpoint in the issuing Core's SRAM");
     if (t.notify_address &&
         (t.notify_address % alignof(uint32_t) || !fits(sync_, t.notify_address, 1, sizeof(uint32_t), 0)))
         throw std::out_of_range("WSE DMA notification exceeds its application sync SRAM or alignment");
@@ -134,7 +138,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (slot == end) throw std::runtime_error("WSE DMA PE has no free submission slots");
     if (last_id_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("WSE DMA event ID exhausted");
     const DmaEvent event{slot, ++last_id_, reinterpret_cast<uintptr_t>(this)};
-    slots_[slot] = {t, event.id, 0, 0, src_window};
+    slots_[slot] = {t, event.id, 0, 0, src_window, dst_window};
     __atomic_store_n(words_ + slot, DmaCompletionWord{}, __ATOMIC_RELAXED);
     if (observer_) observer_(record(DmaPhase::Submit, slot));
     ++pending_;
@@ -172,13 +176,15 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
         slot / DmaSlotsPerPe,
         d.src_window == GLOBAL_MEMORY ? GLOBAL_MEMORY : static_cast<int32_t>(windows_[d.src_window].owner % cores_),
         d.src_window == GLOBAL_MEMORY ? windows_.front().device_id : windows_[d.src_window].device_id,
+        static_cast<uint32_t>(windows_[d.dst_window].owner % cores_),
+        windows_[d.dst_window].device_id,
         {slot, d.id, reinterpret_cast<uintptr_t>(this)},
         d.transfer,
         d.transfer.src - (d.src_window == GLOBAL_MEMORY ?
                               home_gm_ :
                               MemoryWindow{windows_[d.src_window].base, windows_[d.src_window].bytes})
                              .base,
-        d.transfer.dst - windows_[core_].base,
+        d.transfer.dst - windows_[d.dst_window].base,
         static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec
     };
 }
