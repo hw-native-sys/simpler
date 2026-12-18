@@ -70,7 +70,8 @@ The source layer publishes I32[2049] candidate headers, I32[513] selection heade
 The standalone CPU reference calls `evaluate_recipes` with its default mHC
 coefficients. The device uses compensated WQ-B and FFN projections, BF16
 Gate and Up outputs before SwiGLU, ordinary Gate dispatch and online softmax.
-The eight queries have 9–16 visible positions each. Both `selected_positions`
+The eight queries see 9–16 positions each in the short case and
+131,065–131,072 in the [128K case](../context-128k.md). Both `selected_positions`
 and `candidate_blocks` must match exactly, including order, count and padding.
 The compressed pool, both page tables and `split_s` also require an exact
 comparison in addition to the complete `layer_precision` check.

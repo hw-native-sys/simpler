@@ -33,16 +33,111 @@ using gmF8Group = global_tensor<F8, RowMajor<1, 32>>;
 using gmF4Group = global_tensor<F4, RowMajor<1, 16>>;
 using gmBFWindow = global_tensor<BF, RowMajor<1, 32>>;
 using gmBFCache = global_tensor<BF, RowMajor<1, 16>>;
-using ExpRow = VecTileM16<float, 1, 16>;
-using gmExpRow = global_tensor<float, RowMajor<1, 16>>;
 
 static inline float expand(uint16_t b) { return __builtin_bit_cast(float, uint32_t(b) << 16); }
+
+// Each query row holds 32 K16 panels. Each key tile holds one panel of
+// up to 32 keys. Only the panel sum rounds to FP32 before the ordered add.
+inline void cache_scores(float *scores, BF *query, BF *keys, int count) {
+    using Query = VecTileM32<float, 32, 16>;
+    using Keys = VecTileM32<float, 32, 16, DYNAMIC, 16>;
+    using Column = VecTileM32<float, 32, 1>;
+    Query heads[8];
+    for (int head = 0; head < 8; ++head) {
+        VecTileM32<BF, 32, 16> q;
+        global_tensor<BF, RowMajor<32, 16>> src(query + head * 512);
+        TLOAD(q, src);
+        TCVT(heads[head], q);
+    }
+    global_tensor<BF, RowMajor<128, 512>> cache(keys);
+    for (int first = 0; first < count; first += 32) {
+        const int rows = count - first < 32 ? count - first : 32;
+        Column sums[8];
+        for (auto &sum : sums)
+            TEXPANDS(sum, 0.0f);
+        for (int panel = 0; panel < 32; ++panel) {
+            VecTileM32<BF, 32, 16, DYNAMIC, 16> k(rows);
+            Keys k32(rows);
+            TLOAD(k, cache.subview(first, panel * 16, rows, 16));
+            TCVT(k32, k);
+            VecTileM32<int32_t, 1, 16> index;
+            TEXPANDS(index, panel);
+            for (int head = 0; head < 8; ++head) {
+                VecTileM32<float, 1, 16> q;
+                TGATHER(q, heads[head], index);
+                Keys products(rows);
+                TCOLEXPANDMUL(products, k32, q);
+                VecTileM32<double, 32, 16, DYNAMIC, 16> wide(rows);
+                VecTileM32<double, 32, 1, DYNAMIC, 1> partial(rows);
+                VecTileM32<float, 32, 1, DYNAMIC, 1> rounded(rows);
+                TCVT(wide, products);
+                TROWSUM(partial, wide);
+                TCVT(rounded, partial);
+                TADD(sums[head], sums[head], rounded, 1, rows);
+            }
+        }
+        // M32 key rows are contiguous in SRAM. The M16 consumer uses head rows.
+        for (int head = 0; head < 8; ++head) {
+            global_tensor<float, RowMajor<32, 1>> dst(scores + head * 128 + first);
+            TSTORE(dst, TileReader(sums[head]).read<Column>(0, rows, 1));
+        }
+    }
+}
+
+using Scores = CubeAccumulatorM16<float, 16, 128>;
+
+// The eight columns are independent FP32 sums. Only complete groups
+// participate in the balanced tree. The remaining terms follow it in order.
+inline float softmax_mass(const float *parts, const float *tail, int count) {
+    float total = ((parts[0] + parts[1]) + (parts[2] + parts[3])) + ((parts[4] + parts[5]) + (parts[6] + parts[7]));
+    for (int i = 0; i < count; ++i)
+        total += tail[i];
+    return total;
+}
+
+inline void dense_masses(float *dest, const Scores &scores, int count) {
+    using Group = VecTileM16<float, 16, 8, 8, 8>;
+    TileReader reader(scores);
+    Group sums;
+    TEXPANDS(sums, 0.0f);
+    for (auto group : reader.fragments<Group>(count / 8))
+        TADD(sums, sums, group);
+    alignas(128) float parts[8][8], tail[8][8];
+    global_tensor<float, RowMajor<8, 8>> dst(parts[0]);
+    TSTORE(dst, sums);
+    const int remaining = count % 8;
+    if (remaining) {
+        global_tensor<float, RowMajor<8, 8>> rest(tail[0]);
+        TSTORE(rest, reader.read<Group>((count / 8) * (Group::LogicalTileBytes / 128), 8, remaining));
+    }
+    for (int head = 0; head < 8; ++head)
+        dest[head] = softmax_mass(parts[head], tail[head], remaining);
+}
+
+inline void sparse_masses(float *dest, const Scores &scores, float *scratch, const float *mask, int extent) {
+    int live[128], count = 0;
+    for (int i = 0; i < extent; ++i)
+        if (mask[i] == 0.0f) live[count++] = i;
+    global_tensor<float, RowMajor<8, 128>> dst(scratch);
+    TSTORE(dst, TileReader(scores).read<Scores>(0, 8, 128));
+    const int full = count - count % 8;
+    for (int head = 0; head < 8; ++head) {
+        const float *weights = scratch + head * 128;
+        float parts[8] = {}, tail[8];
+        for (int i = 0; i < full; ++i)
+            parts[i % 8] += weights[live[i]];
+        for (int i = full; i < count; ++i)
+            tail[i - full] = weights[live[i]];
+        dest[head] = softmax_mass(parts, tail, count - full);
+    }
+}
+
 // DeepSeek V4.1 SparseAttention quantization:
 //   Q is BF16.
 //   Window KV pool: FP8 E4M3 + BF16 scale per 32 elements (544 B @ D=512).
 //   Compressed KV pool: FP4 E2M1 packed + BF16 scale per 16 elements (320 B).
-// Quantized rows are dequantized to BF16 K=V rows.  QK uses a four-PE
-// cooperative Shared A/B TMATMUL; PV uses Local M16 TMATMUL.  Every core
+// Quantized rows are dequantized to BF16 K=V rows. Window QK uses
+// cooperative Shared A/B TMATMUL. PV uses Local M16 TMATMUL.  Every core
 // carries 32 heads as 4 PE x 8 real heads padded to 16 rows.
 //
 // All local vector/matrix tiles use CUBE M16/M32 layouts.  KV decoding writes
@@ -71,7 +166,6 @@ void sparse_attn_partial_matmul(
     using tileK = SharedMatrixRight<dtype, kKeysPerBlock, kQkColumns>;
     using tileKShared = SharedTile<tileK>;
     using tileV = CubeTileN8<dtype, kKeysPerBlock, kDimsPerBlock>;
-    using tileScore = CubeAccumulatorM16<float, kHeads, kKeysPerBlock>;
     using tileP = CubeTileM16<dtype, kHeads, kKeysPerBlock>;
     using tileO = CubeAccumulatorM16<float, kHeads, kDimsPerBlock>;
 
@@ -81,14 +175,12 @@ void sparse_attn_partial_matmul(
 
     using gmQ = global_tensor<dtype, RowMajor<4 * kHeads, HeadDim>>;
     using gmGatherKV = global_tensor<dtype, RowMajor<kKeysPerBlock, HeadDim>>;
-    using gmMask = global_tensor<float, RowMajor<kHeads, kKeysPerBlock>>;
     using gmScore = global_tensor<float, RowMajor<kHeads, kKeysPerBlock>>;
     using gmRow = global_tensor<float, RowMajor<kHeads, 1>>;
     using gmHeadStats = global_tensor<float, RowMajor<8, 1>>;
     using itQ = global_iterator<gmQ, tileQ>;
     using itK = global_iterator<gmGatherKV, tileK>;
     using itV = global_iterator<gmGatherKV, tileV>;
-    using itMask = global_iterator<gmMask, tileScore>;
     using gmNum = global_tensor<float, RowMajor<kHeads, HeadDim>>;
     using itNum = global_iterator<gmNum, tileO>;
     itNum num_iter(out_num);
@@ -132,12 +224,9 @@ void sparse_attn_partial_matmul(
         }
     };
 
-    alignas(128) float mask[kHeads * kKeysPerBlock];
-    alignas(128) float reduce_stage[kHeads * kKeysPerBlock];
-    alignas(128) float row_stage[kHeads];
+    alignas(128) float mask[kKeysPerBlock];
+    alignas(128) float reduce_stage[kHeads * kKeysPerBlock] = {};
     gmScore gReduce(reduce_stage);
-    gmExpRow gExp(row_stage);
-    itMask mask_iter(mask);
     itQ gIterQ(q);
 
     const unsigned pe = get_pe_id();
@@ -164,45 +253,47 @@ void sparse_attn_partial_matmul(
             else decode_cache(record, dst);
         }
     }
-    // All 128 KV rows are now visible to every PE before QK/PV.  The QK-B
-    // Shared tile and PV-V Local tile are then TLOADed from this staging
-    // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
+    // Window QK, compressed QK and PV read rows decoded by all four PEs.
     groups[pe].block.sync();
+    int valid_count = 0, extent = 0;
     for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
         const int slot = key_slot;
         const bool valid = slot < count && (mode == 2 || paged || positions[slot] >= 0);
-        for (int head = 0; head < kHeads; ++head) {
-            mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
+        mask[slot] = valid ? 0.0f : -__builtin_inff();
+        if (valid) {
+            ++valid_count;
+            extent = slot + 1;
         }
     }
     itK gIterK(kv_block);
     itV gIterV(kv_block);
 
-    // Shared B is [N,K]=[keys,dims]; the cooperative TMATMUL reads it as
-    // K=dims,N=keys, so no scalar transpose staging is needed.
-    tileScore scores;
-    TEXPANDS(scores, 0.0f);
-    tileQShared tq;
-    tileKShared tk;
+    Scores scores;
+    if (mode == 0 || HeadDim != 512) {
+        // Shared B stores [keys,dims]. The cooperative dot consumes it as [dims,keys].
+        TEXPANDS(scores, 0.0f);
+        tileQShared tq;
+        tileKShared tk;
 #pragma clang loop unroll(full)
-    for (int dim_block = 0; dim_block < HeadDim / kQkColumns; ++dim_block) {
-        auto gq = gIterQ(0, dim_block);
-        auto gk = gIterK(0, dim_block);
-        TLOAD<1>(tq, gq);
-        TLOAD<1>(tk, gk);
-        // Form each QK panel independently before adding its FP32
-        // result. Carrying scores into the dot product changes rounding at
-        // BF16 softmax boundaries (PR #16, comment 7295573649).
-        tileScore panel;
-        TMATMUL(panel, tq, tk);
-        TADD(scores, scores, panel);
+        for (int dim_block = 0; dim_block < HeadDim / kQkColumns; ++dim_block) {
+            auto gq = gIterQ(0, dim_block);
+            auto gk = gIterK(0, dim_block);
+            TLOAD<1>(tq, gq);
+            TLOAD<1>(tk, gk);
+            // Accumulate panels separately to keep each K16 rounding boundary.
+            Scores panel;
+            TMATMUL(panel, tq, tk);
+            TADD(scores, scores, panel);
+        }
+    } else {
+        cache_scores(reduce_stage, q + pe * kHeads * HeadDim, kv_block, count);
+        TLOAD(scores, gReduce);
     }
-
     TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
-    auto maskView = mask_iter(0, 0);
-    tileScore maskTile;
+    global_tensor<float, RowMajor<1, kKeysPerBlock>> maskView(mask);
+    VecTileM16<float, 1, kKeysPerBlock> maskTile;
     TLOAD(maskTile, maskView);
-    TADD(scores, scores, maskTile);
+    TCOLEXPANDADD(scores, scores, maskTile);
 
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // gather_rows copies this PE's eight floats from each peer into all_stats.
@@ -223,69 +314,45 @@ void sparse_attn_partial_matmul(
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
     gather_stats();
-    // Each lane rounds weights relative to the peak through its own rank, including the sink.
+    // Rank i uses the maximum through i. At the merge its contribution
+    // is added after rescaling the previous prefix into these units.
     alignas(128) float peak[kHeads] = {};
-    alignas(128) float final_peak[kHeads] = {};
     gmHeadStats sink_mem(sink);
-    HeadStats maximum;
+    HeadStats maximum, corrections[5];
     TLOAD(maximum, sink_mem);
     for (unsigned rank = 0; rank < 5; ++rank) {
-        HeadStats values;
+        HeadStats values, next, delta;
         load_rank_stats(values, rank);
-        TMAX(maximum, maximum, values);
+        TMAX(next, maximum, values);
+        TSUB(delta, maximum, next);
+        TEXP(corrections[rank], delta);
+        maximum = next;
         if (rank == groups[pe].lane.rank()) {
             gmHeadStats prefix_mem(peak);
             TSTORE(prefix_mem, maximum);
         }
     }
-    gmHeadStats final_peak_mem(final_peak);
-    TSTORE(final_peak_mem, maximum);
-    tileMax peak_tile, scale;
+    tileMax peak_tile;
     gmRow peak_mem(peak);
     TLOAD(peak_tile, peak_mem);
     TROWEXPANDSUB(scores, scores, peak_tile);
     TEXP(scores, scores);
-    TROWSUM(reduce, scores);
-    TSTORE(gReduce, reduce);
-    alignas(128) float correction[kHeads];
-    // Rescale each lane's mass and numerator into the final peak's units.
-    gmExpRow correction_mem(correction);
-    for (unsigned r = 0; r < kHeads; ++r)
-        correction[r] = peak[r] - final_peak[r];
-    ExpRow relative_peak;
-    TLOAD(relative_peak, correction_mem);
-    TEXP(relative_peak, relative_peak);
-    TSTORE(correction_mem, relative_peak);
-    for (unsigned r = 0; r < 8; ++r) {
-        float mass = reduce_stage[r * kKeysPerBlock];
-        mass *= correction[r];
-        local_stat[8 * pe + r] = mass;
-    }
+    if (valid_count == extent) dense_masses(local_stat + 8 * pe, scores, valid_count);
+    else sparse_masses(local_stat + 8 * pe, scores, reduce_stage, mask, extent);
     gather_stats();
-    for (unsigned r = 0; r < kHeads; ++r)
-        row_stage[r] = r < 8 ? sink[r] - final_peak[r] : 0.0f;
-    ExpRow sink_mass;
-    TLOAD(sink_mass, gExp);
-    TEXP(sink_mass, sink_mass);
-    TSTORE(gExp, sink_mass);
-    HeadStats sum;
-    TEXPANDS(sum, 0.0f);
-    // Add ranks in order to preserve the FP32 accumulation before adding sink.
-    for (unsigned rank = 0; rank < 5; ++rank) {
-        HeadStats values;
-        load_rank_stats(values, rank);
-        TADD(sum, sum, values);
-    }
-    gmHeadStats sink_mass_mem(row_stage);
     HeadStats denominator;
-    TLOAD(denominator, sink_mass_mem);
-    TADD(denominator, denominator, sum);
-    TSTORE(sink_mass_mem, denominator);
-    // Preserve scalar SRAM publication for the peer PEs in the merge.
-    for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = row_stage[r];
-    gmRow scale_mem(correction);
-    TLOAD(scale, scale_mem);
+    TEXPANDS(denominator, 1.0f);
+    for (unsigned rank = 0; rank < 5; ++rank) {
+        HeadStats mass, previous;
+        load_rank_stats(mass, rank);
+        TMUL(previous, denominator, corrections[rank]);
+        TADD(denominator, previous, mass);
+        // The root reuses each consumed mass slot for the PV merge factor.
+        gmHeadStats target(all_stats + 32 * rank + 8 * pe);
+        TSTORE(target, corrections[rank]);
+    }
+    gmHeadStats result(local_stat + 8 * pe);
+    TSTORE(result, denominator);
     tileP probability;
     TCVT(probability, scores);
 #pragma clang loop unroll(full)
@@ -296,9 +363,7 @@ void sparse_attn_partial_matmul(
         TLOAD(tv, gv);
         tileO pv;
         TMATMUL(pv, probability, tv);
-        tileO weighted;
-        TROWEXPANDMUL(weighted, pv, scale);
-        TSTORE(view, weighted);
+        TSTORE(view, pv);
     }
 }
 }  // namespace sparse_attn_op

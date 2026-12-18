@@ -37,6 +37,7 @@ from ...common.layer_outputs import verify_indexer
 from ...common.native_validation import verify_full_scan
 from ...common.task_barrier import check_layer
 from ...engram.runner import verify_handoff
+from .. import context
 from . import application, golden
 
 
@@ -89,8 +90,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         num_sub_workers=0,
     )
     try:
-        inputs = golden.make_inputs(case)
-        expected = golden.reference(inputs)
+        inputs = context.make_inputs(2, case)
+        expected = context.reference(inputs)
         program = application.program
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
@@ -125,7 +126,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             pto_isa_root=None,
             device_ids=device_ids,
         )
-        check_layer(binding, inputs.options["layer"])
+        sync_checked = check_layer(binding, inputs.options["layer"])
         specs = fields(binding, expected)
         actual = collect(worker, binding, expected, specs=specs)
         checks = golden.check(actual, expected)
@@ -139,6 +140,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         evidence = dict(
             layer=inputs.options["layer"],
             case=case,
+            sync_checked=sync_checked,
             checks=checks,
             functional=functional,
             topology=topology,
@@ -153,7 +155,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             raise AssertionError(json.dumps(failures, indent=2))
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
-        export_layer(
+        manifest = export_layer(
             binding,
             export_root,
             layer=inputs.options["layer"],
@@ -165,6 +167,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             target=target_fingerprint(checkout),
             provenance=inputs.incoming.get("provenance", ()),
         )
+        evidence["native_run_id"] = manifest["run_id"]
+        (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return evidence
     finally:
         worker.close()

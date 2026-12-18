@@ -21,8 +21,9 @@ from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYT
 
 from ....common.deployment import LI_GROUPS
 from ....common.host_binding import same_span, tensor_endpoint
-from ....common.sparse_attn.fetch import FIELDS
+from ....common.sparse_attn.fetch import FIELDS, HEADER_BYTES
 from ....multilayers.l20_l24_l25 import program
+from ....operators.retrieval.kernels.orchestration import layout
 from ...common.layer_outputs import (
     collect,
     measure_owner,
@@ -35,7 +36,7 @@ from ...common.native_validation import read, verify_full_scan
 from ...common.task_barrier import check_layer
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
-from . import golden
+from . import context_1k, golden
 
 
 def fields(binding, expected):
@@ -99,9 +100,40 @@ def check(case, actual, expected):
         results[name] = dict(
             passed=all(row["passed"] for row in owners), owners=owners, atol=atol, rtol=rtol, max_nrms=0.008
         )
-    errors, elements = golden.check_precision(case, precise)
-    results["layer_precision"] = dict(passed=not errors, errors=errors, elements=int(elements), fields=sorted(precise))
+    errors, elements = context_1k.check_precision(case, precise)
+    results["layer_precision"] = dict(
+        passed=not errors,
+        errors=errors,
+        elements=int(elements),
+        fields=sorted(precise),
+        activation_nrms={
+            name: float(golden.nrms(actual[name], expected[name])) for name in precise if name.endswith("_x")
+        },
+    )
     return results
+
+
+def verify_selection(binding, token, stripe, arena):
+    """Resolve the local header and its peer source as the scan kernel does."""
+    l24 = binding.layers[24]
+    owner = LI_GROUPS[token][stripe]
+    meta = read(binding.worker, arena.slice(0, 17 * 8), "<u8", (17,)).tolist()
+    padded, k, blocks, capacity = meta[3], meta[4], meta[5], meta[9]
+    assert meta[6:8] == [token, stripe] and meta[10:13] == [arena.device_id, 1, 1]
+    selected = layout.selected_offset(padded, capacity, k, blocks)
+    source = meta[16] + selected - layout.summary_offset(padded, capacity)
+    root = l24.outputs["selected_records"][token]
+    if stripe == 0:
+        assert same_span(root, arena.slice(selected, HEADER_BYTES))
+        assert not same_span(root, binding.layers[20].outputs["selected_records"][token])
+    assert source == root.address.base and root.device_id == arena.device_id, (
+        f"token {token} owner {owner}: wrong L24 selection source"
+    )
+    output = layout.received_offset if stripe else layout.workspace_bytes
+    destination = arena.slice(output(padded, capacity, k, blocks), HEADER_BYTES)
+    key = token, stripe // 5, stripe % 5
+    assert same_span(destination, l24.outputs["selection_fa"][key])
+    return destination
 
 
 def verify_resident(binding, inputs):
@@ -116,6 +148,7 @@ def verify_resident(binding, inputs):
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
     pages = inputs[20].index["history"][0]
+    destinations = {}
     for token, group in enumerate(LI_GROUPS):
         child = token // 2
         memory = binding.worker.device_memory(worker_id=child)
@@ -130,6 +163,10 @@ def verify_resident(binding, inputs):
             args = scan.task_args[child]
             first = 5 * (15 * (token % 2) + stripe)
             location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
+            if stripe < 10:
+                arena = tensor_endpoint(args.tensor(first), memory, **location)
+                key = token, stripe // 5, stripe % 5
+                destinations[key] = verify_selection(binding, token, stripe, arena)
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
             table = tensor_endpoint(args.tensor(first + 3), memory, **location)
@@ -140,6 +177,7 @@ def verify_resident(binding, inputs):
         (24, l24.stages["indexed_attention"]),
         (25, l25.stages["c1_reuse_fa"]),
     ):
+        assert fetch.selection is None and fetch.endpoints.keys() == destinations.keys()
         for key, fields in fetch.endpoints.items():
             token, half, lane = key
             child = token // 2
@@ -150,7 +188,16 @@ def verify_resident(binding, inputs):
             assert tuple(actual.shapes) == tuple(pool["shape"])
             if layer in (24, 25):
                 assert same_span(fields["pages"], l24.resident_inputs["page_bindings"][key])
-                assert same_span(fields["selection"], l24.outputs["selection_fa"][key])
+                destination = destinations[key]
+                actual = fetch.fetch_args[child].tensor(offset + FIELDS.index("selection"))
+                selection = tensor_endpoint(
+                    actual,
+                    binding.worker.device_memory(worker_id=child),
+                    child=child,
+                    core=destination.core,
+                    device_id=binding.device_ids[child],
+                )
+                assert same_span(selection, destination), f"L{layer} fetch {key} must use the L24 local header"
 
 
 def run_with_worker(
@@ -168,8 +215,8 @@ def run_with_worker(
     """Execute one original case using the caller's exclusive four-Device Worker."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    inputs = golden.make_inputs(case)
-    expected, remote = golden.evaluate_chain(inputs)
+    inputs = context_1k.make_inputs(case)
+    expected, remote = context_1k.evaluate_chain(inputs)
     expected["l20_cand_pool"] = candidate_pool(expected["l20_candidate_blocks"])
     inputs = {layer: replace(sample, remote_expert_outputs=remote[layer]) for layer, sample in inputs.items()}
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built

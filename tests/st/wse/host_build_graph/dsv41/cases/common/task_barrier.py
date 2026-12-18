@@ -150,8 +150,9 @@ def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
 
 
 def check_layer(binding, layer, *, combine=False):
-    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1" or not binding.capture_prefix:
-        return
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
+        return False
+    assert binding.capture_prefix, "sync capture requires a layer trace prefix"
     devices = binding.device_ids
     full = _members(devices, range(30))
     dense = _members(devices, range(20))
@@ -198,3 +199,4 @@ def check_layer(binding, layer, *, combine=False):
         _ordered([stage("ffn", full), stage("combine", dense)])
         for name in ("x", "pre_mix"):
             assert [(ep.child, ep.core) for ep in binding.outputs[name]] == [(r % 4, r // 4) for r in range(80)]
+    return True

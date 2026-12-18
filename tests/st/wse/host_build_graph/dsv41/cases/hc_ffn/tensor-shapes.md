@@ -15,6 +15,14 @@ The Fn weight has logical shape `[24,20480]` and Host shape `[24,4,5120]`.
 Each logical rank packs its 64 hidden columns as HF32-in-FP32 `[4,64,32]`, padding the last eight output columns.
 Logical ranks index data shards. The Host assigns each rank to a physical Core, with 20 Cores per Device.
 
+For each pair of tokens, the kernel computes one K64 dot product per
+stream and adds the four FP32 results in a balanced tree. Each statistics
+owner widens the 80 FP32 contributions to FP64 during reduction and stores
+the result in the original FP32 slot. The peer transfers and synchronization
+sequence are unchanged. The coefficient calculation divides by the RMS
+directly and rounds each sigmoid to FP32 after the division. This limits
+rounding error in the post-mix factor before it scales the expert output.
+
 Host inputs are checked for shape and encoded shard length before SRAM upload. BF16 inputs accept raw
 `uint16` bits or numeric values converted to BF16. The coefficients, scale, bias and Fn inputs are cast
 to FP32 before encoding.

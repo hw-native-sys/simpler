@@ -13,17 +13,17 @@ from dataclasses import replace
 
 from ....multilayers.l20_l24_l25.program import build, deploy
 from ...layers.l20_c1_full import application as l20
-from . import golden
+from . import context_1k, golden
 
 INTERFACE_VERSION = 2
 cases = ("l20_l24_l25",)
-final_checks = {"layer_precision": golden.check_precision}
+final_checks = {"layer_precision": context_1k.check_precision}
 __all__ = ["build", "deploy", "example", "cases", "final_checks"]
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
-    expected, remote_outputs = golden.evaluate_chain(inputs)
+    inputs = context_1k.make_inputs(case)
+    expected, remote_outputs = context_1k.evaluate_chain(inputs)
     actual = run(
         {layer: replace(sample, remote_expert_outputs=remote_outputs[layer]) for layer, sample in inputs.items()}
     )

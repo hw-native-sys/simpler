@@ -20,6 +20,7 @@ from ....common.tensor_transfer import Endpoint
 from ...common.layer_outputs import collect, tail_fields, verify_c1_fetch
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
+from .. import context
 from . import application, golden
 
 
@@ -80,7 +81,7 @@ def run_with_worker(
     if work.resolve().is_relative_to(export_root):
         raise ValueError("layer work files must stay outside the fresh native predecessor output directory")
     work.mkdir(parents=True, exist_ok=True)
-    inputs = golden.make_inputs(case)
+    inputs = context.make_inputs(25, case)
     built = application.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
         config = CallConfig()
@@ -96,7 +97,7 @@ def run_with_worker(
         pto_isa_root=pto_isa_root,
         device_ids=device_ids,
     )
-    check_layer(binding, 25)
+    sync_checked = check_layer(binding, 25)
     references = binding.layer_contract["final_references"]
     expected = golden.load_device_reference(references["window"])
     specs = fields(binding, expected)
@@ -104,9 +105,13 @@ def run_with_worker(
     checks = application.compare_outputs(
         case, actual, expected, {name: spec["owners"] for name, spec in specs.items()}, references
     )
-    verify_c1_fetch(binding, 25, None, inputs.incoming["pool"], inputs.incoming["table"])
+    fetch_count = verify_c1_fetch(binding, 25, None, inputs.incoming["pool"], inputs.incoming["table"])
     evidence = dict(
+        verified_fetches=fetch_count,
         case=case,
+        sync_checked=sync_checked,
+        layer=inputs.options["layer"],
+        chip_swimlane_level=int(config.enable_chip_swimlane),
         checks=checks,
         final_references=references,
         source_outputs=sorted(actual),
