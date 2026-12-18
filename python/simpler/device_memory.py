@@ -1,0 +1,94 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Memory operations for a selected chip on an initialized Worker."""
+
+from __future__ import annotations
+
+import operator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .buffer import Buffer, FixedMemoryAddress
+    from .worker import Worker
+
+
+@dataclass(frozen=True)
+class DynamicDeviceMemory:
+    """Allocate and free caller-owned device buffers on one logical chip."""
+
+    _worker: Worker
+    _worker_id: int
+
+    def malloc(self, nbytes: int, *, exportable: bool = False) -> Buffer:
+        """Allocate a nonnegative byte count. Exportable storage requires a supporting onboard platform."""
+        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable)
+
+    def free(self, handle: Buffer) -> None:
+        """Release a buffer on its owning chip after its users and export leases retire.
+
+        If VMM cleanup fails, retry with the same buffer or close the Worker.
+        """
+        self._worker._free_device_buffer(handle, self._worker_id)
+
+
+@dataclass(frozen=True)
+class FixedDeviceMemory:
+    """Borrow initialized device windows whose backing is owned by the Worker."""
+
+    _worker: Worker
+    _worker_id: int
+
+    def get_base_addr(
+        self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None
+    ) -> FixedMemoryAddress:
+        """Return the global window or the local application window for coreid."""
+        return self._worker._get_fixed_memory_address(self._worker_id, memory, coreid, deviceid)
+
+    def alloc_local(self, cores, *, shape, dtype, deviceid: int | None = None) -> tuple[FixedMemoryAddress, ...]:
+        """Reserve one aligned, bounded application allocation per Core, atomically.
+
+        The addresses share the source Device's allocation records across views.
+        No upload, initialization or task submission occurs here.
+        """
+        return self._worker._alloc_fixed_local(self._worker_id, cores, deviceid, shape, dtype)
+
+    def free_local(self, addresses) -> None:
+        """Revoke complete allocations after every referencing run has retired."""
+        self._worker._free_fixed_local(self._worker_id, addresses)
+
+    def bind_input(self, tensor, *, shape, dtype, strides=None):
+        """Validate an existing native Tensor and protect its live range without copying."""
+        shape = tuple(shape)
+        if not shape or any(size <= 0 for size in shape):
+            raise ValueError("input shape must be positive")
+        if strides is None:
+            contiguous, stride = [], 1
+            for size in reversed(shape):
+                contiguous.append(stride)
+                stride *= size
+            strides = tuple(reversed(contiguous))
+        return self._worker._bind_fixed_input(self._worker_id, tensor, shape, dtype, tuple(strides))
+
+
+def _fixed_window_request(memory: str | None, coreid: int | None, deviceid: int | None) -> tuple[str, int, int]:
+    if memory is None:
+        memory = "local" if coreid is not None else "global"
+    if memory == "local" and coreid is not None:
+        core = operator.index(coreid)
+        if isinstance(coreid, bool) or not 0 <= core < 1 << 31:
+            raise ValueError("local memory requires a non-negative Core ID")
+    elif memory == "global" and coreid is None:
+        core = -1
+    else:
+        raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
+    device = -1 if deviceid is None else operator.index(deviceid)
+    if isinstance(deviceid, bool) or device < -1 or device >= 1 << 31 or (deviceid is not None and device < 0):
+        raise ValueError("deviceid must be a non-negative physical Device ID")
+    return memory, core, device

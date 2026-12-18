@@ -153,7 +153,8 @@ def _find_swimlane_records(output_prefix: Path) -> Path:
 def _run(worker, handle, cohort_count, ordinary_count, output_prefix=None):
     slots = COHORT_BASE + max(cohort_count, 1) * SLOTS_PER_COHORT
     host_out = torch.full((slots * FLOATS_PER_CACHE_LINE,), UNWRITTEN, dtype=torch.float32)
-    buffer = worker.malloc(host_out.nbytes)
+    memory = worker.device_memory()
+    buffer = memory.malloc(host_out.nbytes)
     try:
         worker.copy_to(buffer, host_out)
         args = TaskArgs()
@@ -165,6 +166,7 @@ def _run(worker, handle, cohort_count, ordinary_count, output_prefix=None):
         args.add_scalar(ORDINARY_HOLD_MS)
         args.add_scalar(BARRIER_WAIT_MS)
         config = CallConfig()
+        config.outer_calendar_hash = ordinary_count
         if output_prefix is not None:
             config.enable_chip_swimlane = 3
             config.output_prefix = str(output_prefix)
@@ -173,7 +175,7 @@ def _run(worker, handle, cohort_count, ordinary_count, output_prefix=None):
         return host_out
     finally:
         try:
-            worker.free(buffer)
+            memory.free(buffer)
         except Exception:  # noqa: BLE001
             pass
 

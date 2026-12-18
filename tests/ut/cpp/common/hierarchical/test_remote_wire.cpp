@@ -43,6 +43,23 @@ Tensor remote_arg_tensor() {
 
 }  // namespace
 
+TEST(RemoteWire, BoundScalarsPreserveExplicitTaskDependencies) {
+    TaskArgs args;
+    args.add_dep(TaskHandle{7, 0});
+    args.add_dep_wait(TaskHandle{7, 1});
+    args.add_scalar(0);
+
+    const auto bound = args.with_scalar_values({42});
+
+    ASSERT_EQ(bound.explicit_dep_count(), 2);
+    EXPECT_EQ(bound.explicit_dep(0).task_slot, 0);
+    EXPECT_EQ(bound.explicit_dep(1).task_slot, 1);
+    EXPECT_TRUE(bound.explicit_dep_retain(0));
+    EXPECT_FALSE(bound.explicit_dep_retain(1));
+    EXPECT_EQ(bound.scalar(0), 42);
+    EXPECT_EQ(args.scalar(0), 0);
+}
+
 TEST(RemoteWire, FrameRoundTripValidatesHeader) {
     std::vector<uint8_t> payload{1, 2, 3};
     remote_l3::FrameHeader header;
@@ -63,6 +80,33 @@ TEST(RemoteWire, FrameRoundTripValidatesHeader) {
 
     encoded[0] = 'X';
     EXPECT_THROW((void)remote_l3::decode_frame(encoded), std::runtime_error);
+}
+
+TEST(RemoteWire, HelloRejectsEarlierFrameAndPayloadVersions) {
+    remote_l3::HelloPayload hello;
+    hello.session_id = 7;
+    hello.worker_id = 2;
+    hello.ready_state = remote_l3::ReadyState::READY;
+    const auto payload = remote_l3::encode_hello(hello);
+    remote_l3::FrameHeader header;
+    header.frame_type = remote_l3::FrameType::HELLO;
+    header.session_id = hello.session_id;
+    header.worker_id = hello.worker_id;
+    const auto frame = remote_l3::encode_frame(header, payload);
+    const auto decoded = remote_l3::decode_frame(frame);
+    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 10u);
+
+    // Both version fields are little-endian u32, after the magic and the HELLO identity respectively.
+    for (uint8_t version : {7, 8, 9}) {
+        SCOPED_TRACE(version);
+        auto old_frame = frame;
+        old_frame.at(4) = version;
+        EXPECT_THROW((void)remote_l3::decode_frame(old_frame), std::runtime_error);
+
+        auto old_hello = decoded.payload;
+        old_hello.at(12) = version;
+        EXPECT_THROW((void)remote_l3::decode_hello(old_hello.data(), old_hello.size()), std::runtime_error);
+    }
 }
 
 TEST(RemoteWire, FrameRejectsBadVersionFlagsAndUnknownType) {
@@ -165,23 +209,67 @@ TEST(RemoteWire, TensorRecordCarriesWholeBackingAndByteOffset) {
 TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest.fill(0xAB);
-    payload.config.aicpu_thread_num = 5;
+    payload.config.enable_chip_swimlane = 2;
     payload.config.enable_scope_stats = 1;
+    payload.config.enable_core_swimlane = 1;
+    payload.config.core_swimlane_ring_size_mib = 128;
+    payload.config.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
+    payload.config.set_outer_calendar_hash(UINT64_MAX);
     const char *prefix = "/tmp/remote-scope";
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
 
+    const auto config = remote_l3::encode_call_config(payload.config);
+    ASSERT_EQ(config.size(), 9 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(uint32_t) + std::strlen(prefix));
+    EXPECT_EQ(config[0], 2);
+    EXPECT_EQ(config[sizeof(int32_t)], 1);
+
     auto encoded = remote_l3::encode_task_payload(payload);
     auto decoded = remote_l3::decode_task_payload(encoded.data(), encoded.size());
 
-    EXPECT_EQ(decoded.config.aicpu_thread_num, 5);
+    EXPECT_EQ(decoded.config.enable_chip_swimlane, 2);
     EXPECT_EQ(decoded.config.enable_scope_stats, 1);
+    EXPECT_EQ(decoded.config.enable_core_swimlane, 1);
+    EXPECT_EQ(decoded.config.core_swimlane_ring_size_mib, 128);
+    EXPECT_EQ(decoded.config.calendar_pgo_mode, CallConfig::kCalendarPgoGraphOnly);
+    EXPECT_TRUE(decoded.config.outer_calendar_hash_set());
+    EXPECT_EQ(decoded.config.outer_calendar_hash, UINT64_MAX);
     EXPECT_STREQ(decoded.config.output_prefix, prefix);
+
+    CallConfig unset{};
+    auto unset_bytes = remote_l3::encode_call_config(unset);
+    size_t offset = 0;
+    auto unset_decoded = remote_l3::decode_call_config(unset_bytes.data(), unset_bytes.size(), offset);
+    EXPECT_EQ(offset, unset_bytes.size());
+    EXPECT_FALSE(unset_decoded.outer_calendar_hash_set());
+    EXPECT_EQ(unset_decoded.outer_calendar_hash, 0u);
+
+    CallConfig zero{};
+    zero.set_outer_calendar_hash(0u);
+    auto zero_bytes = remote_l3::encode_call_config(zero);
+    offset = 0;
+    auto zero_decoded = remote_l3::decode_call_config(zero_bytes.data(), zero_bytes.size(), offset);
+    EXPECT_EQ(offset, zero_bytes.size());
+    EXPECT_TRUE(zero_decoded.outer_calendar_hash_set());
+    EXPECT_EQ(zero_decoded.outer_calendar_hash, 0u);
+
+    CallConfig malformed{};
+    malformed.outer_calendar_hash = 9u;
+    EXPECT_THROW((void)remote_l3::encode_call_config(malformed), std::runtime_error);
 }
 
 TEST(RemoteWire, TruncatedControlPayloadIsRejected) {
     std::vector<uint8_t> truncated{1, 0, 0};
     EXPECT_THROW((void)remote_l3::decode_control(truncated.data(), truncated.size()), std::runtime_error);
+}
+
+TEST(RemoteWire, ReservedLocalControlIsRejected) {
+    remote_l3::ControlPayload payload;
+    payload.control_name = static_cast<remote_l3::ControlName>(18);
+    EXPECT_THROW((void)remote_l3::encode_control(payload), std::runtime_error);
+
+    const std::array<uint8_t, 12> encoded{18, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+    EXPECT_THROW((void)remote_l3::decode_control(encoded.data(), encoded.size()), std::runtime_error);
 }
 
 TEST(RemoteWire, HostInlineDescriptorBoundsAreChecked) {
@@ -404,10 +492,68 @@ TEST(RemoteWire, RejectsTransferThatTheProtocolWouldLose) {
     }
 }
 
+TEST(RemoteWire, StagedL3HostMetadataRequiresHostTensorInBothDirections) {
+    for (const auto transfer : {TensorTransfer::NONE, TensorTransfer::H2D}) {
+        remote_l3::RemoteTaskArgsWire args;
+        args.tensors = {remote_arg_tensor()};
+        args.transfers = {transfer};
+        args.inline_payload = {1, 2, 3, 4};
+        RemoteTensorDesc desc{};
+        desc.address_space = RemoteAddressSpace::HOST_INLINE;
+        desc.owner_worker_id = 0;
+        desc.nbytes = args.inline_payload.size();
+        desc.inline_payload_len = desc.nbytes;
+        desc.flags = remote_l3::host_inline_l3_args_flags(TensorArgType::INPUT, transfer);
+        args.remote_desc = {{true, desc}};
+        auto wire = remote_l3::encode_remote_task_args(args);
+        const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
+        ASSERT_EQ(decoded.remote_desc.size(), 1u);
+        EXPECT_EQ(decoded.remote_desc[0].desc.flags, desc.flags);
+        EXPECT_EQ(decoded.inline_payload, args.inline_payload);
+
+        args.transfers.clear();
+        args.tensors[0].buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+        EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        // Two counts, followed by the Tensor identity and then its address space.
+        constexpr size_t address_space_offset =
+            2 * sizeof(uint32_t) + OWNER_INSTANCE_ID_BYTES + sizeof(uint64_t) + sizeof(uint32_t);
+        ASSERT_LT(address_space_offset, wire.size());
+        ASSERT_EQ(wire[address_space_offset], static_cast<uint8_t>(AddressSpace::HOST));
+        wire[address_space_offset] = static_cast<uint8_t>(AddressSpace::DEVICE);
+        EXPECT_THROW((void)remote_l3::decode_remote_task_args(wire.data(), wire.size()), std::runtime_error);
+    }
+}
+
 TEST(RemoteWire, MapRequestCannotBeSilentlyDroppedByRemoteEncoding) {
     remote_l3::RemoteTaskArgsWire args;
     args.tensors.push_back(remote_arg_tensor());
     args.tensors[0].buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
     args.transfers.push_back(TensorTransfer::MAP);
     EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+}
+
+TEST(RemoteWire, DomainContextsCarryIdentityInsteadOfAnAddress) {
+    remote_l3::RemoteTaskArgsWire args;
+    args.scalars = {0};
+    DomainContextBinding binding{};
+    std::memcpy(binding.owner_instance_id.data(), "owner123", 8);
+    binding.domain_id = 7;
+    binding.generation = 2;
+    binding.domain_rank = 1;
+    args.domain_contexts = {binding};
+    const auto wire = remote_l3::encode_remote_task_args(args);
+    ASSERT_EQ(wire.size(), 56u);
+    const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
+    ASSERT_EQ(decoded.domain_contexts.size(), 1u);
+    EXPECT_EQ(decoded.domain_contexts[0].owner_instance_id, binding.owner_instance_id);
+    EXPECT_EQ(decoded.domain_contexts[0].domain_id, 7u);
+    EXPECT_EQ(decoded.domain_contexts[0].generation, 2u);
+    EXPECT_EQ(decoded.domain_contexts[0].domain_rank, 1u);
+    EXPECT_EQ(decoded.scalars[0], 0u);
+    args.scalars[0] = 0x12340000;
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    args.scalars[0] = 0;
+    args.domain_contexts.push_back(binding);
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    EXPECT_THROW((void)remote_l3::decode_remote_task_args(wire.data(), wire.size() - 1), std::runtime_error);
 }

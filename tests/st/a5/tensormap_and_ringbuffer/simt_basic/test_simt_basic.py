@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """SIMT basic element-scatter: minimal AIV scatter kernel that exercises the SIMT launch path.
 
-Config: default aicpu_thread_num (auto), sequential identity indices.
+Uses sequential identity indices and the platform thread layout.
 Identity indices keep the golden trivially src-equals-out so a failure
 here points at the SIMT launch path itself (TLV injection, localMemorySize
 budget, sync) rather than at the scatter index semantics.

@@ -17,10 +17,13 @@
 #include <cstdint>
 
 #include "aicpu/platform_regs.h"
-#include "backend/sdma/sdma_completion_scheduler.h"
+#include "comm/async/backends/rdma/detail/aicpu_device.h"
+#include "comm/async/backends/rdma/detail/cursor.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
+#include "comm/async/arch_backends.h"
+#include "platform_comm/async/io.h"
 #include "runtime_types.h"
 
 struct SchedulerState;
@@ -37,16 +40,6 @@ inline uintptr_t mailbox_cache_line(const volatile void *addr) {
     return reinterpret_cast<uintptr_t>(addr) & ~(uintptr_t(CHIP_ALIGN_SIZE) - 1u);
 }
 
-struct CompletionCondition;
-
-using CompletionPollFn = CompletionPollResult (*)(const CompletionCondition &);
-using CompletionRetireFn = void (*)(CompletionCondition &);
-
-struct CompletionBackendOps {
-    CompletionPollFn poll;
-    CompletionRetireFn retire;
-};
-
 struct CompletionCondition {
     AsyncEngine engine{ASYNC_ENGINE_SDMA};
     int32_t completion_type{COMPLETION_TYPE_COUNTER};
@@ -56,61 +49,60 @@ struct CompletionCondition {
     uint64_t addr{0};
     uint64_t backend_cookie{0};
     uint32_t expected_value{0};
+    uint64_t owner_epoch{0};
+    mutable simpler::rdma::InDieCompletionCursor rdma_cursor{};
+    simpler::rdma::InDieCompletionCache *rdma_progress{nullptr};
 
     CompletionPollResult test() const;
     void retire();
 };
 
-// Per-completion-type ops. SDMA_EVENT_RECORD detail lives in
-// backend/sdma/sdma_completion_scheduler.h; the op wrappers below are thin
-// glue mapping CompletionCondition.addr into the backend's raw-addr helpers.
-inline CompletionPollResult counter_poll_op(const CompletionCondition &cond) {
-    if (cond.counter_addr == nullptr) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+struct TmrPollEnv {
+    const CompletionCondition &cond;
+    simpler::rdma::InDieAicpuDevice device{};
+
+    simpler::rdma::InDieCompletionCursor &in_die_cursor() const {
+        return cond.rdma_progress != nullptr ?
+                   cond.rdma_progress->cursor_for(cond.backend_cookie, static_cast<uint32_t>(cond.addr >> 32), 1) :
+                   cond.rdma_cursor;
     }
-    return {
-        *cond.counter_addr >= cond.expected_value ? CompletionPollState::READY : CompletionPollState::PENDING,
-        SIMPLER_ERROR_NONE
-    };
-}
-
-inline void counter_retire_op(CompletionCondition & /*cond*/) {}
-
-inline CompletionPollResult sdma_event_record_poll_op(const CompletionCondition &cond) {
-    return poll_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline void sdma_event_record_retire_op(CompletionCondition &cond) {
-    retire_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline const CompletionBackendOps *completion_backend_ops_for(int completion_type) {
-    static const CompletionBackendOps kOps[] = {
-        {counter_poll_op, counter_retire_op},                      // COMPLETION_TYPE_COUNTER = 0
-        {sdma_event_record_poll_op, sdma_event_record_retire_op},  // COMPLETION_TYPE_SDMA_EVENT_RECORD = 1
-    };
-    constexpr int kOpsCount = static_cast<int>(sizeof(kOps) / sizeof(kOps[0]));
-    if (completion_type < 0 || completion_type >= kOpsCount) return nullptr;
-    return &kOps[completion_type];
-}
+    uint64_t in_die_epoch() const { return cond.rdma_progress != nullptr ? 1 : cond.owner_epoch; }
+    simpler::rdma::InDieAicpuDevice &in_die_device() { return device; }
+    void in_die_retire() const { cond.rdma_cursor = {}; }
+};
 
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops == nullptr || ops->poll == nullptr) {
+    if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
-    return ops->poll(*this);
+    // On a2a3, an SDMA post-done record in GM is outside AICPU's data cache.
+    // Its cache line is invalidated before the poll load.
+    if (completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD && addr != 0) {
+        volatile uint64_t *record = reinterpret_cast<volatile uint64_t *>(static_cast<uintptr_t>(addr));
+        cache_invalidate_range(reinterpret_cast<const void *>(mailbox_cache_line(record)), CHIP_ALIGN_SIZE);
+    }
+    simpler::comm::async::HostAtomicIo io;
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    return simpler::comm::async::poll_completion(token, io, TmrPollEnv{*this});
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops != nullptr && ops->retire != nullptr) {
-        ops->retire(*this);
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::retire_completion(token, TmrPollEnv{*this});
     retired = true;
 }
 
@@ -147,6 +139,7 @@ inline const char *async_engine_name(AsyncEngine engine) {
 struct AsyncWaitList {
     std::atomic<int32_t> busy{0};
     AsyncWaitEntry entries[MAX_ASYNC_WAITS];
+    simpler::rdma::InDieCompletionCache rdma_progress;
     // The dispatch loop reads count as a polling hint. Entry access and
     // count updates during scheduling are serialized by busy.
     std::atomic<int32_t> count{0};
@@ -160,6 +153,7 @@ struct AsyncWaitList {
         busy.store(0, std::memory_order_relaxed);
         count.store(0, std::memory_order_relaxed);
         mpsc_skipped_count.store(0, std::memory_order_relaxed);
+        rdma_progress.reset();
     }
 
     bool needs_poll(AICoreCompletionMailbox &mailbox) const {
@@ -301,6 +295,9 @@ struct AsyncWaitList {
                                 reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr)) :
                                 nullptr;
         cond.expected_value = expected_value;
+        cond.owner_epoch = TaskId::to_uint64(entry.task_token) + 1;
+        cond.rdma_cursor = {};
+        cond.rdma_progress = &rdma_progress;
         entry.waiting_completion_count++;
         return true;
     }

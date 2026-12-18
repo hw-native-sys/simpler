@@ -133,6 +133,7 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(st_device_ids[0])],
         num_sub_workers=0,
         platform=st_platform,
@@ -208,6 +209,7 @@ def test_prepare_new_identity_after_start_parallel_broadcast(st_platform, st_dev
     device_ids = [int(d) for d in st_device_ids[:2]]
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=0,
         platform=st_platform,
@@ -313,6 +315,7 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
     chip_callable = _build_vector_callable(st_platform)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(st_device_ids[0])],
         num_sub_workers=0,
         platform=st_platform,
@@ -383,6 +386,7 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(st_device_ids[0])],
         num_sub_workers=0,
         platform=st_platform,

@@ -166,14 +166,14 @@ AicorePmuLease::~AicorePmuLease() noexcept try {
     LOG_WARN("AicorePmuLease: exception while stopping the channel at destruction");
 }
 
-bool AicorePmuLease::acquire(int device_id, std::uint64_t run_epoch) {
+bool AicorePmuLease::acquire(int device_id, std::uint64_t recording_key) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!owners_.empty()) {
         if (device_id != device_id_) {
             LOG_ERROR("AicorePmuLease: held for device %d, refusing acquire for device %d", device_id_, device_id);
             return false;
         }
-        owners_.insert(run_epoch);
+        owners_.insert(recording_key);
         return state_ == State::kHeld;
     }
     if (device_id < 0) {
@@ -210,7 +210,7 @@ bool AicorePmuLease::acquire(int device_id, std::uint64_t run_epoch) {
     if (rc == 0) {
         device_id_ = device_id;
         hal_device_id_ = hal_device;
-        owners_.insert(run_epoch);
+        owners_.insert(recording_key);
         state_ = State::kHeld;
         why_.clear();
         // Stated on every take, so a collection's protection is readable from
@@ -239,12 +239,12 @@ bool AicorePmuLease::acquire(int device_id, std::uint64_t run_epoch) {
     return false;
 }
 
-void AicorePmuLease::release(std::uint64_t run_epoch) noexcept try {
+void AicorePmuLease::release(std::uint64_t recording_key) noexcept try {
     std::lock_guard<std::mutex> guard(mutex_);
-    // Only an epoch that holds a reference drops one. Every other call is a
+    // Only a recording that holds a reference drops one. Every other call is a
     // path that had nothing to give back: a run refused before the acquire
     // ran, a run whose acquire failed, or a second release of the same run.
-    if (owners_.erase(run_epoch) == 0) return;
+    if (owners_.erase(recording_key) == 0) return;
     if (!owners_.empty()) return;
 
     const int device = device_id_;

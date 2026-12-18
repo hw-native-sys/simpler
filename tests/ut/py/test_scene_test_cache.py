@@ -21,6 +21,7 @@ instances die while the extension is still live.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ from _task_interface import ArgDirection, ChipCallable  # pyright: ignore[report
 # Importing the names directly from the submodule avoids that ambiguity.
 from simpler_setup import compile_paths, scene_test_cache
 from simpler_setup.compile_pool import compile_worker_budget
+from simpler_setup.elf_parser import ExtractedText
 from simpler_setup.scene_test import (
     SceneTestCase,
     _compile_cache,
@@ -174,7 +176,8 @@ def _configure_fake_compilation(monkeypatch, tmp_path):
     pto_isa_root = tmp_path / "pto-isa"
     (pto_isa_root / "include" / "pto").mkdir(parents=True)
     monkeypatch.setattr("simpler_setup.kernel_compiler.KernelCompiler", _FakeKernelCompiler)
-    monkeypatch.setattr("simpler_setup.pto_isa.ensure_pto_isa_root", lambda: str(pto_isa_root))
+    monkeypatch.setattr("simpler_setup.pto_isa.get_pto_isa_clone_path", lambda: pto_isa_root)
+    monkeypatch.setattr("simpler_setup.pto_isa._is_pristine_at_commit", lambda *args, **kwargs: True)
     monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
     _FakeKernelCompiler.cache_schema = 1
     _FakeKernelCompiler.orchestration_compiles = 0
@@ -249,6 +252,92 @@ def test_callable_key_reuses_precomputed_incore_keys(monkeypatch, tmp_path):
     assert len(captured["metadata"]["incores"][0]["artifact_key"]) == 64
 
 
+def test_a5_preparation_rejects_unpublished_callable(monkeypatch, tmp_path, caplog):
+    from tests.ut.py.hardware.a5_ut_fixtures import prepare_inputs
+
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    replace = os.replace
+
+    def build():
+        return compile_chip_callable_spec(spec, "a5sim", "host_build_graph", ("fixture",))
+
+    def deny_callable_write(source, target):
+        if Path(target).name == "callable.bin":
+            raise PermissionError("read-only callable directory")
+        return replace(source, target)
+
+    with monkeypatch.context() as writer:
+        writer.setattr(os, "replace", deny_callable_write)
+        with pytest.raises(RuntimeError, match="Missing prepared callable"):
+            prepare_inputs([], [build])
+    assert "read-only callable directory" in caplog.text
+    assert _FakeKernelCompiler.orchestration_compiles == 1
+
+    clear_compile_cache()
+    prepare_inputs([], [build])
+    assert _FakeKernelCompiler.orchestration_compiles == 2
+
+
+def test_cache_only_never_compiles_on_a_miss(monkeypatch, tmp_path):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, header = _cacheable_spec(tmp_path)
+    args = (spec, "a5sim", "host_build_graph", ("TestScene", "a5sim", "host_build_graph", "pin"))
+    with pytest.raises(RuntimeError, match="scene_test_compile"):
+        compile_chip_callable_spec(*args, cache_only=True)
+    assert _FakeKernelCompiler.orchestration_compiles == _FakeKernelCompiler.incore_compiles == 0
+    assert not (tmp_path / "cache").exists()
+
+    prepared = compile_chip_callable_spec(*args)
+    clear_compile_cache()
+    loaded = compile_chip_callable_spec(*args, cache_only=True)
+    assert loaded.binary_size == prepared.binary_size
+    assert loaded.child(0).binary_size == prepared.child(0).binary_size
+
+    header.write_text("constexpr int VALUE = 2;\n")
+    with pytest.raises(RuntimeError, match="scene_test_compile"):
+        compile_chip_callable_spec(*args, cache_only=True)
+    assert _FakeKernelCompiler.orchestration_compiles == _FakeKernelCompiler.incore_compiles == 1
+
+
+def test_cache_only_fails_while_precompiler_holds_entry_lock(monkeypatch, tmp_path):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    args = (spec, "a5sim", "host_build_graph", ("TestScene", "a5sim", "host_build_graph", "pin"))
+    compiling, release = Event(), Event()
+    compile_orchestration = _FakeKernelCompiler.compile_orchestration
+
+    def hold_compilation(self, runtime, source):
+        compiling.set()
+        assert release.wait(timeout=15)
+        return compile_orchestration(self, runtime, source)
+
+    monkeypatch.setattr(_FakeKernelCompiler, "compile_orchestration", hold_compilation)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        producer = pool.submit(compile_chip_callable_spec, *args)
+        try:
+            assert compiling.wait(timeout=5)
+            reader = pool.submit(compile_chip_callable_spec, *args, cache_only=True)
+            with pytest.raises(RuntimeError, match="scene_test_compile"):
+                reader.result(timeout=5)
+        finally:
+            release.set()
+        assert producer.result().child_count == 1
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_cache_only_rejects_unprepared_isa_without_cloning(monkeypatch, tmp_path, missing):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    if missing:
+        (tmp_path / "pto-isa").rename(tmp_path / "unavailable")
+    monkeypatch.setattr("simpler_setup.pto_isa._is_pristine_at_commit", lambda *args, **kwargs: False)
+    monkeypatch.setattr("simpler_setup.pto_isa._clone", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+    with pytest.raises(OSError, match="PTO-ISA"):
+        compile_chip_callable_spec(spec, "a5sim", "host_build_graph", ("missing",), cache_only=True)
+    assert not (tmp_path / ".pto-isa.lock").exists()
+
+
 def test_compile_cache_survives_session_cache_clear(monkeypatch, tmp_path):
     _configure_fake_compilation(monkeypatch, tmp_path)
     spec, _header = _cacheable_spec(tmp_path)
@@ -273,7 +362,9 @@ def test_a5_hbg_registered_scene_is_independent_of_decoder(monkeypatch, tmp_path
 
     _configure_fake_compilation(monkeypatch, tmp_path)
     spec, _ = _cacheable_spec(tmp_path)
-    monkeypatch.setattr("simpler_setup.elf_parser.extract_text_section", lambda binary: binary)
+    monkeypatch.setattr(
+        "simpler_setup.elf_parser.extract_text_section", lambda binary: ExtractedText._from_bytes(binary, 4)
+    )
     key = ("TestScene", "a5", "host_build_graph", "pin")
     monkeypatch.setattr(
         a5_input_cache, "annotate_a5_hbg_text", lambda *_: pytest.fail("registered artifact ran decoder")
@@ -735,3 +826,56 @@ def test_source_scan_is_memoized_per_file(monkeypatch, tmp_path):
 
     assert reads.count(header.resolve()) == 1
     assert len(reads) == 4
+
+
+def test_incore_cache_preserves_extracted_text_alignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
+    key = "a" * 64
+    first = scene_test_cache.get_or_compile_incore(
+        key, lambda: ExtractedText._from_bytes(b"\x01\x02\x03\x04", 256), require_text_alignment=True
+    )
+    second = scene_test_cache.get_or_compile_incore(
+        key, lambda: pytest.fail("expected cached incore hit"), require_text_alignment=True
+    )
+    assert first == b"\x01\x02\x03\x04"
+    assert second == b"\x01\x02\x03\x04"
+    assert getattr(first, "alignment", None) == 256
+    assert getattr(second, "alignment", None) == 256
+
+
+@pytest.mark.parametrize("bad_alignment", [None, 3, 128, True])
+def test_hardware_incore_cache_recompiles_when_text_alignment_is_invalid(monkeypatch, tmp_path, bad_alignment):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", cache_dir)
+    key = "b" * 64
+    calls = 0
+
+    def compile_text():
+        nonlocal calls
+        calls += 1
+        return ExtractedText._from_bytes(b"text", 256)
+
+    scene_test_cache.get_or_compile_incore(key, compile_text, require_text_alignment=True)
+    manifest_path = cache_dir / "incore" / key / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if bad_alignment is None:
+        del manifest["alignment"]
+    else:
+        manifest["alignment"] = bad_alignment
+    manifest_path.write_text(json.dumps(manifest))
+
+    repaired = scene_test_cache.get_or_compile_incore(key, compile_text, require_text_alignment=True)
+    assert calls == 2
+    assert repaired == b"text"
+    assert isinstance(repaired, ExtractedText)
+    assert repaired.alignment == 256
+    assert json.loads(manifest_path.read_text())["alignment"] == 256
+
+
+def test_sim_incore_cache_hits_without_text_alignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
+    key = "c" * 64
+    scene_test_cache.get_or_compile_incore(key, lambda: b"sim-so")
+    cached = scene_test_cache.get_or_compile_incore(key, lambda: pytest.fail("expected cached simulator binary"))
+    assert type(cached) is bytes
+    assert cached == b"sim-so"

@@ -50,7 +50,7 @@ bool reject_entry_record = false;
 bool entry_rejected = false;
 int entry_failures = 0, watched_event_destroys = 0, core_launch_calls = 0, entry_guard_hits = 0;
 int copies = 0;
-using PublishForLaunch = int (*)(KernelArgsHelper &, void *, LaunchProgressSink &, bool, bool);
+using PublishForLaunch = int (*)(KernelArgsHelper &, void *, LaunchProgressSink &);
 PublishForLaunch real_publish_for_launch = nullptr;
 bool fail_launch_publication = false;
 int launch_publication_failures = 0;
@@ -193,14 +193,14 @@ extern "C" void arm_launch_publication_failure() {
 extern "C" int launch_publication_failure_hits() { return launch_publication_failures; }
 
 // A host-side refusal before publication marks any device submission. This
-// boundary is shared by descriptor DMA and launch-owned RTS argument packets.
-int publish_for_launch(KernelArgsHelper &args, void *stream, LaunchProgressSink &sink, bool retained, bool kernel) {
+// boundary is shared by all onboard RTS argument packets.
+int publish_for_launch(KernelArgsHelper &args, void *stream, LaunchProgressSink &sink) {
     if (fail_launch_publication) {
         fail_launch_publication = false;
         ++launch_publication_failures;
         return -4321;
     }
-    return real_publish_for_launch == nullptr ? -4323 : real_publish_for_launch(args, stream, sink, retained, kernel);
+    return real_publish_for_launch == nullptr ? -4323 : real_publish_for_launch(args, stream, sink);
 }
 extern "C" void arm_entry_record_failure(void *stream) {
     entry_fault_stream = stream;
@@ -305,7 +305,7 @@ extern "C" int bind_test_rts(void *runtime) {
     real_record_event = reinterpret_cast<decltype(real_record_event)>(dlsym(runtime, "aclrtRecordEvent"));
     real_core_launch = reinterpret_cast<CoreLaunch>(dlsym(runtime, "rtKernelLaunchWithHandleV2"));
     real_publish_for_launch = reinterpret_cast<PublishForLaunch>(
-        dlsym(runtime, "_Z18publish_for_launchR16KernelArgsHelperPvR18LaunchProgressSinkbb")
+        dlsym(runtime, "_Z18publish_for_launchR16KernelArgsHelperPvR18LaunchProgressSink")
     );
     if (!real_get_device || !real_set_device || !real_set_op_timeout || !real_memcpy || !real_record_event ||
         !real_core_launch || !real_publish_for_launch)

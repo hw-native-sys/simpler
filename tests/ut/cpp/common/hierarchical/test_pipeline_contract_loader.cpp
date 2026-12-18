@@ -152,30 +152,34 @@ TEST(KernelPipelineEntry, RealSimVariantsValidateWithoutClaimingOrCommitting) {
         auto committed = symbol<decltype(&committed_device_memory_ctx)>(library.handle, "committed_device_memory_ctx");
         DeviceContextHandle ctx = create();
         ASSERT_NE(ctx, nullptr);
-        CallConfig config;
-        auto invoke = [&](const CallConfig *input, uint64_t generation = 1) {
+        RuntimeEnv env;
+        auto invoke = [&](const RuntimeEnv *input, uint64_t generation = 1) {
             return init(ctx, 0, nullptr, 0, nullptr, 0, nullptr, 0, input, generation);
         };
         EXPECT_EQ(invoke(nullptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        EXPECT_EQ(invoke(&config, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(invoke(&env, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
         const uint8_t binary = 0;
-        EXPECT_EQ(init(ctx, 0, &binary, 0, nullptr, 0, nullptr, 0, &config, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        EXPECT_EQ(init(ctx, 0, nullptr, 0, &binary, 0, nullptr, 0, &config, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        EXPECT_EQ(init(ctx, 0, nullptr, 0, nullptr, 0, &binary, 0, &config, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        config.runtime_env.ring_task_window[0] = 3;
-        EXPECT_EQ(invoke(&config), runtime.is_tmr ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : PTO_RUNTIME_ERR_UNSUPPORTED);
-        config.runtime_env.ring_task_window[0] = 0;
+        EXPECT_EQ(init(ctx, 0, &binary, 0, nullptr, 0, nullptr, 0, &env, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(init(ctx, 0, nullptr, 0, &binary, 0, nullptr, 0, &env, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(init(ctx, 0, nullptr, 0, nullptr, 0, &binary, 0, &env, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        env.ring_task_window[0] = 3;
+        EXPECT_EQ(invoke(&env), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        env.ring_task_window[0] = uint64_t{1} << 30;
+        if (runtime.is_tmr) env.ring_task_window[1] = uint64_t{1} << 30;
+        EXPECT_EQ(invoke(&env), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        env = {};
         testing::internal::CaptureStderr();
-        const int init_result = invoke(&config);
+        const int init_result = invoke(&env);
         const std::string diagnostic = testing::internal::GetCapturedStderr();
         EXPECT_EQ(init_result, PTO_RUNTIME_ERR_UNSUPPORTED);
         EXPECT_NE(diagnostic.find("kernel mode is not supported"), std::string::npos) << diagnostic;
         EXPECT_EQ(supported(ctx), 0);
         EXPECT_EQ(committed(ctx), 0u);
         // A structurally valid launch still cannot run after unsupported init.
+        ChipStorageTaskArgs args;
         int caller_stream_token = 0;
-        EXPECT_EQ(launch(ctx, 0, &config, &caller_stream_token), PTO_RUNTIME_ERR_INVALID_STATE);
-        EXPECT_EQ(invoke(&config), PTO_RUNTIME_ERR_UNSUPPORTED);
+        EXPECT_EQ(launch(ctx, 0, &args, &caller_stream_token), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(invoke(&env), PTO_RUNTIME_ERR_UNSUPPORTED);
         EXPECT_EQ(committed(ctx), 0u);
         destroy(ctx);
     }

@@ -85,19 +85,17 @@ class TestPredicatedDispatch(SceneTestCase):
         ],
     }
 
-    # One scheduler owns every core, so both cases isolate predicate evaluation
-    # and task retirement from cross-scheduler routing.
     CASES = [
         {
             "name": "PredicateFalseSkips",
+            "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 1},
         },
         {
             "name": "PredicateTrueDispatches",
+            "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
     ]

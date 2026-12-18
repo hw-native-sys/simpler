@@ -121,7 +121,7 @@ Every record carries its own `pid`, so the tools take several inputs and
 concatenate them, and a directory expands to the `host.*.log` files inside it:
 
 ```bash
-python -m simpler_setup.tools.strace_timing <host-log-directory> --swimlane swimlane.json
+python -m simpler_setup.tools.host_trace <host-log-directory> -o swimlane.json
 ```
 
 ## Marker grammar
@@ -153,6 +153,18 @@ One line per span, emitted on scope exit
 | `ts` `dur` | start + duration in ns. Maps 1:1 onto a Chrome-trace `"X"` event. For host spans `ts` is `CLOCK_MONOTONIC` (`steady_clock`), same-host cross-process comparable. For `clk=dev` device spans (see below) `ts` is instead a **device-clock** start offset on a per-invocation origin — comparable to the other device spans (so the orch∪sched window is recoverable), not the host clock, and **not comparable between invocations**; for that, see [Comparing device spans across runs](#comparing-device-spans-across-runs). |
 | `k=v ...` | optional per-span attributes (e.g. `ntensor=4`); a parser that doesn't recognize one ignores it. |
 
+Program Chip Swimlane saves the root `chip.run` span's `(pid, inv)` in
+`metadata.collection.host_invocation` when Host timing is enabled. This pair
+identifies the call even if a successor launches before the prior call's
+diagnostics reach disk. A Kernel replay has no new Host call. Each execution
+has its own `metadata.collection.execution_end.sequence` within the device
+execution service.
+
+A `chip.run.joined_launch` span belongs to the successor. Its `p_inv`
+attribute names the predecessor in the same process. Join the two roots by
+`(pid, p_inv)` and `(pid, inv)` respectively. A fresh prepare attempt has a
+new invocation even if the scheduler retries the same lease.
+
 `chip.run.runner_run.device_boundaries` is a Host-clock point carrying device
 counter readings in its attributes. New logs tag it `clk=host`; the parser also
 recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
@@ -169,37 +181,43 @@ output sees the original text; a consumer reading the raw log does not.
 ```text
 chip.run                                      (= host_wall)
 ├─ chip.run.bind
-│  ├─ chip.run.bind.args        (ntensor=N: per-tensor retained-buffer slice + H2D)
-│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + host image snapshot)
+│  ├─ chip.run.bind.args        (TMR: retained tensor slices and per-run argument bindings)
+│  ├─ chip.run.bind.prebuilt    (TMR: scratch binding and construction for new storage)
 │  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
-│       graph_pack,arena_h2d,host_view_close}
+│       graph_pack,host_view_close}
 │           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
+├─ chip.run.publish_image
+│  └─ chip.run.bind.image_stage (onboard HBG host snapshot, with the same flag)
 ├─ chip.run.stage_inputs        (this run's input bytes into the buffers its bind named)
-├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, Runtime H2D)
+├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, launch arguments)
 ├─ chip.run.runner_run          (device enqueue + completion drain)
 │  └─ chip.run.runner_run.device_wall      (whole on-NPU AICPU wall)
-│     └─ .{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}
+│     └─ .{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}
 │           TMR device-domain (clk=dev): AICPU subdivision of the on-NPU wall
 └─ chip.run.validate
 ```
 
-`chip.run.prepare_execution` brackets exactly one call — the platform runner's
-`prepare_execution`, entry to return, on every path including its early
-failures. Both runtimes emit it, and for TMR it is the only prepare-path span
-beyond `bind`'s two segments. **It is a sibling of `bind`, not a part of it**:
+`chip.run.prepare_execution` brackets the platform runner's
+`prepare_execution` call, including early failures. Both runtimes emit it
+at the same depth as `chip.run.bind` and `chip.run.publish_image`.
 
 | In the span | Not in the span |
 | ----------- | --------------- |
-| device init, the run-result region, the AICore register tables, the AICPU topology probe, the orchestration-SO resolve, and the synchronous H2D of the `Runtime` device image | *before it:* native-run admission, the prepared-successor compatibility probe, `attach_current_thread`, resource provisioning, `prepare_launch_shape`, `bind`, `stage_inputs` — *after it:* collector arming, the launch, the device run |
+| Device init, run-result storage, AICore register tables, the AICPU topology probe, orchestration-SO resolution, launch argument preparation and the initial H2D of worker handshake data when needed | Earlier steps include native-run admission, compatibility checks, thread attachment, resource provisioning, `prepare_launch_shape`, `bind`, `publish_image` and `stage_inputs`. Caller-owned snapshot upload, launch and device execution follow the span. |
 
-The span is host **wall clock**: it contains a blocking `rtMemcpy` and driver
-calls, so `dur` is elapsed time and not a measure of CPU work. The sim platform
-emits the same span, where it covers sim's own host-side prepare — simulated
-register blocks, the orchestration-SO resolve, sim AICPU setup — with no H2D and
-no driver call in it, so a sim duration is not comparable to an onboard one.
+`chip.run.prepare_execution` measures host **wall time**, including any blocking
+copies and driver calls. The sim platform emits the same span for simulated
+register blocks, orchestration-SO resolution and sim AICPU setup. Simulation
+omits H2D and driver calls, so compare durations within each platform.
+
+For onboard HBG, `chip.run.bind.image_stage` runs inside
+`chip.run.publish_image` and measures host staging. When an A5 caller-owned
+run uses a private snapshot, the upload and wait occur **after**
+`chip.run.prepare_execution` returns, still inside prepare. See
+[HBG bind phases](hbg-bind-phases.md) for the full-packet path and replay timing.
 
 The `device_wall` span exists for both runtimes. Its
-`.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}`
+`.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
 children are TMR-only; HBG orchestration runs on the host and stamps none of
 those phases. All emitted device spans are tagged `clk=dev`. They are not host
 `steady_clock` spans: the AICPU stamps raw sys-counter cycles into a host-allocated buffer
@@ -210,7 +228,7 @@ device-log lines. A phase that was never stamped
 (0 ns) is skipped — e.g. `so_load` is ~0 on a cached-callable run. See
 [device-phases.md](device-phases.md) for the device-side mechanism.
 
-The A5 HBG and percounter runtimes also emit `chip.run.runner_run.aicore_wall`, shown
+A5 HBG also emits `chip.run.runner_run.aicore_wall`, shown
 as `AICore` by `strace_timing --rounds-table`, independently of L1 collection.
 Each core records its first actual business-kernel begin and its latest
 business-kernel end, after the output store barrier. The chip window is
@@ -278,9 +296,9 @@ including time the caller spends polling or doing other host work; blocking
 | Depth | Span names |
 | ----- | ---------- |
 | 0 | `chip.run` |
-| 1 | `chip.run.bind`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
+| 1 | `chip.run.bind`, `chip.run.publish_image`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
 | 2 | `chip.run.bind.args`, `chip.run.bind.prebuilt`, the other HBG `chip.run.bind.*` segments, `chip.run.runner_run.aicpu_launch` (onboard point), `chip.run.runner_run.device_wall` |
-| 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
+| 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
 
 ## Host scheduler spans
 
@@ -369,9 +387,9 @@ What the namespace guarantees, in both directions:
 
 | Guarantee | What holds |
 | --------- | ---------- |
-| **Visible in** | `--swimlane`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. `inv` is our native run epoch and no public surface exposes it, so admitting external spans would collapse every one of them into a single forged invocation. |
-| **Cannot affect** | lane naming, lane splitting, or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
+| **Visible in** | `host_trace`, on the emitting pid/tid. This is the only view that renders external spans. |
+| **Excluded from** | the TPOT, rounds and `--tree` tables, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
+| **Cannot affect** | Simpler thread names or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
 | **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
 
 The contract is executable: `tests/ut/py/test_strace_timing.py` asserts each row
@@ -455,31 +473,158 @@ separates is *whose* span it is, not which format it uses — a producer outside
 this repository writes the same records, on the same clock, through the same
 gate, and they render on the same lanes.
 
-## Reading the markers — `strace_timing.py`
+## Reading the markers with `strace_timing` and `host_trace`
+
+Use the [Host Swimlane skill](../../.claude/skills/host-swimlane/SKILL.md) to
+choose the capture scope and verify multi-device traces.
 
 ```bash
 # TPOT table (per-callable, decode = most-invoked hid bucket)
 python -m simpler_setup.tools.strace_timing path/to/host_or_device.log
 
-# also emit the established per-invocation call-tree JSON
-python -m simpler_setup.tools.strace_timing path/to/log --trace-out strace.json
+# Per-callable stage tree with median timings
+python -m simpler_setup.tools.strace_timing path/to/log --tree
 
 # emit the L3/L4 host scheduler timeline on real OS pid/tid lanes
-python -m simpler_setup.tools.strace_timing path/to/log --swimlane host_swimlane.json
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json
 
 # ... and subdivide the bind stage with a runtime's own per-event records
-python -m simpler_setup.tools.strace_timing path/to/log --swimlane host_swimlane.json \
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json \
     --host-phase-records outputs/<case>/host_phase_records.jsonl
 ```
 
-The tool groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
+`strace_timing` groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
 buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
-means. With `--trace-out` it writes one `ph:"X"` event per span on a synthetic
-per-invocation lane, so each call renders as an isolated nested tree in
-[Perfetto](https://ui.perfetto.dev) / `chrome://tracing`.
+means. Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
+An invocation with no detailed Host stages retains its `chip.run` interval on
+the recorded thread. When stages are present the timeline shows their detail.
 
-`--swimlane` is a separate view. Host slices keep their real OS pid/tid, and
-task submission-to-dispatch handoffs render as flow arrows.
+### Process-organized HostTrace
+
+Use `host_trace` to inspect a Serving capture across Engine, L3 and L2 processes,
+including collector detail, chip envelopes and submission-identity handoffs.
+The same command accepts standalone L3/L4 scheduler logs or standard input (`-`).
+Select a slice to see its original STRACE name, attributes and thread ID.
+
+The supported Serving workflow uses logs and sidecars from one capture session
+on one Host clock. Host logs provide native run/invocation IDs, runtime spans,
+and lightweight device timing. Host phase-record sidecars add orchestration and
+recorder detail. Serving interval sidecars provide Engine/input stages; the
+submission sidecar is required to answer which native run belongs to an Engine
+step. A shared run number from an `ext.<producer>.*` event belongs to that
+producer's namespace and does not establish a runtime association.
+
+Export Host logs and optional collector sidecars into one Perfetto JSON:
+
+```bash
+python -m simpler_setup.tools.host_trace server.log host_logs/ \
+    --runtime host_build_graph --native-pid 3000 --run-id 718 --run-id 719 \
+    --host-phase-records run718/host_phase_records.jsonl \
+    --host-phase-records run719/host_phase_records.jsonl \
+    --supply-records engine.jsonl --supply-records worker.jsonl \
+    --step-run-records step-run-engine.jsonl --step-run-records step-run-worker.jsonl \
+    -o HostTrace.json
+```
+
+Only the logs and output path are required. `--runtime` names the L2 Host
+thread for HBG or TMR. Repeated `--run-id` selects native runs across cards
+when each selected pipeline identity has dispatch evidence and all matching
+dispatches come from one parent process. A SubTask can add a dispatch and a
+Prepare retry can add a chip invocation. Their counts need not match.
+Use `--native-pid` to select one worker or disambiguate unrelated processes.
+
+Engine, L3 Worker and L2 Chip Worker Host processes have separate groups.
+Recorded operations and buffer details share the same physical TID.
+`--buffer-detail omit` produces a compact pipeline view from the same capture.
+The exporter creates its output exclusively and leaves an existing file intact.
+
+All Host operations stay on their recorded PID/TID. The slot and generation
+are event attributes. The launch-to-completion intervals in
+`metadata.host_async.runs` provide correlation evidence without creating
+overlapping slices on a thread or additional tracks per slot.
+
+A cross-process link requires one dispatch and one chip invocation for the
+recorded run, dispatch ID, pipeline slot and generation before filtering.
+Dispatch IDs are local to a worker. Completion arrows and lifetimes require
+one matching completion in the same parent process with the same run ID,
+dispatch ID, worker ID, task slot and group index. Missing or ambiguous
+evidence leaves the measured intervals visible without an inferred link.
+
+Each dispatch links to the most recent submission for the same process,
+worker level, run and task slot. A grouped submission with `group_index=-1`
+can dispatch to multiple workers. The group size bounds valid indices.
+These links work with scheduler logs alone.
+
+For Host detail use `enable_chip_swimlane=0`,
+`SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`, and a per-invocation output prefix.
+Keep TIMING Host logging and prebind a persistent log directory before the first
+output run. `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` controls the separate summary
+logs; it does not enable the Host record pool. Selected phase passes with dropped
+records are rejected rather than presented as complete detail.
+
+Lightweight `device_wall` markers carry absolute chip cycle boundaries.
+`host_execution.chip_execution_events` preserves their same-chip durations and
+spacing, and intersects the enclosing Host runner/launch bounds for a common
+placement. It validates Host launch evidence and refuses incompatible clocks or
+an empty placement intersection. A `Chip Execution` observation track appears
+inside the L2 Host process only for invocations with all four markers:
+`chip.run`, `chip.run.runner_run`, `chip.run.runner_run.aicpu_launch`, and
+`device_wall` carrying absolute cycles. A run missing its launch marker is
+omitted from the chip track; placement uses the remaining eligible runs.
+An absent envelope does not prove that a run performed no chip work.
+For multiple devices each chip has its own counter origin and Host placement
+bounds in `metadata.chip_execution.devices`. The displayed gap on the same
+device follows its measured cycles. Check the placement uncertainty before
+comparing start times across devices. Unplaced device records remain in
+`unalignedDeviceSpans` with their original timestamps.
+
+Serving collectors can supply JSONL intervals with `name`, `pid`, `tid`,
+`start_ns`, `end_ns` and producer attributes such as `step` or `step_id`.
+All boundaries use Host CLOCK_MONOTONIC nanoseconds. Supply intervals match
+existing blocks by PID, TID, original name and exact absolute boundaries;
+missing intervals intersecting the selected observation window are restored.
+Zero-duration records remain metadata points. The window selects observations;
+it does not establish step/run correspondence.
+
+Serving step/run labels require explicit submission evidence. At decode
+submission, record the prepared batch's `prepared_step_id` and the run ID from
+the returned native handle, preserving the PyPTO dispatch ID separately. The
+Engine records its originating `StepCommand.step_id` under the same session.
+A `step_run_submit` record contains `session_id`, `step_id`, `l3_pid`, `run_id`,
+`native_worker_namespace` and `pypto_dispatch_id`; an `engine_step` record
+contains `session_id`, `engine_pid` and `step_id`. These sidecars are supplied
+by the Serving collector. The exporter does not infer their contents.
+
+Matched blocks display `step685 / run718`. Association uses recorded identities;
+timestamps and numeric differences never select a corresponding step. L2
+observations inherit the association through their full native identity and
+recorded L3 completion observer. Conflicts are rejected and unmatched blocks
+keep their original label. A step with several explicitly recorded runs lists
+them together.
+
+When the submission evidence changes, run `host_trace` again with the original
+logs and updated sidecars. It computes labels and arrows in the same export.
+Unscoped scheduler-loop spans
+retain their measured OS thread and interval without acquiring a run identity.
+
+Click a block to navigate recorded handoffs. Same-thread order and enclosing
+call context have separate relationship names; they do not assert tensor data
+dependencies. Runtime-completion-to-Engine-result flows terminate on a
+`Result Observation` subinterval within the wait/apply block: matched native
+completion end through Engine wait/apply end. This derived elapsed observation
+is labelled separately from measured CPU work. Original measured blocks retain
+their times.
+
+The JSON exporter orders equal-start endpoints before serialization. Crossing
+intervals on a physical track can make Perfetto's slice binding ambiguous, so
+flows touching those tracks are omitted and reported in
+`metadata.host_flows.ambiguous_tracks` and `omitted_edges`. The measured blocks
+remain visible. Dependency names, evidence and connected block IDs are retained
+in the attributes of supported endpoints.
+
+The exporter groups operations by process and thread, associates submitted
+steps with runs, then builds flow arrows. Pass the sidecars directly with the
+logs. No intermediate Perfetto files are needed.
 
 **A runtime subdivides a stage it owns with these same markers.** `[STRACE]` is
 the one timeline format: an interval a reader can place on a timeline is a span,
@@ -504,26 +649,6 @@ for what that runtime records, and
 [hbg-bind-phases.md](hbg-bind-phases.md) for what those segments are and
 what produces both the log and the artifact on a real decode network.
 
-**One exception, because a K-deep pipeline is not K threads.** The direct-chip
-lane drives prepare(N+1) and finalize(N) from the *same* OS thread, so a 40-run
-K=2 stress produces 40 overlapping run lifetimes on one tid. Perfetto nests
-slices by timestamp containment within a track, so flattening them there puts
-run N+1's spans *inside* run N's root — false nesting that hides the very
-overlap the view exists to show. A thread whose depth-0 spans overlap is
-therefore split into one lane per pipeline slot (`pipeline slot 0 (tid …)`),
-which reads as a plain sequence because a run holds its slot exclusively. The
-overlap then shows where it belongs: across lanes. Each slice keeps `os_tid` in
-its args, and a thread that ran sequentially — the L3 scheduler, which carries a
-slot but never interleaves — keeps its real tid.
-
-Chrome Trace JSON has only one visible timestamp axis, so putting the raw
-per-invocation device clock beside `CLOCK_MONOTONIC` would create a multi-day
-empty interval. The converter therefore keeps `clk=dev` records, with their
-original ns timestamps, in the top-level `unalignedDeviceSpans` array instead of
-`traceEvents`; it does not guess a clock offset. Perfetto opens directly on the
-host activity, while the existing tables, tree, and `--trace-out` still provide
-the device-phase timing views.
-
 ## Async pipeline proof
 
 The phased native lane claims that run N+1's preparation runs *concurrently*
@@ -535,29 +660,35 @@ tree, and the root span already carries the identity that tells two runs apart.
 | -------- | --------- |
 | successor's preparation | `chip.run.bind` — its arena build + host orchestration |
 | predecessor's device work | `chip.run.runner_run` |
-| when a successor may launch | `chip.run.claim_release` |
+| exclusive launch order | `chip.run.claim_release` |
+| joined enqueue and device order | `chip.run.joined_launch` and `chip.run.runner_run.device_boundaries` |
 | which run each belongs to | root `chip.run` attrs, joined by `(pid, inv)` |
 
-Only `claim_release` was added for this: it wraps `release_native_run` inside
-finalize, the point a successor's launch becomes admissible, and no other span
-marks that boundary. `node.post_fence_retirement` covers the L3 orchestrator's
-`release_run` tail for the same reason.
+The Host interval `runner_run` starts at submission. For an exclusive
+launch, the predecessor must first enter `claim_release` at retirement or
+finalization. A joined launch can enqueue earlier because it places a wait on
+the predecessor's device boundary.
 
-The identity is `run_id / dispatch_id / run_epoch / slot_id / generation`. Each
-field means one thing: `run_id` and `dispatch_id` are zero on the direct-chip
-lane, which allocates neither, and `run_epoch` is a per-process monotonic counter
-that is always set — so it is what orders runs when the other two are absent.
-`NativeDispatchIdentity.sequence` makes that choice in the parser, where it is
-visible, rather than in the record.
+The root carries `run_id`, `dispatch_id`, `slot_id`, `generation` and the
+runner address `ctx`. The overlap check groups a worker's runs by `(pid, ctx)`.
+Scheduled runs use `dispatch_id` for FIFO order. Direct submission assigns a
+generation across slots under the lane mutex and emits a `chip.direct_submit`
+point with `ctx`, `slot_id` and `generation` before prepare. This point has
+`inv=0`. A caller-supplied slot generation alone cannot establish submission
+order. The check rejects missing or ambiguous direct submission evidence and
+mixed sources of order within a worker.
 
 ```bash
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-Per adjacent run on one child process, the command requires `bind(N+1)` to
-**overlap** `runner_run(N)` — the intervals intersect — and `runner_run(N+1)` not
-to start before `claim_release(N)`. It exits nonzero on a missing identity, a
-missing span, or an ordering violation.
+For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
+For a joined launch the check matches the predecessor invocation, both slots
+and both dispatch IDs. It then compares the predecessor's `wo_end` with the
+successor's `aic_start` on the same device and counter frequency. Equal
+ticks are allowed at the clock's resolution. Missing or invalid readings
+and a start earlier than the predecessor's end fail the check. Without a
+join marker, `runner_run(N+1)` must start at or after `claim_release(N)`.
 
 Reading `bind` rather than the whole prepare is deliberate: `bind` sits inside
 prepare, so an overlap it reports is one the prepare certainly had. It stays
@@ -568,9 +699,8 @@ implication rather than strengthen it.
 
 `--require-hidden-prepare` adds the stronger claim that the preparation also
 *finishes* inside the predecessor's device window — fully hidden rather than
-merely concurrent. That is a statement about pipeline depth and it is sensitive
-to host scheduling, so it is opt-in and the scene test asserts only the overlap
-property.
+merely concurrent. This stronger check is sensitive to host scheduling,
+so it is opt-in and the scene test asserts only the overlap property.
 
 ### The scene test carries its own negative controls
 
@@ -605,25 +735,24 @@ configuration overlaps like any other. Host-orchestration phase records are
 held per pipeline slot and published to the resident collector at launch, so a
 level-4 run can overlap without resetting its predecessor's records.
 
-Staging has three inputs and only that one is reachable from a submission. The
-other two — the granted run-resource depth and the runtime's concurrent-prepare
-capability symbol — are not reachable from a submission either: every onboard
-runtime declares no depth limit and returns 1 from the capability impl, and an
-unconfigured Worker is granted the standing default of two, while the sim
-platform hardcodes 0 so overlap never happens under simulation. Because neither is configurable, being unable to stage a
-successor is a **failure** in the scene test rather than a skip — a skip would
-report green for the one state in which the property cannot hold. The platform
-gate runs first, so the sim path never reaches that assert.
+The Worker negotiates its run-resource grant with the backend. Capacity
+feedback determines how many runs it can admit within this grant.
+The backend separately reports its preparation mode. The simulator
+reports `PTO_NATIVE_PREPARE_UNAVAILABLE` (0). Onboard backends reporting
+`PTO_NATIVE_PREPARE_CONCURRENT` (1) require full borrow coverage of the
+predecessor's DEVICE spans for concurrent preparation. A5 HBG reports
+`PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY` (2). Its Host bind uses DEVICE
+addresses and metadata, so it can prepare the successor while a
+predecessor with external DEVICE spans is running.
 
-The two negative arms differ in how long they are meant to last. The serial one
-names no mechanism — one run in flight cannot overlap under any admission policy
-— so it is permanent. The diagnostics one is deliberately perishable:
-`concurrent_native_prepare_supported_impl` keeps collector-bearing configurations
-sequential only *until their state is per-epoch*, and once that lands and
-`diagnostics_any()` leaves `allow_prepared_successor`, this arm fails with the
-very `did not overlap` it now requires. **Delete it then; do not restore the
-serialization** — its value and its lifetime both come from the fallback being
-silent.
+Joined launch requires full DEVICE borrow coverage for both runs and
+a worker clear of live communication resources. The prepared successor
+launches in FIFO order after its predecessor retires when these conditions
+are unmet.
+
+The scene test treats inability to stage a successor on a supported
+platform as a **failure**. Its platform gate excludes simulation before
+this assertion.
 
 ## Why markers, not a return value
 

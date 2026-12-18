@@ -28,7 +28,6 @@ class TestHbgEmptyLifecycle(SceneTestCase):
             "name": "empty_lifecycle",
             "platforms": ["a5sim", "a5"],
             # Exercise the minimum supported AICPU population during a no-task shutdown.
-            "config": {"aicpu_thread_num": 2},
             "params": {},
         },
     ]

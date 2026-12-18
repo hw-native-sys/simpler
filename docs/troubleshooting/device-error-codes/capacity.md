@@ -42,7 +42,7 @@ that trips the code.
 
 | Runtime | Bottleneck resource | Code | Fix |
 | ------- | ------------------- | ---- | --- |
-| HBG | task count | 3 | raise `runtime_env.ring_task_window` (any positive count), or shrink the graph |
+| HBG | task count | 3 | raise `runtime_env.ring_task_window` (a power of two, >= 4) at worker initialization, or shrink the graph |
 | HBG | inline fanin | 4 | reduce distinct producers to `CHIP_MAX_FANIN` (currently 128) or less; HBG has no dependency spill pool |
 | HBG | TensorMap entries | 11 | increase `CHIP_TENSORMAP_POOL_SIZE`, or reduce registered outputs |
 | HBG | submit-time capacity | 12 | see the four sources below |
@@ -50,10 +50,11 @@ that trips the code.
 | TRB | heap | 2 | raise `runtime_env.ring_heap`, shrink allocations, or diagnose stalled reclaim |
 | TRB | dependency pool | 4 | raise `runtime_env.ring_dep_pool`, cut fanin, or diagnose stalled reclaim |
 
-HBG's graph heap is absent from the table because it has no knob and cannot latch
-code 2: orchestration allocates it out of a virtual window, and the device region
-is committed afterwards at the measured size. A graph too large for the device
-fails at that commit, on the host, naming the byte count it asked for.
+On A2/A3 and A5, the host checks the aligned graph heap requirement against
+the configured capacity at bind time. For `HBG heap capacity exceeded`, use
+the reported `required` byte count to size `runtime_env.ring_heap` for the
+largest graph in the Worker. The default is 256 MiB. A capacity change
+requires a fresh context. WSE commits the measured heap size after orchestration.
 
 ## SUBMIT_CAPACITY_EXCEEDED (12) sources
 
@@ -66,11 +67,11 @@ capacities ran out:
   sub-task outputs.
 - **The compact argument pools.** A boundary draws more tensor or scalar pool entries
   than the single task slot it occupies is worth. Reduce its parameter count.
-- **The owned heap request.** The bytes one Definition owns exceed `INT32_MAX`. Split
+- **The owned heap request.** The bytes one Graph owns exceed `INT32_MAX`. Split
   the body.
-- **The Definition cache.** The per-worker `GRAPH_MAX_DEFINITIONS` limit was reached.
+- **The Graph cache.** This run reached `MAX_RECORDED_GRAPHS_PER_RUN`.
   Published and unpublished recordings reserve distinct keys; a key present in both
-  tables reserves one entry. Submit fewer distinct Definitions, or raise the constant.
+  tables reserves one entry. Submit fewer distinct Graphs, or raise the constant.
 
 The runtime's own `error hint:` line already names the knob for the code it
 latched; this table is for when you have `scope_stats` output and want to read the

@@ -39,14 +39,12 @@ from simpler.task_interface import (
     ArgDirection,
     CallConfig,
     ChipCallable,
-    CoreCallable,
     TaskArgs,
     TensorArgType,
 )
 from simpler.worker import Worker
 
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 from simpler_setup.torch_interop import make_tensor_arg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,37 +72,26 @@ def parse_device_range(spec: str) -> list[int]:
 
 
 def build_chip_callable(platform: str) -> ChipCallable:
-    """Same as L2 vector_add — see ../../l2/vector_add/main.py for the walk-through."""
-    kc = KernelCompiler(platform=platform)
+    """Share the vector-add artifact across CI preparation and Worker runs."""
     runtime = "tensormap_and_ringbuffer"
-    pto_isa_root = ensure_pto_isa_root()
-    include_dirs = kc.get_orchestration_include_dirs(runtime)
-
-    kernel_bytes = kc.compile_incore(
-        source_path=os.path.join(HERE, "kernels/aiv/vector_add_kernel.cpp"),
-        core_type="aiv",
-        pto_isa_root=pto_isa_root,
-        extra_include_dirs=include_dirs,
-    )
-    if not platform.endswith("sim"):
-        from simpler_setup.elf_parser import extract_text_section  # noqa: PLC0415
-
-        kernel_bytes = extract_text_section(kernel_bytes)
-
-    orch_bytes = kc.compile_orchestration(
-        runtime_name=runtime,
-        source_path=os.path.join(HERE, "kernels/orchestration/vector_add_orch.cpp"),
-    )
-    core_callable = CoreCallable.build(
-        signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-        binary=kernel_bytes,
-    )
-    return ChipCallable.build(
-        signature=[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT],
-        func_name="vector_add_orchestration",
-        binary=orch_bytes,
-        children=[(0, core_callable)],
-    )
+    signature = [ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT]
+    spec = {
+        "orchestration": {
+            "source": os.path.join(HERE, "kernels/orchestration/vector_add_orch.cpp"),
+            "function_name": "vector_add_orchestration",
+            "signature": signature,
+        },
+        "incores": [
+            {
+                "func_id": 0,
+                "source": os.path.join(HERE, "kernels/aiv/vector_add_kernel.cpp"),
+                "core_type": "aiv",
+                "signature": signature,
+            }
+        ],
+    }
+    key = l3_compile_cache_key("multi_chip_dispatch", "build_chip_callable", "vector_add", platform, runtime)
+    return compile_chip_callable_spec(spec, platform, runtime, key)
 
 
 def run(platform: str, device_ids: list[int]) -> int:

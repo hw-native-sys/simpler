@@ -56,10 +56,11 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
         worker.init()
         callable_handle = worker.register(compiled)
         ids = np.array([0, 4095, 7, 7, -1, 4096], dtype=np.int32)
-        device_ids = worker.malloc(ids.nbytes)
-        gathered = worker.malloc(6 * 256 * 2)
-        result = worker.malloc(6 * 256 * 4)
-        status = worker.malloc(4)
+        memory = worker.device_memory()
+        device_ids = memory.malloc(ids.nbytes)
+        gathered = memory.malloc(ids.size * 256 * np.dtype(np.uint16).itemsize)
+        result = memory.malloc(ids.size * 256 * np.dtype(np.float32).itemsize)
+        status = memory.malloc(np.dtype(np.int32).itemsize)
         worker.copy_to(device_ids, ids)
         tables.append(worker.create_buffer(4097 * 256 * 2))
         for round_id, (table_index, count) in enumerate(((0, 6), (1, 6), (0, 0), (0, 7), (0, 6))):
@@ -88,7 +89,9 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
                     control[:4] = count.to_bytes(4, "little")
                 args.add_tensor(table.tensor((1,), DataType.INT32), transfer=TensorTransfer.NONE)
             args.add_scalar(count)
-            pending = worker.submit(callable_handle, args, CallConfig())
+            config = CallConfig()
+            config.outer_calendar_hash = 0
+            pending = worker.submit(callable_handle, args, config)
             for release in (table.close, table.shm.close, table.shm.unlink, lambda: worker.release_buffer(table)):
                 try:
                     release()

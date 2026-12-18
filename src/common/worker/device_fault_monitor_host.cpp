@@ -39,6 +39,8 @@ namespace {
 /** The driver entry points this module needs, resolved once. */
 struct AclFaultApi {
     int (*set_callback)(void (*)(void *)){nullptr};
+    int (*register_callback)(void (*)(void *)){nullptr};
+    int (*unregister_callback)(void (*)(void *)){nullptr};
     uint32_t (*device_id)(void *){nullptr};
     uint32_t (*stream_id)(void *){nullptr};
     uint32_t (*task_id)(void *){nullptr};
@@ -46,9 +48,11 @@ struct AclFaultApi {
     uint32_t (*thread_id)(void *){nullptr};
 
     bool complete() const {
-        return set_callback != nullptr && device_id != nullptr && stream_id != nullptr && task_id != nullptr &&
-               error_code != nullptr && thread_id != nullptr;
+        return (has_subscriptions() || set_callback != nullptr) && device_id != nullptr && stream_id != nullptr &&
+               task_id != nullptr && error_code != nullptr && thread_id != nullptr;
     }
+
+    bool has_subscriptions() const { return register_callback != nullptr && unregister_callback != nullptr; }
 };
 
 template <typename T>
@@ -70,6 +74,8 @@ const AclFaultApi &acl_fault_api() {
         }
         if (handle == nullptr) return resolved;  // no driver on this host
         resolve(handle, "aclrtSetExceptionInfoCallback", &resolved->set_callback);
+        resolve(handle, "aclrtExceptionInfoCallbackRegister", &resolved->register_callback);
+        resolve(handle, "aclrtExceptionInfoCallbackUnregister", &resolved->unregister_callback);
         resolve(handle, "aclrtGetDeviceIdFromExceptionInfo", &resolved->device_id);
         resolve(handle, "aclrtGetStreamIdFromExceptionInfo", &resolved->stream_id);
         resolve(handle, "aclrtGetTaskIdFromExceptionInfo", &resolved->task_id);
@@ -124,12 +130,14 @@ DeviceFaultMonitor &resident_device_fault_monitor() {
                     // is wrong. The caller treats a non-zero rc as "no
                     // notifications available" rather than as a failure.
                     if (!api.complete()) return -1;
-                    return api.set_callback(&on_device_fault);
+                    return api.has_subscriptions() ? api.register_callback(&on_device_fault) :
+                                                     api.set_callback(&on_device_fault);
                 },
                 []() {
                     const AclFaultApi &api = acl_fault_api();
                     if (!api.complete()) return 0;
-                    return api.set_callback(nullptr);
+                    return api.has_subscriptions() ? api.unregister_callback(&on_device_fault) :
+                                                     api.set_callback(nullptr);
                 },
                 []() {
                     return static_cast<long>(getpid());

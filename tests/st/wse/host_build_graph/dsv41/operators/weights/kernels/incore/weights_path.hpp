@@ -1,0 +1,75 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#pragma once
+#include <pto/pto-inst.hpp>
+
+namespace dsv41_li_frontend {
+using namespace pto;
+
+// Match the MAC's natural M64 output partition: 16 consecutive rows per PE.
+// Logical tokens stay in input rows [0,Rows); padding/idle PEs are intentional.
+// A future MAC profile changes this geometry, not the logical token ordering.
+constexpr int kWeightsRowsPerPe = 16;
+
+template <int Rows>
+inline void weights_postprocess(const float *sum, __bf16 *out, float alpha, int pe) {
+    static_assert(Rows > 0 && Rows <= 64);
+    const int first = pe * kWeightsRowsPerPe;
+    if (first >= Rows) return;
+    const int count = Rows - first < kWeightsRowsPerPe ? Rows - first : kWeightsRowsPerPe;
+    using F = VecTileM16<float, 16, 32, DYNAMIC, 32>;
+    using B = VecTileM16<__bf16, 16, 32, DYNAMIC, 32>;
+    F input(count), scaled(count);
+    B result(count);
+    global_tensor<float, RowMajor<16, 32>> from(const_cast<float *>(sum) + first * 32);
+    global_tensor<__bf16, RowMajor<16, 32>> to(out + first * 32);
+    TLOAD(input, from);
+    TMULS(scaled, input, alpha);
+    TCVT(result, scaled);
+    TSTORE(to, result);
+}
+
+// BF16 X[64,KSlice] (natural rows with zero padding) @ W.T[KSlice,32].
+// Each PE stores its valid accumulator rows directly into the SUM input.
+template <int KSlice = 64, int Rows = 8>
+__attribute__((noinline)) void weights_project_partial(__bf16 *x, __bf16 *w_transposed, float *partial) {
+    static_assert(KSlice > 0 && KSlice % 64 == 0);
+    static_assert(Rows > 0 && Rows <= 64);
+    using A = SharedMatrixLeft<__bf16, 64, 64>;
+    using B = SharedMatrixRight<__bf16, 32, 64>;
+    using C = CubeAccumulatorM16<float, kWeightsRowsPerPe, 32>;
+    C accumulator, result;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < KSlice; k += 64) {
+        SharedTile<A> at;
+        SharedTile<B> bt;
+        global_tensor<__bf16, RowMajor<64, KSlice>> ga(x + k);
+        global_tensor<__bf16, RowMajor<32, KSlice>> gb(w_transposed + k);
+        TLOAD<1>(at, ga);
+        TLOAD<1>(bt, gb);
+        if constexpr (KSlice == 64) TMATMUL(result, at, bt, fixp::keep_acc());
+        else if (k == 0) TMATMUL(accumulator, at, bt, fixp::keep_acc().raw_acc());
+        else if (k + 64 == KSlice) TMATMUL_ACC(result, accumulator, at, bt, fixp::keep_acc().acc_hint());
+        else TMATMUL_ACC(accumulator, accumulator, at, bt, fixp::keep_acc().raw_acc().acc_hint());
+    }
+    const int first = get_thread_idx() * kWeightsRowsPerPe;
+    if (first >= Rows) return;
+    const int count = Rows - first < kWeightsRowsPerPe ? Rows - first : kWeightsRowsPerPe;
+    using F = VecTileM16<float, 16, 32, DYNAMIC, 32>;
+    F source(count), bounded(count);
+    source.data() = result.data();
+    // Publish the runtime valid-row descriptor, rather than just narrowing a
+    // C++ alias. FP32 -> FP32 materialization does not add numerical rounding.
+    TCVT(bounded, source);
+    global_tensor<float, RowMajor<16, 32>> sum_input(partial + first * 32);
+    TSTORE(sum_input, bounded);
+}
+}  // namespace dsv41_li_frontend

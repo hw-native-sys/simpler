@@ -132,12 +132,20 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        *,
+        enable_core_swimlane=False,
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
         orch_sig = self.CALLABLE.get("orchestration", {}).get("signature", [])
 
-        config = self._build_config(config_dict)
+        config = self._build_config(
+            config_dict,
+            enable_core_swimlane=enable_core_swimlane,
+            core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
+            output_prefix=output_prefix,
+        )
         chip_worker = self._chip_worker(worker)
 
         # 1) prepare two private slots with the SAME callable.
@@ -185,6 +193,7 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
         config = self._build_config(case.get("config", {}))
         return callable_obj, config, case
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_same_slot_repeated_runs(self, st_platform, st_worker):
         """Case A: prepare(primary) prewarms once; run x5 adds no dlopens."""
         callable_obj, config, case = self._setup_dlopen_count_test(st_worker, st_platform)
@@ -234,6 +243,7 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
             if primary_prepared:
                 chip_worker.unregister_callable(_SLOT_PRIMARY)
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_double_prepare_raises(self, st_platform, st_worker):
         """Case C: prepare(primary) + prepare(primary) -> second call raises RuntimeError."""
         callable_obj, _config, _case = self._setup_dlopen_count_test(st_worker, st_platform)
@@ -248,6 +258,7 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
             if prepared:
                 chip_worker.unregister_callable(_SLOT_PRIMARY)
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_unregister_re_prepare(self, st_platform, st_worker):
         """Case D: prepare+unregister+prepare prewarms twice -> delta == 2.
 

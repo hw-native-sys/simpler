@@ -9,13 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef SIMPLER_COMMON_PLATFORM_INCLUDE_HOST_FILE_MARKER_HANDSHAKE_H
-#define SIMPLER_COMMON_PLATFORM_INCLUDE_HOST_FILE_MARKER_HANDSHAKE_H
+#pragma once
 
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -53,8 +53,26 @@ struct Result {
     Error error{Error::NONE};
     Stage stage{Stage::COMPLETE};
     int rank{-1};
+    std::string path;
+    std::error_code system_error;
+    size_t failure_count{0};
+    bool rootinfo_retired{true};
+    bool release_publish_failed{false};
 
     bool ok() const { return error == Error::NONE; }
+
+    bool is_final_release_cleanup_only_error() const {
+        if (error == Error::CLEANUP_FAILED && stage == Stage::CLEANUP) {
+            return rootinfo_retired && !release_publish_failed;
+        }
+        return error == Error::MARKER_REMOVE_FAILED && stage == Stage::RELEASE_REMOVE;
+    }
+};
+
+enum class TeardownVoteOutcome {
+    READY,
+    DEFERRED,
+    FAILED,
 };
 
 struct WaitOptions {
@@ -123,30 +141,43 @@ inline bool publish_marker(const std::string &path, const char *payload = "1") {
     return true;
 }
 
+inline void record_cleanup_error(Result &result, const std::string &path, std::error_code ec) {
+    if (!ec) return;
+    if (result.ok()) {
+        result.error = Error::CLEANUP_FAILED;
+        result.stage = Stage::CLEANUP;
+        result.path = path;
+        result.system_error = ec;
+    }
+    ++result.failure_count;
+}
+
 inline Result cleanup(const std::string &rootinfo_path) {
-    // Retiring rootinfo is the generation-safety fence: followers must not be
-    // released while they could still consume its old token. Barrier markers
-    // are token-scoped, so their sweep remains best-effort; unrelated entries
-    // in a shared directory such as /tmp must not hold every follower hostage.
-    std::error_code rootinfo_ec;
-    std::filesystem::remove(rootinfo_path, rootinfo_ec);
+    Result result;
+    std::error_code ec;
+    std::filesystem::remove(rootinfo_path, ec);
+    result.rootinfo_retired = !ec;
+    record_cleanup_error(result, rootinfo_path, ec);
 
     const std::string prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_";
     const std::string dir = handshake_dir(rootinfo_path);
-    std::error_code ec;
     std::filesystem::directory_iterator entry(dir, ec);
     const std::filesystem::directory_iterator end;
     while (!ec && entry != end) {
-        std::error_code entry_ec;
-        if (entry->is_regular_file(entry_ec)) {
-            const std::string name = entry->path().filename().string();
-            if (name.rfind(prefix, 0) == 0 && name.size() >= 6 && name.substr(name.size() - 6) == ".ready") {
-                std::filesystem::remove(entry->path(), entry_ec);
+        const std::string name = entry->path().filename().string();
+        if (name.rfind(prefix, 0) == 0 && name.size() >= 6 && name.substr(name.size() - 6) == ".ready") {
+            std::error_code entry_ec;
+            const auto status = entry->symlink_status(entry_ec);
+            if (!entry_ec && !std::filesystem::is_regular_file(status)) {
+                entry_ec = std::make_error_code(std::errc::invalid_argument);
             }
+            if (!entry_ec) std::filesystem::remove(entry->path(), entry_ec);
+            record_cleanup_error(result, entry->path().string(), entry_ec);
         }
         entry.increment(ec);
     }
-    return rootinfo_ec ? Result{Error::CLEANUP_FAILED, Stage::CLEANUP, -1} : Result{};
+    record_cleanup_error(result, dir, ec);
+    return result;
 }
 
 inline Result wait_for_path(
@@ -172,6 +203,48 @@ inline Result wait_for_marker(
         marker_path(rootinfo_path, run_token, tag, rank), stage, rank, deadline, options.poll_interval,
         options.abort_path
     );
+}
+
+inline TeardownVoteOutcome coordinate_teardown_vote(
+    const std::string &rootinfo_path, int rank, int nranks, uint64_t run_token, const std::string &vote_tag_prefix,
+    uint64_t attempt, bool local_ready, WaitOptions options = {}
+) {
+    if (!options.abort_path.empty() && std::ifstream(options.abort_path).good()) {
+        return TeardownVoteOutcome::FAILED;
+    }
+    if (nranks <= 0 || rank < 0 || rank >= nranks) return TeardownVoteOutcome::FAILED;
+    if (nranks == 1) return local_ready ? TeardownVoteOutcome::READY : TeardownVoteOutcome::DEFERRED;
+    const std::string tag = vote_tag_prefix + std::to_string(attempt);
+    if (!publish_marker(marker_path(rootinfo_path, run_token, tag, rank), local_ready ? "R" : "D")) {
+        return TeardownVoteOutcome::FAILED;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    while (true) {
+        if (!options.abort_path.empty() && std::ifstream(options.abort_path).good()) {
+            return TeardownVoteOutcome::FAILED;
+        }
+        bool all_voted = true;
+        bool any_deferred = !local_ready;
+        for (int peer = 0; peer < nranks; ++peer) {
+            std::ifstream vote_file(marker_path(rootinfo_path, run_token, tag, peer));
+            char vote = 0;
+            if (vote_file.good() && vote_file.get(vote)) {
+                if (vote == 'D') {
+                    any_deferred = true;
+                    continue;
+                }
+                if (vote == 'R') continue;
+            }
+            all_voted = false;
+        }
+        if (all_voted) return any_deferred ? TeardownVoteOutcome::DEFERRED : TeardownVoteOutcome::READY;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return TeardownVoteOutcome::FAILED;
+        const auto remaining = std::chrono::duration_cast<std::chrono::steady_clock::duration>(deadline - now);
+        const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(options.poll_interval);
+        std::this_thread::sleep_for(interval < remaining ? interval : remaining);
+    }
 }
 
 inline std::string release_path(const std::string &rootinfo_path, uint64_t run_token, int rank) {
@@ -233,18 +306,21 @@ inline Result release_after_cleanup(
 ) {
     if (rank == 0) {
         Result cleanup_result = cleanup(rootinfo_path);
-        if (!cleanup_result.ok()) {
+        if (!cleanup_result.rootinfo_retired) {
             (void)publish_failure(options.abort_path);
             return cleanup_result;
         }
 
-        Result first_error;
+        Result first_error = cleanup_result;
         for (int follower_rank = 1; follower_rank < nranks; ++follower_rank) {
-            if (!publish_marker(release_path(rootinfo_path, run_token, follower_rank)) && first_error.ok()) {
-                first_error = {Error::MARKER_WRITE_FAILED, Stage::RELEASE_PUBLISH, follower_rank};
+            if (!publish_marker(release_path(rootinfo_path, run_token, follower_rank))) {
+                (void)publish_failure(options.abort_path);
+                if (first_error.ok()) {
+                    first_error = {Error::MARKER_WRITE_FAILED, Stage::RELEASE_PUBLISH, follower_rank};
+                }
+                first_error.release_publish_failed = true;
             }
         }
-        if (!first_error.ok()) (void)publish_failure(options.abort_path);
         return first_error;
     }
 
@@ -261,6 +337,69 @@ inline Result release_after_cleanup(
     return {};
 }
 
-}  // namespace file_marker_handshake
+// All callers have completed the allocation's release barrier before entry.
+// A consumed marker is the last publication by that rank for this allocation.
+inline Result retire_allocation(
+    const std::string &rootinfo_path, int rank, int nranks, uint64_t run_token, uint64_t allocation_id,
+    WaitOptions options = {}
+) {
+    const std::string prefix = "alloc_" + std::to_string(allocation_id) + "_";
+    const std::string consumed = prefix + "release_consumed";
+    const std::string own = marker_path(rootinfo_path, run_token, consumed, rank);
+    if (!publish_marker(own)) return {Error::MARKER_WRITE_FAILED, Stage::DEPARTURE_PUBLISH, rank, own};
+    if (rank != 0) return {};
+    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    for (int peer = 0; peer < nranks; ++peer) {
+        Result result =
+            wait_for_marker(rootinfo_path, run_token, consumed.c_str(), peer, Stage::DEPARTURE_WAIT, deadline, options);
+        if (!result.ok()) return result;
+    }
+    // Every release-barrier reader has departed; no rank reads consumed markers after publishing its own.
+    constexpr std::array<const char *, 12> phases{"fabric_announce", "fabric_ready",     "ipc_announce",
+                                                  "ipc_p2p_ready",   "p2p_ready",        "host_ready",
+                                                  "host_failed",     "host_window",      "host_mapped",
+                                                  "release",         "release_consumed", "rdma_failed"};
+    Result result;
+    for (const auto *phase : phases) {
+        for (int peer = 0; peer < nranks; ++peer) {
+            const auto path = marker_path(rootinfo_path, run_token, prefix + phase, peer);
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            record_cleanup_error(result, path, ec);
+        }
+    }
+    // RDMA all-gather rounds and teardown vote attempts vary in count by
+    // allocation. Sweep only exact numeric-round names for this allocation, run and member.
+    const auto rdma_prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_" + prefix + "rdma_";
+    const auto vote_prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_" + prefix + "release_vote_";
+    const auto dir = handshake_dir(rootinfo_path);
+    std::error_code ec;
+    std::filesystem::directory_iterator entry(dir, ec), end;
+    while (!ec && entry != end) {
+        const auto name = entry->path().filename().string();
+        std::size_t round_start = 0;
+        if (name.rfind(rdma_prefix, 0) == 0) round_start = rdma_prefix.size();
+        else if (name.rfind(vote_prefix, 0) == 0) round_start = vote_prefix.size();
+        if (round_start != 0) {
+            for (int peer = 0; peer < nranks; ++peer) {
+                const auto suffix = "_" + run_token_hex(run_token) + "_" + std::to_string(peer) + ".ready";
+                if (name.size() <= round_start + suffix.size() ||
+                    name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+                    continue;
+                const auto round = name.substr(round_start, name.size() - round_start - suffix.size());
+                if (round.find_first_not_of("0123456789") != std::string::npos) continue;
+                std::error_code entry_ec;
+                if (!std::filesystem::is_regular_file(entry->symlink_status(entry_ec)) && !entry_ec)
+                    entry_ec = std::make_error_code(std::errc::invalid_argument);
+                if (!entry_ec) std::filesystem::remove(entry->path(), entry_ec);
+                record_cleanup_error(result, entry->path().string(), entry_ec);
+                break;
+            }
+        }
+        entry.increment(ec);
+    }
+    record_cleanup_error(result, dir, ec);
+    return result;
+}
 
-#endif  // SIMPLER_COMMON_PLATFORM_INCLUDE_HOST_FILE_MARKER_HANDSHAKE_H
+}  // namespace file_marker_handshake

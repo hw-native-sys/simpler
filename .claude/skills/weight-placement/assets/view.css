@@ -1,0 +1,116 @@
+.weight-placement {
+  --ink:#173831; --line:#ccdcd6; --accent:#126052; --prior:#607c78; --warn:#b54c22;
+  color:var(--ink); background:white; font:15px/1.55 system-ui,sans-serif;
+  max-width:1280px; margin:auto; padding:clamp(8px,2vw,28px); overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.weight-placement * {box-sizing:border-box}
+.weight-placement nav {display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:12px; background:#f1f7f5}
+.weight-placement :is(a,button,select) {color:var(--accent); font:inherit}
+.weight-placement :is(button,select) {background:white; border:1px solid #aac4bb; border-radius:5px; padding:5px 9px}
+.weight-placement :is(button,select) {cursor:pointer}
+.weight-placement :is(label,select) {min-width:0; max-width:100%}
+.weight-placement button:disabled {opacity:.45; cursor:default}
+.weight-placement :focus-visible {outline:3px solid #ad6c18; outline-offset:1px}
+.weight-placement .sram-heading {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between}
+.weight-placement .warning {padding:8px; border-left:3px solid var(--warn); background:#fff2ea; color:#823318}
+.weight-placement tfoot th {position:static; color:var(--accent)}
+.weight-placement tfoot th:last-child {white-space:nowrap}
+.weight-placement .context {display:grid; grid-template-columns:minmax(160px,24%) minmax(0,1fr); gap:16px; margin:16px 0}
+.weight-placement .context>div {display:grid; gap:5px; align-content:start}
+.weight-placement .context>section {min-width:0}
+.weight-placement [data-preview] {padding:7px; text-align:left}
+.weight-placement [data-preview][aria-pressed=true] {background:var(--accent); color:white}
+.weight-placement [data-locator] [data-phase][aria-current=step] {
+  fill:none; stroke:var(--accent); stroke-width:3; vector-effect:non-scaling-stroke;
+}
+.weight-placement .scroll {overflow:auto; max-height:38rem}
+.weight-placement :is([data-graph],[data-locator]) {min-width:0; overflow:visible}
+.weight-placement :is([data-graph],[data-locator]) > svg {
+  display:block; margin:auto; width:100%; min-width:0; max-width:100%; height:auto;
+  max-height:78vh; max-height:78svh;
+}
+.weight-placement table {border-collapse:collapse; width:100%; font-size:.9em; text-align:left; margin-block:12px}
+.weight-placement :is(th,td) {padding:8px; border-bottom:1px solid var(--line); min-width:6em}
+.weight-placement th {position:sticky; top:0; background:#eaf3ef}
+.weight-placement .tiles {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,550px),1fr)); grid-auto-rows:1fr; gap:14px}
+.weight-placement .tiles section {display:grid; grid-template-rows:auto 1fr; grid-template-columns:minmax(0,1fr); min-width:0; overflow:auto; padding:6px}
+.weight-placement .grid {
+  display:grid; min-width:calc(var(--columns) * 88px - 4px);
+  grid-template-columns:repeat(var(--width),calc((100% + 4px) / var(--columns) - 4px));
+  grid-template-rows:repeat(var(--rows),1fr); gap:4px; margin-top:6px;
+}
+.weight-placement .grid button {font-size:12px; min-width:0; color:var(--ink); background:#f8faf9; padding:6px 3px; overflow-wrap:anywhere}
+.weight-placement .grid :is(b,span,small) {display:block}
+.weight-placement .grid small {font-size:12px; color:#13634f}
+.weight-placement .grid .over small {color:inherit}
+.weight-placement .grid .over[aria-pressed=true] {outline:2px solid var(--warn)}
+.weight-placement [data-map=weights] button {background:#f5f7f6; border-color:#d4ddd9; color:#52605c}
+.weight-placement [data-map=weights] b {color:#475953}
+.weight-placement [data-map=weights] .active {background:#fbf7ee; border-color:#d6c9a9; color:#513e1d}
+.weight-placement [data-map=weights] button:is(:hover,:focus-visible,[aria-pressed=true]) {border-color:#15725e}
+.weight-placement [data-map=sram] button {background:white; border-color:#cbd7d3; color:#213e37}
+.weight-placement [data-map=sram] button:is(:hover,[aria-pressed=true]):not(.over) {background:#f0f8f4; border-color:#16785f}
+.weight-placement [data-map] button:focus-visible {outline:2px solid #0c705a; outline-offset:2px}
+.weight-placement [data-map=sram] .over {background:#ffe4d4; color:#823318}
+.weight-placement .grid .meter {display:flex; height:10px; overflow:hidden; margin:5px 0; outline:1px solid #cbd7d3}
+.weight-placement .meter,.weight-placement .sram-free {background:#f3f5f4}
+.weight-placement .sram-key {display:flex; flex-wrap:wrap; gap:4px 16px; font-size:13px; color:#455b56; margin-bottom:8px}
+.weight-placement .sram-key i {display:inline-block; width:1em; height:.7em; margin-right:.35em; border:1px solid #cbd7d3}
+.weight-placement .b0 {background:var(--prior)}
+.weight-placement .b1 {background:#08765e}
+.weight-placement .b2 {background:repeating-linear-gradient(125deg,#b4c1be 0 2px,#e9efec 2px 4px)}
+.weight-placement .meter{position:relative}.weight-placement .meter i{position:absolute;height:100%;top:0}
+.weight-placement [data-physical]{margin:14px 0;padding:14px;border:1px solid var(--line);border-radius:7px}
+.weight-placement [data-physical] .meter{height:22px;outline:1px solid #cbd7d3}
+.weight-placement [data-physical] .meter i:hover{outline:1px solid #173831;z-index:1}
+.weight-placement .address-axis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));color:#526860;font:12px/2 ui-monospace,monospace}
+.weight-placement .address-axis span{display:flex;flex-direction:column;align-items:center}
+.weight-placement .address-axis span:first-child{align-items:flex-start}
+.weight-placement .address-axis span:last-child{align-items:flex-end}
+.weight-placement .address-axis span::before{content:"";display:block;width:1px;height:5px;background:#849d94}
+.weight-placement .plot {position:relative; display:flex; height:145px; align-items:end; gap:1px; background:#f3f7f5; overflow:auto}
+.weight-placement .plot:after {content:""; position:absolute; bottom:calc(var(--limit) - 1px); width:100%; border-top:1px dashed var(--warn); pointer-events:none}
+.weight-placement .plot a {flex:1; min-width:3px; background:#348974}
+.weight-placement .plot .over {background:var(--warn)}
+.weight-placement .plot a:hover {background:#153e39}
+@media(max-width:640px){
+  .weight-placement .context {grid-template-columns:1fr}
+  .weight-placement .context>div {display:flex; flex-wrap:wrap}
+}
+
+.weight-placement :is([data-scopes],[data-pager]:not([hidden])) {display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.weight-placement [data-scopes] [aria-pressed=true] {background:var(--accent); color:white}
+.weight-placement [data-pager] {justify-content:end; margin-block:8px}
+.weight-placement [data-detail] td:first-child {white-space:pre-line}
+.weight-placement [data-detail] td:last-child {text-align:right}
+.weight-placement [data-detail] .scroll,.weight-placement .allocation .scroll {max-height:none}
+.weight-placement .allocation {container-type:inline-size}
+.weight-placement .allocation table {table-layout:fixed}
+.weight-placement .allocation :is(th,td) {min-width:0; overflow-wrap:anywhere}
+.weight-placement .allocation :is(th,td):nth-child(n+6),.weight-placement .allocation tfoot th:last-child {text-align:right}
+.weight-placement .allocation thead th:nth-child(2) {width:9%}
+.weight-placement .allocation thead th:nth-child(5) {width:25%}
+.weight-placement .allocation :is(td:nth-child(5),.owner-band td:first-child) {white-space:pre-line}
+.weight-placement .allocation .owner-band td:last-child {text-align:right}
+.weight-placement .allocation tbody td {vertical-align:top}
+.weight-placement .context [data-zoom] {display:block; margin:8px auto; font-size:.85em}
+.weight-placement .context dialog {width:1100px; max-width:94vw; max-height:94svh; border:0; border-radius:8px}
+.weight-placement .context dialog::backdrop {background:#102b2bbb}
+.weight-placement .context dialog svg {display:block; width:100%; height:auto; min-width:900px; max-height:none}
+.weight-placement .context dialog button {position:sticky; top:0; left:0; z-index:1}
+@container (max-width:48rem) {
+  .weight-placement .allocation :is(table,tbody,tfoot) {display:block}
+  .weight-placement .allocation thead {position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden}
+  .weight-placement .allocation tr {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-bottom:1px solid var(--line)}
+  .weight-placement .allocation :is(td,th) {border:none; padding:5px}
+  .weight-placement .allocation td::before {content:attr(data-heading); display:block; font-size:.9em; color:#4f6860}
+  .weight-placement .allocation tbody {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-bottom:1px solid var(--line)}
+  .weight-placement .allocation tbody tr:first-child {display:contents}
+  .weight-placement .allocation .owner-band {grid-column:1/-1; border-bottom:0}
+  .weight-placement .allocation td:nth-child(5) {grid-column:1}
+  .weight-placement .allocation td:nth-child(7) {grid-column:1/-1; order:1}
+  .weight-placement .allocation .owner-band td:last-child {text-align:left; background:#f1f7f5}
+  .weight-placement .allocation td:nth-child(n+6) {background:#f1f7f5; text-align:left}
+}
+.weight-placement [data-detail] [data-overflow] {background:#ffe4d4; color:#823318; font-weight:600}

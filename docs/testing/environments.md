@@ -23,12 +23,79 @@ its final collection to the adjacent `.plan.json` file, executes it, then checks
 its actual JUnit against that plan. The plan retains the actual preflight
 identity, including CANN manifest version and host architecture. Source,
 environment and canonical nodeids must match, and every selected case must pass
-exactly once. Empty collection,
+exactly once. The result and adjacent plan are both held under nonblocking session
+locks in a common namespace until pytest cleanup. A concurrent invocation using either artifact is
+rejected before JUnit registers, including collect-only runs; different result
+files with distinct plans remain independent. Adjacent `.lock` files remain on disk, while their
+OS locks are released when the owner exits. Empty collection,
 missing/foreign/duplicate cases and any skip/error/failure are errors. This
 strict mode supports direct execution only. SceneTestCase, resource dispatch
 and xdist are rejected; default sweeps keep their existing execution strategy.
+An explicitly supplied device pool and `--max-parallel N` can partition direct
+tests across independent pytest subprocesses, with one physical device per
+subprocess. The controller preserves the original selection and execution
+options and merges the disjoint results into the requested JUnit file before
+checking the full immutable collection plan. `--max-parallel 1` retains serial
+execution. `--pdb` and `--trace` also execute serially in the controller, even
+with multiple devices, so debugger input and output remain interactive.
+`-x`, a nonzero `--maxfail`, and stepwise modes also use the controller's serial
+loop to retain pytest's global stop semantics; `--maxfail=0` keeps parallel execution enabled.
+An active pytest file log (`--log-file` or ini `log_file`) also uses the serial
+controller so subprocesses cannot truncate or overwrite that file. The default
+`/dev/null` handler and disabled logging plugin leave parallel execution enabled.
+Framework CI allocates four physical devices and uses `--max-parallel 4` on both
+platforms. Single-device callers retain their existing direct execution.
+Per-shard logs and results are retained beside the parent plan under a unique
+`<plan-stem>-shards-*` directory for each invocation. Failed, skipped, duplicate or missing receipts
+still fail the complete run.
+The controller owns pytest's last-failed cache and combines all shard outcomes;
+children retain cache-based selection but do not write last-failed or nodeid caches.
+With `-s` or `--capture=tee-sys`, shard output is streamed while tests run and retained in each shard log.
+Shard stdout/stderr is flushed to its log as it is read, independently of completion
+callbacks, and remaining output is drained during handled interruption. Child-side
+buffering still follows pytest capture and Python rules; a log write error fails the run.
+Readable shard XML is retained in the aggregate even when another shard crashes;
+the missing shard and its assigned cases are reported as an error. Shards run
+in separate process groups, which are terminated on timeout or interruption.
 Collect-only and compile warm-up select environments without importing or
 checking optional dependencies and do not emit execution plans.
+
+For hardware runs, install dependencies and build the framework bridge before
+requesting devices. Populate the managed PTO-ISA checkout by calling
+`simpler_setup.pto_isa.ensure_pto_isa_root()` with the same installed-wheel
+`PYTHONPATH` used by the device job; warming the source checkout alone does not
+populate the installed assets' cache. `framework_kernel/main.py --compile-only --build-dir <dir>`
+prepares the bridge; exporting `SIMPLER_FRAMEWORK_BUILD_DIR=<absolute-dir>` makes
+the fixture reuse it. Without that explicit setting the fixture retains its
+existing session-local build. Run
+`python examples/workers/l2/framework_kernel/warm_kernels.py --platform <arch> --output <warmup.json>`
+outside the allocation with the same Python, CANN environment and `PYTHONPATH`
+as the device run. It calls the consumers' own compile entries for both runtimes,
+including lifecycle x/y and HOST-control value arguments, and records each
+callable's size and SHA256 plus the resolved kernel-cache and PTO-ISA paths.
+The command refuses a device allocation before importing the backend.
+Use its recorded paths to check that the device process consumes the same cache;
+source, native ABI or compiler changes require warming it again. Cache misses
+retain the compiler's normal rebuild behavior, so a passing device run alone
+does not prove that compilation stayed outside the allocation. Audit compiler
+execution separately when validating the prepared run.
+The destroy-refusal case can reuse a precompiled shim through
+`SIMPLER_FRAMEWORK_DESTROY_SHIM=<absolute-so-path>`; build it from
+`tests/st/worker/framework_kernel/native_capture_destroy_shim.c` using
+`cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror <source> -o <output> -ldl`
+before allocation. The eager entry point accepts `--bridge <existing-so>` to
+load the prepared bridge without any relinking.
+The GIL submission tests can reuse `SIMPLER_FRAMEWORK_NATIVE_PROBE=<absolute-so-path>`;
+prepare it with `python tools/framework_queue_gil/probe.py build --output <dir>`
+before allocation. These opt-in prepared paths leave existing callers' local
+fixture fallbacks available.
+
+After preparation, an allocated four-card run can use the existing pytest
+selection with `--device "$TASK_DEVICE" --max-parallel 4 -p no:xdist`.
+Pass the prepared paths through `task-submit --env` and perform the architecture
+precheck inside that same allocation. Use `--max-parallel 1` as the serial
+control and compare the complete selected-case receipts across both runs;
+elapsed time alone does not prove that the same tests ran.
 
 The ScopeStats consumer uses the same declared environment and shared bridge.
 It checks off/on/on/off selection, per-call exports and nested scope attribution
@@ -43,19 +110,27 @@ The CPU checker contracts exercise export validation; actual collector behavior
 requires the framework hardware cases. Diagnostic collection may wait, and this
 consumer does not qualify other DFX collectors or capture/replay.
 
-The framework eager tests live in `tests/st/worker/framework_eager` and run on
+The framework Kernel tests live in `tests/st/worker/framework_kernel` and run on
 `--platform a2a3` or `--platform a5`. Each consumer uses that platform for
 compilation, Worker construction and its result record; compile caches include
 the platform. A shared host bridge does not establish device compatibility.
 Each platform needs its own actual plan, JUnit and environment identity.
 
-The framework eager corpus shares one session-scoped optional bridge fixture.
+The framework Kernel corpus shares one session-scoped optional bridge fixture.
 Its same-stream, cross-stream, alias/INOUT, callback-failure recovery and
 per-call-value and persistent-DEVICE-state modules are discovered by their
 environment declaration; adding
 a module does not require an expected-nodeid list or workflow path edit. Run the
-declared environment serially under one
-exclusive device allocation; a filtered plan proves only that filtered set.
+declared environment under an exclusive device allocation. Use one device with
+`--max-parallel 1` as the serial control; a filtered plan proves only that filtered set.
+
+Ordinary submission and graph recording share this environment and the native
+queue bridge. `execution_mode("eager")` and `execution_mode("capture_replay")`
+label the framework scenarios for coverage; they do not configure separate
+Simpler execution modes. `test_native_capture.py` checks graph recording and
+replay with both runtimes and both Torch task-queue settings. The other consumers
+cover ordinary submission, ordering, values, diagnostics and failure recovery.
+
 The recovery consumer also exercises the public direct-chip close path: accepted
 handles are drained before workspace ownership can be released, without
 individual user waits. Native timeout/context refusals and retryable close debt
@@ -96,62 +171,34 @@ strategy; profiles do not install arbitrary dependencies or infer new CI runners
 
 ## Hardware Classification
 
-The `--platform` flag is the single source of truth for hardware availability. No separate `-m` flags are needed.
+### Unit tests
 
-### Helper function
+A unit test has an architecture scope and an execution requirement. Common
+CPU tests run on every UT change. Platform-specific cases run when their
+architecture is affected. WSE currently has a CPU simulator. A2/A3 and A5 also
+have SDK-enabled hosts and devices.
 
-```python
-def is_device(platform: str | None) -> bool:
-    """sim and None are both no-hardware."""
-    return platform is not None and not platform.endswith("sim")
-```
+| Execution requirement | Python selection | CTest selection |
+| --------------------- | ---------------- | --------------- |
+| CPU | `-m 'not requires_hardware and not requires_toolkit' --ut-arches a5,wse` | `-L '^(ut_common\|ut_a5\|ut_wse)$' -L '^no_hardware$'` |
+| CANN SDK, no device | `-m requires_toolkit --ut-arches a5` | `-L '^ut_a5$' -L '^requires_toolkit$'` |
+| Real device | `-m requires_hardware --platform a2a3` | `-L '^requires_hardware_a2a3$'` with the allocated device resources |
 
-### ut-py: `@pytest.mark.requires_hardware[(platform)]`
+Python platform-specific modules and fixtures live under
+`tests/ut/py/{a2a3,a5,wse}/`. Shared modules remain in the common tree.
+Place modules containing device cases under `hardware/`, and modules containing
+SDK cases under `toolkit/`, within the appropriate tree. Mark those cases
+with `requires_hardware` or `requires_toolkit` and their supported onboard
+`platforms`. An ordinary CPU case in the same file still runs on the CPU.
+Store CPU-only supporting fixtures in `nohardware/` when their resource scope cannot be inferred from a test-module path. Shared build infrastructure can affect every environment. A mixed-platform module can use `ut_arches` to declare case ownership. For a
+parametrized platform or architecture, the collector selects matching rows.
+Omitting `--ut-arches` retains all architectures.
 
-| Declaration | no-hw runner | a2a3 runner | a5 runner |
-| ----------- | ------------ | ----------- | --------- |
-| *(no marker)* | run | skip | skip |
-| `@pytest.mark.requires_hardware` | skip | run | run |
-| `@pytest.mark.requires_hardware("a2a3")` | skip | run | skip |
-| `@pytest.mark.requires_hardware("a5")` | skip | skip | run |
-
-Skip logic (conftest.py):
-
-```python
-marker = item.get_closest_marker("requires_hardware")
-on_device = is_device(platform)
-if marker is None:
-    if on_device:
-        skip("no-hardware test, runs in no-hw job")
-elif marker.args:
-    if platform != marker.args[0]:
-        skip(f"requires --platform {marker.args[0]}")
-else:
-    if not on_device:
-        skip("requires hardware")
-```
-
-### ut-cpp: ctest labels
-
-| Declaration (CMakeLists.txt) | no-hw runner | a2a3 runner | a5 runner |
-| ---------------------------- | ------------ | ----------- | --------- |
-| *(no label)* | run | skip | skip |
-| `LABELS "no_hardware"` | run | skip | skip |
-| `LABELS "requires_hardware"` | skip | run | run |
-| `LABELS "requires_hardware_a2a3"` | skip | run | skip |
-| `LABELS "requires_hardware_a5"` | skip | skip | run |
-
-Selection:
-
-| Runner | Command |
-| ------ | ------- |
-| No hardware | `ctest -LE requires_hardware` |
-| a2a3 | `ctest -L "^requires_hardware(_a2a3)?$"` |
-| a5 | `ctest -L "^requires_hardware(_a5)?$"` |
-
-`-LE` (exclude regex) on no-hw runner: `requires_hardware` matches all three
-hardware label variants. Unlabeled tests and tests labeled `no_hardware` run.
-`-L` (include regex) on device runners: only labeled tests run, unlabeled ones are excluded.
+A CTest case carries both its architecture label (`ut_common`, `ut_a2a3`,
+`ut_a5` or `ut_wse`) and its execution label. SDK-only cases run directly on a
+host with the corresponding toolchain. Physical device cases run through the
+device queue. The automatic PR jobs derive these selections from the changed
+files. Daily runs the full supported selection.
 
 ### st: `@scene_test(platforms=[...])`
 

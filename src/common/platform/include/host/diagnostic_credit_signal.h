@@ -61,7 +61,7 @@ public:
      * advanced the value the waiter will compare against.
      */
     uint64_t generation() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return generation_;
     }
 
@@ -105,7 +105,7 @@ public:
             armed_(depth().try_set(previous_ + 1) == 0) {
             if (!armed_) {
                 auto &state = fallback();
-                std::lock_guard<std::mutex> lock(state.mutex);
+                std::scoped_lock lock(state.mutex);
                 next_ = state.head;
                 state.head = this;
                 state.count.fetch_add(1, std::memory_order_relaxed);
@@ -116,7 +116,7 @@ public:
                 depth().restore(previous_);
             } else {
                 auto &state = fallback();
-                std::lock_guard<std::mutex> lock(state.mutex);
+                std::scoped_lock lock(state.mutex);
                 auto **entry = &state.head;
                 while (*entry != this)
                     entry = &(*entry)->next_;
@@ -131,7 +131,7 @@ public:
             if (depth().get() != 0) return true;
             auto &state = fallback();
             if (state.count.load(std::memory_order_relaxed) == 0) return false;
-            std::lock_guard<std::mutex> lock(state.mutex);
+            std::scoped_lock lock(state.mutex);
             for (auto *entry = state.head; entry != nullptr; entry = entry->next_)
                 if (pthread_equal(entry->thread_, pthread_self())) return true;
             return false;
@@ -174,7 +174,7 @@ public:
     void advance() {
         if (SuppressSelfNotify::active()) return;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             generation_++;
         }
         cv_.notify_all();
@@ -211,7 +211,7 @@ public:
      */
     void cancel() {
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             cancelled_ = true;
             generation_++;
         }
@@ -227,7 +227,7 @@ public:
      * inherit a cancellation from the lifetime before it.
      */
     bool cancelled() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return cancelled_;
     }
 

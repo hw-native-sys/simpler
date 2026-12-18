@@ -242,77 +242,49 @@ AICore uses `last_reg_val` to detect new dispatches — identical values cause s
 | `CHIP_HEAP_SIZE` | 256 MB | 1 GB |
 | `CHIP_DEP_LIST_POOL_SIZE` | 16384 | 65536 |
 
-### 7.2 Runtime Overrides
+### 7.2 Worker Capacity
 
-Each ring resource (`ring_task_window` / `ring_heap` / `ring_dep_pool`) is a
-single `CallConfig.runtime_env` field that accepts **either** a scalar (broadcast
-to every ring) **or** a list of four per-ring values. Precedence is resolved
-independently for each resource and ring:
+Pass `RuntimeEnv` to `Worker.init`. Initialization checks the capacities and
+copies them once for the worker's lifetime. Each run uses those values, and
+the runtime acquires backing when needed. Changing the caller's object after
+initialization has no effect.
 
-```text
-per-ring CallConfig entry (a scalar is broadcast to every entry)
-  > compile-time default
-```
+Each field accepts a scalar for all four rings or a list of four integers.
+Zero selects the compile-time default for that resource on that ring.
+`ring_task_window` must be a power of two from 4 through 2³⁰, `ring_heap`
+is bytes per ring (at least 1024), and `ring_dep_pool` is an entry count from
+4 through `INT32_MAX`. The combined layout must also fit the runtime's limits.
 
-`ring_id` is the scope-depth ring selected by the runtime:
-
-```text
-scope depth 0 -> ring 0
-scope depth 1 -> ring 1
-scope depth 2 -> ring 2
-scope depth >=3 -> ring 3
-```
-
-Per-task via `CallConfig.runtime_env` — different L2 tasks in one launch can
-each carry their own sizes. Invalid values raise at submit time (`validate()`).
-Assign a scalar to size every ring the same:
+| Scope depth | Ring |
+| ----------- | ---- |
+| 0 | 0 |
+| 1 | 1 |
+| 2 | 2 |
+| 3 or higher | 3 |
 
 ```python
-cfg = CallConfig()
-cfg.runtime_env.ring_task_window = 128   # power of 2, >= 4
-cfg.runtime_env.ring_heap = 262144       # bytes/ring, >= 1024
-cfg.runtime_env.ring_dep_pool = 256      # 4 .. INT32_MAX
-orchestrator.submit_next_level(handle, args, cfg, worker=0)
+from simpler.task_interface import RuntimeEnv
+
+capacity = RuntimeEnv(
+    ring_task_window=[8192, 16384, 32768, 65536],
+    ring_heap=[128 << 20, 256 << 20, 384 << 20, 512 << 20],
+    ring_dep_pool=16384,
+)
+worker.init(runtime_env=capacity)
 ```
 
-Assign a four-entry list to tune the scope-depth rings independently. The list
-must contain exactly four entries; use `0` for an entry that should fall through
-to the next precedence tier. All `CallConfig` values are integer byte/count
-values, and each field always reads back as a four-entry list.
+Scene tests can specify the same settings in the case configuration.
+The scene runner uses them when initializing the worker.
 
 ```python
-cfg = CallConfig()
-cfg.runtime_env.ring_task_window = [8192, 16384, 131072, 524288]
-cfg.runtime_env.ring_heap = [
-    128 * 1024 * 1024,
-    256 * 1024 * 1024,
-    384 * 1024 * 1024,
-    512 * 1024 * 1024,
-]
-cfg.runtime_env.ring_dep_pool = [4096, 8192, 16384, 32768]
-orchestrator.submit_next_level(handle, args, cfg, worker=0)
-```
-
-Scene tests set the same keys under a nested `runtime_env` block in the
-per-case `config` dict — each value is a scalar or a four-entry list:
-
-```python
-"config": {
+config = {
     "runtime_env": {
-        "ring_task_window": [8192, 16384, 131072, 524288],
+        "ring_task_window": [8192, 16384, 32768, 65536],
         "ring_heap": [134217728, 268435456, 402653184, 536870912],
-        "ring_dep_pool": 256,  # scalar broadcasts to every ring
+        "ring_dep_pool": 16384,
     }
 }
 ```
-
-There is no process-wide fallback. `PTO2_RING_TASK_WINDOW` / `PTO2_RING_HEAP` /
-`PTO2_RING_DEP_POOL` used to size every ring in the process; they are not read any
-more, and the runtime logs a warning if one is still exported, because otherwise
-the requested sizing would vanish into the compile-time default. Size the rings
-per task instead — that is what the `CallConfig` block above does, and it is
-strictly more expressive: two tasks in one process can hold different ring sizes,
-which the env never allowed.
 
 Use `--enable-scope-stats` to confirm the effective values for a real run. The
 first line of `scope_stats/scope_stats.jsonl` includes `task_window_max`,

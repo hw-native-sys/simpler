@@ -46,7 +46,7 @@ walkthrough README:
 
 | Tree | What is in it |
 | ---- | ------------- |
-| [`examples/workers/l2/`](../../examples/workers/l2/README.md) | Single-chip Worker API: `hello_worker`, `vector_add`, `worker_malloc`, `per_task_runtime_env` |
+| [`examples/workers/l2/`](../../examples/workers/l2/README.md) | Single-chip Worker API: `hello_worker`, `vector_add`, `worker_malloc`, `worker_runtime_env` |
 | [`examples/workers/l3/`](../../examples/workers/l3/README.md) | Host-level multi-chip: `allreduce`, `multi_chip_dispatch`, `child_memory` |
 | `examples/a2a3/`, `examples/a5/` | Per-arch, per-runtime scene tests — the `@scene_test` style you will most often copy |
 

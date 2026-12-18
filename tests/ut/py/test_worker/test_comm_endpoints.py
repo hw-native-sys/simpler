@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 from _task_interface import _MpiDirectTransportHub
 from simpler import comm_endpoints as ce
+from simpler import worker as worker_module
 from simpler.buffer import _RESOLVERS
 from simpler.buffer import BackendKind as BufferBackendKind
 from simpler.mpi_direct_topology import MpiDirectTopology
@@ -687,8 +688,15 @@ def test_default_provider_missing_for_empty_members():
     assert not plan.attempted_adapters
 
 
-def test_device_backend_default_host_consumer_uses_copy_for_payload_and_counter():
-    worker = _l3(device_ids=[0])
+@pytest.mark.parametrize("mapped", [True, False])
+def test_device_backend_host_selects_counter_adapter_for_provider_device(monkeypatch, mapped):
+    worker = _l3(device_ids=[4])
+    worker._config["platform"] = "a5"
+
+    devices = []
+    monkeypatch.setattr(
+        worker_module, "_worker_host_counter_map_supported", lambda device: devices.append(device) or mapped
+    )
     members = [ce.at("L3", ce.HOST_CPU), ce.at("L3/L2[0]", ce.DEVICE_AICORE)]
     plan = _plan(worker, members)
     assert isinstance(plan, ce.BackendPlan)
@@ -716,11 +724,66 @@ def test_device_backend_default_host_consumer_uses_copy_for_payload_and_counter(
     assert payload_by_member[host.identity].adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
 
     counter_host = _attachments_by_member(plan.counter)[host.identity]
-    assert counter_host.adapter_kind is ce.AdapterKind.OWNER_DELEGATED_COPY
-    assert counter_host.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
+    assert devices == [4]
+    if mapped:
+        assert counter_host.adapter_kind is ce.AdapterKind.DIRECT_MAP
+        assert counter_host.adapter_profile is ce.AdapterProfile.HOST_SVM_MAP
+    else:
+        assert counter_host.adapter_kind is ce.AdapterKind.OWNER_DELEGATED_COPY
+        assert counter_host.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
 
 
-def test_host_direct_map_is_never_offered_over_a_vmm_backing():
+@pytest.mark.parametrize("allow_copy", [True, False])
+def test_host_counter_mapping_probe_respects_access_policy(monkeypatch, allow_copy):
+    worker = _l3(device_ids=[4])
+    worker._config["platform"] = "a5"
+    monkeypatch.setattr(worker_module, "_worker_host_counter_map_supported", lambda device: True)
+    provider = ce.at("L3/L2[0]", ce.DEVICE_AICPU)
+    members = [ce.at("L3", ce.HOST_CPU), provider]
+    copy_key = _access_key(
+        ce.BackendKind.VMM_SHAREABLE, ce.AdapterKind.OWNER_DELEGATED_COPY, ce.AdapterProfile.HOST_VMM_COPY
+    )
+
+    class AccessPolicy(ce.StaticRegionAccessService):
+        def evaluate_buffer_access(self, query, candidate):
+            if query.region_part is ce.RegionPartKind.COUNTER and not allow_copy:
+                return ce.RegionAccessDecision(False)
+            return super().evaluate_buffer_access(query, candidate)
+
+    worker._region_access_service = AccessPolicy({copy_key: True})
+    plan = _plan(worker, members, ce.SingleOwner(provider=provider))
+    if allow_copy:
+        assert isinstance(plan, ce.BackendPlan)
+        host = _record(worker, "L3", ce.HOST_CPU)
+        for part in (plan.payload, plan.counter):
+            attachment = _attachments_by_member(part)[host.identity]
+            assert attachment.adapter_kind is ce.AdapterKind.OWNER_DELEGATED_COPY
+            assert attachment.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
+    else:
+        assert isinstance(plan, ce.UnsupportedRegionPlan)
+        assert plan.reason is ce.BackendUnsupportedReason.ADAPTER_UNSUPPORTED
+        assert [(a.part, a.adapter_profile) for a in plan.attempted_adapters] == [
+            (ce.RegionPartKind.COUNTER, ce.AdapterProfile.HOST_SVM_MAP),
+            (ce.RegionPartKind.COUNTER, ce.AdapterProfile.HOST_VMM_COPY),
+        ]
+
+
+def test_nested_region_uses_leaf_platform_and_device(monkeypatch):
+    worker = _l4_with_local_l3(device_ids=[8, 3])
+    worker._next_level_workers[0]._config["platform"] = "a2a3"
+    provider = ce.at("L4/L3[0]/L2[1]", ce.DEVICE_AICPU)
+    devices = []
+    monkeypatch.setattr(
+        worker_module, "_worker_host_counter_map_supported", lambda device: devices.append(device) or True
+    )
+    plan = _plan(worker, [ce.at("L4", ce.HOST_CPU), provider], ce.SingleOwner(provider=provider))
+    assert isinstance(plan, ce.BackendPlan)
+    assert devices == [3]
+    consumer = next(a for a in plan.counter.attachments if a.role is ce.AttachmentRole.CONSUMER)
+    assert consumer.adapter_profile is ce.AdapterProfile.HOST_SVM_MAP
+
+
+def test_host_direct_map_is_never_offered_over_a_vmm_window():
     """`halHostRegister` refuses a VMM VA, so no host consumer may direct-map a VMM_WINDOW
     backing — for either part.
 
@@ -766,10 +829,7 @@ def test_device_backend_attempts_are_recorded_when_direct_and_copy_are_absent():
 
 
 def test_default_service_refuses_host_svm_map_when_asked_directly():
-    """`buffer_adapter_candidates` does not offer a direct map over a VMM Buffer, but the default
-    service's own refusal still has to hold — it is the backstop if some other backing ever
-    routes a `HOST_SVM_MAP` candidate here.
-    """
+    """A VMM_WINDOW has no Host counter mapping, even if the caller supplies that candidate."""
     worker = _l3(device_ids=[0])
     host = _record(worker, "L3", ce.HOST_CPU)
     query = ce.BufferAccessQuery(
@@ -787,7 +847,7 @@ def test_default_service_refuses_host_svm_map_when_asked_directly():
     assert decision.diagnostics.reason_code is ce.RegionAccessReasonCode.NO_IMPLEMENTED_DIRECT_MAP_PROBE
 
 
-def test_consumer_attachment_keeps_region_part_out_of_buffer_access_query():
+def test_consumer_attachment_passes_counter_part_without_mapping_for_vmm_window():
     worker = _l3(device_ids=[0])
     registry = worker._get_endpoint_registry()
     provider = _record(worker, "L3/L2[0]", ce.DEVICE_AICORE)
@@ -810,7 +870,8 @@ def test_consumer_attachment_keeps_region_part_out_of_buffer_access_query():
     assert isinstance(attachment, ce.MemberAttachmentPlan)
     assert len(seen_queries) == 1
     query, _candidate = seen_queries[0]
-    assert not hasattr(query, "part")
+    assert query.region_part is ce.RegionPartKind.COUNTER
+    assert not query.host_counter_map_supported
 
 
 def test_host_shm_plan_and_host_provider_device_member_attempts():

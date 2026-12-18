@@ -11,7 +11,7 @@
 
 Inputs (BOTH required, captured in SEPARATE runs — do not co-run the flags, as
 dep_gen perturbs the swimlane timing):
-  1. Per-task perf profiling data (chip_swimlane_records_*.json) from a
+  1. Per-task perf profiling data (chip_swimlane_records.json) from a
      ``--enable-chip-swimlane`` level >= 2 run. Level >= 3 additionally supplies
      ``scheduler_records`` for the producer-specific phase breakdown.
   2. deps.json (the task DAG) from a separate ``--enable-dep-gen`` run. It drives
@@ -36,7 +36,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from simpler_setup.tools._runtime_dispatch import get, normalize_task_id_int, resolve_runtime
+from simpler_setup.tools._runtime_dispatch import get, normalize_task_id_int
 
 # Alias so call sites read as "this file's own uint64 coercion" without duplicating
 # it: deps.json quotes uint64s (task_id, pred/succ) as strings so JavaScript-based
@@ -151,11 +151,8 @@ def compute_dag_stats_from_deps(deps_data, perf_data, threads):
 def auto_select_chip_swimlane_records_json():
     """Find the newest ``chip_swimlane_records.json`` under ``outputs/`` by mtime.
 
-    Recursive because the depth varies with the level that produced the capture:
-    an L2 case writes it at ``outputs/<case>/``, while each chip of an L3 case
-    writes its own below ``outputs/<case>/rank<N>/d<N>/``. A fixed one-level
-    glob finds only the former and reports "no records" for a run that produced
-    several.
+    Rank dispatches place their recordings below rankN/dN. Direct calls place
+    their recordings under the case output prefix.
     """
     outputs_dir = Path.cwd() / "outputs"
     files = sorted(outputs_dir.rglob("chip_swimlane_records.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -186,7 +183,7 @@ def parse_scheduler_from_json_phases(data):  # noqa: PLR0912
 
     # Which phases exist, which of them count as outer work, and how a Resolve is
     # told from a nested one are all the capture's runtime's own vocabulary.
-    runtime = get(resolve_runtime(data.get("runtime")))
+    runtime = get(data.get("runtime"), data.get("scheduler_model"))
     outer_phases = runtime.OUTER_PHASES
 
     # A logical task may emit one perf row per SPMD subtask/core. Select its
@@ -461,12 +458,12 @@ def validate_perf_tasks_for_overhead_analysis(tasks):
                 f"Missing required fields (showing up to 5 tasks): {detail}",
                 "",
                 "Why this happens:",
-                "  - The input is not a runtime-generated chip_swimlane_records_*.json, OR",
+                "  - The input is not a runtime-generated chip_swimlane_records.json, OR",
                 "  - The runtime binary does not include / emit dispatch+finish timestamps.",
                 "",
                 "How to fix:",
                 "  1) Re-run workload with profiling enabled (e.g. run_example.py --enable-chip-swimlane).",
-                "  2) Pass the newly generated outputs/<case>/chip_swimlane_records.json",
+                "  2) Pass the newly generated outputs/<case>/recording_0/execution_1/chip_swimlane_records.json",
                 "     via --chip-swimlane-records-json.",
                 "  3) Verify each task includes dispatch_time_us and finish_time_us.",
                 "",
@@ -793,14 +790,14 @@ def run_analysis(  # noqa: PLR0912, PLR0915
     """Run scheduler overhead analysis report.
 
     Args:
-        chip_swimlane_records_path: Path to chip_swimlane_records_*.json.
+        chip_swimlane_records_path: Path to chip_swimlane_records.json.
         print_sources: Whether to print selected input files.
         perf_data: Optional pre-parsed perf JSON dict. When provided, skip
             re-reading from disk — main() already parses the file to probe
             for phase data, so passing the result through saves a second
             load on large artifacts.
-        deps_json_path: Optional deps.json (dep_gen replay output) co-located
-            with the perf JSON. When present, per-thread fanout / fanin
+        deps_json_path: Optional deps.json path. Defaults to the execution
+            directory or the Host output prefix. When present, per-thread fanout / fanin
             aggregates are derived from it.
 
     Returns:
@@ -812,11 +809,12 @@ def run_analysis(  # noqa: PLR0912, PLR0915
         print(f"Error: Perf JSON not found: {chip_swimlane_records_path}", file=sys.stderr)
         return 1
 
-    # Auto-discover deps.json sibling when caller didn't specify one.
     if deps_json_path is None:
-        sibling = chip_swimlane_records_path.parent / "deps.json"
-        if sibling.exists():
-            deps_json_path = sibling
+        from .swimlane_converter import capture_dependencies  # noqa: PLC0415
+
+        dependencies = capture_dependencies(chip_swimlane_records_path)
+        if dependencies.is_file():
+            deps_json_path = dependencies
 
     if print_sources:
         print(f"Perf data:  {chip_swimlane_records_path}")
@@ -1066,7 +1064,7 @@ def run_analysis(  # noqa: PLR0912, PLR0915
     # scheduler does publish measured idle records, but that producer is reported by
     # print_aicore_scheduler_phase_breakdown, which prints raw phase names and
     # reaches no label table -- so an idle row here is always the gap reconstruction.
-    runtime = get(resolve_runtime(data.get("runtime")))
+    runtime = get(data.get("runtime"), data.get("scheduler_model"))
     phase_labels = {
         "idle": "Idle (spinning, no progress — reconstructed from gaps)",
         **runtime.PHASE_REPORT_LABELS,
@@ -1175,14 +1173,14 @@ def main():
         epilog="""
 Examples:
   %(prog)s                                          # auto-select latest files
-  %(prog)s --chip-swimlane-records-json outputs/<case>_<ts>/chip_swimlane_records.json
-  %(prog)s --chip-swimlane-records-json outputs/<case>_<ts>/chip_swimlane_records.json \
+  %(prog)s --chip-swimlane-records-json outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json
+  %(prog)s --chip-swimlane-records-json outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json \
       --deps-json outputs/<case>_<ts>/deps.json
         """,
     )
     parser.add_argument(
         "--chip-swimlane-records-json",
-        help="Path to chip_swimlane_records_*.json file. If not specified, uses the latest in outputs/",
+        help="Path to chip_swimlane_records.json file. If not specified, uses the latest in outputs/",
     )
     parser.add_argument(
         "--deps-json",

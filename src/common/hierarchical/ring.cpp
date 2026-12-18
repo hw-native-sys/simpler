@@ -101,6 +101,26 @@ std::vector<int> Ring::shared_fds() const {
     return result;
 }
 
+uint8_t *Ring::resolve_local_heap(const BufferDescriptor &descriptor) const {
+    uint32_t pid = 0;
+    uint32_t fd = 0;
+    uint64_t offset = 0;
+    if (descriptor.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE) ||
+        descriptor.body_len != sizeof(pid) + sizeof(fd) + sizeof(offset)) {
+        throw std::invalid_argument("MPI Host staging requires an owned heap descriptor");
+    }
+    std::memcpy(&pid, descriptor.body, sizeof(pid));
+    std::memcpy(&fd, descriptor.body + sizeof(pid), sizeof(fd));
+    std::memcpy(&offset, descriptor.body + sizeof(pid) + sizeof(fd), sizeof(offset));
+    for (const auto &ring : rings_) {
+        if (pid == static_cast<uint32_t>(getpid()) && ring.mapped && ring.fd >= 0 &&
+            static_cast<uint32_t>(ring.fd) == fd && offset <= ring.size && descriptor.nbytes <= ring.size - offset) {
+            return reinterpret_cast<uint8_t *>(ring.base) + offset;
+        }
+    }
+    throw std::invalid_argument("MPI Host staging requires a live parent-owned heap");
+}
+
 BufferDescriptor Ring::shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const {
     for (const auto &ring : rings_) {
         const uint64_t base = reinterpret_cast<uint64_t>(ring.base);

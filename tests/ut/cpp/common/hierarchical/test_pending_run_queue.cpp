@@ -10,15 +10,10 @@
  */
 
 /**
- * Logical pending queue versus native pipeline-slot lease.
- *
- * `begin_run` admits a logical run without taking a native lease. The lease
- * belongs to the two roles that can use one — the FIFO head and the first
- * eligible preparable successor — and is handed out when a run reaches one of
- * them. These tests pin the separation at the predicates production consults
- * (`can_dispatch_run`, `preparable_run_id`) and at the field the mailbox
- * dispatch validates before choosing TASK_READY or PREPARE_READY
- * (`TaskSlotState::pipeline_lease`).
+ * Admission and new leases follow the same endpoint capacity. A successor
+ * starts building without a lease and acquires one after closing submission,
+ * when it joins the contiguous preparable prefix. A capacity drop can delay
+ * this transition. Both dispatch paths read TaskSlotState::pipeline_lease.
  */
 
 #include <gtest/gtest.h>
@@ -28,7 +23,9 @@
 #include <future>
 #include <functional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "call_config.h"
 #include "orchestrator.h"
@@ -40,8 +37,6 @@
 
 namespace {
 
-// One orchestrator wired to real ready queues, an allocator and a scope, with
-// the two budgets configured independently.
 struct PendingQueueHarness {
     TensorMap tm;
     Ring allocator;
@@ -50,11 +45,11 @@ struct PendingQueueHarness {
     ReadyQueue rq_sub;
     Orchestrator orch;
 
-    PendingQueueHarness(uint32_t depth, uint32_t pending_depth, std::function<void()> ready_notify_cb = {}) {
+    explicit PendingQueueHarness(uint32_t grant, std::function<void()> ready_notify_cb = {}) {
         allocator.init(/*heap_bytes=*/1ULL << 20);
         rq_next_level.reset({0});
         orch.init(&tm, &allocator, &scope, &rq_sub, &rq_next_level, nullptr, std::move(ready_notify_cb));
-        orch.configure_pipeline_depth(depth, pending_depth);
+        orch.configure_pipeline_depth(grant);
     }
 
     ~PendingQueueHarness() { allocator.shutdown(); }
@@ -130,58 +125,112 @@ constexpr std::chrono::seconds kHookParkBound{30};
 
 }  // namespace
 
-// The separation itself: with a deeper logical queue than the native pool,
-// runs three and four are admitted and built while run one executes and run
-// two is prepared.
-//
-// That they hold no native lease is not read out of the pool; it follows from
-// this harness configuring a two-slot pool and both slots being demonstrably
-// held elsewhere — run one is dispatchable and run two preparable, and neither
-// predicate is satisfiable without a lease. The configured depth is what bounds
-// the leases, and nothing else does.
-TEST(PendingQueue, ThirdAndFourthRunsBuildWithoutTakingNativeLeases) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
-
-    auto first = h.build_closed_run(0xE001);
-    auto second = h.build_closed_run(0xE002);
-    ASSERT_TRUE(h.orch.can_dispatch_run(first.first));
-    ASSERT_EQ(h.orch.preparable_run_id(), second.first);
-
-    auto third = h.build_closed_run(0xE003);
-    auto fourth = h.build_closed_run(0xE004);
-    EXPECT_NE(third.first, INVALID_RUN_ID);
-    EXPECT_NE(fourth.first, INVALID_RUN_ID);
-    EXPECT_FALSE(h.orch.can_dispatch_run(third.first));
-    EXPECT_FALSE(h.orch.can_dispatch_run(fourth.first));
-    // The successor role still names run two, not a later pending run.
-    EXPECT_EQ(h.orch.preparable_run_id(), second.first);
-    // A pending run carries the invalid encoding, which is what the mailbox
-    // dispatch identity check rejects.
-    EXPECT_EQ(h.slot_lease(third.second).generation, 0u);
-    EXPECT_EQ(h.slot_lease(fourth.second).generation, 0u);
-
+TEST(PendingQueue, ReleasingWithAnotherRegisteredRunDoesNotTakeTheSchedulerLock) {
+    std::mutex scheduler;
+    PendingQueueHarness h(2);
+    h.orch.set_scheduler_loop_mutex(&scheduler);
+    const auto first = h.build_closed_run(100);
+    const auto second = h.build_closed_run(101);
     h.complete(first.second);
+
+    std::unique_lock block_scheduler(scheduler);
+    auto release = std::async(std::launch::async, [&] {
+        h.orch.release_run(first.first);
+    });
+    const auto status = release.wait_for(std::chrono::seconds(2));
+    block_scheduler.unlock();
+    release.get();
+
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_NE(h.allocator.slot_state(second.second.task_slot), nullptr);
     h.complete(second.second);
+    h.orch.release_run(second.first);
+    EXPECT_EQ(h.allocator.next_task_id(), 0);
+}
+
+TEST(PendingQueue, FinalReleaseRechecksRegistrationBeforeCompacting) {
+    std::mutex scheduler;
+    PendingQueueHarness h(2);
+    h.orch.set_scheduler_loop_mutex(&scheduler);
+    const auto first = h.build_closed_run(100);
+    h.complete(first.second);
+
+    std::unique_lock block_scheduler(scheduler);
+    auto release = std::async(std::launch::async, [&] {
+        h.orch.release_run(first.first);
+    });
+    bool removed = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        try {
+            (void)h.orch.run_done(first.first);
+        } catch (const std::invalid_argument &) {
+            removed = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    if (!removed) {
+        block_scheduler.unlock();
+        release.get();
+        FAIL() << "The previous run was not erased before taking the scheduler mutex";
+    }
+
+    const auto second = h.build_closed_run(101);
+    block_scheduler.unlock();
+    release.get();
+    EXPECT_NE(h.allocator.slot_state(second.second.task_slot), nullptr);
+    EXPECT_EQ(h.allocator.active_count(), 1);
+    h.complete(second.second);
+    h.orch.release_run(second.first);
+    EXPECT_EQ(h.allocator.next_task_id(), 0);
+}
+
+TEST(PendingQueue, ShrinkCountsLeasesAboveTheNewSlotRangeBeforeRestampingABuilder) {
+    PendingQueueHarness h(4);
+    const auto first = h.build_closed_run(0xE001);
+    const auto second = h.build_closed_run(0xE002);
+    const auto third = h.build_closed_run(0xE003);
+    const PipelineSlotLease third_lease = h.slot_lease(third.second);
+    ASSERT_EQ(third_lease.slot_id, 2u);
+    const RunId fourth = h.orch.begin_run();
+    const SubmitResult fourth_task = h.submit_one(0xE004);
+    ASSERT_EQ(h.slot_lease(fourth_task).generation, 0u);
+
+    // The smaller endpoint report takes effect while the last run is still
+    // being built. Slot 0 is now free, but both remaining leases count.
+    h.orch.note_endpoint_capacity(0, 4);
+    h.orch.note_endpoint_capacity(1, 2);
+    h.complete(first.second);
+    ASSERT_EQ(h.orch.admissible_depth(), 2u);
+    h.orch.close_run_submission(fourth);
+    EXPECT_EQ(h.slot_lease(third.second).slot_id, third_lease.slot_id);
+    EXPECT_EQ(h.slot_lease(third.second).generation, third_lease.generation);
+    EXPECT_EQ(h.slot_lease(fourth_task).generation, 0u);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{third.first}));
+    EXPECT_FALSE(h.orch.can_dispatch_run(fourth));
+
+    h.complete(second.second);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{fourth}));
+    EXPECT_NE(h.slot_lease(fourth_task).generation, 0u);
+    EXPECT_LT(h.slot_lease(fourth_task).slot_id, 2u);
     h.complete(third.second);
-    h.complete(fourth.second);
+    h.complete(fourth_task);
     h.orch.release_run(first.first);
     h.orch.release_run(second.first);
     h.orch.release_run(third.first);
-    h.orch.release_run(fourth.first);
+    h.orch.release_run(fourth);
 }
 
-// The successor preparation this change must not regress: `preparable_run_id`
-// names the closed successor while the predecessor still executes, which is
-// what drives prepare_only / PREPARE_READY.
 TEST(PendingQueue, SuccessorIsPreparableWhileThePredecessorStillExecutes) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
+    PendingQueueHarness h(2);
 
     auto first = h.build_closed_run(0xE101);
     auto second = h.build_closed_run(0xE102);
 
     ASSERT_TRUE(h.orch.can_dispatch_run(first.first));
     EXPECT_FALSE(h.orch.run_done(first.first));
-    EXPECT_EQ(h.orch.preparable_run_id(), second.first);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.first}));
 
     h.complete(first.second);
     h.complete(second.second);
@@ -194,13 +243,13 @@ TEST(PendingQueue, SuccessorIsPreparableWhileThePredecessorStillExecutes) {
 // already-registered slots restamped when it acquires one. A zero generation
 // here is exactly what `LocalMailboxEndpoint::submit_progress` rejects.
 TEST(PendingQueue, BothDispatchIdentitiesResolveAfterALeaselessBuild) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
+    PendingQueueHarness h(2);
 
     auto first = h.build_closed_run(0xE201);
     auto second = h.build_closed_run(0xE202);
 
     ASSERT_TRUE(h.orch.can_dispatch_run(first.first));
-    ASSERT_EQ(h.orch.preparable_run_id(), second.first);
+    ASSERT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.first}));
 
     const PipelineSlotLease active = h.slot_lease(first.second);
     const PipelineSlotLease prepared = h.slot_lease(second.second);
@@ -222,7 +271,7 @@ TEST(PendingQueue, BothDispatchIdentitiesResolveAfterALeaselessBuild) {
 // rather than at `release_run`. A run the caller has not released still
 // answers queries but no longer occupies admission budget.
 TEST(PendingQueue, TerminalButUnreleasedRunDoesNotHoldAdmissionBudget) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/2);
+    PendingQueueHarness h(2);
 
     auto first = h.build_closed_run(0xE301);
     auto second = h.build_closed_run(0xE302);
@@ -248,7 +297,7 @@ TEST(PendingQueue, TerminalButUnreleasedRunDoesNotHoldAdmissionBudget) {
 // `retire_terminal_run`, not by a returned lease — the pending run it admits
 // takes no lease at all.
 TEST(PendingQueue, RetirementWakesAnAdmissionWaiterBlockedOnTheCap) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/2);
+    PendingQueueHarness h(2);
 
     auto first = h.build_closed_run(0xE401);
     auto second = h.build_closed_run(0xE402);
@@ -279,7 +328,7 @@ TEST(PendingQueue, RetirementWakesAnAdmissionWaiterBlockedOnTheCap) {
 // refuses a generation-zero release, so the guard in `retire_terminal_run` is
 // defensive; what this pins is the budget release and the untouched roles.
 TEST(PendingQueue, CancellingALeaselessRunFreesBudgetAndKeepsLiveLeases) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/3);
+    PendingQueueHarness h(3);
 
     auto first = h.build_closed_run(0xE501);
     auto second = h.build_closed_run(0xE502);
@@ -292,7 +341,7 @@ TEST(PendingQueue, CancellingALeaselessRunFreesBudgetAndKeepsLiveLeases) {
 
     // The two roles are untouched by the cancellation.
     EXPECT_TRUE(h.orch.can_dispatch_run(first.first));
-    EXPECT_EQ(h.orch.preparable_run_id(), second.first);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.first}));
 
     // And the budget the cancelled run held is back.
     RunId fourth = h.orch.begin_run();
@@ -315,7 +364,7 @@ TEST(PendingQueue, CancellingALeaselessRunFreesBudgetAndKeepsLiveLeases) {
 TEST(PendingQueue, FailedBeginGivesBackAdmissionBudgetWithoutReleasingALease) {
     for (OrchestratorTestPoint failure_point :
          {OrchestratorTestPoint::BEGIN_RUN_MAP_PUBLISHED, OrchestratorTestPoint::BEGIN_RUN_FIFO_PUBLISHED}) {
-        PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/1);
+        PendingQueueHarness h(1);
 
         h.orch.set_test_hook([failure_point](OrchestratorTestPoint point) {
             if (point == failure_point) throw std::runtime_error("injected begin_run publication failure");
@@ -348,7 +397,7 @@ TEST(PendingQueue, FailedBeginGivesBackAdmissionBudgetWithoutReleasingALease) {
 // the building run.
 TEST(PendingQueue, ConcurrentAdmissionNeverPublishesTwoBuilders) {
     for (int round = 0; round < 100; ++round) {
-        PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/3);
+        PendingQueueHarness h(3);
 
         auto first = h.build_closed_run(0xE700 + static_cast<uint64_t>(round));
         auto second = h.build_closed_run(0xE800 + static_cast<uint64_t>(round));
@@ -404,14 +453,15 @@ TEST(PendingQueue, ConcurrentAdmissionNeverPublishesTwoBuilders) {
 // this — it returns early whenever a run is active, which is precisely this
 // case — so the refresh in `retire_terminal_run` is what re-lends the slot.
 TEST(PendingQueue, CancellingThePreparedSuccessorHandsItsLeaseToTheNextPendingRun) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
-
+    PendingQueueHarness h(3);
     auto first = h.build_closed_run(0xED01);
     auto second = h.build_closed_run(0xED02);
-    auto third = h.build_closed_run(0xED03);
+    const std::pair<RunId, SubmitResult> third{h.orch.begin_run(), h.submit_one(0xED03)};
+    h.orch.update_admissible_depth(2);
+    h.orch.close_run_submission(third.first);
 
     ASSERT_TRUE(h.orch.can_dispatch_run(first.first));
-    ASSERT_EQ(h.orch.preparable_run_id(), second.first);
+    ASSERT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.first}));
     // The third run is behind the successor and holds no lease.
     ASSERT_EQ(h.slot_lease(third.second).generation, 0u);
 
@@ -422,7 +472,7 @@ TEST(PendingQueue, CancellingThePreparedSuccessorHandsItsLeaseToTheNextPendingRu
     // rather than waiting for the head to retire.
     EXPECT_TRUE(h.orch.can_dispatch_run(first.first));
     EXPECT_FALSE(h.orch.run_done(first.first));
-    EXPECT_EQ(h.orch.preparable_run_id(), third.first);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{third.first}));
     EXPECT_NE(h.slot_lease(third.second).generation, 0u);
 
     h.orch.release_run(second.first);
@@ -439,7 +489,7 @@ TEST(PendingQueue, CancellingThePreparedSuccessorHandsItsLeaseToTheNextPendingRu
 // thread is parked at the pre-registration hook while the predecessor retires
 // and promotes its run.
 TEST(PendingQueue, SlotRegisteredAfterPromotionStillGetsAValidIdentity) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
+    PendingQueueHarness h(2);
 
     auto first = h.build_closed_run(0xEE01);
     ASSERT_TRUE(h.orch.can_dispatch_run(first.first));
@@ -489,7 +539,7 @@ TEST(PendingQueue, SlotRegisteredAfterPromotionStillGetsAValidIdentity) {
 }
 
 // The scheduler's wake is a generation counter, so a notify consumed while the
-// successor is still lease-less is spent: `preparable_run_id` answers nothing
+// successor is still lease-less is spent: `preparable_run_ids` answers nothing
 // and no later event follows while the predecessor is active. The lease must
 // therefore be visible before the wake is issued.
 TEST(PendingQueue, TheReadyWakeFollowsTheSuccessorLease) {
@@ -499,12 +549,12 @@ TEST(PendingQueue, TheReadyWakeFollowsTheSuccessorLease) {
 
     auto notify = [&] {
         wakes.fetch_add(1, std::memory_order_acq_rel);
-        if (observed != nullptr && observed->preparable_run_id() != INVALID_RUN_ID) {
+        if (observed != nullptr && !observed->preparable_run_ids().empty()) {
             wakes_with_preparable.fetch_add(1, std::memory_order_acq_rel);
         }
     };
 
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4, notify);
+    PendingQueueHarness h(2, notify);
     observed = &h.orch;
 
     auto first = h.build_closed_run(0xEF01);
@@ -516,8 +566,8 @@ TEST(PendingQueue, TheReadyWakeFollowsTheSuccessorLease) {
     auto second = h.build_closed_run(0xEF02);
     EXPECT_GT(wakes.load(std::memory_order_acquire), before) << "closing a successor issued no wake at all";
     EXPECT_GT(wakes_with_preparable.load(std::memory_order_acquire), 0)
-        << "every wake was issued while preparable_run_id was still empty";
-    EXPECT_EQ(h.orch.preparable_run_id(), second.first);
+        << "every wake was issued while preparable_run_ids was still empty";
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.first}));
 
     h.complete(first.second);
     h.complete(second.second);
@@ -525,10 +575,8 @@ TEST(PendingQueue, TheReadyWakeFollowsTheSuccessorLease) {
     h.orch.release_run(second.first);
 }
 
-// Depth and pending depth are separate budgets. Zero derives the FIFO bound
-// from the native depth, which is what every caller had before they split.
-TEST(PendingQueue, PendingDepthZeroDerivesTheCapFromTheNativeDepth) {
-    PendingQueueHarness h(/*depth=*/1, /*pending_depth=*/0);
+TEST(PendingQueue, AOneSetGrantParksTheSuccessorUntilRetirement) {
+    PendingQueueHarness h(1);
 
     RunId only = h.orch.begin_run();
     SubmitResult task = h.submit_one(0xEB01);
@@ -538,7 +586,7 @@ TEST(PendingQueue, PendingDepthZeroDerivesTheCapFromTheNativeDepth) {
         return h.orch.begin_run();
     });
     EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
-        << "pending_depth 0 must derive the cap from depth 1";
+        << "a single lease cannot admit two runs";
 
     h.complete(task);
     ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -550,39 +598,38 @@ TEST(PendingQueue, PendingDepthZeroDerivesTheCapFromTheNativeDepth) {
     h.orch.release_run(next);
 }
 
-TEST(PendingQueue, ConfigurationRejectsOnlyTheNativeDepthRange) {
-    TensorMap tm;
-    Ring allocator;
-    Scope scope;
-    NextLevelReadyQueues rq_next_level;
-    ReadyQueue rq_sub;
-    Orchestrator orch;
-    allocator.init(/*heap_bytes=*/1ULL << 20);
-    rq_next_level.reset({0});
-    orch.init(&tm, &allocator, &scope, &rq_sub, &rq_next_level);
-
-    EXPECT_THROW(orch.configure_pipeline_depth(0, 1), std::invalid_argument);
-    // No ceiling of its own: a depth far above anything that ever shipped is
-    // configured and the arena is built to it.
-    EXPECT_NO_THROW(orch.configure_pipeline_depth(64, 1));
-    // A pending depth above the native depth is the point of the knob, and one
-    // below it is legal too — it leaves the successor role unfillable rather
-    // than rejecting the configuration.
-    EXPECT_NO_THROW(orch.configure_pipeline_depth(2, 64));
-    EXPECT_NO_THROW(orch.configure_pipeline_depth(2, 1));
-
-    allocator.shutdown();
+TEST(PendingQueue, GrantMustBePositive) {
+    PendingQueueHarness h(1);
+    auto &orch = h.orch;
+    EXPECT_THROW(orch.configure_pipeline_depth(0), std::invalid_argument);
+    EXPECT_NO_THROW(orch.configure_pipeline_depth(64));
+    EXPECT_EQ(orch.admissible_depth(), 64u);
 }
 
-// A pending depth below the native depth serializes: the successor role needs
-// a second FIFO entry, and the cap denies it one.
-TEST(PendingQueue, PendingDepthBelowNativeDepthDisablesSuccessorPreparation) {
-    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/1);
-
-    auto first = h.build_closed_run(0xEC01);
+TEST(PendingQueue, WideningAdmissionWakesAWaitingBuilderWithoutRetiringTheHead) {
+    PendingQueueHarness h(2);
+    h.orch.update_admissible_depth(1);
+    const auto first = h.build_closed_run(0xEC01);
+    auto waiter = std::async(std::launch::async, [&h] {
+        return h.orch.begin_run();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (h.orch.begin_run_waiter_count_for_test() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(h.orch.begin_run_waiter_count_for_test(), 1u);
+    EXPECT_TRUE(h.orch.preparable_run_ids().empty());
+    h.orch.update_admissible_depth(2);
+    const auto ready = waiter.wait_for(std::chrono::seconds(5));
+    if (ready != std::future_status::ready) h.complete(first.second);
+    ASSERT_EQ(ready, std::future_status::ready);
+    const RunId second = waiter.get();
+    const auto second_task = h.submit_one(0xEC02);
+    h.orch.close_run_submission(second);
+    EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second}));
     EXPECT_TRUE(h.orch.can_dispatch_run(first.first));
-    EXPECT_EQ(h.orch.preparable_run_id(), INVALID_RUN_ID);
-
     h.complete(first.second);
+    h.complete(second_task);
     h.orch.release_run(first.first);
+    h.orch.release_run(second);
 }

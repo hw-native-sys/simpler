@@ -15,6 +15,7 @@
 #include "aicore/aicore_profiling_state.h"
 #include "common/core_type.h"
 #include "common/kernel_args.h"
+#include "common/execution_gate.h"
 #include "common/aicore_runtime_packet.h"
 #include "common/chip_swimlane_profiling.h"
 
@@ -48,13 +49,9 @@
 // aicore_profiling_state.h for the lazy-deref contract.
 [[block_local]] static __gm__ uint64_t *s_chip_swimlane_aicore_head_slot;
 [[block_local]] static __gm__ ChipSwimlaneActiveHead *s_chip_swimlane_aicore_head;
-[[block_local]] static uint64_t s_aicore_report_epoch;
 
 __attribute__((weak)) __aicore__ void set_aicore_profiling_flag(uint32_t flag) { s_aicore_profiling_flag = flag; }
 __attribute__((weak)) __aicore__ uint32_t get_aicore_profiling_flag() { return s_aicore_profiling_flag; }
-
-__attribute__((weak)) __aicore__ void set_aicore_report_epoch(uint64_t epoch) { s_aicore_report_epoch = epoch; }
-__attribute__((weak)) __aicore__ uint64_t get_aicore_report_epoch() { return s_aicore_report_epoch; }
 
 __attribute__((weak)) __aicore__ void set_chip_swimlane_aicore_head_slot(__gm__ uint64_t *slot_ptr) {
     s_chip_swimlane_aicore_head_slot = slot_ptr;
@@ -68,6 +65,34 @@ __attribute__((weak)) __aicore__ __gm__ ChipSwimlaneActiveHead *get_chip_swimlan
             reinterpret_cast<__gm__ ChipSwimlaneActiveHead *>(*s_chip_swimlane_aicore_head_slot);
     }
     return s_chip_swimlane_aicore_head;
+}
+
+__aicore__ static inline ExecutionGateOutcome
+enter_execution_gate(uint64_t address, uint64_t identity, uint64_t generation) {
+    if (address == 0) {
+        return identity == 0 && generation == 0 ? ExecutionGateOutcome::Go : ExecutionGateOutcome::Invalid;
+    }
+    if (address % alignof(ExecutionGateRecord) != 0) return ExecutionGateOutcome::Invalid;
+    auto *gate = reinterpret_cast<__gm__ ExecutionGateRecord *>(address);
+    dcci(&gate->header, SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+    const auto outcome = execution_gate_outcome(
+        gate->header.version, gate->header.decision, gate->header.identity, gate->header.generation, identity,
+        generation
+    );
+#ifdef __DAV_VEC__
+    const bool reporter = get_block_idx() == 0 && get_subblockid() == 0;
+    auto *status = &gate->aiv;
+#else
+    const bool reporter = get_block_idx() == 0;
+    auto *status = &gate->aic;
+#endif
+    if (reporter) {
+        status->outcome = static_cast<uint32_t>(outcome);
+        dcci(status, SINGLE_CACHE_LINE, CACHELINE_OUT);
+        dsb(DSB_DDR);
+    }
+    return outcome;
 }
 
 extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type);
@@ -85,24 +110,26 @@ extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, Co
  *
  * Each core (AIC or AIV) gets its own handshake buffer indexed by block_idx.
  * Every value this entry needs arrives in the launch parameter block, so the
- * per-core state below is published before the executor runs and without any
- * GM read. The host builds that block after collector arming, which is what
- * makes these addresses this run's final ones.
+ * per-core state below is published only when the gate permits execution. The host builds that block after collector
+ * arming, which is what makes these addresses this run's final ones.
  *
  * @param runtime_args Device Runtime address, or zero for the inline descriptor
  * @param enable_profiling_flag Profiling umbrella bitmask for this run
  * @param ffts_base_addr FFTS base for cross-core sync inside user kernels
  * @param chip_swimlane_aicore_rotation_table Device address of the
  *        uint64_t[num_aicore] table of per-core active-head slots, or 0
- * @param report_epoch This run's handshake report identity; 0 selects the
- *        pre-existing kernel/persistent report protocol
  */
-extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
+extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel_abi2)(
     uint64_t runtime_args, uint32_t enable_profiling_flag, uint64_t ffts_base_addr,
-    uint64_t chip_swimlane_aicore_rotation_table, uint64_t report_epoch
+    uint64_t chip_swimlane_aicore_rotation_table, uint64_t execution_gate_address, uint64_t execution_gate_identity,
+    uint64_t execution_gate_generation
 ) {
-    // Calculate block_idx for this core
+    if (enter_execution_gate(execution_gate_address, execution_gate_identity, execution_gate_generation) !=
+        ExecutionGateOutcome::Go)
+        return;
 #ifdef __DAV_VEC__
+    // The first vector payload expects normal mask mode even if the previous launch used count mode.
+    set_mask_norm();
     block_idx = get_block_idx() * get_subblockdim() + get_subblockid() + get_block_num();
     core_type = CoreType::AIV;
 #else
@@ -116,11 +143,6 @@ extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     // executor runs. AICore reads via get_aicore_profiling_flag() /
     // get_chip_swimlane_aicore_head() — never touches Handshake for profiling.
     set_aicore_profiling_flag(enable_profiling_flag);
-    // Published unconditionally for the same reason as the head slot below:
-    // [[block_local]] storage survives across launches on the same loaded
-    // binary, so a native run followed by a kernel-mode one must not inherit
-    // the native run's epoch.
-    set_aicore_report_epoch(report_epoch);
     // Always publish the head slot (nullptr when this launch is disabled or
     // has no rotation table). [[block_local]] storage persists across launches
     // on the same loaded kernel binary, so without an explicit nullptr

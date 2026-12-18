@@ -34,6 +34,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     auto *comm = reinterpret_cast<__gm__ CommContext *>(args[2]);
     auto *info =
         reinterpret_cast<__gm__ pto::comm::urma::UrmaInfo *>(comm_workspace<CommWorkspaceKind::URMA>(*comm).addr);
+    // The producer writes this record on another core, so the observer's cache may still hold an older copy.
+    pto2::detail::defer_flush_range(&record, sizeof(record));
+    dsb(DSB_DDR);
     observed.status = record.status == 1 && record.jetties > 0 && record.jetties <= urma_test::kMaxJetties ? 1 : -1;
     if (observed.status == 1) {
         for (uint32_t j = 0; j < record.jetties; ++j) {

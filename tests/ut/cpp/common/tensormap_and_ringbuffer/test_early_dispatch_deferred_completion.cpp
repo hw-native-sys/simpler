@@ -109,8 +109,6 @@ public:
         return testing::internal::GetCapturedStderr();
     }
 
-    static bool claim_shutdown(SchedulerContext &context) { return context.begin_emergency_shutdown(); }
-
     static void timeout(SchedulerContext &context, SharedMemoryHeader &header, int32_t thread_idx = 0) {
         testing::internal::CaptureStderr();
         EXPECT_EQ(context.handle_timeout_exit(thread_idx, &header, nullptr, 42, 0), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
@@ -472,10 +470,9 @@ TEST_F(EarlyDispatchDeferredCompletion, RunningAndAsyncWaitRemainSeparateAndTime
     EXPECT_EQ(slot(producer)->task_state.load(), CHIP_TASK_PENDING);
 }
 
-TEST_F(EarlyDispatchDeferredCompletion, TimeoutKeepsFirstSnapshotWhenShutdownAlreadyHasAnOwner) {
+TEST_F(EarlyDispatchDeferredCompletion, LateReportPreservesTheFirstTimeoutSnapshot) {
     const TaskId running = submit(KernelKind::Aic);
     dispatch();
-    ASSERT_TRUE(MixAdmissionTestPeer::claim_shutdown(*context));
     MixAdmissionTestPeer::timeout(*context, *shared.header);
     ASSERT_EQ(shared.header->sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     ASSERT_EQ(shared.header->sched_stall_detail.load(), SIMPLER_STALL_DETAIL_RUNNING_STALLED);
@@ -483,7 +480,7 @@ TEST_F(EarlyDispatchDeferredCompletion, TimeoutKeepsFirstSnapshotWhenShutdownAlr
 
     finish(running);
     ASSERT_NE(MixAdmissionTestPeer::classification(*context).detail, SIMPLER_STALL_DETAIL_RUNNING_STALLED);
-    MixAdmissionTestPeer::timeout(*context, *shared.header, 1);
+    report_scheduler_timeout(shared.header, 1, MixAdmissionTestPeer::classification(*context));
     EXPECT_EQ(shared.header->sched_error_thread.load(), 0);
     EXPECT_EQ(shared.header->sched_error_bitmap.load(), 3U);
     EXPECT_EQ(shared.header->sched_stall_detail.load(), SIMPLER_STALL_DETAIL_RUNNING_STALLED);
@@ -491,10 +488,9 @@ TEST_F(EarlyDispatchDeferredCompletion, TimeoutKeepsFirstSnapshotWhenShutdownAlr
     EXPECT_EQ(shared.header->sched_stall_task_id.load(), running);
 }
 
-TEST_F(EarlyDispatchDeferredCompletion, TimeoutStartsShutdownWhenAnotherSchedulerErrorWasLatched) {
+TEST_F(EarlyDispatchDeferredCompletion, LateTimeoutReportPreservesAnEarlierSchedulerFailure) {
     ASSERT_TRUE(latch_scheduler_error(shared.header, 2, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW));
-    MixAdmissionTestPeer::timeout(*context, *shared.header);
-    EXPECT_FALSE(MixAdmissionTestPeer::claim_shutdown(*context));
+    report_scheduler_timeout(shared.header, 0, MixAdmissionTestPeer::classification(*context));
     EXPECT_EQ(shared.header->sched_error_code.load(), SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
     EXPECT_EQ(shared.header->sched_error_thread.load(), 2);
     EXPECT_EQ(shared.header->sched_error_bitmap.load(), 5U);

@@ -71,7 +71,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle) { return nullptr; }
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }
@@ -106,6 +106,12 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) { return PT
 
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) { return PTO_RUNTIME_ERR_INTERNAL; }
 
+int simpler_progress_run_observation(DeviceContextHandle, RuntimeHandle, int *complete) {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
+    return PTO_RUNTIME_ERR_INTERNAL;
+}
+
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) { return PTO_RUNTIME_ERR_INTERNAL; }
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int) {
     return simpler_finalize_run(ctx, runtime);
@@ -116,6 +122,10 @@ int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx) { return PTO
 // Both capability answers are read as `> 0`, so a failing return is also the
 // safe "cannot" answer for a fixture that executes no run.
 int supports_joined_native_launch_ctx(DeviceContextHandle ctx) { return PTO_RUNTIME_ERR_INTERNAL; }
+
+int supports_execution_gate_ctx(DeviceContextHandle) { return 0; }
+int simpler_enqueue_run_held(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+int simpler_release_execution_gate(DeviceContextHandle, RuntimeHandle, uint32_t) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
 uint64_t get_arena_bank_gm_heap_base_ctx(DeviceContextHandle ctx, uint32_t bank_id) { return 0; }
 
@@ -186,6 +196,7 @@ int comm_global_domain_import(
 }
 
 int comm_global_domain_release(uint64_t domain_id) { return PTO_RUNTIME_ERR_INTERNAL; }
+int comm_global_domain_unmap(uint64_t domain_id) { return PTO_RUNTIME_ERR_INTERNAL; }
 
 int comm_barrier(CommHandle h) { return PTO_RUNTIME_ERR_INTERNAL; }
 
@@ -196,7 +207,7 @@ int simpler_kernel_mode_supported(DeviceContextHandle ctx) { return PTO_RUNTIME_
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *config, uint64_t context_generation
+    const RuntimeEnv *runtime_env, uint64_t context_generation
 ) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }

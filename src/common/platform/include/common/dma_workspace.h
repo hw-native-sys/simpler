@@ -11,14 +11,11 @@
 /**
  * Async-DMA engine workspace kinds.
  *
- * The runtime provisions a per-device scratch workspace and injects the device
- * addresses into every core's GlobalContext, so kernels obtain them via
- * get_dma_workspace(args, kind) without threading them as user args. Selecting
- * an engine is the kernel's decision, not the runtime's: every provisioned
- * address is injected, and a kind the runtime did not provision reads back 0.
- * One slot per engine, indexed by this enum; DMA_WORKSPACE_KIND_COUNT sizes the
- * injected array end to end (InitArgs, the resident AICPU config, and
- * GlobalContext).
+ * Kernels obtain Worker workspace addresses via get_dma_workspace(args, kind).
+ * DMA_WORKSPACE_KIND_COUNT sizes the slots in InitArgs, the resident AICPU
+ * configuration and the kernel-facing context. TMR and A2/A3 HBG use each
+ * core's GlobalContext. A5 HBG publishes the slots in PercounterControl before
+ * START. An unprovisioned engine reads back 0.
  *
  * simpler-owned and deliberately independent of pto-isa's comm::DmaEngine —
  * the kernel maps this kind to the pto-isa engine tag at the call boundary.
@@ -39,18 +36,15 @@
  * request — the gate is the platform, not the runtime. Both schedulers copy the
  * provisioned addresses into every core's GlobalContext for get_dma_workspace.
  * The URMA slot is not provisioned by this Worker-level interface.
- * A2/A3 simulation provisions inert scratch for the same address-injection contract;
- * it creates no SDMA streams and does not model prefetch performance. A5 onboard and
+ * The A2/A3 and A5 simulators supply inert scratch for address injection.
+ * They create no SDMA streams and do not model prefetch performance. A5 onboard and
  * builds without the a2a3 PTO-SDMA provider reject Worker-level SDMA requests.
  */
 
-#ifndef PLATFORM_COMMON_DMA_WORKSPACE_H_
-#define PLATFORM_COMMON_DMA_WORKSPACE_H_
+#pragma once
 
 enum DmaWorkspaceKind {
-    DMA_WORKSPACE_SDMA = 0,  // PTO-ISA async-SDMA (a2a3): TPREFETCH_ASYNC / TGET_ASYNC / TPUT_ASYNC
+    DMA_WORKSPACE_SDMA = 0,  // PTO-ISA async-SDMA: TPREFETCH_ASYNC / TGET_ASYNC / TPUT_ASYNC
     DMA_WORKSPACE_URMA = 1,  // Reserved; not provisioned by the Worker-level provider
     DMA_WORKSPACE_KIND_COUNT = 2,
 };
-
-#endif  // PLATFORM_COMMON_DMA_WORKSPACE_H_

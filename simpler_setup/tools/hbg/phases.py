@@ -22,7 +22,7 @@ The Python mirror of ``simpler::hbg::SchedPhaseKind``
 (src/common/host_build_graph/sched_phase_kind.h). Both of this runtime's producers
 are covered, because both are this runtime:
 
-  AICPU scheduler (a2a3/wse) -- ``graph_prepare`` (bounded Definition expansion) and
+  AICPU scheduler (a2a3/wse) -- ``graph_prepare`` (bounded Graph materialization) and
       ``resolve_standalone``, which canonicalizes to ``resolve``.
   AICore scheduler (a5) -- ``bootstrap``, ``state_probe`` and
       ``idle``, plus ``dispatch`` / ``complete`` and detailed Scalar phases. Written by
@@ -43,6 +43,8 @@ from __future__ import annotations
 #
 # The AICPU resolution thread writes ``resolve_standalone``, which PHASE_ALIASES
 # folds into ``resolve`` for a report.
+MARKER_PHASES = frozenset({"graph_localize", "graph_external_ready", "graph_publish", "graph_complete"})
+
 PHASES_BY_PRODUCER = {
     "aicpu": frozenset(
         {
@@ -56,8 +58,10 @@ PHASES_BY_PRODUCER = {
             "async_poll",
             "graph_prepare",
             "resolve_standalone",
+            "resolution_intake",
         }
-    ),
+    )
+    | MARKER_PHASES,
     "aicore": frozenset(
         {
             "complete",
@@ -195,8 +199,9 @@ PHASE_COLORS = {
     "drain": "cq_build_running",  # handle_drain_mode outer
     "drain_prepare": "cq_build_attempt_runnable",  # inner: cluster scan + build_payload
     "drain_publish": "cq_build_attempt_passed",  # inner: MMIO write_reg per subtask (the cohort launch)
-    "graph_prepare": "rail_animation",  # bounded Scheduler-side Definition expansion
+    "graph_prepare": "rail_animation",  # bounded Scheduler-side Graph materialization
     # Standalone on this runtime's dedicated P thread.
+    "resolution_intake": "cq_build_running",
     "resolve": "vsync_highlight_color",  # on_task_complete: walk consumer list
     # AICore scheduler's own loop.
     "bootstrap": "rail_animation",
@@ -208,11 +213,6 @@ PHASE_COLORS = {
 # use. ``resolve_standalone`` is this runtime's Resolve, recorded distinctly because
 # it stands alone on a dedicated thread rather than nesting inside a Complete bar.
 PHASE_ALIASES = {"resolve_standalone": "resolve"}
-
-# Every phase this runtime records is drawn on the scheduler track, so none is
-# held back from the bar set derived from PHASE_COLORS. tmr's marker phases are
-# the case this exists for.
-MARKER_PHASES = frozenset()
 
 # What a scheduler-overhead report calls each of this runtime's phases. Longer
 # than PHASE_DISPLAY_NAMES because a report row has to say what the phase did,
@@ -231,7 +231,9 @@ PHASE_REPORT_LABELS = {
     "early_dispatch": "EarlyDispatch (speculative staging)",
     "drain": "Drain (sync-start staging)",
     "state_probe": "StateProbe (Scheduler-local Dispatch Slot / Ready state)",
-    "graph_prepare": "GraphPrepare (Definition expansion)",
+    "graph_localize": "Graph Init",
+    "graph_prepare": "GraphPrepare (Graph materialization)",
+    "resolution_intake": "ResolutionIntake (outer task classification)",
     "resolve": "Resolve (completion/dependency resolution)",
 }
 
@@ -256,7 +258,9 @@ OUTER_PHASES = (
     "dummy",
     "early_dispatch",
     "drain",
+    "graph_localize",
     "graph_prepare",
+    "resolution_intake",
 )
 
 # Phases that make a thread a scheduler, and phases that make it a resolution
@@ -273,7 +277,7 @@ WORK_PHASES = frozenset(
         "graph_prepare",
     }
 )
-RESOLUTION_PHASES = frozenset({"resolve", "async_poll", "dummy"})
+RESOLUTION_PHASES = frozenset({"resolution_intake", "resolve", "async_poll", "dummy"})
 
 
 def canonical_sched_phase(phase: str) -> str:
@@ -331,6 +335,22 @@ def scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_r
     is_resolution_thread = (
         has_resolution_work
         and not has_scheduler_work
-        and (has_standalone_resolve(records, nested_resolve_ids) or is_unassigned_thread)
+        and (
+            phases & {"resolution_intake", "async_poll", "dummy"}
+            or has_standalone_resolve(records, nested_resolve_ids)
+            or is_unassigned_thread
+        )
     )
     return "resolution" if is_resolution_thread else "scheduler"
+
+
+def scheduler_role_label(records, assigned_thread_indices, thread_idx, nested_resolve_ids):
+    """Describe the AICPU role evidenced by the recorded phases and assignments."""
+    phases = {canonical_sched_phase(r.get("phase", "")) for r in records}
+    if phases & {"graph_localize", "graph_prepare", "graph_publish"}:
+        return "M: Graph preparation"
+    if scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_resolve_ids) == "resolution":
+        return "P: Dependency resolution"
+    if thread_idx in assigned_thread_indices or phases & {"dispatch", "complete", "early_dispatch", "drain"}:
+        return "S: Dispatch and completion"
+    return None

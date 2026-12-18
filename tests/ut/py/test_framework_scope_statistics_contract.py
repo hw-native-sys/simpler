@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CONSUMER = _ROOT / "examples/workers/l2/framework_eager/scope_statistics.py"
+_CONSUMER = _ROOT / "examples/workers/l2/framework_kernel/scope_statistics.py"
 
 
 def _load(path, name):
@@ -76,19 +76,20 @@ def _fixture_records():
                 dep_pool_start=0,
                 dep_pool_end=0,
                 tensormap=0,
-                run_epoch=1,
                 buf_seq=0,
             )
         )
     return records
 
 
-def _write(folder, runtime, epoch):
-    path = folder / "scope_stats/scope_stats.jsonl"
+def _write(folder, runtime, sequence):
+    path = folder / "recording_0" / f"execution_{sequence}" / "scope_stats/scope_stats.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     records = _fixture_records() if runtime == "tensormap_and_ringbuffer" else []
-    records = [{**r, "run_epoch": epoch} for r in records]
     meta = dict(
+        execution_sequence=sequence,
+        execution_status=0,
+        execution_dropped_records=0,
         fatal=False,
         dropped=0,
         total=len(records),
@@ -122,8 +123,8 @@ def test_checker_accepts_nested_scope_identity_and_cumulative_resources(consumer
 @pytest.mark.parametrize(
     "defect",
     [
-        "stale_epoch",
-        "mixed_epoch",
+        "stale_sequence",
+        "nonzero_row_epoch",
         "wrong_site",
         "missing_end",
         "wrong_ring",
@@ -133,12 +134,11 @@ def test_checker_accepts_nested_scope_identity_and_cumulative_resources(consumer
     ],
 )
 def test_real_checker_rejects_foreign_or_incomplete_scope_records(consumer, exports, defect):
-    path = exports / "2/scope_stats/scope_stats.jsonl"
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    if defect == "stale_epoch":
-        for record in rows[1:]:
-            record["run_epoch"] = 41
-    elif defect == "mixed_epoch":
+    if defect == "stale_sequence":
+        rows[0]["execution_sequence"] = 41
+    elif defect == "nonzero_row_epoch":
         rows[-1]["run_epoch"] = 41
     elif defect == "wrong_site":
         rows[2]["site"] = "foreign.cpp:1"
@@ -162,7 +162,7 @@ def test_real_checker_rejects_foreign_or_incomplete_scope_records(consumer, expo
     "defect", ["dropped", "fatal", "unknown", "partial", "missing", "off_record", "poison_record", "duplicate_path"]
 )
 def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, defect):
-    path = exports / "2/scope_stats/scope_stats.jsonl"
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if defect == "dropped":
         rows[0]["dropped"] = 1
@@ -179,7 +179,7 @@ def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, 
     elif defect == "poison_record":
         _write(exports / "poison", "tensormap_and_ringbuffer", 43)
     elif defect == "duplicate_path":
-        _write(exports / "2/retained-0", "tensormap_and_ringbuffer", 42)
+        _write(exports / "2/extra", "tensormap_and_ringbuffer", 42)
     if defect != "missing":
         path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     with pytest.raises(AssertionError):
@@ -188,8 +188,12 @@ def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, 
 
 def test_hbg_is_metadata_only_and_rejects_fabricated_samples(consumer, exports):
     for index in (1, 2):
-        _write(exports / str(index), "host_build_graph", index)
-    assert consumer._check_exports(exports, "host_build_graph") == []
+        _write(exports / str(index), "host_build_graph", index + 40)
+    assert consumer._check_exports(exports, "host_build_graph") == [41, 42]
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
+    path.write_text(path.read_text().replace('"execution_sequence": 42', '"execution_sequence": 41'))
+    with pytest.raises(AssertionError):
+        consumer._check_exports(exports, "host_build_graph")
     _write(exports / "2", "tensormap_and_ringbuffer", 42)
     with pytest.raises(AssertionError):
         consumer._check_exports(exports, "host_build_graph")
@@ -207,8 +211,8 @@ def transport(consumer, monkeypatch):
     state = SimpleNamespace(fail_boundary=False, fail_retire=False, fail_checker=False)
 
     class Run:
-        def __init__(self, selection, epoch):
-            self.selection, self.epoch = selection, epoch
+        def __init__(self, selection, sequence):
+            self.selection, self.sequence = selection, sequence
 
         def wait(self):
             assert events.count("submit") == 4 and "boundary" in events
@@ -217,7 +221,7 @@ def transport(consumer, monkeypatch):
             events.append("retire")
             folder, runtime, enabled = self.selection
             if enabled:
-                _write(folder, runtime, self.epoch)
+                _write(folder, runtime, self.sequence)
 
     class Worker:
         closed = False
@@ -317,7 +321,7 @@ def test_whole_consumer_freezes_each_config_and_exports_before_close(consumer, t
     result = consumer.run(runtime, 0, Path("recording.so"), tmp_path / "diagnostics", platform=platform)
     assert result["platform"] == platform
     assert result["observed"] == [10, 16, 22, 28] and result["caller_configs_mutated"]
-    assert result["run_epochs"] == ([2, 3] if runtime == "tensormap_and_ringbuffer" else [])
+    assert result["execution_sequences"] == [2, 3]
     assert [enabled for _, _, enabled in transport.snapshots] == [False, True, True, False]
     assert [path.name for path, _, _ in transport.snapshots] == ["0", "1", "2", "3"]
     assert (
@@ -342,10 +346,10 @@ def test_unknown_completion_or_export_failure_retains_all_owners(consumer, trans
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "wrong_value", "wrong_selection", "mixed_epoch", "missing_mutation", "wrong_thread"]
+    "defect", [None, "wrong_value", "wrong_selection", "mixed_sequence", "missing_mutation", "wrong_thread"]
 )
 def test_actual_st_rejects_invalid_summary(tmp_path, monkeypatch, defect):
-    st = _load(_ROOT / "tests/st/worker/framework_eager/test_scope_statistics.py", "scope_st")
+    st = _load(_ROOT / "tests/st/worker/framework_kernel/test_scope_statistics.py", "scope_st")
     summary = dict(
         platform="a2a3",
         runtime="tensormap_and_ringbuffer",
@@ -354,7 +358,7 @@ def test_actual_st_rejects_invalid_summary(tmp_path, monkeypatch, defect):
         calls=4,
         selections=[False, True, True, False],
         observed=[10, 16, 22, 28],
-        run_epochs=[41, 42],
+        execution_sequences=[41, 42],
         user_scope_sites=["first", "second"],
         metadata_only=False,
         caller_thread=1,
@@ -366,8 +370,8 @@ def test_actual_st_rejects_invalid_summary(tmp_path, monkeypatch, defect):
         summary["observed"] = [10, 16, 22, -999]
     elif defect == "wrong_selection":
         summary["selections"] = [True] * 4
-    elif defect == "mixed_epoch":
-        summary["run_epochs"] = [41, 41]
+    elif defect == "mixed_sequence":
+        summary["execution_sequences"] = [41, 41]
     elif defect == "missing_mutation":
         summary["caller_configs_mutated"] = False
     elif defect == "wrong_thread":

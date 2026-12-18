@@ -21,8 +21,8 @@ or low `cube_busy`) to a specific `func_id` instead of "the run".
 - **Selectable event group.** A single `--enable-pmu N` flag picks
   which counter group is active for the run (`PIPE_UTILIZATION`,
   `MEMORY`, `L2_CACHE`, …).
-- **CSV output, fixed schema.** A `pmu.csv` lands under the per-task
-  output prefix; the column order is the same on both architectures
+- **CSV output, fixed schema.** `pmu.csv` lands in the execution
+  directory. The column order is the same on both architectures
   for tooling parity.
 - **Cross-architecture.** Same Python entry point, same CSV format on
   `a2a3` and `a5`. Wired through both `host_build_graph` and
@@ -83,11 +83,11 @@ The PMU artifact is a CSV file under the per-task output prefix
 to `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/` for SceneTest runs):
 
 ```text
-<output_prefix>/pmu.csv
+<output_prefix>/recording_N/execution_M/pmu.csv
 ```
 
-The filename is fixed (no per-file timestamp) — the directory is the
-per-task uniqueness boundary.
+The [shared execution directory](README.md#ascend-output-layout) identifies
+one Device execution. The filename stays fixed across replays.
 
 Common columns (in order, identical across architectures):
 
@@ -101,7 +101,8 @@ Common columns (in order, identical across architectures):
 | `pmu_total_cycles` | 64-bit `PMU_CNT_TOTAL` snapshot |
 | event-specific counters | Counter columns selected by the event type |
 | `event_type` | Numeric event type used for the run |
-| `run_epoch` | Which run produced the row — the process-unique run identity |
+| `recording_key` | Recording ordinal local to the DFX service, shared by all replays of one recording |
+| `execution_sequence` | Device execution sequence assigned when the invocation starts |
 
 The number of counter columns varies by event type — each event group
 populates a different subset of the hardware counter slots, and the
@@ -180,7 +181,7 @@ What changes for you:
 | how to be sure it exists | nothing to do | call `Worker.flush_diagnostics()` |
 | runs awaiting publication | none | at most two; a third **fails before it is submitted** |
 | a run that produced no records | no file | no file, and that is a success only when the zero is proved |
-| a failed write | the partial file is removed | the temp files are kept as evidence, and the next run under that directory is refused until they are removed |
+| a failed write | the partial file is removed | the temp files are kept as evidence in that recording |
 
 `flush_diagnostics()` is the barrier, and its **return** is the success signal —
 not the presence of `pmu.csv`:
@@ -264,9 +265,8 @@ Three layers cooperate; the split is the same across architectures:
   `CTRL` SPR bit 0, with a `pipe_barrier(PIPE_ALL)` either side of each
   toggle. That shape is the toolchain's: `metrics_prof_start` /
   `metrics_prof_stop` in `__clang_cce_aicore_functions.h` (CANN 9.0.0
-  BiSheng) set and clear the same bit 0 fenced the same way, and its `#if`
-  covers `__DAV_C220_VEC__`, `__DAV_C220_CUBE__` and `__NPU_ARCH__ == 3510`
-  — both architectures here. `set_ctrl` is a scalar-pipe write while the
+  BiSheng) set and clear the same bit 0 on A2/A3 and A5, with the same
+  fences. `set_ctrl` is a scalar-pipe write while the
   measured work runs on the other pipes, so the fences are what order the
   enable against the kernel body. Conforming to that contract is not
   evidence about what the counters hold afterwards.
@@ -361,10 +361,10 @@ Three limits, all load-bearing:
   re-enable inside the run satisfies exactly the same pair, and nothing here
   distinguishes that from an uninterrupted window.
 - **An absent close note does not prove the close never ran.**
-  `note_run_close` writes only into an entry already carrying that run's epoch,
+  `note_run_close` writes only into an entry already carrying the matching recording key,
   so a close whose entry has been re-claimed by a successor writes nothing; a
   note can also be lost in publication. "No close code" therefore covers at
-  least a close that did not execute, a close whose epoch check refused, and a
+  least a close that did not execute, a close whose recording key check failed, and a
   close whose note did not survive — and the field alone cannot separate them.
 - **An `enabled` init read-back does not prove the write reached the intended
   register.** It proves the address the run programmed reads back the value it
@@ -514,8 +514,7 @@ shard-local temporary CSV, and `reconcile_counters()` / `finalize()` that
 merge those files into `pmu.csv`. A failed merge preserves the temporary
 files and does not count their rows as successfully exported. Successful
 reconciliation removes the temporary files. An abrupt process exit can leave
-them in the CSV directory; the next `start()` for the same output path removes
-those stale run-scoped files before collector threads launch. The
+them in the recording directory. Later submissions use a new recording. The
 mgmt/collector threading, buffer pooling, and `Module` trait pattern are shared
 with ArgsDump and ChipSwimlane — see
 [profiling-framework.md](profiling-framework.md) for the framework reference.
@@ -895,10 +894,9 @@ still unpublished".** Two unpublished runs is the capacity. Call
 `flush_diagnostics()` between runs, or accept that a slow disk bounds
 how fast runs may be submitted.
 
-**A run is refused with "still holds a failed run's temporary files".**
-A previous run's `pmu.csv.e<epoch>.*.tmp` files are its failure
-evidence and are never deleted for you. Read them, remove them, and the
-destination is usable again.
+**A failed merge left temporary files.** Look in the failed recording for
+the temporary shards. Later recordings under the same prefix leave this
+evidence intact.
 
 **All counter columns are zero.** Either the platform is `a2a3sim` /
 `a5sim` (counter registers are not modelled), or the active event
@@ -942,13 +940,12 @@ host drain/replenish path has more buffer headroom.
 - [task-flow.md](../task-flow.md) — where AICPU dispatch and completion
   sit in the per-task state machine.
 
-## Native A3 capture/replay
+## Native capture and replay
 
-PMU alone is supported by native Kernel cold capture on A3 TMR and HBG.
-Both use their AICPU task-completion PMU producer and the common native
-caller-owned run path. Program remains eager-only. A5,
-framework graph capture and combinations with other diagnostic families are
-not supported by this contract.
+Native Kernel eager calls and capture replays on supported A3 and A5 runtime
+paths collect PMU at Device task completion. PMU shares the execution end
+record with the other enabled Device diagnostics. Program execution keeps its
+existing CSV publication.
 
 Before RTS CaptureBegin, call `simpler_prepare_caller_run` with
 `CallConfig.enable_pmu > 0` and an `output_prefix`. Prepare snapshots the resolved event group, including a valid
@@ -956,7 +953,7 @@ Before RTS CaptureBegin, call `simpler_prepare_caller_run` with
 environment changes cannot alter the captured descriptor or its CSV columns.
 Capture records work without executing the computation; each replay performs
 the ordinary device PMU init, task collection and buffer flush. Replay requires
-no Host PMU callback, new epoch or diagnostic-success query.
+no Host PMU callback, new recording key or diagnostic-success query.
 
 The original run owns its collection window and PMU driver protection through
 its finalization after the last use. A held driver channel
@@ -968,57 +965,56 @@ All PMU-enabled models and eager producers sharing one context's pool must run
 in one caller-ordered domain. Multiple run windows may coexist. Before
 finalizing any run, stop **all** producers sharing that pool, including
 raw replays on other streams, and start none until finalization returns. Closing one
-window does not close another. The caller's promise plus the retained stream's
-synchronization establishes the device boundary; reader quiescence transfers its
-ready samples into Host shards. A failed stream proof keeps the same run,
-window and lease for cleanup retry. Successful resource release is independent
-of later CSV publication or diagnostic flush failure.
+window leaves the others active. Stream synchronization establishes the
+final Device boundary. The collector drains pending work and checks for
+unmatched buffers before releasing the window. A failed stream proof keeps
+the same run, window and lease for cleanup retry. Diagnostic errors still
+surface through flush after resource release.
 
-### Aggregate samples and quality
+### Per-execution samples and quality
 
-Replays reuse task IDs and one fixed diagnostic window identity. Every replay's
-device entry resets its counters, so the final replay's counters cannot certify
-cumulative device totals, device drops or fatal status. The output preserves all
-received rows, including repeated task IDs. Neither `run_epoch` nor a buffer's
-sequence identifies a replay. Do not deduplicate those rows or infer exact
-per-replay duration, grouping or completeness.
+Execution numbers can restart with a new runner. The DFX service reserves
+a distinct `recording_N` under the output prefix and shares each
+`execution_M` directory across enabled collectors. The first PMU reader
+opens the execution directory when a buffer arrives. For an execution
+without buffers the service opens it when processing the end record.
 
-A recorded output consists of `pmu.csv` with the existing columns and the mandatory
-`pmu.collection.json`. The latter records `recorded_window: true`, frozen event
-selection/columns, actual `written_records`, observed protection and
-`counts_unknown: true`. Cumulative `device_total_records`,
-`device_dropped_records` and `device_fatal` are null. Transport retirements that
-cannot be attributed to a window also remain null at window level; the descriptor
-exposes the known collector-wide retirement and unknown-epoch counts separately.
-A healthy recorded result has `collection_verdict: "aggregate_counts_unknown"`
-and can flush successfully. Real transport/Host loss, clamped buffers, failed
-ownership proofs and write failures still fail diagnostic flush. Retained eager
-results keep strict accounting and CSV-only output. Ordinary eager collection
-with retention disabled keeps its existing warning-only reconciliation for
-device drops and count mismatches.
+PMU readers stream rows into temporary files inside the claimed directory,
+one file per reader shard. The Host DFX service waits for all
+buffers counted in that execution's end record to arrive or be accounted for
+as transport losses. The end record may arrive first. Once all shard writes
+have finished, the service merges them into `execution_<sequence>/pmu.csv`
+and publishes `pmu.collection.json` in the same directory last. It releases
+the per-execution receipt and removes successful shard files while the model
+is still open. Readers can collect the next execution during the merge.
 
-End/cancel the model, finalize its original run, and successfully call the
-existing `simpler_flush_diagnostics_ctx` before consuming the recorded pair.
-Neither file's existence alone proves success. Metadata is invalidated before
-an accepted destination is reused, including ordinary CSV reuse, and published
-last; failed publication preserves temporary evidence and never preserves a stale
-recorded success descriptor. Zero-replay release publishes a fresh header-only
-CSV and zero `written_records`, rather than exposing older samples. Zero rows by
-themselves do not prove that no replay was attempted.
+The CSV and `pmu.collection.json` use the same `recording_key`, the
+service-local recording ordinal. It stays fixed for replays of the same node.
+The CSV's `execution_sequence` matches `execution_end.sequence` in the
+metadata. Task IDs can repeat across executions and are preserved in their
+respective files.
 
-Use the checked reader after successful flush:
+The collection metadata records the sequence, Device cycle interval, native and
+PMU status, and the number of ready buffers that Device committed. The collector
+checks those buffers against its settled receipts and records per-execution
+loss. A successful execution can produce zero rows. Zero replay produces no
+execution directory. Retired, clamped or missing payload and file write failures
+still fail diagnostic flush.
+
+The metadata file marks publication of that pair. A CSV alone can still be
+in the process of publication. Use the checked reader to inspect an individual
+execution while the model remains open. To verify the whole recording, end
+or cancel the model, finalize the original run, and check
+`simpler_flush_diagnostics_ctx`. Failed writes preserve temporary files for
+diagnosis.
 
 ```bash
-python -m simpler_setup.tools.pmu_samples path/to/pmu.csv --recorded
+python -m simpler_setup.tools.pmu_samples path/to/execution_4/pmu.csv --recorded
 ```
 
-Or call `read_pmu_samples(path, recorded=True)` from the same module. It validates
-the descriptor against the actual CSV columns, event/window identity and row
-count, rejects known loss and preserves repeated task samples. The CLI prints
-sample count and quality; it does not manufacture aggregate cycle totals.
-Existing `csv.DictReader` consumers may inspect raw rows but cannot assess
-recorded completeness. An ordinary eager result needs no sidecar and can be read
-without `--recorded`.
+`read_pmu_samples(path, recorded=True)` validates the metadata against the CSV
+identity, columns, row count and execution end. For Program runs, read
+`pmu.csv` in the execution directory without `--recorded`.
 
 Collection uses the existing bounded paired PMU pool and two finite export slots.
 The initial A3 buffer pool is two 32,832-byte buffers per core, plus header/core

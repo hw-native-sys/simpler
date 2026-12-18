@@ -44,6 +44,7 @@
 
 #include "utils/device_arena.h"
 #include "runtime_types.h"
+#include "kernel_error.h"
 
 // =============================================================================
 // Shared Memory Header
@@ -83,7 +84,7 @@ static_assert(sizeof(ChipRingFlowControl) == 128, "ChipRingFlowControl must be e
  * Per-ring shared memory header section.
  *
  * Groups flow-control, layout info, and per-ring data pointers for a single ring.
- * Pointers are host-side only (set by setup_pointers, invalid on device).
+ * Pointers are valid in the address space where the SM is initialized.
  */
 struct alignas(64) SharedMemoryRingHeader {
     ChipRingFlowControl fc;
@@ -94,7 +95,7 @@ struct alignas(64) SharedMemoryRingHeader {
     uint64_t heap_size;
     uint64_t task_descriptors_offset;  // Offset from SM base, in bytes
 
-    // Per-ring data pointers (host-side, set by setup_pointers)
+    // Ring storage at offsets from the current SM base.
     TaskDescriptor *task_descriptors;
     TaskPayload *task_payloads;
     ChipTaskSlotState *slot_states;
@@ -164,6 +165,7 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<TaskId> sched_stall_task_id;          // S1/S6: stuck task_id (invalid() if N/A)
     std::atomic<int32_t> sched_stall_core;            // S1: stuck core id (-1 if N/A)
     std::atomic<int32_t> sched_stall_cnt_async_wait;  // tasks whose FINs handed completion to the async consumer
+    kernel_validation::Failure kernel_failure;
 };
 
 static_assert(sizeof(SharedMemoryHeader) == 896, "SharedMemoryHeader layout drift");
@@ -195,7 +197,7 @@ static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES == 112, "SharedMemoryHeader error t
 // Shared Memory Handle
 // =============================================================================
 
-// Host-validated geometry for one immutable runtime image. Offsets are
+// Host-validated geometry for one runtime instance. Offsets are
 // relative to its SM base; backing addresses and sizing remain valid together.
 struct PreparedRingOffsets {
     uint64_t descriptors;
@@ -252,6 +254,16 @@ struct SharedMemoryHandle {
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
     );
 
+    __attribute__((noinline, visibility("hidden"))) bool reset_prepared_fast(
+        void *sm_base, uint64_t sm_size, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+    );
+
+    __attribute__((visibility("hidden"))) bool reset_or_init_prepared(
+        void *sm_base, uint64_t sm_size, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+    );
+
     void destroy();
     void print_layout();
     bool validate();
@@ -269,16 +281,8 @@ private:
 // SM Device Layout Helpers
 // =============================================================================
 //
-// When the host pre-builds a runtime-arena image, it needs the device-side
-// addresses of several SM sub-fields (ring flow-control counters,
-// task_descriptors arrays, orch_error_code) so it can wire them into the
-// orchestrator / scheduler init_data path without dereferencing the SM —
-// the SM lives in device memory and cannot be touched from host.
-//
-// These helpers compute those addresses by offset arithmetic on the SM
-// device base. Pure pointer math, no loads/stores; safe to call from host.
-// The same arithmetic happens on AICPU too (via SharedMemoryHandle's
-// own setup_pointers), so values are guaranteed consistent across sides.
+// Instance construction computes these addresses before the first SM reset.
+// Use offsets alone so no uninitialized state is read.
 namespace sm_layout {
 
 inline std::atomic<int32_t> *orch_error_code_addr(void *sm_dev_base) noexcept {
@@ -318,12 +322,7 @@ struct ChipRingSegmentOffsets {
     uint64_t end;  // offset just past this ring's slot_states (next ring's start; total SM size for the last ring)
 };
 
-// Single source of truth for the per-ring SM layout. Returns offsets (not
-// pointers), so it serves BOTH the host-side pointer setup
-// (`setup_pointers_per_ring`, which adds `sm_base`) and the device-address
-// helpers below (which add `sm_dev_base`). Adding or reordering a per-ring
-// segment is a one-line edit here; every consumer follows automatically, so the
-// layout walk can never silently disagree across call sites.
+// The SM header and all instance pointers use the same per-ring offsets.
 inline ChipRingSegmentOffsets
 ring_segment_offsets(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], int ring_id) noexcept {
     assert(ring_id >= 0 && ring_id < CHIP_MAX_RING_DEPTH && "sm_layout: ring_id out of range");

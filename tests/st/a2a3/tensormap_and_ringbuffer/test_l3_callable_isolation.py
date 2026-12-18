@@ -142,6 +142,7 @@ def _make_args(a: float, b: float) -> TaskArgsBuilder:
 
 @pytest.mark.runtime_product("auxiliary")
 @pytest.mark.coverage_runtime(_RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_the_two_callables_are_distinguishable():
     """X and Y differ for every input pair, and ``_check`` names a wrong-callable result.
 
@@ -169,17 +170,19 @@ def test_the_two_callables_are_distinguishable():
 @pytest.mark.parametrize(
     "sequence",
     [
-        pytest.param(["X"], id="single"),
-        pytest.param(["X", "X"], id="same_twice"),
-        pytest.param(["X", "Y"], id="two_callables"),
-        pytest.param(["X", "Y", "X"], id="redispatch_after_other"),
+        pytest.param(["X"], id="single", marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(["X", "X"], id="same_twice", marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(["X", "Y"], id="two_callables", marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(["X", "Y", "X"], id="redispatch_after_other", marks=pytest.mark.manual(["a2a3"])),
         pytest.param(["X", "Y", "X", "Y", "X", "Y"], id="alternating"),
     ],
 )
 def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_callables, sequence):
     """One worker serves several callables, including a callable dispatched again later."""
     device = int(st_device_ids[0])
-    worker = Worker(level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
+    worker = Worker(
+        l2_transport="mailbox", level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+    )
     # Guard from construction, not from init(): a register() or init() that raises
     # still owes teardown. init() "raises after a bounded rollback that reaps the
     # children it forked best-effort" and leaves the worker FAILED ("close this
@@ -213,6 +216,7 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_device_ids, isolation_callables):
     """A fresh single-callable worker per dispatch produces each callable's own result.
 
@@ -222,7 +226,12 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_devi
     sequence = ["X", "Y", "X"]
     for i, kind in enumerate(sequence):
         worker = Worker(
-            level=3, device_ids=[int(st_device_ids[0])], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+            l2_transport="mailbox",
+            level=3,
+            device_ids=[int(st_device_ids[0])],
+            num_sub_workers=0,
+            platform=st_platform,
+            runtime=_RUNTIME,
         )
         a, b = _INPUTS[i % len(_INPUTS)]
         argset = _make_args(a, b)

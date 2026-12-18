@@ -10,16 +10,7 @@
  */
 /**
  * @file collected_record.h
- * @brief A host-collected diagnostic record together with the run that produced it.
- *
- * Every collector's device producer stamps the run's epoch onto a buffer when
- * it acquires it, and the host copies that stamp out alongside the records.
- * Identity has to be *copied*, not referenced: a buffer returned to the pool is
- * re-stamped by whichever run acquires it next, so a record already collected
- * here can no longer recover its run from the buffer it came from.
- *
- * The wrapper is deliberately thin and shared, because attribution is the same
- * question for every collector — only the record payload differs.
+ * @brief A diagnostic record together with the owner and generation of its source buffer.
  */
 
 #pragma once
@@ -29,9 +20,6 @@
 template <typename Record>
 struct CollectedRecord {
     Record record;
-    uint64_t run_epoch;  // 0 when the producer had no run identity to stamp
-    // Buffer generation within that run. Restarts per run, so it identifies a
-    // buffer only together with `run_epoch` — never a cross-run ordering key.
-    uint32_t local_seq;
-    uint32_t reserved;
+    uint64_t recording_key;
+    uint32_t local_seq;  // Buffer generation within the producing run.
 };

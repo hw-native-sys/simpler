@@ -88,7 +88,7 @@ constexpr int PLATFORM_PROF_SCHED_BUFFERS_PER_THREAD = 6;
 constexpr int PLATFORM_PROF_ORCH_BUFFERS_PER_THREAD = 8;
 
 // Whole buffers belong to individual recording threads. The pool must exceed
-// the submitting thread plus GRAPH_MAX_DEFINITIONS (16) recorder producers.
+// the submitting thread plus MAX_RECORDED_GRAPHS_PER_RUN (16) recorder producers.
 constexpr int PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER = 512;
 constexpr int PLATFORM_HOST_PHASE_BUFFERS = 24;
 

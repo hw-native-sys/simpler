@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "common/l0_profiling.h"
 #include "runtime.h"
 #include "runtime_core.h"
 #include "scheduler/scheduler_context.h"
@@ -41,9 +42,38 @@ PausedDoorbell *paused_doorbell = nullptr;
 uint64_t data_main = 0;
 uint64_t diagnostic_dmb = 0;
 int diagnostic_reads = 0;
+bool l0_enabled = false;
+std::array<const Handshake *, kCores> reports_by_physical_id{};
+std::array<int, kCores> start_cursors{};
+int snapshots = 0;
+std::array<int, kCores> snapshot_types{};
 }  // namespace
 
 extern "C" uint64_t get_platform_phase_base() { return 0; }
+extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
+void l0_live_capture_task_start(uint32_t physical_id) {
+    ASSERT_LT(physical_id, reports_by_physical_id.size());
+    const auto *worker = reports_by_physical_id[physical_id];
+    ASSERT_NE(worker, nullptr);
+    EXPECT_EQ(worker->task, 0u);
+    ++start_cursors[physical_id];
+}
+
+uint32_t platform_get_physical_cores_count() { return kCores; }
+void platform_init_aicore_regs(uint64_t reg_addr) {
+    ASSERT_GE(reg_addr, 1u);
+    ASSERT_LE(reg_addr, kCores);
+    const auto physical_id = reg_addr - 1;
+    EXPECT_EQ(start_cursors[physical_id], l0_enabled ? 1 : 0);
+    EXPECT_NE(reports_by_physical_id[physical_id]->task, 0u);
+}
+
+extern "C" void simpler_aicpu_l0_snapshot() { ++snapshots; }
+void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
+    ASSERT_LT(physical_id, snapshot_types.size());
+    snapshot_types[physical_id] = is_aic;
+}
+
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t address, RegId reg) {
     if (!diagnostic_registers) return AICORE_EXITED_VALUE;
@@ -97,6 +127,9 @@ public:
         for (int i = 0; i < kCores; ++i)
             context.core_exec_states_[i].reg_addr = i + 1;
     }
+    static uint64_t reg_addr(const SchedulerContext &context, int worker) {
+        return context.core_exec_states_[worker].reg_addr;
+    }
     static void start_assignment(SchedulerContext &context, int owner) { context.core_trackers_[owner].init(1); }
     static bool fatal(const SchedulerContext &context) { return context.fatal_shutdown_started_.load(); }
     static void fail_handshake(SchedulerContext &context) { context.handshake_failed_.store(true); }
@@ -104,14 +137,6 @@ public:
         for (int i = 0; i < kCores; ++i) {
             context.core_type_compact_[i] = static_cast<uint8_t>(i < 2 ? CoreType::AIC : CoreType::AIV);
         }
-    }
-    static void set_interleaved_core_types(SchedulerContext &context) {
-        for (int i = 0; i < kCores; ++i) {
-            context.core_type_compact_[i] = static_cast<uint8_t>(i % 3 == 0 ? CoreType::AIC : CoreType::AIV);
-        }
-    }
-    static uint32_t urma_sender(const SchedulerContext &context, int core, int buffer) {
-        return context.payload_per_core_[core][buffer].local_context.async_ctx.urma_sender_id;
     }
     static void configure_diagnostic(
         SchedulerContext &context, ChipTaskSlotState *running, int32_t running_token, int32_t pending_token,
@@ -141,24 +166,114 @@ protected:
     std::unique_ptr<Runtime> runtime = std::make_unique<Runtime>();
 
     void SetUp() override {
-        set_platform_run_result(0, 0);
         nonce_batches = 0;
         retirement_batches = 0;
         deadlines = 0;
         silent_core = false;
         diagnostic_registers = false;
         diagnostic_reads = 0;
+        l0_enabled = false;
+        reports_by_physical_id.fill(nullptr);
+        start_cursors.fill(0);
+        snapshots = 0;
+        snapshot_types.fill(-1);
         for (auto &count : retirements)
             count.store(0);
         runtime->dev.worker_count = kCores;
         runtime->dev.serial_orch_sched = false;
         ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
     }
+    Handshake *open_assigned_cores() {
+        SchedulerRetirementTestPeer::open_cores(*context);
+        context->assign_own_clusters(0);
+        context->assign_own_clusters(1);
+        auto *workers = runtime->get_workers();
+        for (int i = 0; i < kCores; ++i)
+            workers[i].aicore_done = i + 1;
+        return workers;
+    }
     void expect_once() {
         for (int i = 0; i < kCores; ++i)
             EXPECT_EQ(retirements[i].load(), 1) << "core " << i;
     }
 };
+
+class SchedulerHandshakeCursors : public SchedulerRetirement,
+                                  public testing::WithParamInterface<bool> {};
+
+TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
+    std::array<uint64_t, kCores> regs{};
+    auto *workers = runtime->get_workers();
+    for (int i = 0; i < kCores; ++i) {
+        const auto physical_id = kCores - 1 - i;
+        regs[physical_id] = physical_id + 1;
+        workers[i].physical_core_id = physical_id;
+        workers[i].aicore_done = i + 1;
+        workers[i].task = 0;
+        reports_by_physical_id[physical_id] = &workers[i];
+    }
+    // An out-of-range report has no usable physical identity. Its window must remain closed.
+    workers[0].physical_core_id = kCores;
+    l0_enabled = true;
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int owner = 0; owner < 2; ++owner) {
+        if (GetParam()) {
+            context->handshake_owned_clusters(runtime.get(), owner, 2);
+        } else {
+            context->handshake_partition(runtime.get(), owner, 2);
+        }
+    }
+    EXPECT_TRUE(context->handshake_failed());
+    EXPECT_EQ(workers[0].task, 0u);
+    for (int physical_id = 0; physical_id < kCores; ++physical_id)
+        EXPECT_EQ(start_cursors[physical_id], physical_id == kCores - 1 ? 0 : 1);
+}
+
+TEST_P(SchedulerHandshakeCursors, ReplayWaitsForNewReportsAtTheSameAddress) {
+    const bool owned = GetParam();
+    runtime->dev.serial_orch_sched = !owned;
+    std::array<uint64_t, kCores> regs{};
+    auto *workers = runtime->get_workers();
+    for (int replay = 0; replay < 2; ++replay) {
+        SCOPED_TRACE(replay);
+        const auto physical_id = [replay](int i) {
+            return replay == 0 ? i : kCores - 1 - i;
+        };
+        ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+        for (int i = 0; i < kCores; ++i) {
+            // The next Core has not started yet. A captured launch reuses the previous report storage.
+            ASSERT_FALSE(aicore_report_accepted(&workers[i])) << "worker " << i;
+            const int id = physical_id(i);
+            regs[id] = id + 1;
+            reports_by_physical_id[id] = &workers[i];
+            workers[i].physical_core_id = id;
+            workers[i].core_type = i < 2 ? CoreType::AIC : CoreType::AIV;
+            workers[i].aicore_done = i + 1;
+        }
+        if (owned) {
+            for (int owner = 0; owner < 2; ++owner) {
+                context->handshake_owned_clusters(runtime.get(), owner, 2);
+                context->assign_own_clusters(owner);
+            }
+        } else {
+            for (int thread = 0; thread < 3; ++thread)
+                context->handshake_partition(runtime.get(), thread, 3);
+            ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
+        }
+        ASSERT_FALSE(context->handshake_failed());
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(SchedulerRetirementTestPeer::reg_addr(*context, i), regs[physical_id(i)]);
+        }
+        ASSERT_EQ(context->shutdown(0), 0);
+        ASSERT_EQ(context->shutdown(1), 0);
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(workers[i].aicore_done, 0u);
+        }
+        context->deinit();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ContiguousAndOwnedClusters, SchedulerHandshakeCursors, testing::Bool());
 
 TEST_F(SchedulerRetirement, StallSnapshotPreservesDualSlotRegisterIdentity) {
     struct Observation {
@@ -274,11 +389,11 @@ TEST_F(SchedulerRetirement, RetirementDrainsDoorbellAlreadyWritingTheRegister) {
 }
 
 TEST_F(SchedulerRetirement, EmergencyUsesOneBatchAndDeadlineAcrossOwners) {
-    SchedulerRetirementTestPeer::open_cores(*context);
-    context->assign_own_clusters(0);
-    context->assign_own_clusters(1);
+    auto *workers = open_assigned_cores();
     silent_core = true;
     EXPECT_EQ(context->retire_all_cores(), -1);
+    for (int i = 0; i < kCores; ++i)
+        EXPECT_EQ(workers[i].aicore_done, i == 0 ? 1u : 0u) << "worker " << i;
     expect_once();
     EXPECT_EQ(retirement_batches.load(), 1);
     EXPECT_EQ(deadlines.load(), 1);
@@ -297,11 +412,11 @@ TEST_F(SchedulerRetirement, EmergencyRetirementErrorSurvivesLaterEmptySweepUntil
 }
 
 TEST_F(SchedulerRetirement, OverlappingCoreSetsAreClaimedIndependently) {
-    SchedulerRetirementTestPeer::open_cores(*context);
-    context->assign_own_clusters(0);
-    context->assign_own_clusters(1);
+    auto *workers = open_assigned_cores();
     const int32_t subset[] = {0, 3, 0};
     EXPECT_EQ(context->retire_cores(subset, 3), 0);
+    for (int i = 0; i < kCores; ++i)
+        EXPECT_EQ(workers[i].aicore_done, (i == 0 || i == 3) ? 0u : i + 1u) << "worker " << i;
     EXPECT_EQ(context->retire_all_cores(), 0);
     expect_once();
     EXPECT_EQ(retirement_batches.load(), 2);
@@ -363,6 +478,57 @@ TEST_F(SchedulerRetirement, EmergencyBeforeInitializationRetiresLateCores) {
     expect_once();
     EXPECT_EQ(context->shutdown(0), 0);
     EXPECT_EQ(context->shutdown(1), 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, FailedEmergencyRetirementBlocksTerminalSnapshot) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    silent_core = true;
+
+    context->abort_and_shutdown(runtime.get());
+
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_EQ(snapshots, 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, RetirementProofRequiresEveryCoreAcknowledgement) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    for (int i = 0; i < kCores; ++i) {
+        runtime->get_workers()[i].physical_core_id = kCores - 1 - i;
+        runtime->get_workers()[i].core_type = i % 3 == 0 ? CoreType::AIC : CoreType::AIV;
+    }
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(1), 0);
+    EXPECT_EQ(snapshots, 0);
+    EXPECT_TRUE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_EQ(snapshots, 1);
+    EXPECT_EQ(snapshot_types, (std::array<int, kCores>{0, 0, 1, 0, 0, 1}));
+
+    context->deinit();
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+}
+
+TEST_F(SchedulerRetirement, OrdinaryShutdownDoesNotTouchSampler) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    EXPECT_EQ(snapshots, 0);
+    EXPECT_EQ(snapshot_types, (std::array<int, kCores>{-1, -1, -1, -1, -1, -1}));
     expect_once();
 }
 
@@ -428,50 +594,6 @@ TEST_F(SchedulerRetirement, SerialInitializationPublishesAssignedGroups) {
     context->shutdown(1);
     context->shutdown(2);
     expect_once();
-}
-
-TEST_F(SchedulerRetirement, ParallelInitializationAssignsDistinctResidentAivSenders) {
-    context->assign_own_clusters(0);
-    context->assign_own_clusters(1);
-    for (int core = 0; core < kCores; ++core) {
-        for (int buffer = 0; buffer < 2; ++buffer) {
-            EXPECT_EQ(
-                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
-                core < 2 ? UINT32_MAX : static_cast<uint32_t>(core - 2)
-            );
-        }
-    }
-}
-
-TEST_F(SchedulerRetirement, SerialInitializationAssignsDistinctResidentAivSenders) {
-    runtime->dev.serial_orch_sched = true;
-    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
-    SchedulerRetirementTestPeer::set_core_types(*context);
-    ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
-    for (int core = 0; core < kCores; ++core) {
-        for (int buffer = 0; buffer < 2; ++buffer) {
-            EXPECT_EQ(
-                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
-                core < 2 ? UINT32_MAX : static_cast<uint32_t>(core - 2)
-            );
-        }
-    }
-}
-
-TEST_F(SchedulerRetirement, SerialInitializationEnumeratesDiscoveredAivsAndRejectsUnboundCores) {
-    runtime->dev.serial_orch_sched = true;
-    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
-    SchedulerRetirementTestPeer::set_interleaved_core_types(*context);
-    ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
-    const uint32_t expected[kCores] = {UINT32_MAX, 0, 1, UINT32_MAX, 2, 3};
-    for (int core = 0; core < RUNTIME_MAX_WORKER; ++core) {
-        for (int buffer = 0; buffer < 2; ++buffer) {
-            EXPECT_EQ(
-                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
-                core < kCores ? expected[core] : UINT32_MAX
-            );
-        }
-    }
 }
 
 TEST_F(SchedulerRetirement, NewGenerationDoesNotInheritPendingRetirement) {
@@ -566,7 +688,6 @@ TEST_F(SchedulerRetirement, InitializationClearsRequestAndReleaseForEveryCore) {
 }
 
 TEST_F(SchedulerRetirement, NativeRetirementUsesNonceAfterAssignment) {
-    set_platform_run_result(0, 42);
     SchedulerRetirementTestPeer::open_cores(*context);
     context->assign_own_clusters(0);
     context->assign_own_clusters(1);

@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Validate manual mode
@@ -122,6 +122,7 @@ jobs:
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: ${{ runner.os == 'Linux' && 'true' || 'false' }}
           packages: "--no-build-isolation --config-settings=build.targets=build_package_a5sim .[test]"
           install-torch: ${{ inputs.setup_variant == 'github' && 'true' || 'false' }}
           system-site-packages: ${{ inputs.setup_variant == 'self-cpu' && 'true' || 'false' }}
@@ -130,7 +131,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest examples tests/st --platform a5sim --device 0-15 -v \
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
-            --manual "$MANUAL_MODE"
+            --manual "$MANUAL_MODE" ${{ runner.os == 'Linux' && '--require-direct-mpi' || '' }}
 
       - name: Run dep_gen smoke (a5sim)
         if: inputs.include_dfx_smokes
@@ -157,22 +158,18 @@ jobs:
       - name: Run chip_swimlane smoke (a5sim, host_build_graph)
         if: inputs.include_dfx_smokes
         run: |
-          for level in 1 2; do
+          .venv/bin/python -m pytest \
+            tests/st/a5/host_build_graph/dfx/chip_swimlane/test_chip_swimlane.py::test_profile_levels \
+            --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
+            --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}"
+          for level in 2 3; do
             .venv/bin/python -m pytest \
-              tests/st/a5/host_build_graph/dfx/chip_swimlane/test_scheduler_phases.py \
-              --case TestSchedulerPhases::resolve_dummy \
+              tests/st/a5/host_build_graph/single_core_dag/test_single_core_dag.py \
+              --case TestHbgSingleCoreDag::mixed_multi_root_64 \
               --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
               --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
               --enable-chip-swimlane "$level"
           done
-          .venv/bin/python -m pytest \
-            tests/st/a5/host_build_graph/dfx/chip_swimlane/test_scheduler_phases.py \
-            tests/st/a5/host_build_graph/single_core_dag/test_single_core_dag.py \
-            --case TestSchedulerPhases::resolve_dummy \
-            --case TestHbgSingleCoreDag::mixed_multi_root_64 \
-            --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
-            --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
-            --enable-chip-swimlane 3
 
       - name: Run PMU smoke (a5sim)
         if: inputs.include_dfx_smokes

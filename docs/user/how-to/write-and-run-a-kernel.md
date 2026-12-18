@@ -90,12 +90,12 @@ python examples/my_example/test_my_example.py -p a2a3sim
 ```
 
 `level` and `runtime` are decorator arguments; **platforms are declared per case
-in `CASES`**, not on the decorator. Ordinary cases should omit `"config"` and
-use the architecture's automatic AICPU thread count. Add `aicpu_thread_num`
-only when a test specifically depends on a thread-count or scheduler-topology
-behavior. `runtime_env` holds TRB ring-sizing overrides; HBG also reads
-`ring_task_window[0]` to size its graph task table. See the [Python API reference](../reference/python-api.md)
-for the full `CallConfig` field list.
+in `CASES`**, not on the decorator. Ordinary cases can omit `"config"`.
+The runtime selects the AICPU thread count.
+The harness passes `runtime_env` to the worker at initialization. TRB reads
+all four rings. HBG uses `ring_task_window[0]` for its graph task table and,
+on A2/A3 and A5, `ring_heap[0]` for its graph heap. See the
+[Python API reference](../reference/python-api.md#runtimeenv) for details.
 
 ## Option B — the `Worker` API directly
 

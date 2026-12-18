@@ -95,7 +95,7 @@ thread_local size_t copyback_calls{0};
 }  // namespace finalize_prefix_test
 
 namespace {
-thread_local bool refuse_result_retention_allocation = false;
+thread_local bool fail_binding_release = false;
 thread_local bool sample_trace_allocation = false;
 thread_local size_t trace_allocation_bytes = 0;
 thread_local size_t trace_allocation_failures = 0;
@@ -110,7 +110,6 @@ void *operator new(std::size_t bytes) {
         ++trace_allocation_failures;
         throw std::bad_alloc();
     }
-    if (std::exchange(refuse_result_retention_allocation, false)) throw std::bad_alloc();
     auto &fault = finalize_prefix_test::prefix_allocation_fault;
     if (std::exchange(fault.armed, false)) {
         ++fault.consumed;
@@ -143,6 +142,8 @@ void *operator new(std::size_t bytes) {
  * =========================================================================== */
 extern "C" {
 
+int peer_cancel_supported_impl(void) { return 1; }
+
 int bind_callable_to_runtime_impl(
     Runtime * /*runtime*/, const HostApi * /*api*/, const ChipStorageTaskArgs * /*orch_args*/,
     void * /*host_orch_func_ptr*/, const ArgDirection * /*signature*/, int /*sig_count*/,
@@ -169,6 +170,7 @@ int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int e
 }
 
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
+    if (std::exchange(fail_binding_release, false)) return PTO_RUNTIME_ERR_INTERNAL;
     if (runtime != nullptr) release_tensor_leases(runtime->tensor_leases(), api);
     return 0;
 }
@@ -287,20 +289,16 @@ public:
                 ++empty_drain_calls;
                 return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
             }
-            auto *region =
-                reinterpret_cast<DeviceRunResultRegion *>(run_result_region_base(active.prepared->pipeline_slot));
-            *region = {};
-            region->published = active.prepared->identity.run_epoch;
-            region->verdict = static_cast<uint32_t>(drain_rc == 0 ? DeviceRunVerdict::Ok : DeviceRunVerdict::Error);
-            region->completion_code = drain_rc;
+            auto &region = active.prepared->result_storage.result;
+            const uint64_t dispatch = active.prepared->identity.dispatch_id;
+            region.verdict = static_cast<uint32_t>(drain_rc == 0 ? DeviceRunVerdict::Ok : DeviceRunVerdict::Error);
+            region.completion_code = drain_rc;
             if (drain_rc != 0) {
-                region->code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
-                region->payload_bytes = sizeof(uint64_t);
-                std::memcpy(region->payload, &region->published, sizeof(uint64_t));
+                region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
+                region.payload_bytes = sizeof(dispatch);
+                std::memcpy(region.payload, &dispatch, sizeof(dispatch));
             }
             if (clock_timing) device_phase_ns_[static_cast<int>(AicpuPhase::RunWall)] = 1000;
-            // Both production sim backends consume active_run_ before returning.
-            if (std::exchange(fail_result_retention, false)) refuse_result_retention_allocation = true;
         }
         return drain_rc == 0 ? DrainOutcome::device_complete(0) : DrainOutcome::device_error(drain_rc, true);
     }
@@ -314,7 +312,6 @@ public:
     int launch_calls{0};
     bool consume_drain_once{false};
     bool active_for_drain{false};
-    bool fail_result_retention{false};
     int drain_calls{0};
     ProgressException progress_exception{ProgressException::None};
     bool exception_from_poll{false};
@@ -325,10 +322,6 @@ public:
 
     /** Whether this owner still holds the execution claim. */
     bool claim_held_by(const void *owner) const { return native_run_owned_by(owner); }
-    bool result_retained(uint64_t run_epoch) const {
-        std::lock_guard<std::mutex> lock(retained_result_mu_);
-        return retained_run_results_.find(run_epoch) != retained_run_results_.end();
-    }
 
 private:
     void throw_progress_exception() {
@@ -371,19 +364,39 @@ struct PreparedRunWith {
     volatile int32_t accepted{kUnaccepted};
 
     /** Drive the real `simpler_prepare_run` to a real PREPARED carrier. */
-    int prepare(const CallConfig &config = diagnostic_config(), uint64_t epoch = 9100) {
+    int prepare(const CallConfig &config = diagnostic_config()) {
         NativeRunDescriptor descriptor{};
         descriptor.pipeline_slot = 0;
         descriptor.arena_bank = 0;
         descriptor.run_id = 4100;
         descriptor.generation = 1;
         descriptor.dispatch_id = 2;
-        descriptor.run_epoch = epoch;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = kAccepted;
         return simpler_prepare_run(
             static_cast<DeviceContextHandle>(&runner), storage.handle(), kCallableId, nullptr, &config, &descriptor
         );
+    }
+
+    int prepare_successor(RuntimeStorage &successor) {
+        auto descriptor = state()->descriptor;
+        ++descriptor.generation;
+        ++descriptor.dispatch_id;
+        CallConfig config{};
+        return simpler_prepare_run(&runner, successor.handle(), kCallableId, nullptr, &config, &descriptor);
+    }
+
+    template <size_t N>
+    void *stage_output(std::array<unsigned char, N> &output) {
+        output.fill(0x71);
+        void *const backing = runner.allocate_tensor(N);
+        if (!backing) return nullptr;
+        std::memset(backing, 0x42, N);
+        runner.set_retained_temp_buffer(0, backing, N);
+        state()->runtime->tensor_leases().push_back(
+            TensorLease{output.data(), backing, N, false, true, TensorReleaseKind::BufferNoop}
+        );
+        return backing;
     }
 
     int launch() { return simpler_launch_run(static_cast<DeviceContextHandle>(&runner), storage.handle()); }
@@ -424,7 +437,7 @@ public:
 
     DrainOutcome drain_execution(ActiveExecution &active) override {
         last_drain = drain_simulated_run(
-            active.prepared->identity.run_epoch, completion,
+            *active.prepared, completion,
             [&] {
                 if (refuse_join) throw std::runtime_error("join refused");
                 producer.join();
@@ -460,7 +473,7 @@ TEST(SimDrainDiagnostics, PostJoinExceptionKeepsDeviceErrorAndReleasesSlot) {
         EXPECT_EQ(run.runner.diagnostics_calls, 1);
         EXPECT_FALSE(run.runner.native_run_active());
 
-        ASSERT_EQ(run.prepare(diagnostic_config(), 9101), 0);
+        ASSERT_EQ(run.prepare(), 0);
         ASSERT_EQ(run.launch(), 0);
         run.runner.fail_diagnostics = false;
         run.runner.start_producer(0);
@@ -481,10 +494,7 @@ TEST(SimDrainDiagnostics, UnprovedJoinKeepsSlotUntilSameRunIsStopped) {
     EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
     EXPECT_EQ(run.runner.diagnostics_calls, 0);
     RuntimeStorage next;
-    auto descriptor = run.state()->descriptor;
-    ++descriptor.run_epoch;
-    CallConfig config = diagnostic_config();
-    EXPECT_NE(simpler_prepare_run(&run.runner, next.handle(), kCallableId, nullptr, &config, &descriptor), 0);
+    EXPECT_NE(run.prepare_successor(next), 0);
 
     run.runner.refuse_join = false;
     run.runner.fail_diagnostics = false;
@@ -515,6 +525,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ARefusedRunLaunchesOnceCapacityReturns)
 
     // First launch: every owner's capacity is held by a run ahead.
     EXPECT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
+    EXPECT_EQ(simpler_query_run_completion(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared)
         << "a refusal that submitted nothing latched a phase the next launch refuses";
     EXPECT_EQ(run.completion_rc(), kNoCompletionYet) << "a run that never started carries a completion code";
@@ -705,8 +716,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
                 sample_trace_allocation = true;
                 unified_log_host_span(&span);
                 sample_trace_allocation = false;
-                if (trace_allocation_bytes == 0 || trace_allocation_bytes >= sizeof(DeviceRunResultRegion))
-                    std::_Exit(92);
+                if (trace_allocation_bytes == 0) std::_Exit(92);
 
                 PreparedRun run;
                 run.runner.refuse_for_capacity = false;
@@ -714,14 +724,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
                 if (!run.runner.stand_up() || run.prepare(CallConfig{}) != 0) std::_Exit(93);
                 auto *const runtime_owner = run.state()->runtime.get();
                 std::array<unsigned char, 16> output;
-                output.fill(0x71);
-                void *const backing = run.runner.allocate_tensor(output.size());
+                void *const backing = run.stage_output(output);
                 if (backing == nullptr) std::_Exit(94);
-                std::memset(backing, 0x42, output.size());
-                run.runner.set_retained_temp_buffer(0, backing, output.size());
-                run.state()->runtime->tensor_leases().push_back(
-                    TensorLease{output.data(), backing, output.size(), false, true, TensorReleaseKind::BufferNoop}
-                );
                 if (run.launch() != 0) std::_Exit(95);
                 auto *const execution_owner = run.state()->active_execution.get();
                 trace_retirement_fault_owner = run.state();
@@ -738,7 +742,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
                 void *slot_staging = nullptr;
                 size_t slot_bytes = 0;
                 run.runner.get_retained_temp_buffer(0, &slot_staging, &slot_bytes);
-                const bool retained_result = run.runner.result_retained(run.state()->descriptor.run_epoch);
+                const bool retained_result =
+                    execution_owner->prepared->terminal_result().state == DeviceRunTerminalState::Succeeded;
                 const bool staging_owned = (slot_staging == backing && run.state()->retired_host_staging == nullptr) ||
                                            (slot_staging == nullptr && run.state()->retired_host_staging == backing);
                 const int expected_rc = blocking ? static_cast<int>(PTO_RUNTIME_ERR_INTERNAL) :
@@ -782,7 +787,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
     }
 }
 
-TEST(DiagnosticCapacityRefusalPhaseTest, ResultRetentionAllocationFailureRetriesAfterConsumedDrain) {
+TEST(DiagnosticCapacityRefusalPhaseTest, BindingReleaseFailureRetriesAfterConsumedDrain) {
     for (bool blocking : {false, true}) {
         SCOPED_TRACE(blocking ? "wait_completion" : "poll");
         PreparedRun run;
@@ -793,19 +798,13 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ResultRetentionAllocationFailureRetries
         ASSERT_EQ(run.launch(), 0);
         auto *const runtime_owner = run.state()->runtime.get();
         auto *const active_owner = run.state()->active_execution.get();
-        run.runner.fail_result_retention = true;
-        bool escaped = false;
-        int rc = 12345;
-        try {
-            rc = blocking ? simpler_wait_run_completion(&run.runner, run.storage.handle()) :
-                            simpler_poll_run(&run.runner, run.storage.handle());
-        } catch (const std::bad_alloc &) {
-            escaped = true;
-        }
-        const bool consumed = !std::exchange(refuse_result_retention_allocation, false);
-        EXPECT_TRUE(consumed);
-        EXPECT_FALSE(escaped);
-        EXPECT_EQ(rc, PTO_RUNTIME_ERR_INTERNAL);
+        fail_binding_release = true;
+        const int rc = blocking ? simpler_wait_run_completion(&run.runner, run.storage.handle()) :
+                                  simpler_poll_run(&run.runner, run.storage.handle());
+        ASSERT_FALSE(std::exchange(fail_binding_release, false));
+        EXPECT_EQ(
+            rc, blocking ? static_cast<int>(PTO_RUNTIME_ERR_INTERNAL) : static_cast<int>(SIMPLER_NATIVE_RUN_POLL_ERROR)
+        );
         EXPECT_EQ(run.runner.drain_calls, 1);
         EXPECT_EQ(run.runner.empty_drain_calls, 0);
         EXPECT_TRUE(run.state()->physical_complete);
@@ -815,11 +814,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ResultRetentionAllocationFailureRetries
         EXPECT_EQ(run.state()->active_execution.get(), active_owner);
         EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
         EXPECT_EQ(run.completion_rc(), 0);
-        std::fprintf(
-            stderr, "SIM_RETENTION entry=%s consumed=%d escaped=%d rc=%d drains=%d physical=%d retired=%d\n",
-            blocking ? "wait_completion" : "poll", consumed, escaped, rc, run.runner.drain_calls,
-            run.state()->physical_complete, run.state()->execution_retired
-        );
+        EXPECT_EQ(active_owner->prepared->terminal_result().state, DeviceRunTerminalState::Succeeded);
         if (blocking) EXPECT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
         else EXPECT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         EXPECT_TRUE(run.state()->execution_retired);
@@ -845,17 +840,10 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ObserversReuseConsumedDrainAndKeepItsBu
             ASSERT_TRUE(run.runner.stand_up());
             ASSERT_EQ(run.prepare(), 0);
             std::array<unsigned char, 16> output;
-            output.fill(0x71);
-            void *const backing = run.runner.allocate_tensor(output.size());
+            void *const backing = run.stage_output(output);
             ASSERT_NE(backing, nullptr);
-            std::memset(backing, 0x42, output.size());
-            run.runner.set_retained_temp_buffer(0, backing, output.size());
-            run.state()->runtime->tensor_leases().push_back(
-                TensorLease{output.data(), backing, output.size(), false, true, TensorReleaseKind::BufferNoop}
-            );
             ASSERT_EQ(run.launch(), 0);
-            run.runner.fail_result_retention = true;
-            ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_ERROR);
+            ASSERT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), business_rc);
             ASSERT_TRUE(run.state()->physical_complete);
             EXPECT_FALSE(run.state()->execution_retired);
             EXPECT_EQ(run.completion_rc(), business_rc);
@@ -896,6 +884,62 @@ TEST(DiagnosticCapacityRefusalPhaseTest, StrongWaitThenPollStillFinishesExecutio
     EXPECT_FALSE(run.runner.native_runs_outstanding());
 }
 
+TEST(DiagnosticCapacityRefusalPhaseTest, PhysicalRetirementPreservesThePublishedPayloadAddressUntilFinalize) {
+    PreparedRun run;
+    run.runner.refuse_for_capacity = false;
+    run.runner.consume_drain_once = true;
+    run.runner.drain_rc = -4321;
+    ASSERT_TRUE(run.runner.stand_up());
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(run.launch(), 0);
+    ASSERT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), -4321);
+    const auto &api = run.state()->host_api;
+    const void *payload = api.run_result(nullptr);
+    ASSERT_NE(payload, nullptr);
+    ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
+    EXPECT_EQ(api.run_result(nullptr), payload);
+    EXPECT_FALSE(run.runner.native_run_active());
+    EXPECT_TRUE(run.runner.native_runs_outstanding());
+    EXPECT_EQ(finalize_device(&run.runner), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(run.finalize(), -4321);
+    EXPECT_FALSE(run.runner.native_runs_outstanding());
+}
+
+TEST(DiagnosticCapacityRefusalPhaseTest, PeerCancellationFollowsThePreparedOwnerAcrossRetryAndSlotReuse) {
+    PreparedRun run;
+    run.runner.consume_drain_once = true;
+    ASSERT_TRUE(run.runner.stand_up());
+    ASSERT_EQ(run.prepare(), 0);
+    int32_t cancel = 1;
+    ASSERT_EQ(simpler_bind_peer_cancel(&run.runner, run.storage.handle(), &cancel), 0);
+    const auto &first = run.state()->prepared_execution->result_storage;
+    ASSERT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
+    EXPECT_EQ(first.peer_cancel_requested, 0u);
+    run.runner.refuse_for_capacity = false;
+    ASSERT_EQ(run.launch(), 0);
+    ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_TRUE(run.state()->peer_cancel_sent);
+    EXPECT_EQ(first.peer_cancel_requested, 1u);
+    EXPECT_EQ(device_run_result_terminal(first.result).state, DeviceRunTerminalState::Succeeded);
+
+    RuntimeStorage successor;
+    ASSERT_EQ(run.prepare_successor(successor), 0);
+    const auto *next = static_cast<NativeRunContext<SimDeviceRunnerBase> *>(successor.handle());
+    const auto &second = next->prepared_execution->result_storage;
+    EXPECT_NE(&first, &second);
+    EXPECT_EQ(device_run_result_terminal(second.result).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(second.peer_cancel_requested, 0u);
+    ASSERT_EQ(simpler_launch_run(&run.runner, successor.handle()), 0);
+    EXPECT_EQ(first.peer_cancel_requested, 1u);
+    EXPECT_EQ(second.peer_cancel_requested, 0u);
+    ASSERT_EQ(simpler_wait_run_completion(&run.runner, successor.handle()), 0);
+    EXPECT_EQ(run.finalize(), 0);
+    EXPECT_TRUE(run.runner.native_runs_outstanding());
+    EXPECT_EQ(device_run_result_terminal(second.result).state, DeviceRunTerminalState::Succeeded);
+    EXPECT_EQ(simpler_finalize_run(&run.runner, successor.handle()), 0);
+    EXPECT_FALSE(run.runner.native_runs_outstanding());
+}
+
 TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSuccessorUsingTheirSlot) {
     for (int business_rc : {0, -4321}) {
         SCOPED_TRACE(business_rc);
@@ -906,33 +950,19 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSucces
         ASSERT_TRUE(run.runner.stand_up());
         ASSERT_EQ(run.prepare(), 0);
         std::array<unsigned char, 16> output;
-        output.fill(0x71);
-        void *const backing = run.runner.allocate_tensor(output.size());
+        void *const backing = run.stage_output(output);
         ASSERT_NE(backing, nullptr);
-        std::memset(backing, 0x42, output.size());
-        run.runner.set_retained_temp_buffer(0, backing, output.size());
-        run.state()->runtime->tensor_leases().push_back(
-            TensorLease{output.data(), backing, output.size(), false, true, TensorReleaseKind::BufferNoop}
-        );
         ASSERT_EQ(run.launch(), 0);
-        run.runner.fail_result_retention = true;
-        ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), PTO_RUNTIME_ERR_INTERNAL);
-        EXPECT_EQ(run.state()->runtime->tensor_leases().front().dev_ptr, backing);
-        EXPECT_EQ(output.front(), 0x71);
         ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
+        EXPECT_FALSE(run.state()->result_observed);
         EXPECT_EQ(run.state()->retired_host_staging, backing);
 
         RuntimeStorage successor;
-        NativeRunDescriptor descriptor = run.state()->descriptor;
-        descriptor.run_epoch = 9200;
-        descriptor.generation++;
-        descriptor.dispatch_id++;
-        CallConfig config{};
-        ASSERT_EQ(simpler_prepare_run(&run.runner, successor.handle(), kCallableId, nullptr, &config, &descriptor), 0);
+        ASSERT_EQ(run.prepare_successor(successor), 0);
         run.runner.drain_rc = -6543;
         ASSERT_EQ(simpler_launch_run(&run.runner, successor.handle()), 0);
         ASSERT_EQ(simpler_wait_run_completion(&run.runner, successor.handle()), 0);
-        const auto terminal = run.runner.device_run_terminal(0, 9100);
+        const auto terminal = run.state()->active_execution->prepared->terminal_result();
         EXPECT_EQ(
             terminal.state, business_rc == 0 ? DeviceRunTerminalState::Succeeded : DeviceRunTerminalState::Failed
         );
@@ -942,13 +972,15 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSucces
             const void *payload = run.state()->host_api.run_result(&bytes);
             ASSERT_NE(payload, nullptr);
             ASSERT_EQ(bytes, sizeof(uint64_t));
-            uint64_t epoch = 0;
-            std::memcpy(&epoch, payload, sizeof(epoch));
-            EXPECT_EQ(epoch, 9100u);
+            uint64_t dispatch = 0;
+            std::memcpy(&dispatch, payload, sizeof(dispatch));
+            EXPECT_EQ(dispatch, 2u);
         }
         EXPECT_EQ(run.state()->runtime->tensor_leases().front().dev_ptr, backing);
         EXPECT_EQ(output.front(), 0x71);
         EXPECT_EQ(simpler_finalize_run(&run.runner, successor.handle()), -6543);
+        EXPECT_TRUE(run.runner.native_runs_outstanding());
+        EXPECT_FALSE(run.state()->result_observed);
         EXPECT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), business_rc);
         EXPECT_EQ(run.finalize(), business_rc);
         EXPECT_TRUE(std::all_of(output.begin(), output.end(), [&](unsigned char value) {
@@ -972,14 +1004,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, OutputDeliveryDoesNotChangeObservationO
             ASSERT_TRUE(run.runner.stand_up());
             ASSERT_EQ(run.prepare(CallConfig{}), 0);
             std::array<unsigned char, 64> output;
-            output.fill(0x71);
-            void *const backing = run.runner.allocate_tensor(output.size());
+            void *const backing = run.stage_output(output);
             ASSERT_NE(backing, nullptr);
-            std::memset(backing, 0x42, output.size());
-            run.runner.set_retained_temp_buffer(0, backing, output.size());
-            run.state()->runtime->tensor_leases().push_back(
-                TensorLease{output.data(), backing, output.size(), false, true, TensorReleaseKind::BufferNoop}
-            );
             ASSERT_EQ(run.launch(), 0);
             ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
             EXPECT_EQ(output.front(), 0x71);
@@ -1014,7 +1040,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, WithheldUnsubmittedDeliveryKeepsTheClea
     ASSERT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared);
     EXPECT_EQ(simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), 0), 0);
-    EXPECT_TRUE(consume_released_preparation(run.storage.handle(), get_runtime_size(), 9100));
+    EXPECT_TRUE(consume_released_preparation(run.storage.handle(), get_runtime_size(), &run.runner));
     EXPECT_EQ(run.runner.drain_calls, 0);
     EXPECT_FALSE(run.runner.native_runs_outstanding());
 }
@@ -1080,12 +1106,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse
     EXPECT_FALSE(std::filesystem::exists(target));
 
     RuntimeStorage successor;
-    NativeRunDescriptor descriptor = run.state()->descriptor;
-    descriptor.run_epoch = 9200;
-    descriptor.generation++;
-    descriptor.dispatch_id++;
-    CallConfig ordinary{};
-    ASSERT_EQ(simpler_prepare_run(&run.runner, successor.handle(), kCallableId, nullptr, &ordinary, &descriptor), 0);
+    ASSERT_EQ(run.prepare_successor(successor), 0);
     ASSERT_FALSE(run.runner.host_clock_alignment_log_required(0));
     const uint64_t successor_invocation =
         static_cast<NativeRunContext<SimDeviceRunnerBase> *>(successor.handle())->trace_inv;
@@ -1187,7 +1208,6 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
     ++next.run_id;
     ++next.generation;
     ++next.dispatch_id;
-    ++next.run_epoch;
     ASSERT_EQ(simpler_prepare_run(&run.runner, successor.handle(), kCallableId, nullptr, &config, &next), 0);
     run.runner.refuse_for_capacity = false;
     ASSERT_EQ(simpler_launch_run(&run.runner, successor.handle()), 0);

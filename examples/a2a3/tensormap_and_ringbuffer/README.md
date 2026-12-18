@@ -28,16 +28,17 @@ For the `Worker` API underneath the framework, see
 | [`paged_attention/`](paged_attention/) | Online softmax with AIC/AIV subgraph splitting, bfloat16. The baseline the three variants below are compared against. |
 | [`paged_attention_manual_scope/`](paged_attention_manual_scope/) | The same computation with explicit scope control — kernels byte-identical to the baseline's, only the orchestration differs. See [`docs/manual-scope.md`](../../../docs/manual-scope.md). |
 | [`paged_attention_unroll_manual_scope/`](paged_attention_unroll_manual_scope/) | A second implementation, not a patch on the baseline: KV blocks batched into groups of `N_UNROLL`, four tasks per group instead of per block, with the kernels rewritten to match. |
-| [`paged_attention_ringbuffer/`](paged_attention_ringbuffer/) | Deliberately undersized rings, driven per case through `config.runtime_env` (`ring_task_window` / `ring_heap` / `ring_dep_pool`) rather than process-global env. A stress test for rotation and reclamation. |
+| [`paged_attention_ringbuffer/`](paged_attention_ringbuffer/) | Deliberately undersized rings, set during worker initialization from the case’s `config.runtime_env`. A stress test for rotation and reclamation. |
 | [`merge_pipeline_barrier/`](merge_pipeline_barrier/) | Three pipeline stages merged into **one** `block_num=8` SPMD task, ordered by an intra-task cross-core barrier instead of by three scheduled tasks. |
 | [`qwen3_14b_decode/`](qwen3_14b_decode/README.md) | The whole Qwen3-14B 40-layer decode stack as a single fused dispatch, using CANN fused attention. The largest example in the repo. |
 | [`deepseek_v4_flash_decode/`](deepseek_v4_flash_decode/README.md) | The whole DeepSeek-V4 FLASH 43-layer decode network on **2 dies** (EP2 expert-parallel MoE + TP2 LM head through a comm domain). The first pypto-harvested distributed network; a standalone case whose parameters live in child memory, run Per-PR as a completion smoke with no golden, like upstream. |
 
 ## Asynchronous completion and cross-card transfer
 
-Each of these registers an async event and lets the consumer wait on deferred
-completion rather than on task end. Both are **onboard-only**;
-`sdma_async_completion_demo` needs two dies.
+`prefetch_async_demo` submits one AIV task that waits for the prefetch event
+before reading the data. The cross-card SDMA and RDMA examples register transfer
+completions with the AICPU scheduler. It schedules dependent tasks after their
+producers finish and the transfers complete.
 
 These mechanism-focused examples use the scene-test lifecycle. For a complete
 direct `Worker` communication-domain walkthrough from construction through
@@ -47,6 +48,7 @@ direct `Worker` communication-domain walkthrough from construction through
 | ------- | --------- | ------- |
 | [`prefetch_async_demo/`](prefetch_async_demo/) | `TPREFETCH_ASYNC` over the runtime-injected SDMA workspace, provisioned once by `Worker(enable_sdma=True)` and injected into every kernel's `GlobalContext`. | 1 |
 | [`sdma_async_completion_demo/`](sdma_async_completion_demo/) | `send_request_entry(async_ctx, SdmaTget(...))` submits an asynchronous SDMA GET from a peer's window slot and registers completion internally. | 2 |
+| [`rdma_async_completion_demo/`](rdma_async_completion_demo/) | One AIV per rank posts a 256-byte RDMA PUT and GET. After both ranks finish, the host checks each destination against the corresponding peer source. | 2 RoCE-capable A3 devices |
 
 The cross-architecture notification-counter and deferred-notify watchdogs live
 under [`tests/st/worker/comm_domain/`](../../../tests/st/worker/comm_domain/).
@@ -70,14 +72,7 @@ Wrap hardware runs in `task-submit` on a shared box; see
 
 ## Relationship to `examples/a5/`
 
-Five examples exist under both architectures with the same name:
-`vector_example`, `paged_attention`, `paged_attention_manual_scope`,
-`paged_attention_unroll_manual_scope`, and `sdma_async_completion_demo`. They
-are ports of each other and differ mainly in tile shapes and platform strings
-— `vector_example` differs by two lines. When you change one, check whether its
-sibling needs the same change.
-
-Only here: `benchmark_bgemm` (a5 has `bgemm` instead),
-`deepseek_v4_flash_decode`, `merge_pipeline_barrier`,
-`paged_attention_ringbuffer`, `prefetch_async_demo`, `qwen3_14b_decode`,
-`scalar_data`.
+Several examples have an [A5 counterpart](../../a5/tensormap_and_ringbuffer/),
+including `prefetch_async_demo` and `sdma_async_completion_demo`. The
+[A5 prefetch example](../../a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+runs only on `a5sim`. Check each example's `CASES` for supported platforms.

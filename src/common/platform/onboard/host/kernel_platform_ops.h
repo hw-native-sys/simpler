@@ -33,6 +33,9 @@
  */
 KernelContextOps make_onboard_kernel_context_ops();
 
-// Initialize a newly allocated worker report array on a private stream.
-// A failed drain leaves pending set so cleanup can retry before freeing it.
-int initialize_private_workers(void *stream, void *workers, size_t bytes, int timeout_ms, bool &pending);
+// Use the registration stream for the pinned snapshot upload or, with a null
+// source, the cold worker reset. Once pending, only retry the drain on this
+// stream. Neither allocation may be reused or freed before it succeeds.
+int initialize_private_storage(
+    void *stream, void *target, const void *source, size_t bytes, int timeout_ms, bool &pending
+);

@@ -32,6 +32,7 @@
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "profiling_copy_fault.h"
@@ -65,7 +66,7 @@ void run_one_task(ChipSwimlaneCollector &collector, uint32_t slot, uint64_t epoc
     ASSERT_NE(dev, nullptr);
     collector.begin_run(prefix, ChipSwimlaneLevel::SCHEDULE_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(dev));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -102,7 +103,7 @@ TEST_F(RunTerminalTransportFault, HostAndDeviceStorageAreDistinct) {
     const ChipSwimlaneRunTerminal *dev_entry = get_run_terminal(
         get_run_terminal_bank(collector.get_chip_swimlane_setup_device_ptr(), 0), PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE
     );
-    ASSERT_EQ(dev_entry->run_epoch, kEpoch) << "the device side did not close its entry";
+    ASSERT_EQ(dev_entry->recording_key, kEpoch) << "the device side did not close its entry";
 
     // A read now performs an actual transfer.
     const int before = copy_fault::counts().from_device_calls;
@@ -243,7 +244,7 @@ TEST_F(RunTerminalTransportFault, FailedBankReadKeepsWhatTheHostItselfCounted) {
     // Two buffers reach the collector before it merges: one this run owns, and
     // one of a kind no producer class owns.
     ChipSwimlaneAicpuTaskBuffer owned{};
-    owned.run_epoch = kEpoch;
+    owned.recording_key = kEpoch;
     owned.count = 0;
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICPU_TASK;

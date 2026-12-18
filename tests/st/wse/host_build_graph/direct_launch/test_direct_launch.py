@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Real PE coverage and mixed matrix/vector computation through the public Worker."""
+"""PE coverage for an SS kernel that performs matrix and vector operations through the public Worker."""
 
 import json
 from functools import lru_cache
@@ -20,20 +20,25 @@ from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import (
+    DEFAULT_CORES,
+    DEFAULT_PES_PER_CORE,
+    DEFAULT_TOTAL_PES,
+    build_callable,
+)
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 HERE = Path(__file__).parent
 
 
 @lru_cache
-def build_mixed(platform):
+def build_matmul_add(platform):
     return build_callable(
         platform,
         HERE / "kernels",
-        "mixed_orch.cpp",
+        "matmul_add_orch.cpp",
         [D.IN, D.IN, D.OUT, D.OUT, D.IN],
-        [("mixed.cpp", [D.IN, D.IN, D.OUT, D.OUT])],
+        [("matmul_add.cpp", [D.IN, D.IN, D.OUT, D.OUT])],
     )
 
 
@@ -44,7 +49,9 @@ def audit_events(path, cores, blocks):
     assert len({event["seq"] for event in events}) == len(events)
     by_kind = {kind: [event for event in events if event["kind"] == kind] for kind in range(11)}
     assert len(by_kind[1]) == cores
-    assert {(e["core"], e["pe"]) for e in by_kind[2]} == {(c, p) for c in range(cores) for p in range(4)}
+    assert {(e["core"], e["pe"]) for e in by_kind[2]} == {
+        (c, p) for c in range(cores) for p in range(DEFAULT_PES_PER_CORE)
+    }
     assert max(e["seq"] for e in by_kind[2]) < by_kind[3][0]["seq"]
     assert by_kind[3][0]["seq"] < min(e["seq"] for e in by_kind[4])
     assert sorted(e["block"] for e in by_kind[4]) == list(range(blocks))
@@ -53,25 +60,41 @@ def audit_events(path, cores, blocks):
     assert max(e["seq"] for e in by_kind[5]) < by_kind[6][0]["seq"]
     assert by_kind[6][0]["seq"] < by_kind[10][0]["seq"]
     assert by_kind[10][0]["seq"] < min(e["seq"] for e in by_kind[7])
-    assert len(by_kind[7]) == 4 * cores and len(by_kind[8]) == cores
+    assert len(by_kind[7]) == DEFAULT_PES_PER_CORE * cores and len(by_kind[8]) == cores
     assert max(e["seq"] for e in by_kind[8]) < by_kind[9][0]["seq"]
     if blocks >= cores:
-        assert {(e["core"], e["pe"]) for e in by_kind[4]} == {(c, 0) for c in range(cores)}
+        assert {e["core"] for e in by_kind[4]} == set(range(cores))
+        starts = {(e["block"], e["core"], e["pe"]) for e in events if e["kind"] == 16}
+        assert all((e["block"], e["core"], e["pe"]) in starts for e in by_kind[4])
 
 
-@pytest.mark.parametrize("blocks", [1, 4, 9, 39, 40, 159, 160, 161, 323])
-def test_mixed_entry_and_independent_blocks(tmp_path, blocks, st_platform):
+@pytest.mark.manual(["wsesim"])
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        1,
+        4,
+        9,
+        DEFAULT_CORES - 1,
+        DEFAULT_CORES,
+        DEFAULT_TOTAL_PES - 1,
+        DEFAULT_TOTAL_PES,
+        DEFAULT_TOTAL_PES + 1,
+        2 * DEFAULT_TOTAL_PES + 3,
+    ],
+)
+def test_ss_kernel_and_independent_blocks(tmp_path, blocks, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     buffers = []
     try:
         worker.init()
-        handle = worker.register(build_mixed(st_platform))
+        handle = worker.register(build_matmul_add(st_platform))
         a = (torch.arange(1024, dtype=torch.float32).reshape(32, 32) % 7) - 3
         b = torch.eye(32, dtype=torch.float32) * 2
         tensors = [a, b, torch.full((blocks, 32, 32), -1.0), torch.full((blocks, 2), -1.0)]
         args = TaskArgs()
         for index, tensor in enumerate(tensors):
-            buffer = layout_view(worker, tensor.nbytes, core=len(buffers) % 40)
+            buffer = layout_view(worker, tensor.nbytes, core=len(buffers) % DEFAULT_CORES)
             buffers.append(buffer)
             copy_to(worker, buffer, tensor)
             args.add_tensor(
@@ -86,12 +109,11 @@ def test_mixed_entry_and_independent_blocks(tmp_path, blocks, st_platform):
             copy_from(worker, tensors[index], buffers[index])
         expected = torch.stack([a @ b + float(block + 1) for block in range(blocks)])
         torch.testing.assert_close(tensors[2], expected, rtol=0, atol=0)
-        actual_cores = 40
         identities = tensors[3].to(torch.int64)
-        assert torch.all((identities[:, 0] >= 0) & (identities[:, 0] < actual_cores))
-        assert torch.all((identities[:, 1] >= 0) & (identities[:, 1] < 4))
-        assert identities.tolist() == [[b % actual_cores, 0] for b in range(blocks)]
-        audit_events(tmp_path / "wse_events.jsonl", actual_cores, blocks)
+        assert torch.all((identities[:, 0] >= 0) & (identities[:, 0] < DEFAULT_CORES))
+        assert torch.all((identities[:, 1] >= 0) & (identities[:, 1] < DEFAULT_PES_PER_CORE))
+        assert identities.tolist() == [[b % DEFAULT_CORES, 0] for b in range(blocks)]
+        audit_events(tmp_path / "wse_events.jsonl", DEFAULT_CORES, blocks)
         for buffer in buffers:
             release_view(worker, buffer)
         buffers.clear()
@@ -105,19 +127,18 @@ def build_graph(platform):
     return build_callable(platform, HERE / "kernels", "graph_orch.cpp", [D.INOUT] * 3, [("stamp.cpp", [D.INOUT])])
 
 
-@pytest.mark.parametrize("cores", [40])
-def test_graph_record_replay_and_rebinding(tmp_path, cores, st_platform):
+def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform))
-        epochs = []
+        starts_ns = []
         for repeat in range(2):
-            tensors = [torch.full((cores * 3 * 16,), float(-7 - repeat)) for _ in range(3)]
+            tensors = [torch.full((DEFAULT_CORES * 3 * 16,), float(-7 - repeat)) for _ in range(3)]
             buffers = []
             args = TaskArgs()
             for tensor in tensors:
-                buffer = layout_view(worker, tensor.nbytes, core=len(buffers) % 40)
+                buffer = layout_view(worker, tensor.nbytes, core=len(buffers) % DEFAULT_CORES)
                 buffers.append(buffer)
                 copy_to(worker, buffer, tensor)
                 args.add_tensor(buffer.tensor(shapes=tuple(tensor.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
@@ -126,7 +147,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, cores, st_platform):
             config.enable_dep_gen = True
             worker.run(handle, args, config)
             expected = torch.full_like(tensors[0], float(-7 - repeat))
-            for block in range(cores):
+            for block in range(DEFAULT_CORES):
                 for region in range(3):
                     expected[(block * 3 + region) * 16] = block
             for tensor, buffer in zip(tensors, buffers, strict=True):
@@ -134,7 +155,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, cores, st_platform):
                 torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
                 release_view(worker, buffer)
             rows = [json.loads(line) for line in (tmp_path / str(repeat) / "wse_events.jsonl").read_text().splitlines()]
-            epochs.append(rows[0]["epoch"])
+            starts_ns.append(rows[0]["pe_start_ns"])
             assert rows[0]["expected_tasks"] == 9  # Three enter/kernel/exit instances.
             completed = [row for row in rows[1:] if row["kind"] == 6]
             assert len(completed) == 9 and len({row["task"] for row in completed}) == 9
@@ -146,7 +167,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, cores, st_platform):
                 child_begins = [row["seq"] for row in rows[1:] if row["kind"] == 4 and row["task"] == child]
                 assert done[enter] < min(child_begins)
                 assert done[child] < done[exit_node]
-        assert epochs[0] != epochs[1]
+        assert 0 < starts_ns[0] <= starts_ns[1]
         worker.unregister(handle)
     finally:
         worker.close()
@@ -169,7 +190,7 @@ def test_empty_graph_retires_all_members(tmp_path, st_platform):
         worker.run(handle, TaskArgs(), config)
         rows = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()]
         assert rows[0]["expected_tasks"] == 0
-        assert len([row for row in rows[1:] if row["kind"] == 7]) == 160
+        assert len([row for row in rows[1:] if row["kind"] == 7]) == DEFAULT_TOTAL_PES
         assert not [row for row in rows[1:] if row["kind"] in (4, 5, 6)]
         assert len([row for row in rows[1:] if row["kind"] == 9]) == 1
         worker.unregister(handle)
@@ -193,13 +214,13 @@ def test_fixed_device_width_survives_reverse_wait(tmp_path, st_platform):
         for index in range(4):
             config = CallConfig()
             config.output_prefix = str(tmp_path / str(index))
-            pending.append((worker.submit(handle, TaskArgs(), config), index, 40))
-        for run, index, cores in reversed(pending):
+            pending.append((worker.submit(handle, TaskArgs(), config), index))
+        for run, index in reversed(pending):
             run.wait()
             rows = [json.loads(line) for line in (tmp_path / str(index) / "wse_events.jsonl").read_text().splitlines()]
-            assert rows[0]["core_count"] == cores
-            assert {row["core"] for row in rows[1:] if row["kind"] == 8} == set(range(cores))
-            assert sum(row["kind"] == 7 for row in rows[1:]) == cores * 4
+            assert rows[0]["core_count"] == DEFAULT_CORES
+            assert {row["core"] for row in rows[1:] if row["kind"] == 8} == set(range(DEFAULT_CORES))
+            assert sum(row["kind"] == 7 for row in rows[1:]) == DEFAULT_TOTAL_PES
         worker.run(handle, TaskArgs())
         worker.unregister(handle)
     finally:

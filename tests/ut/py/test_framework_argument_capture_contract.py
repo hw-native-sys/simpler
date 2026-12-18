@@ -24,8 +24,8 @@ from simpler.task_interface import DataType, RunPreparationRefused
 from simpler.worker import Worker, _Lifecycle
 
 _ROOT = Path(__file__).resolve().parents[3]
-_EXAMPLE = _ROOT / "examples/workers/l2/framework_eager/argument_capture.py"
-_ST = _ROOT / "tests/st/worker/framework_eager/test_argument_capture.py"
+_EXAMPLE = _ROOT / "examples/workers/l2/framework_kernel/argument_capture.py"
+_ST = _ROOT / "tests/st/worker/framework_kernel/test_argument_capture.py"
 _KNOWN = (
     {
         "a": [-8, -7, -6, -5, -4, -3],
@@ -70,7 +70,7 @@ def consumer():
 
 
 def _seed(folder, invocation, level, *, unknown_func=False, materialized=None):
-    dump = folder / "args_dump"
+    dump = folder / "recording_0" / f"execution_{invocation + 100}" / "args_dump"
     dump.mkdir(parents=True)
     payload, records = bytearray(), []
     # IDs run backwards relative to submission order and repeat across runs.
@@ -79,7 +79,6 @@ def _seed(folder, invocation, level, *, unknown_func=False, materialized=None):
             selected = level == 3 or (task, slot) in ((0, 2), (1, 0), (1, 2))
             record = dict(
                 task_id=("0x70", "0x02")[task],
-                run_epoch=invocation + 100,
                 func_id=[-1] if unknown_func else [0],
                 arg_index=slot,
                 role="input" if slot < 2 else "output",
@@ -104,6 +103,8 @@ def _seed(folder, invocation, level, *, unknown_func=False, materialized=None):
         run_dir="args_dump",
         dump_args_level=level,
         bin_format={"type": "logical_contiguous", "byte_order": "little_endian"},
+        execution_sequence=invocation + 100,
+        execution_status=0,
         total_args=6,
         before_dispatch=4,
         after_completion=2,
@@ -155,7 +156,9 @@ def test_actual_checker_rejects_lowercase_dtype_schema(consumer, tmp_path, level
         (0, "dtype", "INT32"),
         (-1, "run_dir", "foreign"),
         (0, "func_id", [1]),
-        (0, "run_epoch", 0),
+        (-1, "execution_sequence", 0),
+        (-1, "execution_sequence", 102),
+        (-1, "execution_status", 1),
         (0, "run_epoch", 99),
         (0, "host_discarded", True),
         (0, "truncated", True),
@@ -200,7 +203,7 @@ def test_actual_checker_rejects_incomplete_or_wrong_payloads(consumer, tmp_path,
     elif corrupt == "trailing_bytes":
         payload.extend(b"trailing")
     else:
-        (manifest.parent / "args.e200.json").write_text("{}")
+        (manifest.parent / "unexpected.json").write_text("{}")
     binary.write_bytes(payload)
     manifest.write_text(json.dumps(data))
     with pytest.raises((AssertionError, KeyError)):
@@ -226,12 +229,12 @@ def test_actual_checker_requires_readable_complete_artifacts(consumer, tmp_path,
         consumer._check_dump(tmp_path, 1, 3)
 
 
-@pytest.mark.parametrize("filename", ["args_dump/args_dump.json", "args_dump/args.e900.bin", "args.e17.json"])
-def test_off_checks_retained_dump_forms_but_allows_host_logs(consumer, tmp_path, filename):
+@pytest.mark.parametrize("filename", ["args_dump/args_dump.json", "args_dump/args.bin", "args_dump.json"])
+def test_off_checks_execution_dump_files_but_allows_host_logs(consumer, tmp_path, filename):
     (tmp_path / "host.log").write_text("permitted host log")
     assert consumer._check_dump(tmp_path, 0, 0) is None
-    path = tmp_path / filename
-    path.parent.mkdir(exist_ok=True)
+    path = tmp_path / "recording_0/execution_3" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("unexpected dump")
     with pytest.raises(AssertionError):
         consumer._check_dump(tmp_path, 0, 0)
@@ -250,7 +253,7 @@ def transport(consumer, monkeypatch, tmp_path):
         refuse_dump=False,
         defect=None,
         active_stream=None,
-        scheduler_mode=1,
+        scheduler_mode=5,
         scheduler_publish=True,
     )
     stream = SimpleNamespace(npu_stream=17)
@@ -289,8 +292,7 @@ def transport(consumer, monkeypatch, tmp_path):
                 _seed(Path(cfg.output_prefix), index, cfg.enable_dump_args, materialized=geometry)
             status = -1004 if state.defect == "wrong_status" else -1001
             message = (
-                f"prepare_native_run failed with code {status} "
-                f"(run_id=0 slot=0 generation={index + 1} dispatch_id=0 run_epoch={index + 1})"
+                f"prepare_native_run failed with code {status} (run_id=0 slot=0 generation={index + 1} dispatch_id=0)"
             )
             if state.defect == "wrong_reason":
                 message = "another refusal with code -1001"
@@ -374,7 +376,9 @@ def transport(consumer, monkeypatch, tmp_path):
             raise RuntimeError("recorded unknown completion")
 
     bridge = SimpleNamespace(enqueue=enqueue, finish_current_stream=finish)
-    monkeypatch.setattr(consumer, "_helpers", lambda: SimpleNamespace(_load_bridge=lambda path: bridge))
+    helpers = consumer._helpers()
+    monkeypatch.setattr(helpers, "_load_bridge", lambda path: bridge)
+    monkeypatch.setattr(consumer, "_helpers", lambda: helpers)
     yield SimpleNamespace(worker=worker, events=events, state=state, torch=torch, root=tmp_path / "captures")
     for run_id in tuple(worker._chip_source_uses):
         worker._release_source_uses(run_id)
@@ -397,17 +401,17 @@ def test_whole_consumer_records_intended_modes_and_retirement(consumer, transpor
     result = consumer.run(runtime, 0, Path("recording.so"), transport.root, platform=platform)
     assert result["platform"] == platform
     assert result["payloads_verified"] and result["config_snapshot_verified"] and result["guards_verified"]
-    expected_modes = [None, 1, 1, None] if platform == "a5" and runtime == "host_build_graph" else [None] * 4
+    expected_modes = [None, 5, 5, None] if platform == "a5" and runtime == "host_build_graph" else [None] * 4
     assert result["scheduler_modes"] == expected_modes
     # This trace belongs to the synchronous recording enqueue, not to real Torch scheduling.
     assert transport.events == ["submit"] * 4 + ["boundary"] + ["retire"] * 4 + ["close"]
     assert not consumer._UNPROVEN
 
 
-@pytest.mark.parametrize("mode,publish", [(0, True), (2, True), (3, True), (4, True), (1, False)])
+@pytest.mark.parametrize("mode,publish", [(0, True), (1, True), (2, True), (3, True), (4, True), (5, False)])
 def test_a5_hbg_dump_requires_a_fresh_aicore_selection(consumer, transport, mode, publish):
     transport.state.scheduler_mode, transport.state.scheduler_publish = mode, publish
-    message = "RESIDENT_PENDING" if publish else "published no scheduler selection"
+    message = "requires calendar scheduling" if publish else "published no scheduler selection"
     with pytest.raises(AssertionError, match=message):
         consumer.run("host_build_graph", 0, Path("recording.so"), transport.root, platform="a5")
     assert consumer._UNPROVEN and "close" not in transport.events
@@ -525,7 +529,7 @@ def _summary(runtime, queue):
         refusals=[],
         levels=[0, 3, 2, 0],
         shape=[128, 128],
-        run_epochs=[None, 100, 200, None],
+        execution_sequences=[None, 100, 200, None],
         payload_counts=[0, 6, 3, 0],
         records_per_enabled_call=6,
         scheduler_modes=[None] * 4,
@@ -556,7 +560,7 @@ def _invoke_st(tmp_path, monkeypatch, summary, *, code=0, copies=1, platform="a2
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
 def test_actual_st_requires_complete_result(tmp_path, monkeypatch, platform):
     summary = _summary("host_build_graph", "1")
-    summary.update(platform=platform, scheduler_modes=[None, 1, 1, None] if platform == "a5" else [None] * 4)
+    summary.update(platform=platform, scheduler_modes=[None, 5, 5, None] if platform == "a5" else [None] * 4)
     _invoke_st(tmp_path, monkeypatch, summary, platform=platform)
 
 
@@ -573,9 +577,9 @@ def test_actual_st_rejects_obsolete_a5_hbg_refusal_contract(tmp_path, monkeypatc
 
 @pytest.mark.parametrize(
     "modes",
-    [[None, 0, 1, None], [None, 2, 1, None], [None, 3, 1, None], [None, 1, 4, None], [1, 1, 1, 1]],
+    [[None, 0, 5, None], [None, 1, 5, None], [None, 2, 5, None], [None, 3, 5, None], [None, 5, 4, None], [5, 5, 5, 5]],
 )
-def test_actual_st_rejects_non_aicore_a5_hbg_capture(tmp_path, monkeypatch, modes):
+def test_actual_st_rejects_wrong_a5_hbg_calendar_mode(tmp_path, monkeypatch, modes):
     summary = _summary("host_build_graph", "1")
     summary.update(platform="a5", scheduler_modes=modes)
     with pytest.raises(AssertionError):
@@ -594,7 +598,7 @@ def test_actual_st_rejects_failed_missing_or_duplicate_result(tmp_path, monkeypa
         ("calls", 3),
         ("levels", [0, 2, 3, 0]),
         ("payloads_verified", False),
-        ("run_epochs", [None, 100, 100, None]),
+        ("execution_sequences", [None, 100, 100, None]),
         ("payload_counts", [0, 3, 3, 0]),
         ("callback_threads", [10] * 4),
         ("config_snapshot_verified", False),

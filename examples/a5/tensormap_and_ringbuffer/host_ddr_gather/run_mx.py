@@ -14,13 +14,13 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 
-def run(device=0, runtime="tensormap_and_ringbuffer"):
+def build_callable(runtime):
     root = Path(__file__).resolve().parent
     project = root.parents[3]
     spec = {
@@ -47,7 +47,11 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
             },
         ],
     }
-    compiled = compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_mx", runtime))
+    return compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_mx", runtime))
+
+
+def run(device=0, runtime="tensormap_and_ringbuffer"):
+    compiled = build_callable(runtime)
     worker = Worker(level=2, platform="a5", runtime=runtime, device_id=device)
     handles = []
     table = None
@@ -85,9 +89,10 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
         args = TaskArgs()
         args.add_tensor(table.tensor((4096, 64), DataType.FP8E4M3FN), transfer=TensorTransfer.MAP)
         assert len(data) == len(dtypes)
+        memory = worker.device_memory()
         for i, value in enumerate(data):
             dtype = dtypes[i]
-            handle = worker.malloc(value.nbytes)
+            handle = memory.malloc(value.nbytes)
             handles.append(handle)
             worker.copy_to(handle, value)
             args.add_tensor(
@@ -95,7 +100,9 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
                 TensorArgType.OUTPUT_EXISTING if i in (1, 2, 6) else TensorArgType.INPUT,
             )
         args.add_scalar(128)
-        worker.run(entry, args)
+        config = CallConfig()
+        config.outer_calendar_hash = 0
+        worker.run(entry, args, config)
         got = np.empty_like(expected)
         worker.copy_from(got, handles[-1])
         # A's Device E8M0 scale is 2, B's Device scale is 1.

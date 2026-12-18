@@ -152,12 +152,6 @@ def _chip_task_args(region) -> TaskArgs:
     return task_args
 
 
-def _stream_config() -> CallConfig:
-    config = CallConfig()
-    config.aicpu_thread_num = 2
-    return config
-
-
 def _install_release_probe(worker: Worker) -> list[dict[str, object]]:
     releases: list[dict[str, object]] = []
     original = worker._dispatch_delegated_release
@@ -245,8 +239,8 @@ def run_two_lifecycles(
         submit_chip(orch_handle, region, cfg)
         _handshake(orch_handle, region, 1)
 
-    worker.run(orch, args=None, config=_stream_config())
-    worker.run(orch, args=None, config=_stream_config())
+    worker.run(orch)
+    worker.run(orch)
     assert seen == [1, 2]
     _assert_clean_session(worker, next_transaction_id=3, releases=releases)
     _assert_lifecycle_events(recorder)

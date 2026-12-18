@@ -114,8 +114,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
             );
             event.postFailed = true;
         }
-        pto2::detail::register_pto_async_event(ctx, event, session);
-        pto2::detail::defer_flush(ctx);
+        // Inject at the same record-commit boundary as a deferred SDMA submit.
+        namespace async = simpler::comm::async;
+        async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+        async::CompletionReservation reservation{};
+        if (!writer.reserve(session.cfg.sdma.queueNum, reservation)) {
+            writer.publish();
+            return;
+        }
+        async::sdma::commit_event_records(
+            writer, reservation, event, session, static_cast<uint32_t>(pto::comm::DmaEngine::SDMA),
+            pto::comm::kCompletionRecordCountError, async::sdma::is_post_done_record
+        );
     } else if (code == 112) {
         // Negative control: A succeeded, but the primary error is not 101.
         report_kernel_error(ctx, KernelErrorCode::INVALID_OUTPUT);

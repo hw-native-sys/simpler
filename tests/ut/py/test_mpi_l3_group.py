@@ -43,9 +43,9 @@ class _ReadyMailbox:
     def terminal_reason(self):
         return self.terminal_messages[-1] if self.terminal_messages else ""
 
-    def mark_terminal(self, message):
+    def launcher_exited(self, status):
         self.group_state = MailboxGroupState.TERMINAL
-        self.terminal_messages.append(str(message))
+        self.terminal_messages.append(f"mpirun exited unexpectedly with status {status}")
 
     def close(self, *, unlink=False):
         assert unlink

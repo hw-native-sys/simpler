@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import pytest
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CONSUMER = _ROOT / "examples/workers/l2/framework_eager/lifecycle.py"
-_ST = _ROOT / "tests/st/worker/framework_eager/test_lifecycle.py"
+_CONSUMER = _ROOT / "examples/workers/l2/framework_kernel/lifecycle.py"
+_ST = _ROOT / "tests/st/worker/framework_kernel/test_lifecycle.py"
 _TMR = "tensormap_and_ringbuffer"
 _HBG = "host_build_graph"
 
@@ -125,7 +125,9 @@ def consumer(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=Worker))
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
-    monkeypatch.setattr(module, "_helpers", lambda: SimpleNamespace(_load_bridge=lambda path: bridge))
+    helpers = module._helpers()
+    monkeypatch.setattr(helpers, "_load_bridge", lambda path: bridge)
+    monkeypatch.setattr(module, "_helpers", lambda: helpers)
     monkeypatch.setattr(module, "_current_context", lambda: 31)
     monkeypatch.setattr(module, "_compile", lambda runtime, name, **kwargs: (runtime, name))
 

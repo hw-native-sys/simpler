@@ -539,6 +539,10 @@ def test_enqueue_registered_tensor_uses_direct_payload_write_without_extra_alloc
     orch, worker, shm, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
+        worker._orch = orch
+        intermediate = worker.alloc_shared_tensor((16,), DataType.UINT8)
+        with pytest.raises(ValueError, match="not registered"):
+            queue.input.enqueue(intermediate, nbytes=16, timeout=0.001)
         host = orch.alloc([16], DataType.UINT8)
         alloc_count = len(orch._o._buffers)
         fake_client.requests.clear()

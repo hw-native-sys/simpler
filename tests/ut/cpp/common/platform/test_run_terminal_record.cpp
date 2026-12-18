@@ -23,7 +23,6 @@
 
 namespace {
 
-constexpr uint64_t kEpoch = 0x1234'5678'9abc'def0ULL;
 constexpr int32_t kRuntimeCode = -507;
 
 uint64_t region_base(DeviceRunResultRegion &region) { return reinterpret_cast<uint64_t>(&region); }
@@ -33,63 +32,44 @@ uint64_t region_base(DeviceRunResultRegion &region) { return reinterpret_cast<ui
 // ===== Wire layout =====
 
 TEST(DeviceRunResultLayout, HeaderWordsPrecedeThePayload) {
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, published), 0u);
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, payload_bytes), 8u);
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, verdict), 12u);
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, completion_code), 16u);
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, code_source), 20u);
-    EXPECT_EQ(offsetof(DeviceRunResultRegion, payload), 24u);
+    EXPECT_EQ(offsetof(DeviceRunResultRegion, verdict), 0u);
+    EXPECT_EQ(offsetof(DeviceRunResultRegion, payload_bytes), 4u);
+    EXPECT_EQ(offsetof(DeviceRunResultRegion, completion_code), 8u);
+    EXPECT_EQ(offsetof(DeviceRunResultRegion, code_source), 12u);
+    EXPECT_EQ(offsetof(DeviceRunResultRegion, payload), 16u);
     EXPECT_EQ(sizeof(DeviceRunResultRegion), device_run_result_bytes());
 }
 
 // ===== Reading a terminal record =====
 
-TEST(DeviceRunResultTerminal, AZeroEpochNeverMatches) {
-    DeviceRunResultRegion region{};
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, 0);
-    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Undecided);
-    EXPECT_NE(terminal.reason, nullptr);
-}
-
-TEST(DeviceRunResultTerminal, APredecessorsRecordIsUndecidedNotItsVerdict) {
-    DeviceRunResultRegion region{};
-    ASSERT_TRUE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0
-    ));
-
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch + 1);
-    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Undecided);
-    EXPECT_NE(terminal.reason, nullptr);
-}
-
 TEST(DeviceRunResultTerminal, AnUnpublishedRegionIsUndecidedNotSuccess) {
     DeviceRunResultRegion region{};
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+    const DeviceRunTerminal terminal = device_run_result_terminal(region);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Undecided);
 }
 
 TEST(DeviceRunResultTerminal, SuccessCarriesNoCodeSourceOrPayload) {
     DeviceRunResultRegion region{};
-    ASSERT_TRUE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0
-    ));
+    ASSERT_TRUE(
+        aicpu_publish_run_terminal(region_base(region), DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0)
+    );
 
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+    const DeviceRunTerminal terminal = device_run_result_terminal(region);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Succeeded);
     EXPECT_EQ(terminal.code, 0);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::None);
     EXPECT_EQ(terminal.reason, nullptr);
     // A success is still "no diagnostic payload" to the payload accessor.
-    EXPECT_FALSE(device_run_result_published(region, kEpoch));
+    EXPECT_FALSE(device_run_result_published(region));
 }
 
 TEST(DeviceRunResultTerminal, FailureKeepsTheRuntimeCodeAndItsSource) {
     DeviceRunResultRegion region{};
     ASSERT_TRUE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::Header, nullptr, 0
+        region_base(region), DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::Header, nullptr, 0
     ));
 
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+    const DeviceRunTerminal terminal = device_run_result_terminal(region);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.code, kRuntimeCode);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
@@ -98,90 +78,76 @@ TEST(DeviceRunResultTerminal, FailureKeepsTheRuntimeCodeAndItsSource) {
 TEST(DeviceRunResultTerminal, ASelfContradictoryRecordIsUndecidedRatherThanPartlyTrusted) {
     // Only a defective producer writes these, so they are built by hand.
     DeviceRunResultRegion success_with_code{};
-    success_with_code.published = kEpoch;
     success_with_code.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
     success_with_code.completion_code = kRuntimeCode;
-    EXPECT_EQ(device_run_result_terminal(success_with_code, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(device_run_result_terminal(success_with_code).state, DeviceRunTerminalState::Undecided);
 
     DeviceRunResultRegion failure_without_code{};
-    failure_without_code.published = kEpoch;
     failure_without_code.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
     failure_without_code.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
-    EXPECT_EQ(device_run_result_terminal(failure_without_code, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(device_run_result_terminal(failure_without_code).state, DeviceRunTerminalState::Undecided);
 
     DeviceRunResultRegion failure_without_source{};
-    failure_without_source.published = kEpoch;
     failure_without_source.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
     failure_without_source.completion_code = kRuntimeCode;
-    EXPECT_EQ(device_run_result_terminal(failure_without_source, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(device_run_result_terminal(failure_without_source).state, DeviceRunTerminalState::Undecided);
 
     DeviceRunResultRegion unknown_verdict{};
-    unknown_verdict.published = kEpoch;
     unknown_verdict.verdict = 99;
-    EXPECT_EQ(device_run_result_terminal(unknown_verdict, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(device_run_result_terminal(unknown_verdict).state, DeviceRunTerminalState::Undecided);
 }
 
 TEST(DeviceRunResultTerminal, AnOversizedPayloadRefusesTheDiagnosticNotTheVerdict) {
     DeviceRunResultRegion region{};
-    region.published = kEpoch;
     region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
     region.completion_code = kRuntimeCode;
     region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
     region.payload_bytes = DEVICE_RUN_RESULT_PAYLOAD_BYTES + 1;
 
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Failed);
-    EXPECT_FALSE(device_run_result_published(region, kEpoch));
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Failed);
+    EXPECT_FALSE(device_run_result_published(region));
 }
 
 // ===== Publishing =====
 
-TEST(AicpuPublishRunTerminal, EpochIsCommittedAfterTheRecordItVouchesFor) {
+TEST(AicpuPublishRunTerminal, CommittedFailureCarriesHeaderAndPayload) {
     DeviceRunResultRegion region{};
     const uint8_t scene[] = {1, 2, 3, 4};
     ASSERT_TRUE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::ShutdownRc, scene,
+        region_base(region), DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::ShutdownRc, scene,
         sizeof(scene)
     ));
 
-    EXPECT_EQ(region.published, kEpoch);
+    EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::Error));
     EXPECT_EQ(region.payload_bytes, sizeof(scene));
-    ASSERT_TRUE(device_run_result_published(region, kEpoch));
+    ASSERT_TRUE(device_run_result_published(region));
     EXPECT_EQ(std::memcmp(region.payload, scene, sizeof(scene)), 0);
 
-    const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+    const DeviceRunTerminal terminal = device_run_result_terminal(region);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::ShutdownRc);
 }
 
-TEST(AicpuPublishRunTerminal, ARefusedRecordLeavesThePredecessorsEpochInPlace) {
+TEST(AicpuPublishRunTerminal, ARefusedRecordLeavesTheRegionUnpublished) {
     DeviceRunResultRegion region{};
-    const uint64_t predecessor = kEpoch - 1;
-    region.published = predecessor;
 
     const uint8_t scene[DEVICE_RUN_RESULT_PAYLOAD_BYTES + 1]{};
     // Oversized payload, success carrying a code, failure carrying none, an
-    // unknown verdict, no region and no epoch: each refuses rather than
-    // publishing a repaired record.
+    // unknown verdict and missing storage all reject publication.
     EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::ThreadRc, scene,
-        sizeof(scene)
+        region_base(region), DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::ThreadRc, scene, sizeof(scene)
     ));
     EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Ok, kRuntimeCode, DeviceRunCodeSource::None, nullptr, 0
+        region_base(region), DeviceRunVerdict::Ok, kRuntimeCode, DeviceRunCodeSource::None, nullptr, 0
     ));
     EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::Error, 0, DeviceRunCodeSource::ThreadRc, nullptr, 0
+        region_base(region), DeviceRunVerdict::Error, 0, DeviceRunCodeSource::ThreadRc, nullptr, 0
     ));
     EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(region), kEpoch, DeviceRunVerdict::None, 0, DeviceRunCodeSource::None, nullptr, 0
+        region_base(region), DeviceRunVerdict::None, 0, DeviceRunCodeSource::None, nullptr, 0
     ));
-    EXPECT_FALSE(aicpu_publish_run_terminal(0, kEpoch, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0));
-    EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(region), 0, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0
-    ));
-
-    EXPECT_EQ(region.published, predecessor);
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_FALSE(aicpu_publish_run_terminal(0, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0));
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Undecided);
 }
 
 TEST(AicpuPublishRunTerminal, WhatItCommitsIsAlwaysSomethingTheHostCanDecide) {
@@ -191,45 +157,21 @@ TEST(AicpuPublishRunTerminal, WhatItCommitsIsAlwaysSomethingTheHostCanDecide) {
     DeviceRunResultRegion refused{};
     const auto unknown = static_cast<DeviceRunCodeSource>(9);
     EXPECT_FALSE(device_run_code_source_is_failure(unknown));
-    EXPECT_FALSE(aicpu_publish_run_terminal(
-        region_base(refused), kEpoch, DeviceRunVerdict::Error, kRuntimeCode, unknown, nullptr, 0
-    ));
-    EXPECT_EQ(refused.published, 0u);
+    EXPECT_FALSE(
+        aicpu_publish_run_terminal(region_base(refused), DeviceRunVerdict::Error, kRuntimeCode, unknown, nullptr, 0)
+    );
+    EXPECT_EQ(refused.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
 
     for (const DeviceRunCodeSource source :
          {DeviceRunCodeSource::Header, DeviceRunCodeSource::ThreadRc, DeviceRunCodeSource::ShutdownRc}) {
         DeviceRunResultRegion accepted{};
-        ASSERT_TRUE(aicpu_publish_run_terminal(
-            region_base(accepted), kEpoch, DeviceRunVerdict::Error, kRuntimeCode, source, nullptr, 0
-        ));
-        const DeviceRunTerminal terminal = device_run_result_terminal(accepted, kEpoch);
+        ASSERT_TRUE(
+            aicpu_publish_run_terminal(region_base(accepted), DeviceRunVerdict::Error, kRuntimeCode, source, nullptr, 0)
+        );
+        const DeviceRunTerminal terminal = device_run_result_terminal(accepted);
         EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
         EXPECT_EQ(terminal.source, source);
     }
-}
-
-TEST(RunTerminalPublisherTest, PublishingClearsTheSnapshotSoItCannotBeReused) {
-    RunTerminalPublisher publisher;
-    publisher.take({DeviceRunVerdict::Error, kRuntimeCode, DeviceRunCodeSource::ThreadRc}, nullptr, 0);
-
-    DeviceRunResultRegion first{};
-    ASSERT_TRUE(publisher.publish(region_base(first), kEpoch));
-    EXPECT_EQ(device_run_result_terminal(first, kEpoch).code, kRuntimeCode);
-
-    DeviceRunResultRegion second{};
-    EXPECT_FALSE(publisher.publish(region_base(second), kEpoch + 1));
-    EXPECT_EQ(device_run_result_terminal(second, kEpoch + 1).state, DeviceRunTerminalState::Undecided);
-}
-
-TEST(RunTerminalPublisherTest, ASuccessSnapshotDropsAnyOfferedPayload) {
-    RunTerminalPublisher publisher;
-    const uint8_t scene[] = {7, 7, 7};
-    publisher.take({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, scene, sizeof(scene));
-
-    DeviceRunResultRegion region{};
-    ASSERT_TRUE(publisher.publish(region_base(region), kEpoch));
-    EXPECT_EQ(region.payload_bytes, 0u);
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Succeeded);
 }
 
 // ===== Folding participants into one code =====
@@ -404,17 +346,15 @@ TEST(RunTerminalSelect, ACompletedNormalPathWithNothingToReportSucceeds) {
 TEST(RunTerminalReplay, SameBindingCannotReadPreviousSuccessAfterInvalidation) {
     DeviceRunResultRegion region{};
     const auto base = reinterpret_cast<uint64_t>(&region);
+    ASSERT_TRUE(aicpu_publish_run_terminal(base, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0));
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Succeeded);
+    aicpu_invalidate_run_terminal(base);
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
     ASSERT_TRUE(
-        aicpu_publish_run_terminal(base, kEpoch, DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None, nullptr, 0)
+        aicpu_publish_run_terminal(base, DeviceRunVerdict::Error, -41, DeviceRunCodeSource::ThreadRc, nullptr, 0)
     );
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Succeeded);
-    ASSERT_TRUE(aicpu_invalidate_run_terminal(base, kEpoch));
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
-    EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::Ok));
-    ASSERT_TRUE(aicpu_publish_run_terminal(
-        base, kEpoch, DeviceRunVerdict::Error, -41, DeviceRunCodeSource::ThreadRc, nullptr, 0
-    ));
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).code, -41);
+    EXPECT_EQ(device_run_result_terminal(region).code, -41);
 }
 
 TEST(RunTerminalReplay, ReplayedClearCannotEraseExternalEvidence) {
@@ -423,9 +363,8 @@ TEST(RunTerminalReplay, ReplayedClearCannotEraseExternalEvidence) {
     NativeInvocationEvidence evidence;
     const auto base = reinterpret_cast<uint64_t>(&region);
     auto publish = [&](RunTerminalSelection selection, const void *payload, size_t bytes) {
-        const bool published = aicpu_publish_run_terminal(
-            base, kEpoch, selection.verdict, selection.code, selection.source, payload, bytes
-        );
+        const bool published =
+            aicpu_publish_run_terminal(base, selection.verdict, selection.code, selection.source, payload, bytes);
         return published ? NativeTerminalPublication::Published : NativeTerminalPublication::InvalidState;
     };
     ASSERT_TRUE(completion.begin(1, &evidence));
@@ -434,24 +373,13 @@ TEST(RunTerminalReplay, ReplayedClearCannotEraseExternalEvidence) {
         {DeviceRunVerdict::Error, -61, DeviceRunCodeSource::Header}, payload, sizeof(payload)
     ));
     EXPECT_EQ(completion.finish(0, 0, publish), -61);
-    // Model the recorded cold publication of the unpublished marker.
-    region.published = 0;
     ASSERT_TRUE(completion.begin(1, &evidence));
-    ASSERT_TRUE(aicpu_invalidate_run_terminal(base, kEpoch));
+    aicpu_invalidate_run_terminal(base);
     ASSERT_TRUE(completion.accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
     EXPECT_EQ(completion.finish(0, 0, publish), 0);
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Succeeded);
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Succeeded);
     const auto saved = evidence.read_after_exit();
     EXPECT_EQ(saved.terminal.code, -61);
     EXPECT_EQ(saved.payload[0], 8);
     EXPECT_EQ(saved.payload_bytes, sizeof(payload));
-}
-
-TEST(RunTerminalReplay, MissingRegionAcceptsInvocationEpochButBoundRegionRequiresOne) {
-    DeviceRunResultRegion region{};
-    region.published = kEpoch;
-    EXPECT_TRUE(aicpu_invalidate_run_terminal(0, 0));
-    EXPECT_TRUE(aicpu_invalidate_run_terminal(0, kEpoch));
-    EXPECT_FALSE(aicpu_invalidate_run_terminal(reinterpret_cast<uint64_t>(&region), 0));
-    EXPECT_EQ(region.published, kEpoch);
 }

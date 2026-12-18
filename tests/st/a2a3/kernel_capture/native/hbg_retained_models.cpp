@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -44,15 +45,18 @@ std::vector<uint8_t> read(const char *path) {
 int main(int argc, char **argv) {
     require(
         argc == 6 || (argc == 7 && std::strcmp(argv[6], "heap") == 0) || argc == 8 ||
-            (argc == 9 && (std::strcmp(argv[8], "swimlane") == 0 || std::strcmp(argv[8], "argsdump") == 0)),
-        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|argsdump]]"
+            (argc == 9 && (std::strcmp(argv[8], "swimlane") == 0 || std::strcmp(argv[8], "swimlane-l2") == 0 ||
+                           std::strcmp(argv[8], "argsdump") == 0 || std::strcmp(argv[8], "mixed") == 0)),
+        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|swimlane-l2|argsdump|mixed]]"
     );
-    const bool pmu = argc == 8;
+    const bool mixed = argc == 9 && std::strcmp(argv[8], "mixed") == 0;
+    const bool pmu = argc == 8 || mixed;
     const bool shared_heap = argc == 7;
-    const bool swimlane = argc == 9 && std::strcmp(argv[8], "swimlane") == 0;
-    const bool args_dump = argc == 9 && std::strcmp(argv[8], "argsdump") == 0;
+    const bool swimlane_l2 = argc == 9 && std::strcmp(argv[8], "swimlane-l2") == 0;
+    const bool swimlane = mixed || swimlane_l2 || (argc == 9 && std::strcmp(argv[8], "swimlane") == 0);
+    const bool args_dump = mixed || (argc == 9 && std::strcmp(argv[8], "argsdump") == 0);
     const bool execute_models = argc <= 7 || std::atoi(argv[7]) != 0;
-    require(!args_dump || std::atoi(argv[7]) == 0 || std::atoi(argv[7]) == 3, "argsdump-replays");
+    require(mixed || !args_dump || std::atoi(argv[7]) == 0 || std::atoi(argv[7]) == 3, "argsdump-replays");
     const int device = std::atoi(argv[1]);
     const auto callable = read(argv[2]), cpu = read(argv[3]), core = read(argv[4]), dispatcher = read(argv[5]);
     check(aclInit(nullptr), "acl-init");
@@ -95,12 +99,12 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "native-context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
-    if (shared_heap) config.runtime_env.ring_heap[0] = 128 * 1024;
+    RuntimeEnv capacity{};
+    if (shared_heap) capacity.ring_heap[0] = 128 * 1024;
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 1
+            &capacity, 1
         ),
         "kernel-init"
     );
@@ -119,8 +123,9 @@ int main(int argc, char **argv) {
     auto prepare = [&](int callable_id, size_t tensor, int32_t increment, bool capture, int expected_rc = 0) {
         if (pmu || swimlane || args_dump) {
             if (pmu) config.enable_pmu = capture ? (callable_id == 0 ? 2 : 4) : 7;
-            if (swimlane) config.enable_chip_swimlane = 4;
+            if (swimlane) config.enable_chip_swimlane = swimlane_l2 ? 2 : 4;
             if (args_dump) config.enable_dump_args = capture ? 3 : 1;
+            if (mixed) config.enable_dep_gen = 1;
             const char *leaf = capture ? (callable_id == 0 ? "a" : "b") : "eager";
             std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s/%s", argv[6], leaf);
         }
@@ -131,8 +136,9 @@ int main(int argc, char **argv) {
             make_tensor_external(buffers[tensor], shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
         );
         args.add_scalar(increment);
+        config.set_outer_calendar_hash(static_cast<uint32_t>(increment));
         NativeRunDescriptor descriptor{};
-        descriptor.generation = descriptor.run_epoch = descriptor.dispatch_id = ++identity;
+        descriptor.generation = descriptor.dispatch_id = ++identity;
         require(descriptor.pipeline_slot == 0, "same-pipeline-slot");
         const auto prepare_run = capture ? simpler_prepare_caller_run : simpler_prepare_run;
         const int rc = prepare_run(ctx, runs[tensor], callable_id, &args, &config, &descriptor);
@@ -170,7 +176,7 @@ int main(int argc, char **argv) {
     require(simpler_unregister_callable(ctx, 0) == PTO_RUNTIME_ERR_INVALID_STATE, "a-retains-callable");
     require(finalize_device(ctx) == PTO_RUNTIME_ERR_INVALID_STATE, "a-retains-context");
     // The plain INOUT scenario grows the execution image before replaying A.
-    prepare(1, 1, argc == 6 ? -5 : 5, true);
+    prepare(1, 1, swimlane_l2 ? -129 : (argc == 6 ? -5 : 5), true);
     verify("b-prepared");
     const auto model_b = record(runs[1]);
     require(model_a != model_b && runs[0] != runs[1], "independent-models-and-runs");
@@ -179,7 +185,15 @@ int main(int argc, char **argv) {
         config.enable_chip_swimlane = 1;
         std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s/unused", argv[6]);
     }
-    if (args_dump && execute_models) {
+    if (mixed && execute_models) {
+        for (int round = 0; round < 10; ++round)
+            check(aclmdlRIExecuteAsync(model_a, caller), "queued-model-execute");
+        check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "queued-model-sync");
+        for (auto &value : expected[0])
+            value += 10 * (-3 + 7);
+        verify("queued-a");
+        replay(model_b, 1, 5 + 7, "individual-b");
+    } else if (args_dump && execute_models) {
         for (int round = 0; round < 3; ++round) {
             replay_dump(model_a, 0, -3, round, "argsdump-a");
             if (round < 2) replay_dump(model_b, 1, 5, round, "argsdump-b");
@@ -190,6 +204,21 @@ int main(int argc, char **argv) {
         replay(model_b, 1, 5, "b2");
         replay(model_a, 0, 3, "a2");
         replay(model_b, 1, 5, "b3");
+    }
+    if (mixed) {
+        // Both models are still live. The first ten executions belong to A
+        // and the eleventh to B. Neither release may be needed to publish.
+        std::array<char, 1024> error{};
+        const int rc = simpler_flush_diagnostics_ctx(ctx, 60000, error.data(), error.size());
+        if (rc != 0) std::fprintf(stderr, "live diagnostic flush failed: %s\n", error.data());
+        check(rc, "mixed-flush-live");
+        for (int sequence = 1; execute_models && sequence <= 11; ++sequence) {
+            const auto prefix = std::filesystem::path(argv[6]) / (sequence <= 10 ? "a" : "b");
+            const auto execution = prefix / "recording_0" / ("execution_" + std::to_string(sequence));
+            require(std::filesystem::is_regular_file(execution / "args_dump/args_dump.json"), "live-args");
+            require(std::filesystem::is_regular_file(execution / "pmu.collection.json"), "live-pmu");
+            require(std::filesystem::is_regular_file(execution / "chip_swimlane_records.json"), "live-chip");
+        }
     }
     check(aclmdlRIDestroy(model_a), "destroy-a");
     check(simpler_finalize_run(ctx, runs[0]), "release-a");
@@ -238,7 +267,9 @@ int main(int argc, char **argv) {
         verify("eager");
     };
     if (swimlane || args_dump || shared_heap) run_eager();
-    if (args_dump) {
+    if (mixed) {
+        if (execute_models) replay(model_b, 1, 5 + 7, "mixed-b-after-eager");
+    } else if (args_dump) {
         // B's final replay follows an eager call with a different frozen dump level.
         if (execute_models) replay_dump(model_b, 1, 5, 2, "argsdump-b-after-eager");
     } else if (execute_models) {
@@ -263,7 +294,8 @@ int main(int argc, char **argv) {
     check(aclrtDestroyContext(owner), "destroy-owner");
     check(aclrtResetDevice(device), "reset-device");
     check(aclFinalize(), "acl-finalize");
-    if (args_dump)
+    if (mixed) std::printf("mixed_dfx PASS models=2 replays=%d eager=1 elements=16\n", execute_models ? 12 : 0);
+    else if (args_dump)
         std::printf("argsdump_retained_models PASS models=2 replays=%d eager=1 elements=16\n", execute_models ? 6 : 0);
     else
         std::printf(

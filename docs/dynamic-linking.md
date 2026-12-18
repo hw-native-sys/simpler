@@ -80,8 +80,10 @@ module owner exits. Failed close keeps the binding for retry.
 If destruction cannot prove teardown, the context and abandoned storage remain
 retained and their module is kept loaded for the process lifetime. Ordinary
 C++ reference destruction cannot unload code that retained state may call.
-This is terminal retention, not proof that device work stopped. Captured-graph
-ownership is a separate consumer; this eager owner does not enable capture.
+This is terminal retention, not proof that device work stopped. The framework
+adapter retains the original run and its module through recorded model uses;
+the [common execution contract](design/native-capture-common-contract.md)
+defines that last-use boundary and checked cleanup.
 
 `-fno-gnu-unique` permits actual unload after the final reference on supported
 ELF builds. The process-owned simulator context retains its separate lifetime.
@@ -304,9 +306,8 @@ binding-arrival barrier. Its reset runs only after all participants copied the
 result.
 
 The same-build loader/wrapper callback types live in `aicore/sim_core_abi.h`.
-The existing 6/10-key layout is retained: consolidating to a single typed context
-would also change all getter/setter accessors and key-position fault injection.
-That optimization is separate from proving startup failure and core retirement.
+See [Core identity and module-owned simulator keys](#core-identity-and-module-owned-simulator-keys)
+for key ownership and startup failure handling.
 
 ### Sim Context device binding and thread startup
 
@@ -350,7 +351,7 @@ proof that simulated worker threads have stopped.
 
 ### Core identity and module-owned simulator keys
 
-Each AICore module owns six keys on A2/A3 or ten on A5. The host calls
+Each AICore module owns five keys on A2/A3 or nine on A5. The host calls
 `initialize_aicore_sim_tls` before launching threads; partial creation releases
 only acquired keys and preserves the error until unload. A5's existing key owner
 and A2/A3's matching owner delete the keys when the module unloads, after every
@@ -395,8 +396,12 @@ resident AICPU SO. Native entry initialization still runs on binding failure;
 each callback retains its index and receives a failed gate result so it can
 contribute to invocation completion without entering the executor. Onboard has
 already launched AICores at this point: callback 0 first discovers this launch's
-core reports and runs the EXIT/nonce/close/release protocol, without affinity
-TLS or executor initialization. Its completion contribution is held until this
+core reports and sends EXIT without affinity TLS or executor initialization.
+A2/A3 TMR checks the Core-owned `exit_ack`. A5 HBG Calendar checks the full
+EXIT word in `Handshake::retired_lifecycle`. Other paths check the COND nonce.
+Except on Calendar, the owner closes each acknowledged window, reads it back
+and drains the close. All paths publish `post_close_release` only for
+acknowledged cores. Callback 0 contributes to completion after this
 retirement attempt ends. Startup EXIT bypasses task and profiling initialization
 on the cores. Missing reports or ACKs are bounded failures and leave unreleased
 cores to host device recovery; a failed native result alone does not authorize
@@ -613,7 +618,7 @@ device_worker_main(device_id)
               dispatcher writes <hostPid>_<localDeviceId>/simpler_inner_<fp>_<device_id>.so
             LoadAicpuOp::Init()
               rtsBinaryLoadFromFile()
-              rtsFuncGetByName(simpler_aicpu_exec, ...)
+              rtsFuncGetByName(simpler_aicpu_exec_abi2, ...)
             init CANN runtime-launch compatibility payload
 
     for each callable:

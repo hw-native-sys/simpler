@@ -11,6 +11,16 @@
 
 #include "orchestration_api.h"
 
+// A5 HBG drops the async context unless the launch says it may defer. TMR's
+// launch spec has no such switch, so the extra declaration is a no-op there.
+template <typename Spec>
+auto mark_ccu_defer(Spec &spec, int) -> decltype(spec.set_may_defer(true), void()) {
+    spec.set_may_defer(true);
+}
+
+template <typename Spec>
+void mark_ccu_defer(Spec &, ...) {}
+
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig ccu_orchestration_config(const ChipTaskArgs &) {
     return OrchestrationConfig{.expected_arg_count = 5};
 }
@@ -29,6 +39,7 @@ extern "C" __attribute__((visibility("default"))) void ccu_orchestration(const C
         task.add_scalar(context);
         task.add_scalar(value + 2);
         task.add_scalar((mask & 2) != 0);
+        mark_ccu_defer(task.launch_spec, 0);
         rt_submit_aiv_task(0, task);
     }
     {
@@ -38,6 +49,7 @@ extern "C" __attribute__((visibility("default"))) void ccu_orchestration(const C
         task.add_scalar(context);
         task.add_scalar(value + 1);
         task.add_scalar((mask & 1) != 0);
+        mark_ccu_defer(task.launch_spec, 0);
         rt_submit_aiv_task(1, task);
     }
     CoreTaskArgs verify;

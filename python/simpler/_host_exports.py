@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+import mmap
 import os
 import threading
 import weakref
@@ -24,12 +25,15 @@ class HostSharedMemory(SharedMemory):
     """SharedMemory whose exported carriers pin the mmap until their final release."""
 
     def __init__(self, *args: Any, **kwargs: Any):
+        self._init_exports()
+        super().__init__(*args, **kwargs)
+
+    def _init_exports(self):
         self._export_pid = os.getpid()
         self._export_lock = threading.RLock()
         self._export_count = 0
         self._closing = False
         self._release_guard: Callable[[], AbstractContextManager[None]] = nullcontext
-        super().__init__(*args, **kwargs)
 
     def _check_pid(self) -> None:
         if os.getpid() != self._export_pid:
@@ -83,6 +87,49 @@ class HostSharedMemory(SharedMemory):
         with self._release_guard(), self._export_lock:
             self.seal()
             super().unlink()
+
+
+def _create_memfd() -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("simpler-host", os.MFD_CLOEXEC)
+    # Some Linux Python builds omit the wrapper even when libc provides it.
+    create = ctypes.CDLL(None, use_errno=True).memfd_create
+    create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    create.restype = ctypes.c_int
+    fd = create(b"simpler-host", 1)  # MFD_CLOEXEC
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
+class HostMemfd(HostSharedMemory):
+    """Anonymous Host storage with the same close/export fences as shared memory."""
+
+    def __init__(self, size: int, fd: int | None = None):
+        self._init_exports()
+        self._name = "simpler-host"
+        self._size = size
+        self._buf = None
+        self._mmap = None
+        self._fd = _create_memfd() if fd is None else os.dup(fd)
+        try:
+            if fd is None:
+                os.ftruncate(self._fd, size)
+            elif os.fstat(self._fd).st_size != size:
+                raise ValueError("Host FD size does not match import")
+            self._mmap = mmap.mmap(self._fd, size, flags=mmap.MAP_SHARED)
+        except BaseException:
+            self.close()
+            raise
+
+    def fileno(self) -> int:
+        self._check_pid()
+        return self._fd
+
+    def unlink(self) -> None:
+        # There is no name or resource-tracker registration to remove.
+        self._check_pid()
 
 
 def seal_host_mappings(mappings: Iterable[HostSharedMemory], *, seal: bool = True) -> None:

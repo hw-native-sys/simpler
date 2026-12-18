@@ -42,8 +42,9 @@
 
 #include "common/dma_workspace.h"
 #include "common/launch_entry_args.h"
+#include "l0_profiling.h"
 
-inline constexpr bool PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE = false;
+inline constexpr bool PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT = true;
 
 // Forward declarations
 class Runtime;
@@ -86,12 +87,8 @@ extern "C" {
 struct KernelArgs {
     // Offset-locked front: the front-less launch protocol and the device
     // entries require runtime_args @ 0 and regs @ 8 (see static_asserts below).
-    union {
-        // External descriptor when runtime_descriptor_bytes is zero.
-        __may_used_by_aicore__ Runtime *runtime_args{nullptr};
-        // Inline packet's optional HBG image. Both fields are zero for TMR.
-        LaunchImageSection image_section;
-    };
+    // Simulation's direct descriptor pointer. Onboard carries its control in RTS.
+    __may_used_by_aicore__ Runtime *runtime_args{nullptr};
     uint64_t regs{0};  // Per-core register base address array (platform-specific)
     // Remaining 64-bit fields grouped before the 32-bit tail so the struct needs
     // no interior alignment padding. Order among these is free (device reads by
@@ -121,13 +118,8 @@ struct KernelArgs {
     // AICPU args copy makes inline fields write-only).
     uint64_t device_wall_data_base{0};
 
-    // Optional private result address and the actual invocation/report epoch.
-    // Kernel diagnostics-off calls keep the nonzero epoch for packet and Core
-    // identity while publishing no private record (base 0). Program retains its
-    // structured error record. A nonzero base names fully initialized storage
-    // and requires a nonzero epoch; raw legacy no-record calls may use 0/0.
+    // A zero address disables private result publication.
     uint64_t run_result_data_base{0};
-    uint64_t run_result_epoch{0};
 
     // This run's per-run terminal banks for the four queue-pair diagnostic
     // owners, each the address of that bank's first producer entry, resolved by
@@ -143,30 +135,13 @@ struct KernelArgs {
     uint64_t scope_stats_run_terminal_bank{0};
     // 32-bit tail: no interior padding, and no field here is offset-locked.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
-    // How this run's entry arguments reached the AICPU, restated from the
-    // descriptor so the device can reject a pair that disagrees.
-    // `entry_args_offset` is where the entry region starts inside this launch
-    // package, `LAUNCH_ENVELOPE_HEADER_BYTES` when the launch route carries the
-    // values and 0 when it does not. The region itself is raw bytes appended
-    // after this header — tensor descriptors then scalars — and is not part of
-    // this struct: `argsSize` is what tells RTS how far past it to copy.
-    uint32_t entry_args_offset{0};
-    uint32_t entry_tensor_count{0};
-    uint32_t entry_scalar_count{0};
-    uint32_t entry_args_source{static_cast<uint32_t>(EntryArgsSource::Descriptor)};
-    // Where this run's Graph Definition section sits inside this launch
-    // package, how long it is, and which carrier delivered it. The section is
-    // the whole of the run's packed Definition bytes; a Graph task names its
-    // own object by an offset inside it. `argsSize` is what tells RTS how far to
-    // copy, so the section is part of the package rather than a pointer into
-    // storage the runtime would have to own. Zero and `GraphSectionSource::None`
-    // for every run that submits no Graph task, and for every runtime other
-    // than host_build_graph.
-    uint32_t graph_section_offset{0};
-    uint32_t graph_section_bytes{0};
-    uint32_t graph_section_source{static_cast<uint32_t>(GraphSectionSource::None)};
-
-    uint32_t entry_cache_maintenance{static_cast<uint32_t>(EntryCacheMaintenance::Full)};
+    // Keep the common 256-byte header span; runtime-specific information
+    // is carried only by DeviceRuntimeLaunchDesc.
+    uint64_t l0_execution_control{0};  // Core Swimlane ring pool in GM.
+    // Collector-owned routing key shared by every execution of one recording.
+    uint64_t dfx_recording_key{0};
+    uint64_t dfx_execution_control{0};
+    uint32_t dfx_enabled_features{0};
 
     // Opaque always-false guard read by the AICore SIMT meta anchor (AIV
     // KERNEL_ENTRY). The host never sets it non-zero; its only purpose is to be
@@ -176,13 +151,16 @@ struct KernelArgs {
     uint32_t force_simt_anchor{0};
     uint32_t runtime_descriptor_bytes{0};
     RuntimeDescriptorSection runtime_section{};
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address{};
+    uint64_t execution_gate_identity{};
+    uint64_t execution_gate_generation{};
 };
 
 static_assert(offsetof(KernelArgs, runtime_args) == 0, "KernelArgs::runtime_args offset drift");
 static_assert(offsetof(KernelArgs, regs) == 8, "KernelArgs::regs offset drift");
 
-// These assertions pin the launch header ABI. Optional sections and the Kernel
-// runtime descriptor follow this header within the RTS-owned argument package.
+// These assertions pin the common RTS launch header ABI.
 static_assert(offsetof(KernelArgs, chip_swimlane_data_base) == 24, "KernelArgs::chip_swimlane_data_base offset drift");
 static_assert(
     offsetof(KernelArgs, chip_swimlane_run_terminal_bank) == 32,
@@ -192,15 +170,16 @@ static_assert(
 // the four are read by name, so only their offsets say whether the group was
 // reordered or one of them was dropped.
 static_assert(
-    offsetof(KernelArgs, args_dump_run_terminal_bank) == 104, "KernelArgs::args_dump_run_terminal_bank offset drift"
+    offsetof(KernelArgs, args_dump_run_terminal_bank) == 96, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
-// `sizeof` cannot detect reordering within the 32-bit tail. These offsets
-// independently lock the Graph triple, cache policy and trailing SIMT anchor.
-static_assert(offsetof(KernelArgs, graph_section_offset) == 156, "KernelArgs::graph_section_offset offset drift");
-static_assert(offsetof(KernelArgs, entry_cache_maintenance) == 168, "entry cache policy offset drift");
-static_assert(offsetof(KernelArgs, force_simt_anchor) == 172, "SIMT anchor offset drift");
-static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
-static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");
+static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
+static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
+static_assert(offsetof(KernelArgs, force_simt_anchor) == 164, "SIMT anchor offset drift");
+static_assert(offsetof(KernelArgs, runtime_section) == 176, "runtime descriptor section offset drift");
+static_assert(offsetof(KernelArgs, execution_gate_address) == 184);
+static_assert(offsetof(KernelArgs, execution_gate_identity) == 192);
+static_assert(offsetof(KernelArgs, execution_gate_generation) == 200);
+static_assert(sizeof(KernelArgs) == 208, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
 // No conditional members: the struct body carries no preprocessor branch, so
 // these values are the same in every translation unit that sees this header.
@@ -216,13 +195,13 @@ static_assert(
 /**
  * AicoreLaunchArgs - the AICore entry's launch argument block.
  *
- * Mirrors `KERNEL_ENTRY(aicore_kernel)`'s parameter list field for field: ccec
+ * Mirrors `KERNEL_ENTRY(aicore_kernel_abi2)`'s parameter list field for field: ccec
  * demotes a struct parameter to a hidden pointer, so the entry takes a flat
  * scalar list and this is the host-side image of it. Changing either without
  * the other silently mis-decodes the block.
  *
  * Every address an AICore entry needs is here, so the entry publishes its
- * per-core state from these values alone and reads no GM to do it. The driver
+ * per-core state once an optional gate permits execution. The driver
  * copies the block during the launch call, so the host builds it after
  * collector arming and these are this run's final values. `force_simt_anchor`
  * stays a launch argument so its value is opaque to the optimizer where the
@@ -238,29 +217,27 @@ struct AicoreLaunchArgs {
     // this core's PMU MMIO base. The AICPU reads the same table for its own
     // dispatch windows.
     uint64_t pmu_reg_addrs;
-    // This run's report identity. Non-zero on a native program launch, and the
-    // AICore commits it last in its handshake report so the AICPU accepts only
-    // this run's report. Zero on a kernel/persistent launch, which keeps the
-    // `aicore_done != 0` predicate.
-    uint64_t report_epoch;
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address;
+    uint64_t execution_gate_identity;
+    uint64_t execution_gate_generation;
 };
 
-static_assert(sizeof(AicoreLaunchArgs) == 48, "AicoreLaunchArgs size drift");
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_address) == 40);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_identity) == 48);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_generation) == 56);
+static_assert(sizeof(AicoreLaunchArgs) == 64, "AicoreLaunchArgs size drift");
 
 /**
  * Fill the `AicoreLaunchArgs` fields every architecture shares, from the
  * `KernelArgs` the host already built for the AICPU.
- *
- * `report_epoch` is the projection that gives both processors the same run
- * identity: the AICPU reads `KernelArgs::run_result_epoch` directly, the AICore
- * has no `KernelArgs`, so the identical value travels here. A native program
- * launch supplies a non-zero epoch; a kernel/persistent launch leaves it 0,
- * which selects the protocol that predates the stamp.
  */
 inline void fill_shared_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_args) {
     args.runtime_args = k_args.runtime_descriptor_bytes == 0 ? reinterpret_cast<uint64_t>(k_args.runtime_args) : 0;
     args.enable_profiling_flag = k_args.enable_profiling_flag;
-    args.report_epoch = k_args.run_result_epoch;
+    args.execution_gate_address = k_args.execution_gate_address;
+    args.execution_gate_identity = k_args.execution_gate_identity;
+    args.execution_gate_generation = k_args.execution_gate_generation;
 }
 
 /**
@@ -281,6 +258,7 @@ inline void fill_arch_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_ar
  * register_callable/exec launch. Republished when first-use provisioning adds
  * an async-DMA workspace. The values do not ride on per-run KernelArgs; the
  * resident AICPU SO keeps the latest configuration across task launches.
+ * An L0 capture request uses l0_capture and leaves these device settings untouched.
  *
  * `regs` is intentionally NOT here. The host owns the per-core register table
  * per device context, but on a5 the table is also read by the AICore
@@ -294,6 +272,8 @@ struct InitArgs {
     // Per-engine async-DMA workspace dev addrs -> set_dma_workspace_addr(kind, .);
     // indexed by DmaWorkspaceKind; 0 = that engine unavailable.
     uint64_t dma_workspace_addr[DMA_WORKSPACE_KIND_COUNT]{};
+    // A nonzero core_count selects sampler configuration and leaves device init state unchanged.
+    L0ConfigArgs l0_capture{};
 };
 
 struct AicpuTopologyQueryResult {
@@ -339,6 +319,8 @@ struct RegisterCallableArgs {
     char device_orch_func_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};    // entry symbol
     char device_orch_config_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};  // config symbol
     uint64_t residency_generation{0};
+    // Exact registered arity, or both TMR_UNCONSTRAINED_ENTRY_COUNT for
+    // Program. The launch descriptor always carries actual invocation counts.
     uint32_t tensor_count{0};
     uint32_t scalar_count{0};
 };

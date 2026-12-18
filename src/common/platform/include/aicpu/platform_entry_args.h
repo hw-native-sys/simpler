@@ -54,7 +54,7 @@
 
 /**
  * One thread's view of its launch package: the entry region, and the Graph
- * Definition section when this run carries one.
+ * Graph section when this run carries one.
  *
  * The two regions are named the same way and for the same reason — a base kept
  * apart from an offset the runtime checks before it forms an address — and both
@@ -70,11 +70,10 @@ struct PlatformEntryArgs {
     uint32_t graph_offset{0};
     uint32_t graph_bytes{0};
     uint32_t graph_source{static_cast<uint32_t>(GraphSectionSource::None)};
-    uint32_t cache_maintenance{static_cast<uint32_t>(EntryCacheMaintenance::Full)};
     uint32_t runtime_descriptor_offset{0};
     uint32_t runtime_descriptor_bytes{0};
 };
-static_assert(offsetof(PlatformEntryArgs, cache_maintenance) == 36);
+static_assert(offsetof(PlatformEntryArgs, runtime_descriptor_offset) == 36);
 static_assert(sizeof(PlatformEntryArgs) == 48);
 
 /**

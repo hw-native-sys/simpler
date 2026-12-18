@@ -17,6 +17,7 @@
 
 #include "common/unified_log.h"
 #include "common/kernel_args.h"
+#include "common/execution_gate.h"
 #include "common/platform_config.h"
 #include "aicpu/platform_entry_args.h"
 #include "aicpu/runtime_launch_view.h"
@@ -27,6 +28,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/pmu_collector_aicpu.h"
@@ -39,7 +41,7 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec thread writes its own phase slot with
+// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
 // plain stores. The final thread publishes whether the tail was used, allowing
 // the host to skip that D2H when no task was tagged.
 
@@ -47,6 +49,12 @@
 // simpler_aicpu_register_callable is NOT declared/forwarded here: it is
 // exported directly by the TMARB runtime (host_build_graph does not export it).
 extern "C" int aicpu_execute(Runtime *arg);
+
+static ParallelHbgExecutionImage execution_image;
+// Small source ranges cost less to maintain serially than the cohort rendezvous.
+// This conservative A3 cutoff keeps the parallel path for large launch images.
+static constexpr size_t kParallelImageMinPacketBytes = 256 * 1024;
+static bool parallel_execution_image{false};
 
 /**
  * AICPU kernel main execution entry point.
@@ -85,7 +93,7 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_platform_scope_stats_run_terminal(k_args->scope_stats_run_terminal_bank);
 }
 
-static int execute_platform_task(void *arg, Runtime *runtime) {
+static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntryArgs &entry_args) {
     // Log severity was snapshot once by simpler_aicpu_init at worker init; the
     // resident SO keeps it across launches, so exec does not re-snapshot.
     if (arg == nullptr) {
@@ -120,18 +128,7 @@ static int execute_platform_task(void *arg, Runtime *runtime) {
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
-    set_platform_entry_args(
-        platform_aicpu_affinity_thread_idx(),
-        PlatformEntryArgs{
-            arg, k_args->entry_args_offset, k_args->entry_tensor_count, k_args->entry_scalar_count,
-            k_args->entry_args_source, k_args->graph_section_offset, k_args->graph_section_bytes,
-            k_args->graph_section_source, k_args->entry_cache_maintenance,
-            k_args->entry_args_source == static_cast<uint32_t>(EntryArgsSource::KernelInvocation) ?
-                k_args->runtime_section.descriptor_offset :
-                0u,
-            k_args->runtime_descriptor_bytes
-        }
-    );
+    set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
     AicpuPhaseScope run_wall(AicpuPhase::RunWall);
 
     int rc = aicpu_execute(runtime);
@@ -145,25 +142,56 @@ static int execute_platform_task(void *arg, Runtime *runtime) {
     return rc;
 }
 
-extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+static ExecutionGateOutcome enter_execution_gate(const KernelArgs &args) {
+    if (args.execution_gate_address == 0) {
+        return args.execution_gate_identity == 0 && args.execution_gate_generation == 0 ? ExecutionGateOutcome::Go :
+                                                                                          ExecutionGateOutcome::Invalid;
+    }
+    if (args.execution_gate_address % alignof(ExecutionGateRecord) != 0) return ExecutionGateOutcome::Invalid;
+    auto *gate = reinterpret_cast<ExecutionGateRecord *>(args.execution_gate_address);
+    cache_invalidate_range(&gate->header, sizeof(gate->header));
+    const auto outcome = execution_gate_outcome(
+        gate->header.version, gate->header.decision, gate->header.identity, gate->header.generation,
+        args.execution_gate_identity, args.execution_gate_generation
+    );
+    __atomic_store_n(&gate->aicpu.outcome, static_cast<uint32_t>(outcome), __ATOMIC_RELEASE);
+    cache_flush_range(&gate->aicpu, sizeof(gate->aicpu));
+    return outcome;
+}
+
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    const auto gate = enter_execution_gate(*args);
+    if (gate == ExecutionGateOutcome::Cancel) return 0;
+    if (gate != ExecutionGateOutcome::Go) return -1;
     RuntimeLaunchView runtime_view;
     auto *runtime = runtime_view.bind(*args);
-    if (runtime == nullptr) return -1;
+    const bool rejected_payload = runtime == nullptr;
+    if (rejected_payload) {
+        runtime = runtime_view.control_for_rejection();
+        if (runtime == nullptr) return -1;
+    }
     bind_platform_task(args);
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
         args->run_result_data_base,
-        args->run_result_epoch,
         aicpu_begin_native_invocation,
         aicpu_reset_execution_entry,
         aicpu_finish_native_invocation,
         runtime_view.execution_image(),
         [](const void *image, size_t bytes) {
+            parallel_execution_image = bytes >= kParallelImageMinPacketBytes;
+            if (parallel_execution_image) return execution_image.prepare(image, bytes, cache_invalidate_range);
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
-        runtime_view.execution_image_bytes()
+        runtime_view.execution_image_bytes(),
+        rejected_payload ? -1 : 0,
+        args->dfx_execution_control,
+        args->dfx_recording_key,
+        args->dfx_enabled_features,
+        configure_dfx_execution_aicpu,
+        aicpu_finish_dfx_execution
     };
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
@@ -171,11 +199,23 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     );
     return invocation.complete(
         entry,
-        [arg, runtime] {
-            return execute_platform_task(arg, runtime);
+        [arg, runtime, args, &runtime_view, has_image = runtime_view.execution_image() != nullptr] {
+            if (has_image && parallel_execution_image) {
+                const int32_t index = platform_aicpu_affinity_thread_idx();
+                const int32_t count = runtime->get_aicpu_allowed_cpu_count();
+                const int32_t image_rc =
+                    execution_image.restore(index, count, cache_invalidate_range, cache_flush_range);
+                if (image_rc != 0) {
+                    // Admission succeeded, so an effective participant owns
+                    // cancellation. Its finish contribution follows retirement.
+                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs);
+                    return image_rc;
+                }
+            }
+            return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+            (void)abort_aicore_startup(runtime, args->regs);
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);

@@ -38,7 +38,7 @@ MAILBOX_OFF_CALLABLE:
   CTRL_REGISTER
 
 CTRL_OFF_ARG0:
-  reserved uint64 = 0
+  payload size in bytes (uint64)
 
 MAILBOX_OFF_ARGS:
   NUL-terminated POSIX shm name
@@ -47,9 +47,11 @@ MAILBOX_OFF_CONTROL_CALLABLE_HASH:
   callable_hash_digest: uint8[32]
 ```
 
-The parent stages the materialization payload in POSIX shared memory. The shm
-name format is `simpler-cb-<pid>-<counter>`; it deliberately does not encode a
-callable slot.
+The native sender owns the POSIX shared memory named
+`simpler-cb-<pid>-<counter>`. Each child maps only for the duration of the
+read and copies the declared bytes before closing its mapping. The child
+does not register the name for cleanup with Python's resource tracker.
+The sender unlinks the name after the broadcast finishes.
 
 Unregister control:
 

@@ -1,57 +1,52 @@
 # The `host_build_graph` bind phases
 
-`host_build_graph` builds the whole task graph on the host before the device
-executes anything, so the host-side **`bind` stage** — argument copy-in,
-orchestration, the Graph Definition, and execution-image staging — is a first-class cost.
-The onboard launch owns image H2D enqueue after bind; that work is outside these
-bind segments, and enqueue duration does not measure device-copy completion.
-`bind` is the `chip.run.bind` `[STRACE]` span both runtimes emit; only this one
-subdivides it into **segments**, one `chip.run.bind.<segment>` span each. This
-page is what those segments are, how to measure them on the two decode networks that exercise
-them, and the traps that make a measurement wrong rather than merely noisy.
+`host_build_graph` builds the task graph on the host before device execution.
+The `chip.run.bind` span covers argument copy-in, orchestration and Graph image
+packing. The next span, `chip.run.publish_image`, includes execution-image
+staging. This page explains how to measure these prepare costs on two decode
+networks and where to account for device transfers.
 
 For the marker grammar and the tool's other views, see
 [host-trace.md](host-trace.md). For what the runtime records inside `host_orch`,
 see [host_build_graph's profiling levels](../../src/a2a3/runtime/host_build_graph/docs/profiling_levels.md).
 
-**A new lesson about measuring these phases belongs on this page.** The
-[`hbg-bind-phases`](../../.claude/skills/hbg-bind-phases/SKILL.md) skill holds the
-invocation and nothing else — it is loaded into context on every use — and
-[`hbg_bind_phases`](../../simpler_setup/tools/hbg/bind_phases.py) gets a comment
-only once the lesson is an invariant its code depends on.
+See [Host Swimlane](../../.claude/skills/host-swimlane/SKILL.md) for capture and
+export. The [phase parser](../../simpler_setup/tools/hbg/bind_phases.py) produces
+the multi-round statistics described below.
 
 ## What the segments are
 
-`SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one
-`chip.run.bind.<segment>` `[STRACE]` span per segment per bind, at depth 2 inside
-the `chip.run.bind` span:
+`SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one depth-2
+`chip.run.bind.<segment>` `[STRACE]` span per measured segment. Most run inside
+`chip.run.bind`. The `image_stage` segment keeps the same prefix but runs inside
+`chip.run.publish_image` after bind returns.
 
 | Segment | What it covers |
 | ------- | -------------- |
-| `args` | copying readable caller tensors in H2D, into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. The buffer grows to the high-water packed size and is reused, so a steady-state workload allocates no device memory here |
+| `args` | copying readable caller tensors in H2D into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. On A2/A3 HBG Program runs with a managed workspace and diagnostics disabled, each call stages read-only H2D inputs in a separate workspace block instead, and the retained buffer grows only to the writable H2D high-water. The buffers are reused, so a steady-state workload allocates no device memory here |
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
-| `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Definition packing and Graph task binding in `bind_graph_definitions` |
-| `graph_pack` | assembling this run's Definition section in `bind_graph_definitions` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Definition |
-| `image_stage` | snapshotting prerequisites and the compact execution image into run-owned host metadata. Onboard H2D queues during launch, outside this segment. Synchronous CPU transports copy in the same call; their timing is not the onboard staging cost |
+| `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
+| `graph_pack` | assembling this run's Graph image section in `bind_recorded_graphs` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Graph |
+| `image_stage` | Onboard runtimes snapshot prerequisites and the compact execution image into run-owned host metadata. Device transfers occur outside this segment. CPU transports without a staging callback copy synchronously here |
 | `arena_h2d` | historical synchronous H2D of the arena's copied zone and shared-memory image; retained for old traces, not emitted by the current image-staging path |
 | `host_view_close` | dropping the explicit HOST/NONE access registrations after host orchestration and recorder completion; no mapping or device-copy fallback is performed. Historical `count`, `bytes`, and `devcopy` attributes are no longer emitted |
 
 The parser's **control plane** label is the instrumented subtotal
 `host_orch + graph_pack + image_stage` for current logs (historical logs use
 `arena_h2d` instead), not the complete cost between "the
-caller's data is in place" and "the device can start". `bind_graph_definitions`
-runs after `BindHostOrch` is recorded: its Graph task binding is outside all
+caller's data is in place" and "the device can start". `bind_recorded_graphs`
+runs after the `BindHostOrch` span ends: its Graph task binding is outside all
 three segments, while its staging growth, header writes and spill copies are now
-inside `graph_pack`. A5's resident
-scheduler preparation and publication also have no dedicated segment. These
-costs still exist; the subtotal does not measure them. The < 1 ms target for the
-complete control plane cannot be accepted from this subtotal alone.
+inside `graph_pack`. The A5/A2A3 tensor heap planner and A5 resident scheduler
+preparation and publication also have no dedicated segment. These costs still
+exist; the subtotal does not measure them. The < 1 ms target for the complete
+control plane cannot be accepted from this subtotal alone.
 
 `args` scales with caller tensor bytes and is excluded from the subtotal.
 `host_view_close` stays excluded for historical mapped-view logs, although the
-current bind path has no device mappings to close. The enclosing `chip.run.bind`
-span is useful for checking work absent from the segments, but also includes
-`args` and other bind work; it is not a replacement control-plane metric.
+current bind path has no device mappings to close. The `chip.run.bind` span
+includes `args` and other bind work and ends before `image_stage`. Use it to
+check for work outside the measured segments.
 
 **Two kinds were retired from the set, not merely from the output.** `relocate`
 and `sm_h2d` dated from when the shared-memory image was relocated and copied on
@@ -60,7 +55,7 @@ Both were removed from `HostPhaseKind`. The parser keeps `arena_h2d` for
 historical input and `image_stage` for current input; it reports absent segments.
 
 **The subtotal is a sum of measured costs, not an interval.** On a successful
-A2/A3 bind with Definitions, execution follows this order (unmarked work is
+A2/A3 bind with Graphs, execution follows this order (unmarked work is
 shown in brackets):
 
 ```text
@@ -73,24 +68,32 @@ publish_run_image_impl:
   image_stage
 ```
 
-A5 additionally prepares resident scheduler state during bind. Both onboard
-runtimes snapshot prerequisites followed by the main image inside `image_stage`.
-Their H2D copies queue in that order in the later launch transaction, before the
-Runtime descriptor and entry fork. CPU transports without a staging callback
-retain synchronous publication inside this call. Neither route has a dedicated
-scheduler segment, and the onboard enqueue cost is outside `chip.run.bind`.
+**Where to measure onboard transfers.** The phase artifact excludes
+`image_stage` from the device upload lane. RTS always carries the runtime
+descriptor. The [image delivery path](../design/native-hbg-resource-reset.md)
+determines which costs to measure separately.
 
-`image_stage` is host preparation, not a device-upload clock anchor. The phase
-artifact excludes it from the upload projection. A skipped-device timing run
-measures the host snapshot but does not execute the later image upload. Do not
-compare its segment or subtotal directly with a historical `arena_h2d` result.
+- **A5 caller-owned runs with a device snapshot.** After the
+  `chip.run.prepare_execution` span, `simpler_prepare_caller_run` uploads the
+  prerequisites and image body together on a private stream and waits for
+  that H2D to finish. `simpler_submit_run_on_stream` queues D2D copies on the
+  caller stream. Eager execution and each replay restore the prerequisites
+  and then the body before the entry fork. AICPU restores the 128-byte header
+  from the RTS packet. Replay reuses the private snapshot.
+- **Full image in the RTS packet.** This includes A2/A3, A5 Program runs and
+  A5 caller-owned runs without a device snapshot. Any prerequisites are copied
+  from pinned host memory before the fork. An idle A5 Calendar Program run
+  with exclusive ownership can complete this step inside `chip.run.prepare_execution`.
 
-A5 native Graph includes the original Definitions, per-Definition plans and
-instance mappings in that scheduler image. It does not attach a Definition
-carrier to the AICPU launch package. Native planning and scheduler-image
+A prepare-only measurement includes any early publication performed during
+prepare. Use a caller-owned run to measure the private upload and wait.
+
+A5 Calendar builds schedule ranges on the Host and stages its scheduler image
+separately. The AICPU materializer reads the run's Graph images to bind each
+invocation's child arguments. Native planning and scheduler-image
 publication therefore remain outside `graph_pack`; that segment alone cannot
-measure the native Graph setup cost. The enclosing bind span and launch-side
-publication must be considered together.
+measure the native Graph setup cost. Include scheduler preparation and
+publication when measuring that cost.
 
 **Execution order, emission order and parser display order differ.** Each
 span's `ts` records execution time. The trace emits in `HostPhaseKind` order
@@ -120,7 +123,7 @@ device lock for the whole job (see
 | Entry point | standalone `main.py`, which owns its L2 `Worker` | standalone `main.py`, which owns its L3 `Worker` |
 | Devices | 1 | 2 (EP2/TP2) |
 | Host tasks (`host_orch tasks=`) | 47 | 129 |
-| Graph submissions (`graph_pack submissions=`/`defs=`) | 40, of 1 Definition | 86, of 8 Definitions |
+| Graph submissions (`graph_pack submissions=`/`graphs=`) | 40, of 1 Graph | 86, of 8 Graphs |
 | Graph boundary | 26 tensors | 118 tensors, 31 scalars |
 | First-run compile | seconds | **minutes** (369 kernel sources + an 11.6k-line orchestration) |
 | Parameters | device memory; valid fixture streamed once before all rounds | child memory, and `--skip-golden` leaves it uninitialized |
@@ -139,8 +142,8 @@ table — a bind's `host_orch` and `graph_pack` spans carry both.
 ## Recipe A — stable numbers, many rounds
 
 The ready-made invocation for either case lives in the
-[`hbg-bind-phases`](../../.claude/skills/hbg-bind-phases/SKILL.md) skill;
-`python -m simpler_setup.tools.hbg.bind_phases <log>` turns its log into
+[standalone driver examples](../../.claude/skills/host-swimlane/references/hbg-examples.md).
+`python -m simpler_setup.tools.hbg.bind_phases "$LOG"` turns its log into
 per-segment statistics. This section is what the switches mean and why the traps
 below exist.
 
@@ -151,15 +154,14 @@ sums** — the quietest bind is the closest this box gets to the machine's own c
 For "did a change move it", see [Comparing two branches](#comparing-two-branches)
 below; the answer there is not a minimum.
 
-Four switches and one flag make the measurement, and each is load-bearing:
+The standalone drivers execute the model. These settings control what is measured.
 
 | Switch | Why |
 | ------ | --- |
 | `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` | emits the segment spans at all |
 | `--log-level timing` | pins the level the report is read at, and is the only way it reaches the `[stamp]` line; TIMING is already the default, so this records a condition rather than enabling one |
 | `TORCH_DEVICE_BACKEND_AUTOLOAD=0` | keeps CPU golden imports from loading `torch_npu`; the `torch_backend_autoload` timing record confirms the effective setting and observed module state |
-| `SIMPLER_SKIP_DEVICE_RUN=1` | returns at `simpler_launch_run`, so the host path is measured without a working device run |
-| `--skip-golden` | with the device skipped the outputs a golden check compares are never produced. Qwen still streams its valid fixture once before the measured rounds; on dsv4 the flag also skips the 42.6 GiB-per-rank fixture upload |
+| `--skip-golden` | Qwen streams valid inputs and skips the reference comparison. Omit this flag for dsv4 so the driver initializes child memory from the fixture before launch. |
 
 **`--log-level` overrides a level that is already TIMING; it does not turn the
 records on.** There is one control point and it is the Python logger named
@@ -180,7 +182,7 @@ showing it — the same silent-mismatch failure the autoload record exists to
 prevent. Passing it puts the level in the stamp, where a `diff` of the two first
 lines catches a mismatch.
 
-SceneTest and the standalone Qwen driver emit one `torch_backend_autoload`
+SceneTest and both standalone drivers emit one `torch_backend_autoload`
 record per interpreter after torch-dependent argument preparation and before
 the first dispatch. `effective` reports the environment's dispatch-time intent
 using torch's current private autoload predicate; `torch_npu_loaded` reports the
@@ -189,38 +191,45 @@ after torch was imported. `raw` is the JSON-encoded environment value (`null`
 when unset); values longer than 64 characters carry their first 64 characters
 and `raw_truncated=true`, keeping the record single-line and bounded.
 
-**The dsv4 driver is neither of those two, so a dsv4 log carries no such
-record** — `hbg_bind_phases` prints "backend-autoload state must be established
-before comparing this log" on every dsv4 measurement. The check below that this
-is the one condition already known to have produced a wrong number therefore has
-no in-log witness on that case; the `[stamp]` line is all a dsv4 A/B has, so both
-arms must be read off it by hand.
-
-**`SIMPLER_SKIP_DEVICE_RUN` is presence-based.** `SIMPLER_SKIP_DEVICE_RUN=0` still
-skips; `unset` it. It is a temporary handle from the dsv4 bring-up and is deleted
-once that case's device execution works.
-
 Both cases now run through standalone `main.py` drivers. Qwen owns its L2
 `Worker` in the invoked process, while dsv4 owns its L3 `Worker`; neither needs
 module-runner `--runtime` / `--level` forwarding to expose the segment spans.
 
 A 2-rank case emits one bind per rank per round, so six rounds is twelve binds.
-Pass `--rounds` to the parser so it infers the rank count and drops one cold bind
-*per rank* rather than one in total.
+Pass `--rounds` to the driver. The parser identifies ranks by process ID and
+drops the first bind of each rank by default.
 
-A skipped run still writes `host_phase_records.jsonl`, so Recipe B works without
-touching the device. Every phase in that artifact is produced on the host during
-bind, so the skip path writes it exactly as the device-run teardown does; what
-gates it is Recipe B's three conditions, none of which is the device.
+### Measure onboard bind without submitting the kernel
+
+Set `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` before initializing the worker.
+In a native HBG benchmark, use an initialized context, a registered callable,
+fresh run storage, a valid descriptor and a nonempty `config.output_prefix`.
+
+```cpp
+int rc = simpler_prepare_run(ctx, run, callable_id, args, &config, &descriptor);
+if (rc == 0) {
+    rc = simpler_finalize_run_with_delivery(ctx, run, 0);
+}
+```
+
+Check `rc` for preparation or cleanup failures. Finalization releases the slot
+even if the diagnostic file cannot be written. Confirm that
+`<output_prefix>/host_phase_records.jsonl` contains a new record for this
+invocation before reporting timings.
+This sequence skips the model kernel and delivers no outputs. Preparation
+can allocate device buffers, copy inputs and publish an A5 Calendar image.
+On a cold A5 Program context it can also launch `simpler_aicpu_query_topology`
+and synchronize its stream. This probe counts toward cold preparation time.
+Use the normal launch, wait and finalize sequence for device latency and
+output checks.
 
 ### Reading the segments out
 
-The parser does this grouping; read it out by hand only to check something it does
-not report. The log lands in `outputs/hbg_bind_stats_<sha>.log` unless `-o` names
-it:
+The parser groups the segments automatically. To inspect the raw spans,
+use the numbers-mode command log from the skill.
 
 ```bash
-grep -oE 'name=chip\.run\.bind\.[a-z0-9_]+ ts=[0-9]+ dur=[0-9]+[^[]*' outputs/hbg_bind_stats_<sha>.log
+grep -oE 'name=chip\.run\.bind\.[a-z0-9_]+ ts=[0-9]+ dur=[0-9]+[^[]*' "$LOG"
 ```
 
 The character class has to admit digits, or it drops every `arena_h2d` — the
@@ -229,28 +238,28 @@ execution-image snapshot, not an executed H2D.
 
 Each span carries `ts` (a `CLOCK_MONOTONIC` timestamp), `dur`, `pid` and `inv`,
 plus the segment's own attributes — the six kernel counters on all of them, then
-`tasks=` and `heap_used=` on `host_orch`, `defs=`, `bytes=`, `submissions=` and
+`tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
+`graphs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
-`(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
-the enclosing `chip.run.bind` allocated, and two ranks writing one stream cannot
-be confused for each other. Sum the control-plane segments **within each bind**
+`(pid, inv)`**. The Host logger assigns `inv` to the enclosing `chip.run`
+invocation. The process ID keeps ranks that write to one stream distinct. Sum the control-plane segments **within each bind**
 and take the minimum of those sums. Never sum minima taken across binds; that
 total belongs to no bind and can point the wrong way (see below).
 
-**`spilled=` should be 0 on every bind but the first.** It counts the Definition
-objects the recorders could not build inside the retained staging, which
-`bind_graph_definitions` copies into staging before publication. The count is
+**`spilled=` should be 0 on every bind but the first.** It counts the framed Graph images the recorders could not build inside the retained staging, which
+`bind_recorded_graphs` copies into staging before publication. The count is
 reported on `graph_pack`, and that host copy is inside its timing window.
 The first bind of a process has nothing retained and so spills all of them; a later bind that still spills means the run's
-Definitions outgrew the high-water mark the previous one left, and the copies are
+Graphs outgrew the high-water mark the previous one left, and the copies are
 back. It is not spelled `copied=` on purpose: on `image_stage` that name means a
 zone, not a count.
 
 **A segment's `bytes=` describes its named operation, not a total transfer
-counter.** `graph_pack` counts the Definition objects it packs. `image_stage`'s
+counter.** `graph_pack` counts the framed Graph images it packs. `image_stage`'s
 `bytes=` describes the main image, partitioned by `copied=` and `sm=`; prerequisite
 metadata can also be snapshotted in the interval but is not part of that image
-size. These are host-staged bytes, not completed H2D bytes. A Graph invocation's
+size. On A5 the private upload includes prerequisites and excludes the
+128-byte header, so use the actual transfer size for bandwidth. A Graph invocation's
 boundary values live inside `sm=` with the outer Graph task's ordinary argument
 pools. `shared_mem` also reports that image's size; neither figure is an additional
 device copy count. Historical `arena_h2d` logs measured the synchronous main-image
@@ -280,8 +289,8 @@ alongside". `cpu_ns` uses `CLOCK_THREAD_CPUTIME_ID` for the calling thread and w
 everywhere.
 
 ```bash
-python -m simpler_setup.tools.phase_time_split <log>          # cold and warm, per segment
-python -m simpler_setup.tools.phase_time_split <log> --phase host_orch
+python -m simpler_setup.tools.phase_time_split "$LOG"          # cold and warm, per segment
+python -m simpler_setup.tools.phase_time_split "$LOG" --phase host_orch
 ```
 
 **CPU time comes from per-thread clocks and never from rusage.** `ru_utime` and
@@ -300,11 +309,10 @@ split is what let a page-fault tail be chased three times on a segment whose fau
 were on threads with spare parallelism — see
 [`docs/investigations/2026-08-host-orch-phase-tail-is-page-faults.md`](../investigations/2026-08-host-orch-phase-tail-is-page-faults.md).
 
-Device wall clock for the same rounds comes from the `[STRACE]` markers, on a run
-that did not skip the device:
+The standalone drivers emit device wall time for the same rounds in the `[STRACE]` markers.
 
 ```bash
-grep -oE 'device_wall ts=0 dur=[0-9]+' <log> | \
+grep -oE 'device_wall ts=0 dur=[0-9]+' "$LOG" | \
   awk -F'dur=' '{printf "%.2f\n", $2/1e6}' | sort -n
 ```
 
@@ -313,26 +321,25 @@ grep -oE 'device_wall ts=0 dur=[0-9]+' <log> | \
 A branch comparison is a different measurement from a single reading, and two of
 its failure modes have already produced wrong answers on this box.
 
-**Image staging and image transfer are different measurement scopes.** Current
-`image_stage` measures run-owned host snapshotting. Historical `arena_h2d`
-measured a synchronous main-image copy. Moving image H2D to the existing launch
-transaction removes that device-transfer cost from bind; a lower bind subtotal
-alone does not prove lower end-to-end latency. The parser recognizes both names
-and warns on `image_stage` reports. Their costs and subtotals are not comparable
-across this boundary; measure launch publication and completion separately.
+**Compare matching timing scopes.** Historical `arena_h2d` measured a
+synchronous main-image copy. Current onboard `image_stage` measures host
+snapshotting. The parser warns on `image_stage` reports and rejects mixed
+scopes. For end-to-end comparisons, include the full prepare call, submission
+and device completion. Report the one-time private upload and wait separately
+from per-replay costs. Enqueue time alone cannot establish copy completion.
 
 **Check source coverage before comparing identically named segments.** This
 segment's scope has moved twice, and a log carries only the name. At #2353 the
-segment was called `graph_upload` and changed from Definition packing/binding
+segment was called `graph_upload` and changed from Graph image packing/binding
 plus H2D to just the publication copy, leaving packing outside `host_orch`,
 `graph_upload` and `arena_h2d` — it had not disappeared or moved into another
-one of those segments. This PR renames it `graph_pack` and brings that packing
-back inside it, while the H2D leaves entirely: the Definition bytes now ride the
-AICPU launch arguments. So the segment has held three different scopes, and the
+one of those segments. Today's `graph_pack` measures packing only. A2/A3
+delivers Graph images in the AICPU launch arguments. A5 stages its scheduler
+image separately. The segment has held three different scopes, and the
 parser, which matches names, can detect none of them. Across either boundary,
 neither the segment nor the reported control-plane total is a comparable
 host-cost metric, even with identical commands and case counts. A log written
-before this PR carries `graph_upload`, which the current parser reports as an
+before the rename carries `graph_upload`, which the current parser reports as an
 unknown segment and leaves out of its total — so an old log's total is not
 merely differently scoped, it is also missing that segment's time. Use matching
 instrumentation in both arms, or report the separate scopes without claiming an
@@ -363,7 +370,7 @@ larger than most effects worth measuring. Alternate instead —
 `base, measure, base, measure` — which gives one minimum-of-sums per arm per
 repetition, and require the delta between them to **agree in sign across the
 repetitions**. A repetition that disagrees says the run was contended, not that
-the effect is small: on one dsv4 bind the Definition segment came out +0.46 ms against
+the effect is small: on one dsv4 bind the Graph segment came out +0.46 ms against
 −0.20 ms on the other three, and the same bind carried a run whose `sm_h2d` was
 5.93 ms against a 0.6 ms norm.
 
@@ -393,31 +400,27 @@ work answers in one run what a duration comparison cannot answer in ten.
 
 The summed `host-orch phase=` lines cannot be placed on a timeline inside
 `host_orch`: they are cost shares. The per-event view comes from the runtime's
-per-producer record pool, written to `outputs/<case>_<ts>/host_phase_records.jsonl` —
-one record per orchestrator operation, each with its own interval.
+per-producer record pool. Each orchestrator operation has its own interval.
+Qwen writes `host_phase_records.jsonl` in its case directory. The dsv4 driver
+uses an L3 worker with two chip ranks. Each rank writes its own file under
+`rank0/d0` or `rank1/d0` in the same case directory.
 
 Three conditions must all hold, and the first two produce an empty result
 silently:
 
-1. **`SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`**, which is what arms the pool.
-   `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` does not: it gates the summed
-   the segment spans alone, so Recipe A's environment collects no records.
-2. **A diagnostic flag must be on**, because that is what makes
-   `CallConfig.output_prefix` non-empty. `--enable-scope-stats` is the cheapest
-   choice when only Host phase records are needed. `--enable-chip-swimlane` is
-   also supported for same-host L3 and writes each ChipWorker capture below a
-   separate `rankN/dN` directory, but it collects substantially more data.
+1. **`SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`** arms the pool.
+   `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` alone collects segment spans.
+2. **A diagnostic flag must be on** for the standalone drivers to set
+   `CallConfig.output_prefix`. Both accept `--enable-pmu 2` and
+   `--enable-scope-stats`. Only the Qwen driver exposes `--enable-chip-swimlane`.
 3. **`--rounds` must be 1.** `rounds > 1` force-disables every diagnostic flag —
    this one does warn, `<flag> disabled: --rounds > 1` per flag
    ([`simpler_setup/scene_test.py`](../../simpler_setup/scene_test.py)), but the
    warning sits in a log whose run otherwise passed.
 
-The device run may be skipped or may fail; neither costs you the artifact. Every
-phase recorded is host work done during bind, so both `SIMPLER_SKIP_DEVICE_RUN`
-and the device-run teardown write it. That is what lets a case whose device
-execution does not complete still yield its prepare timing — and it is why a
-swimlane for a case that hangs on device is cheaper to take with the variable set
-than to take by waiting out the stall.
+Device teardown exports the host records collected during bind. For a
+[prepare-only measurement](#measure-onboard-bind-without-submitting-the-kernel),
+finalization attempts the same export before releasing the slot.
 
 **The flag that satisfies condition 2 also moves the log.** A non-empty
 `CallConfig.output_prefix` enables one transient Host-log spool for the whole
@@ -438,23 +441,15 @@ log_dir.mkdir(parents=True, exist_ok=True)
 _set_host_log_directory(str(log_dir))
 ```
 
-The skill's timeline mode uses that prebound directory and finishes with
+Use the [timeline recipe](../../.claude/skills/host-swimlane/references/hbg-examples.md#driver-modes)
+to check fresh records for every rank in the case directory `$D`. Each pass
+must have nonempty records, zero drops and a host `chip.run.bind` span with
+the same `(pid, inv)`. Validate the JSONL files before running `host_trace` because malformed
+lines can be skipped during parsing.
 
-```bash
-D=outputs/<case>_<ts>
-H="$D/full_host_logs"  # SIMPLER_FULL_HOST_LOG_DIR used by the runner above
-cat "$LOG" "$H"/host.*.log > "$D/bind_timeline.log"
-python -m simpler_setup.tools.strace_timing "$D/bind_timeline.log" \
-    --host-phase-records "$D/host_phase_records.jsonl" \
-    --swimlane "$D/host_swimlane.json"
-```
-
-Load the JSON in [Perfetto](https://ui.perfetto.dev) or `chrome://tracing`. Each
-rank is its own pid lane, and every record is drawn inside its
-`chip.run.bind`. The same command with the dsv4 log and its records file gives
-the two-rank version; `dropped` in the artifact's header says whether the pool
-truncated anything (it is 0 for both cases: 337 records for qwen, 1887 per rank
-for dsv4).
+Load `$D/host_swimlane.json` in [Perfetto](https://ui.perfetto.dev) or
+`chrome://tracing`. Each rank has its own pid lane. The reference captures
+had no drops, with 337 records for Qwen and 1887 per rank for dsv4.
 
 ## Reading the result
 
@@ -473,10 +468,31 @@ computation, tensormap registration, scope bookkeeping — are 22% of `host_orch
 on qwen and 25–30% on dsv4, and they are the second-largest item inside it.
 Subtract the records' sum from the segment to see them.
 
-**`heap_used=` on `host_orch` is the run's real GM footprint**, so it is the
-metric for any change to allocation or to the Graph expansion pool. It is exact
-and repeatable — byte-identical across runs — which makes it a better regression
-signal than any duration on a shared box.
+On A5 and A2A3, `heap_raw=` is the orchestration bump usage, `heap_planned=`
+is the span used after pure-DAG lifetime reuse (zero added task dependencies),
+and `heap_plan_us=` is the standalone planner duration measured outside the
+`host_orch` interval. On the `host-orch: heap_plan` timing line, `reused=`
+counts buffers sharing storage within the run. `placement_cache_hit=1` means
+the planner reapplied offsets from a previous bind to the current task image.
+If allocating the cache key or saving a new placement fails, the planner
+uses the current bind's computed offsets and leaves the previous entry intact.
+`fallback=1` means the planner kept the raw layout.
+
+`estimated_host_bytes=` covers the ancestry matrix, additional ancestry rows,
+buffer records and lifetimes. It includes estimated work refused before
+allocation. A cache hit reports the estimate from the original placement,
+even though it skips building the ancestry matrix. Auxiliary containers,
+the retained cache and total process memory are outside this estimate.
+The configured heap capacity governs the reserved device region.
+WSE reports bump usage as `heap_used=`.
+
+**`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes
+the final aligned Graph output allocation and reports the byte count used for
+capacity validation. The timestamp and counters cover orchestration alone.
+If A5 orchestration completes and the bind stops before the layout is ready,
+`host_orch` still records the interval and omits `heap_used=`.
+The `heap=` value on A5 `static_arena` reports the configured capacity reserved
+by the context. Use `heap_used=` to compare the memory demand of different layouts.
 
 ## Traps
 
@@ -484,11 +500,10 @@ signal than any duration on a shared box.
 | ---- | ------- | ---------- |
 | Any diagnostic flag on (so, every Recipe B run) | `$LOG` has no `[STRACE]` markers at all, run passes | the output run moved the host log to the process-session spool; parse it before exit or prebind a persistent directory as shown above |
 | A `SceneTestCase` with `device_count > 1` run through the module runner | log has zero segment spans, test passes | give the child command `--runtime <rt> --level 3`; a standalone `main.py` case needs nothing |
-| `SIMPLER_SKIP_DEVICE_RUN=0` | run still skips the device, "PASSED" means nothing ran | `unset` the variable |
 | `--rounds 6` with `--enable-scope-stats` | no `outputs/<case>_<ts>/` artifacts, plus a `disabled: --rounds > 1` warning | one round for artifacts, many rounds for numbers |
 | Only `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` set for Recipe B | segment spans present, no `host_phase_records.jsonl` | the records are a separate switch: also export `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` |
 | Comparing a log with no `[stamp]` first line | the parser says so above the table | re-run it through the recipe; conditions cannot be recovered from memory |
-| Treating the parser total as the complete control plane | work outside the three segments looks like a host-side win | check the source coverage in both arms; the subtotal now includes Definition packing but still excludes Graph task binding, compact execution-image preparation and A5 scheduler work |
+| Treating the parser total as the complete control plane | work outside the three segments looks like a host-side win | check the source coverage in both arms; the subtotal now includes Graph image packing but still excludes Graph task binding, compact execution-image preparation and A5 scheduler work |
 | Subtracting timestamps for the control-plane subtotal | includes work outside the selected segments | sum the measured segments within each bind; they do not form a contiguous interval |
 | Summing per-segment minima by hand | a total no bind achieved; can invert the sign | read the tool's `total` row — the minimum of the per-bind sums |
 | `--rounds 1` for numbers | the tool refuses: every bind is a rank's warm-up | six rounds; `--keep-first` only to look at the cold bind deliberately |
@@ -503,7 +518,7 @@ signal than any duration on a shared box.
 **Historical measurement scope.** These numbers predate #2353, and the segment
 was named `graph_upload` when they were taken: its duration includes host
 preparation as well as H2D. #2353 then narrowed it to the publication copy
-alone, and this PR renamed it `graph_pack`, put preparation back inside it and
+alone, and a later change renamed it `graph_pack`, put preparation back inside it and
 removed its H2D. So the row below is neither the current segment's scope nor its
 name, and the current three-segment subtotal is not this table's. It is a record
 of the old measurement, not a current baseline; a smaller current value alone
@@ -545,10 +560,10 @@ meant to outlive it.
 † The total and three upload rows use the measurement scopes and segment names at
 that commit. Before the upload was restructured, `graph_upload`'s `bytes=` also
 counted the Graph submission block, `sm_h2d` was still a copy of its own, and
-`arena_h2d` was the copied zone alone. A run today has no `sm_h2d` kind at all,
-emits `graph_pack` rather than `graph_upload`, counts only the Definition objects
-in it, carries no submission block, and ships both remaining regions in
-`arena_h2d`. The segment name, the byte accounting and the timing boundaries have
+`arena_h2d` was the copied zone alone. Today `graph_pack` counts only the
+framed Graph images. `image_stage` accounts for the compact execution image,
+including its shared-memory region. Neither `sm_h2d` nor `arena_h2d` is emitted.
+The segment names, the byte accounting and the timing boundaries have
 all changed, so no row here is comparable to a current reading of the
 similarly-placed segment.
 
@@ -582,7 +597,5 @@ excluded from the control plane: they are copy-in and legacy mapping costs over
 the ~41–46 GB of weights, not graph dispatch. Current qwen runs retain the
 copy-in cost in `args` but close no mappings; moving dsv4's parameters to child
 memory left its bind copying in one 8-byte tensor, whose caller-buffer view also
-needs no mapping. And dsv4's device wall is absent because the case did not
-complete on device at the pinned commit — it is a completion case with no golden
-whose host path is what these numbers describe, which is also why
-`SIMPLER_SKIP_DEVICE_RUN` appears in its recipe.
+needs no mapping. The dsv4 execution did not complete on device at the pinned commit.
+Its historical figures cover host preparation only.

@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr NativeRunIdentity kIdentity{17, 23, 29, 1};
+constexpr NativeRunIdentity kIdentity{23, 29, 1};
 
 static_assert(!std::is_copy_constructible_v<LaunchPermit>);
 static_assert(!std::is_copy_assignable_v<LaunchPermit>);
@@ -29,7 +29,7 @@ static_assert(std::is_nothrow_move_constructible_v<LaunchReceipt>);
 
 TEST(NativeRunExecutionTest, IdentityMismatchDoesNotSubmit) {
     NativeRunIdentity other = kIdentity;
-    other.run_epoch++;
+    other.generation++;
     int submissions = 0;
 
     LaunchTransactionResult result = exact_launch_transaction(

@@ -62,9 +62,9 @@ TEST(ChipSwimlaneAicoreTest, RecordIsAttributableToTheBufferItWasReservedFrom) {
     ChipSwimlaneAicoreTaskBuffer first{};
     ChipSwimlaneAicoreTaskBuffer second{};
     // Stand in for what AICPU's prime / aicore_rotate write before publishing.
-    first.run_epoch = 11;
+    first.recording_key = 11;
     first.local_seq = 0;
-    second.run_epoch = 22;
+    second.recording_key = 22;
     second.local_seq = 1;
 
     ChipSwimlaneActiveHead head{};
@@ -87,7 +87,7 @@ TEST(ChipSwimlaneAicoreTest, RecordIsAttributableToTheBufferItWasReservedFrom) {
     // record actually landed in — and check that this is the pre-rotation one.
     const ChipSwimlaneAicoreTaskBuffer *owner = (reserved == &first.records[0]) ? &first : &second;
     EXPECT_EQ(owner, &first) << "a mid-task rotation moved the record to the successor's buffer";
-    EXPECT_EQ(owner->run_epoch, 11u);
+    EXPECT_EQ(owner->recording_key, 11u);
     EXPECT_EQ(first.records[0].reg_task_id, 17u);
     EXPECT_EQ(second.records[0].reg_task_id, 0u) << "the commit leaked into the successor's buffer";
 
@@ -98,7 +98,7 @@ TEST(ChipSwimlaneAicoreTest, RecordIsAttributableToTheBufferItWasReservedFrom) {
     chip_swimlane_aicore_commit_task_record(next, simpler::ut::test_task_id(0x5678), 18, 200, 220, 280);
     const ChipSwimlaneAicoreTaskBuffer *next_owner = (next == &first.records[0]) ? &first : &second;
     EXPECT_EQ(next_owner, &second);
-    EXPECT_EQ(next_owner->run_epoch, 22u);
+    EXPECT_EQ(next_owner->recording_key, 22u);
 }
 
 // `current_buf_seq` is the rotation generation AICore latches against, and
@@ -109,8 +109,8 @@ TEST(ChipSwimlaneAicoreTest, RecordIsAttributableToTheBufferItWasReservedFrom) {
 TEST(ChipSwimlaneAicoreTest, RotationGenerationAloneDrivesTheBufferReload) {
     ChipSwimlaneAicoreTaskBuffer first{};
     ChipSwimlaneAicoreTaskBuffer second{};
-    first.run_epoch = 7;
-    second.run_epoch = 7;  // same run: identity cannot be what triggers a reload
+    first.recording_key = 7;
+    second.recording_key = 7;  // same run: identity cannot be what triggers a reload
 
     ChipSwimlaneActiveHead head{};
     head.current_buf_ptr = reinterpret_cast<uint64_t>(&first);

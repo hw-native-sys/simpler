@@ -25,13 +25,16 @@ from ._helpers import (
 )
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids):
     chip_callable = build_chip_callable(st_platform)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(st_device_ids[0])],
         num_sub_workers=0,
         platform=st_platform,

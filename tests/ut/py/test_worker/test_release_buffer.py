@@ -13,14 +13,13 @@ L3+ tracking hooks the four dispatch entry points that hand a Tensor arg to anot
 ``Orchestrator.submit_next_level`` / ``.submit_next_level_group`` / ``.submit_sub`` /
 ``.submit_sub_group``, device-free via the same fake-C++-orchestrator harness
 ``test_child_addr_guard.py`` already established. L2's direct-chip dispatch
-(``_submit_l2_locked``) is a separate run-id namespace that never touches
-``_accepted_run_handles``/``_submit_mu`` at all, so it gets its own parallel tracking dict
-(``_chip_run_touched_identities``, mirroring ``_chip_runs``' own add/remove lifecycle) and its
-own independent check in ``release_buffer``.
+(``_submit_l2_locked``) tracks identities in ``_chip_run_touched_identities`` so
+``release_buffer`` can reject a live use even before the native run is accepted.
 """
 
 from __future__ import annotations
 
+import struct
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -28,11 +27,13 @@ from unittest.mock import MagicMock
 import pytest
 from _task_interface import DataType, TensorArgType
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import RunHandle, Worker, _RunResources
+from simpler.remote_l3_protocol import ControlName
+from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
+from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
-from ._harness import ObservedCondition, fake_chip_l3
+from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
 
 _F32 = 0  # DataType.FLOAT32 value
 _OID = mint_owner_instance_id()
@@ -60,11 +61,38 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
         return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,))
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake_require_handle)
-    monkeypatch.setattr(Worker, "_prepare_ccu_submission", lambda _self, _handle, _workers, args, **_kwargs: args)
     return Orchestrator(MagicMock(), w)
 
 
 class TestTouchedIdentityTracking:
+    def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
+        w = _l3()
+        o = _fake_orchestrator(w, monkeypatch)
+        first = create_host_shared_buffer(64, _OID, buffer_id=1)
+        second = create_host_shared_buffer(64, _OID, buffer_id=2)
+        try:
+            args = _buffer_args(first)
+
+            def submit(values):
+                w._building_run_resources = _RunResources()
+                o.submit_next_level(object(), values, worker=0)
+                return w._building_run_resources.touched_identities
+
+            previous = submit(args)
+            assert submit(args) == {first.identity}
+            replacement = second.tensor((16,), DataType.FLOAT32)
+            assert submit(args._with_tensor_views({0: replacement})) == {second.identity}
+            args.add_tensor(replacement)
+            assert submit(args) == {first.identity, second.identity}
+            args.clear()
+            args.add_tensor(replacement)
+            args.add_tensor(replacement)
+            assert submit(args) == {second.identity}
+            assert previous == {first.identity}
+        finally:
+            first.close()
+            second.close()
+
     def test_submit_next_level_records_touched_identity(self, monkeypatch):
         w = _l3()
         o = _fake_orchestrator(w, monkeypatch)
@@ -177,7 +205,153 @@ def _l3_with_registered_buffer(nbytes: int = 64):
     return w, buf
 
 
+def _mpi_l3():
+    w = _l3()
+    w._mpi_direct_worker_ids = [0]
+    w._worker = MagicMock()
+    w._lifecycle = _Lifecycle.READY
+    return w
+
+
+class TestDirectMPIHostLifetime:
+    @pytest.mark.parametrize("to_device", [True, False], ids=["h2d", "d2h"])
+    def test_copy_pins_only_the_live_host_mapping(self, monkeypatch, to_device):
+        w = _mpi_l3()
+        host = w.create_buffer(16)
+        try:
+            with host.host_view() as view:
+                view[2:6] = b"send"
+            host.access = AccessMode.READ if to_device else AccessMode.WRITE
+            calls = []
+
+            def control(_worker_id, command, payload):
+                if command == ControlName.ALLOC_L2_DEVICE_BUFFER:
+                    return struct.pack("<QQ", 10, 1)
+                calls.append(command)
+                with pytest.raises(BufferError, match="live CPU exports"):
+                    host.close()
+                if to_device:
+                    assert payload.endswith(b"send")
+                return b"recv" if not to_device else b""
+
+            monkeypatch.setattr(w, "_mpi_device_control", control)
+            device = w.device_memory(worker_id=0).malloc(16)
+            if to_device:
+                w.copy_to(device, host, dst_offset=1, src_offset=2, nbytes=4)
+            else:
+                w.copy_from(host, device, dst_offset=3, src_offset=2, nbytes=4)
+                assert host.shm is not None
+                written = host.shm.buf
+                assert written is not None
+                with written:
+                    assert bytes(written[3:7]) == b"recv"
+            assert calls == [ControlName.COPY_TO_REMOTE if to_device else ControlName.COPY_FROM_REMOTE]
+            host.close()
+            with pytest.raises(ValueError, match="live"):
+                if to_device:
+                    w.copy_to(device, host, nbytes=0)
+                else:
+                    w.copy_from(host, device, nbytes=0)
+            assert len(calls) == 1
+        finally:
+            host.close()
+
+    @pytest.mark.parametrize("abandon", [False, True], ids=["fenced", "abandoned"])
+    def test_staged_host_tensor_lives_until_native_fence_or_teardown(self, monkeypatch, abandon):
+        w = _mpi_l3()
+        o = _fake_orchestrator(w, monkeypatch)
+        w._orch = o
+        chip = SimpleNamespace(sig_count=1, sig=lambda _i: ArgDirection.OUT)
+        monkeypatch.setattr(w, "_resolve_handle", lambda *_args, **_kwargs: SimpleNamespace(target=chip))
+        host = w.create_buffer(64)
+
+        def build(orch, _args, _cfg):
+            args = TaskArgs()
+            args.add_tensor(host.tensor((16,), DataType.FLOAT32), TensorArgType.OUTPUT)
+            orch.submit_next_level(object(), args, worker=0)
+            if abandon:
+                raise ValueError("stop graph")
+
+        try:
+            if abandon:
+                o._o._fail_run_submission.side_effect = RuntimeError("no cancellation acknowledgement")
+                # A lost acknowledgement alone cannot establish that the native fence is still pending.
+                o._o._run_done.return_value = False
+                o._o._run_cancel_cleanup_failed.return_value = False
+                with pytest.raises(ValueError, match="stop graph"):
+                    w._submit_l3_locked(build, None, CallConfig())
+                o._o._wait_run.assert_not_called()
+                o._o._release_run.assert_not_called()
+            else:
+                handle = w._submit_l3_locked(build, None, CallConfig())
+            with pytest.raises(BufferError, match="live CPU exports"):
+                host.close()
+            if abandon:
+                native = w._worker
+                assert isinstance(native, MagicMock)
+
+                def native_close():
+                    with pytest.raises(BufferError, match="live CPU exports"):
+                        host.close()
+                    if native.close.call_count == 1:
+                        raise RuntimeError("native close unconfirmed")
+
+                native.close.side_effect = native_close
+                with pytest.raises(RuntimeError, match="native close unconfirmed"):
+                    w.close()
+                with pytest.raises(BufferError, match="live CPU exports"):
+                    host.close()
+                w.close()
+            else:
+                handle.wait()
+                host.close()
+            assert host.closed
+        finally:
+            host.close()
+
+
 class TestReleaseBuffer:
+    @pytest.mark.parametrize("grouped", [False, True], ids=["separate-runs", "group"])
+    def test_equal_task_args_retain_their_own_buffers(self, monkeypatch, grouped):
+        class BatchArgs(TaskArgs):
+            def __hash__(self):
+                return 7
+
+            def __eq__(self, other):
+                return isinstance(other, BatchArgs)
+
+        w, first = _l3_with_registered_buffer()
+        w._chip_shms.append(MagicMock())
+        second = w._create_buffer_locked(64)
+        o = _fake_orchestrator(w, monkeypatch)
+        handle = RunHandle(w, run_id=2, keepalive=())
+        try:
+            a, b = BatchArgs(), BatchArgs()
+            a.add_tensor(first.tensor((16,), DataType.FLOAT32))
+            b.add_tensor(second.tensor((16,), DataType.FLOAT32))
+            assert a is not b and a == b
+            if not grouped:
+                w._building_run_resources = _RunResources()
+                o.submit_next_level(object(), a, worker=0)
+                assert w._building_run_resources.touched_identities == {first.identity}
+
+            handle._resources = _RunResources()
+            w._building_run_resources = handle._resources
+            if grouped:
+                o.submit_next_level_group(object(), [a, b], workers=[0, 1])
+            else:
+                o.submit_next_level(object(), b, worker=0)
+            w._building_run_resources = None
+            w._accepted_run_handles.add(handle)
+            with pytest.raises(RuntimeError, match="in-flight run"):
+                w.release_buffer(second)
+            expected = {first.identity, second.identity} if grouped else {second.identity}
+            assert handle._resources.touched_identities == expected
+        finally:
+            w._accepted_run_handles.discard(handle)
+            first.close()
+            second.close()
+
     def test_rejects_a_buffer_a_submitted_sub_task_still_names(self, monkeypatch):
         # End to end over the pair, rather than each half alone: submit_sub records into the open
         # run's resources, and release_buffer reads them off the accepted handle. The recording has
@@ -304,46 +478,34 @@ class TestReleaseBuffer:
         assert not buf.closed  # correctly rejected once it could finally check -- not released mid-race
 
 
-class _FakeChipImpl:
-    """Stands in for ChipWorker._impl: records the dispatch, hands back a run object whose only
-    used surface is .wait() (never exercised by these tests, kept for interface completeness)."""
-
-    def __init__(self):
-        self.calls: list[tuple[int, object, object]] = []
-        self._execution_environment = None
-
-    def _submit_chip_run_direct(self, callable_id, chip_args, cfg):
-        self.calls.append((callable_id, chip_args, cfg))
-        return SimpleNamespace(wait=lambda timeout: True)
-
-    def _validate_execution_context(self):
-        pass
-
-
-def _l2_with_registered_buffer(nbytes: int = 64):
-    """An L2 Worker (its own chip, no fork needed) plus one buffer already registered in
-    w._buffers, the way Worker.create_buffer() would leave it."""
+@pytest.fixture
+def l2_buffer():
     w = Worker(level=2)
     w._chip_worker = _FakeChipImpl()
-    buf = w._create_buffer_locked(nbytes)
-    return w, buf
+    buf = w._create_buffer_locked(64)
+    yield w, buf
+    registry = w._chip_import_registry
+    w.close()
+    assert buf.closed and buf.unlinked
+    if registry is not None:
+        assert registry.host_mappings not in _live_registries
 
 
 class TestL2TouchedIdentityTracking:
-    def test_submit_l2_locked_records_touched_identity(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_submit_l2_locked_records_touched_identity(self, l2_buffer):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         assert handle._run_id is not None
         assert w._chip_run_touched_identities[handle._run_id] == {buf.identity}
 
-    def test_submit_l2_locked_with_no_args_is_empty(self):
-        w, _buf = _l2_with_registered_buffer()
+    def test_submit_l2_locked_with_no_args_is_empty(self, l2_buffer):
+        w, _buf = l2_buffer
         handle = w._submit_l2_locked(3, None, CallConfig())
         assert handle._run_id is not None
         assert w._chip_run_touched_identities[handle._run_id] == set()
 
-    def test_finalize_run_handle_clears_l2_touched_identities(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_finalize_run_handle_clears_l2_touched_identities(self, l2_buffer):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         run_id = handle._run_id
         assert run_id in w._chip_runs
@@ -353,33 +515,36 @@ class TestL2TouchedIdentityTracking:
         assert run_id not in w._chip_run_touched_identities
 
     @pytest.mark.parametrize("recovery_required", [False, True])
-    def test_failed_run_keeps_touched_identity_until_cleanup_proof(self, recovery_required):
-        w, buf = _l2_with_registered_buffer()
+    def test_failed_run_keeps_touched_identity_until_cleanup_proof(self, l2_buffer, recovery_required):
+        w, buf = l2_buffer
         handle = w._submit_l2_locked(3, _buffer_args(buf), CallConfig())
         run_id = handle._run_id
         assert run_id is not None
         native = w._chip_runs[run_id]
         native._owner_recovery_required = recovery_required
-        native.lane_poisoned = False
-        w._finalize_run_handle(handle, run_id, RuntimeError("device execution failed"))
+        assert not native.lane_poisoned
+        failure = RuntimeError("device execution failed")
+        w._finalize_run_handle(handle, run_id, failure)
         assert run_id not in w._chip_runs
         if recovery_required:
             assert w._chip_run_touched_identities[run_id] == {buf.identity}
             with pytest.raises(RuntimeError, match="in-flight L2 run"):
                 w.release_buffer(buf)
             assert not buf.closed
+            # The fake owner must close its context before releasing an unproven Host use.
+            w._ordered_cleanup_error = failure
         else:
             assert run_id not in w._chip_run_touched_identities
             w.release_buffer(buf)
             assert buf.closed
 
-    def test_publishes_touched_identities_before_dispatch_not_after(self):
+    def test_publishes_touched_identities_before_dispatch_not_after(self, l2_buffer):
         # _submit_l2_locked must publish _chip_run_touched_identities BEFORE calling
         # _submit_chip_run_direct, not after -- otherwise a release_buffer() landing in the
         # window between dispatch and publication would see no entry for a run already
         # running on the chip. Block dispatch mid-call and confirm release_buffer already
         # sees (and rejects on) the identity at that point, not only after dispatch returns.
-        w, buf = _l2_with_registered_buffer()
+        w, buf = l2_buffer
         entered_dispatch = threading.Event()
         proceed = threading.Event()
 
@@ -403,14 +568,14 @@ class TestL2TouchedIdentityTracking:
             submit_thread.join(timeout=5)
         assert not buf.closed
 
-    def test_publishes_touched_identities_before_materializing_not_after(self, monkeypatch):
+    def test_publishes_touched_identities_before_materializing_not_after(self, l2_buffer, monkeypatch):
         # _submit_l2_locked must publish _chip_run_touched_identities BEFORE calling
         # _materialize_l2_args, not just before dispatch -- _materialize_l2_args is what
         # populates self._chip_import_registry, the very cache release_buffer()'s broadcast
         # pops. A release racing the window between materialize and publication would see no
         # entry, pass its check, and pop a mapping a dispatch already in progress just cached.
         # Block materialize mid-call and confirm release_buffer already rejects at that point.
-        w, buf = _l2_with_registered_buffer()
+        w, buf = l2_buffer
         entered_materialize = threading.Event()
         proceed = threading.Event()
         real_materialize = Worker._materialize_l2_args
@@ -436,8 +601,8 @@ class TestL2TouchedIdentityTracking:
 
 
 class TestReleaseBufferL2InFlight:
-    def test_rejects_while_an_l2_run_is_in_flight(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_rejects_while_an_l2_run_is_in_flight(self, l2_buffer):
+        w, buf = l2_buffer
         w._chip_run_touched_identities[1] = {buf.identity}
         with pytest.raises(RuntimeError, match="in-flight L2 run"):
             w.release_buffer(buf)
@@ -445,8 +610,8 @@ class TestReleaseBufferL2InFlight:
         buffer_id = int(buf.identity.buffer_id)
         assert w._buffers.get(buffer_id) is buf  # rejection must not half-apply the registry drop
 
-    def test_succeeds_once_the_l2_run_is_gone(self):
-        w, buf = _l2_with_registered_buffer()
+    def test_succeeds_once_the_l2_run_is_gone(self, l2_buffer):
+        w, buf = l2_buffer
         w._chip_run_touched_identities[1] = {buf.identity}
         del w._chip_run_touched_identities[1]
         w.release_buffer(buf)

@@ -16,7 +16,7 @@
 enum class SchedulerGraphBindingError : uint32_t {
     NONE = 0,
     NODE,
-    DEFINITION,
+    GRAPH_IMAGE,
     INSTANCE,
     TENSOR,
     SCALAR,
@@ -25,7 +25,7 @@ enum class SchedulerGraphBindingError : uint32_t {
 
 template <typename T>
 inline __aicore__ __gm__ const T *
-scheduler_definition_element(uint64_t base, uint64_t bytes, uint32_t offset, int32_t count, int32_t index) {
+scheduler_graph_image_element(uint64_t base, uint64_t bytes, uint32_t offset, int32_t count, int32_t index) {
     if (count <= 0 || index < 0 || index >= count || offset < sizeof(Graph) ||
         !scheduler_native_region_valid(bytes, offset, static_cast<uint64_t>(count), sizeof(T), alignof(T)))
         return nullptr;
@@ -88,8 +88,8 @@ inline __aicore__ bool scheduler_graph_relocate_tensor(
         const uint64_t capacity = out->bytes / element_bytes;
         if (out->origin > capacity || record.extent_elem_cache > capacity - out->origin) return false;
     } else if (space == static_cast<uint64_t>(TaskId::Space::SUB_TASK)) {
-        if (index > node.binding->source_index || record.buffer.addr > node.definition->required_heap ||
-            record.buffer.size > node.definition->required_heap - record.buffer.addr ||
+        if (index > node.binding->source_index || record.buffer.addr > node.graph_template->required_heap ||
+            record.buffer.size > node.graph_template->required_heap - record.buffer.addr ||
             record.buffer.addr > UINT64_MAX - instance.heap_base)
             return false;
         out->address += instance.heap_base;
@@ -128,33 +128,33 @@ scheduler_bind_graph_arguments(const SchedulerGraphAccess &graph, int64_t ref) {
     if (node.binding->kind == SchedulerNodeKind::TOP_KERNEL) return SchedulerGraphBindingError::NONE;
     if (node.binding->kind != SchedulerNodeKind::CHILD_KERNEL) return SchedulerGraphBindingError::NODE;
     auto *child = scheduler_native_child_plan_checked(graph, node);
-    if (child == nullptr) return SchedulerGraphBindingError::DEFINITION;
+    if (child == nullptr) return SchedulerGraphBindingError::GRAPH_IMAGE;
     const auto &instance = *node.instance;
-    const uint64_t definition_base = graph.scheduler_state_address + node.definition->definition_offset;
-    auto *definition = reinterpret_cast<__gm__ const Graph *>(definition_base);
-    if (instance.boundary_tensor_count != static_cast<uint32_t>(definition->boundary_tensor_count) ||
-        instance.boundary_scalar_count != static_cast<uint32_t>(definition->boundary_scalar_count) ||
-        node.definition->required_heap > UINT64_MAX - instance.heap_base ||
-        instance.args_base != instance.heap_base + node.definition->required_heap ||
-        (node.definition->args_bytes != 0 && (instance.args_base == 0 || instance.args_base % 64 != 0)) ||
-        node.definition->args_bytes > UINT64_MAX - instance.args_base)
+    const uint64_t graph_image_base = graph.scheduler_state_address + node.graph_template->graph_image_offset;
+    auto *recorded_graph = reinterpret_cast<__gm__ const Graph *>(graph_image_base);
+    if (instance.boundary_tensor_count != static_cast<uint32_t>(recorded_graph->boundary_tensor_count) ||
+        instance.boundary_scalar_count != static_cast<uint32_t>(recorded_graph->boundary_scalar_count) ||
+        node.graph_template->required_heap > UINT64_MAX - instance.heap_base ||
+        instance.args_base != instance.heap_base + node.graph_template->required_heap ||
+        (node.graph_template->args_bytes != 0 && (instance.args_base == 0 || instance.args_base % 64 != 0)) ||
+        node.graph_template->args_bytes > UINT64_MAX - instance.args_base)
         return SchedulerGraphBindingError::INSTANCE;
-    auto *task = scheduler_definition_element<SubTaskDefinition>(
-        definition_base, node.definition->definition_bytes, definition->off_sub_tasks, definition->task_count,
-        node.binding->source_index
+    auto *task = scheduler_graph_image_element<GraphSubTask>(
+        graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_sub_tasks,
+        recorded_graph->task_count, node.binding->source_index
     );
     if (task == nullptr || task->tensor_count != static_cast<int32_t>(child->tensor_count) ||
         task->scalar_count != static_cast<int32_t>(child->scalar_count) || task->tensor_offset < 0 ||
-        task->tensor_offset > definition->tensor_arg_count ||
-        task->tensor_count > definition->tensor_arg_count - task->tensor_offset || task->scalar_offset < 0 ||
-        task->scalar_offset > definition->scalar_arg_count ||
-        task->scalar_count > definition->scalar_arg_count - task->scalar_offset ||
+        task->tensor_offset > recorded_graph->tensor_arg_count ||
+        task->tensor_count > recorded_graph->tensor_arg_count - task->tensor_offset || task->scalar_offset < 0 ||
+        task->scalar_offset > recorded_graph->scalar_arg_count ||
+        task->scalar_count > recorded_graph->scalar_arg_count - task->scalar_offset ||
         (task->predicate_slot == 0) != (child->predicate_offset == SCHEDULER_NATIVE_NO_PREDICATE))
-        return SchedulerGraphBindingError::DEFINITION;
+        return SchedulerGraphBindingError::GRAPH_IMAGE;
     for (uint32_t i = 0; i < child->tensor_count; ++i) {
-        auto *record = scheduler_definition_element<simpler::hbg::TensorData>(
-            definition_base, node.definition->definition_bytes, definition->off_tensors, definition->tensor_arg_count,
-            task->tensor_offset + i
+        auto *record = scheduler_graph_image_element<simpler::hbg::TensorData>(
+            graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_tensors,
+            recorded_graph->tensor_arg_count, task->tensor_offset + i
         );
         SchedulerTensorBinding bound{};
         if (record == nullptr || !scheduler_graph_relocate_tensor(*record, node, &bound))
@@ -165,13 +165,13 @@ scheduler_bind_graph_arguments(const SchedulerGraphAccess &graph, int64_t ref) {
         scheduler_graph_store_tensor(dst, *record, bound);
     }
     for (uint32_t i = 0; i < child->scalar_count; ++i) {
-        auto *inheritance = scheduler_definition_element<GraphScalarInheritance>(
-            definition_base, node.definition->definition_bytes, definition->off_scalar_inheritance,
-            definition->scalar_arg_count, task->scalar_offset + i
+        auto *inheritance = scheduler_graph_image_element<GraphScalarInheritance>(
+            graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_scalar_inheritance,
+            recorded_graph->scalar_arg_count, task->scalar_offset + i
         );
-        auto *value = scheduler_definition_element<uint64_t>(
-            definition_base, node.definition->definition_bytes, definition->off_scalars, definition->scalar_arg_count,
-            task->scalar_offset + i
+        auto *value = scheduler_graph_image_element<uint64_t>(
+            graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_scalars,
+            recorded_graph->scalar_arg_count, task->scalar_offset + i
         );
         if (inheritance == nullptr || value == nullptr) return SchedulerGraphBindingError::SCALAR;
         GraphScalarInheritance local{};
@@ -191,9 +191,9 @@ scheduler_bind_graph_arguments(const SchedulerGraphAccess &graph, int64_t ref) {
         reinterpret_cast<__gm__ uint64_t *>(instance.args_base + child->scalars_offset)[i] = *value;
     }
     if (task->predicate_slot != 0) {
-        auto *predicate = scheduler_definition_element<GraphPredicate>(
-            definition_base, node.definition->definition_bytes, definition->off_predicates, definition->predicate_count,
-            task->predicate_slot - 1
+        auto *predicate = scheduler_graph_image_element<GraphPredicate>(
+            graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_predicates,
+            recorded_graph->predicate_count, task->predicate_slot - 1
         );
         SchedulerTensorBinding bound{};
         if (predicate == nullptr || !scheduler_graph_relocate_tensor(predicate->operand, node, &bound))

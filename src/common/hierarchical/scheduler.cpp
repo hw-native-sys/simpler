@@ -89,6 +89,8 @@ void reset_group_state_locked(TaskSlotState &state, GroupMemberState initial_mem
     std::fill(state.group_member_states.begin(), state.group_member_states.end(), initial_member_state);
     std::fill(state.group_member_outcomes.begin(), state.group_member_outcomes.end(), EndpointOutcome::SKIPPED);
     state.group_terminal_count.store(0, std::memory_order_relaxed);
+    state.pending_host_prepares = 0;
+    state.retained_stage_bytes = 0;
     state.group_failed = false;
     state.group_first_failure_index = -1;
     state.group_first_failure_message.clear();
@@ -117,13 +119,25 @@ void Scheduler::start(const Config &cfg) {
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
-    stop_requested_.store(false, std::memory_order_relaxed);
+    dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
 }
 
+void Scheduler::stop_dispatch_for_close() {
+    // Finish any queue-to-endpoint handoff. Keep progressing existing work
+    // and control replies until the owner has recovered child Host mappings.
+    std::lock_guard<std::mutex> lk(loop_mu_);
+    stop_dispatch_from_progress();
+}
+
+void Scheduler::stop_dispatch_from_progress() {
+    auto expected = DispatchMode::RUNNING;
+    dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release);
+}
+
 void Scheduler::request_stop() {
-    stop_requested_.store(true, std::memory_order_release);
+    dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -146,16 +160,11 @@ void Scheduler::stop() {
 
 void Scheduler::worker_done(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
-    // Recorded here, where the endpoint identity is still in hand, and applied
-    // when the whole run retires. This is a capacity report, not a task
-    // outcome, so it is taken whatever the outcome below turns out to be.
-    if (completion.admissible_run_resource_sets != 0 && cfg_.note_endpoint_capacity_cb) {
-        cfg_.note_endpoint_capacity_cb(completion.worker_id, completion.admissible_run_resource_sets);
-    }
     bool failure_reported = is_failure(completion.outcome);
     if (failure_reported && cfg_.on_task_failed_cb) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }
+    if (failure_reported) cfg_.manager->request_peer_cancel(s.run_id);
 
     // Group aggregation: only push to completion queue when ALL workers done
     if (s.is_group()) {
@@ -193,6 +202,7 @@ void Scheduler::worker_done(WorkerCompletion completion) {
                     }
                     s.group_failed = true;
                 }
+                s.retained_stage_bytes += terminal.retained_stage_bytes;
                 s.group_member_outcomes[static_cast<size_t>(index)] = terminal.outcome;
                 s.group_terminal_count.fetch_add(1, std::memory_order_acq_rel);
             } else {
@@ -220,6 +230,7 @@ void Scheduler::worker_done(WorkerCompletion completion) {
                 return;
             }
 
+            terminal.retained_stage_bytes = s.retained_stage_bytes;
             if (s.group_failed) {
                 int32_t failure_index = s.group_first_failure_index;
                 terminal.group_index = failure_index;
@@ -237,8 +248,15 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         completion = std::move(terminal);
     }
 
-    if (!failure_reported && is_failure(completion.outcome) && cfg_.on_task_failed_cb) {
-        cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
+    const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+    if (bytes) {
+        const size_t retained = completion.retained_stage_bytes;
+        if (retained) retained_stage_bytes_.fetch_add(retained);
+        staged_bytes_.fetch_sub(bytes - retained);
+    }
+    if (!failure_reported && is_failure(completion.outcome)) {
+        if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
+        cfg_.manager->request_peer_cancel(s.run_id);
     }
 
     {
@@ -261,6 +279,7 @@ void Scheduler::notify_ready() {
 // =============================================================================
 
 void Scheduler::run() {
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
 #if SIMPLER_HOST_STRACE
     // Iterations that neither drained nor dispatched, since the last iteration
@@ -278,7 +297,12 @@ void Scheduler::run() {
                 return !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
             };
             if (!cfg_.manager->any_busy()) {
-                const auto stall_deadline = reservation_stall_deadline();
+                auto stall_deadline = reservation_stall_deadline();
+                if (cfg_.transport_progress) {
+                    // Local readiness wakes the CV directly. An idle MPI peer has no local wake source.
+                    const auto mpi_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+                    if (!stall_deadline || mpi_deadline < *stall_deadline) stall_deadline = mpi_deadline;
+                }
                 if (stall_deadline.has_value()) {
                     completion_cv_.wait_until(lk, *stall_deadline, ready);
                 } else {
@@ -298,10 +322,12 @@ void Scheduler::run() {
         const uint64_t dispatched_before = dispatched_total_.load(std::memory_order_relaxed);
 #endif
 
+        if (cfg_.transport_progress) cfg_.transport_progress->poll();
+
         // Hold loop_mu_ across the entire slot-touching body so quiescent
         // compaction cannot free TaskSlotStates while on_task_complete or
         // dispatch_ready is still reading them.
-        std::lock_guard<std::mutex> loop_lk(loop_mu_);
+        std::unique_lock<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
 
@@ -325,7 +351,11 @@ void Scheduler::run() {
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
+            dispatch_ready(wake_advanced || drained != 0);
+        } else {
+            cfg_.manager->release_all_active_cohorts();
+        }
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -347,7 +377,7 @@ void Scheduler::run() {
 #endif
 
         // Exit when stop requested and all workers idle
-        if (stop_requested_.load(std::memory_order_acquire)) {
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
                 // Final drain
                 while (true) {
@@ -363,7 +393,10 @@ void Scheduler::run() {
                 break;  // loop_lk released on scope exit before exiting run()
             }
         }
+        loop_lk.unlock();
+        if (cfg_.transport_progress) cfg_.transport_progress->post();
     }
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_stopped();
 }
 
 // =============================================================================
@@ -394,6 +427,13 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
         producers = s.fanin_producers;
         if (failed) s.failure_message.swap(failure_message);
         s.state.store(failed ? TaskState::FAILED : TaskState::COMPLETED, std::memory_order_release);
+        if (s.completion) {
+            if (failed) {
+                s.completion->fail(s.failure_message);
+            } else {
+                s.completion->succeed();
+            }
+        }
     }
     for (TaskSlot consumer : consumers) {
         if (failed) {
@@ -483,23 +523,29 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     std::optional<RunId> run_snapshot;
     if (cfg_.active_run_cb) {
         RunId active_run = cfg_.active_run_cb();
-        if (active_run == INVALID_RUN_ID) return;
+        if (active_run == INVALID_RUN_ID) {
+            if (scan_preparable) dispatch_preparable_next_level_singles();
+            return;
+        }
         run_snapshot = active_run;
         cfg_.manager->activate_prepared_run(active_run);
     }
 
     // Group reservations and every queue pop in one pass belong to the same
     // whole-run FIFO head, even if a completion advances the head mid-pass.
+    NextLevelGroupDispatchResult last_group_result;
     bool group_arrived_between_phases = false;
     do {
-        const NextLevelGroupDispatchResult group_result = dispatch_next_level_group(run_snapshot);
-        update_reservation_stall(group_result);
+        last_group_result = dispatch_next_level_group(run_snapshot);
+        update_reservation_stall(last_group_result);
         if (cfg_.after_group_phase_cb) cfg_.after_group_phase_cb();
         group_arrived_between_phases = dispatch_next_level_singles(
-            group_result.reserved_worker_ids, run_snapshot, group_result.blocked_group_slot == INVALID_SLOT
+            last_group_result.reserved_worker_ids, run_snapshot, last_group_result.blocked_group_slot == INVALID_SLOT
         );
     } while (group_arrived_between_phases);
     dispatch_sub_ready(run_snapshot);
+    dispatch_targeted_sub_ready(run_snapshot);
+    if (run_snapshot) release_active_cohort_if_ready(*run_snapshot, last_group_result);
 
     // Publish the active run before staging successors: native endpoint FIFOs
     // order dispatch ids, and an inactive successor cannot lead its predecessor.
@@ -520,9 +566,6 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
         for (RunId early_launch : cfg_.early_launch_runs_cb()) {
             if (early_launch != INVALID_RUN_ID) (void)cfg_.manager->authorize_staged_launch(early_launch);
         }
-    } else if (cfg_.early_launch_run_cb) {
-        const RunId early_launch = cfg_.early_launch_run_cb();
-        if (early_launch != INVALID_RUN_ID) (void)cfg_.manager->authorize_staged_launch(early_launch);
     }
 }
 
@@ -533,7 +576,28 @@ bool claim_for_dispatch(TaskSlotState &s) {
     );
 }
 
-void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared) {
+bool Scheduler::stage_budget_exhausted(size_t bytes) const {
+    return bytes && retained_stage_bytes_.load() > RemoteTaskArgsSidecar::STAGE_BUDGET - bytes;
+}
+
+bool Scheduler::stage_budget_busy(size_t bytes) const {
+    // Wait for live stages only. A request that cannot fit even after they
+    // finish must be failed through the normal claimed-task completion path.
+    return bytes && staged_bytes_.load() > RemoteTaskArgsSidecar::STAGE_BUDGET - bytes &&
+           !stage_budget_exhausted(bytes);
+}
+
+void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare) {
+    if (dispatch.task_slot != INVALID_SLOT && retained_stage_bytes_.load() &&
+        stage_budget_exhausted(cfg_.ring->slot_state(dispatch.task_slot)->remote_sidecar_for(0).stage_bytes)) {
+        worker_done(
+            WorkerCompletion{
+                dispatch.task_slot, dispatch.group_index, EndpointOutcome::TASK_FAILURE,
+                "Host staging budget held until Worker teardown"
+            }
+        );
+        return;
+    }
     dispatched_total_.fetch_add(1, std::memory_order_relaxed);
     // The endpoint lane owns publication failure through one terminal callback.
     // Retrying here after that callback starts can duplicate a partially
@@ -541,23 +605,71 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // contract used by ordinary endpoint completions.
     if (prepared) {
         worker->dispatch_prepared(dispatch);
+    } else if (active_prepare) {
+        worker->dispatch_active_prepared(dispatch);
     } else {
         worker->dispatch(dispatch);
     }
 }
 
-void Scheduler::dispatch_preparable_next_level_singles() {
-    std::vector<RunId> preparable;
-    if (cfg_.preparable_runs_cb) {
-        preparable = cfg_.preparable_runs_cb();
-    } else if (cfg_.preparable_run_cb) {
-        const RunId single = cfg_.preparable_run_cb();
-        if (single != INVALID_RUN_ID) preparable.push_back(single);
+bool Scheduler::use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const {
+    if (!run_snapshot || *run_snapshot == INVALID_RUN_ID || worker == nullptr) return false;
+    if (!worker->caps().supports_cohort_prepare || cfg_.manager->cohort_prepare_worker_count() < 2) return false;
+    return !cfg_.manager->any_sub_busy() && cfg_.ready_sub_queue->empty(*run_snapshot);
+}
+
+void Scheduler::release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result) {
+    if (active_run == INVALID_RUN_ID || cfg_.manager->cohort_prepare_worker_count() < 2) return;
+
+    bool any_awaiting = false;
+    bool all_awaiting_staged = true;
+    bool force_release = cfg_.manager->any_sub_busy() || !cfg_.ready_sub_queue->empty(active_run);
+    bool any_idle_has_queued_ready = false;
+
+    for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr) continue;
+        if (!worker->caps().supports_cohort_prepare) {
+            if (worker->busy()) force_release = true;
+            continue;
+        }
+        const WorkerThread::ActiveCohortStatus status = worker->active_cohort_status();
+        if (status.awaiting_activation && status.run_id == active_run) {
+            any_awaiting = true;
+            if (!status.staged) {
+                all_awaiting_staged = false;
+            } else if (status.disposition == MailboxPreparationDisposition::VALIDATED_ONLY) {
+                force_release = true;
+            }
+        }
+        if (!status.occupied) {
+            const bool reserved =
+                group_result.reserved_worker_ids.find(worker_id) != group_result.reserved_worker_ids.end();
+            if (!reserved && !cfg_.ready_next_level_queues->single_empty(worker_id, active_run)) {
+                any_idle_has_queued_ready = true;
+            }
+        }
     }
-    // In FIFO order: staging the nearer successor is what leaves the one behind
-    // it a worker to stage into.
-    for (RunId run_id : preparable) {
+    if (!any_awaiting) return;
+    if (force_release ||
+        (all_awaiting_staged && (group_result.blocked_group_slot != INVALID_SLOT || !any_idle_has_queued_ready))) {
+        (void)cfg_.manager->activate_active_cohort(active_run);
+    }
+}
+
+void Scheduler::dispatch_preparable_next_level_singles() {
+    if (!cfg_.preparable_runs_cb) return;
+    // Staging each nearer successor makes room to stage the one behind it.
+    for (RunId run_id : cfg_.preparable_runs_cb()) {
         stage_preparable_run(run_id);
+    }
+    if (cfg_.preparation_ordered_run_cb) {
+        const RunId ordered = cfg_.preparation_ordered_run_cb();
+        if (ordered != INVALID_RUN_ID) cfg_.manager->authorize_preparation(ordered);
+    }
+    if (cfg_.held_enqueue_runs_cb) {
+        for (RunId id : cfg_.held_enqueue_runs_cb())
+            cfg_.manager->authorize_held_enqueue(id);
     }
 }
 
@@ -570,20 +682,25 @@ void Scheduler::stage_preparable_run(RunId run_id) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        // Tasks on this worker share their parent run's pipeline lease.
+        // Leave its next task ready until the staged dispatch gives back the slot.
+        if (worker->has_staged_run(run_id)) continue;
         if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
         TaskSlot slot;
-        if (!cfg_.ready_next_level_queues->try_pop_single(worker_id, run_id, slot)) continue;
-        if (!cfg_.ready_next_level_queues->groups_empty(run_id)) {
-            cfg_.enqueue_ready_cb(slot);
-            return;
-        }
+        auto *queues = cfg_.ready_next_level_queues;
+        if (!queues->try_front_single(worker_id, run_id, slot)) continue;
+        if (!queues->groups_empty(run_id)) return;
         TaskSlotState &state = *cfg_.ring->slot_state(slot);
-        if (state.state.load(std::memory_order_acquire) != TaskState::READY) continue;
-        if (state.run_id != run_id || state.worker_type != WorkerType::NEXT_LEVEL || state.is_group() ||
-            state.target_worker_id(0) != worker_id) {
-            cfg_.enqueue_ready_cb(slot);
+        if (state.state.load(std::memory_order_acquire) != TaskState::READY) {
+            queues->pop_single_if_front(worker_id, run_id, slot);
             continue;
         }
+        // A chunked head needs the active lane. Leave it in place so a later inline
+        // task cannot take its preparation slot while this Run waits for promotion.
+        if (state.run_id != run_id || state.worker_type != WorkerType::NEXT_LEVEL || state.is_group() ||
+            state.target_worker_id(0) != worker_id || state.remote_sidecar_for(0).stage_bytes)
+            continue;
+        if (!queues->pop_single_if_front(worker_id, run_id, slot)) continue;
         if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
         if (!claim_for_dispatch(state)) continue;
         dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/true);
@@ -651,26 +768,37 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
     }
 }
 
+void Scheduler::dispatch_targeted_sub_ready(const std::optional<RunId> &run_snapshot) {
+    auto *queues = cfg_.targeted_sub_queues;
+    if (queues == nullptr) return;
+
+    for (int32_t worker_id : queues->pending_worker_ids()) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::SUB, worker_id);
+        TaskSlot slot;
+        while (worker->idle() && queues->try_pop_single(worker_id, run_snapshot, slot)) {
+            TaskSlotState &s = *cfg_.ring->slot_state(slot);
+            if (s.state.load(std::memory_order_acquire) != TaskState::READY) continue;
+            if (run_snapshot && s.run_id != *run_snapshot) {
+                cfg_.enqueue_ready_cb(slot);
+                break;
+            }
+            if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
+            if (!claim_for_dispatch(s)) continue;
+            dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
+        }
+    }
+}
+
 Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot) {
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_next_level_queues->try_front_group(*run_snapshot, slot) :
                           cfg_.ready_next_level_queues->try_front_group(slot)) {
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
         if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
-            TaskSlot stale;
-            if (run_snapshot) {
-                cfg_.ready_next_level_queues->try_pop_group(*run_snapshot, stale);
-            } else {
-                cfg_.ready_next_level_queues->try_pop_group(stale);
-            }
+            cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot);
             continue;
         }
-        if (run_snapshot && s.run_id != *run_snapshot) {
-            TaskSlot misplaced;
-            cfg_.ready_next_level_queues->try_pop_group(*run_snapshot, misplaced);
-            cfg_.enqueue_ready_cb(slot);
-            return {};
-        }
+        if (run_snapshot && s.run_id != *run_snapshot) return {};
         if (s.worker_type != WorkerType::NEXT_LEVEL || !s.is_group()) {
             throw std::runtime_error("Scheduler::dispatch_next_level_group: misrouted task slot");
         }
@@ -702,7 +830,8 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             }
             workers.push_back(worker);
         }
-        if (!all_workers_idle) {
+        const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+        if (!all_workers_idle || stage_budget_busy(bytes)) {
             for (size_t i = 0; i < workers.size(); ++i) {
                 TaskSlot single_head = INVALID_SLOT;
                 const int32_t worker_id = s.target_worker_id(static_cast<int32_t>(i));
@@ -724,17 +853,7 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
         // cancelling in that window can consume the slot and erase its whole
         // partition. That is legal, and throwing here would end the process:
         // this runs on the scheduler thread, which has no handler.
-        TaskSlot popped;
-        bool popped_ok = run_snapshot ? cfg_.ready_next_level_queues->try_pop_group(*run_snapshot, popped) :
-                                        cfg_.ready_next_level_queues->try_pop_group(popped);
-        if (!popped_ok) return {};
-        if (popped != slot) {
-            // A different group reached the head meanwhile. Put back what we
-            // took and re-decide from the top rather than dispatching a group
-            // whose workers we never checked.
-            cfg_.enqueue_ready_cb(popped);
-            return {};
-        }
+        if (!cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot)) return {};
 
         PreparedGroupVectors prepared = prepare_group_vectors(s, group_size, GroupMemberState::RUNNING);
         if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
@@ -743,9 +862,19 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             if (!claim_for_dispatch(s)) continue;
             commit_group_vectors_locked(s, prepared);
             reset_group_state_locked(s, GroupMemberState::RUNNING);
+            // Hold even an inline peer until all members have staged their inputs.
+            if (bytes) staged_bytes_.fetch_add(bytes);
+            if (s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
+        }
+        bool cohort_group = group_size >= 2;
+        for (int32_t i = 0; i < group_size && cohort_group; ++i) {
+            cohort_group = use_active_cohort_prepare(run_snapshot, workers[static_cast<size_t>(i)]);
         }
         for (int32_t i = 0; i < group_size; ++i) {
-            dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
+            dispatch_claimed(
+                workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false,
+                /*active_prepare=*/cohort_group
+            );
         }
     }
     return {};
@@ -804,27 +933,29 @@ bool Scheduler::dispatch_next_level_singles(
         if (!worker->can_dispatch()) continue;
 
         TaskSlot slot;
-        while (run_snapshot ? cfg_.ready_next_level_queues->try_pop_single(worker_id, *run_snapshot, slot) :
-                              cfg_.ready_next_level_queues->try_pop_single(worker_id, slot)) {
+        auto *queues = cfg_.ready_next_level_queues;
+        while (run_snapshot ? queues->try_front_single(worker_id, *run_snapshot, slot) :
+                              queues->try_front_single(worker_id, slot)) {
             TaskSlotState &s = *cfg_.ring->slot_state(slot);
-            if (s.state.load(std::memory_order_acquire) != TaskState::READY) continue;
-            if (run_snapshot && s.run_id != *run_snapshot) {
-                cfg_.enqueue_ready_cb(slot);
-                break;
+            if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
+                queues->pop_single_if_front(worker_id, run_snapshot, slot);
+                continue;
             }
-            const bool group_waiting =
-                verify_group_barrier && (run_snapshot ? !cfg_.ready_next_level_queues->groups_empty(*run_snapshot) :
-                                                        !cfg_.ready_next_level_queues->groups_empty());
-            if (group_waiting) {
-                cfg_.enqueue_ready_cb(slot);
+            if (run_snapshot && s.run_id != *run_snapshot) break;
+            if (verify_group_barrier && (run_snapshot ? !queues->groups_empty(*run_snapshot) : !queues->groups_empty()))
                 return true;
-            }
             if (s.worker_type != WorkerType::NEXT_LEVEL || s.is_group() || s.target_worker_id(0) != worker_id) {
                 throw std::runtime_error("Scheduler::dispatch_next_level_singles: misrouted task slot");
             }
+            const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+            if (stage_budget_busy(bytes) || !queues->pop_single_if_front(worker_id, run_snapshot, slot)) break;
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
-            dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
+            if (bytes) staged_bytes_.fetch_add(bytes);
+            dispatch_claimed(
+                worker, WorkerDispatch{slot, 0}, /*prepared=*/false,
+                /*active_prepare=*/use_active_cohort_prepare(run_snapshot, worker)
+            );
             break;
         }
     }

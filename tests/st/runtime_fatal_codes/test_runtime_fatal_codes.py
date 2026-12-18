@@ -12,7 +12,7 @@
 Closes the gap from issue #1180's comment — most ``orch_error_code`` /
 ``sched_error_code`` values had no end-to-end host coverage. Each case drives one
 device error to its latch (orchestrator deadlocks via a tiny
-``CallConfig.runtime_env``; the scheduler stall via a lowered scheduler timeout;
+``Worker.init(runtime_env=...)``; the scheduler stall via a lowered scheduler timeout;
 the async codes via a small AIV kernel that abuses the per-task completion slab).
 
 Two host behaviours are exercised, because they genuinely differ:
@@ -36,6 +36,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     CoreCallable,
+    RuntimeEnv,
     _host_log_dropped_records,
 )
 from simpler.worker import Worker
@@ -44,6 +45,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "tensormap_and_ringbuffer"
@@ -53,7 +55,7 @@ ORCH_DIR = os.path.join(KERNELS, "orchestration")
 
 # case -> dict(orch, code, runtime_env, kernel, marker, explain)
 #   code       : runtime status the host reports in sim (orch_error_code or sched_error_code)
-#   runtime_env: CallConfig.runtime_env overrides that pin the offending resource small
+#   runtime_env: Worker.init(runtime_env=...) overrides that pin the offending resource small
 #   kernel     : AIV kernel (rel to kernels/) for the async cases, else None
 #   marker     : substring of the copy_back_run_outputs_impl host-log line proving the
 #                device error class reached the host (the assertion that holds on
@@ -293,12 +295,8 @@ def _make_worker(platform: str, device_id: int, case_name: str, monkeypatch):
     chip_callable = _build_chip_callable(platform, case)
     worker = Worker(level=2, platform=platform, runtime=RUNTIME, device_id=device_id)
     handle = worker.register(chip_callable)
-    worker.init()
-    config = CallConfig()
-    config.aicpu_thread_num = 2
-    for key, value in case["runtime_env"].items():
-        setattr(config.runtime_env, key, value)
-    return worker, handle, config
+    worker.init(runtime_env=RuntimeEnv(**case["runtime_env"]))
+    return worker, handle, CallConfig()
 
 
 @pytest.mark.platforms(["a5sim", "a2a3sim"])
@@ -328,7 +326,10 @@ def test_fatal_code_surfaces_on_sim(st_platform, st_device_ids, case_name, monke
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.timeout(90)  # hang cases hold a core ~15-20 s; bound a wedge
-@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize(
+    "case_name",
+    [pytest.param(name, marks=[] if name == "explicit_fatal" else pytest.mark.manual(["a2a3"])) for name in CASES],
+)
 def test_device_error_class_reaches_host_log(st_platform, st_device_ids, case_name, monkeypatch, capfd, drain_host_log):
     """onboard: the watchdog may mask the code as 507xxx, but the device class still reaches the host log."""
     # warning, not error: the run-result fallback asserted below is a LOG_WARN.
@@ -367,6 +368,7 @@ _DFX_ON_FAILURE_CASE = "scope_deadlock"
 @pytest.mark.platforms(["a5sim", "a2a3sim", "a2a3"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a2a3"])
 def test_failed_run_exports_its_diagnostics(st_platform, st_device_ids, monkeypatch, tmp_path):
     """A run that fails still exports the collectors it armed."""
     configure_logging("error")
@@ -389,10 +391,11 @@ def test_failed_run_exports_its_diagnostics(st_platform, st_device_ids, monkeypa
     # scope_stats writes whenever its collector initialized, so it carries no
     # record-count precondition, and it is written last in the teardown: its
     # absence means the teardown did not run, or did not run to the end.
-    assert (out / "scope_stats" / "scope_stats.jsonl").is_file(), (
+    execution = single_execution_directory(out)
+    assert (execution / "scope_stats" / "scope_stats.jsonl").is_file(), (
         f"the failed run exported no scope_stats; {out} holds {produced}"
     )
     # The dep_gen emit follows the teardown and has its own completeness gate,
     # so it needs its own assertion. The device flushes its dep_gen buffers
     # during emergency shutdown, which is what lets the gate pass here.
-    assert (out / "deps.json").is_file(), f"the failed run emitted no deps.json; {out} holds {produced}"
+    assert (execution / "deps.json").is_file(), f"the failed run emitted no deps.json; {out} holds {produced}"

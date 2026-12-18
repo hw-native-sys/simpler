@@ -58,13 +58,13 @@ shared across a device's AICPU/AICore tiers but exclusive per `device_id`.
 | AICore per die | 24 clusters → 24 AIC / 48 AIV | 18 clusters → 18 AIC / 36 AIV |
 | `PLATFORM_MAX_BLOCKDIM` | 24 → 72 cores | 36 → 108 cores |
 | AICPU cores per die | 2 clusters × 4 = 8 (`src/a2a3/docs/hardware.md:30-32`) | 2 clusters × 2 = 4 (`src/a5/docs/hardware.md:17-19`) |
-| AICPU threads | max 4, launch bound 6 | max 7, launch bound 14 (7 physical × SMT) |
+| AICPU threads | max 5, launch bound 6 | max 5, launch bound 14 (7 physical × SMT) |
 | Host-map (SVM) | `halHostRegister(DEV_SVM_MAP_HOST)`, dlsym'd (`src/a2a3/platform/onboard/host/device_runner.cpp:78-102`) | not overridden |
 | Comm window | Fabric V2 handles, VMM-IPC fallback | VMM shareable handles only |
 
-Two numbers surprise readers who skip the arch docs: the default
-`aicpu_thread_num` is **0 (auto)** — each architecture resolves it against its
-usable AICPU topology — and AICore geometry is not selectable at all, because
+The runtime selects the AICPU thread count using the device topology.
+A2/A3 uses up to four threads for TRB and ordinary HBG. HBG with recorded
+graphs requires five. A5 uses up to five threads.
 `resolve_block_dim()` unconditionally takes the device maximum
 (`src/common/platform/onboard/host/device_runner_base.cpp:1201-1212`).
 Each arch doc's "three views of how many cores" section explains why the spec
@@ -152,7 +152,7 @@ Three stages, all shipped. A KFC launch targets CANN's preinstalled
 byte-offset ABI; the device-side dispatcher writes the inner SO to
 `/usr/lib64/aicpu_kernels/...` keyed by a truncated ELF Build-ID; then JSON
 registration with `opKernelLib=AICPUKernel`. Two symbols are launched, not one:
-`simpler_aicpu_init` (per-device one-shot `InitArgs`) and `simpler_aicpu_exec`
+`simpler_aicpu_init` (per-device one-shot `InitArgs`) and `simpler_aicpu_exec_abi2`
 (`src/common/aicpu_loader/host/load_aicpu_op.h:155-158`).
 
 `numBlocks` is the AICPU thread count, but placement belongs to CANN, so the

@@ -277,7 +277,10 @@ run_bench() {
 
     # Build run command using test_*.py
     local test_file
-    test_file=$(find "$example_dir" -maxdepth 1 -name 'test_*.py' -print -quit 2>/dev/null || true)
+    test_file="$example_dir/test_${example}.py"
+    if [[ ! -f "$test_file" ]]; then
+        test_file=$(find "$example_dir" -maxdepth 1 -name 'test_*.py' -print 2>/dev/null | sort | head -1 || true)
+    fi
 
     local run_cmd
     if [[ -n "$test_file" ]]; then

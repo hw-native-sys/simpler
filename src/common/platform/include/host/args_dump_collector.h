@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -51,9 +52,11 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/args_dump.h"
+#include "common/dfx_execution.h"
 #include "common/unified_log.h"
 #include "data_type.h"
 #include "host/args_dump_runs.h"
+#include "host/dfx_execution_publish.h"
 #include "host/diagnostic_run_banks.h"
 #include "host/profiler_base.h"
 #include "host/profiling_copy.h"
@@ -78,6 +81,9 @@ struct DumpReadyBufferInfo {
     void *dev_buffer_ptr;
     void *host_buffer_ptr;
     uint32_t buffer_seq;
+    uint64_t recording_key{0};
+    uint64_t execution_sequence{0};
+    uint32_t record_count{0};
 };
 
 struct DumpModule {
@@ -119,6 +125,11 @@ struct DumpModule {
             );
             return std::nullopt;
         }
+        if ((entry.recording_key & DFX_RECORDING_KEY_TAG) != 0 &&
+            (entry.execution_sequence == 0 || entry.record_count > PLATFORM_DUMP_RECORDS_PER_BUFFER)) {
+            LOG_ERROR("DumpModule: invalid ready entry execution identity or record count");
+            return std::nullopt;
+        }
         DumpBufferState *state = get_dump_buffer_state(shm, static_cast<int>(entry.thread_index));
         profiling_common::EntrySite<DumpModule> site;
         site.kind = 0;
@@ -128,6 +139,9 @@ struct DumpModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        site.info.recording_key = entry.recording_key;
+        site.info.execution_sequence = entry.execution_sequence;
+        site.info.record_count = entry.record_count;
         return site;
     }
 
@@ -164,12 +178,6 @@ using DumpFreeCallback = profiling_common::ProfFreeCallback;
  * Collected arg metadata + payload bytes
  */
 struct DumpedArg {
-    // Which run produced this arg. Copied from the device buffer's stamp at
-    // collection time, never read back from it: the pool reuses that storage and
-    // a later run re-stamps it in place. 0 means the producer had no run
-    // identity to stamp.
-    uint64_t run_epoch;
-    uint32_t local_seq;  // Producing buffer's position within its own run
     TaskId task_id;
     int32_t func_ids[ARGS_DUMP_MAX_FUNC_IDS];  // task's active-subtask set (mix membership); -1 unknown
     int32_t func_count;                        // number of valid entries in func_ids
@@ -227,19 +235,12 @@ public:
      * buffers are pushed into each thread's free_queue; the rest go into
      * the BufferPoolManager's recycled pool.
      *
-     * `output_prefix` is the per-task directory under which `args_dump/`
-     * lands. Required (non-empty); CallConfig::validate() enforces this
-     * upstream. Stored on the collector so the lazily-started writer thread
-     * (kicked off inside on_buffer_collected) can derive its run_dir
-     * without threading the prefix through the buffer-pool callback path.
-     *
      * @param num_dump_threads  Number of AICPU scheduling threads
      * @param device_id         Device ID
      * @param alloc_cb          Memory allocation callback
      * @param register_cb       Host-visibility callback (nullptr on a5)
      * @param free_cb           Memory free callback
      * @param user_data         Opaque pointer forwarded to callbacks
-     * @param output_prefix     Per-task directory; args_dump/ subdir lands here
      * @param dump_args_level Host export selection: OFF / PARTIAL (marked args) /
      *                        HYBRID (all metadata, marked payload) / FULL (all args)
      * @return 0 on success, error code on failure
@@ -258,11 +259,11 @@ public:
 
     // Bind the single-run artifact configuration and reset only its host
     // shard/counter window. Device transport cursors remain monotonic.
-    // The prefix is read when the writer starts on the first buffer. Ordinary
-    // recovery and arena credits require this exact initialized device epoch.
+    // Program admission receives the reserved recording directory. Ordinary
+    // recovery and arena credits require this exact device recording key.
     // Device selection is published separately in the invocation descriptor;
     // retained runs use run_begin() and preserve their monotonic counters.
-    void begin_run(const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t run_epoch);
+    void begin_run(const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t recording_key);
 
     void start(const profiling_common::ThreadFactory &thread_factory);
 
@@ -276,7 +277,7 @@ public:
     void on_buffer_collected(const DumpReadyBufferInfo &info, int collector_shard);
 
     /**
-     * Write collected dumps to <output_prefix>/args_dump/{*.bin, *.json}.
+     * Publish the ordinary Args Dump in the execution supplied by the device END.
      * Sorts args by (task_id, stage, arg_index, role).
      */
     int export_dump_files();
@@ -332,8 +333,8 @@ public:
      *
      * Returns false — before any kernel is submitted — when both epoch slots
      * are occupied, when the destination is owned by an open epoch or still
-     * holds a failed run's preserved temporary manifest, when no exclusive
-     * output token is available, when the path exceeds the allowance, when the
+     * holds a failed run's preserved temporary manifest, when the output
+     * cannot be reserved, when the path exceeds the allowance, when the
      * fixed charge is refused, or when the collector is fatal. A refusal must
      * fail the run:
      * falling back to `begin_run` would reset counters a predecessor's writer
@@ -346,13 +347,21 @@ public:
      * where an over-lenient one would retry until its deadline.
      */
     bool run_begin(
-        uint64_t run_epoch, const std::string &output_prefix, DumpArgsLevel dump_args_level,
-        simpler::dfx::runs::AdmissionRefusal *why = nullptr, bool recorded_window = false
+        uint64_t recording_key, const std::string &output_prefix, DumpArgsLevel dump_args_level,
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr, bool recorded_window = false,
+        simpler::dfx::RecordingOutput output = {}
     );
 
-    bool begin_recorded_window(uint64_t epoch, const std::string &path, DumpArgsLevel level);
-    bool recorded_window_open(uint64_t epoch) const;
-    int close_recorded_window(uint64_t epoch);
+    bool begin_recorded_window(
+        uint64_t recording_key, const std::string &path, DumpArgsLevel level, simpler::dfx::RecordingOutput output = {}
+    );
+    bool recorded_window_open(uint64_t recording_key) const;
+    int close_recorded_window(uint64_t recording_key);
+    // Called in device sequence order. Pending keeps the END with the service
+    // until the last buffer and its queued payload writes have settled.
+    simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end);
+    int close_execution_window(uint64_t key);
+    bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     void on_handoff_retired(const profiling_common::RetiredHandoff<DumpModule> &retired);
 
     /**
@@ -391,7 +400,7 @@ public:
      * never admitted, its admission was refused, or retention is off — which is
      * what the device reads as "publish no accounting".
      */
-    uint64_t run_terminal_bank_address(uint64_t run_epoch) const;
+    uint64_t run_terminal_bank_address(uint64_t recording_key) const;
 
     /**
      * Whether this run could take a terminal bank right now.
@@ -402,14 +411,14 @@ public:
      * accounting its diagnostic exists to produce; the banks come back as the
      * runs ahead of it report.
      */
-    bool can_take_run_terminal_bank(uint64_t run_epoch) const {
-        if (run_epoch == 0) return false;
-        if (run_terminal_bank_address(run_epoch) != 0) return true;
+    bool can_take_run_terminal_bank(uint64_t recording_key) const {
+        if (recording_key == 0) return false;
+        if (run_terminal_bank_address(recording_key) != 0) return true;
         return terminal_banks_.can_reserve();
     }
 
     /**
-     * Give back the bank `run_epoch` holds without reading it, on proof that
+     * Give back the bank `recording_key` holds without reading it, on proof that
      * every producer that could write into it has terminated.
      *
      * The same settlement the other owners make: a run whose completion was
@@ -424,7 +433,7 @@ public:
      * it the epoch keeps the bank, because a producer may still be writing into
      * it.
      */
-    void discard_run_terminal_bank(uint64_t run_epoch);
+    void discard_run_terminal_bank(uint64_t recording_key);
 
     /**
      * Whether a further run could be admitted to the retained path.
@@ -472,7 +481,7 @@ public:
      * no payload still in the arena was acknowledged, and the caller owes its
      * own error rather than a run that merely publishes an incomplete file.
      */
-    int run_close(uint64_t run_epoch, bool device_execution_complete);
+    int run_close(uint64_t recording_key, bool device_execution_complete);
 
     /**
      * Give back the slot of a run that was admitted and never launched.
@@ -480,7 +489,7 @@ public:
      * Returns false when the reference release could not be proved; the epoch
      * is then quarantined rather than released, exactly as a failed close is.
      */
-    bool abandon_run(uint64_t run_epoch);
+    bool abandon_run(uint64_t recording_key);
 
     /**
      * Wait for every run closed up to now to be published, then report.
@@ -570,15 +579,17 @@ public:
     void *get_dump_shm_device_ptr() const { return dump_shared_mem_dev_; }
 
     /**
-     * Publish, per AICPU thread, how many of that thread's payloads have reached
-     * args.bin. The device blocks on this watermark before overwriting arena
-     * bytes. Called once per replenish tick; a no-op before initialize().
+     * Each lane can reuse arena bytes after all published payloads have
+     * reached host memory or been discarded. Disk completion is independent.
      */
     void publish_arena_acks();
 
 private:
     friend struct ArgsDumpCollectorTestPeer;
-    static std::filesystem::path resolve_run_directory(const std::string &output_prefix);
+    static std::filesystem::path resolve_run_directory(const std::string &output_prefix, uint64_t recording_key);
+    static bool publish_dump(
+        const std::filesystem::path &dir, uint64_t recording_key, const std::optional<DfxExecutionEndRecord> &end
+    );
     bool destination_available(const std::filesystem::path &run_dir) const;
     // Declared here so the receive path can take one by pointer; defined with
     // the rest of the retention state below.
@@ -619,7 +630,9 @@ private:
      */
     DumpUnregisterCallback bank_unregister_cb_{nullptr};
 
-    uint64_t run_epoch_{0};
+    uint64_t recording_key_{0};
+    std::optional<DfxExecutionEndRecord> ordinary_execution_end_;
+    std::atomic<uint64_t> ordinary_execution_buffers_{0};
 
     // Per-thread arena pointers (device + host shadow)
     struct ArenaInfo {
@@ -677,6 +690,24 @@ private:
     // Both callers hold writer_start_mutex_ across configuration reads and payload routing.
     void start_writer_thread_once();
 
+    struct ExecutionReceipt {
+        uint64_t received_buffers{0};
+        uint64_t retired_buffers{0};
+        uint64_t received_records{0};
+        uint64_t retired_records{0};
+
+        // Recorded executions stream directly to their own payload file.
+        // Each active receive callback and queued write pins this map node.
+        std::atomic<uint64_t> pending{0};
+        uint64_t sequence{0};
+        std::vector<DumpedArg> args;
+        size_t charged{0};
+        uint64_t next_offset{0};
+        uint64_t bytes_written{0};
+        bool write_failed{false};
+    };
+    static constexpr size_t kReceiptBytes = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
+
     // One writer routes owned payloads to the ordinary or window-specific file.
     struct PayloadWriteRequest {
         uint32_t thread_index;
@@ -684,8 +715,9 @@ private:
         // identity that slot must still carry when the writer reaches them.
         // -1 on the default path, where there is one file and one run.
         int epoch_slot{-1};
-        uint64_t epoch{0};
+        uint64_t recording_key{0};
         std::vector<uint8_t> bytes;
+        ExecutionReceipt *execution{nullptr};
     };
     // Resident callbacks and ordinary admission share configuration, including progress timestamps.
     std::mutex writer_start_mutex_;
@@ -731,14 +763,20 @@ private:
     /** One retained run's frozen configuration, host records and proofs. */
     struct RetainedEpoch {
         std::atomic<int> state{static_cast<int>(EpochState::Free)};
-        std::atomic<uint64_t> epoch{0};
+        std::atomic<uint64_t> recording_key{0};
 
         // Frozen at admission, before any callback can receive this run's data.
         std::filesystem::path run_dir;
-        simpler::dfx::args_dump::OutputToken token;
+        std::filesystem::path payload_path;
         DumpArgsLevel level{DumpArgsLevel::OFF};
         bool recorded_window{false};
         std::atomic<bool> recorded_transport_loss{false};
+        std::map<uint64_t, ExecutionReceipt> execution_receipts;
+        uint64_t last_published_sequence{0};
+        simpler::dfx::RecordingOutput output;
+        bool live_executions() const { return static_cast<bool>(output); }
+        std::filesystem::path execution_directory(uint64_t sequence) const;
+        std::optional<DfxExecutionEndRecord> program_execution_end;
 
         // One metadata bucket per collector shard plus one the close boundary
         // owns for what it recovers, so a recovered buffer never shares a
@@ -803,15 +841,15 @@ private:
     /** Which epochs one collector shard may route into. */
     struct ShardEpochView {
         struct Entry {
-            uint64_t epoch{0};
+            uint64_t recording_key{0};
             int slot{-1};
         };
         std::array<Entry, simpler::dfx::runs::kMaxOpenEpochs> entries{};
         size_t count{0};
 
-        int slot_for(uint64_t epoch) const {
+        int slot_for(uint64_t recording_key) const {
             for (size_t i = 0; i < count; i++) {
-                if (entries[i].epoch == epoch && entries[i].slot >= 0) return entries[i].slot;
+                if (entries[i].recording_key == recording_key && entries[i].slot >= 0) return entries[i].slot;
             }
             return -1;
         }
@@ -853,10 +891,16 @@ private:
     bool ensure_host_budget();
     bool retained_ensure_ready(bool recorded_window = false);
     void retained_set_fatal(const char *reason);
-    int retained_find_slot(uint64_t run_epoch) const;
+    int retained_find_slot(uint64_t recording_key) const;
     void retained_release_slot(size_t slot);
     void retained_credit_epoch(size_t slot);
-    bool retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket);
+    // Both the END consumer and the data readers access receipts under retained_mu_.
+    ExecutionReceipt *execution_receipt(RetainedEpoch &epoch, uint64_t sequence);
+    bool
+    record_execution_handoff(const DumpReadyBufferInfo &info, bool retired, ExecutionReceipt **execution = nullptr);
+    static simpler::dfx::args_dump::Verdict
+    publish_execution_manifest(RetainedEpoch &epoch, ExecutionReceipt &receipt, const DfxExecutionEndRecord &end);
+    bool retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution);
     void retained_service();
     void retained_seal(size_t slot);
     bool retained_publish_manifest(RetainedEpoch &epoch, simpler::dfx::args_dump::Verdict verdict);
@@ -890,13 +934,17 @@ private:
      * is still this run's output, and its loss is still this run's loss.
      */
     bool retained_append_record(
-        RetainedEpoch &epoch, size_t bucket, DumpedArg &&arg, uint32_t lane, bool has_payload, bool transport_published
+        RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution, DumpedArg &&arg, uint32_t lane,
+        bool has_payload, bool transport_published
     );
-    void retained_withdraw_unpublished_slot(size_t slot);
     void payload_writer_loop();
+    static bool write_execution_payload(
+        RetainedEpoch &epoch, ExecutionReceipt &receipt, const std::vector<uint8_t> &bytes,
+        std::optional<std::ofstream> &payload, bool more_for_execution
+    );
     bool retained_drain_payload_batch(int max_requests);
     void complete_ordinary_payload();
-    bool retained_wait_for_processing(RetainedEpoch &epoch, uint64_t run_epoch);
+    bool retained_wait_for_processing(RetainedEpoch &epoch, uint64_t recording_key);
     void retained_bump_progress();
     void start_payload_writer();
     void stop_payload_writer();

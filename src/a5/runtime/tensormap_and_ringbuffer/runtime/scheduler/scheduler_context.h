@@ -52,7 +52,7 @@ struct RuntimeContext;
  * member methods, split across the following files:
  *   - scheduler_completion.cpp  (completion polling, drain protocol)
  *   - scheduler_cold_path.cpp   (core retirement, stall diagnostics, profiling)
- *   - scheduler_failure.cpp     (shared TMR failure handling and exit checks)
+ *   - scheduler_failure.cpp     (shared TMR failure handling)
  *   - scheduler_dispatch.cpp    (task dispatch loop and helpers)
  */
 class SchedulerContext {
@@ -125,6 +125,8 @@ public:
     // Also runs PMU finalize (SIMPLER_DFX) before deinit when enabled.
     // Orchestrator threads (core_trackers_[thread_idx].core_num() == 0) are a no-op.
     int32_t shutdown(int32_t thread_idx);
+
+    bool snapshot_retired_l0_cores(const Runtime &runtime) const;
 
     // Claim each core independently; requests for unpublished cores stay pending.
     int32_t retire_cores(const int32_t *core_ids, int32_t core_num);
@@ -224,6 +226,7 @@ private:
     simpler::tmr::CorePublication core_publications_[PLATFORM_MAX_CORES]{};
     std::atomic<int32_t> retirement_error_{0};
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
+    Handshake *worker_reports_{nullptr};
     AicoreTeardownControl *teardown_gates_{nullptr};
     bool retirement_blocked_layout_{false};
     bool retirement_unassigned_{false};
@@ -520,6 +523,7 @@ private:
     // StallClassification. Pure reads — safe to call from any scheduler thread.
     __attribute__((noinline, cold)) StallClassification classify_stall_reason() const;
 
+    void retire_after_failure(Runtime *runtime, int32_t thread_idx, const simpler::tmr::Failure &failure);
     void record_progress_timeout(int32_t thread_idx, SharedMemoryHeader *header, int32_t idle_iterations);
     __attribute__((noinline, cold)) int32_t handle_timeout_exit(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,

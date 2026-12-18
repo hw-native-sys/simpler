@@ -30,9 +30,9 @@
  *       -> N+1 may reset the shared state
  *     host, later: reads N's region
  *
- * Each live call retains its original region through observation. A slot keeps
- * an idle allocation for sequential reuse; reuse of its execution resources
- * while an old call remains live requires another region. The platform interprets the header —
+ * Each live call retains its original region through observation. The pool
+ * keeps one idle allocation for sequential reuse. Concurrent executions have
+ * separate regions. The platform interprets the header —
  * verdict, code and code source are a common vocabulary — but never the
  * payload, which is opaque diagnostic bytes whose layout the runtime picks
  * (`tensormap_and_ringbuffer` publishes the error tail of its
@@ -40,25 +40,21 @@
  * publishes none). Late host reads follow the call's owner, independently of
  * which run currently occupies its execution slot.
  *
- * **`published` carries the run's epoch, not a constant.** Staleness is then
- * decided by value rather than by the host having cleared the region first, so
- * steady-state reuse costs no per-run H2D and a region the host failed to
- * prepare cannot be mistaken for this run's result — it still holds some
- * earlier run's epoch. A newly allocated region is the one case that must be
- * zeroed before use: `rtMalloc` returns whatever the device left there, which
- * cannot be assumed to differ from the epoch about to look for it.
+ * The verdict is the publication word. Host preparation clears it before
+ * exposing either cold or reused storage. Each device entry also clears the
+ * verdict before replayed work. AICPU commits Ok or Error after writeback.
  *
- * **Every run publishes, success included.** A producer folds each
+ * **Requested records include success.** A producer folds each
  * participant's error state and its runtime's shared error state into one
  * record. The runtime cleanup owner hands off its snapshot; the final native
- * callback publishes after all callback work that could change the outcome. So a matching epoch carries a verdict:
+ * callback publishes after all callback work that could change the outcome.
  *
  *   - `Ok` — the run reached the end of its audited normal path. Code 0, no
  *     source, no payload.
  *   - `Error` — the run failed, with the runtime's own signed code and the
  *     state that selected it. The payload, when present, is that runtime's
  *     diagnostic scene.
- *   - anything else, including a non-matching epoch — **undecided**. Absence of
+ *   - anything else — **undecided**. Absence of
  *     a record is not success and not failure: it is indistinguishable between
  *     a run that never reached its publish point (a kernel the op-execute
  *     watchdog reaped) and a read that failed.
@@ -122,9 +118,8 @@ constexpr bool device_run_code_source_is_failure(DeviceRunCodeSource source) {
  * pointer into itself.
  */
 struct DeviceRunResultRegion {
-    uint64_t published;       // this run's epoch; written and flushed last
+    uint32_t verdict;         // DeviceRunVerdict, committed last
     uint32_t payload_bytes;   // diagnostic length, 0 when there is none
-    uint32_t verdict;         // DeviceRunVerdict
     int32_t completion_code;  // the runtime's signed status; 0 iff verdict is Ok
     uint32_t code_source;     // DeviceRunCodeSource
     uint8_t payload[DEVICE_RUN_RESULT_PAYLOAD_BYTES];
@@ -134,8 +129,9 @@ static_assert(
     std::is_trivially_copyable_v<DeviceRunResultRegion> && std::is_standard_layout_v<DeviceRunResultRegion>,
     "DeviceRunResultRegion crosses the host-device boundary as bytes"
 );
-static_assert(offsetof(DeviceRunResultRegion, payload) == 24, "run-result payload offset drift");
-static_assert(sizeof(DeviceRunResultRegion) == DEVICE_RUN_RESULT_PAYLOAD_BYTES + 24, "run-result region layout drift");
+static_assert(offsetof(DeviceRunResultRegion, verdict) == 0);
+static_assert(offsetof(DeviceRunResultRegion, payload) == 16, "run-result payload offset drift");
+static_assert(sizeof(DeviceRunResultRegion) == DEVICE_RUN_RESULT_PAYLOAD_BYTES + 16, "run-result region layout drift");
 
 /** Bytes the platform retains for one live call's result. */
 constexpr size_t device_run_result_bytes() { return sizeof(DeviceRunResultRegion); }
@@ -147,12 +143,7 @@ enum class DeviceRunTerminalState : uint8_t {
     Failed = 2,
 };
 
-/**
- * A validated terminal record. `reason` is set exactly when the state is
- * Undecided and names why, so a caller reports which of "never published",
- * "belongs to another run" and "self-inconsistent" it saw rather than
- * collapsing them into one silence.
- */
+/** Only undecided observations have a reason. */
 struct DeviceRunTerminal {
     DeviceRunTerminalState state{DeviceRunTerminalState::Undecided};
     int32_t code{0};
@@ -160,26 +151,9 @@ struct DeviceRunTerminal {
     const char *reason{"not read"};
 };
 
-/**
- * Interpret `region` as the terminal record of the run whose epoch is
- * `run_epoch`, having already read it back successfully.
- *
- * Epoch 0 is never accepted: it is the value a freshly cleared region carries,
- * so treating it as a match would make an unpublished region look valid. A
- * record whose fields contradict each other is Undecided rather than trusted in
- * part — a success that carries a code, or a failure that carries none, is a
- * producer defect, and reading either as a verdict would hide it.
- */
-inline DeviceRunTerminal device_run_result_terminal(const DeviceRunResultRegion &region, uint64_t run_epoch) {
+/** Interpret a snapshot owned by one execution. Contradictory fields leave the verdict undecided. */
+inline DeviceRunTerminal device_run_result_terminal(const DeviceRunResultRegion &region) {
     DeviceRunTerminal out;
-    if (run_epoch == 0) {
-        out.reason = "run has no epoch";
-        return out;
-    }
-    if (region.published != run_epoch) {
-        out.reason = "no record published under this run's epoch";
-        return out;
-    }
     const auto verdict = static_cast<DeviceRunVerdict>(region.verdict);
     if (verdict == DeviceRunVerdict::Ok) {
         if (region.completion_code != 0 || region.code_source != static_cast<uint32_t>(DeviceRunCodeSource::None) ||
@@ -212,13 +186,8 @@ inline DeviceRunTerminal device_run_result_terminal(const DeviceRunResultRegion 
     return out;
 }
 
-/**
- * Whether `region` carries a diagnostic payload published by the run whose
- * epoch is `run_epoch`. Diagnostic validity is deliberately separate from the
- * verdict's: a known failure stays a failure when its payload is absent or
- * overruns the capacity, and only the diagnostic view is refused.
- */
-inline bool device_run_result_published(const DeviceRunResultRegion &region, uint64_t run_epoch) {
-    return run_epoch != 0 && region.published == run_epoch && region.payload_bytes != 0 &&
+/** A bad payload length hides the diagnostic without changing a known failure code. */
+inline bool device_run_result_published(const DeviceRunResultRegion &region) {
+    return device_run_result_terminal(region).state == DeviceRunTerminalState::Failed && region.payload_bytes != 0 &&
            region.payload_bytes <= DEVICE_RUN_RESULT_PAYLOAD_BYTES;
 }

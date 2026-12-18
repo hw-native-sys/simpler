@@ -22,21 +22,18 @@ run-wall `{start, end}` pair used, generalized to `N` pairs.
 | `RunWall` | whole-run AICPU wall (the legacy `device_wall`, slot 0) |
 | `Preamble` | executor init + wait-for-init before orchestration |
 | `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
-| `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the three prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
+| `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the two prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
 | `ConfigValidate` | (inside `GraphBuild`, orch thread) `config_func()` + arg-count validate |
-| `ArenaWire` | (inside `GraphBuild`, orch thread) attach the prebuilt runtime arena + wire device pointers |
 | `SmReset` | (inside `GraphBuild`, orch thread) SM/ring reset + finalize + bind, up to releasing the scheduler threads |
 | `PostOrch` | last-thread teardown after the run completes — a2a3 deinit invalidates host-DMA/SDMA-published state before reset; a5 resets scheduler state without cache invalidation. Stamped only on the thread that finishes last, so it is the real teardown tail, strictly after `sched`. |
 | `OrchWindow` | orchestrator thread's submit window (the former device-log `orch_start/end`) |
 | `SchedWindow` | scheduler thread's dispatch window (the former device-log `sched_start/end`) |
 
-`ConfigValidate` / `ArenaWire` / `SmReset` break out the per-run prep the
+`ConfigValidate` and `SmReset` break out the per-run prep the
 orchestrator thread does **inside `GraphBuild`, before the `OrchWindow` opens**
 (the scheduler threads spin-wait on `runtime_init_ready_` across this whole
-region). Before they existed this was an unattributed front-matter gap — on a
-qwen3-14B 3.5k decode step it is ~22 ms, ~31 % of the device wall. They are
-stamped only on the orchestrator thread (sched threads leave the slots unset; the
-host reducer ignores them).
+region). The orchestrator stamps both phases. Construction runs separately
+on the control stream before the first invocation.
 
 `OrchWindow` / `SchedWindow` replace the device-log `Orch` / `Sched` lines for
 everyday use: the orchestrator and each scheduler thread store their
@@ -56,10 +53,12 @@ deep-dive — see [l2-timing.md](l2-timing.md).
   memory on the AICPU stream before the descriptor and entry fork; both kernels
   follow that reset. An enqueue failure rejects launch, retains the DMA source
   until completion or quarantine, and suppresses timing readback. The simulator
-  resets its host mirror directly. With timing enabled, each slot retains an
-  additional reset-sized pinned source: 2,512 bytes on A2/A3 or 5,840 bytes on A5
-  (`16 + max_threads * (10 + 16) * 16`). The source shares descriptor staging;
-  no additional pinned allocation is made once that slot has sufficient capacity.
+  resets its host mirror directly. With timing enabled, each slot retains
+  a pinned source of `32 + max_threads * (9 + 16) * 16` bytes for the reset.
+  The 32-byte header precedes nine phase records and sixteen task timing records
+  per launch thread. This totals 2,432 bytes on A2/A3 and 5,632 bytes on A5.
+  The source shares descriptor staging and reuses the slot's pinned allocation
+  once it has sufficient capacity.
   Both paths publish the buffer address
   into the AICPU SO via `set_platform_phase_base()` — a plain global + `extern "C"`
   setter, exactly like `set_platform_dump_base` / `set_platform_chip_swimlane_base`
@@ -119,8 +118,7 @@ device_wall (RunWall)                 ── time flows top → bottom (sequenti
 │
 ├─ graph_build  (CONTAINER):
 │    │
-│    ├─ config_validate   ┐
-│    ├─ arena_wire        │  prep (sequential, orch thread)
+│    ├─ config_validate   ┐  prep (sequential, orch thread)
 │    ├─ sm_reset          ┘
 │    │
 │    └─ Effective         ← orch & sched run SIDE BY SIDE (concurrent):
@@ -145,8 +143,7 @@ So:
 
 * `device_wall ≈ preamble + graph_build + post_orch` (left-to-right, sequential
   — `post_orch` is the teardown tail after `graph_build` returns).
-* `graph_build ≈ prep + Effective`, where `prep = config_validate + arena_wire +
-  sm_reset` (sequential) and `Effective = orch ∪ sched` (the concurrent window).
+* `graph_build ≈ prep + Effective`, where `prep = config_validate + sm_reset` (sequential) and `Effective = orch ∪ sched` (the concurrent window).
   You **cannot** add `orch + sched` — they overlap; use their union `Effective`.
 * `graph_build − Effective` ≈ `prep` — the front matter, now broken out. See
   [l2-timing.md](l2-timing.md) for how the rounds-table reports `Effective`.
@@ -156,13 +153,6 @@ So:
   early then sat idle waiting for the scheduler, and the cross-thread
   `max(end) − min(start)` reduction absorbed that orch-waits-for-sched overlap
   into `post_orch` — inflating it to tens of ms. It is now the real teardown.)
-
-**Worked example** — qwen3-14B, 3.5k-context **decode** step on a2a3 (per-step
-means): `device_wall` ≈ 71 ms, of which `graph_build` ≈ 71 ms (the container),
-`Effective` ≈ 49 ms (`orch` ≈ 25 ms started at +22 ms, `sched` ≈ 49 ms), so the
-~22 ms before the windows open — `config_validate + arena_wire + sm_reset` — is a
-fixed per-decode prep cost that is now directly visible instead of only inferable
-as `graph_build − Effective`.
 
 ### Sim
 
@@ -181,8 +171,7 @@ trivial example) is simply not emitted.
 
 ## Selective task-timing slots (implemented)
 
-A lightweight way to measure a specific task's (or an interval's) AICPU
-dispatch→finish window **without** enabling the chip swimlane — no collector
+A lightweight way to measure a specific task's window **without** enabling the chip swimlane — no collector
 threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
 [l2-timing.md](l2-timing.md) for how it relates to the swimlane's `finish_time`.
 
@@ -203,14 +192,18 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   The tail is a distinct record type (dispatch/finish, not start/end) reduced by
   **min(dispatch) / max(finish)**, not an `AicpuPhase`
   (those fire once per run/thread; a slot takes many block/subtask events).
-* **Boundaries (match the chip swimlane).** `dispatch` = the earliest Scheduler
+* **AICPU scheduler boundaries.** `dispatch` = the earliest Scheduler
   publication of `DATA_MAIN_BASE` (after payload publish, immediately before the
   register write; the initial gated publication for early/speculative dispatch,
   not the doorbell release). `finish` = the latest Scheduler FIN observation
   across every required block/subtask (after the COND load + `rmb()`, before
-  fanin/fanout/**deferred-completion** processing) — not the AICore kernel-end.
-* **Aggregation is intentional.** For each slot the host reduces
-  `min(dispatch)` / `max(finish)` across Scheduler threads. **Reusing one slot**
+  fanin/fanout/**deferred-completion** processing).
+* **A5 HBG calendar boundaries.** Each tagged execution contributes its
+  AICore kernel entry and return cycles. Each lane owns its slot records.
+  The final AICPU thread reduces them into the device-phase tail once all
+  lanes have acknowledged retirement.
+* **Aggregation is intentional.** Each slot uses
+  `min(dispatch)` / `max(finish)` across the contributing executions. **Reusing one slot**
   for several tagged tasks yields the window from the earliest tagged dispatch to
   the latest tagged finish (**duplicate-slot** = merged window). **Distinct
   slots** keep each task's own window, so tooling recovers

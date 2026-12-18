@@ -21,7 +21,6 @@ from typing import Any, NoReturn, Protocol, TypeVar
 
 from .comm_endpoints import (
     BackendPlan,
-    BackendResolver,
     EndpointRecord,
     EndpointSelector,
     RegionLayoutSpec,
@@ -540,9 +539,7 @@ class _RegionTemplateCoordinator:
             slots = _resolve_template_slots(
                 registry, resolved_region.members, placement.slot_bindings, tuple(template.required_slots)
             )
-            backend_plan = BackendResolver(registry, worker._get_region_access_service()).plan(
-                resolved_region, plan.region_layout
-            )
+            backend_plan = worker._plan_current_region(registry, resolved_region, plan.region_layout)
             if isinstance(backend_plan, UnsupportedRegionPlan):
                 raise MaterializationRefusal(RefusalReason.UNSUPPORTED_PLAN, backend_plan.message)
             if not isinstance(backend_plan, BackendPlan):

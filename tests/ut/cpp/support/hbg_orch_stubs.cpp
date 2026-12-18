@@ -45,8 +45,15 @@ void dep_gen_host_graph_add_tensormap_edge(
     simpler::hbg::TaskId, int32_t, const simpler::hbg::Tensor &, const ChipTensorMapEntry &, OverlapStatus
 ) {}
 
-// 0 is the "this bind records nothing" answer host_phase_trace.h documents, which
-// is what keeps the orchestrator's hooks down to two calls returning a constant.
+// Keep g_host_phase_trace_active false so ORCH_PHASE_START/END short-circuit
+// inline without recording; host_phase_now_ns() still returns 0 as the
+// "this bind records nothing" sentinel documented in host_phase_trace.h.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+std::atomic<bool>
+    g_host_phase_trace_active{false};
+
 uint64_t host_phase_now_ns() { return 0; }
 
 void host_phase_record(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t) {}

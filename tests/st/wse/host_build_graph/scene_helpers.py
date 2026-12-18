@@ -6,12 +6,21 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Callable construction and deterministic FFN inputs for WSE-owned scenes."""
+"""Helpers for WSE scene execution and capture verification."""
 
-import torch
+import json
+import subprocess
+import sys
+
 from simpler.task_interface import ChipCallable, CoreCallable
 
+from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.kernel_compiler import KernelCompiler
+
+_HARDWARE = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())["hardware"]
+DEFAULT_CORES = _HARDWARE["core_count"]
+DEFAULT_PES_PER_CORE = _HARDWARE["pe_per_core"]
+DEFAULT_TOTAL_PES = DEFAULT_CORES * DEFAULT_PES_PER_CORE
 
 
 def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=()):
@@ -29,19 +38,20 @@ def build_callable(platform, directory, orchestration, signature, kernels, extra
     )
 
 
-def ffn_inputs(seed, shards):
-    width = shards * 32
-    row = torch.arange(128).reshape(-1, 1)
-    k = torch.arange(32).reshape(1, -1)
-    x = ((row + 2 * k + seed) % 5 - 2).float()
-    w1 = ((2 * torch.arange(32).reshape(-1, 1) + 3 * torch.arange(width).reshape(1, -1) + seed) % 7 - 3).float()
-    w2 = ((3 * torch.arange(width).reshape(-1, 1) + torch.arange(width).reshape(1, -1) + seed) % 5 - 2).float()
-    h = x @ w1
-    a = torch.relu(h)
-    y = a @ w2
-    inputs = [
-        x,
-        w1.reshape(32, shards, 32).permute(1, 2, 0).contiguous(),
-        w2.reshape(shards, 32, shards, 32).permute(2, 0, 3, 1).contiguous(),
-    ]
-    return inputs, [t.reshape(128, shards, 32).permute(1, 0, 2).contiguous() for t in (h, a, y)]
+def convert_swimlane(directory):
+    subprocess.run(
+        [sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(directory / "chip_swimlane_records.json")],
+        check=True,
+        timeout=60,
+    )
+    return json.loads((directory / "merged_swimlane.json").read_text())
+
+
+def requested_chip_level(request, default=0):
+    """Honor an explicit level, including zero. An access-only run collects no chip lanes."""
+    level = request.config.getoption("--enable-chip-swimlane")
+    if level is not None:
+        return level
+    if request.config.getoption("--enable-memory-trace") or request.config.getoption("--enable-sync-trace"):
+        return 0
+    return default

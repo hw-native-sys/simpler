@@ -15,7 +15,7 @@
 #include "ccu_manifest_identity.h"
 #include "hcomm/ccu/ccu_primitives.hpp"
 #include "hcomm/ccu/ccu_res.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 
 namespace {
 namespace ccu = AscendC::ccu;

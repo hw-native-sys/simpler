@@ -1,0 +1,12 @@
+{
+  "device_count": 2,
+  "workload": "lib-standalone-ep2",
+  "programs": {
+    "k5": {
+      "lib": "953a3d6fb90b5354427b4edb8367e1e3fe22a008",
+      "pypto": "91a15d499e716b462ab796a65227ba14a00b4ceb",
+      "active_requests_per_rank": 12,
+      "history_tokens": 8192
+    }
+  }
+}

@@ -283,7 +283,6 @@ def main() -> int:
     distributed = DistributedConfig(
         device_ids=[args.device_id],
         runtime="tensormap_and_ringbuffer",
-        aicpu_thread_num=int(distributed_meta["distributed_config"]["aicpu_thread_num"]),
     )
     compiled = DistributedCompiledProgram.from_dir(
         decode_dir,

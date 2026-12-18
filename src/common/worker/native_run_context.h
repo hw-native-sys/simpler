@@ -12,9 +12,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 #include "call_config.h"
 #include "common/host_api.h"
@@ -24,12 +27,18 @@
 #include "runtime_c_api.h"
 #include "runtime.h"
 
+class WorkspaceRun;
+
 /**
  * The single placement-owned carrier for one progressable native lifecycle.
  * It captures immutable selection, identity, acceptance, configuration, and
  * HostApi binding during prepare; later phases never recover them from a
  * runner field or thread-local. The object is address-stable through finalize.
  */
+static_assert(static_cast<int32_t>(CalendarPgoMode::Default) == CallConfig::kCalendarPgoDefault);
+static_assert(static_cast<int32_t>(CalendarPgoMode::GraphOnly) == CallConfig::kCalendarPgoGraphOnly);
+static_assert(static_cast<int32_t>(CalendarPgoMode::Disabled) == CallConfig::kCalendarPgoDisabled);
+
 template <typename Runner>
 struct NativeRunContext {
     static constexpr uint64_t kMagic = kNativeRunContextMagic;
@@ -45,15 +54,18 @@ struct NativeRunContext {
 
     NativeRunContext(
         Runner *runner_in, const CallConfig &config_in, uint64_t trace_hid_in, const NativeRunDescriptor &descriptor_in,
-        const HostApiOps *host_api_ops, RegionBanks banks_in
+        const HostApiOps *host_api_ops, RegionBanks banks_in, HostApi::AcquireSplitStaging split_staging = nullptr,
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
     ) :
         runner(runner_in),
         config(config_in),
         descriptor(descriptor_in),
         banks(banks_in),
         host_api(
-            runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
-            HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0}
+            runner_in, descriptor_in.pipeline_slot, banks_in, host_api_ops,
+            HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
+            split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode),
+            config_in.outer_calendar_hash_set() ? std::optional<uint64_t>(config_in.outer_calendar_hash) : std::nullopt
         ),
         trace_hid(trace_hid_in) {
         // Publish the storage tag only after every potentially-throwing member
@@ -105,15 +117,87 @@ struct NativeRunContext {
     long long runner_trace_start_ns{0};
     uint64_t clock_log_offset{0};
     int completion_rc{-1};
+    int l0_capture_rc{0};
     bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};
     bool completion_feedback_attempted{false};
+    const int32_t *peer_cancel_request{nullptr};
+    bool peer_cancel_sent{false};
+    std::optional<std::chrono::steady_clock::time_point> peer_cancel_observation_deadline;
+
+    bool bind_peer_cancel(const int32_t *request) {
+        if (request == nullptr || phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
+            (peer_cancel_request != nullptr && peer_cancel_request != request))
+            return false;
+        peer_cancel_request = request;
+        return true;
+    }
+
+    int poll_peer_cancel() {
+        if (peer_cancel_request == nullptr || peer_cancel_sent || physical_complete || execution_retired ||
+            active_execution == nullptr || __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+            return 0;
+        const int rc = runner->request_peer_cancel(*active_execution);
+        if (rc == 0) peer_cancel_sent = true;
+        return rc;
+    }
+
+    std::optional<int> poll_peer_cancel_progress() {
+        if (peer_cancel_request == nullptr ||
+            runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
+            return 0;
+        const int rc = poll_peer_cancel();
+        return rc == 0 ? std::nullopt : std::optional<int>(rc);
+    }
+
+    int await_peer_cancel_progress() {
+        if (peer_cancel_request != nullptr) {
+            const auto start = std::chrono::steady_clock::now();
+            const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
+            const auto deadline = peer_cancel_observation_deadline.value_or(
+                timeout_ms < 0 ? std::chrono::steady_clock::time_point::max() :
+                                 start + std::chrono::milliseconds(timeout_ms)
+            );
+            // Keep short completions fast, but let a healthy long-running kernel
+            // execute without occupying a host core for its entire lifetime.
+            const auto spin_until = start + std::chrono::microseconds(100);
+            while (true) {
+                const auto step = poll_peer_cancel_progress();
+                if (step) return *step;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                if (now >= spin_until) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        return 0;
+    }
+
+    std::optional<int> progress_peer_cancel_observation() {
+        const auto step = poll_peer_cancel_progress();
+        if (step) return step;
+        const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
+        if (timeout_ms >= 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!peer_cancel_observation_deadline) {
+                peer_cancel_observation_deadline = now + std::chrono::milliseconds(timeout_ms);
+            }
+            if (now >= *peer_cancel_observation_deadline) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        }
+        return std::nullopt;
+    }
+
+    DrainOutcome drain_with_peer_cancel() {
+        const int rc = await_peer_cancel_progress();
+        return rc == 0 ? runner->drain_execution(*active_execution) : DrainOutcome::device_error(rc);
+    }
     // Captured while the actual arguments exist, before physical retirement
     // releases their Runtime. HOST views never acquire this entitlement.
     bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
+    // Managed staging can outlive both preparation and execution slot ownership.
+    std::shared_ptr<WorkspaceRun> workspace;
     // Detached unmanaged HOST staging, owned until output delivery/release.
     void *retired_host_staging{nullptr};
     std::atomic<NativeRunPhase> phase{NativeRunPhase::Prepared};
@@ -138,9 +222,7 @@ struct NativeRunContext {
     bool runner_claimed{false};
 
     NativeRunIdentity identity() const {
-        return NativeRunIdentity{
-            descriptor.run_epoch, descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot
-        };
+        return NativeRunIdentity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
     }
 
     /**

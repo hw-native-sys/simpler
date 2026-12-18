@@ -39,20 +39,26 @@ def build_probe(build: Path, platform: str, runtime: str, leaf: str) -> tuple[li
         extra_include_dirs=compiler.get_orchestration_include_dirs(runtime),
         build_dir=str(build),
     )
-    orch = compiler.compile_orchestration(
-        runtime, str(source / "capture_capacity_orchestration.cpp"), build_dir=str(build)
-    )
+    program = leaf == "tmr_program_packet"
+    entry = "tmr_program_packet_orchestration" if program else "capture_capacity_orchestration"
+    orch = compiler.compile_orchestration(runtime, str(source / f"{entry}.cpp"), build_dir=str(build))
     child = CoreCallable.build(
         signature=[ArgDirection.IN, ArgDirection.OUT, ArgDirection.SCALAR], binary=extract_text_section(core)
     )
     callable_ = ChipCallable.build(
-        signature=[ArgDirection.IN, ArgDirection.OUT, ArgDirection.SCALAR],
-        func_name="capture_capacity_orchestration",
+        signature=[ArgDirection.IN, ArgDirection.OUT, ArgDirection.SCALAR] + ([ArgDirection.SCALAR] if program else []),
+        func_name=entry,
         binary=orch,
         children=[(0, child)],
     )
     path = build / "callable.bin"
     path.write_bytes(ctypes.string_at(int(callable_.buffer_ptr()), int(callable_.buffer_size())))
+    extra_inputs = []
+    if program:
+        unspecified = ChipCallable.build(signature=[], func_name=entry, binary=orch, children=[(0, child)])
+        unspecified_path = build / "callable-unspecified.bin"
+        unspecified_path.write_bytes(ctypes.string_at(int(unspecified.buffer_ptr()), int(unspecified.buffer_size())))
+        extra_inputs.append(unspecified_path)
     binaries = RuntimeBuilder(platform).get_binaries(runtime, build=False)
     assert binaries.dispatcher_path is not None
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
@@ -90,6 +96,7 @@ def build_probe(build: Path, platform: str, runtime: str, leaf: str) -> tuple[li
         binaries.aicore_path,
         binaries.dispatcher_path,
         build / leaf,
+        *extra_inputs,
     ]
     identity = {str(item): hashlib.sha256(item.read_bytes()).hexdigest() for item in inputs}
     (build / f"{leaf}-identity.json").write_text(json.dumps(identity, indent=2))
@@ -100,6 +107,7 @@ def build_probe(build: Path, platform: str, runtime: str, leaf: str) -> tuple[li
         str(binaries.aicore_path),
         str(binaries.dispatcher_path),
         runtime,
+        *map(str, extra_inputs),
     ]
     return command, identity
 

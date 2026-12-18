@@ -92,11 +92,14 @@ private:
     Snapshot saved_{};
 };
 
-// The prefix keeps existing result readers and KernelArgs bindings unchanged.
+// KernelArgs binds the result prefix. Only its verdict is reset on lease reuse.
 // The tail must never be included in a replayed initialization upload.
 struct NativeInvocationResultStorage {
     DeviceRunResultRegion result{};
     alignas(64) NativeInvocationEvidence evidence{};
+    // Only the host writes this line. It belongs to this invocation and can
+    // already be set when the first callback starts.
+    alignas(64) uint32_t peer_cancel_requested{0};
 };
 static_assert(std::is_standard_layout_v<NativeInvocationEvidence>);
 static_assert(std::is_trivially_copyable_v<NativeInvocationEvidence>);

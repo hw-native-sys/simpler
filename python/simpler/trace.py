@@ -85,10 +85,8 @@ _UNNAMED_APPLICATION = "app"
 def _emit(name: str, start_ns: int, duration_ns: int, attributes: dict) -> None:
     """Write one span record.
 
-    `inv` and `hid` are our correlation keys — a native run epoch and a callable
-    digest — and `depth` is our scheduler's nesting counter. An external span
-    reaches no view that reads them, and a caller has no value to put in them, so
-    all three are 0.
+    `inv` is the STRACE invocation ID, `hid` the callable digest, and `depth`
+    the scheduler's nesting level. External spans leave all three at zero.
     """
     payload = " ".join(f"{key}={value}" for key, value in attributes.items())
     _emit_host_span(name, 0, 0, 0, start_ns, duration_ns, payload)

@@ -34,10 +34,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout target
+        id: checkout
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 100
           persist-credentials: false
 
@@ -48,9 +49,15 @@ jobs:
       - name: Resolve base SHA
         id: base
         env:
+          HEAD_SHA: ${{ inputs.ref || github.sha }}
           BASE_REPOSITORY: ${{ inputs.base_repository || github.repository }}
           BASE_SHA: ${{ inputs.base_sha }}
         run: |
+          HEAD_REV=$(git rev-parse HEAD)
+          if [[ "$HEAD_SHA" =~ ^[[:xdigit:]]{40}$ ]] && [[ "$HEAD_REV" != "${HEAD_SHA,,}" ]]; then
+            echo "::error::Expected lint commit $HEAD_SHA, checked out $HEAD_REV"
+            exit 1
+          fi
           BASE_URL="https://github.com/${BASE_REPOSITORY}.git"
           BASE="$BASE_SHA"
           if [ -z "$BASE" ]; then
@@ -60,7 +67,6 @@ jobs:
             git fetch --no-tags --depth=100 "$BASE_URL" "$BASE"
           fi
 
-          HEAD_REV=$(git rev-parse HEAD)
           for deepen in 100 400; do
             if git merge-base "$BASE" "$HEAD_REV" >/dev/null 2>&1; then
               break
@@ -82,7 +88,7 @@ jobs:
         id: lint-build
         env:
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
-          HEAD_SHA: ${{ inputs.ref || github.sha }}
+          HEAD_SHA: ${{ steps.checkout.outputs.commit }}
         run: |
           needs_build=false
 
@@ -159,7 +165,7 @@ jobs:
       - name: Run pre-commit
         env:
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
-          HEAD_SHA: ${{ inputs.ref || github.sha }}
+          HEAD_SHA: ${{ steps.checkout.outputs.commit }}
         run: |
           python -m pip install --retries 5 --timeout 60 "pre-commit==4.5.1"
           python -m pre_commit run --show-diff-on-failure --color=always \

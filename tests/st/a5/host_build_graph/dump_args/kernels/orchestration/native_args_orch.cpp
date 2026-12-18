@@ -34,5 +34,5 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     GraphTaskArgs graph;
     graph.add_input(args.tensor(0).ref(), args.tensor(1).ref());
     graph.add_inout(args.tensor(2).ref());
-    rt_submit_graph(&body, graph);
+    rt_submit_graph(&body, graph, simpler::hbg::GraphSubmitOptions{0});
 }

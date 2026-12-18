@@ -12,6 +12,7 @@ import json
 from typing import Optional
 
 import pytest
+from _capture_builder import Capture
 
 # This tool is runtime-agnostic, but its fixtures are not: a label test has to hand it
 # an id in one layout or the other. Minted through each runtime's own test-side helper
@@ -55,6 +56,60 @@ def test_autoload_name_map_accepts_exact_name(tmp_path):
     (tmp_path / "name_map.json").write_text(json.dumps({"callable_id_to_name": {"7": "kernel_add"}}))
 
     assert deps_viewer._autoload_name_map(deps_path) == {"7": "kernel_add"}
+    device_graph = tmp_path / "recording_0/execution_42/deps.json"
+    device_graph.parent.mkdir(parents=True)
+    device_graph.write_text("{}")
+    assert deps_viewer._autoload_name_map(device_graph) == {"7": "kernel_add"}
+
+
+def test_device_graph_rejects_names_from_a_shared_l2_prefix(tmp_path):
+    graph = tmp_path / "recording_1/execution_1/deps.json"
+    graph.parent.mkdir(parents=True)
+    graph.write_text("{}")
+    (tmp_path / "recording_2").mkdir()
+    (tmp_path / "name_map.json").write_text(json.dumps({"7": "other_graph"}))
+    assert deps_viewer._autoload_name_map(graph) == {}
+
+
+def test_host_graph_uses_only_its_dispatch_execution(tmp_path):
+    prefix = tmp_path / "rank0/d0"
+    records = prefix / "recording_0/execution_3/chip_swimlane_records.json"
+    records.parent.mkdir(parents=True)
+    graph = prefix / "deps.json"
+    graph.write_text("{}")
+    identity = {
+        "schema_version": 1,
+        "owner_instance_id": "abcdef0123456789",
+        "run_id": 10,
+        "chip_rank": 0,
+        "local_capture_index": 0,
+        "task_slot": 1,
+        "endpoint_dispatch_id": 3,
+        "pipeline_slot": 0,
+        "pipeline_generation": 1,
+        "group_index": 0,
+        "group_size": 1,
+        "callable_digest": "ab" * 32,
+    }
+    sidecar = prefix / "dispatch_identity.json"
+    sidecar.write_text(json.dumps(identity))
+    capture = Capture(runtime=HBG_RUNTIME, execution_sequence=3).task(task_id=7, start=100, end=110).build()
+    capture["metadata"]["collection"]["dispatch"] = {**identity, "status": "identified"}
+    records.write_text(json.dumps(capture))
+    assert 7 in deps_viewer._load_task_meta(graph)
+
+    # A new Worker reuses d0 and writes a Host graph without launching anything.
+    identity["owner_instance_id"] = "0123456789abcdef"
+    sidecar.write_text(json.dumps(identity))
+    assert deps_viewer._load_task_meta(graph) == {}
+
+    # A later launch has the same sequence but a different owner.
+    newer = prefix / "recording_1/execution_3/chip_swimlane_records.json"
+    newer.parent.mkdir(parents=True)
+    capture["metadata"]["collection"]["dispatch"] = {**identity, "status": "identified"}
+    capture["aicore_tasks"][0][1] = 8
+    newer.write_text(json.dumps(capture))
+    assert set(deps_viewer._load_task_meta(graph)) == {8}
 
 
 def test_emit_text_marks_alloc_without_task_entry():

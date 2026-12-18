@@ -130,19 +130,19 @@ public:
 
     inline __aicore__ __gm__ const SchedulerGraphTemplate *native_template(uint32_t index) const {
         const auto *header = native_header();
-        if (header == nullptr || index >= header->definition_count) return nullptr;
+        if (header == nullptr || index >= header->template_count) return nullptr;
         const auto *entry = reinterpret_cast<__gm__ const SchedulerGraphTemplate *>(
                                 scheduler_state_address + header->templates_offset
                             ) +
                             index;
-        if (definition_ == entry) return definition_;
-        definition_ = scheduler_native_template_checked(scheduler_state_address, *header, index);
-        return definition_;
+        if (template_ == entry) return template_;
+        template_ = scheduler_native_template_checked(scheduler_state_address, *header, index);
+        return template_;
     }
 
 private:
     mutable __gm__ const SchedulerNativeGraphHeader *header_{nullptr};
-    mutable __gm__ const SchedulerGraphTemplate *definition_{nullptr};
+    mutable __gm__ const SchedulerGraphTemplate *template_{nullptr};
 };
 static_assert(sizeof(SchedulerGraphAccess) == sizeof(SchedulerGraphView) + 2 * sizeof(void *));
 
@@ -246,7 +246,7 @@ struct SchedulerNativeNode {
     __gm__ const SchedulerNativeGraphHeader *header{nullptr};
     __gm__ const SchedulerNodeBinding *binding{nullptr};
     __gm__ const SchedulerGraphInstance *instance{nullptr};
-    __gm__ const SchedulerGraphTemplate *definition{nullptr};
+    __gm__ const SchedulerGraphTemplate *graph_template{nullptr};
 };
 
 inline __aicore__ bool
@@ -260,12 +260,12 @@ scheduler_native_node_checked(const SchedulerGraphAccess &graph, int64_t ref, Sc
     *out = {header, binding, nullptr, nullptr};
     if (binding->instance_index == SCHEDULER_NATIVE_NO_INSTANCE) return true;
     auto *instance = scheduler_native_instance_checked(base, *header, binding->instance_index);
-    auto *definition = instance == nullptr ? nullptr : graph.native_template(instance->definition_index);
-    if (definition == nullptr || instance->child_count != definition->task_count) return false;
+    auto *graph_template = instance == nullptr ? nullptr : graph.native_template(instance->template_index);
+    if (graph_template == nullptr || instance->child_count != graph_template->task_count) return false;
     auto *completions = reinterpret_cast<__gm__ const int64_t *>(base + header->completion_refs_offset);
     if (completions[instance->original_shell_id] != instance->exit_ref) return false;
     out->instance = instance;
-    out->definition = definition;
+    out->graph_template = graph_template;
     return true;
 }
 
@@ -291,22 +291,22 @@ scheduler_node_kind(const SchedulerGraphAccess &graph, int64_t ref, SchedulerNod
 
 inline __aicore__ __gm__ const SchedulerGraphChildPlan *
 scheduler_native_child_plan_checked(const SchedulerGraphView &graph, const SchedulerNativeNode &node) {
-    if (node.definition == nullptr || node.instance == nullptr ||
-        node.binding->source_index >= node.definition->task_count)
+    if (node.graph_template == nullptr || node.instance == nullptr ||
+        node.binding->source_index >= node.graph_template->task_count)
         return nullptr;
     auto *child = reinterpret_cast<__gm__ const SchedulerGraphChildPlan *>(
-                      graph.scheduler_state_address + node.definition->child_plans_offset
+                      graph.scheduler_state_address + node.graph_template->child_plans_offset
                   ) +
                   node.binding->source_index;
     if (child->reserved != 0 || child->tensor_count > MAX_TENSOR_ARGS || child->scalar_count > MAX_SCALAR_ARGS ||
         child->tensors_offset % 64 != 0 || child->scalars_offset % 64 != 0 ||
-        child->tensors_offset > node.definition->args_bytes ||
-        child->tensor_count > (node.definition->args_bytes - child->tensors_offset) / TASKPAYLOAD_TENSOR_STRIDE ||
-        child->scalars_offset > node.definition->args_bytes ||
-        child->scalar_count > (node.definition->args_bytes - child->scalars_offset) / sizeof(uint64_t) ||
+        child->tensors_offset > node.graph_template->args_bytes ||
+        child->tensor_count > (node.graph_template->args_bytes - child->tensors_offset) / TASKPAYLOAD_TENSOR_STRIDE ||
+        child->scalars_offset > node.graph_template->args_bytes ||
+        child->scalar_count > (node.graph_template->args_bytes - child->scalars_offset) / sizeof(uint64_t) ||
         (child->predicate_offset != SCHEDULER_NATIVE_NO_PREDICATE &&
-         (child->predicate_offset % 64 != 0 || child->predicate_offset > node.definition->args_bytes ||
-          node.definition->args_bytes - child->predicate_offset < 64)))
+         (child->predicate_offset % 64 != 0 || child->predicate_offset > node.graph_template->args_bytes ||
+          node.graph_template->args_bytes - child->predicate_offset < 64)))
         return nullptr;
     return child;
 }
@@ -342,7 +342,7 @@ scheduler_node_predicate(const SchedulerGraphAccess &graph, int64_t task_ref) {
             auto *child = scheduler_native_child_plan_checked(graph, node);
             if (child == nullptr || child->predicate_offset == SCHEDULER_NATIVE_NO_PREDICATE ||
                 node.instance->args_base == 0 || node.instance->args_base % 64 != 0 ||
-                node.definition->args_bytes > UINT64_MAX - node.instance->args_base)
+                node.graph_template->args_bytes > UINT64_MAX - node.instance->args_base)
                 return nullptr;
             return reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(
                 node.instance->args_base + child->predicate_offset
@@ -361,14 +361,15 @@ scheduler_node_predicate(const SchedulerGraphAccess &graph, int64_t task_ref) {
 inline __aicore__ bool scheduler_native_child_fanin_row(
     const SchedulerGraphView &graph, const SchedulerNativeNode &node, uint32_t *begin, uint32_t *end
 ) {
-    if (node.definition == nullptr || node.instance == nullptr ||
-        node.binding->source_index >= node.definition->task_count)
+    if (node.graph_template == nullptr || node.instance == nullptr ||
+        node.binding->source_index >= node.graph_template->task_count)
         return false;
-    auto *rows =
-        reinterpret_cast<__gm__ const int32_t *>(graph.scheduler_state_address + node.definition->fanin_offsets_offset);
+    auto *rows = reinterpret_cast<__gm__ const int32_t *>(
+        graph.scheduler_state_address + node.graph_template->fanin_offsets_offset
+    );
     const auto start = rows[node.binding->source_index];
     const auto stop = rows[node.binding->source_index + 1];
-    if (start < 0 || stop < start || static_cast<uint64_t>(stop) > node.definition->edge_count) return false;
+    if (start < 0 || stop < start || static_cast<uint64_t>(stop) > node.graph_template->edge_count) return false;
     *begin = static_cast<uint32_t>(start);
     *end = static_cast<uint32_t>(stop);
     return true;
@@ -398,10 +399,10 @@ scheduler_node_fanin_view(const SchedulerGraphAccess &graph, int64_t task_ref, S
         const uint64_t base = graph.scheduler_state_address;
         const auto kind = node.binding->kind;
         if (kind == SchedulerNodeKind::GRAPH_EXIT) {
-            view->local_refs = reinterpret_cast<__gm__ const uint16_t *>(base + node.definition->sinks_offset);
+            view->local_refs = reinterpret_cast<__gm__ const uint16_t *>(base + node.graph_template->sinks_offset);
             view->base_ref = node.instance->child_begin;
             view->source_limit = node.instance->child_count;
-            view->count = static_cast<uint32_t>(node.definition->sink_count);
+            view->count = static_cast<uint32_t>(node.graph_template->sink_count);
             return SchedulerGraphResult::OK;
         }
         if (kind == SchedulerNodeKind::CHILD_KERNEL ||
@@ -414,7 +415,7 @@ scheduler_node_fanin_view(const SchedulerGraphAccess &graph, int64_t task_ref, S
                 view->base_ref = node.instance->enter_ref;
             } else {
                 view->local_refs =
-                    reinterpret_cast<__gm__ const uint16_t *>(base + node.definition->fanin_indices_offset) + begin;
+                    reinterpret_cast<__gm__ const uint16_t *>(base + node.graph_template->fanin_indices_offset) + begin;
                 view->base_ref = node.instance->child_begin;
                 view->source_limit = node.binding->source_index;
                 view->count = end - begin;
@@ -578,8 +579,8 @@ inline __aicore__ SchedulerGraphResult scheduler_parse_task_payload_arguments(
         if (node.binding->kind == SchedulerNodeKind::CHILD_KERNEL) {
             auto *child = scheduler_native_child_plan_checked(graph, node);
             if (child == nullptr || node.instance->args_base % 64 != 0 ||
-                (node.definition->args_bytes != 0 && node.instance->args_base == 0) ||
-                node.definition->args_bytes > UINT64_MAX - node.instance->args_base)
+                (node.graph_template->args_bytes != 0 && node.instance->args_base == 0) ||
+                node.graph_template->args_bytes > UINT64_MAX - node.instance->args_base)
                 return SchedulerGraphResult::INVALID_ARGUMENTS;
             arguments->tensor_count = static_cast<int32_t>(child->tensor_count);
             arguments->scalar_count = static_cast<int32_t>(child->scalar_count);

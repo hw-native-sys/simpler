@@ -14,8 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "call_config.h"
 #include "callable.h"
 #include "callable_protocol.h"
+#include "kernel_pipeline_contract.h"
 #include "runtime_c_api.h"
 #include "task_args.h"
 
@@ -23,9 +25,8 @@
  * Structural argument validation shared by every host-runtime component's
  * kernel-mode entries. Both platform c_api implementations (onboard and sim)
  * route through these checks, so a stub and a real implementation accept and
- * reject exactly the same arguments. Each function returns 0 or
- * PTO_RUNTIME_ERR_INVALID_ARGUMENT and mutates nothing; logging stays with
- * the callers.
+ * reject exactly the same arguments. Validation is side-effect free.
+ * Logging stays with the callers.
  */
 
 /* A binary buffer and its size describe one object, so they are valid only
@@ -34,19 +35,39 @@ inline bool kernel_binary_span_is_consistent(const void *binary, size_t size) {
     return (binary == nullptr) == (size == 0);
 }
 
+inline int validate_worker_capacity(const RuntimeEnv &env) noexcept {
+    try {
+        env.validate();
+        return 0;
+    } catch (const std::invalid_argument &) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+inline int validate_program_init_capacity(const RuntimeEnv &env) noexcept {
+    if (const int status = validate_worker_capacity(env); status != 0) return status;
+    try {
+        return validate_program_runtime_env_impl(&env);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 inline int validate_kernel_init_args(
     const void *ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size, const uint8_t *aicore_binary,
-    size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size, const void *config,
+    size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size, const RuntimeEnv *runtime_env,
     uint64_t context_generation
 ) {
-    if (ctx == nullptr || config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (ctx == nullptr || runtime_env == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (device_id < 0 || context_generation == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (!kernel_binary_span_is_consistent(aicpu_binary, aicpu_size) ||
         !kernel_binary_span_is_consistent(aicore_binary, aicore_size) ||
         !kernel_binary_span_is_consistent(dispatcher_binary, dispatcher_size)) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    return 0;
+    return validate_worker_capacity(*runtime_env);
 }
 
 inline int validate_kernel_prepare_callable_args(
@@ -84,14 +105,19 @@ inline int validate_kernel_callable_image(const void *callable_image, size_t cal
     if (used > storage_size) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 
     for (int32_t i = 0; i < callable->child_count_; ++i) {
-        if (used > SIZE_MAX - (CALLABLE_ALIGN - 1)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        const size_t aligned = (used + CALLABLE_ALIGN - 1) & ~(static_cast<size_t>(CALLABLE_ALIGN) - 1);
         const size_t offset = callable->child_offsets_[i];
-        if (aligned < used || offset != aligned || offset > storage_size ||
+        if (offset % CALLABLE_CHILD_ALIGN != 0 || offset < used || offset > storage_size ||
             CoreCallable::binary_data_offset() > storage_size - offset) {
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
         const auto *child = reinterpret_cast<const CoreCallable *>(callable->storage_ + offset);
+        size_t aligned = 0;
+        if (!try_compute_aligned_child_offset(
+                header_size, used, CoreCallable::binary_data_offset(), child->binary_align_, &aligned
+            ) ||
+            offset != aligned) {
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
         if (child->sig_count_ < 0 || child->sig_count_ > CORE_MAX_TENSOR_ARGS) {
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }

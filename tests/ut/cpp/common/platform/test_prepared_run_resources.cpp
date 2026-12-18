@@ -164,7 +164,7 @@ struct ReusedArenaBackend {
     bool fail_release{false};
     int frees{0};
     int arena_releases{0};
-    uint64_t epoch{1};
+    WorkspaceManager::Run run{std::make_shared<WorkspaceRun>()};
     WorkspaceManager::RegionKey region = WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::RuntimePool);
 
     ReusedArenaBackend() {
@@ -190,7 +190,7 @@ struct ReusedArenaBackend {
     }
     static void *allocate(void *ctx, size_t bytes) {
         auto &self = *static_cast<ReusedArenaBackend *>(ctx);
-        return self.workspace.acquire(self.region, self.epoch, bytes);
+        return self.workspace.acquire(self.region, self.run, bytes);
     }
     static void release_arena(void *ctx, void *address) {
         auto &self = *static_cast<ReusedArenaBackend *>(ctx);
@@ -203,7 +203,7 @@ struct ReusedArenaBackend {
         for (auto fact :
              {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
               WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-            workspace.note_run_fact(0, epoch, fact);
+            workspace.note_run_fact(run, fact);
     }
 };
 }  // namespace
@@ -256,16 +256,18 @@ TEST(PreparedRunResources, RetiredRegionPinsBackingUntilItsAddressesAreDetached)
     ASSERT_EQ(backend.workspace.reclaim_obsolete(), 0);
     EXPECT_EQ(backend.frees, 0);
     EXPECT_TRUE(backend.workspace.must_keep(backend.address));
-    EXPECT_EQ(backend.workspace.acquire(WorkspaceManager::staging_region(0), 2, 128), nullptr);
+    EXPECT_EQ(
+        backend.workspace.acquire(WorkspaceManager::staging_region(0), std::make_shared<WorkspaceRun>(), 128), nullptr
+    );
 
     ASSERT_EQ(retired.reclaim(backend.workspace), 0);
     EXPECT_EQ(backend.arena_releases, 1);
     EXPECT_FALSE(backend.workspace.must_keep(backend.address));
     ASSERT_EQ(backend.workspace.reclaim_obsolete(), 0);
     EXPECT_EQ(backend.frees, 1);
-    void *replacement = backend.workspace.acquire(WorkspaceManager::staging_region(0), 2, 128);
+    backend.run = std::make_shared<WorkspaceRun>();
+    void *replacement = backend.workspace.acquire(WorkspaceManager::staging_region(0), backend.run, 128);
     ASSERT_EQ(replacement, backend.address);
-    backend.epoch = 2;
     backend.retire_run();
     ASSERT_EQ(retired.reclaim(backend.workspace), 0);
     ASSERT_EQ(backend.workspace.reclaim_obsolete(), 0);
@@ -305,7 +307,9 @@ TEST(PreparedRunResources, RetiredRegionReleaseFailureRemainsOwnedByWorkspace) {
     EXPECT_EQ(backend.workspace.reclaim_obsolete(), -7);
     EXPECT_TRUE(backend.workspace.owns(backend.address));
     EXPECT_EQ(backend.workspace.block_state(backend.address), WorkspaceManager::BlockState::ReleaseUnconfirmed);
-    EXPECT_EQ(backend.workspace.acquire(WorkspaceManager::staging_region(0), 2, 128), nullptr);
+    EXPECT_EQ(
+        backend.workspace.acquire(WorkspaceManager::staging_region(0), std::make_shared<WorkspaceRun>(), 128), nullptr
+    );
     ASSERT_EQ(retired.reclaim(backend.workspace), 0);
     EXPECT_EQ(backend.arena_releases, 1);
     EXPECT_EQ(backend.frees, 0);
@@ -337,31 +341,29 @@ TEST(PreparedRunResources, RetiredUnmanagedRegionFreesExactlyOnce) {
     EXPECT_EQ(frees, 1);
 }
 
-TEST(PreparedRunResources, PublishedOwnerLifetimeIsIndependentOfInternalUseCopies) {
-    auto backing = make_preparation();
-    PreparedRunUse use(backing);
-    auto published = PreparedRunResources::publish_owner(backing);
-    std::weak_ptr<const PreparedRunResources> owner = published;
-    std::weak_ptr<const PreparedRunResources> storage = backing;
-    auto internal_copy = use.resources();
-    auto another_internal_copy = internal_copy;
-    backing.reset();
-    EXPECT_FALSE(owner.expired());
-    EXPECT_EQ(published.get(), internal_copy.get());
-    published.reset();
-    EXPECT_TRUE(owner.expired());
-    EXPECT_FALSE(storage.expired());
-    EXPECT_FALSE(use.obligations_ended());
+TEST(PreparedRunResources, ExternalBackingSurvivesTheLastUseReference) {
+    auto use = std::make_shared<PreparedRunUse>(make_preparation());
+    std::weak_ptr<PreparedRunUse> use_witness = use;
+    std::weak_ptr<const PreparedRunResources> backing = use->resources();
+    auto retained = use->resources();
+    use->note(WorkspaceManager::RunFact::NoDeviceSubmission);
+    end_host_use(*use);
+    ASSERT_TRUE(use->obligations_ended());
+    use.reset();
+    EXPECT_TRUE(use_witness.expired());
+    EXPECT_FALSE(backing.expired());
+    retained.reset();
+    EXPECT_TRUE(backing.expired());
 }
 
 TEST(PreparedRunResources, OwnerCopiesKeepTheSameRegisteredLifetime) {
-    auto published = PreparedRunResources::publish_owner(make_preparation());
-    std::weak_ptr<const PreparedRunResources> owner = published;
-    auto copy = published;
-    published.reset();
-    EXPECT_FALSE(owner.expired());
+    auto use = std::make_shared<PreparedRunUse>(make_preparation());
+    std::weak_ptr<const PreparedRunResources> backing = use->resources();
+    auto copy = use;
+    use.reset();
+    EXPECT_FALSE(backing.expired());
     copy.reset();
-    EXPECT_TRUE(owner.expired());
+    EXPECT_TRUE(backing.expired());
 }
 
 TEST(PreparedRunResources, TemporaryLeasesEndAcrossIndependentOwnerThreads) {

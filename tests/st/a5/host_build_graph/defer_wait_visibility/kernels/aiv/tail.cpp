@@ -14,6 +14,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     auto *first = visibility_case::data(args, 0);
     auto *second = visibility_case::data(args, 1);
     auto *out = visibility_case::data(args, 2);
+#ifndef PTO_CPUSTUB_HPP
+    dcci(first, SINGLE_CACHE_LINE);
+    dcci(out + 17, SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+#endif
     out[17] = 1;
     out[18] = first[0] + second[8];
     visibility_case::publish(out + 17, 2);

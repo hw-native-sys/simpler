@@ -120,13 +120,17 @@ inline void orch_profiling_mark_done() {
 #if SIMPLER_DFX
 // Only the host orchestrator reaches these sites, so only the Orch* half of HostPhaseKind
 // appears at them; the bind kinds never do.
-#define ORCH_PHASE_START() const uint64_t _orch_phase_t0 = host_phase_now_ns()
-#define ORCH_PHASE_END_WITH_INDEX(phase, detail, index)                                                       \
-    do {                                                                                                      \
-        host_phase_record(                                                                                    \
-            _orch_phase_t0, host_phase_now_ns(), static_cast<uint32_t>(phase), static_cast<uint64_t>(detail), \
-            static_cast<uint32_t>(index)                                                                      \
-        );                                                                                                    \
+#define ORCH_PHASE_START()                                                             \
+    const bool _orch_phase_active = __builtin_expect(host_phase_trace_is_active(), 0); \
+    const uint64_t _orch_phase_t0 = _orch_phase_active ? host_phase_now_ns() : 0
+#define ORCH_PHASE_END_WITH_INDEX(phase, detail, index)                                                           \
+    do {                                                                                                          \
+        if (__builtin_expect(_orch_phase_active, 0)) {                                                            \
+            host_phase_record(                                                                                    \
+                _orch_phase_t0, host_phase_now_ns(), static_cast<uint32_t>(phase), static_cast<uint64_t>(detail), \
+                static_cast<uint32_t>(index)                                                                      \
+            );                                                                                                    \
+        }                                                                                                         \
     } while (0)
 #define ORCH_PHASE_END(phase, detail) ORCH_PHASE_END_WITH_INDEX(phase, detail, g_orch_submit_idx)
 // For a phase that spans a submission rather than sitting inside one: the index
@@ -135,12 +139,14 @@ inline void orch_profiling_mark_done() {
 #define ORCH_PHASE_START_SPANNING(index) \
     ORCH_PHASE_START();                  \
     const uint32_t _orch_phase_group = static_cast<uint32_t>(index)
-#define ORCH_PHASE_END_SPANNING(phase, detail)                                                                \
-    do {                                                                                                      \
-        host_phase_record(                                                                                    \
-            _orch_phase_t0, host_phase_now_ns(), static_cast<uint32_t>(phase), static_cast<uint64_t>(detail), \
-            _orch_phase_group                                                                                 \
-        );                                                                                                    \
+#define ORCH_PHASE_END_SPANNING(phase, detail)                                                                    \
+    do {                                                                                                          \
+        if (__builtin_expect(_orch_phase_active, 0)) {                                                            \
+            host_phase_record(                                                                                    \
+                _orch_phase_t0, host_phase_now_ns(), static_cast<uint32_t>(phase), static_cast<uint64_t>(detail), \
+                _orch_phase_group                                                                                 \
+            );                                                                                                    \
+        }                                                                                                         \
     } while (0)
 #else
 #define ORCH_PHASE_START()

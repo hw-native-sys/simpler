@@ -13,11 +13,11 @@
  * graph_predicated_dispatch orchestration: dispatch predicates inside a Graph.
  *
  * One fixed Graph body is invoked four times with its own boundary tensors and
- * its own boundary scalar. Invocation 0 records the Definition; the rest replay
+ * its own boundary scalar. Invocation 0 records the Graph; the rest replay
  * it as outer Graph tasks.
  *
  * The body holds three predicated tasks, one per operand source, so a single
- * Definition covers every rebind kind materialize can take:
+ * Graph covers every rebind kind materialize can take:
  *
  *   gate_producer (WRITE_GATE)   internal INT32 tensor := boundary scalar
  *   sentinel      (WRITE_CONST)  X[0] := 42.0
@@ -73,7 +73,7 @@ CoreTaskPredicate gate_predicate(const simpler::hbg::Tensor &gate, uint32_t inde
     return pred;
 }
 
-// A construction parameter this body does not read. It still decides which Definition the
+// A construction parameter this body does not read. It still decides which Graph the
 // submission reaches -- the key carries its hash -- so it exercises the submit overload that
 // pairs a Config with a body that takes none.
 struct LayerConfig : simpler::hbg::ConfigBase {

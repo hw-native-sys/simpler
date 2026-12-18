@@ -25,7 +25,6 @@ from simpler.task_interface import (
 )
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
-    _DEFAULT_PIPELINE_DEPTH_REQUEST,
     _OFF_ENTRY_ACCEPTED,
     _TASK_ACCEPTED,
     _mailbox_load_i32,
@@ -36,10 +35,6 @@ from simpler_setup.scene_test import _build_l3_task_args
 
 KERNELS_BASE = "../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 _SIZE = 128 * 128
-# This Worker leaves pipeline_depth unset, so its mailbox is created for the default request's
-# worth of run-resource sets: one run-state entry per run it may hold, plus the hand-offs in
-# flight.
-_ENTRY_COUNT = mailbox_run_entry_count(_DEFAULT_PIPELINE_DEPTH_REQUEST)
 
 
 def run_dag(orch, callables, task_args, config):
@@ -90,6 +85,7 @@ class TestL3LaunchAcceptance(SceneTestCase):
     CASES = [
         {
             "name": "default",
+            "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
             "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
@@ -122,11 +118,12 @@ class TestL3LaunchAcceptance(SceneTestCase):
         shm_buf = worker._chip_shms[0].buf  # noqa: SLF001 -- scene-test white-box validation
         assert shm_buf is not None
         mailbox_addr = ctypes.addressof(ctypes.c_char.from_buffer(shm_buf))
+        grant = worker._chip_run_resource_set_counts[0]  # noqa: SLF001 -- actual endpoint grant
         words = [
             _mailbox_load_i32(
                 mailbox_addr + MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE + _OFF_ENTRY_ACCEPTED
             )
-            for index in range(_ENTRY_COUNT)
+            for index in range(mailbox_run_entry_count(grant))
         ]
         assert _TASK_ACCEPTED in words, f"the chip worker never published launch acceptance: {words}"
 

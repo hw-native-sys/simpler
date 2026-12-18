@@ -55,17 +55,14 @@ namespace simpler::hbg {
  * Fast-path flags on cache line 1:
  *   - manual_dep: when true, dependency tracking is creator-only (skip OverlapMap)
  *   - is_contiguous: cached PyTorch-style contiguous flag — i.e.
- *     `strides[i] == prod(shapes[i+1..ndims-1])`. When true AND start_offset==0,
- *     all hot paths can compute extent_elem from `shapes` alone and never read
- *     cache line 2. NOTE: this is strictly tighter than the pre-#808
- *     `shapes[i] == raw_shapes[i]` test, but equivalent on every view the old
- *     (raw_shapes-based) encoding could express; the two only diverge on
- *     post-#808-only views (transpose / permute / slice-with-step results).
+ *     `strides[i] == prod(shapes[i+1..ndims-1])` for dimensions of size > 1.
+ *     Singleton strides do not affect contiguity. A contiguous view's element
+ *     extent can be computed from its shape in the first cache line.
  *
  * Layout: cache line 1 holds hot-path fields (buffer, owner_task_id,
  * start_offset, version, ndims, dtype, flags, shapes); cache line 2 holds
  * stride + cached extent_elem. The fields themselves live in TensorData, which is
- * the same set packed to 96 bytes for the Definition image; Tensor adds only the
+ * the same set packed to 96 bytes for the Graph image; Tensor adds only the
  * alignment that puts the hot set in one line.
  *
  * Construction:
@@ -98,8 +95,7 @@ struct alignas(64) Tensor : TensorData {
 
     // --- Copy / move / destroy ---
     // Trivially copyable: the payload is memcpy'd to the device, so the default
-    // copy must be byte-for-byte. `init_from` is the copy that recomputes the
-    // derived pair from geometry instead of reading it across.
+    // copy must be byte-for-byte. init_from copies the active view geometry.
     Tensor(const Tensor &) = default;
     Tensor &operator=(const Tensor &) = default;
     Tensor(Tensor &&) = default;
@@ -169,10 +165,10 @@ struct alignas(64) Tensor : TensorData {
         // Single reverse pass: write shapes, accumulate row-major stride, and
         // track numel — `s` ends as prod(shapes) which is also extent_elem
         // for a contiguous view.
-        uint32_t s = 1;
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
             shapes[i] = in_shapes[i];
-            strides[i] = s;
+            strides[i] = static_cast<uint32_t>(s);
             s *= in_shapes[i];
         }
         extent_elem_cache = s;
@@ -223,27 +219,28 @@ struct alignas(64) Tensor : TensorData {
     Tensor view(const uint32_t view_shapes[], const uint32_t view_offsets[], bool in_manual_dep = false) const {
         Tensor result;
         result.init_geometry_from(*this);
+        const uint32_t n = ndims;
         bool empty = false;
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (view_shapes[i] == 0) {
-                empty = true;
-                break;
-            }
-        }
-        for (uint32_t i = 0; i < ndims; i++) {
-            if (!empty) {
-                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
-                result.start_offset += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(strides[i]);
-            }
-            result.shapes[i] = view_shapes[i];
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t vs = view_shapes[i];
+            result.shapes[i] = vs;
             result.strides[i] = strides[i];
+            if (__builtin_expect(vs == 0, 0)) {
+                empty = true;
+            }
         }
         result.manual_dep = in_manual_dep;
-        result.refresh_derived();
-        if (empty) {
+        if (__builtin_expect(empty, 0)) {
             result.is_contiguous = true;
             result.extent_elem_cache = 0;
         } else {
+            uint64_t off_delta = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
+                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(result.strides[i]);
+            }
+            result.start_offset += off_delta;
+            result.refresh_derived();
             result.assert_in_buffer_bounds();
         }
         return result;
@@ -325,11 +322,11 @@ struct alignas(64) Tensor : TensorData {
         result.init_geometry_from(*this);
         result.ndims = new_ndims;
         result.manual_dep = in_manual_dep;
-        // Single reverse pass: write new shapes, accumulate row-major stride, track numel.
-        uint32_t s = 1;
+        // Single reverse pass: write new shapes, accumulate row-major stride, track numel in 64-bit.
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(new_ndims) - 1; i >= 0; --i) {
             result.shapes[i] = new_shapes[i];
-            result.strides[i] = s;
+            result.strides[i] = static_cast<uint32_t>(s);
             s *= new_shapes[i];
         }
         result.is_contiguous = true;
@@ -431,13 +428,13 @@ private:
     /// Recompute extent_elem_cache and is_contiguous from current shapes / stride.
     /// Called after any op that mutates view metadata. Single reverse pass:
     ///   extent_elem += (shapes[i] - 1) · strides[i]
-    ///   is_contiguous &&= (strides[i] == prod(shapes[i+1..]))
+    ///   is_contiguous &&= (shapes[i] == 1 || strides[i] == prod(shapes[i+1..]))
     void refresh_derived() {
         uint64_t e = 1;
         uint64_t expected = 1;
         bool contig = true;
         for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
-            if (strides[i] != expected) contig = false;
+            if (!tensor_stride_is_contiguous(shapes[i], strides[i], expected)) contig = false;
             if (shapes[i] > 0) {
                 e += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
             }
@@ -449,9 +446,14 @@ private:
 
     /// Assert the view stays inside the underlying buffer (byte-range safety).
     void assert_in_buffer_bounds() const {
+#ifndef NDEBUG
         const uint64_t elem_size = get_element_size(dtype);
-        const uint64_t buffer_elems = buffer.size / elem_size;
+        debug_assert(elem_size != 0);
+        const uint64_t buffer_elems = (elem_size != 0 && (elem_size & (elem_size - 1)) == 0) ?
+                                          (buffer.size >> __builtin_ctzll(elem_size)) :
+                                          (buffer.size / elem_size);
         debug_assert(start_offset + extent_elem_cache <= buffer_elems);
+#endif
     }
 
     // Friends that need to construct ChipTensors

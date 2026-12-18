@@ -17,7 +17,7 @@
 └───────────────────────────┬───────────────────────────────────────────┘
                             │ device memory / GM
 ┌───────────────────────────▼───────────────────────────────────────────┐
-│                     AICPU (4 threads)                                  │
+│                     AICPU (4 active threads shown)                    │
 │  Thread 3: Orchestrator (builds task graph)                           │
 │  Threads 0-2: Schedulers (dispatch tasks to AICore)                   │
 │                                                                       │
@@ -52,7 +52,7 @@ The primary production runtime. Uses ring buffers for task slots and output memo
 - **Task storage**: `TaskDescriptor[]` in shared memory ring buffer
 - **Memory**: GM Heap ring for output buffer allocation
 - **Dependencies**: automatically derived from tensor read/write patterns via TensorMap
-- **Thread model**: 3 scheduler threads + 1 orchestrator thread on AICPU
+- **Thread model**: one orchestrator and up to three scheduler threads on AICPU
 - **Multi-ring**: HeapRing, TaskRing, and DepPool are split into `CHIP_MAX_RING_DEPTH` (4) independent instances for nested scope isolation. See [MULTI_RING.md](MULTI_RING.md) for details.
 - **Use case**: production workloads; supports streaming, flow control, and large batch sizes
 
@@ -86,7 +86,9 @@ Two platform implementations exist under `src/platform/`, sharing a common inter
 | Constant | Value | Description |
 | -------- | ----- | ----------- |
 | `PLATFORM_MAX_BLOCKDIM` | 24 | Maximum blocks (each = 1 AIC + 2 AIV) |
-| `PLATFORM_MAX_AICPU_THREADS` | 4 | AICPU thread count (3 schedulers + 1 orchestrator) |
+| `PLATFORM_DEFAULT_AICPU_THREAD_NUM` | 4 | TMR active thread target (3 schedulers + 1 orchestrator) |
+| `PLATFORM_MAX_AICPU_THREADS` | 5 | Platform limit for active threads across runtimes |
+| `PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH` | 6 | Physical launch limit for affinity selection |
 | `PLATFORM_MAX_AIC_PER_THREAD` | 24 | Max AIC cores per scheduler thread |
 | `PLATFORM_MAX_AIV_PER_THREAD` | 48 | Max AIV cores per scheduler thread |
 | `PLATFORM_PROF_SYS_CNT_FREQ` | 50 MHz | System counter frequency for profiling |
@@ -151,10 +153,9 @@ buffer lives on the runner and is freed once in `finalize`. The uniform host-run
 requires the retained-buffer callbacks on every backend; bind has no
 per-tensor allocation fallback.
 
-Public device-memory APIs keep their original semantics. `device_malloc_ctx`,
-`device_free_ctx`, `Worker.malloc()`, and `Worker.free()` still allocate and
-free caller-owned device memory directly; the retained buffer only affects
-TRB's internal temporary tensor staging.
+The selected device memory's `malloc` and `free` allocate and release caller-owned
+device buffers through `device_malloc_ctx` and `device_free_ctx`. TRB uses the
+retained buffer for internal temporary tensor staging.
 
 ---
 
@@ -555,16 +556,17 @@ verified by review.
 
 ### 8.1 Thread Model
 
-With `aicpu_thread_num=4`, the AICPU runs 4 threads:
+The runtime selects `min(4, usable)` active AICPU threads and requires at
+least two usable CPUs. One thread runs orchestration. The others share
+the detected clusters. On a 24-cluster device with four active threads,
+the assignment is as follows.
 
 | Thread | Role | Cores |
 | ------ | ---- | ----- |
-| 0 | Scheduler | 6 AIC + ~13 AIV |
-| 1 | Scheduler | 6 AIC + ~13 AIV |
-| 2 | Scheduler | 6 AIC + ~13 AIV |
+| 0 | Scheduler | 8 AIC + 16 AIV |
+| 1 | Scheduler | 8 AIC + 16 AIV |
+| 2 | Scheduler | 8 AIC + 16 AIV |
 | 3 | Orchestrator | none |
-
-Core assignment: AICs and AIVs are divided equally among the 3 scheduler threads.
 
 ### 8.2 Scheduler Main Loop
 
@@ -623,7 +625,7 @@ Public surface (called from `AicpuExecutor::init/run/deinit`):
 
 | Method | Phase | Purpose |
 | ------ | ----- | ------- |
-| `init(runtime, aicpu_thread_num, sched_thread_num, regs_base)` | once per run | Handshake + assign cores, reset counters, latch `regs_base`, bind `func_id_to_addr_` |
+| `pre_handshake_init(runtime, aicpu_thread_num, sched_thread_num, regs_base)` | leader, once per run | Initialize scheduler state with the resolved thread counts and latch `regs_base` before the handshake |
 | `bind_runtime(rt)` | device-orch only | Wire `sched_` to `rt->scheduler` once the orchestrator thread creates `rt` |
 | `resolve_and_dispatch(runtime, thread_idx)` | per scheduler thread | Main dispatch loop |
 | `shutdown(thread_idx, runtime)` | per thread on exit, before the completion count | EXIT / ACK / CLOSE / post-close release for this thread's own cores; PMU finalize when enabled. Threads with no assigned cores skip retirement. Claims per core, so cores an emergency retirement already took are skipped. See [worker retirement](../../../../../docs/troubleshooting/a2a3-worker-retirement.md) |
@@ -635,14 +637,14 @@ The scheduler implementation is split by responsibility:
 
 - `scheduler_completion.cpp` — completion polling, drain protocol
 - `scheduler_dispatch.cpp` — task dispatch loop and helpers
-- `scheduler_failure.cpp` (shared TMR AICPU source) — failure policy, exit checks, timeout reporting
-- `scheduler_cold_path.cpp` — stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `signal_emergency_shutdown`), and `on_orchestration_done`
+- `scheduler_failure.cpp` (shared TMR AICPU source) — setup failure release, local error publication and shared failure routing
+- `scheduler_cold_path.cpp` — exit checks, timeout reporting, stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `emergency_shutdown`), and `on_orchestration_done`
 
 **AICPU failure handling.** Once AICores have launched, the action depends on how far orchestration has progressed:
 
 - If `run_orchestration` rejects the callable, arguments, or runtime setup, `AicpuExecutor::run` passes the failure to `SchedulerContext::handle_failure`. It releases `runtime_init_ready_` while `rt` is null. Each scheduler skips dispatch, retires its own cores, and reaches the completion gate. The orchestrator contributes its execution return to the terminal record.
 - With a bound runtime, `on_orchestration_done` or a scheduler's idle check can observe a shared fatal code. The handler preserves that code. A scheduler that detects a progress timeout enters through `handle_timeout_exit`; the handler attempts to latch code 100 and the winning reporter publishes the stall classification and task/core information.
-- For a shared fatal, progress timeout, or explicit abort, `begin_emergency_shutdown` elects one thread to request retirement of all cores via `signal_emergency_shutdown`. The timeout reporter and the retirement owner can be different threads. All participants still run their own teardown and contribute to the terminal result. An exit request alone does not establish that a core acknowledged it.
+- For a shared fatal, progress timeout, or explicit abort, `begin_emergency_shutdown` elects one thread to request retirement of all cores via `emergency_shutdown`. The timeout reporter and the retirement owner can be different threads. All participants still run their own teardown and contribute to the terminal result. An exit request alone does not establish that a core acknowledged it.
 - When FIN reports a completion error or the asynchronous wait list fails during polling, the detecting scheduler calls `handle_failure` with `LocalSchedulerFailure`. It preserves the first scheduler code and reporter, adds its reporter bit and stops dispatch before the next ready task in that iteration. A ready queue that cannot accept a requeued task reports error 104 through the same handler. Participants retire their own assigned cores on exit. A concurrent emergency request can claim those cores first.
 
 ### 8.6 Dispatch model — two sources, sync tiers, occupancy order
@@ -915,11 +917,12 @@ ORCHESTRATION = {
     "function_name": "aicpu_orchestration_entry",
 }
 
-RUNTIME_CONFIG = {
-    "runtime": "tensormap_and_ringbuffer",
-    "aicpu_thread_num": 4,
-    "block_dim": 24,
-}
+@scene_test(level=2, runtime="tensormap_and_ringbuffer")
+class TestBatchPagedAttention(SceneTestCase):
+    CALLABLE = {"orchestration": ORCHESTRATION, "incores": KERNELS}
+    CASES = [
+        {"name": "default", "platforms": ["a2a3sim", "a2a3"], "params": {}},
+    ]
 ```
 
 ### 12.2 Orchestration Structure

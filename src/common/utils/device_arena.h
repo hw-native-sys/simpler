@@ -95,28 +95,10 @@ public:
     // the trampoline's free path must therefore be nothrow.)
     void *commit(size_t base_align = kDefaultBaseAlign);
 
-    // Phase 2 alternative: attach to an externally-owned buffer instead of
-    // allocating one. Caller guarantees:
-    //   (a) `external_base` is already `base_align`-aligned — attach does
-    //       NOT forward-align, since the prebuilt image was constructed for
-    //       the address the caller advertised;
-    //   (b) the buffer is at least `total_size()` bytes (the sum of sizes
-    //       passed to reserve()), since attach uses no forward-alignment
-    //       slack of its own;
-    //   (c) all region offsets the caller plans to read back via
-    //       `region_ptr(off)` are held by the caller — attach does NOT
-    //       repopulate the internal region table, and reserve() cannot run
-    //       after attach (it asserts !committed_). `region_size()` likewise
-    //       returns 0 for attached arenas; treat the arena post-attach as
-    //       a base-pointer wrapper.
-    //
-    // Re-attach (release + attach the same or another buffer) is permitted
-    // so the AICPU boot path can rebind the same pooled image each run.
-    //
-    // The external buffer is NOT freed by release()/~DeviceArena(); ownership
-    // stays with the caller. Used for the prebuilt-arena fast path where
-    // a host-built image is rtMemcpy'd into a device buffer that DeviceRunner
-    // owns across runs.
+    // Attach to an externally owned, already aligned allocation. The caller
+    // supplies valid offsets and sufficient storage. No region table is built.
+    // Reattaching lets a device executor construct another instance in place.
+    // The caller retains ownership across release and destruction.
     void attach(void *external_base, size_t base_align = kDefaultBaseAlign) noexcept;
 
     // Phase 3: pointer to the sub-region at `offset`. Asserts if called
@@ -126,7 +108,7 @@ public:
     // Size of the sub-region whose offset matches `offset`. Linear scan;
     // intended for debug / assertions, not hot path. Returns 0 for an
     // attached arena (attach() does not repopulate the region table) —
-    // callers in the prebuilt-image path keep sizes alongside their offsets
+    // callers attaching an external region keep sizes alongside their offsets
     // instead.
     size_t region_size(size_t offset) const noexcept;
 
@@ -203,6 +185,12 @@ public:
     // Total bytes reserved across all regions (excludes base_align padding).
     size_t total_size() const noexcept { return cursor_; }
 
+    bool contains(const void *ptr, size_t bytes) const noexcept {
+        const auto start = reinterpret_cast<uintptr_t>(base_);
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        return committed_ && ptr && addr >= start && bytes != 0 && bytes <= cursor_ && addr - start <= cursor_ - bytes;
+    }
+
     // Diagnostics for UT — counts of underlying alloc/free invocations.
     size_t alloc_count() const noexcept { return alloc_count_; }
     size_t free_count() const noexcept { return free_count_; }
@@ -239,6 +227,21 @@ private:
 
     size_t alloc_count_{0};
     size_t free_count_{0};
+};
+
+// A committed arena's base is sufficient for a consumer with precomputed offsets.
+// The owner keeps the allocation and reservation table alive independently.
+class DeviceArenaView {
+public:
+    explicit DeviceArenaView(void *base) noexcept :
+        base_(static_cast<char *>(base)) {}
+    DeviceArenaView(DeviceArena &arena) noexcept :
+        DeviceArenaView(arena.region_ptr(0)) {}
+
+    void *region_ptr(size_t offset) const noexcept { return base_ + offset; }
+
+private:
+    char *base_;
 };
 
 inline size_t DeviceArena::reserve(size_t size, size_t align) noexcept {

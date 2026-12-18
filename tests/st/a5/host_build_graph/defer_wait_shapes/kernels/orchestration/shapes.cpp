@@ -47,6 +47,7 @@ void submit_shape(const simpler::hbg::Tensor &out, const ShapeConfig &config) {
         config.mask & 4 ? 1 : INVALID_KERNEL_ID,
     };
     CoreTaskArgs waiter;
+    waiter.launch_spec.set_may_defer(true);
     waiter.add_no_dep(state, out);
     waiter.add_scalar(1, config.mask, config.blocks, config.mode == 3 ? 1 : 0, config.condition_capacity);
     waiter.set_dependencies(&init, 1);
@@ -100,7 +101,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         if (graph) {
             GraphTaskArgs task;
             task.add_output(view);
-            (void)rt_submit_graph(&graph_shape, task, config);
+            (void)rt_submit_graph(&graph_shape, task, config, simpler::hbg::GraphSubmitOptions{0});
         } else {
             submit_shape(view, config);
         }

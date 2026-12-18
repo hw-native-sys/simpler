@@ -52,6 +52,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/host/tensormap.h"
@@ -82,6 +83,10 @@ struct NoDepAnnotate {
     void tensormap(int32_t, const simpler::hbg::Tensor &, const ChipTensorMapEntry &, OverlapStatus) const {}
 };
 
+struct NoAlreadySeen {
+    bool operator()(TaskId) const { return false; }
+};
+
 /**
  * Compute fanin for a task being submitted (STEP 3: Step A creator retention +
  * Step B tensormap modifier lookup).
@@ -94,9 +99,10 @@ struct NoDepAnnotate {
  * @return true on success (or producer-skipped-silently); false if emit signaled
  *         fatal — caller should propagate (after any fatal bookkeeping done by emit).
  */
-template <typename Emit, typename Annotate = NoDepAnnotate>
+template <typename Emit, typename Annotate = NoDepAnnotate, typename AlreadySeen = NoAlreadySeen>
 [[nodiscard]] inline bool compute_task_fanin(
-    const DepInputs &inputs, ChipTensorMap &tensor_map, bool in_manual_scope, Emit emit, Annotate annotate = Annotate{}
+    const DepInputs &inputs, ChipTensorMap &tensor_map, bool in_manual_scope, Emit emit, Annotate annotate = Annotate{},
+    AlreadySeen already_seen = AlreadySeen{}
 ) {
     if (in_manual_scope) {
         return true;
@@ -130,22 +136,52 @@ template <typename Emit, typename Annotate = NoDepAnnotate>
         }
 
         bool fatal = false;
-        tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
-            if (!emit(entry.producer_task_id)) {
-                fatal = true;
-                return false;  // stop iteration
+#if !SIMPLER_TENSORMAP_PROFILING
+        if constexpr (std::is_same_v<Annotate, NoDepAnnotate>) {
+            if (ptype == TensorArgType::INPUT) {
+                tensor_map.lookup_input_fast(*tensor, already_seen, [&](ChipTensorMapEntry &entry) -> bool {
+                    if (!emit(entry.producer_task_id)) {
+                        fatal = true;
+                        return false;  // stop iteration
+                    }
+                    return true;
+                });
+            } else {
+                tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
+                    if (!emit(entry.producer_task_id)) {
+                        fatal = true;
+                        return false;  // stop iteration
+                    }
+                    if (overlap_status == OverlapStatus::COVERED) {
+                        tensor_map.remove_entry(entry);
+                    }
+                    return true;
+                });
             }
-            annotate.tensormap(i, *tensor, entry, overlap_status);
-            if (ptype == TensorArgType::INOUT && overlap_status == OverlapStatus::COVERED) {
-                tensor_map.remove_entry(entry);
-            }
-            return true;
-        });
+        } else
+#endif
+        {
+            tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
+                if (!emit(entry.producer_task_id)) {
+                    fatal = true;
+                    return false;  // stop iteration
+                }
+                annotate.tensormap(i, *tensor, entry, overlap_status);
+                if (ptype == TensorArgType::INOUT && overlap_status == OverlapStatus::COVERED) {
+                    tensor_map.remove_entry(entry);
+                }
+                return true;
+            });
+        }
         if (fatal) {
             return false;
         }
     }
     return true;
+}
+
+inline bool is_registrable_output_arg(TensorArgType tag, const simpler::hbg::Tensor &tensor) {
+    return (tag == TensorArgType::INOUT || tag == TensorArgType::OUTPUT_EXISTING) && !tensor.manual_dep;
 }
 
 /**
@@ -162,11 +198,11 @@ register_task_outputs(const DepInputs &inputs, TaskId task_id, ChipTensorMap &te
         return;
     }
     for (int32_t i = 0; i < inputs.tensor_count; i++) {
-        TensorArgType ptype = inputs.arg_types[i];
-        if (ptype == TensorArgType::INOUT || ptype == TensorArgType::OUTPUT_EXISTING) {
-            const simpler::hbg::Tensor *tensor = &inputs.tensors[i].ref();
-            if (!tensor->manual_dep) {
-                tensor_map.insert(*tensor, task_id);
+        const TensorArgType ptype = inputs.arg_types[i];
+        if (ptype != TensorArgType::OUTPUT) {
+            const simpler::hbg::Tensor &tensor = inputs.tensors[i].ref();
+            if (is_registrable_output_arg(ptype, tensor)) {
+                tensor_map.insert(tensor, task_id);
             }
         }
     }
@@ -186,11 +222,9 @@ inline int32_t count_registrable_outputs(const DepInputs &inputs, bool in_manual
     }
     int32_t needed = 0;
     for (int32_t i = 0; i < inputs.tensor_count; i++) {
-        TensorArgType ptype = inputs.arg_types[i];
-        if (ptype == TensorArgType::INOUT || ptype == TensorArgType::OUTPUT_EXISTING) {
-            if (!inputs.tensors[i].ref().manual_dep) {
-                needed++;
-            }
+        const TensorArgType ptype = inputs.arg_types[i];
+        if (ptype != TensorArgType::OUTPUT && is_registrable_output_arg(ptype, inputs.tensors[i].ref())) {
+            needed++;
         }
     }
     return needed;

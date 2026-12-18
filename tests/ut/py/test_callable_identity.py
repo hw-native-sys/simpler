@@ -13,13 +13,17 @@ import hashlib
 import itertools
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 import simpler.worker as worker_mod
@@ -67,11 +71,14 @@ from simpler.task_interface import (
     get_element_size,
 )
 from simpler.worker import (
+    _CTRL_OFF_ARG0,
+    _CTRL_SHM_NAME_BYTES,
+    _OFF_ARGS,
     RemoteCallable,
     RemoteWorkerSpec,
     Worker,
+    _ctrl_payload,
     _pack_py_callable_payload,
-    _read_raw_payload_from_shm,
 )
 
 _LOCAL_REF_BID = itertools.count(1)
@@ -423,7 +430,9 @@ def test_remote_inner_chip_callable_rejects_staged_blob_without_negotiation():
 
 
 def test_remote_manifest_inner_python_import_installs_session_handle():
-    worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", num_sub_workers=1)
+    worker = Worker(
+        level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", num_sub_workers=1, l2_transport="mailbox"
+    )
     digest = hashid_to_digest(_INNER_SUB_HASHID)
     handles = {}
     try:
@@ -514,17 +523,24 @@ def test_python_import_descriptor_hash_is_stable():
 def test_raw_control_payload_uses_explicit_size():
     payload = b"tests.ut.py.test_callable_identity:_remote_inner_sub_noop"
     shm = SharedMemory(create=True, size=len(payload) + 16)
-    shm_buf = None
     try:
-        shm_buf = shm.buf
-        assert shm_buf is not None
-        shm_buf[: len(payload)] = payload
-        shm_buf[len(payload) :] = b"\x00" * (len(shm_buf) - len(payload))
+        assert shm.buf is not None
+        shm.buf[: len(payload)] = payload
+        frame = bytearray(_OFF_ARGS + _CTRL_SHM_NAME_BYTES)
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, len(payload))
+        frame[_OFF_ARGS : _OFF_ARGS + len(shm.name)] = shm.name.encode()
+        with _ctrl_payload(memoryview(frame), what="Python callable") as staged:
+            assert bytes(staged) == payload
+        with pytest.raises(ValueError, match="released memoryview"):
+            bytes(staged)
 
-        assert _read_raw_payload_from_shm(shm.name, len(payload)) == payload
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, shm.size + 1)
+        with (
+            pytest.raises(RuntimeError, match="exceeds staged shm"),
+            _ctrl_payload(memoryview(frame), what="Python callable"),
+        ):
+            pytest.fail("oversized payload was accepted")
     finally:
-        if shm_buf is not None:
-            shm_buf.release()
         shm.close()
         shm.unlink()
 
@@ -611,16 +627,14 @@ def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypa
         def add_next_level_worker_at(self, *args):
             pass
 
-        def configure_pipeline_depth(self, depth, pending_depth=0, launch_depth=1):
+        def configure_pipeline_depth(self, depth):
             self.pipeline_depth = depth
-            self.pending_run_depth = pending_depth
-            self.launch_depth = launch_depth
 
         def init(self):
             pass
 
         def get_orchestrator(self):
-            return None
+            return SimpleNamespace(_cancel_wait_any=lambda: None)
 
         def check_control_payloads_retired(self):
             pass
@@ -2858,6 +2872,204 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
         worker.close()
 
 
+def _l3_with_mpi_chip():
+    worker = Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    topology = worker_mod.MpiDirectTopology.from_dict(
+        {
+            "controller_level": 3,
+            "controller_host": "192.0.2.1",
+            "controller_platform": "a2a3sim",
+            "executor_ranks": [
+                {"rank": 1, "worker_id": 0, "host": "192.0.2.2", "level": 2, "platform": "a2a3sim", "device_ids": [0]}
+            ],
+        }
+    )
+    hub = worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
+    (remote_id,) = worker._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
+    return worker, remote_id
+
+
+@pytest.mark.parametrize("operation", ["register", "unregister"])
+@pytest.mark.parametrize("kind", ["chip", "nested_python"])
+def test_remote_registry_serializes_same_digest(operation, kind, monkeypatch):
+    prepared_event = threading.Event()
+    allow_commit = threading.Event()
+    contender_reached = threading.Event()
+    contender_blocked = threading.Event()
+    contender_id = None
+    controls = []
+
+    def record_control(name):
+        controls.append(name)
+        if threading.get_ident() == contender_id:
+            contender_reached.set()
+
+    class FakeRemoteRegistry:
+        def __init__(self):
+            self.prepared = set()
+            self.ref_count = 0
+            self.pause_prepare = False
+
+        def remote_prepare_register(self, worker_id, _registry, _kind, _payload, digest):
+            record_control("prepare")
+            assert digest not in self.prepared, "overlapping prepares for the same digest"
+            self.prepared.add(digest)
+            if self.pause_prepare:
+                self.pause_prepare = False
+                prepared_event.set()
+                assert allow_commit.wait(5)
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_commit_register(self, worker_id, _registry, _kind, digest):
+            record_control("commit")
+            self.prepared.remove(digest)
+            self.ref_count += 1
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_unregister(self, worker_id, _registry, _kind, digest):
+            record_control("unregister")
+            self.prepared.discard(digest)
+            self.ref_count -= 1
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_abort_register(self, worker_id, _registry, _kind, digest):
+            self.prepared.discard(digest)
+            return _FakeRemoteControlResult(worker_id)
+
+        def broadcast_register_all(self, *_args):
+            return []
+
+        def broadcast_unregister_all(self, *_args):
+            return []
+
+    if kind == "chip":
+        worker, _ = _l3_with_mpi_chip()
+        target = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+        guard_name = "_chip_registry_guard"
+    else:
+        worker = Worker(level=4, deployment={"children": [{"num_sub_workers": 1}]})
+        assert worker._nested_mpi_subworker_parents() == (0,)
+        target = len
+        guard_name = "_python_registry_guard"
+    fake = FakeRemoteRegistry()
+    worker._worker = fake  # type: ignore[assignment]
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    previous = worker.register(target) if operation == "unregister" else None
+    controls.clear()
+    guard_for_digest = getattr(worker, guard_name, contextlib.nullcontext)
+
+    @contextlib.contextmanager
+    def observe_guard(digest):
+        lock = guard_for_digest(digest)
+        if threading.get_ident() != contender_id:
+            with lock:
+                yield
+            return
+        if lock.acquire(blocking=False):
+            lock.release()
+        else:
+            contender_blocked.set()
+        contender_reached.set()
+        with lock:
+            yield
+
+    monkeypatch.setattr(worker, guard_name, observe_guard, raising=False)
+
+    def compete():
+        nonlocal contender_id
+        contender_id = threading.get_ident()
+        if previous is not None:
+            worker.unregister(previous)
+            return None
+        return worker.register(target)
+
+    fake.pause_prepare = True
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(worker.register, target)
+        try:
+            assert prepared_event.wait(5)
+            second = executor.submit(compete)
+            assert contender_reached.wait(5)
+        finally:
+            allow_commit.set()
+        registered = first.result(timeout=5)
+        other = second.result(timeout=5)
+
+    expected = (
+        ["prepare", "commit", "prepare", "commit"] if operation == "register" else ["prepare", "commit", "unregister"]
+    )
+    assert controls == expected
+    assert contender_blocked.is_set()
+    assert not fake.prepared
+    assert registered.digest not in worker._uncertain_hashids
+    assert fake.ref_count == (2 if operation == "register" else 1)
+    worker.unregister(registered)
+    if other is not None:
+        assert other.digest == registered.digest
+        worker.unregister(other)
+    assert fake.ref_count == 0
+
+
+@pytest.mark.parametrize("failure", ["payload", "prepare", "commit"])
+def test_remote_chip_registration_failure_rolls_back_provisional_handle(failure, monkeypatch):
+    worker, remote_id = _l3_with_mpi_chip()
+    native = MagicMock()
+    result = _FakeRemoteControlResult(remote_id)
+    native.broadcast_register_all.return_value = []
+    native.remote_prepare_register.return_value = result
+    native.remote_commit_register.return_value = result
+    native.remote_abort_register.return_value = result
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    existing = worker.register(chip)
+    digest = existing.digest
+    native.reset_mock()
+
+    if failure == "payload":
+        error = ValueError
+        monkeypatch.setattr(
+            worker, "_inner_registry_entries_for_spec", MagicMock(side_effect=ValueError("payload failed"))
+        )
+    else:
+        error = KeyboardInterrupt
+        transport = native.remote_prepare_register if failure == "prepare" else native.remote_commit_register
+        transport.side_effect = KeyboardInterrupt
+
+    with pytest.raises(error):
+        worker.register(chip)
+
+    assert worker._live_handles == {existing._handle_id: digest}
+    assert worker._identity_registry[digest].ref_count == 1
+    if failure == "payload":
+        native.remote_prepare_register.assert_not_called()
+        native.remote_abort_register.assert_not_called()
+    else:
+        native.remote_abort_register.assert_called_once_with(remote_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+    if failure == "commit":
+        assert digest in worker._uncertain_hashids
+    else:
+        assert worker._resolve_handle(existing).digest == digest
+
+
+def test_local_chip_unregister_error_allows_reregistration(capsys):
+    worker = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim")
+    native = MagicMock()
+    native.broadcast_register_all.return_value = []
+    native.broadcast_unregister_all.return_value = ["local chip unregister failed"]
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+
+    first = worker.register(chip)
+    worker.unregister(first)
+    second = worker.register(chip)
+
+    assert second.digest == first.digest
+    assert native.broadcast_register_all.call_count == 2
+    assert "local chip unregister failed" in capsys.readouterr().err
+
+
 def test_remote_register_prepare_exception_marks_hash_uncertain():
     class FailingPrepareWorker:
         def remote_prepare_register(self, *args):
@@ -2902,6 +3114,62 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
 
     assert fake.aborted == [worker_id]
     assert digest in worker._uncertain_hashids
+
+
+def test_declared_l4_releases_chip_registry_on_last_handle():
+    worker = Worker(
+        level=4,
+        platform="a2a3sim",
+        deployment={"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"role": "subworker"}]},
+    )
+    native = MagicMock()
+    active = set()
+    prepared = set()
+
+    def prepare(worker_id, registry, kind, _payload, digest):
+        assert worker_id == 0
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        assert digest not in active
+        prepared.add(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    def commit(worker_id, registry, kind, digest):
+        assert worker_id == 0
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        prepared.remove(digest)
+        active.add(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    def unregister(worker_id, registry, kind, digest):
+        assert worker_id == 0
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        active.remove(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    native.remote_prepare_register.side_effect = prepare
+    native.remote_commit_register.side_effect = commit
+    native.remote_unregister.side_effect = unregister
+    native.broadcast_register_all.side_effect = AssertionError("MPI L3 does not accept mailbox registration")
+    native.broadcast_unregister_all.side_effect = AssertionError("MPI L3 does not accept mailbox unregistration")
+    initial = ChipCallable.build(signature=[], func_name="initial", binary=b"\x01", children=[])
+    dynamic = ChipCallable.build(signature=[], func_name="dynamic", binary=b"\x02", children=[])
+    first = worker.register(initial)
+    duplicate = worker.register(initial)
+    worker._worker = native
+    worker._publish_initial_mpi_direct_callables()
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    worker.unregister(first)
+    assert active == {first.digest}
+    worker.unregister(duplicate)
+    assert not active
+
+    handle = worker.register(dynamic)
+    alias = worker.register(dynamic)
+    assert active == {handle.digest}
+    worker.unregister(handle)
+    assert active == {alias.digest}
+    worker.unregister(alias)
+    assert not active and not prepared
 
 
 def test_initial_mpi_direct_register_rollback_aborts_only_uncommitted_workers():

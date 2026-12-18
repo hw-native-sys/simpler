@@ -12,9 +12,9 @@
 #pragma once
 
 #include <stdint.h>
+#include "global_context.h"
 
-#include "wse/operation_trace.h"
-#include "wse/block_scope.h"
+#include "wse/pe_identity.h"
 
 #include "aicore_completion_mailbox_types.h"
 #include "host_build_graph/task_id.h"
@@ -40,15 +40,9 @@ static constexpr int32_t SPMD_GLOBAL_CONTEXT_INDEX = 49;
 static constexpr int32_t PAYLOAD_LOCAL_CONTEXT_INDEX = SPMD_LOCAL_CONTEXT_INDEX;
 static constexpr int32_t PAYLOAD_GLOBAL_CONTEXT_INDEX = SPMD_GLOBAL_CONTEXT_INDEX;
 
-// Kernel-call identity; the observation callback is valid until this invocation returns.
-struct GlobalContext {
-    int32_t sub_block_id;
-    int32_t core_id;
-    int32_t pe_id;
-    wse::OperationTrace operation_trace;
-    uint64_t sram_base;
-    uint64_t sram_access_offset;
-};
+static inline wse::KernelSyncRegion get_kernel_sync_region(const int64_t *args) {
+    return reinterpret_cast<const GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX])->kernel_sync;
+}
 
 struct AsyncCtx {
     volatile __gm__ uint32_t *completion_count;
@@ -82,25 +76,15 @@ struct LocalContext {
     int32_t block_num;  // Original logical block count, including multi-wave execution.
                         // NOT the same as RUNTIME_CONFIG.block_dim in kernel_config.py,
                         // which controls how many physical cores the runtime launches.
-    int32_t thread_idx;
     int32_t thread_num;
-    wse::BlockScope block_scope;
     AsyncCtx async_ctx;
+    uint32_t group_mask{};
+    uint64_t task_ref{};
+    wse::BlockGroupPort block_group{};
 };
 
-// Compatibility accessor for legacy CPU-operation kernels. WSE PEs have no lane type.
-static __aicore__ inline int32_t get_sub_block_id(__gm__ int64_t *args) {
-    __gm__ GlobalContext *ctx =
-        reinterpret_cast<__gm__ GlobalContext *>(static_cast<uint64_t>(args[SPMD_GLOBAL_CONTEXT_INDEX]));
-    return ctx->sub_block_id;
-}
-
-static __aicore__ inline int32_t get_core_id(__gm__ int64_t *args) {
-    return reinterpret_cast<GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX])->core_id;
-}
-static __aicore__ inline int32_t get_pe_id(__gm__ int64_t *args) {
-    return reinterpret_cast<GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX])->pe_id;
-}
+static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }
+static __aicore__ inline int32_t get_pe_id(__gm__ int64_t *) { return get_pe_id(); }
 
 /**
  * Return the logical block index assigned to the current worker.
@@ -126,16 +110,6 @@ static __aicore__ inline int32_t get_block_num(__gm__ int64_t *args) {
     return ctx->block_num;
 }
 
-static inline wse::OperationTrace get_wse_operation_trace(int64_t *args) {
-    return reinterpret_cast<GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX])->operation_trace;
-}
-
-static inline int32_t get_thread_idx(int64_t *args) {
-    return reinterpret_cast<LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX])->thread_idx;
-}
 static inline int32_t get_thread_num(int64_t *args) {
     return reinterpret_cast<LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX])->thread_num;
-}
-static inline wse::BlockScope get_wse_block_scope(int64_t *args) {
-    return reinterpret_cast<LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX])->block_scope;
 }

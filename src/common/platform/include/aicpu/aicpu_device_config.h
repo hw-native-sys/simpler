@@ -21,8 +21,7 @@
  * addressing) so neither file accretes the other's concern.
  */
 
-#ifndef PLATFORM_COMMON_AICPU_DEVICE_CONFIG_H_
-#define PLATFORM_COMMON_AICPU_DEVICE_CONFIG_H_
+#pragma once
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,13 +51,12 @@ int get_scheduler_timeout_ms();
 
 /**
  * Set the device address of the per-device async-DMA workspace for one engine
- * kind (see DmaWorkspaceKind). Published by simpler_aicpu_init (from
- * InitArgs.dma_workspace_addr[]) into a resident-SO array; the scheduler
- * copies each slot into every core's GlobalContext, so kernels read it via
- * get_dma_workspace(args, kind). 0 means this Worker did not provision that
- * engine — the platform does not support it, or the Worker declined it. A
- * kernel that reads 0 is responsible for its own fallback; nothing rejects it
- * before launch. Out-of-range kinds are ignored.
+ * kind (see DmaWorkspaceKind). Onboard, simpler_aicpu_init copies the slots
+ * from InitArgs.dma_workspace_addr[]. Simulators call this setter directly
+ * in the resident AICPU shared library. The scheduler
+ * exposes the slots through the A5 HBG control block or each core's
+ * GlobalContext. An unavailable engine has address 0. A kernel must not
+ * submit work through a zero address. Out-of-range kinds are ignored.
  */
 void set_dma_workspace_addr(int kind, unsigned long long addr);
 
@@ -83,5 +81,3 @@ unsigned long long get_dev_l2_cache_offset();
 #ifdef __cplusplus
 }
 #endif
-
-#endif  // PLATFORM_COMMON_AICPU_DEVICE_CONFIG_H_

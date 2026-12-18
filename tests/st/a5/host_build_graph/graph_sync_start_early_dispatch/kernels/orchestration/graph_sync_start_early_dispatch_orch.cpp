@@ -136,7 +136,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     layer_args.add_inout(out);  // seed wrote this -> the shell depends on the seed
     SyncStartConfig config;
     config.cohort_blocks = static_cast<int64_t>(cohort_blocks);
-    rt_submit_graph(&sync_start_body, layer_args, config);
+    rt_submit_graph(&sync_start_body, layer_args, config, simpler::hbg::GraphSubmitOptions{0});
 
     uint32_t idx[1] = {0};
     set_tensor_data<int32_t>(layout, 1, idx, cohort_blocks);

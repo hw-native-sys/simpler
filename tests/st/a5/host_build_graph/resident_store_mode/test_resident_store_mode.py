@@ -80,10 +80,11 @@ def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_
     try:
         handle = worker.register(_build_callable())
         worker.init()
+        memory = worker.device_memory()
         source = torch.ones(16, dtype=torch.float32)
         target = torch.full((MAX_WORKERS, ROW_SIZE), 4.0, dtype=torch.float32)
         for host in (source, target):
-            buffers.append(worker.malloc(host.nbytes))
+            buffers.append(memory.malloc(host.nbytes))
             worker.copy_to(buffers[-1], host)
         core_sets = []
         for poison in (1, 0):
@@ -91,8 +92,10 @@ def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_
             target[:, 16:] = -1.0
             worker.copy_to(buffers[1], target)
             args = _task_args(buffers, poison)
-            worker.run(handle, args, CallConfig())
-            assert worker.scheduler_runtime_mode in (1, 2), "the run must use the resident scheduler"
+            cfg = CallConfig()
+            cfg.outer_calendar_hash = 0
+            worker.run(handle, args, cfg)
+            assert worker.scheduler_runtime_mode == 5, "the run must use the calendar scheduler"
             worker.copy_from(target, buffers[1])
             active = target[:, 16] >= 0
             rows = target[active]
@@ -113,8 +116,10 @@ def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_
     finally:
         try:
             if len(buffers) == 2:
-                worker.run(handle, _task_args(buffers, 2), CallConfig())
+                cfg = CallConfig()
+                cfg.outer_calendar_hash = 0
+                worker.run(handle, _task_args(buffers, 2), cfg)
         finally:
             for buffer in buffers:
-                worker.free(buffer)
+                memory.free(buffer)
             worker.close()

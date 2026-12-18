@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 GLOBAL_DOMAIN_VERSION = 2
 GLOBAL_DOMAIN_MAX_RANKS = 64
 GLOBAL_DOMAIN_MAX_BUFFERS = 64
+GLOBAL_DOMAIN_MAX_BUFFER_REFS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS
 GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS = GLOBAL_DOMAIN_MAX_RANKS
 GLOBAL_DOMAIN_MAX_ATTACHMENTS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS
 GLOBAL_DOMAIN_HANDLE_BYTES = 256
@@ -81,6 +82,8 @@ CTRL_GLOBAL_DOMAIN_IMPORT = 20
 CTRL_GLOBAL_DOMAIN_RELEASE = 21
 CTRL_GLOBAL_DOMAIN_COPY_TO = 22
 CTRL_GLOBAL_DOMAIN_COPY_FROM = 23
+# Chip-child command 31 belongs to fixed memory window queries.
+CTRL_GLOBAL_DOMAIN_UNMAP = 32
 
 LOCAL_DOMAIN_MAGIC = b"SGD1"
 LOCAL_PREPARE_REQUEST = struct.Struct("<4sIQQIIIQ")
@@ -251,6 +254,12 @@ class GlobalDomainCommand:
         if self.attachments:
             raise ValueError(f"Global CommDomain has no attachment row for node worker {node_worker_id}")
         return ()
+
+
+# A leaf can participate in domains owned by both its L3 and the root L4.
+# The L4 relay uses the upper half of the leaf's native allocation ID space.
+NESTED_GLOBAL_DOMAIN_ID = 1 << 63
+NESTED_GLOBAL_DOMAIN_CONTEXT = struct.Struct("<QQQ")
 
 
 @dataclass(frozen=True)
@@ -813,7 +822,7 @@ def decode_descriptor_table(data: bytes) -> tuple[GlobalDomainDescriptor, ...]:
 
 def encode_domain_buffer_refs(references: Sequence[tuple[BufferDescriptor, int, int]]) -> bytes:
     """Encode committed backings in the command's node-member and buffer order."""
-    if len(references) > GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS:
+    if len(references) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
         raise ValueError("global domain Buffer reference count exceeds maximum")
     return b"".join(
         _encode_buffer_descriptor_wire(descriptor) + struct.pack("<QQ", reference_id, generation)
@@ -822,9 +831,8 @@ def encode_domain_buffer_refs(references: Sequence[tuple[BufferDescriptor, int, 
 
 
 def decode_domain_buffer_refs(data: bytes) -> tuple[tuple[BufferDescriptor, int, int], ...]:
-    if len(data) % GLOBAL_DOMAIN_BUFFER_REF_BYTES or len(data) > (
-        GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_BUFFERS * GLOBAL_DOMAIN_BUFFER_REF_BYTES
-    ):
+    count, remainder = divmod(len(data), GLOBAL_DOMAIN_BUFFER_REF_BYTES)
+    if remainder or count > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
         raise ValueError("global domain Buffer reference reply size is invalid")
     return tuple(
         (

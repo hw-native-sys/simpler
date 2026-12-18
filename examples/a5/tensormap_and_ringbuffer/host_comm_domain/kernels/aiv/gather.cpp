@@ -54,7 +54,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const uint32_t peer = 1u - comm->rankId;
     auto *table = data(reinterpret_cast<__gm__ Tensor *>(args[0]));
     const uint64_t offset = reinterpret_cast<uint64_t>(table) - comm->windowsIn[comm->rankId];
-    auto *peer_table = pto2::urma_backend::peer_mr_ptr<float>(workspace, peer, offset);
+    auto *peer_table = simpler::urma::peer_mr_ptr<float>(workspace, peer, offset);
 
     if (!gather_row<0, 0>(async, peer_table, peer_out, workspace, peer, block, blocks)) return;
     if (!gather_row<1, 63>(async, peer_table, peer_out, workspace, peer, block, blocks)) return;

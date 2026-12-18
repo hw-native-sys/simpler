@@ -27,6 +27,7 @@ def _tensor_record(  # noqa: PLR0913
     dtype="UINT8",
     shape=None,
     strides=None,
+    is_contiguous=True,
     start_offset=0,
     stage="before_dispatch",
     role="input",
@@ -46,6 +47,7 @@ def _tensor_record(  # noqa: PLR0913
         "dtype": dtype,
         "shape": shape,
         "strides": strides,
+        "is_contiguous": is_contiguous,
         "start_offset": start_offset,
         "bin_offset": bin_offset,
         "bin_size": bin_size,
@@ -90,14 +92,58 @@ def _reconstruct(manifest):
     return tensor_count, kargs
 
 
-def test_recorded_aggregate_cannot_reconstruct_one_task_invocation(tmp_path):
+def test_recorded_manifest_requires_an_execution_sequence(tmp_path):
     manifest = _write_dump(tmp_path, [_tensor_record(), _tensor_record(bin_offset=4)], b"12345678")
     data = json.loads(manifest.read_text())
     data["recorded_window"] = True
-    data["dropped_records"] = None
     manifest.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="recorded.*single invocation"):
+    with pytest.raises(ValueError, match="recorded.*execution_sequence"):
         core_swimlane.reconstruct_task_args(manifest, [0, 1])
+
+
+@pytest.fixture
+def execution_manifest(tmp_path):
+    execution = tmp_path / "VectorExample_vector_20261209_020000" / "recording_0" / "execution_23"
+    execution.mkdir(parents=True)
+    manifest = _write_dump(execution, [_tensor_record()], b"1234")
+    data = json.loads(manifest.read_text())
+    data.update(recorded_window=True, execution_sequence=23)
+    manifest.write_text(json.dumps(data))
+    return manifest
+
+
+def test_recorded_execution_manifest_reconstructs_and_restores_payload(execution_manifest):
+    tensor_count, args = _reconstruct(execution_manifest)
+    core_swimlane.restore_arg_payloads(execution_manifest, args, [6])
+    assert tensor_count == 1 and args[0]["restore_data"] == b"1234"
+    assert core_swimlane._case_from_manifest(execution_manifest, "VectorExample") == "vector"
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"execution_sequence": 24}, "sequence does not match"),
+        ({"execution_sequence": "23"}, "sequence does not match"),
+        ({"bin_file": "../../execution_24/args_dump/args.bin"}, "Unexpected Args Dump payload name"),
+    ],
+)
+def test_replay_rejects_cross_execution_metadata(execution_manifest, changes, error):
+    _, args = _reconstruct(execution_manifest)
+    data = json.loads(execution_manifest.read_text())
+    data.update(changes)
+    execution_manifest.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match=error):
+        _reconstruct(execution_manifest)
+    with pytest.raises(ValueError, match=error):
+        core_swimlane.restore_arg_payloads(execution_manifest, args, [6])
+
+
+def test_replay_restores_direct_dump_without_execution_sequence(tmp_path):
+    manifest = _write_dump(tmp_path, [_tensor_record()], b"1234", bin_file="args.payload.bin")
+    _, args = _reconstruct(manifest)
+    core_swimlane.restore_arg_payloads(manifest, args, [6])
+    assert args[0]["restore_data"] == b"1234"
 
 
 def test_restore_arg_loads_before_dispatch_payload_and_emits_memcpy(tmp_path):
@@ -121,12 +167,32 @@ def test_restore_arg_loads_before_dispatch_payload_and_emits_memcpy(tmp_path):
     assert "aclrtMemset(d_t0" not in host
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+def test_tmr_replay_writes_recorded_contiguity(tmp_path, recorded):
+    record = _tensor_record(slot=0, shape=[64, 1], strides=[1, 64], is_contiguous=recorded, start_offset=3)
+    manifest = _write_dump(tmp_path, [record])
+    count, args = _reconstruct(manifest)
+    host = core_swimlane.emit_replay_host(count, args)
+    assert f"t0Bytes, 3ULL, shp, strd, 2, {core_swimlane.DTYPE_RAW['UINT8']}, {int(recorded)});" in host
+
+
+@pytest.mark.parametrize("field", [{}, {"is_contiguous": None}, {"is_contiguous": 1}, {"is_contiguous": "false"}])
+def test_tensor_record_requires_boolean_contiguity(tmp_path, field):
+    record = _tensor_record(slot=6)
+    del record["is_contiguous"]
+    record.update(field)
+    manifest = _write_dump(tmp_path, [record])
+    with pytest.raises(ValueError, match="tensor arg 6 requires a boolean is_contiguous"):
+        _reconstruct(manifest)
+
+
 def test_restore_arg_scatters_logical_payload_into_strided_physical_view(tmp_path):
     logical = struct.pack("<4H", 10, 20, 30, 40)
     record = _tensor_record(
         dtype="UINT16",
         shape=[2, 2],
         strides=[3, 1],
+        is_contiguous=False,
         start_offset=1,
         bin_size=len(logical),
     )
@@ -223,7 +289,7 @@ def test_get_or_run_dump_uses_hybrid_without_payload_selector(tmp_path, monkeypa
 
     def fake_run(cmd, **_kwargs):
         commands.append(cmd)
-        dump_dir = tmp_path / "outputs" / "run_3" / "args_dump"
+        dump_dir = tmp_path / "outputs" / "run_3/recording_0/execution_3/args_dump"
         dump_dir.mkdir(parents=True)
         (dump_dir / "args_dump.json").write_text("{}")
 
@@ -312,6 +378,7 @@ def test_default_tensor_initialization_remains_zero_fill():
         "dtype": "UINT8",
         "shape": [4],
         "strides": [1],
+        "is_contiguous": True,
         "start_offset": 0,
     }
 

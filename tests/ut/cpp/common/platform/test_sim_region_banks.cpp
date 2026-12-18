@@ -115,7 +115,6 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
         NativeRunDescriptor descriptor{};
         descriptor.pipeline_slot = 1;
         descriptor.arena_bank = pipeline_resource_banks_for_slot(contract, 1).heap;
-        descriptor.run_epoch = shape + 1;
         ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &config, &descriptor), 0);
         const auto *state = static_cast<const NativeRunContext<SimDeviceRunnerBase> *>(storage.handle());
         const RegionBanks expected[] = {{0, 0, 1}, {0, 1, 1}, {1, 0, 0}};
@@ -131,5 +130,36 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
         EXPECT_EQ(runner.acquire_pooled_runtime_arena(1 - banks.image), nullptr);
         EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
     }
+}
+
+TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable) {
+    contract = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
+    ASSERT_TRUE(is_valid_pipeline_contract(&contract));
+    PreparableRunner runner;
+    ASSERT_TRUE(runner.stand_up());
+    RuntimeStorage storage;
+    NativeRunDescriptor descriptor{};
+    descriptor.pipeline_slot = 0;
+    descriptor.arena_bank = 0;
+    for (int32_t invalid : {-1, 3, 99}) {
+        CallConfig bad{};
+        bad.calendar_pgo_mode = invalid;
+        EXPECT_EQ(
+            simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &bad, &descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+        EXPECT_EQ(
+            simpler_run(&runner, storage.handle(), kCallableId, nullptr, &bad, &descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+    }
+    CallConfig valid{};
+    valid.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
+    valid.set_outer_calendar_hash(42u);
+    ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &valid, &descriptor), 0);
+    const auto *state = static_cast<const NativeRunContext<SimDeviceRunnerBase> *>(storage.handle());
+    EXPECT_EQ(state->host_api.calendar_pgo_mode(), CalendarPgoMode::GraphOnly);
+    EXPECT_EQ(state->host_api.outer_calendar_hash(), std::optional<uint64_t>{42u});
+    EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
 }
 }  // namespace

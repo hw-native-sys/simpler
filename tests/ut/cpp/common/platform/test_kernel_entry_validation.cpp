@@ -18,8 +18,7 @@ namespace {
 int dummy_ctx_storage = 0;
 void *const kCtx = &dummy_ctx_storage;
 const uint8_t kBinary[4] = {1, 2, 3, 4};
-const int kConfigStorage = 0;
-const void *const kConfig = &kConfigStorage;
+const RuntimeEnv kEnv{};
 int dummy_stream_storage = 0;
 void *const kStream = &dummy_stream_storage;
 alignas(ChipCallable) const unsigned char kCallableImage[sizeof(ChipCallable)] = {};
@@ -60,16 +59,13 @@ TEST(KernelEntryValidation, BinarySpanRequiresPointerAndSizeTogether) {
 
 TEST(KernelEntryValidation, InitAcceptsConsistentArgs) {
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, kConfig, 1),
-        0
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 1), 0
     );
 }
 
 TEST(KernelEntryValidation, InitRejectsEachStructuralViolation) {
     EXPECT_EQ(
-        validate_kernel_init_args(
-            nullptr, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, kConfig, 1
-        ),
+        validate_kernel_init_args(nullptr, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
@@ -77,36 +73,36 @@ TEST(KernelEntryValidation, InitRejectsEachStructuralViolation) {
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, -1, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, -1, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, kConfig, 0),
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 0),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     // One inconsistent span per position, in both directions.
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, nullptr, 4, kBinary, sizeof(kBinary), nullptr, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, nullptr, 4, kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, 0, kBinary, sizeof(kBinary), nullptr, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, kBinary, 0, kBinary, sizeof(kBinary), nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), nullptr, 4, nullptr, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), nullptr, 4, nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, 0, nullptr, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, 0, nullptr, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), kBinary, 0, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), kBinary, 0, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
     EXPECT_EQ(
-        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 4, kConfig, 1),
+        validate_kernel_init_args(kCtx, 0, kBinary, sizeof(kBinary), kBinary, sizeof(kBinary), nullptr, 4, &kEnv, 1),
         PTO_RUNTIME_ERR_INVALID_ARGUMENT
     );
 }
@@ -216,7 +212,7 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
         auto *callable = reinterpret_cast<ChipCallable *>(image.data());
         switch (variant) {
         case 0:
-            ++callable->wire_version_;
+            ++callable->wire_version_and_flags_;
             break;
         case 1:
             callable->ccu_modules_offset_ = UINT32_MAX;
@@ -241,6 +237,26 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
     callable->ccu_modules_offset_ = UINT32_MAX;
     callable->ccu_modules_size_ = UINT32_MAX;
     EXPECT_EQ(validate_kernel_callable_image(forged.data(), forged.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST(KernelEntryValidation, CallableImageValidatesPerChildBinaryAlignment) {
+    std::vector<uint8_t> children[3] = {
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 16),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 256),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 4096),
+    };
+    const int32_t ids[3] = {0, 1, 2};
+    const auto valid = make_chip_callable(nullptr, 0, "orch", kBinary, sizeof(kBinary), ids, children, 3, "");
+    ASSERT_EQ(validate_kernel_callable_image(valid.data(), valid.size()), 0);
+
+    for (uint32_t bad_align : {0u, 3u, 8u, 128u, CALLABLE_MAX_BINARY_ALIGN * 2u}) {
+        auto mutated = valid;
+        auto *callable = reinterpret_cast<ChipCallable *>(mutated.data());
+        auto *child1 = reinterpret_cast<CoreCallable *>(callable->storage_ + callable->child_offsets_[1]);
+        child1->binary_align_ = bad_align;
+        EXPECT_EQ(validate_kernel_callable_image(mutated.data(), mutated.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT)
+            << "bad_align=" << bad_align;
+    }
 }
 
 }  // namespace

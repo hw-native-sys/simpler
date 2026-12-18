@@ -33,18 +33,24 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "common/kernel_args.h"  // arch-specific KernelArgs layout
 #include "common/launch_entry_args.h"
 #include "host/memory_allocator.h"
+#include "host/runtime_image_storage.h"
 #include "host/runtime_launch_image.h"
 #include "host/runtime_launch_metadata.h"
 #include "runtime_c_api.h"
 #include "native_run_execution.h"
 #include "runtime.h"
-#include "tensormap_and_ringbuffer/kernel_invocation.h"
+#include "tensormap_and_ringbuffer/entry_args_codec.h"
+
+struct OnboardRunResult;
+using OnboardRunResultHandle = std::shared_ptr<OnboardRunResult>;
 
 /**
  * Query both streams that form one onboard run without waiting.
@@ -73,141 +79,30 @@ int query_stream_pair_nonblocking(rtStream_t aicpu_stream, rtStream_t aicore_str
  */
 int query_stream_pair_error(rtStream_t aicpu_stream, rtStream_t aicore_stream);
 
-/**
- * Whether the launch route is open on `aicpu_stream`.
- *
- * True only when the stream answers that it is capturing nothing. A capturing
- * or invalidated stream, an unavailable answer, and a null stream all say no,
- * which sends the values through the descriptor — the route every run took
- * before this one existed. That is what saying no preserves, and all it
- * preserves: it is not a statement that a capture would have worked, and this
- * repo demonstrates no capture support. The descriptor route is also not free —
- * it publishes the longer prefix — so a persistently unavailable answer costs
- * every run those bytes.
- *
- * Read-only with respect to the stream pair: it neither readies nor retires it,
- * and it does not touch the calling thread's capture mode.
- *
- * Pass the same stream handle the launch will submit on, resolved and about to
- * be used, so the answer describes the stream that actually carries the launch.
- *
- * Program eager passes its actual AICPU stream. Kernel delivers its launch
- * inputs through RTS in both eager and recording.
- */
-bool launch_entry_args_permitted(rtStream_t aicpu_stream);
-
-/**
- * How one capture-status answer routes this run, given as its two halves so the
- * mapping is stated once and separately from the call that obtains it.
- *
- * Only a successful query reporting no capture opens the launch route. Every
- * other answer — including a status this build does not name — is treated as
- * capturing, which is conservative about the route and says nothing about
- * whether that capture is supported.
- */
-bool launch_route_permitted_by_capture(int query_rc, int capture_status);
-
-// Host-only publication receipt. A stale observer can neither qualify a new
-// publication nor race a prepare that consumes the preceding qualification.
-class EntryCacheQualification {
-public:
-    EntryCacheQualification() = default;
-    EntryCacheQualification(const EntryCacheQualification &) = delete;
-    EntryCacheQualification &operator=(const EntryCacheQualification &) = delete;
-    EntryCacheQualification(EntryCacheQualification &&other) noexcept :
-        state_(other.state_.exchange(0, std::memory_order_relaxed)) {}
-    EntryCacheQualification &operator=(EntryCacheQualification &&other) noexcept {
-        state_.store(other.state_.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
-        return *this;
-    }
-    bool eligible() const { return (state_.load(std::memory_order_relaxed) & 1) != 0; }
-    bool consume() { return (state_.exchange(0, std::memory_order_relaxed) & 1) != 0; }
-    void clear() { state_.store(0, std::memory_order_relaxed); }
-    void published(uint64_t epoch) { state_.store(token(epoch), std::memory_order_relaxed); }
-    void observe_success(uint64_t epoch) {
-        uint64_t expected = token(epoch);
-        if (expected != 0) {
-            state_.compare_exchange_strong(expected, expected | 1, std::memory_order_relaxed);
-        }
-    }
-
-private:
-    // Exhausting the encoded epoch range conservatively disables qualification.
-    static uint64_t token(uint64_t epoch) { return epoch <= (UINT64_MAX >> 1) ? epoch << 1 : 0; }
-    std::atomic<uint64_t> state_{0};
-};
-
-/**
- * The device block one pipeline slot reuses across every run it prepares.
- *
- * Its size is fixed for the runner's lifetime — the runtime variant's device
- * extent — so a run rewrites its contents rather than reallocating it. That
- * extent is never shorter than what a run uploads, and on a variant whose
- * descriptor ends in device-initialized storage it is longer: that range lives
- * inside the block but outside every copy into it. A slot admits at most one run
- * at a time
- * (`try_reserve_native_run` rejects a second reservation on an occupied slot),
- * so one block per slot needs no further serialization. Per-slot rather than
- * per-runner because a prepared successor retains its own unpublished state while
- * its predecessor executes. The asynchronous copy is ordered on the bound
- * AICPU stream and a fork event orders the AICore reader behind it.
- *
- * The runner caches this storage. Prepared uses retain the actual instance;
- * subsequent preparation replaces a retained instance before writing it.
- * Cleanup runs explicitly on the owning device context once uses have ended.
- *
- * The AICore register tables are deliberately NOT here: they are device
- * constants, identical for every slot, and are owned per device context by
- * `DeviceRunnerBase::aicore_{ctrl,pmu}_reg_table_dev_`. Nor is a device copy of
- * `KernelArgs`: AICore receives everything it needs as launch arguments.
- */
+// Persistent backing for a slot: shared worker state, pinned metadata and
+// Host launch staging. A retained use keeps its storage generation alive.
 struct SlotPersistentArgs {
     // Pinned copy source, immutable while a prepared use retains this storage.
     // Slot reuse replaces the owner before binding if a previous use survives.
     void *runtime_upload_source{nullptr};
     uint64_t runtime_upload_bytes{0};
+    // A failed free during pinned growth stays reachable for checked retry.
+    void *pending_upload_release{nullptr};
+    // Each prepared run keeps its own immutable source for D2D publication.
+    void *device_snapshot{nullptr};
+    size_t snapshot_capacity{0};
 
     // Bind hands owned metadata values to prepare; launch consumes them once.
     RuntimeLaunchMetadata staged_launch_metadata;
-
     RuntimeSharedState *shared_state{nullptr};
-    Runtime *runtime_args{nullptr};  // Program descriptor; Kernel descriptors belong to RTS
-    uint64_t runtime_bytes{0};       // committed length: the full device extent, not a published prefix
-
+    uint64_t shared_state_generation{0};
     // Initialization precedes use and never overwrites a live core report.
     bool workers_initialized{false};
-    bool worker_initialization_pending{false};
-    EntryCacheQualification entry_cache_qualification;
-    // Survives failed submissions and failed frees of this allocation.
-    bool entry_cmo_may_have_trimmed{false};
-
-    // Host staging for this slot's AICPU launch package, on a runtime whose
-    // entry values can travel as launch arguments. Grow-only across the runs a
-    // slot serves, and host memory only — RTS makes its own device copy from it
-    // during the launch call. Per slot rather than per run because a slot admits
-    // one run at a time, which is the same reservation that protects the device
-    // block above; and here rather than in the per-run helper so the growth is
-    // paid once per slot instead of once per run.
+    bool private_initialization_pending{false};
+    // Host-only staging. RTS copies the valid extent at launch.
     std::vector<std::byte> launch_package;
 
-    // The descriptor prefix this block's launch route last published onto it,
-    // and how many of those bytes are valid. **Zero length means invalid**,
-    // which is what value-initialization gives — so the whole-struct reset both
-    // teardown paths already perform clears it, and a replacement allocation
-    // starts with no claim about its contents.
-    //
-    // A publication whose bytes equal this skips its copy: the block already
-    // holds them, and on this runtime nothing but a publication writes that
-    // range. Only eager launch-route publication records here; capture always
-    // includes its own copy and invalidates this cache. The copy is never skipped
-    // on the strength of a range some other route wrote. Fixed and trivially
-    // copyable because recording happens *after* the copy that earned it, where
-    // an allocation or a throw would leave a published descriptor with no state
-    // saying so.
-    std::array<std::byte, LAUNCH_ROUTE_PREFIX_CACHE_BYTES> published_prefix{};
-    uint32_t published_prefix_bytes{0};
-
-    // Length of the Graph Definition section this slot's current bind staged
+    // Length of the recorded Graph section this slot's current bind staged
     // into `launch_package`, or 0 when it staged none. Consumed by the
     // publication that stamps it onto the run's `KernelArgs`, which is what
     // keeps a value staged for one run from reaching the next: the bytes stay
@@ -216,14 +111,19 @@ struct SlotPersistentArgs {
     uint32_t graph_section_bytes{0};
 };
 
+inline uint64_t next_shared_state_generation() {
+    static std::atomic<uint64_t> next_gen{1};
+    return next_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
 /**
- * Take one run's packed Graph Definition section into its slot's launch package.
+ * Take one run's packed recorded Graph section into its slot's launch package.
  *
  * Host copy only: the section becomes the tail of the AICPU launch arguments,
  * which RTS copies with the launch, so no device block is allocated, uploaded or
  * freed for it. The length is recorded on the slot and consumed by
- * `KernelArgsHelper::publish_runtime_args`, which stamps the offset, length and
- * carrier onto that run's `KernelArgs`.
+ * `KernelArgsHelper::publish_runtime_args`, which stamps the offset and length
+ * into the runtime descriptor.
  *
  * Called from the bind, which is why it takes the slot rather than the per-run
  * helper: the package is the slot's, and the bind runs before the run's
@@ -258,67 +158,50 @@ struct KernelArgsHelper {
     KernelArgsHelper &operator=(const KernelArgsHelper &) = delete;
     KernelArgsHelper(KernelArgsHelper &&other) noexcept :
         args(other.args),
+        run_result(std::move(other.run_result)),
         allocator_(std::exchange(other.allocator_, nullptr)),
-        entry_cache_epoch_(std::exchange(other.entry_cache_epoch_, 0)),
-        entry_cache_eligible_(std::exchange(other.entry_cache_eligible_, false)),
         runtime_image_(std::move(other.runtime_image_)),
         launch_metadata_(std::move(other.launch_metadata_)),
+        snapshot_source_(std::exchange(other.snapshot_source_, nullptr)),
         runtime_args_state_(std::exchange(other.runtime_args_state_, RuntimeArgsState::Empty)),
         slot_(std::exchange(other.slot_, nullptr)),
         plan_(other.plan_),
-        kernel_invocation_(std::move(other.kernel_invocation_)),
+        entry_args_prepared_(other.entry_args_prepared_),
         graph_section_bytes_(std::exchange(other.graph_section_bytes_, 0)),
-        launch_owned_runtime_(std::exchange(other.launch_owned_runtime_, false)),
         runtime_launch_bytes_(std::exchange(other.runtime_launch_bytes_, 0)),
         runtime_launch_image_(std::move(other.runtime_launch_image_)),
         execution_image_package_(std::move(other.execution_image_package_)),
+        execution_image_owner_(std::move(other.execution_image_owner_)),
+        published_pinned_owners_(std::move(other.published_pinned_owners_)),
         launch_payload_(nullptr),
         launch_payload_bytes_(std::exchange(other.launch_payload_bytes_, 0)) {
-        // The payload points either into the slot's staging or at this object's
-        // own `args`, so the moved-to object re-derives it rather than
-        // inheriting a pointer into the source.
-        launch_payload_ = (other.launch_payload_ == nullptr)            ? nullptr :
-                          (launch_payload_bytes_ == sizeof(KernelArgs)) ? static_cast<void *>(&args) :
-                                                                          other.launch_payload_;
-        other.launch_payload_ = nullptr;
+        launch_payload_ = std::exchange(other.launch_payload_, nullptr);
         other.plan_ = LaunchEntryArgsPlan{};
         other.args = KernelArgs{};
     }
     KernelArgsHelper &operator=(KernelArgsHelper &&) = delete;
 
     KernelArgs args;
+    // Observation can outlive the launch packet and its slot-owned views.
+    OnboardRunResultHandle run_result;
     MemoryAllocator *allocator_{nullptr};
 
-    // Program reserves a device descriptor and pinned publication source.
-    // Kernel carries the descriptor through RTS; both retain shared-state backing.
-    int prepare_runtime_args(
-        const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, bool kernel_mode = false
-    );
+    // RTS packets carry the descriptor for both modes. Shared-state backing is retained.
+    int prepare_runtime_args(const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot);
 
-    int prepare_kernel_invocation(const simpler::tmr::KernelCallableIdentity &identity);
+    int prepare_entry_args(const simpler::tmr::EntryCallableIdentity &identity);
 
     /**
-     * Consume the snapshot by enqueueing metadata H2D on `stream`, having recorded
-     * which route this run's entry values take.
+     * Assemble the RTS packet from the prepare snapshot. Normally the packet
+     * carries the complete execution image and the stream copies prerequisites
+     * from pinned host storage. With a staged A5 HBG snapshot the packet keeps
+     * the header and the stream copies prerequisites, then the image body, D2D.
      *
-     * `launch_route_permitted` admits an entry-argument package on the target
-     * stream. Kernel invocations require it; retained recording owns its payload.
-     *
-     * Everything published comes from the snapshot taken at prepare. The route
-     * decision and this run's counts are patched into it; nothing is re-read
-     * from the caller's `Runtime`, which by now may hold a successor's values.
-     *
-     * The pinned source and destination stay slot-owned until drain or
-     * quarantine. The sink records a copy attempt before the RTS call; an
-     * error does not certify that no stream submission happened.
-     * Callers must check the return
-     * code and abort the run on error — the state stays unpublished, so no
-     * kernel may be submitted. A repeated publish is rejected without another
-     * copy.
+     * The submission generation retains the sources through recorded and
+     * in-flight uses. The sink records each attempt before the RTS call.
+     * An error leaves the run unpublished and forbids retry or kernel submission.
      */
-    int publish_runtime_args(
-        bool launch_route_permitted, rtStream_t stream, LaunchProgressSink &sink, bool retained_recording = false
-    );
+    int publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink);
 
     // A non-null destination alone may still contain a previous run's bytes.
     // This verdict covers the Runtime descriptor and staged launch metadata,
@@ -338,15 +221,13 @@ struct KernelArgsHelper {
     // can. Both arches gate on this, so the two cannot disagree about which
     // states reach a launch.
     bool launchable() const { return runtime_args_prepared() || runtime_args_published(); }
-    bool uses_rts_runtime_args() const { return launch_owned_runtime_; }
+    bool uses_rts_runtime_args() const { return args.runtime_descriptor_bytes != 0; }
 
     /**
      * The AICPU launch payload and its length for this run.
      *
-     * The envelope — this header followed by the entry values — when the launch
-     * route was taken, and `KernelArgs` alone otherwise. Meaningful only once
-     * `publish_runtime_args` has returned success; before that no route has
-     * been recorded and this is null.
+     * The header, control prefix, and runtime arguments. Meaningful only once
+     * `publish_runtime_args` has returned success.
      *
      * Call it at the submission, not before: it re-copies the header from
      * `args` as it now stands, so fields armed after publication — the wall
@@ -358,6 +239,10 @@ struct KernelArgsHelper {
     void *launch_payload();
     size_t launch_payload_bytes() const { return launch_payload_bytes_; }
     bool has_execution_image() const { return launch_metadata_.has_execution_image(); }
+    // A private upload must drain before publication. A failed attempt keeps
+    // both buffers protected until drain and invalidates this run's launch.
+    using SnapshotUpload = std::function<int(void *, const void *, size_t, bool &)>;
+    int prepare_device_snapshot(const SnapshotUpload &upload);
     bool read_aicore_descriptor(unsigned char (&out)[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]) const {
         if (runtime_launch_image_.size() == sizeof(out)) {
             std::memcpy(out, runtime_launch_image_.data(), sizeof(out));
@@ -369,8 +254,6 @@ struct KernelArgsHelper {
     size_t runtime_launch_bytes() const { return runtime_launch_image_.size(); }
     RuntimeSharedState *shared_state() const { return slot_ != nullptr ? slot_->shared_state : nullptr; }
 
-    void set_entry_cache_epoch(uint64_t epoch) { entry_cache_epoch_ = epoch; }
-
     /**
      * Drop this run's view of the slot's device blocks.
      *
@@ -380,16 +263,17 @@ struct KernelArgsHelper {
     void release_run_view() {
         runtime_image_.clear();
         launch_metadata_.clear();
+        snapshot_source_ = nullptr;
         std::vector<std::byte>().swap(execution_image_package_);
+        execution_image_owner_.reset();
+        published_pinned_owners_.clear();
         runtime_args_state_ = RuntimeArgsState::Empty;
         args.runtime_args = nullptr;
         args.runtime_descriptor_bytes = 0;
         args.runtime_section = {};
-        args.entry_cache_maintenance = static_cast<uint32_t>(EntryCacheMaintenance::Full);
         slot_ = nullptr;
         plan_ = LaunchEntryArgsPlan{};
-        kernel_invocation_.clear();
-        launch_owned_runtime_ = false;
+        entry_args_prepared_ = false;
         runtime_launch_bytes_ = 0;
         runtime_launch_image_.clear();
         launch_payload_ = nullptr;
@@ -418,10 +302,9 @@ struct KernelArgsHelper {
 private:
     enum class RuntimeArgsState : uint8_t { Empty, Prepared, Published };
 
-    uint64_t entry_cache_epoch_{0};
-    bool entry_cache_eligible_{false};
     RuntimeLaunchImage runtime_image_;
     RuntimeLaunchMetadata launch_metadata_;
+    const std::byte *snapshot_source_{nullptr};
     RuntimeArgsState runtime_args_state_{RuntimeArgsState::Empty};
 
     // The slot this run prepared against, which owns both the destination and
@@ -433,28 +316,22 @@ private:
     // This run's entry-argument routing facts, read while the source was still
     // this run's. The launch side works from this and the snapshot alone.
     LaunchEntryArgsPlan plan_{};
-    std::vector<std::byte> kernel_invocation_;
-    // The Definition-section length this run's descriptor names, captured with
+    bool entry_args_prepared_{false};
+    // The Graph-section length this run's descriptor names, captured with
     // the snapshot. The publication stamps the section only when the slot's
     // staged length agrees with it, so a length a failed prepare left staged
     // cannot be adopted by the next run on this slot.
     uint32_t graph_section_bytes_{0};
-    bool launch_owned_runtime_{false};
     size_t runtime_launch_bytes_{0};
     std::vector<std::byte> runtime_launch_image_;
     // The combined package is temporary Host storage of the original run.
     // The retained submission slot is also used by models after that run ends.
     std::vector<std::byte> execution_image_package_;
+    std::shared_ptr<const RuntimeImageStorage> execution_image_owner_;
+    std::vector<std::shared_ptr<const AlignedImageStorage>> published_pinned_owners_;
 
     void *launch_payload_{nullptr};
     size_t launch_payload_bytes_{0};
-
-    bool build_kernel_launch_package();
-
-    // Fill the slot's staging with this run's launch package, reading the entry
-    // values out of the captured snapshot. Returns false when the snapshot does
-    // not contain the windows the plan names.
-    bool build_launch_package();
 };
 
 /**
@@ -464,24 +341,22 @@ private:
  * that outlives the DMA reader. Success means the descriptor is ordered before
  * the fork event and both kernels; it does not mean the DMA has completed.
  * Any attempted copy marks the transaction sink before entering RTS, so a
- * failure cannot acquire a no-submission receipt. A cache hit queues no copy.
+ * failure cannot acquire a no-submission receipt.
  * An already-published run is an idempotent no-op.
  */
-int publish_for_launch(
-    KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink, bool retained_recording = false,
-    bool kernel_mode = false
-);
+int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink);
+
+// Reserve the pinned source for an initialization or launch upload.
+int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional = false);
 
 /**
- * Reserve shared worker state and initialize its reports once. Program also
- * reserves a device descriptor; Kernel descriptors live in RTS launch arguments.
- * Pinned sources cover only the descriptor/metadata actually published by DMA.
+ * Reserve shared worker state and initialize its reports once.
+ * Pinned sources cover only external metadata published by DMA.
  * Failed frees retain ownership. Failed allocations preserve committed device
  * storage and leave missing pinned backing retryable.
  */
 int reserve_slot_runtime_args(
-    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes,
-    bool launch_owned = false
+    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes
 );
 
 /**

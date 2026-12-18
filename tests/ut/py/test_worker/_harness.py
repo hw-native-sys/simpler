@@ -161,6 +161,9 @@ class _FakeChipRun:
     def done(self) -> bool:
         return True
 
+    def _progress_observation(self) -> bool:
+        return self.done()
+
     def wait(self, timeout: float = -1.0) -> bool:
         self.wait_count += 1
         if self.error is not None:
@@ -247,8 +250,8 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
     """Native chip double, held directly by L2 and forked chip children."""
 
     supports_concurrent_native_prepare = False
-    pipeline_depth = 1
-    launch_depth = 1
+    _run_slot_grant = 1
+    automatic_admission = False
     supports_joined_native_launch = False
     committed_device_memory = 0
 
@@ -278,9 +281,6 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
         self.latch_workspace_budget(args[10])
         self.initialized = True
         self._execution_environment = (os.getpid(), id(self), 1, args[4], False)
-
-    def configure_launch_depth(self, depth: int) -> None:
-        self.launch_depth = int(depth)
 
     def set_exported_device_regions_live(self, live: bool) -> None:
         self.exported_device_regions_live = bool(live)
@@ -365,6 +365,7 @@ def fake_chip_l3(
     install_fake_chip(monkeypatch, script=script, register_error=register_error)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=list(device_ids),
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,

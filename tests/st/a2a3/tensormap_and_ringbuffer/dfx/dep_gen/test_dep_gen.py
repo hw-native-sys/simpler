@@ -12,7 +12,7 @@
 Re-runs the ``vector_example`` orchestration with ``--enable-dep-gen``.
 Verifies the end-to-end dep_gen pipeline on a2a3sim:
 
-  ``<output_prefix>/deps.json`` is produced by the host replay
+  ``<output_prefix>/recording_N/execution_M/deps.json`` is produced by the host replay
   (ChipTensorMap replay → JSON edge list), and contains exactly the
   6 edges documented in example_orchestration.cpp. The capture path
   (host collector drains the device ring buffer into memory and feeds
@@ -40,6 +40,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.tmr import TaskId
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
@@ -142,7 +143,7 @@ class TestDepGen(SceneTestCase):
             f"--enable-dep-gen is on and case {case_name!r} ran, but no output dir "
             f"was created this run — capture/replay pipeline regression"
         )
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
 
         # ---- deps.json (host replay output — sole dep_gen artifact on disk) ----
         # We only reach here with --enable-dep-gen on and rounds<=1 (the

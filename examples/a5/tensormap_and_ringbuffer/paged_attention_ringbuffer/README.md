@@ -29,9 +29,9 @@ referenced, the golden check fails or the orchestrator wedges.
 
 Two things this example is the reference for:
 
-- **Per-case ring sizing through `config.runtime_env`.** The rings are sized per
-  task rather than per process, so one suite can mix a stress case with
-  normally-sized ones.
+- **Worker ring sizing through `config.runtime_env`.** The harness groups cases
+  by capacity and initializes a worker with the requested sizes. This stress
+  case can run in a suite alongside cases using the default sizes.
 - **Non-power-of-2 sizes are accepted.** 4 MiB is chosen to keep the stress
   intent compact, not because the runtime requires a round number.
 

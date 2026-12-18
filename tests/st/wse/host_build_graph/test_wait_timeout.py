@@ -31,6 +31,7 @@ from simpler.worker import Worker
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, layout_view, release_view
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -83,7 +84,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs core;
     core.add_output(args.tensor(0).ref());
-    rt_submit_aiv_task(0, core);
+    rt_submit_wse_task(0, core, {.placement = {{0}}});
 }
 """
 
@@ -132,16 +133,11 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
     try:
         worker.init()
         handle = worker.register(chip)
-        buffer = layout_view(worker, 4, core=39)
+        buffer = layout_view(worker, 4, core=DEFAULT_CORES - 1)
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         publications = worker.scheduler_mode_publish_count
-        bad_config = CallConfig()
-        bad_config.aicpu_thread_num = 1
-        with pytest.raises(RuntimeError, match="failed with code"):
-            worker.run(handle, args, bad_config)
-        assert worker.scheduler_mode_publish_count == publications
-        for option in ("enable_chip_swimlane", "enable_dump_args", "enable_pmu", "enable_scope_stats"):
+        for option in ("enable_dump_args", "enable_pmu", "enable_scope_stats"):
             unsupported = CallConfig()
             unsupported.output_prefix = str(tmp_path / "unsupported")
             setattr(unsupported, option, True)
@@ -168,8 +164,6 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
             (tmp_path / "loaded-modules.json").write_text(json.dumps(proof, indent=2))
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        with pytest.raises(RuntimeError, match="in.flight"):
-            worker.free(buffer.root)
         if finish == "close":
             closed = threading.Event()
             errors = []

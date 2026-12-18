@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     constexpr size_t maximum_models = 9;
     constexpr uint64_t request_bytes = 32ULL << 20;
     static_assert(maximum_models * request_bytes > workspace_budget);
-    CaptureFixture fixture(argc, argv, maximum_models);
+    CaptureFixture fixture(argc, argv, maximum_models, request_bytes);
     if (!fixture.tmr) {
         const auto before = fixture.report("before-shared-models");
         for (auto &model : fixture.models) {
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
         for (const auto &model : fixture.models)
             require(model.image_address == workspace, "retained-models-share-workspace");
         require(
-            retained.reserved_bytes - before.reserved_bytes < 2 * fixture.config.runtime_env.ring_heap[0],
+            retained.reserved_bytes - before.reserved_bytes < 2 * fixture.capacity.ring_heap[0],
             "heap-does-not-scale-with-retained-models"
         );
         for (size_t i = 0; i < maximum_models; ++i)
@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < maximum_models; ++i) {
         const auto before = fixture.report("before-cumulative-prepare");
         const auto launches = launch_counts();
-        const int rc = fixture.prepare(fixture.models[i], request_bytes);
+        const int rc = fixture.prepare(fixture.models[i]);
         std::printf(
             "cumulative-prepare index=%zu request=%llu rc=%d accepted=%d\n", i,
             static_cast<unsigned long long>(request_bytes), rc, fixture.accepted
@@ -65,8 +65,7 @@ int main(int argc, char **argv) {
             require(accepted_models >= 3, "at-least-three-live-models");
             require(launches.core > 0 && launches.cpu > 0, "launch-observer-reached");
             require(fixture.accepted == 0 && launch_counts() == launches, "refusal-before-kernel-submission");
-            check(simpler_abort_run_plan_ctx(fixture.context, 0, fixture.epoch), "abort-only-refused-plan");
-            const auto after = fixture.report("cumulative-refusal-aborted");
+            const auto after = fixture.report("cumulative-refusal");
             require(
                 after.reserved_bytes <= before.reserved_bytes && after.live_blocked == before.live_blocked,
                 "refusal-budget-balanced"
@@ -91,10 +90,10 @@ int main(int argc, char **argv) {
         fixture.replay(fixture.models[i], static_cast<int>(i + 1));
     fixture.release(fixture.models[0]);
     fixture.report("one-occupied-model-released");
-    // The refused target keeps the same addresses, shape and runtime config;
-    // prepare assigns only a new native call identity after aborting the old plan.
+    // Retry the same addresses, shape and configuration after the failed
+    // preparation rolled back its own resources.
     auto &retry = fixture.models[accepted_models];
-    check(fixture.prepare(retry, request_bytes), "same-pressure-readmitted");
+    check(fixture.prepare(retry), "same-pressure-readmitted");
     fixture.unchanged(retry);
     fixture.record(retry);
     fixture.replay(retry, 30);

@@ -1,0 +1,391 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Convert physical WSE PE records on the simulator monotonic clock to Chrome trace events."""
+
+import json
+from collections import defaultdict
+
+from .memory_events import add_recorded_memory
+
+_PROCESSES = {1: "L1 · Kernel execution", 2: "L2 · Scheduling and synchronization", 3: "L3 · Scheduler detail"}
+_HOST_TID = 4
+
+
+def _pe_tid(level, cores, pes, core, pe):
+    # Perfetto imports thread IDs globally across the three display processes.
+    return _HOST_TID + 1 + ((level - 1) * cores + core) * pes + pe
+
+
+def _physical_tracks(levels, cores, pes, dma_lanes):
+    events = []
+    for level in sorted(levels):
+        process = {"ph": "M", "cat": "__metadata", "pid": level}
+        events.append({**process, "name": "process_name", "args": {"name": _PROCESSES[level]}})
+        events.append({**process, "name": "process_sort_index", "args": {"sort_index": level}})
+        order = 0
+        for core in range(cores):
+            for pe in range(pes):
+                lane = {**process, "tid": _pe_tid(level, cores, pes, core, pe)}
+                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / PE {pe}"}})
+                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
+                order += 1
+            if level == 1 and core in dma_lanes:
+                lane = {**process, "tid": dma_lanes[core]}
+                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / DMA"}})
+                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
+                order += 1
+    return events
+
+
+def _execution_ends(records):
+    """A physical lane has at most one live kernel; both ends carry the same Block identity."""
+    active, ends = {}, {}
+    for row in records:
+        lane = row["core_id"], row["pe_id"]
+        if row["kind"] == "KERNEL_BEGIN":
+            if lane in active:
+                raise ValueError(f"overlapping WSE kernels on lane {lane}")
+            active[lane] = row
+        elif row["kind"] == "KERNEL_END":
+            start = active.pop(lane, None)
+            if (
+                start is None
+                or row["task_id"] != start["task_id"]
+                or row["block_idx"] != start["block_idx"]
+                or row["monotonic_ns"] < start["monotonic_ns"]
+            ):
+                raise ValueError(f"unmatched WSE kernel end on lane {lane}")
+            ends[start["seq"]] = row
+    if active:
+        raise ValueError("WSE capture contains unfinished kernels")
+    return ends
+
+
+_KERNEL = {"KERNEL_BEGIN", "KERNEL_END"}
+_SCHEDULER = {
+    "ROW_BEGIN": "Calendar row begins",
+    "ROW_RETIRED": "Row retired",
+    "INPUTS_READY": "Inputs satisfied",
+    "GROUP_START_READY": "Group start condition satisfied",
+    "READY": "Ready",
+    "TASK_DONE": "Dependency published",
+    "BLOCK_SKIPPED": "Block skipped",
+}
+_PHASES = {
+    "READ_ROW": "Read calendar row",
+    "CHECK_PREDECESSORS": "Check predecessors",
+    "WAIT_PREDECESSORS": "Wait for predecessors",
+    "WAIT_GROUP_START": "Wait for Group start",
+    "PREPARE_ARGUMENTS": "Prepare kernel arguments",
+    "RETIRE_ROW": "Retire calendar row",
+}
+
+
+def _event_level(kind):
+    if kind in _KERNEL:
+        return 1
+    if kind in _PHASES:
+        return 3
+    return 2
+
+
+def _select_records(capture, max_level):
+    version = capture["metadata"].get("wse_swimlane_version", 1)
+    if version not in (1, 2):
+        raise ValueError(f"unsupported WSE swimlane version: {version}")
+    captured = capture["chip_swimlane_level"]
+    level = captured if max_level is None else max_level
+    if not 1 <= level <= captured <= 4:
+        raise ValueError(f"requested WSE swimlane level {level}, captured level {captured}")
+    if version == 1 and level != captured:
+        raise ValueError("legacy WSE swimlanes lack collection-level boundaries")
+    records = sorted(capture["pe_records"], key=lambda row: row["seq"])
+    if version == 2:
+        allowed = set(_KERNEL)
+        if level >= 2:
+            allowed.update(_SCHEDULER)
+        if level >= 3:
+            allowed.update(_PHASES)
+        for row in records:
+            kind = row["kind"]
+            if kind not in _KERNEL and kind not in _SCHEDULER and kind not in _PHASES:
+                raise ValueError(f"unknown WSE PE record kind: {kind}")
+        records = [row for row in records if row["kind"] in allowed]
+    return records, level, version
+
+
+def _dependency_flows(records, tasks, version):
+    completions = {row["task_id"]: row for row in records if row["kind"] == "TASK_DONE"}
+    if version == 2:
+        joined, release, continued = "INPUTS_READY", "GROUP_START_READY", "READY"
+    else:
+        joined, release, continued = "PE_ARRIVE", "SYNC_RELEASE", "KERNEL_BEGIN"
+    releases = {row["task_id"]: row for row in records if row["kind"] == release}
+    flows = defaultdict(list)
+    flow_id = 0
+
+    def connect(source, destination, name):
+        nonlocal flow_id
+        if source["monotonic_ns"] > destination["monotonic_ns"]:
+            raise ValueError(f"WSE {name} flow ends before it starts")
+        flow_id += 1
+        pair = {"cat": "flow", "id": flow_id, "name": name}
+        flows[source["seq"]].append({**pair, "ph": "s"})
+        flows[destination["seq"]].append({**pair, "ph": "f", "bp": "e"})
+
+    for row in records:
+        task_id, kind = row["task_id"], row["kind"]
+        task = tasks[task_id]
+        if kind == (joined if task["sync_start"] else continued):
+            for producer in task["waits"]:
+                if producer in completions:
+                    connect(completions[producer], row, "dependency")
+        if kind == joined:
+            connect(row, releases[task_id], "sync_start")
+        elif kind == continued and task["sync_start"]:
+            connect(releases[task_id], row, "sync_start")
+    return flows
+
+
+def _scheduler_spans(records, tasks):
+    """Derive row-level intervals from observed boundaries on one PE and the actual Group release."""
+    releases = {r["task_id"]: r for r in records if r["kind"] == "GROUP_START_READY"}
+    rows = defaultdict(dict)
+    for record in records:
+        if record["kind"] in {"ROW_BEGIN", "INPUTS_READY", "READY", "KERNEL_BEGIN", "KERNEL_END", "ROW_RETIRED"}:
+            key = (record["task_id"], record["block_idx"], record["core_id"], record["pe_id"])
+            rows[key][record["kind"]] = record
+    spans = defaultdict(list)
+
+    def span(start, end, name, lane_row):
+        if start is None or end is None:
+            return
+        duration = end["monotonic_ns"] - start["monotonic_ns"]
+        if duration < 0:
+            raise ValueError(f"WSE {name} ends before it starts")
+        if duration or name in {"Kernel running", "Completion"}:
+            spans[lane_row["seq"]].append((start, end, name))
+
+    for (task, _block, core, pe), stages in rows.items():
+        begin, inputs, ready = (stages.get(k) for k in ("ROW_BEGIN", "INPUTS_READY", "READY"))
+        if begin is None:
+            continue
+        label = "Read row and check predecessors" if tasks[task]["waits"] else "Read calendar row"
+        span(begin, inputs or ready, label, begin)
+        if inputs is not None:
+            release = releases[task]
+            # The last participant publishes the condition itself and never blocks on this Group.
+            if (core, pe) != (release["core_id"], release["pe_id"]):
+                span(inputs, release, "Waiting for Group start", inputs)
+                if ready is not None:
+                    span(release, ready, "Resume after Group start", ready)
+        if ready is not None:
+            span(ready, stages.get("KERNEL_BEGIN"), "Prepare kernel entry", ready)
+        kernel_end = stages.get("KERNEL_END")
+        span(stages.get("KERNEL_BEGIN"), kernel_end, "Kernel running", begin)
+        span(kernel_end, stages.get("ROW_RETIRED"), "Completion", begin)
+    return spans
+
+
+def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
+    """Keep each engine on one physical lane even when requests complete out of order."""
+    pending = {}
+    flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
+    for r in sorted(records, key=lambda row: row["monotonic_ns"]):
+        core, pe = r["core_id"], r["pe_id"]
+        if not 0 <= core < cores or not 0 <= pe < pes:
+            raise ValueError("invalid DMA issuer")
+        key, phase = (core, r["request_id"]), r["phase"]
+        if phase == "submit":
+            if key in pending:
+                raise ValueError("duplicate DMA submission")
+            flow_id += 1
+            args = {k: v for k, v in r.items() if k not in ("phase", "monotonic_ns")}
+            args["bytes"] = r["rows"] * r["row_bytes"]
+            pending[key] = [phase, flow_id, args]
+        elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
+            raise ValueError("unmatched DMA execution boundary")
+        _, link, args = pending[key]
+        if args["pe_id"] != pe:
+            raise ValueError("DMA request changed issuer")
+        tid = _pe_tid(1, cores, pes, core, pe) if phase == "submit" else dma_lanes[core]
+        where = {"pid": 1, "tid": tid, "ts": (r["monotonic_ns"] - origin) / 1000}
+        source = f"GM {args['src_gm_domain_id']}" if "src_gm_domain_id" in args else f"Core {args['src_core']}"
+        if "src_device_id" in args:
+            source = f"Device {args['src_device_id']} / {source}"
+        destination = f"Core {args.get('dst_core', core)}"
+        if "dst_device_id" in args:
+            destination = f"Device {args['dst_device_id']} / {destination}"
+        events.append(
+            {
+                **where,
+                "ph": "i",
+                "s": "t",
+                "cat": "wse.dma",
+                "name": f"DMA {phase} · #{r['request_id']} · {source} → {destination} · {args['bytes']} B",
+                "args": {**args, "phase": phase},
+            }
+        )
+        flow = {**where, "id": link, "cat": "flow", "name": "DMA submit"}
+        if phase == "submit":
+            events.append({**flow, "ph": "s"})
+        elif phase == "begin":
+            events.append({**flow, "ph": "f", "bp": "e"})
+            pending[key][0] = phase
+        else:
+            del pending[key]
+    if pending:
+        raise ValueError("unfinished DMA requests in successful WSE capture")
+
+
+def load_task_names(path):
+    name_map = json.loads(path.read_text())
+    if not isinstance(name_map, dict):
+        raise ValueError(f"{path}: expected a name map object")
+    task_names = name_map.get("task_id_to_name", {})
+    if not isinstance(task_names, dict) or any(
+        not isinstance(name, str) or not name.strip() for name in task_names.values()
+    ):
+        raise ValueError(f"{path}: task_id_to_name must map task IDs to non-empty names")
+    return task_names
+
+
+def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PLR0912, PLR0915
+    metadata = capture["metadata"]
+    if metadata["device_clock_domain"] != "host_monotonic_ns":
+        raise ValueError("WSE PE records require host monotonic timestamps")
+    cores, pes = metadata["core_count"], metadata["pes_per_core"]
+    tasks = {task["task_id"]: task for task in capture["tasks"]}
+    task_names = task_names or {}
+    records, level, version = _select_records(capture, max_level)
+    origin = min((row["monotonic_ns"] for row in capture["pe_records"]), default=0)
+    ends = _execution_ends(records)
+    skipped = {(r["task_id"], r["block_idx"]) for r in records if r["kind"] == "BLOCK_SKIPPED"}
+    flows = _dependency_flows(records, tasks, version)
+    spans = _scheduler_spans(records, tasks) if version == 2 and level >= 2 else {}
+
+    levels = {_event_level(row["kind"]) for row in records} | {1}
+    dma_records = capture.get("dma_records", [])
+    dma_lanes = {r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + r["core_id"] for r in dma_records}
+    events = _physical_tracks(levels, cores, pes, dma_lanes)
+    publications = {r["task_id"]: r for r in records if r["kind"] == "TASK_DONE"}
+    covered_publications = set()
+    host_track = False
+    for row in records:
+        seq, kind = row["seq"], row["kind"]
+        if kind in ("KERNEL_END", "ROW_RETIRED") or (kind == "TASK_DONE" and seq not in flows):
+            continue
+        if version == 1 and kind == "BLOCK_SKIPPED":
+            continue
+        core, pe = row["core_id"], row["pe_id"]
+        task_id = row["task_id"]
+        args = {"seq": seq, "task": task_id}
+        pid = _event_level(kind)
+        if core is None and pe is None and kind == "TASK_DONE":
+            tid = _HOST_TID
+            if not host_track:
+                events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": "WSE Host"}})
+                host_track = True
+        elif isinstance(core, int) and isinstance(pe, int) and 0 <= core < cores and 0 <= pe < pes:
+            tid = _pe_tid(pid, cores, pes, core, pe)
+            args.update(core_id=core, pe_id=pe)
+        else:
+            raise ValueError(f"invalid WSE coordinates for event {seq}")
+        stamp = row["monotonic_ns"]
+        if kind != "TASK_DONE":
+            args["block_idx"] = row["block_idx"]
+        if kind in _PHASES:
+            duration = row["duration_ns"]
+            if duration < 0:
+                raise ValueError(f"negative duration for WSE phase {seq}")
+            event = {"ph": "X", "cat": "wse.scheduler.detail", "name": _PHASES[kind], "dur": duration / 1000}
+            if "observations" in row:
+                event = {"ph": "i", "s": "t", "cat": "wse.scheduler.detail", "name": _PHASES[kind]}
+                args.update(
+                    observations=row["observations"],
+                    total_duration_ns=row["total_duration_ns"],
+                    last_observation_end_monotonic_ns=row["last_end_ns"],
+                )
+        elif kind == "KERNEL_BEGIN":
+            end = ends[seq]
+            args["end_seq"] = end["seq"]
+            if metadata.get("barrier_files"):
+                (args["barrier_file"],) = metadata["barrier_files"]
+            default_label = "Group" if tasks[task_id]["block_num"] > 1 else "SS"
+            label = task_names.get(str(task_id), default_label)
+            category = "wse.skipped" if version == 1 and (task_id, row["block_idx"]) in skipped else "wse.kernel"
+            event = {
+                "ph": "X",
+                "name": f"{label} · T{task_id}",
+                "cat": category,
+                "dur": (end["monotonic_ns"] - stamp) / 1000,
+            }
+        elif version == 2 and kind in _SCHEDULER:
+            if kind in ("INPUTS_READY", "READY") and tasks[task_id]["waits"]:
+                args["predecessors"] = tasks[task_id]["waits"]
+            event = {"ph": "i", "s": "t", "cat": "wse.scheduler", "name": _SCHEDULER[kind]}
+        elif version == 1 and kind in ("PE_ARRIVE", "SYNC_RELEASE", "TASK_DONE"):
+            event = {"ph": "i", "s": "t", "cat": "wse.event", "name": kind}
+        else:
+            raise ValueError(f"unknown WSE PE record kind: {kind}")
+        endpoint = {"pid": pid, "tid": tid, "ts": (stamp - origin) / 1000}
+        for start, end, name in spans.get(seq, []):
+            # Perfetto attaches an outgoing flow to the enclosing slice at its measured timestamp.
+            if name == "Completion" and (done := publications.get(task_id)) is not None:
+                if (
+                    (done["core_id"], done["pe_id"]) == (core, pe)
+                    and start["seq"] < done["seq"] < end["seq"]
+                    and start["monotonic_ns"] <= done["monotonic_ns"] < end["monotonic_ns"]
+                ):
+                    covered_publications.add(done["seq"])
+            events.append(
+                {
+                    **endpoint,
+                    "ts": (start["monotonic_ns"] - origin) / 1000,
+                    "ph": "X",
+                    "cat": "wse.scheduler",
+                    "name": name,
+                    "dur": (end["monotonic_ns"] - start["monotonic_ns"]) / 1000,
+                    "args": {**args, "seq": start["seq"], "end_seq": end["seq"]},
+                }
+            )
+        if seq not in covered_publications:
+            events.append({**event, **endpoint, "args": args})
+        events.extend({**flow, **endpoint, "args": {"seq": seq}} for flow in flows.get(seq, ()))
+    if level >= 2:
+        for row in capture.get("calendar_sync", []):
+            core, pe = row["core_id"], row["pe_id"]
+            if not 0 <= core < cores or not 0 <= pe < pes:
+                raise ValueError("invalid calendar synchronization issuer")
+            lv = 3 if row["operation"] == "load" and row["value"] != row["target"] else 2
+            if lv <= level:
+                events.append(
+                    {
+                        "ph": "i",
+                        "s": "t",
+                        "cat": "wse.sync.calendar",
+                        "pid": lv,
+                        "tid": _pe_tid(lv, cores, pes, core, pe),
+                        "ts": (row["monotonic_ns"] - origin) / 1000,
+                        "name": f"{row['role']} · {row['operation']} +{row['offset']:#x}",
+                        "args": {k: v for k, v in row.items() if k != "monotonic_ns"},
+                    }
+                )
+    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes)
+    return {
+        "traceEvents": events,
+        "displayTimeUnit": "ns",
+        "metadata": {**metadata, "timeline_origin_ns": origin, "chip_swimlane_level": level},
+    }
+
+
+def convert_recorded_swimlane(raw, directory, output, *, max_level, memory, task_names=None):
+    trace = generate_wse_trace(raw, max_level=max_level, task_names=task_names)
+    add_recorded_memory(trace, directory, memory, output)
+    return trace

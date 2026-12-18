@@ -12,8 +12,6 @@ import ctypes
 import struct
 import time
 
-from simpler.task_interface import DataType
-
 from simpler_setup.scene_test import _temporary_env
 
 
@@ -39,16 +37,15 @@ class DeviceGate:
     def __init__(self, worker, rank=0):
         self.worker = worker
         self.rank = rank
-        self.device = (
-            worker.malloc(256) if worker.level == 2 else worker.alloc_child_tensor(rank, (32,), DataType.INT64)
-        )
+        self.memory = worker.device_memory(worker_id=rank)
+        self.device = self.memory.malloc(256)
         self.host = None
         try:
             self.host = worker.create_buffer(256)
             self.host.shm.buf[:256] = bytes(256)
             worker.copy_to(self.device, self.host, nbytes=256)
         except BaseException:
-            worker.free(self.device)
+            self.memory.free(self.device)
             if self.host is not None:
                 self.host.close()
             raise
@@ -72,11 +69,14 @@ class DeviceGate:
                 self.rank, self.host.to_descriptor(), self.device.to_descriptor(), 8, offset, offset
             )
 
+    def entry_count(self):
+        self._copy(to_device=False, offset=0)
+        return struct.unpack_from("q", self.host.shm.buf, 0)[0]
+
     def wait_entered(self, timeout=10.0):
         deadline = time.monotonic() + timeout
         while True:
-            self._copy(to_device=False, offset=0)
-            state = struct.unpack_from("q", self.host.shm.buf, 0)[0]
+            state = self.entry_count()
             assert state != -1, "the device gate expired before release"
             if state == 1:
                 return
@@ -87,5 +87,5 @@ class DeviceGate:
         self._copy(to_device=True, offset=128)
 
     def close(self):
-        self.worker.free(self.device)
+        self.memory.free(self.device)
         self.host.close()

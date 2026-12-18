@@ -22,10 +22,6 @@ a2a3_tmr_case(test_scope_stats_collector.cpp NO_OBJS
     LINK     @arch@_ut_support
     INCLUDES ${SIMPLER_SRC}/common/platform/shared)
 
-a2a3_tmr_case(test_entry_cache_maintenance.cpp
-    SOURCES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
-    INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer)
-
 # Exercise production entry/teardown with only hardware boundaries replaced.
 set(_entry_cache_sources
     ${SIMPLER_SRC}/common/platform/shared/aicpu/platform_entry_args.cpp
@@ -42,6 +38,22 @@ a2a3_tmr_case(test_entry_cache_deinit.cpp NO_OBJS
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_retirement_gc_link_option}
     LINK a2a3_ut_support ${CMAKE_DL_LIBS})
+# Observe the diagnostic buffer at the platform retirement boundary.
+a2a3_tmr_case(test_timeout_shutdown_dump.cpp NO_OBJS
+    SOURCES ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+    DEFINES SIMPLER_DFX=1
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support
+    TIMEOUT 30)
+
 # The onboard kernel entry uses Linux scheduling APIs.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     a2a3_tmr_case(test_entry_cache_projection.cpp NO_OBJS
@@ -64,26 +76,12 @@ else()
     simpler_ut_exclude_case(test_entry_cache_projection.cpp)
 endif()
 
-if(APPLE)
-    set(_entry_preparation_gc -Wl,-dead_strip)
-else()
-    set(_entry_preparation_gc -Wl,--gc-sections)
-endif()
-a2a3_tmr_case(test_entry_args_preparation.cpp NO_OBJS
-    SOURCES
-        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
-        ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
-        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
-        ${A2A3_RUNTIME_DIR}/scheduler/scheduler.cpp
-        ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
-    INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/aicpu
-    LINK a2a3_ut_support ${CMAKE_DL_LIBS}
-    DEFINES SIMPLER_DFX=0 SIMPLER_ORCH_PROFILING=0
-    COMPILE_OPTIONS -ffunction-sections -fdata-sections
-    LINK_OPTIONS ${_entry_preparation_gc}
-    TIMEOUT 20)
-
 # Supply an event-controlled clock to exercise a failure during a real wait.
+if(APPLE)
+    set(_kernel_error_gc -Wl,-dead_strip)
+else()
+    set(_kernel_error_gc -Wl,--gc-sections)
+endif()
 get_target_property(_kernel_error_sources a2a3_tmr_objs SOURCES)
 list(FILTER _kernel_error_sources EXCLUDE REGEX "device_time_stub.cpp$")
 a2a3_tmr_case(test_kernel_error.cpp NO_OBJS
@@ -97,7 +95,7 @@ a2a3_tmr_case(test_kernel_error.cpp NO_OBJS
     LINK a2a3_ut_support
     DEFINES SIMPLER_DFX=0
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
-    LINK_OPTIONS ${_entry_preparation_gc}
+    LINK_OPTIONS ${_kernel_error_gc}
     TIMEOUT 30)
 
 # Replace only the clock boundary to drive scalar waits deterministically.

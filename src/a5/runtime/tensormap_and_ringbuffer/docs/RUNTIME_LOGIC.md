@@ -17,9 +17,9 @@
 └───────────────────────────┬───────────────────────────────────────────┘
                             │ device memory / GM
 ┌───────────────────────────▼───────────────────────────────────────────┐
-│                     AICPU (4 threads)                                  │
-│  Thread 3: Orchestrator (builds task graph)                           │
-│  Threads 0-2: Schedulers (dispatch tasks to AICore)                   │
+│                     AICPU (5 active threads shown)                    │
+│  Thread 4: Orchestrator (builds task graph)                           │
+│  Threads 0-3: Schedulers (dispatch tasks to AICore)                   │
 │                                                                       │
 │  ┌─────────────────────────────────────────────────────────────────┐  │
 │  │                   Shared Memory (GM)                             │  │
@@ -52,8 +52,7 @@ The primary production runtime. Uses ring buffers for task slots and output memo
 - **Task storage**: `TaskDescriptor[]` in shared memory ring buffer
 - **Memory**: GM Heap ring for output buffer allocation
 - **Dependencies**: automatically derived from tensor read/write patterns via TensorMap
-- **Thread model**: `aicpu_thread_num - 1` scheduler threads + 1 orchestrator
-  thread on AICPU; the default five-thread configuration uses 4 schedulers
+- **Thread model**: one orchestrator and up to four scheduler threads on AICPU
 - **Multi-ring**: HeapRing, TaskRing, and DepPool are split into `CHIP_MAX_RING_DEPTH` (4) independent instances for nested scope isolation. See [MULTI_RING.md](MULTI_RING.md) for details.
 - **Use case**: production workloads; supports streaming, flow control, and large batch sizes
 
@@ -152,10 +151,9 @@ buffer lives on the runner and is freed once in `finalize`. The uniform host-run
 requires the retained-buffer callbacks on every backend; bind has no
 per-tensor allocation fallback.
 
-Public device-memory APIs keep their original semantics. `device_malloc_ctx`,
-`device_free_ctx`, `Worker.malloc()`, and `Worker.free()` still allocate and
-free caller-owned device memory directly; the retained buffer only affects
-TRB's internal temporary tensor staging.
+The selected device memory's `malloc` and `free` allocate and release caller-owned
+device buffers through `device_malloc_ctx` and `device_free_ctx`. TRB uses the
+retained buffer for internal temporary tensor staging.
 
 ---
 
@@ -565,10 +563,11 @@ verified by review.
 
 ### 8.1 Thread Model
 
-With the default `aicpu_thread_num=5`, the AICPU runs 5 threads. The core counts below
-describe the 36-cluster target in §2.3; the runtime partitions the detected
-cores across the scheduler threads, so smaller SKUs use proportionally smaller
-slices.
+The runtime selects `min(5, stable_reachable)` active AICPU threads and
+requires at least two stable reachable CPUs. The physical launch covers
+every CPU in the device-side OCCUPY mask. The affinity gate admits the
+selected CPUs, one for orchestration and the others for scheduling.
+The table shows the 36-cluster target in §2.3 with five active threads.
 
 | Thread | Role | Cores |
 | ------ | ---- | ----- |
@@ -578,7 +577,7 @@ slices.
 | 3 | Scheduler | 9 AIC + 18 AIV |
 | 4 | Orchestrator | none |
 
-Core assignment: AICs and AIVs are divided equally among the 4 scheduler threads.
+The runtime partitions the detected clusters across the active schedulers.
 
 ### 8.2 Scheduler Main Loop
 
@@ -656,8 +655,8 @@ The scheduler implementation is split by responsibility:
 
 - `scheduler_completion.cpp` — completion polling, drain protocol
 - `scheduler_dispatch.cpp` — task dispatch loop and helpers
-- `scheduler_failure.cpp` (shared TMR AICPU source) — failure policy, exit checks, timeout reporting
-- `scheduler_cold_path.cpp` — stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `signal_emergency_shutdown`), and `on_orchestration_done`
+- `scheduler_failure.cpp` (shared TMR AICPU source) — setup failure release, local error publication and shared failure routing
+- `scheduler_cold_path.cpp` — exit checks, timeout reporting, stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `signal_emergency_shutdown`), and `on_orchestration_done`
 
 **AICPU failure handling.** If orchestration setup fails before runtime binding, `AicpuExecutor::run` calls `SchedulerContext::handle_failure` to release the waiting scheduler threads. They skip dispatch and reach their own `shutdown()`. The orchestrator's return contributes to the run's terminal result. A shared fatal observed after binding, a progress timeout, or an explicit abort instead elects an emergency retirement owner via `begin_emergency_shutdown()`. Core claims prevent duplicate retirement when other threads subsequently call `shutdown()`.
 
@@ -945,9 +944,8 @@ class TestBatchPagedAttention(SceneTestCase):
     ]
 ```
 
-The omitted config selects the A5 default of five AICPU threads. Every run uses
-the detected device width, up to 36 clusters; there is no per-run `block_dim`
-knob.
+The runtime chooses the active AICPU roles from the probed topology.
+Every run uses the detected device width, up to 36 clusters.
 
 ### 12.2 Orchestration Structure
 

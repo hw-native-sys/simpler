@@ -17,7 +17,7 @@
  * window is left ample so the slot ring is not the bottleneck (that would be
  * FLOW_CONTROL_DEADLOCK instead).
  *
- * The test drives ring_heap down via CallConfig.runtime_env.
+ * The test drives ring_heap down via the worker RuntimeEnv.
  */
 
 #include <cstdint>

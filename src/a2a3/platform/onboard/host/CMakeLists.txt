@@ -34,8 +34,8 @@ else()
     message(FATAL_ERROR "MUST set CUSTOM_INCLUDE_DIRS to build Host runtime")
 endif()
 
-# The SDMA provider is compiled into every a2a3 onboard host runtime.
-# Its workspace manager requires PTO-ISA headers and CANN 9.0+ aclnn symbols.
+# The SDMA and RDMA providers are compiled into every a2a3 onboard host runtime.
+# The SDMA workspace manager requires PTO-ISA headers and CANN 9.0+ aclnn symbols.
 # Pin-resolved checkout path is passed by RuntimeBuilder as -DPTO_ISA_ROOT=
 # (#1403). Do not read $ENV{PTO_ISA_ROOT} — ambient exports are not the pin.
 if(NOT PTO_ISA_ROOT)
@@ -43,7 +43,12 @@ if(NOT PTO_ISA_ROOT)
         "a2a3 onboard host_runtime requires -DPTO_ISA_ROOT=<pin-resolved path> "
         "(needs pto-isa headers + CANN 9.0+)")
 endif()
-list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS "${PTO_ISA_ROOT}/include")
+list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS
+    "${PTO_ISA_ROOT}/include"
+    "${PTO_ISA_ROOT}/pkg_inc"
+    "${ASCEND_HOME_PATH}/pkg_inc/aicpu" "${ASCEND_HOME_PATH}/pkg_inc/driver"
+    "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/aicpu"
+    "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/driver")
 
 # Build complete source list: core host sources + sources from CUSTOM_SOURCE_DIRS
 set(HOST_RUNTIME_SOURCES "")
@@ -129,9 +134,13 @@ endif()
 target_compile_definitions(host_runtime PRIVATE
     SIMPLER_PLATFORM_NAME="a2a3"
     SIMPLER_RUNTIME_NAME="${SIMPLER_RUNTIME_NAME}"
+    # Select the A2/A3 PTO workspace contract in the ordinary host compiler.
+    PTO_NPU_ARCH_A2A3
     PTO_COMM_WORKSPACE_SDMA_SUPPORTED=1
     PTO_COMM_WORKSPACE_URMA_SUPPORTED=0
-    PTO_COMM_WORKSPACE_RDMA_SUPPORTED=0
+    PTO_COMM_WORKSPACE_RDMA_SUPPORTED=1
+    PTO_RDMA_SUPPORTED
+    PTO_RDMA_BACKEND_IN_DIE_SUPPORTED
 )
 
 set(SIMPLER_PTO_ISA_BUILD_COMMIT "" CACHE STRING

@@ -157,8 +157,7 @@ class TensorRef {
     };
 
 public:
-    TensorRef() :
-        ptr_(nullptr) {}
+    TensorRef() = default;
     TensorRef(const TensorRef &) = delete;
     TensorRef(TensorRef &&) = delete;
     TensorRef &operator=(const TensorRef &) = delete;
@@ -328,6 +327,9 @@ public:
         error_msg_ = nullptr;
     }
 
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#endif
     void set_error(const char *msg) {
         if (!has_error_) {
             has_error_ = true;
@@ -521,7 +523,7 @@ protected:
     // origin array does -- and this one is not virtual, so a call through an `Arg &` would
     // run this body alone and leave that state behind. A slot still naming an origin while
     // holding a value of its own is recorded as following a boundary parameter, so the
-    // Definition takes its value from the wrong place. `reset()` is the public spelling,
+    // Graph takes its value from the wrong place. `reset()` is the public spelling,
     // and each derived Arg overrides it to cover its own fields.
     void clear() {
         Base::clear();
@@ -535,13 +537,35 @@ protected:
         predicate_ = CoreTaskPredicate{};
     }
 
-    // Capacity-overflow message — spells the actual limit (MaxS, whatever the
-    // instantiation is) into the text via std::to_string. Built once into a
-    // function-local static so set_error() can hold the const char* safely.
-    static const char *scalar_cap_msg() {
-        static const std::string msg = "Too many scalar args (max " + std::to_string(MaxS) + ")";
-        return msg.c_str();
-    }
+    template <size_t N, size_t PrefixLen>
+    struct CapMsgLiteral {
+        char data[PrefixLen + 24]{};
+        constexpr CapMsgLiteral(const char (&prefix)[PrefixLen]) {
+            size_t pos = 0;
+            for (size_t i = 0; i + 1 < PrefixLen; ++i)
+                data[pos++] = prefix[i];
+            char digits[20]{};
+            size_t d = 0;
+            size_t v = N;
+            do {
+                digits[d++] = static_cast<char>('0' + (v % 10));
+                v /= 10;
+            } while (v != 0);
+            while (d > 0)
+                data[pos++] = digits[--d];
+            data[pos++] = ')';
+            data[pos] = '\0';
+        }
+    };
+
+    static constexpr CapMsgLiteral<MaxS, sizeof("Too many scalar args (max ")> kScalarCapMsg{
+        "Too many scalar args (max "
+    };
+    static constexpr CapMsgLiteral<MaxT, sizeof("Too many tensor args (max ")> kTensorCapMsg{
+        "Too many tensor args (max "
+    };
+
+    static constexpr const char *scalar_cap_msg() { return kScalarCapMsg.data; }
 
     // Add one value. T is still known here, which is why a slot of any width is stored
     // correctly: deferring the conversion would need the width, and the slot has nowhere
@@ -569,6 +593,9 @@ protected:
     void record_scalar_source_for_slot(int32_t slot, uintptr_t source_ptr, uint8_t dtype) {
         dump_arg_selection_.record_scalar_source(slot, source_ptr, dtype);
     }
+    void clear_scalar_metadata_range(int32_t start, int32_t count) {
+        dump_arg_selection_.clear_scalar_metadata(start, count);
+    }
 #endif
 
 private:
@@ -583,10 +610,7 @@ private:
         is_supported_scalar_arg_v<T>;
 #endif
 
-    static const char *tensor_cap_msg() {
-        static const std::string msg = "Too many tensor args (max " + std::to_string(MaxT) + ")";
-        return msg.c_str();
-    }
+    static constexpr const char *tensor_cap_msg() { return kTensorCapMsg.data; }
 
 #if SIMPLER_DFX
     // No-arg dump(): mark every arg already added to this Arg.
@@ -655,14 +679,14 @@ private:
     // Runtime validation: tensor-before-scalar ordering + slot capacity. Records
     // an error and returns false on violation.
     bool check_add_tensor_capacity(int32_t count) {
-        if (scalar_count_ != 0) {
+        if (__builtin_expect(scalar_count_ != 0, 0)) {
             set_error(
                 "add_input/add_output/add_inout called after add_scalar: "
                 "all tensors must be added before any scalars"
             );
             return false;
         }
-        if (tensor_count_ + count > static_cast<int32_t>(MaxT)) {
+        if (__builtin_expect(tensor_count_ + count > static_cast<int32_t>(MaxT), 0)) {
             set_error(tensor_cap_msg());
             return false;
         }
@@ -709,9 +733,10 @@ private:
     // TASK_TIMING_SLOT_NONE leaves it untagged.
     int32_t task_timing_slot_{TASK_TIMING_SLOT_NONE};
 
-#if SIMPLER_DFX
+    // These argument objects cross orchestration/runtime SO boundaries, whose
+    // DFX settings may differ. Keep following fields and derived scalar origins
+    // at the same offsets; only diagnostic operations are conditional.
     DumpArgSelection dump_arg_selection_;
-#endif
 
     // Caller-owned dependency array; lifetime must extend through submit.
     const TaskId *explicit_deps_{nullptr};
@@ -724,7 +749,7 @@ private:
  * The difference from Arg is one array: where each slot's value came from. A slot that
  * names an origin is a parameter being forwarded -- a Graph boundary scalar passed through
  * to a sub-task -- and recording resolves that origin into a boundary parameter index
- * instead of freezing the value into the Definition.
+ * instead of freezing the value into the Graph.
  *
  * Which Args need it is decided by whether they can inherit at all, not by their position
  * in the hierarchy. A sub-task's arguments and a Graph's boundary both can; an orchestration
@@ -741,7 +766,7 @@ public:
     // every mutator here is non-virtual, so `Arg &a = args; a.reset();` would run Arg's body
     // alone and leave `scalar_inherited_` holding origins for slots that no longer exist. A
     // slot still naming an origin while holding a value of its own is recorded as following
-    // a boundary parameter, so the Definition takes its value from the wrong place.
+    // a boundary parameter, so the Graph takes its value from the wrong place.
     //
     // Four names are deliberately absent and defined below instead -- clear, reset,
     // add_scalar, add_scalars -- because each has to cover the origin array too. Arg::scalar
@@ -780,8 +805,11 @@ public:
     using Base::dump_arg_mask;
 
     void reset() {
+        const int32_t prev = this->scalar_count_;
         Base::reset();
-        scalar_inherited_.fill(nullptr);
+        for (int32_t i = 0; i < prev; ++i) {
+            scalar_inherited_[i] = nullptr;
+        }
     }
 
     /**
@@ -804,7 +832,7 @@ public:
             ((is_supported_scalar_arg_v<Args> || is_inheritable_scalar_v<Args>) && ...),
             "add_scalar: all types must be arithmetic, enum, or a Graph boundary scalar"
         );
-        if (this->scalar_count_ + sizeof...(Args) > MaxS) {
+        if (__builtin_expect(this->scalar_count_ + sizeof...(Args) > MaxS, 0)) {
             this->set_error(Base::scalar_cap_msg());
             return;
         }
@@ -841,7 +869,7 @@ public:
     //
     // There is no value read. A slot here may follow a parameter the caller refreshes per
     // invocation, and a number taken out of one becomes ordinary host data: whatever the
-    // body computes from it is fixed in the Definition, and every later invocation replays
+    // body computes from it is fixed in the Graph, and every later invocation replays
     // that number instead of the one it passed. A Graph's fixed values belong in its Config,
     // which the body receives alongside these.
     //
@@ -868,14 +896,18 @@ protected:
     // here: Arg's protected members are private in this class, so a class derived from this
     // one could not reach them at all.
     using Base::scalar_cap_msg;
+#if SIMPLER_DFX
+    using Base::clear_scalar_metadata_range;
+#endif
 
     // Covers the origin array the base cannot see. Protected for the same reason the base's
     // is, and overriding it is what keeps a derived Arg's own clear() correct.
     void clear() {
+        const int32_t prev = this->scalar_count_;
         Base::clear();
-        // All-null is a correct empty state: every slot reads as its own value, so nothing
-        // below scalar_count_ can be mistaken for one that follows a source.
-        scalar_inherited_.fill(nullptr);
+        for (int32_t i = 0; i < prev; ++i) {
+            scalar_inherited_[i] = nullptr;
+        }
     }
 
 private:
@@ -931,7 +963,7 @@ protected:
     // own. These addresses are compared and subtracted, never dereferenced -- one may point
     // at a caller local that has already gone out of scope. That is safe precisely because
     // the value was copied at add_scalar time.
-    std::array<const void *, MaxS> scalar_inherited_{};
+    std::array<const void *, MaxS> scalar_inherited_;
 };
 
 // =============================================================================
@@ -963,14 +995,20 @@ inline constexpr int32_t GRAPH_MAX_SCALAR_ARGS = 64;
  * fixed-size.
  *
  * A type of its own rather than an alias of Arg, because generating a parameter list is
- * something only a Graph does: the one method below writes the slot arrays directly,
- * which is why they are protected rather than private.
+ * something only a Graph does. The boundary also owns its invocation's root-preparation hint.
  */
 struct GraphTaskArgs : InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_ARGS> {
+    void set_prestage_roots(bool enabled = true) { prestage_roots_ = enabled; }
+    bool prestage_roots() const { return prestage_roots_; }
+    void reset() {
+        InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_ARGS>::reset();
+        prestage_roots_ = false;
+    }
+
     /**
      * Existing tensors only: a Graph boundary cannot take a runtime-allocated output.
      *
-     * A Definition records the device addresses its body resolved against, so every
+     * A Graph records the device addresses its body resolved against, so every
      * boundary tensor must already own its buffer when the body is recorded and again on
      * every replay. A TensorCreateInfo names a buffer the runtime would allocate at
      * submit, which is a different address each time and none at record time.
@@ -1014,8 +1052,14 @@ struct GraphTaskArgs : InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_AR
         for (int32_t i = 0; i < count; ++i) {
             scalar_inherited_[i] = &scalars_[i];
         }
+#if SIMPLER_DFX
+        this->clear_scalar_metadata_range(0, count);
+#endif
         scalar_count_ = count;
     }
+
+private:
+    bool prestage_roots_{false};
 };
 
 // ChipTaskArgs — chip-level entry-arg holding the orchestration entry's

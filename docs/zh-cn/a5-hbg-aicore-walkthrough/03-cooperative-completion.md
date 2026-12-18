@@ -35,18 +35,18 @@ trace.valid 在有效计时行 writeback 与 barrier 后原子发布，不能被
 同一个核持有 slot 直到这些退休步骤结束；LocalContext/GlobalContext 及 args 仍属于稳定的 execution Binding。
 
 DONE 与 run 汇总不同。消费者直接观察 producer gate，
-AICPU 逐个确认终点的逻辑完成，随后请求 EXIT。L4 在导出时统计 `resolved_task_count`；若某个设备任务的计数器退休快照缺失，则导出 JSON `null`。
+启用监督时，AICPU 在确认所有终点完成后请求 EXIT。L4 在导出时统计 `resolved_task_count`；若某个设备任务的计数器退休快照缺失，则导出 JSON `null`。
 控制节点通过独立有界 scan、fanin proof 和唯一 CAS 完成，没有后继通知或同步 fanout walk。
 逻辑依赖完成也不代替 MIX lane release、trace retirement 或全核清退。
 
 ## 完成监督与双向清退
 
-AICPU 监督本轮预期/汇总数量、首错和 dump service；不再逐任务派发。
+AICPU 在开启 `args_dump`/chip swimlane 时监督 sink 完成与延迟结算，并在收齐后主动发送 `EXIT`；正常稳态下则走直退监控，核直接自退役并自清 `aicore_done`/`aicpu_ready`，异常或超时时按需补发 `EXIT` 唤醒同辈核。
 首错禁止新成功执行，未执行责任可以取消，在途 kernel 的真实资源责任仍必须退休。
 失败 terminal 同时保留首个执行错误与清退结果，不能拿后来的关闭失败覆盖首错。
 
-清退按寄存器窗口的唯一 owner 分区发送 EXIT，核观察后发布 nonce/ACK，
-AICPU 等待本轮 ACK 并完成 teardown，随后开放 post-close release。
+日历模式下核经 GM `Handshake::retired_lifecycle` 回显本轮 `EXIT` 代（稳态由 `Start` 直接自推自清，异常/非直退由按需或 supervisor 发送 `EXIT`；非日历与 TMR 走 COND nonce），
+AICPU 等待本轮 ACK 并完成 teardown，随后开放 `post_close_release`（仅残留非零启动标记时写回清零）。
 核看到 release 后才返回。缺失报告或缺失 ACK 都不是已经退出的证明。
 本轮确实初始化的 PMU/DFX 状态才由该 run 结算；错误启动不访问未建立的诊断所有权。
 

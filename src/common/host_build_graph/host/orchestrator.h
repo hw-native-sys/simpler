@@ -30,8 +30,10 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "host_build_graph/host/task_allocator.h"
 #include "host_build_graph/host/ready_queue_sizing.h"
@@ -71,6 +73,7 @@ struct OrchestratorState final {
     std::unique_ptr<uint32_t[]> fanin_seen_epoch;
     size_t fanin_seen_capacity{0};
     uint32_t fanin_seen_current_epoch{1};
+    bool any_early_resolve{false};
 
     // === TENSOR MAP (Private) ===
     ChipTensorMap tensor_map;  // Producer lookup
@@ -112,6 +115,7 @@ struct OrchestratorState final {
 
     // Host-only, like everything else here.
     GraphHostState *graph_host_state{nullptr};
+    std::vector<int32_t> phase_anchors;
 
     // === ARGUMENT POOLS (host-only) ===
     // The mirror's three argument pools and the next free element in each. A submit
@@ -175,14 +179,20 @@ struct OrchestratorState final {
     TaskOutputTensors submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
     TaskOutputTensors submit_dummy_task(const CoreTaskArgs &args);
     TaskOutputTensors alloc_tensors(const CoreTaskArgs &args);
-    GraphScopeResult graph_begin(uint64_t graph_key, const GraphTaskArgs &args);
+    GraphScopeResult graph_begin(
+        uint64_t graph_key, const GraphTaskArgs &args,
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}
+    );
     bool graph_prepare(void *recording_handle, const GraphTaskArgs &args);
     void graph_abort(void *recording_handle);
     bool graph_end();
     void graph_commit();
     // Bodies of the two above. Both have several early returns, so the phase
     // record that measures them wraps the call instead of every exit.
-    GraphScopeResult graph_begin_inner(uint64_t graph_key, const GraphTaskArgs &args);
+    GraphScopeResult graph_begin_inner(
+        uint64_t graph_key, const GraphTaskArgs &args,
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    );
     void graph_commit_inner();
     void mark_done();
 };
@@ -194,11 +204,13 @@ struct OrchestrationScratch {
     ChipTensorMap tensor_map;
     std::unique_ptr<uint32_t[]> fanin_seen_epoch;
     size_t fanin_seen_capacity{0};
+    uint32_t fanin_seen_current_epoch{0};
 
     void swap_storage(OrchestratorState &orch) noexcept {
         std::swap(tensor_map, orch.tensor_map);
         std::swap(fanin_seen_epoch, orch.fanin_seen_epoch);
         std::swap(fanin_seen_capacity, orch.fanin_seen_capacity);
+        std::swap(fanin_seen_current_epoch, orch.fanin_seen_current_epoch);
     }
 };
 
@@ -242,6 +254,7 @@ struct OrchContext {
     // caller registered none, which makes get_tensor_data / set_tensor_data fail
     // closed rather than dereference one.
     HostTensorAccessor *tensor_access;
+    bool retain_graph_config_id{false};
 };
 
 // The .so compiles against the ops-pointer partial definition in orchestration_api.h

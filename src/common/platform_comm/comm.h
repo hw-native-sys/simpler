@@ -45,11 +45,19 @@ typedef struct CommWorkspaceConfig {
     uint32_t urma_jetties_per_aiv;
     uint32_t urma_sq_depth;
     uint32_t ccu_mode;
+    uint32_t rdma_qp_num;     // RDMA requires 1..8; unused RDMA options may be zero-initialized.
+    uint32_t rdma_base_port;  // Zero requests automatic per-domain reservation.
+    char rdma_local_ip[64];
 } CommWorkspaceConfig;
 #ifdef __cplusplus
 static_assert(std::is_trivially_copyable_v<CommWorkspaceConfig> && std::is_standard_layout_v<CommWorkspaceConfig>);
-static_assert(sizeof(CommWorkspaceConfig) == 12);
+static_assert(sizeof(CommWorkspaceConfig) == 84);
+static_assert(offsetof(CommWorkspaceConfig, rdma_qp_num) == 12);
+static_assert(offsetof(CommWorkspaceConfig, rdma_base_port) == 16);
+static_assert(offsetof(CommWorkspaceConfig, rdma_local_ip) == 20);
 #endif
+// Abort (also for run sets): 0 confirms stop; 1 awaits completion after successful abort;
+// COMM_RECLAMATION_UNCONFIRMED retains owners after an SDK error.
 // Internal callable execution controls: activate=1, stop/poll=3, abort=4, discard preparation=7.
 int comm_control_ccu_run(CommHandle h, uint64_t registration_id, uint32_t operation, uint64_t generation);
 
@@ -70,6 +78,33 @@ enum { COMM_RECLAMATION_UNCONFIRMED = -6 };
 // Join every participant's allocation request before aborting these owners;
 // a peer may still be importing an exported handle. This is not a usable domain.
 enum { COMM_INITIALIZATION_ABORT_REQUIRED = -7 };
+
+// Admission is stopped without implying an unconfirmed resource reclamation.
+enum { COMM_DOMAIN_ADMISSION_STOPPED = -8 };
+
+// Device resources were confirmed reclaimed, but removing stale handshake
+// marker files failed. New-domain admission remains stopped, while
+// comm_destroy() remains permitted.
+enum { COMM_RECLAMATION_MARKER_CLEANUP_FAILED = -9 };
+
+// Allocation reply ownership: zero means no result has been reported yet.
+enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
+
+/** One published byte extent backed by a native communication allocation. */
+typedef struct CommAllocationSpan {
+    uint64_t addr;
+    uint64_t bytes;
+} CommAllocationSpan;
+
+/**
+ * Query all published context/window views of one live domain allocation.
+ * A null spans with zero capacity queries the required count. Insufficient
+ * capacity reports that count without writing any spans. Other failures set
+ * count_out to zero. The caller serializes this query with allocation/release.
+ */
+int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+);
 
 #define COMM_GLOBAL_DOMAIN_VERSION 2U
 #define COMM_GLOBAL_DOMAIN_HANDLE_BYTES 256U
@@ -134,10 +169,10 @@ uint32_t dma_workspace_channel_count(void);
  * address for every requested bit.
  *
  * Called once at Worker init when the Worker was created with SDMA enabled.
- * The provisioned addresses are stable for the Worker's life; the host copies
- * them onto every run's KernelArgs, and AICPU injects them into GlobalContext
- * (get_dma_workspace) — they are never threaded as user args. On success
- * *handle_out owns the provider resources and must be released with
+ * The addresses are stable for the Worker's life. Onboard, the host passes
+ * them in InitArgs. Simulators call the resident AICPU setter directly.
+ * The scheduler publishes the slots for get_dma_workspace().
+ * On success *handle_out owns the provider resources and must be released with
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *
@@ -274,8 +309,9 @@ int comm_derive_context(
  * @param h                       Base handle from comm_init().
  * @param allocation_id           Caller-assigned unique id; scopes the
  *                                handshake / barrier filenames.  Must be
- *                                unique for the lifetime of this handle, including
- *                                failed and released allocations (A5 enforces this).
+ *                                strictly increasing on each onboard handle,
+ *                                including failed/released allocations. Calls
+ *                                on a handle must be serialized.
  * @param rank_ids                Base-communicator rank ids in dense
  *                                domain order (length rank_count).
  * @param rank_count              Number of subset members.
@@ -373,12 +409,17 @@ int comm_prepare_ccu_run(
  * each rank's resources independently after that fence. Backends that
  * use a native subset barrier scope it by `allocation_id` and use
  * `rank_count` for its participant count and `domain_rank` for the caller's position.
+ * A3 RDMA checks every local QP's submitted/reclaimed counters before entering
+ * that barrier. An unconfirmed drain retains the entire domain without teardown.
  *
  * Domain VMM mappings and imported physical handles are released explicitly.
  * Shared workspace borrows end here; process-wide EnablePeerAccess routes and
  * communicator-owned workspaces remain owned by their enclosing lifetime.
  * COMM_RECLAMATION_UNCONFIRMED retains the domain on h, including on allocation
  * rollback, and forbids further use or destruction of the enclosing session.
+ * A marker unlink failure after confirmed reclamation returns
+ * COMM_RECLAMATION_MARKER_CLEANUP_FAILED: admission remains stopped, but
+ * comm_destroy is permitted.
  *
  * @param h               Base handle from comm_init().
  * @param allocation_id   Same id passed to the domain allocation entry point.
@@ -387,6 +428,25 @@ int comm_prepare_ccu_run(
  * @return 0 on success, non-zero on failure.
  */
 int comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+
+#define COMM_FABRIC_HANDLE_BYTES 128U
+
+/** Copy the local Fabric handle of a live ordinary device domain. Returns 1
+ * for Fabric, 0 for another active backing, or a negative error. The caller
+ * serializes this query with allocation and release. */
+int comm_query_domain_fabric_handle(CommHandle h, uint64_t allocation_id, uint8_t *handle, size_t handle_bytes);
+
+/**
+ * Participate in the collective domain-release readiness vote as not locally ready
+ * without freeing any windows so peers defer together and retry safely.
+ */
+int comm_defer_domain_release_vote(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+
+/**
+ * Participate in the collective communicator-destroy readiness vote as not locally
+ * ready without tearing down the communicator so peers defer together and retry.
+ */
+int comm_defer_destroy_vote(CommHandle h);
 
 /**
  * Roll back an unpublished domain without a release collective. The parent
@@ -417,20 +477,27 @@ int comm_global_domain_prepare(
  *
  * descriptors must contain exactly one entry
  * for every dense domain rank.
- * The returned context and all imported mappings remain live until
- *
- * comm_global_domain_release().
+ * The returned context and imported mappings remain live until
+ * comm_global_domain_unmap(). The local owner window survives that operation.
  */
 int comm_global_domain_import(
     uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count, uint64_t *device_ctx_out
 );
 
 /**
- * Release a prepared or imported Global CommDomain. This is local teardown.
- * The L4 owner is responsible for
- * draining all rank tasks before fanout.
+ * Release the local owner window after this rank has unmapped its imports.
+ * The coordinator must confirm all rank tasks are quiescent and every rank's
+ * unmap has succeeded before invoking release on any rank.
  */
 int comm_global_domain_release(uint64_t domain_id);
+
+/**
+ * Revoke this rank's peer imports while retaining its owner window.
+ *
+ * The caller must confirm that tasks using the domain have stopped before
+ * invoking unmap. Owner release requires successful unmap on every rank.
+ */
+int comm_global_domain_unmap(uint64_t domain_id);
 
 /**
  * Synchronize all ranks.
@@ -443,10 +510,20 @@ int comm_global_domain_release(uint64_t domain_id);
 int comm_barrier(CommHandle h);
 
 /**
+ * Mark communication cleanup unconfirmed and publish the peer abort marker.
+ *
+ * Host-only filesystem publication; performs no device or HCCL teardown.
+ *
+ * @param h  Handle from comm_init().
+ */
+void comm_notify_cleanup_failed(CommHandle h);
+
+/**
  * Destroy the communicator and release all resources.
  *
- * The handle is consumed except when COMM_RECLAMATION_UNCONFIRMED is returned.
- * That result retains the owner and its dependent stream/device environment.
+ * COMM_DOMAIN_ADMISSION_STOPPED refuses destruction before releasing anything, so the handle can be retried.
+ * COMM_RECLAMATION_UNCONFIRMED retains the owner and its dependent stream/device environment for teardown.
+ * Other outcomes consume the handle.
  *
  * @param h  Handle from comm_init().
  * @return 0 on success, non-zero on failure.
@@ -455,4 +532,8 @@ int comm_destroy(CommHandle h);
 
 #ifdef __cplusplus
 }
+static_assert(
+    std::is_trivially_copyable_v<CommAllocationSpan> && std::is_standard_layout_v<CommAllocationSpan> &&
+    sizeof(CommAllocationSpan) == 16
+);
 #endif

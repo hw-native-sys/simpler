@@ -114,8 +114,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
     def test_slot_one_keeps_tmr_per_run_state_separate(self, st_platform, st_worker):
         """Four live calls preserve their outputs while both execution slots are reused."""
         chip_worker = st_worker._chip_worker
-        assert chip_worker.pipeline_depth == 2
-        assert chip_worker.runtime_slot_count == 2
+        assert chip_worker._run_slot_grant >= 2
         records = []
         handle = st_worker.register(self.build_callable(st_platform))
         try:
@@ -144,8 +143,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
                     state.slot_id, chip_args, slot_id=slot_id, generation=next(self._generation_counter), config=config
                 )
                 record["run"] = native_run
-                # Slot aliases name this new owner only until physical retirement.
-                storage = chip_worker.runtime_buffer_addrs[slot_id]
+                storage = chip_worker.runtime_buffer_addr(native_run)
                 staging = chip_worker.retained_temp_addr(slot_id)
                 assert storage != 0 and staging != 0
                 assert all(storage != old["storage"] and staging != old["staging"] for old in records[:-1])
@@ -157,6 +155,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
                     time.sleep(0)
                 # Physical progress releases capacity, not these calls' HOST outputs.
                 for owner in records:
+                    assert chip_worker.runtime_buffer_addr(owner["run"]) == owner["storage"]
                     assert torch.all(owner["args"].f == owner["sentinel"]), (
                         "physical poll delivered an unresolved output"
                     )
@@ -169,6 +168,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
                 record = records[-1]
                 chip_worker._wait_native_run(record["run"])
                 chip_worker._finalize_native_run(record["run"])
+                assert chip_worker.runtime_buffer_addr(record["run"]) == 0
                 _compare_outputs(record["args"], record["golden"], record["outputs"], self.RTOL, self.ATOL)
                 records.pop()
             st_worker.unregister(handle)

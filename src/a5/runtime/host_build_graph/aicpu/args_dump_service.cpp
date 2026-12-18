@@ -12,8 +12,9 @@
 #include "args_dump_service.h"
 
 #include "aicpu/cache_maintenance.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/memory_barrier.h"
+#include "host_build_graph/runtime_types.h"
 #include "host_build_graph/tensor.h"
 
 namespace {
@@ -23,8 +24,8 @@ T *image_array(SchedulerArgsDumpHeader *image, uint64_t offset) {
 }
 
 bool same_phase(const SchedulerArgsDumpRequest &a, const SchedulerArgsDumpRequest &b) {
-    return a.run_epoch == b.run_epoch && a.task_id == b.task_id && a.stage == b.stage && a.publisher == b.publisher &&
-           a.arg_index == b.arg_index;
+    return a.recording_key == b.recording_key && a.task_id == b.task_id && a.stage == b.stage &&
+           a.publisher == b.publisher && a.arg_index == b.arg_index;
 }
 
 struct DumpDescriptorView {
@@ -65,7 +66,7 @@ bool observe_graph_arguments(
     TaskId::assign(descriptor->task_id, task.task_id);
     for (uint32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot)
         descriptor->kernel_id[slot] = task.kernel_id[slot];
-    // Native child arguments are published by AICore bootstrap before a request.
+    // The materializer publishes child arguments before a request.
     // Both complete source regions are bounded before either cache observation.
     if (tensor_bytes != 0) cache_invalidate_range(payload->tensors, tensor_bytes);
     if (scalar_bytes != 0) cache_invalidate_range(payload->scalars, scalar_bytes);
@@ -87,8 +88,8 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
     rmb();
     cache_invalidate_range(image, image->total_size);
     rmb();
-    if (image->initialized_count != image->selected_count || image->run_epoch != get_platform_run_result_epoch())
-        return false;
+    const uint64_t recording_key = simpler::dfx::device_execution::recording_key();
+    if (image->initialized_count != image->selected_count || recording_key == 0) return false;
     auto *tasks = image_array<SchedulerArgsDumpTask>(image, image->tasks_offset);
     for (uint64_t index = 0; index < image->selected_count; ++index) {
         auto &task = tasks[index];
@@ -118,11 +119,42 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
                  has_dump_arg_flag(task.dump_metadata.dump_arg_mask, arg)))
                 task.output_tensor_mask |= UINT64_C(1) << arg;
         }
-        // No child tensor value is read before AICore bootstrap binds it.
+        // Child tensor values are not needed to determine the output mask.
         // The mask lies outside the mutable GM-atomic state cache line.
         cache_flush_range(&task.task_id, sizeof(task) - offsetof(SchedulerArgsDumpTask, task_id));
     }
+    // The leader publishes the device binding before releasing the AICore START gate.
+    image->recording_key = recording_key;
+    cache_flush_range(&image->recording_key, sizeof(image->recording_key));
     wmb();
+    return true;
+}
+
+bool bind_calendar_args_dump_child(
+    void *base, uint64_t task_ref, const ChipTaskStorage &child, const void *argument_region, uint64_t bytes
+) {
+    if (base == nullptr) return true;
+    auto *image = static_cast<SchedulerArgsDumpHeader *>(base);
+    cache_invalidate_range(image, sizeof(*image));
+    rmb();
+    if (task_ref >= image->task_count) return false;
+    auto *index = image_array<uint32_t>(image, image->task_indices_offset) + task_ref;
+    cache_invalidate_range(index, sizeof(*index));
+    rmb();
+    if (*index == UINT32_MAX) return true;
+    if (*index >= image->selected_count) return false;
+    auto *task = image_array<SchedulerArgsDumpTask>(image, image->tasks_offset) + *index;
+    cache_invalidate_range(task, sizeof(*task));
+    rmb();
+    const auto &payload = child.payload;
+    if (task->task_ref != task_ref || task->task_id != child.task.task_id ||
+        task->tensor_count != payload.tensor_count || task->scalar_count != payload.scalar_count)
+        return false;
+    task->tensors_address = payload.tensor_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.tensor_data());
+    task->scalars_address = payload.scalar_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.scalar_data());
+    task->argument_region_base = reinterpret_cast<uint64_t>(argument_region);
+    task->argument_region_bytes = bytes;
+    cache_flush_range(&task->task_id, sizeof(*task) - offsetof(SchedulerArgsDumpTask, task_id));
     return true;
 }
 
@@ -163,7 +195,7 @@ void ResidentArgsDumpService::acknowledge(
     __atomic_store_n(&ack->status, UINT64_C(0), __ATOMIC_RELEASE);
     cache_flush_range(ack, sizeof(*ack));
     wmb();
-    __atomic_store_n(&ack->run_epoch, request.run_epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&ack->recording_key, request.recording_key, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->task_id, request.task_id, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->stage, request.stage, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->publisher, request.publisher, __ATOMIC_RELAXED);
@@ -182,7 +214,7 @@ void ResidentArgsDumpService::acknowledge(
 bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRequest &request) {
     auto *task = scheduler_args_dump_task(image_, request.task_id);
     const auto stage = static_cast<ArgsDumpStage>(request.stage);
-    bool valid = task != nullptr && request.run_epoch == image_->run_epoch &&
+    bool valid = task != nullptr && request.recording_key == image_->recording_key &&
                  request.stage <= static_cast<uint64_t>(ArgsDumpStage::AFTER_COMPLETION) &&
                  request.publisher == scheduler_args_dump_publisher(worker) &&
                  request.arg_index <= CORE_MAX_TENSOR_ARGS + CORE_MAX_SCALAR_ARGS;

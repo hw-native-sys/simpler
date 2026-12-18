@@ -24,6 +24,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 
@@ -109,7 +110,18 @@ def expected_output(nranks: int) -> list[float]:
     return [float(nranks * i + 100 * nranks * (nranks - 1) // 2) for i in range(ALLREDUCE_COUNT)]
 
 
-def run(device_ids: list[int], platform: str = "a2a3") -> int:
+def check_outputs(outputs: list[torch.Tensor]) -> bool:
+    expected = torch.tensor(expected_output(len(outputs)), dtype=torch.float32)
+    ok = True
+    for i, output in enumerate(outputs):
+        max_diff = float(torch.max(torch.abs(output - expected)))
+        print(f"[allreduce] chip {i}: max |out - expected| = {max_diff:.3e}")
+        if not math.isfinite(max_diff) or max_diff > 1e-3:
+            ok = False
+    return ok
+
+
+def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str = "mailbox", **placement) -> int:
     """Core logic — callable from both CLI and pytest."""
     nranks = len(device_ids)
     if not (2 <= nranks <= K_MAX_SUPPORTED_RANKS):
@@ -133,6 +145,8 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
 
     worker = Worker(
         level=3,
+        l2_transport=l2_transport,
+        **placement,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,
@@ -144,45 +158,41 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
         print("[allreduce] init worker...")
         worker.init()
 
+        domains = []
+
         def orch_fn(orch, _args, cfg):
-            with orch.allocate_domain(
+            handle = orch.allocate_domain(
                 name="default",
-                workers=list(range(nranks)),
+                members=list(range(nranks)),
                 window_size=window_size,
                 buffers=[CommBufferSpec(name="scratch", dtype="float32", count=float_elems, nbytes=scratch_nbytes)],
-            ) as handle:
-                args_list = []
-                for i in range(nranks):
-                    domain = handle[i]
-                    chip_args = TaskArgs()
-                    chip_args.add_tensor(
-                        worker.make_tensor_arg(host_inputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
-                        TensorArgType.INPUT,
-                    )
-                    chip_args.add_tensor(
-                        worker.make_tensor_arg(host_outputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
-                        TensorArgType.OUTPUT_EXISTING,
-                    )
-                    chip_args.add_tensor(
-                        Tensor(domain.buffers["scratch"], shapes=(float_elems,), dtype=_F32), TensorArgType.INOUT
-                    )
-                    chip_args.add_scalar(domain.domain_size)
-                    chip_args.add_scalar(domain.device_ctx)
-                    args_list.append(chip_args)
-                orch.submit_next_level_group(chip_handle, args_list, cfg, workers=list(range(nranks)))
+            )
+            domains.append(handle)
+            args_list = []
+            for i in range(nranks):
+                domain = handle.member(i)
+                chip_args = TaskArgs()
+                chip_args.add_tensor(
+                    worker.make_tensor_arg(host_inputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
+                    TensorArgType.INPUT,
+                )
+                chip_args.add_tensor(
+                    worker.make_tensor_arg(host_outputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
+                    TensorArgType.OUTPUT_EXISTING,
+                )
+                chip_args.add_tensor(
+                    Tensor(domain.buffers["scratch"], shapes=(float_elems,), dtype=_F32), TensorArgType.INOUT
+                )
+                chip_args.add_scalar(nranks)
+                chip_args.add_domain_context(handle, i)
+                args_list.append(chip_args)
+            orch.submit_next_level_group(chip_handle, args_list, cfg, workers=list(range(nranks)))
 
         print(f"[allreduce] running {nranks}-chip allreduce DAG...")
         worker.run(orch_fn, args=None, config=CallConfig())
 
-        expected = torch.tensor(expected_output(nranks), dtype=torch.float32)
-        ok = True
-        for i in range(nranks):
-            max_diff = float(torch.max(torch.abs(host_outputs[i] - expected)))
-            print(f"[allreduce] chip {i}: max |out - expected| = {max_diff:.3e}")
-            if max_diff > 1e-3:
-                ok = False
-
-        if not ok:
+        assert domains[0].freed and not worker.live_domains
+        if not check_outputs(host_outputs):
             print("[allreduce] golden check FAILED")
             return 1
         print("[allreduce] all ranks matched golden ✅")

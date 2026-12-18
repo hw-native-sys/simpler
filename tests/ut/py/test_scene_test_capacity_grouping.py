@@ -7,16 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Which scene-test classes may share one Worker in the standalone `python test_x.py` path.
-
-Two Worker properties are granted once, before the first run, and cannot be changed afterwards:
-`pipeline_depth` and cross-run diagnostic retention. Classes that disagree on either therefore
-cannot share a Worker, so both belong in the standalone dispatcher's grouping key alongside
-runtime and level. Retention carries a second reason: with it on, a completed `run()` has not
-yet written its diagnostic artifact, so a class that never asked for it must not be moved onto
-that path by a neighbour that did. This is the rule for that grouping; the pytest path builds one
-Worker per class and enforces the same per-class coherence in `conftest.py`.
-"""
+"""Worker sharing, cold starts and admission policy in the scene-test factories."""
 
 import importlib.util
 from pathlib import Path
@@ -25,9 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from simpler_setup.scene_test import (
-    _class_pipeline_depth,
     _create_standalone_worker,
-    _scene_admission_kwargs,
+    _selected_by_capacity,
     _standalone_worker_groups,
     scene_test,
 )
@@ -45,69 +35,12 @@ def _cls(name, runtime="host_build_graph", level=3, collect_across_runs=False):
     return made
 
 
-# ---------------------------------------------------------------------------
-# One class, one capacity
-# ---------------------------------------------------------------------------
+def test_shared_classes_use_one_worker():
+    first = _cls("First")
+    second = _cls("Second")
+    selected = {first: [_case("a")], second: [_case("b")]}
 
-
-def test_a_class_that_asks_for_nothing_reports_zero():
-    # Zero is "unset", which the Worker turns into the standing default request.
-    assert _class_pipeline_depth(_cls("Plain"), [_case("a"), _case("b")]) == 0
-
-
-def test_a_class_with_no_selected_cases_reports_zero():
-    assert _class_pipeline_depth(_cls("Empty"), []) == 0
-
-
-def test_a_class_that_asks_uniformly_reports_that_capacity():
-    cases = [_case("a", pipeline_depth=3), _case("b", pipeline_depth=3)]
-    assert _class_pipeline_depth(_cls("Three"), cases) == 3
-
-
-def test_a_class_whose_cases_disagree_is_refused_by_name():
-    cases = [_case("a", pipeline_depth=3), _case("b")]
-    with pytest.raises(SystemExit, match="Mixed mixes pipeline_depth values \\[0, 3\\]"):
-        _class_pipeline_depth(_cls("Mixed"), cases)
-
-
-# ---------------------------------------------------------------------------
-# Grouping, which is what the standalone route actually does
-# ---------------------------------------------------------------------------
-
-
-def test_classes_asking_for_different_capacities_do_not_share_a_worker():
-    """The mixed-module shape: one class asks for three, its neighbours ask for nothing.
-
-    Runtime and level alone put these in one group, and one Worker cannot serve both — so the
-    capacity belongs in the key. Every class still runs; none is handed a capacity it did not ask
-    for, and the one that asked is not handed the smallest.
-    """
-    deep = _cls("TestThreeRunCapacity")
-    shallow = _cls("TestEarlyEnqueueDepthTwo")
-    control = _cls("TestEarlyEnqueueDepthOneControl")
-    selected = {
-        deep: [_case("three_run_capacity", pipeline_depth=3, launch_depth=3)],
-        shallow: [_case("early_enqueue", launch_depth=2)],
-        control: [_case("control")],
-    }
-
-    groups = _standalone_worker_groups(selected)
-
-    assert groups == {
-        ("host_build_graph", 3, 3, False, None): [deep],
-        ("host_build_graph", 3, 0, False, None): [shallow, control],
-    }
-
-
-def test_classes_asking_for_the_same_capacity_still_share_one_worker():
-    first = _cls("FirstThree")
-    second = _cls("SecondThree")
-    selected = {
-        first: [_case("a", pipeline_depth=3)],
-        second: [_case("b", pipeline_depth=3)],
-    }
-
-    assert _standalone_worker_groups(selected) == {("host_build_graph", 3, 3, False, None): [first, second]}
+    assert _standalone_worker_groups(selected) == {("host_build_graph", 3, False, None): [first, second]}
 
 
 def test_runtime_and_level_still_separate_groups():
@@ -117,16 +50,16 @@ def test_runtime_and_level_still_separate_groups():
     selected = {hbg: [_case("a")], tmr: [_case("b")], level_two: [_case("c")]}
 
     assert _standalone_worker_groups(selected) == {
-        ("host_build_graph", 3, 0, False, None): [hbg],
-        ("tensormap_and_ringbuffer", 3, 0, False, None): [tmr],
-        ("host_build_graph", 2, 0, False, None): [level_two],
+        ("host_build_graph", 3, False, None): [hbg],
+        ("tensormap_and_ringbuffer", 3, False, None): [tmr],
+        ("host_build_graph", 2, False, None): [level_two],
     }
 
 
 def test_classes_disagreeing_on_cross_run_retention_do_not_share_a_worker():
     """Otherwise identical classes, one retaining diagnostics across runs and one not.
 
-    Everything else about them matches, so runtime, level and capacity alone put them in one
+    Everything else about them matches, so runtime and level alone put them in one
     group — and the setting decides whether a returned `run()` has already written the class's
     diagnostic artifact. Neither answer is safe for the class that chose the other.
     """
@@ -135,8 +68,8 @@ def test_classes_disagreeing_on_cross_run_retention_do_not_share_a_worker():
     selected = {retaining: [_case("across")], plain: [_case("single")]}
 
     assert _standalone_worker_groups(selected) == {
-        ("host_build_graph", 3, 0, True, None): [retaining],
-        ("host_build_graph", 3, 0, False, None): [plain],
+        ("host_build_graph", 3, True, None): [retaining],
+        ("host_build_graph", 3, False, None): [plain],
     }
 
 
@@ -147,24 +80,7 @@ def test_a_class_that_never_declared_retention_groups_as_not_retaining():
     bare._st_runtime = "host_build_graph"
     bare._st_level = 3
 
-    assert _standalone_worker_groups({bare: [_case("a")]}) == {("host_build_graph", 3, 0, False, None): [bare]}
-
-
-# ---------------------------------------------------------------------------
-# The Worker builder refuses a mixed group rather than reconciling it
-# ---------------------------------------------------------------------------
-
-
-def test_building_a_worker_for_a_mixed_group_is_refused_before_any_device_is_touched():
-    # Defence in depth for the partition above: a caller that groups by runtime and level alone
-    # is told, rather than handed a Worker at the smaller capacity. `args` is never read — the
-    # refusal comes first, which is what keeps it off the device.
-    deep = _cls("Deep")
-    shallow = _cls("Shallow")
-    selected = {deep: [_case("a", pipeline_depth=3)], shallow: [_case("b")]}
-
-    with pytest.raises(SystemExit, match="one Worker cannot serve pipeline_depth values \\[0, 3\\]"):
-        _create_standalone_worker([deep, shallow], 3, None, selected)
+    assert _standalone_worker_groups({bare: [_case("a")]}) == {("host_build_graph", 3, False, None): [bare]}
 
 
 def test_building_a_worker_for_a_retention_mixed_group_is_refused_the_same_way():
@@ -176,12 +92,20 @@ def test_building_a_worker_for_a_retention_mixed_group_is_refused_the_same_way()
         _create_standalone_worker([retaining, plain], 3, None, selected)
 
 
-@pytest.mark.parametrize("control", ["pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"])
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("control", ["pipeline_depth", "launch_depth", "pending_run_depth"])
 @pytest.mark.parametrize("value", [None, 0, 1])
-def test_automatic_metadata_rejects_even_zero_or_none_explicit_controls(control, value):
+def test_scene_rejects_depth_controls_before_worker_startup(automatic, control, value):
+    cls = _cls("BadCase")
+    cls.CASES = [_case("valid"), _case("invalid", **{control: value})]
+    with pytest.raises(ValueError, match=f"BadCase.*invalid.*must omit {control}"):
+        scene_test(level=3, runtime="host_build_graph", automatic_admission=automatic)(cls)
+
+
+def test_cold_start_does_not_enable_a_scene_workspace_budget():
     cls = _cls("Automatic")
-    cls.CASES = [_case("contradiction", **{control: value})]
-    with pytest.raises(ValueError, match="automatic_admission contradicts"):
+    cls.CASES = [_case("invalid", workspace_budget_bytes=1024)]
+    with pytest.raises(ValueError, match="unknown keys.*workspace_budget_bytes"):
         scene_test(level=3, runtime="host_build_graph", automatic_admission=True)(cls)
 
 
@@ -192,33 +116,34 @@ def test_automatic_metadata_requires_a_root_capable_level():
         scene_test(level=2, runtime="host_build_graph", automatic_admission=True)(cls)
 
 
-def test_automatic_and_explicit_classes_never_share_a_standalone_worker():
+def test_cold_start_and_ordinary_classes_never_share_a_standalone_worker():
     automatic = _cls("Automatic")
     automatic._st_automatic_admission = True
-    explicit = _cls("Explicit")
-    selected = {automatic: [_case("a")], explicit: [_case("b")]}
-    assert list(_standalone_worker_groups(selected).values()) == [[automatic], [explicit]]
-    with pytest.raises(SystemExit, match="both automatic and explicit"):
-        _create_standalone_worker([automatic, explicit], 3, None, selected)
+    ordinary = _cls("Ordinary")
+    selected = {automatic: [_case("a")], ordinary: [_case("b")]}
+    assert list(_standalone_worker_groups(selected).values()) == [[automatic], [ordinary]]
+    with pytest.raises(SystemExit, match="requires a fresh Worker"):
+        _create_standalone_worker([automatic, ordinary], 3, None, selected)
 
 
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("factory", ["pytest", "standalone"])
-def test_both_worker_factories_preserve_exact_admission_kwargs(monkeypatch, automatic, factory):
+def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, automatic, factory):
     import simpler.worker as worker_mod  # noqa: PLC0415
 
     cls = _cls("FactoryScene")
     cls._st_automatic_admission = automatic
     cls.CALLABLE = {}
-    cls.CASES = [_case("a")]
+    cls.CASES = [_case("a", runtime_env={"ring_task_window": 32768, "ring_heap": 8 << 20})]
     captured = []
+    initialized = []
 
     class FakeWorker:
         def __init__(self, **kwargs):
             captured.append(kwargs)
 
-        def init(self):
-            pass
+        def init(self, *, runtime_env):
+            initialized.append(runtime_env)
 
         def close(self):
             pass
@@ -243,15 +168,10 @@ def test_both_worker_factories_preserve_exact_admission_kwargs(monkeypatch, auto
             next(fixture)
     controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
     assert len(captured) == 1
-    actual = {key: value for key, value in captured[0].items() if key in controls}
-    assert actual == ({} if automatic else {"launch_depth": 1})
-
-
-def test_shared_policy_preserves_explicit_capacity_and_depth():
-    assert _scene_admission_kwargs(_cls("Configured"), [_case("a", launch_depth=2, pipeline_depth=5)]) == {
-        "pipeline_depth": 5,
-        "launch_depth": 2,
-    }
+    assert controls.isdisjoint(captured[0])
+    assert len(initialized) == 1
+    assert initialized[0].ring_task_window == [32768, 0, 0, 0]
+    assert initialized[0].ring_heap == [8 << 20, 0, 0, 0]
 
 
 def test_each_automatic_class_owns_its_cold_start():
@@ -259,3 +179,42 @@ def test_each_automatic_class_owns_its_cold_start():
     first._st_automatic_admission = second._st_automatic_admission = True
     selected = {first: [_case("one")], second: [_case("two")]}
     assert list(_standalone_worker_groups(selected).values()) == [[first], [second]]
+    with pytest.raises(SystemExit, match="requires a fresh Worker"):
+        _create_standalone_worker([first, second], 3, None, selected)
+
+
+def test_standalone_groups_different_capacities_inside_one_class():
+    tmr = _cls("Tmr", runtime="tensormap_and_ringbuffer")
+    scalar = _case("scalar", runtime_env={"ring_task_window": 64})
+    broadcast = _case("broadcast", runtime_env={"ring_task_window": [64] * 4, "ring_heap": 0})
+    nested = _case("nested", runtime_env={"ring_task_window": [64, 64, 64, 16]})
+    selected = {tmr: [scalar, nested, broadcast]}
+    assert list(_selected_by_capacity(selected, "a2a3")) == [{tmr: [scalar, broadcast]}, {tmr: [nested]}]
+    with pytest.raises(ValueError, match="one runtime capacity"):
+        _create_standalone_worker([tmr], 3, SimpleNamespace(platform="a2a3"), selected)
+
+
+def test_hbg_grouping_only_considers_consumed_capacities():
+    hbg = _cls("Hbg")
+    first = _case("scalar", runtime_env={"ring_task_window": 128, "ring_heap": 1024})
+    second = _case(
+        "tail", runtime_env={"ring_task_window": [128, 0, 0, 0], "ring_heap": [1024, 2048, 0, 0], "ring_dep_pool": 4}
+    )
+    third = _case("heap", runtime_env={"ring_task_window": 128, "ring_heap": 2048})
+    selected = {hbg: [first, second, third]}
+    assert list(_selected_by_capacity(selected, "a5")) == [{hbg: [first, second]}, {hbg: [third]}]
+    assert list(_selected_by_capacity(selected, "wsesim")) == [selected]
+
+
+@pytest.mark.parametrize(
+    ("platform", "invalid"),
+    [
+        ("a2a3", {"ring_task_window": [128, 3, 0, 0]}),
+        ("a5", {"ring_dep_pool": 1}),
+        ("wsesim", {"ring_heap": 1023}),
+    ],
+)
+def test_hbg_grouping_validates_capacity_before_omitting_unused_rings(platform, invalid):
+    hbg = _cls("Hbg")
+    with pytest.raises(ValueError, match=next(iter(invalid))):
+        _selected_by_capacity({hbg: [_case("invalid", runtime_env=invalid)]}, platform)

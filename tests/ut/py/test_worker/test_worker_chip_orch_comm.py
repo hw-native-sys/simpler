@@ -13,7 +13,10 @@ import ctypes
 import gc
 import importlib
 import os
+import shutil
 import struct
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -360,7 +363,7 @@ class _EndpointFailingOrch:
 
 def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
     worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._BOOTSTRAP_SETS))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker()
@@ -373,9 +376,13 @@ def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker
     return worker, shm, fake_c_worker
 
 
-def _make_started_onboard_worker(platform: str = "a2a3") -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
-    worker = Worker(level=3, device_ids=[2], platform=platform, runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
+def _make_started_onboard_worker(monkeypatch, *, supports_map=True) -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
+    worker = Worker(level=3, device_ids=[2], platform="a2a3", runtime="tensormap_and_ringbuffer")
+    monkeypatch.setattr(comm_region, "_worker_host_mapped_region_bind_device", lambda _device_id: None)
+    monkeypatch.setattr(
+        worker_module, "_worker_host_counter_map_supported", lambda device_id: device_id == 2 and supports_map
+    )
+    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._BOOTSTRAP_SETS))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker(
@@ -450,17 +457,15 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         shm.unlink()
 
 
-def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host_metadata(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+@pytest.mark.parametrize("supports_map", [True, False], ids=["mapped", "baseline"])
+def test_onboard_region_imports_counter_with_planned_access(monkeypatch, supports_map):
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch, supports_map=supports_map)
     calls: list[tuple] = []
     try:
         monkeypatch.setattr(
             worker_module,
             "_worker_host_mapped_region_import_onboard",
-            lambda device_id, shareable_handle, mapping_bytes, owner_token: calls.append(
-                ("import_onboard", device_id, shareable_handle, mapping_bytes, owner_token)
-            )
-            or 123,
+            lambda *args: calls.append(("import_onboard", *args)) or 123,
         )
         monkeypatch.setattr(
             comm_region,
@@ -477,8 +482,8 @@ def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host
         assert 123 not in region.descriptor_scalars()
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
-        assert calls[0] == ("import_onboard", 2, 0xABCDEF, 64, worker._owner_id)
-        assert calls[1] == ("import_onboard", 2, 0xABCDEF + 1, 128, worker._owner_id)
+        assert calls[0] == ("import_onboard", 2, 0xABCDEF, 64, worker._owner_id, False, False)
+        assert calls[1] == ("import_onboard", 2, 0xABCDEF + 1, 128, worker._owner_id, supports_map, not supports_map)
         assert calls[2] == ("notify", 123, 64, 9, int(NotifyOp.Set))
     finally:
         worker._close_worker_chip_orch_comm()
@@ -585,7 +590,7 @@ def test_direct_create_validation_failure_rolls_back_l2_host_region(reply_update
 
 
 def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch)
     fake_c_worker.mapping_bytes = 191
     calls: list[tuple] = []
     try:
@@ -598,8 +603,8 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
         region = worker._create_worker_chip_region(0, 64, 128)
 
         assert calls == [
-            (2, 0xABCDEF, 191, worker._owner_id),
-            (2, 0xABCDEF + 1, 191, worker._owner_id),
+            (2, 0xABCDEF, 191, worker._owner_id, False, False),
+            (2, 0xABCDEF + 1, 191, worker._owner_id, True, False),
         ]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
@@ -611,7 +616,7 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
 
 
 def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch)
     fake_c_worker.mapping_bytes = 65536
     calls: list[tuple] = []
     try:
@@ -624,8 +629,8 @@ def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
         region = worker._create_worker_chip_region(0, 64, 128)
 
         assert calls == [
-            (2, 0xABCDEF, 65536, worker._owner_id),
-            (2, 0xABCDEF + 1, 65536, worker._owner_id),
+            (2, 0xABCDEF, 65536, worker._owner_id, False, False),
+            (2, 0xABCDEF + 1, 65536, worker._owner_id, True, False),
         ]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
@@ -1875,6 +1880,7 @@ def test_sim_worker_region_payload_roundtrip(platform):
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",
@@ -1910,6 +1916,7 @@ def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idem
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",
@@ -1955,6 +1962,7 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",
@@ -2010,3 +2018,469 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
         for name in leftover_names:
             with pytest.raises(FileNotFoundError):
                 SharedMemory(name=name)
+
+
+@pytest.fixture
+def counter_driver(tmp_path, request):
+    source = tmp_path / "acl.c"
+    library = tmp_path / "libascendcl.so"
+    request.addfinalizer(lambda: source.unlink(missing_ok=True))
+    request.addfinalizer(lambda: library.unlink(missing_ok=True))
+    source.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+struct location {
+    uint32_t id;
+    int type;
+};
+struct access {
+    int flags;
+    struct location location;
+    uint8_t reserved[12];
+};
+static int copies, grants, invalid_access, unmaps, releases, frees, failure, host_access, copied_bytes;
+static void *address;
+static int link_calls, map_calls;
+static int fabric_imports;
+struct imported_handle { int live, link; };
+static struct imported_handle handles[2], *current, *mapped;
+static size_t imports;
+static char trace[256];
+static void record(const char *event) {
+    size_t used = strlen(trace);
+    size_t remaining = sizeof(trace) - used;
+    int written = snprintf(trace + used, remaining, "%s%s", used ? " " : "", event);
+    if (written < 0 || (size_t)written >= remaining) abort();
+}
+const char *history(void) { return trace; }
+static void new_import(void **out) {
+    if ((current && current->live) || address || imports >= 2) abort();
+    record("import");
+    current = &handles[imports++];
+    current->live = 1;
+    *out = current;
+}
+static int link_type = -1;
+void set_link_type(int type) { link_type = type; }
+#ifndef OMIT_LINK_QUERY
+int aclrtGetDeviceInfo(uint32_t id, int attr, int64_t *out) {
+    if (id != 4 || attr != 408 || link_type < 0 || !out) return 107000;
+    *out = link_type;
+    return 0;
+}
+#endif
+#ifndef OMIT_SET_LINK
+int aclrtMemMapSetLink(void *handle, int link) {
+    if (handle != current || !current->live || (link != 2 && link != 3)) abort();
+    record("link");
+    ++link_calls;
+    if (failure == 207000 || failure == 207021) return failure;
+    if (link == 2 && failure == 7) return 207021;
+    current->link = link;
+    return 0;
+}
+#endif
+int aclInit(const char *config) { return 0; }
+int aclrtSetDevice(int id) { return id == 4 ? 0 : 91; }
+int aclrtGetDevice(int *id) {
+    *id = 4;
+    return 0;
+}
+int aclrtGetCurrentContext(void **context) {
+    *context = (void *)1;
+    return 0;
+}
+int aclrtSetCurrentContext(void *context) { return 0; }
+int aclrtMemImportFromShareableHandle(uint64_t key, int device, void **out) {
+    new_import(out);
+    return 0;
+}
+int aclrtMemImportFromShareableHandleV2(void *key, int type, uint64_t flags, void **out) {
+    if (!key || !out || type != 2 || flags != 0) return 91;
+    const uint8_t *bytes = key;
+    for (size_t i = 0; i < 128; ++i) {
+        if (bytes[i] != i) return 91;
+    }
+    ++fabric_imports;
+    new_import(out);
+    return 0;
+}
+int aclrtReserveMemAddress(void **out, size_t size, size_t align, void *hint, uint64_t flags) {
+    if (!out || size != 4096 || flags != (fabric_imports ? 1 : 0)) return 92;
+    record("reserve");
+    if (posix_memalign(out, 64, size)) return 92;
+    memset(*out, 0, size);
+    address = *out;
+    return 0;
+}
+int aclrtMapMem(void *base, size_t size, size_t offset, void *physical, uint64_t flags) {
+    if (physical != current || !current->live || base != address || mapped) abort();
+    record(current->link ? "map-ub" : "map-default");
+    ++map_calls;
+    if ((current->link && failure == 8) || (imports == 2 && failure == 12)) return 507899;
+    mapped = current;
+    return 0;
+}
+#ifndef OMIT_SET_ACCESS
+int aclrtMemSetAccess(void *base, size_t size, struct access *access, size_t count) {
+    if (base != address || size != 4096 || count != 1 || access->location.id || access->location.type) abort();
+    if (access->flags == 3) {
+        ++grants;
+        record("grant");
+        if (failure == 1 || failure == 11 || failure == 12) return 93;
+        host_access = 1;
+        return 0;
+    }
+    ++invalid_access;
+    return 94;
+}
+#endif
+int fail_once(int stage) {
+    if (failure == stage) {
+        failure = 0;
+        return 94 + stage;
+    }
+    return 0;
+}
+int aclrtUnmapMem(void *base) {
+    if (!mapped || base != address) abort();
+    record("unmap");
+    ++unmaps;
+    int error = fail_once(failure == 11 ? 11 : 3);
+    if (error) return error;
+    mapped = NULL;
+    host_access = 0;
+    return 0;
+}
+int aclrtReleaseMemAddress(void *base) {
+    if (host_access || mapped || base != address) abort();
+    record("release");
+    ++releases;
+    if (failure == 4 || failure == 10) return 98;
+    free(base);
+    address = NULL;
+    return 0;
+}
+int aclrtFreePhysical(void *physical) {
+    if (physical != current || !current->live || mapped) abort();
+    record("free");
+    ++frees;
+    if (failure == 9 || failure == 10) return 99;
+    int error = fail_once(5);
+    if (!error) current->live = 0;
+    return error;
+}
+int aclrtMemcpy(void *dst, size_t capacity, const void *src, size_t size, int kind) {
+    if (size > capacity || (size && (!dst || !src))) return 99;
+    unsigned char *destination = dst;
+    const unsigned char *source = src;
+    for (size_t i = 0; i < size; ++i) {
+        destination[i] = source[i];
+    }
+    ++copies;
+    copied_bytes += (int)size;
+    return 0;
+}
+void fail_stage(int stage) { failure = stage; }
+int count(int stage) {
+    int counts[] = {copies, grants, invalid_access, unmaps, releases, frees, copied_bytes, link_calls, map_calls,
+                    fabric_imports};
+    if ((size_t)stage >= sizeof(counts) / sizeof(counts[0])) return -1;
+    return counts[stage];
+}
+uintptr_t device_base(void) { return (uintptr_t)address; }
+"""
+        + "\n".join(
+            f"int {name}(void) {{ abort(); }}"
+            for name in (
+                "aclrtMemGetAllocationGranularity",
+                "aclrtMallocPhysical",
+                "aclrtMemExportToShareableHandle",
+            )
+        ),
+        encoding="utf-8",
+    )
+    compiler = shutil.which("cc")
+    if compiler is None:
+        raise RuntimeError("C compiler 'cc' was not found")
+    subprocess.run(
+        [
+            str(Path(compiler).resolve()),
+            "-shared",
+            "-fPIC",
+            *getattr(request, "param", ()),
+            str(source),
+            "-o",
+            str(library),
+        ],
+        check=True,
+        timeout=30,
+    )
+    return library
+
+
+def test_counter_driver_rejects_copy_beyond_capacity(counter_driver):
+    driver = ctypes.CDLL(str(counter_driver))
+    driver.aclrtMemcpy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+    ]
+    destination = ctypes.create_string_buffer(b"keep")
+    source = ctypes.create_string_buffer(b"copy")
+    assert driver.aclrtMemcpy(destination, 4, source, 5, 0) != 0
+    assert destination.raw == b"keep\0"
+
+
+def test_counter_max_timeout_waits_for_notification(counter_driver):
+    # Bound the process lifetime even if the native wait stops releasing the GIL.
+    program = r"""
+import ctypes
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+import _task_interface as native
+from simpler.comm_region import NotifyOp, WaitCmp
+
+owner = native._region_import_onboard(4, 23, 4096, "counter-test", True)
+handle = int(owner)
+try:
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(native._region_counter_wait, handle, 0, 1, int(WaitCmp.EQ), 2**63 - 1)
+        while not future.done() and not native._region_active_leases(handle):
+            time.sleep(0.001)
+        native._region_counter_notify(handle, 0, 1, int(NotifyOp.Set))
+        assert future.result(timeout=5) == (0, 0, 1, True, "")
+finally:
+    native._region_close(handle)
+"""
+    subprocess.run([sys.executable, "-c", program, str(counter_driver)], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("stage", [0, 3, 4, 5, 9, 10])
+def test_counter_host_mapping_lifecycle(counter_driver, stage):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.device_base.restype = ctypes.c_uint64
+import _task_interface as native
+from simpler.comm_region import CounterPart, HostVmmCopyAccess, NotifyOp, RegionPartSpan, WaitCmp
+stage = int(sys.argv[2])
+driver.fail_stage(stage)
+handle = native._region_import_onboard(4, 23, 4096, "counter-test", True)
+counter = CounterPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle)).counter(64)
+device_value = ctypes.c_int32.from_address(driver.device_base() + 64)
+counter.notify(7)
+assert device_value.value == 7
+counter.notify(-2, NotifyOp.Add)
+assert device_value.value == 5
+counter.notify(2147483647)
+counter.notify(1, NotifyOp.Add)
+assert device_value.value == -2147483648
+device_value.value = 11
+assert counter.test(11, WaitCmp.EQ).matched
+assert counter.wait(10, WaitCmp.GE, timeout=1.0) == 11
+try:
+    counter.wait(12, WaitCmp.GE, timeout=0.001)
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("counter timeout was lost")
+assert [driver.count(i) for i in range(3)] == [0, 1, 0]
+try:
+    native._region_counter_test(int(handle), 4096, 0, int(WaitCmp.EQ))
+except IndexError:
+    pass
+else:
+    raise AssertionError("out-of-range counter access was accepted")
+try:
+    native._region_close(int(handle))
+except RuntimeError as error:
+    assert stage != 0
+    assert ("aclrtUnmapMem" in str(error)) == (stage == 3), str(error)
+    assert ("aclrtReleaseMemAddress" in str(error)) == (stage in (4, 10)), str(error)
+    assert ("aclrtFreePhysical" in str(error)) == (stage in (5, 9, 10)), str(error)
+else:
+    assert stage == 0
+assert [driver.count(i) for i in range(6)] == [
+    0, 1, 0, 1 + (stage == 3), 1 + (stage in (4, 10)), 1 + (stage in (5, 9, 10))
+]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver), str(stage)],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "counter_driver,link,stage,expected,link_calls,map_calls",
+    [
+        ((), "0", 0, "map", 0, 1),
+        ((), "1", 0, "map", 0, 1),
+        ((), "2", 0, "map", 1, 1),
+        ((), "2", 7, "map", 2, 1),
+        ((), "2", 207000, "copy", 1, 1),
+        ((), "2", 207021, "copy", 2, 1),
+        ((), "2", 8, "copy", 1, 2),
+        ((), "2", 1, "copy", 1, 2),
+        ((), "0", 1, "copy", 0, 1),
+        (("-DOMIT_LINK_QUERY",), "2", 0, "map", 0, 1),
+        (("-DOMIT_SET_LINK",), "2", 0, "copy", 0, 1),
+        (("-DOMIT_SET_ACCESS",), "0", 0, "copy", 0, 1),
+    ],
+    indirect=["counter_driver"],
+)
+def test_counter_access_uses_driver_capabilities(counter_driver, link, stage, expected, link_calls, map_calls):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.device_base.restype = ctypes.c_uint64
+import _task_interface as native
+from simpler.comm_region import CounterPart, HostVmmCopyAccess, NotifyOp, RegionPartSpan, WaitCmp
+
+stage, expected, link_calls, map_calls, link = sys.argv[2:]
+driver.set_link_type(int(link))
+driver.fail_stage(int(stage))
+handle = native._region_import_onboard(4, 23, 4096, "counter-test", True)
+assert handle.counter_access == expected
+counter = CounterPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle)).counter(64)
+device_value = ctypes.c_int32.from_address(driver.device_base() + 64)
+counter.notify(5)
+counter.notify(-2, NotifyOp.Add)
+assert device_value.value == 3
+device_value.value = 17
+assert counter.test(17, WaitCmp.EQ).matched
+assert counter.wait(16, WaitCmp.GE, timeout=0.1) == 17
+assert driver.count(6) == (0 if expected == "map" else 20)
+if expected == "copy":
+    try:
+        counter.wait(18, WaitCmp.GE, timeout=0.001)
+    except TimeoutError as error:
+        assert "observed=17" in str(error), error
+        assert driver.count(6) >= 24
+    else:
+        raise AssertionError("copy wait ignored the timeout")
+native._region_close(int(handle))
+assert driver.count(1) == int(expected == "map" or int(stage) == 1)
+assert driver.count(7) == int(link_calls)
+assert driver.count(8) == int(map_calls)
+assert driver.count(4) == driver.count(5) == int(map_calls)
+if int(map_calls) == 2:
+    driver.history.restype = ctypes.c_char_p
+    first = "import link reserve map-ub"
+    if int(stage) == 1:
+        first += " grant unmap"
+    assert driver.history().decode() == first + " free release import reserve map-default unmap free release"
+"""
+    args = [str(counter_driver), str(stage), expected, str(link_calls), str(map_calls), link]
+    library_paths = (str(counter_driver.parent), os.getenv("LD_LIBRARY_PATH"))
+    result = subprocess.run(
+        [sys.executable, "-c", program, *args],
+        env={
+            **os.environ,
+            # Keep optional-symbol lookups inside the fake driver on hosts with CANN installed.
+            "LD_LIBRARY_PATH": os.pathsep.join(filter(None, library_paths)),
+            "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,7",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "stage,error,cleanup",
+    [
+        (11, "aclrtUnmapMem", "unmap unmap free release"),
+        (12, "aclrtMapMem", "unmap free release import reserve map-default free release"),
+    ],
+)
+def test_counter_ub_fallback_failure_aborts_import(counter_driver, stage, error, cleanup):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.history.restype = ctypes.c_char_p
+driver.set_link_type(2)
+driver.fail_stage(int(sys.argv[2]))
+import _task_interface as native
+try:
+    native._region_import_onboard(4, 23, 4096, "counter-test", True)
+except RuntimeError as error:
+    assert sys.argv[3] in str(error), error
+else:
+    raise AssertionError("failed fallback published a counter handle")
+assert driver.history().decode() == "import link reserve map-ub grant " + sys.argv[4], driver.history()
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver), str(stage), error, cleanup], check=True, timeout=30
+    )
+
+
+def test_fabric_window_retains_huge_pages_without_counter_access(counter_driver):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.set_link_type(2)
+import _task_interface as native
+owner = native._buffer_import_fabric(4, bytes(range(128)), 4096, "fabric-test")
+try:
+    assert owner.counter_access == "none"
+    assert native._buffer_mapped_base(int(owner))
+    assert [driver.count(i) for i in (1, 2, 7, 8, 9)] == [0, 0, 0, 1, 1]
+finally:
+    native._buffer_close_vmm(int(owner))
+assert [driver.count(i) for i in (3, 4, 5)] == [1, 1, 1]
+"""
+    subprocess.run([sys.executable, "-c", program, str(counter_driver)], check=True, timeout=30)
+
+
+def test_payload_retains_copy_access_without_host_grant(counter_driver):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+import _task_interface as native
+from simpler.comm_region import HostVmmCopyAccess, PayloadPart, RegionPartSpan, WaitCmp
+handle = native._region_import_onboard(4, 23, 4096, "payload-test", False)
+payload = PayloadPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle))
+payload.write(8, b"payload")
+result = bytearray(7)
+payload.read(8, result)
+assert result == b"payload"
+assert [driver.count(i) for i in range(3)] == [2, 0, 0]
+try:
+    native._region_counter_test(int(handle), 0, 0, int(WaitCmp.EQ))
+except RuntimeError as error:
+    assert "no Host mapping" in str(error)
+else:
+    raise AssertionError("COUNTER access accepted a copy-only mapping")
+native._region_close(int(handle))
+assert [driver.count(i) for i in range(6)] == [2, 0, 0, 1, 1, 1]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

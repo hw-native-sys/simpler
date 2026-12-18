@@ -26,16 +26,13 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <iostream>
-#include <map>
 #include <string>
-#include <unordered_map>
 
 #include "aicpu_topology_probe.h"
 #include "callable.h"
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
-#include "host/run_stream_pair.h"
+#include "host/run_stream_pair_pool.h"
 #include "common/kernel_args.h"
 #include "common/memory_barrier.h"
 #include "common/chip_swimlane_profiling.h"
@@ -115,6 +112,7 @@ public:
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
     int poll_execution(const ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
+    int retire_execution_after_wait(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
     // provision/abandon_native_run_resources keep the base no-op: preparation
@@ -122,18 +120,26 @@ public:
     // hand back. launch_run() readies the pair under the execution claim.
     void mark_run_streams_stale() override { run_streams_.mark_stale(); }
 
-    // A joining run shares the pair with the run it is ordered behind, which is
-    // possible only while the pair needs no AICore replacement: the predecessor
-    // is executing on the stream a code publication marked stale, so readying it
-    // for the successor would have to destroy a stream with live work on it.
-    // Answering no here leaves that successor on the ordinary path instead of
-    // turning a fallback into a launch failure.
-    bool ready_to_join_launch() const override { return !run_streams_.aicore_replacement_pending(); }
+    // Kernel uses its context-owned hidden streams. Program successors use
+    // their pool and wait for a stale shared Core stream to be replaceable.
+    bool ready_to_join_launch() const override {
+        if (execution_mode_latch().is_kernel()) return borrowed_run_streams().ready();
+        const auto &shared = run_streams_.shared_pair();
+        return shared.live_owner_count() == 0 || !shared.aicore_replacement_pending();
+    }
 
-    // The boundary markers are recorded on this pair's two streams, so the pair's own retirement
-    // is the condition for destroying them. `destroy_run_streams()` runs ahead of
-    // `finalize_common()` but keeps a handle whose destroy failed, and such a stream may still
-    // hold a queued record — so this answers from the handles rather than from that call's rc.
+    bool supports_execution_gate() const override { return !execution_mode_latch().is_kernel(); }
+    int bind_execution_gate(PreparedExecution &prepared) override {
+        prepared.kernel_args.args.execution_gate_address = prepared.execution_gate->device_address();
+        prepared.kernel_args.args.execution_gate_identity = prepared.identity.dispatch_id;
+        prepared.kernel_args.args.execution_gate_generation = prepared.identity.generation;
+        return 0;
+    }
+
+    // Boundary markers may have been recorded on any owned pair. All pairs must
+    // retire before destroying the markers. `destroy_run_streams()` runs ahead of
+    // `finalize_common()` but keeps handles whose destroy failed, so this checks
+    // the handles rather than that call's rc.
     bool marker_recording_streams_retired() const override { return run_streams_.retired(); }
 
     // Map/unmap a device buffer into host address space via
@@ -154,14 +160,14 @@ public:
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
-    bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
-    uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
+    bool dep_gen_can_admit_joined_run(uint64_t recording_key) const override;
+    uint64_t dep_gen_run_terminal_bank(uint64_t recording_key) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
     bool dep_gen_retained_runs_outstanding() const override;
-    void withdraw_dep_gen_run(uint64_t run_epoch) noexcept override;
+    void withdraw_dep_gen_run(uint64_t recording_key) noexcept override;
     bool dep_gen_flush_retained(int timeout_ms, std::string *error) override;
     void dep_gen_finish_retained() override;
 
@@ -269,12 +275,9 @@ private:
     // executor may poison the runner after a failed launch.
     std::atomic<bool> device_unusable_{false};
 
-    // One pair carries every run: the execution claim is exclusive, so runs
-    // reach the device one at a time and the stream orders them. Pipeline slots
-    // index resources that preparation mutates, and preparing a run writes
-    // nothing to a stream. Stream lifetimes live in RunStreamPair so
-    // publication and failed-destroy states are testable without a device.
-    RunStreamPair run_streams_{
+    // Early Program enqueue has an exclusive stream lease through semantic
+    // observation; the device event edge still orders each whole operator.
+    RunStreamPairPool run_streams_{
         [this](void **out) {
             return create_run_stream(out);
         },
@@ -291,11 +294,13 @@ protected:
         return staged;
     }
     void commit_arch_run_resources(ArchRunResourceStaging &&staged) noexcept override {
-        run_streams_.commit(std::move(staged.run_streams));
+        run_streams_.shared_pair().commit(std::move(staged.run_streams));
     }
     bool arch_run_resources_are_replaceable() const override { return run_streams_.grant_is_replaceable(); }
 
 private:
+    int retire_stream_execution(ActiveExecution &active, bool after_wait);
+    void collect_retirement_diagnostics(PreparedExecution &prepared);
     int create_run_stream(void **out);
     int ensure_run_streams();
     // Retires the run pair on behalf of `owner`, the PreparedExecution that
@@ -303,7 +308,7 @@ private:
     // unproven destroy fails, so finalize can reclaim it. A caller that never
     // submitted retires nothing: a prepared successor overlaps its
     // predecessor's execution and must not destroy the live pair.
-    int retire_run_aicore_stream(const void *owner, RunStreamPair::CompletionStatus completion_status);
+    int retire_run_aicore_stream(const PreparedExecution &owner, RunStreamPair::CompletionStatus completion_status);
     int destroy_run_streams();
 
     // Commit one of this device's AICore register-address tables on first use.
@@ -352,10 +357,9 @@ private:
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on its own AICore stream, and record the event that proves the
-    // wait consumed. Its AICPU side needs no edge: the pair's AICPU stream
-    // already holds the predecessor's kernel and boundary ahead of this run's.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Emit the device-orchestration dep_gen graph, on both the success and the
@@ -371,7 +375,8 @@ private:
      * reached at all.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Quarantine needs no current device; recovery may drain an owned device.

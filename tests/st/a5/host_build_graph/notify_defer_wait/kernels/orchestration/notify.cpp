@@ -23,6 +23,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     always_assert(waiters > 0);
     const auto submit = [&](int32_t role, const std::vector<TaskId> &dependencies) {
         CoreTaskArgs task;
+        task.launch_spec.set_may_defer(role == 0);
         task.add_no_dep(args.tensor(0).ref(), args.tensor(1).ref(), args.tensor(2).ref());
         if (role == 2) task.add_output(args.tensor(3).ref());
         else task.add_no_dep(args.tensor(3).ref());

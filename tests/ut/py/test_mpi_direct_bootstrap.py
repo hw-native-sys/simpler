@@ -118,7 +118,7 @@ def test_executor_bootstrap_stages_before_init(monkeypatch):
     monkeypatch.setattr(startup_preparation, "_invoke_node_hook", hook)
     state = runtime._prepare_executor(worker, topology().executors[0], {}, 123)
     assert state[2] == "state"
-    assert events == ["artifacts", "registry", "hook", ("init", {"_startup_deadline": 123})]
+    assert events == ["artifacts", "registry", "hook", ("init", {"runtime_env": None, "_startup_deadline": 123})]
     assert topology().executors[0].enable_sdma is True
 
 
@@ -192,7 +192,7 @@ def test_executor_forwards_bootstrap_registry_and_completion(monkeypatch):
         captured["kwargs"] = kwargs
 
     monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
     inner, dispatch = {"inner": 1}, {"dispatch": 1}
     assert (
         runtime._run_executor(
@@ -210,6 +210,7 @@ def test_controller_worker_installs_initial_registry(monkeypatch):
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4)
     context._startup_record = {"parameters": {"x": 1}, "inner_l3_worker": []}
     context.startup_registry = {}
     context.attach = Mock()
@@ -320,7 +321,7 @@ def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=lambda *a, **k: None)
     )
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
 
     def exit_rank(code):
         raise SystemExit(code)
@@ -340,21 +341,17 @@ def test_startup_codec_supports_local_launcher_file():
 
 
 @pytest.mark.parametrize("fail_startup", [False, True])
-def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fail_startup):
+@pytest.mark.direct_mpi
+def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fail_startup, require_mpi):
     import gzip
     import hashlib
     import io
     import json
     import random
-    import shutil
     import tarfile
     import textwrap
 
-    mpirun = shutil.which("mpiexec") or shutil.which("mpirun")
-    if not mpirun:
-        pytest.skip("MPI launcher unavailable")
-    assert mpirun is not None
-    pytest.importorskip("mpi4py")
+    mpirun = require_mpi()
     prefix = "direct_bootstrap_artifact"
     source = (
         textwrap.dedent("""
@@ -467,9 +464,12 @@ def test_executor_registry_uses_topology_descriptor_context(monkeypatch, stale_c
     )
     monkeypatch.setattr(remote_l3_session, "_install_manifest_dispatcher_registry", lambda record: {})
     worker = SimpleNamespace(init=Mock())
-    spec = topology().executors[0]
+    manifest = topology().runtime_manifest(1)
+    manifest["executor_ranks"][0]["runtime_env"] = {"ring_task_window": 64}
+    spec = MpiDirectTopology.from_dict(manifest).executors[0]
     record = {"inner_l3_worker": [], **stale_context}
     runtime._prepare_executor(worker, spec, record, 123)
+    assert worker.init.call_args.kwargs["runtime_env"].ring_task_window == [64] * 4
     assert captured[0]["platform"] == spec.platform
     assert captured[0]["runtime"] == spec.runtime
     assert record == {"inner_l3_worker": [], **stale_context}
@@ -481,6 +481,7 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4)
     context._startup_record = {"inner_l3_worker": [], **stale_context}
     context.attach = Mock()
     worker = object()

@@ -19,7 +19,7 @@ import struct
 
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker
 from simpler.worker_chip_message_queue import WorkerChipQueueOpcode
 
@@ -154,6 +154,7 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,
@@ -162,8 +163,6 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
     handle = worker.register(chip_callable)
     worker.init()
     try:
-        config = CallConfig()
-        config.aicpu_thread_num = 2
 
         def orch(orch_handle, _args, cfg):
             queue = orch_handle.create_worker_chip_queue(
@@ -193,13 +192,15 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
 
             queue.free()
 
-        worker.run(orch, args=None, config=config)
+        worker.run(orch)
     finally:
         worker.close()
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.manual(["a2a3"])
 def test_worker_chip_message_queue(st_platform, st_device_ids):
     run_worker_chip_message_queue_example(st_platform, int(st_device_ids[0]))

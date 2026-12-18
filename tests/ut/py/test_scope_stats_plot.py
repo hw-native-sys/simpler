@@ -176,10 +176,10 @@ def test_unknown_counts_preserve_a_confirmed_fatal_latch(tmp_path, unknown):
     assert "25 slots" in html
 
 
-def test_different_run_epochs_do_not_form_a_scope_pair(tmp_path):
+def test_different_sites_do_not_form_a_scope_pair(tmp_path):
     records = [
-        {**_RECORDS[0], "run_epoch": 8200},
-        {**_RECORDS[1], "run_epoch": 8201},
+        {**_RECORDS[0], "site": "a.cpp:1"},
+        {**_RECORDS[1], "site": "b.cpp:1"},
     ]
     html = _render(tmp_path, {**_NORMAL_META, "counts_unknown": True}, records)
 
@@ -190,12 +190,12 @@ def test_different_run_epochs_do_not_form_a_scope_pair(tmp_path):
     assert "25 slots" not in html
 
 
-def test_interleaved_epochs_keep_their_own_scope_boundaries(tmp_path):
+def test_interleaved_sites_keep_their_own_scope_boundaries(tmp_path):
     records = [
-        {**_RECORDS[0], "run_epoch": 8200},
-        {**_RECORDS[0], "run_epoch": 8201, "task_window_start": 100, "task_window_end": 110},
-        {**_RECORDS[1], "run_epoch": 8200},
-        {**_RECORDS[1], "run_epoch": 8201, "task_window_start": 110, "task_window_end": 140},
+        {**_RECORDS[0], "site": "a.cpp:1"},
+        {**_RECORDS[0], "site": "b.cpp:1", "task_window_start": 100, "task_window_end": 110},
+        {**_RECORDS[1], "site": "a.cpp:1"},
+        {**_RECORDS[1], "site": "b.cpp:1", "task_window_start": 110, "task_window_end": 140},
     ]
     html = _render(tmp_path, {**_NORMAL_META, "total": 4}, records)
 
@@ -210,8 +210,8 @@ def test_interleaved_epochs_keep_their_own_scope_boundaries(tmp_path):
 def test_recorded_window_never_pairs_boundaries_across_replays(tmp_path):
     # The first replay lost its end; the next lost its begin at the same site.
     records = [
-        {**_RECORDS[0], "run_epoch": 8200, "buf_seq": 0},
-        {**_RECORDS[1], "run_epoch": 8200, "buf_seq": 1},
+        {**_RECORDS[0], "buf_seq": 0},
+        {**_RECORDS[1], "buf_seq": 1},
     ]
     html = _render(
         tmp_path,
@@ -237,7 +237,7 @@ def test_recorded_window_never_pairs_boundaries_across_replays(tmp_path):
     assert "Device fatal: unknown" in html
     assert "kernel.cpp:12" in html
     assert "begin" in html and "end" in html
-    assert "8200" in html
+    assert "Buffer sequence" in html
     assert "100 slots" in html
     assert "same window identity" in html
     assert "Host storage did not retain 1 received samples; device loss is unknown" in html
@@ -249,8 +249,8 @@ def test_recorded_window_never_pairs_boundaries_across_replays(tmp_path):
 
 def test_recorded_window_preserves_all_samples_and_escapes_text(tmp_path):
     records = [
-        {**_RECORDS[0], "site": "<source>&.cpp:12", "run_epoch": 82, "buf_seq": 0},
-        {**_RECORDS[1], "site": "<source>&.cpp:12", "run_epoch": 82, "buf_seq": 0},
+        {**_RECORDS[0], "site": "<source>&.cpp:12", "buf_seq": 0},
+        {**_RECORDS[1], "site": "<source>&.cpp:12", "buf_seq": 0},
     ] * 3
     html = _render(
         tmp_path,
@@ -297,7 +297,7 @@ def test_recorded_window_preserves_unknown_fields_without_zero_fill(tmp_path):
     html = _render(
         tmp_path,
         {"recorded_window": True, "host_received_records": 1, "host_retained_records": 1},
-        [{"site": "scope.cpp:5", "phase": "begin", "run_epoch": 7}],
+        [{"site": "scope.cpp:5", "phase": "begin"}],
     )
 
     assert "scope.cpp:5" in html
@@ -312,7 +312,7 @@ def test_large_recorded_window_streams_a_bounded_preview(tmp_path, monkeypatch):
     with source.open("w") as output:
         output.write(json.dumps({"recorded_window": True, "total": None, "counts_unknown": True}) + "\n")
         for index in range(100_000):
-            output.write(json.dumps({"site": f"sample-{index}.cpp:1", "phase": "begin", "run_epoch": 7}) + "\n")
+            output.write(json.dumps({"site": f"sample-{index}.cpp:1", "phase": "begin"}) + "\n")
     digest = hashlib.sha256(source.read_bytes()).digest()
     read_text = Path.read_text
 

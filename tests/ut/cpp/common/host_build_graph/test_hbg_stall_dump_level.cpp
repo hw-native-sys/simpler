@@ -36,7 +36,7 @@ int SchedulerContext::prepare_block_for_dispatch(
 // tests — only the link needs them. Weak, so a target that does link a real
 // implementation keeps it. The target supplies its retirement entry separately.
 GraphExecution *__attribute__((weak))
-graph_execution_localize(ChipTaskSlotState &, const GraphImageView &, GraphArgumentStorage) {
+graph_execution_initialize_shell(ChipTaskSlotState &, const GraphImageView &, GraphArgumentStorage) {
     return nullptr;
 }
 
@@ -90,8 +90,7 @@ public:
 
     static void emit(SchedulerContext &context, SchedulerState &state, StallDumpReport report, int task_count = 0) {
         context.sched_ = &state;
-        context.aicpu_thread_num_ = 1;
-        context.active_sched_threads_ = 1;
+        context.thread_plan_ = {2, false};
         context.completed_tasks_.store(0, std::memory_order_relaxed);
         context.log_stall_diagnostics(
             /*thread_idx=*/0, task_count, /*idle_iterations=*/480000, /*last_progress_count=*/0, report

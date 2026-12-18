@@ -34,16 +34,8 @@ Grouping:
     * ``depth`` rebuilds the call tree per invocation (no timestamp-containment
       guessing): a span at depth d is a child of the most recent span at d-1.
 
-Outputs:
-    * a per-callable TPOT table (each invocation's chip.run dur + the mean
-      of each sub-stage across invocations), and
-    * optionally a Chrome-trace / Perfetto JSON (``--trace-out``): one ``ph:"X"``
-      event per span on a synthetic per-invocation lane, so each host call tree
-      renders as nested slices, or
-    * a host scheduler swimlane (``--swimlane``) whose lanes are the real OS
-      pid/tid, except that a thread which interleaved runs is split into one lane
-      per pipeline slot so each lane reads as a sequence; cross-thread handoffs
-      are Chrome flow events.
+Print a per-callable TPOT table, per-round measurements or a timing tree.
+Use simpler_setup.tools.host_trace to export a Host Swimlane.
 """
 
 from __future__ import annotations
@@ -151,20 +143,14 @@ class NativeDispatchIdentity:
     pid: int
     run_id: int
     dispatch_id: int
-    run_epoch: int
+    ctx: int
     slot_id: int
     generation: int
 
     @property
     def sequence(self):
-        """Submission order within a process.
-
-        ``dispatch_id`` is the scheduler's, and is zero on the direct-chip lane,
-        which allocates none; ``run_epoch`` is a per-process monotonic counter
-        that is always set. Neither field stands in for the other in the record —
-        the choice is made here, where it is visible.
-        """
-        return self.dispatch_id or self.run_epoch
+        """FIFO order on a single scheduler or verified direct lane."""
+        return self.dispatch_id or self.generation
 
 
 @dataclass(frozen=True)
@@ -255,6 +241,22 @@ def warn_about_lost_records(lines, spans):
         )
 
 
+def read_log_spans(sources):
+    """Read mixed STRACE logs from files, process directories or standard input."""
+    lines = []
+    for source in sources:
+        if source == "-":
+            lines.extend(sys.stdin)
+            continue
+        for path in expand_log_source(source):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines.extend(f)
+
+    spans = list(parse_spans(lines))
+    warn_about_lost_records(lines, spans)
+    return spans
+
+
 def parse_spans(lines):
     """Yield every complete span, including adjacent records on one line."""
     for span, _record in parse_span_records(lines):
@@ -277,10 +279,6 @@ def parse_span_records(lines):
                 attrs=m["attrs"].strip(),
             )
             yield span, m.group(0).rstrip("\r\n")
-
-
-def _trace_document(events, **extra):
-    return {"traceEvents": events, "displayTimeUnit": "ms", **extra}
 
 
 # A span name leads with the word for the level that produced it. The words come
@@ -355,16 +353,18 @@ def external_producer(name):
 def invocation_spans(spans):
     """Return the spans the invocation-keyed views may consume.
 
-    Those views key on ``(pid, inv)``, and ``inv`` is a native run epoch. Two
-    families carry none, so admitting either would group all of its spans into
-    one forged invocation: the per-task ``node``/``network*`` scheduler family,
-    and anything an external producer emitted under ``ext.``.
+    The scheduler, direct submission and external spans have no invocation.
+    Grouping them by ``(pid, inv)`` would forge an invocation zero.
 
     Everything else is kept, **including a name this parser does not recognize**.
     Dropping an unfamiliar family silently is how ``chip.prewarm.build`` once
     vanished from the tables.
     """
-    return [span for span in spans if span_family(span.name) not in ("node", "external")]
+    return [
+        span
+        for span in spans
+        if span.name != "chip.direct_submit" and span_family(span.name) not in ("node", "external")
+    ]
 
 
 def group_invocations(spans):
@@ -391,16 +391,17 @@ def bucket_by_hid(invocations):
     return buckets
 
 
-# The spans one native run contributes to the overlap proof. All three already
-# exist in the `chip.run` tree; only `claim_release` was added for it.
+# Ordinary and joined submissions share the same per-invocation host spans.
 _PREPARE_SPAN = "chip.run.bind"
 _DEVICE_SPAN = "chip.run.runner_run"
 _RELEASE_SPAN = "chip.run.claim_release"
+_JOIN_SPAN = "chip.run.joined_launch"
+_BOUNDARY_SPAN = "chip.run.runner_run.device_boundaries"
 _NATIVE_REQUIRED_SPANS = (_PREPARE_SPAN, _DEVICE_SPAN, _RELEASE_SPAN)
-_PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "run_epoch", "slot_id", "generation")
+_PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "slot_id", "generation")
 
 
-def _native_dispatches(invocations):
+def _native_dispatches(spans):
     """Map each native run's identity to its ``{span name: span}``.
 
     The identity rides on the root ``chip.run`` span, and every sub-span of
@@ -408,15 +409,22 @@ def _native_dispatches(invocations):
     the windows to the identity. An invocation whose root carries no identity is
     not a phased native run and is skipped.
     """
+    direct = defaultdict(list)
+    for span in spans:
+        if span.name == "chip.direct_submit" and span.inv == 0:
+            attrs = _parsed_attrs(span)
+            direct[span.pid, attrs.get("ctx"), attrs.get("slot_id"), attrs.get("generation")].append(span.ts)
+
+    fields = (*_PIPELINE_IDENTITY_FIELDS, "ctx")
     dispatches = {}
-    for invocation in invocations:
+    for invocation in group_invocations(invocation_spans(spans)):
         root = invocation.root()
-        if root is None:
+        if root is None or root.name != "chip.run":
             continue
         attrs = _parsed_attrs(root)
-        if not any(field in attrs for field in _PIPELINE_IDENTITY_FIELDS):
+        if not any(field in attrs for field in fields):
             continue
-        missing = [field for field in _PIPELINE_IDENTITY_FIELDS if field not in attrs]
+        missing = [field for field in fields if field not in attrs]
         if missing:
             raise NativeOverlapError(
                 f"{root.name} (pid={root.pid} inv={root.inv}) is missing identity field(s): {', '.join(missing)}"
@@ -426,29 +434,71 @@ def _native_dispatches(invocations):
                 pid=root.pid,
                 run_id=int(attrs["run_id"]),
                 dispatch_id=int(attrs["dispatch_id"]),
-                run_epoch=int(attrs["run_epoch"]),
+                ctx=int(attrs["ctx"], 16),
                 slot_id=int(attrs["slot_id"]),
                 generation=int(attrs["generation"]),
             )
         except (TypeError, ValueError) as exc:
             raise NativeOverlapError(f"{root.name} has a non-integer identity") from exc
-        if identity.sequence == 0:
-            continue
+        if not root.inv or identity.ctx <= 0 or identity.sequence <= 0:
+            raise NativeOverlapError(f"invalid native execution lane: {identity}")
+        if not identity.dispatch_id:
+            submits = direct[root.pid, attrs["ctx"], identity.slot_id, identity.generation]
+            if identity.run_id or len(submits) != 1 or submits[0] > root.ts:
+                raise NativeOverlapError(f"missing or ambiguous direct submission for {identity}")
         if identity in dispatches:
             raise NativeOverlapError(f"duplicate identity for pid={identity.pid} sequence={identity.sequence}")
         dispatches[identity] = invocation.by_name()
     return dispatches
 
 
+def _check_joined_launch(predecessor, pred_spans, successor, succ_spans):
+    """Verify the enqueue edge and the two passive markers on the same device clock."""
+    join = _parsed_attrs(succ_spans[_JOIN_SPAN])
+    expected = {
+        "p_inv": pred_spans[_DEVICE_SPAN].inv,
+        "p_disp": predecessor.dispatch_id,
+        "p_slot": predecessor.slot_id,
+        "s_disp": successor.dispatch_id,
+        "s_slot": successor.slot_id,
+    }
+    if any(join.get(key) != value for key, value in expected.items()):
+        raise NativeOverlapError(f"joined launch does not identify the adjacent runs: {join}")
+    if _BOUNDARY_SPAN not in pred_spans or _BOUNDARY_SPAN not in succ_spans:
+        raise NativeOverlapError(f"missing joined device boundaries: sequence={successor.sequence}")
+    prior = _parsed_attrs(pred_spans[_BOUNDARY_SPAN])
+    current = _parsed_attrs(succ_spans[_BOUNDARY_SPAN])
+    end, start = prior.get("wo_end"), current.get("aic_start")
+    if (
+        prior.get("wo_rc") != 0
+        or current.get("aic_rc") != 0
+        or not isinstance(prior.get("dev_id"), int)
+        or prior["dev_id"] < 0
+        or prior["dev_id"] != current.get("dev_id")
+        or not isinstance(prior.get("ts_hz"), int)
+        or prior["ts_hz"] <= 0
+        or prior["ts_hz"] != current.get("ts_hz")
+        or not isinstance(end, int)
+        or not isinstance(start, int)
+        or min(end, start) <= 0
+    ):
+        raise NativeOverlapError(f"unavailable or incomparable joined device boundaries: {prior}, {current}")
+    if start < end:
+        raise NativeOverlapError(
+            f"joined device execution reordered: sequence={successor.sequence} aic_start={start} predecessor_end={end}"
+        )
+
+
 def assert_native_overlap(spans, *, require_hidden=False):
     """Prove native prepare overlap and FIFO launch ordering for adjacent runs.
 
-    Two properties per adjacent pair on one process lane:
+    Two properties per adjacent pair on one worker lane:
 
     * ``bind(N+1)`` overlaps ``runner_run(N)`` — the intervals intersect, which
       is what makes the successor's preparation concurrent with the
       predecessor's device work.
-    * ``runner_run(N+1)`` does not start before ``claim_release(N)``.
+    * An ordinary launch follows ``claim_release(N)``. A joined enqueue can
+      precede release, but the successor's AICore must follow the whole operator.
 
     ``bind`` is the successor's own arena build and host orchestration and sits
     inside its prepare, so reading it is conservative: an overlap it reports is
@@ -460,16 +510,18 @@ def assert_native_overlap(spans, *, require_hidden=False):
     scheduling, so it is opt-in: a bind that runs long on a contended machine
     still overlaps.
     """
-    dispatches = _native_dispatches(group_invocations(invocation_spans(spans)))
-    by_pid = defaultdict(list)
+    dispatches = _native_dispatches(list(spans))
+    by_worker = defaultdict(list)
     for identity, by_name in dispatches.items():
         missing = [name for name in _NATIVE_REQUIRED_SPANS if name not in by_name]
         if missing:
             raise NativeOverlapError(f"sequence={identity.sequence} is missing span(s): {', '.join(missing)}")
-        by_pid[identity.pid].append((identity, by_name))
+        by_worker[identity.pid, identity.ctx].append((identity, by_name))
 
     checks = []
-    for lane in by_pid.values():
+    for lane in by_worker.values():
+        if len({bool(identity.dispatch_id) for identity, _ in lane}) > 1:
+            raise NativeOverlapError("mixed scheduled and direct submissions have no common FIFO sequence")
         lane.sort(key=lambda item: item[1][_DEVICE_SPAN].ts)
         for (predecessor, pred_spans), (successor, succ_spans) in zip(lane, lane[1:]):
             if successor.sequence <= predecessor.sequence:
@@ -493,14 +545,16 @@ def assert_native_overlap(spans, *, require_hidden=False):
                     f"preparation was not fully hidden: sequence={successor.sequence} prepare_end="
                     f"{succ_prepare_end} predecessor_device_end={pred_device_end}"
                 )
-            if succ_device.ts < pred_release.ts:
+            if _JOIN_SPAN in succ_spans:
+                _check_joined_launch(predecessor, pred_spans, successor, succ_spans)
+            elif succ_device.ts < pred_release.ts:
                 raise NativeOverlapError(
                     f"device execution reordered before the claim release: sequence={successor.sequence} "
                     f"device_start={succ_device.ts} predecessor_release={pred_release.ts}"
                 )
             checks.append(NativeOverlapCheck(predecessor=predecessor, successor=successor))
     if not checks:
-        raise NativeOverlapError("need at least two complete native runs on one process lane")
+        raise NativeOverlapError("need at least two complete native runs on one worker lane")
     return checks
 
 
@@ -687,59 +741,6 @@ def _bucket_label(buckets, hid):
     return hid[:8]
 
 
-def to_chrome_trace(invocations, buckets=None):
-    """Build a Chrome-trace / Perfetto event list with readable nested tracks.
-
-    Each invocation gets its own named process lane ("decode inv=3" /
-    "prefill inv=1"), and within it host spans and device (``clk=dev``) spans go
-    to two separate threads — because host ``ts`` is steady_clock while device
-    ``ts`` is a device-clock offset, the two are NOT on a common timeline and
-    must not share a track. Within each track the spans nest by their own
-    ``ts``/``dur`` (Perfetto renders containment as nested slices), and ``depth``
-    is carried so the structure is unambiguous.
-    """
-    events = []
-    lane_map = {}
-    for inv in invocations:
-        label = _bucket_label(buckets, inv.hid) if buckets else inv.hid[:8]
-        # One process lane per invocation; host vs device on separate tracks.
-        # Key by (pid, inv): `inv` is only unique within a pid, so distinct
-        # processes (L3 parent + L2 children) can share inv values — mapping the
-        # pair to a dense lane id keeps their lanes from merging in Perfetto.
-        key = (inv.pid, inv.inv)
-        if key not in lane_map:
-            lane_map[key] = len(lane_map) + 1
-        lane = lane_map[key]
-        host_tid, dev_tid = 0, 1
-        events.append(
-            {
-                "ph": "M",
-                "name": "process_name",
-                "pid": lane,
-                "tid": host_tid,
-                "args": {"name": f"{label} inv={inv.inv} (pid={inv.pid})"},
-            }
-        )
-        events.append({"ph": "M", "name": "thread_name", "pid": lane, "tid": host_tid, "args": {"name": "host"}})
-        events.append(
-            {"ph": "M", "name": "thread_name", "pid": lane, "tid": dev_tid, "args": {"name": "device (clk=dev)"}}
-        )
-        for s in inv.spans:
-            event_args = {"inv": s.inv, "hid": s.hid, "depth": s.depth, "attrs": s.attrs}
-            events.append(
-                {
-                    "name": s.name,
-                    "ph": "X",
-                    "ts": s.ts / 1000.0,  # Chrome trace ts is microseconds
-                    "dur": s.dur / 1000.0,
-                    "pid": lane,
-                    "tid": dev_tid if s.is_device else host_tid,
-                    "args": event_args,
-                }
-            )
-    return _trace_document(events)
-
-
 def _parsed_attrs(span):
     attrs = {}
     for attribute in span.attrs.split():
@@ -751,162 +752,6 @@ def _parsed_attrs(span):
         else:
             attrs[key] = decode_field(value)
     return attrs
-
-
-# Highest-precedence match wins. One OS thread emits spans of several roles: the
-# scheduler loop is the sole caller of both `dispatch_ready` and
-# `manager->progress`, so it emits `node.dispatch` (role=scheduler) alongside
-# `node.frame_submit` / `node.activate` / `node.complete`, whose `role=worker` names
-# the worker a dispatch targets rather than the thread doing the work.
-_HOST_THREAD_ROLES = ("facade", "scheduler", "worker")
-
-
-def _roots_overlap(entries):
-    """Whether two runs were in flight at once on this thread.
-
-    A depth-0 span is one run's whole lifetime, so two of them overlapping means
-    the thread interleaved runs. Nesting *within* a run is wanted; nesting one
-    run's spans inside another's is an artifact of flattening them onto one lane.
-    """
-    roots = sorted((span.ts, span.ts + span.dur) for span, _ in entries if span.depth == 0)
-    return any(a[1] > b[0] for a, b in zip(roots, roots[1:]))
-
-
-def _slot_by_invocation(entries):
-    """Map ``(pid, inv)`` to the pipeline slot that run held.
-
-    Only the root span carries the identity; its children carry no attributes at
-    all. They share the root's ``(pid, inv)``, so that is the join — the same one
-    :func:`assert_native_overlap` uses.
-    """
-    slots = {}
-    for span, attrs in entries:
-        if "slot_id" in attrs:
-            slots[(span.pid, span.inv)] = attrs["slot_id"]
-    return slots
-
-
-def _slot_lanes(entries, slot_by_invocation):
-    """Split one thread's spans by pipeline slot, or None to leave it on its tid.
-
-    The pipeline slot is what a run holds exclusively, so runs sharing a slot
-    cannot overlap — which is what makes a per-slot lane render as a plain
-    sequence instead of false containment. Returning None keeps the real-tid
-    lane: splitting a thread whose runs never overlapped would only fragment it,
-    and the L3 scheduler thread carries a slot while running strictly
-    sequentially.
-    """
-    if not _roots_overlap(entries):
-        return None
-    by_slot = defaultdict(list)
-    for span, attrs in entries:
-        slot_id = slot_by_invocation.get((span.pid, span.inv))
-        if slot_id is None:
-            return None
-        by_slot[slot_id].append((span, attrs))
-    if len(by_slot) < 2 or any(_roots_overlap(group) for group in by_slot.values()):
-        return None
-    return dict(sorted(by_slot.items()))
-
-
-def _lane_name(entries):
-    """Name one OS thread's lane from every span it emitted.
-
-    `entries` are that thread's (span, parsed attributes) pairs.
-
-    Role inference reads only our own spans. `role` is an ordinary attribute key,
-    so an external producer is free to use it for its own meaning; letting one
-    reach the loop below would name its lane after one of our roles.
-    """
-    phase_threads = {attrs.get("host_phase_thread") for _, attrs in entries}
-    if "graph_record_worker" in phase_threads:
-        return "graph record worker"
-    if "graph_submit_main" in phase_threads:
-        return "graph submit main"
-
-    roles = set()
-    worker_ids = set()
-    external = [(span, attrs) for span, attrs in entries if span_family(span.name) == "external"]
-    for span, attrs in entries:
-        if span_family(span.name) == "external":
-            continue
-        role = attrs.get("role")
-        leaf = node_span_leaf(span.name)
-        if role == "facade" or leaf in {"graph_build", "submit"}:
-            roles.add("facade")
-        elif role in ("scheduler", "worker"):
-            roles.add(role)
-        elif leaf is not None:
-            roles.add("worker")
-        if role == "worker":
-            worker_ids.add(attrs.get("worker_id"))
-
-    for role in _HOST_THREAD_ROLES:
-        if role not in roles:
-            continue
-        if role == "facade":
-            return "orchestrator / facade"
-        if role == "scheduler":
-            return "scheduler"
-        worker_id = worker_ids.pop() if len(worker_ids) == 1 else None
-        return f"worker {worker_id}" if worker_id is not None else "worker"
-
-    if any(span_family(span.name) == "chip" for span, _ in entries):
-        return "chip child"
-    if len(external) == len(entries):
-        producers = sorted({producer for span, _ in external if (producer := external_producer(span.name))})
-        if producers:
-            return f"ext {'/'.join(producers)}"
-    return f"tid {entries[0][0].tid}"
-
-
-def _flow_key(span, attrs):
-    run_id = attrs.get("run_id")
-    task_slot = attrs.get("task_slot", attrs.get("slot"))
-    if run_id is None or task_slot is None:
-        return None
-    return span.pid, run_id, task_slot
-
-
-def _assign_lanes(non_device_entries, non_device_threads):
-    """Choose a lane per span, and a name per lane.
-
-    A thread that interleaved runs is split by pipeline slot (see
-    :func:`_slot_lanes`); every other thread keeps its real tid. Synthetic lane
-    ids start past the observed tid space so a split lane cannot collide with a
-    real thread's.
-
-    Only our own spans shape the split. A pipeline slot is our concept and
-    `slot_id` / `depth` are ordinary record fields, so an external producer that
-    writes them would otherwise decide whether one of our threads is split and
-    into how many lanes. Its spans stay on the thread's real tid.
-    """
-    lane_of = {}
-    lane_names = {}
-    next_synthetic_tid = max(tid for _, tid in non_device_threads) + 1
-    ours = [entry for entry in non_device_entries if span_family(entry[0].name) != "external"]
-    slot_by_invocation = _slot_by_invocation(ours)
-    for pid, tid in non_device_threads:
-        on_thread = [entry for entry in non_device_entries if entry[0].pid == pid and entry[0].tid == tid]
-        ours_on_thread = [entry for entry in on_thread if span_family(entry[0].name) != "external"]
-        slot_lanes = _slot_lanes(ours_on_thread, slot_by_invocation)
-        if slot_lanes is None:
-            lane_names[(pid, tid)] = _lane_name(on_thread)
-            for span, _ in on_thread:
-                lane_of[id(span)] = tid
-            continue
-        external_on_thread = [entry for entry in on_thread if span_family(entry[0].name) == "external"]
-        if external_on_thread:
-            lane_names[(pid, tid)] = _lane_name(external_on_thread)
-            for span, _ in external_on_thread:
-                lane_of[id(span)] = tid
-        for slot_id, group in slot_lanes.items():
-            lane_tid = next_synthetic_tid
-            next_synthetic_tid += 1
-            lane_names[(pid, lane_tid)] = f"pipeline slot {slot_id} (tid {tid})"
-            for span, _ in group:
-                lane_of[id(span)] = lane_tid
-    return lane_of, lane_names
 
 
 def load_host_phase_records(paths):
@@ -936,8 +781,7 @@ def load_host_phase_records(paths):
     return passes
 
 
-# The bind stage's own segments, each one interval inside it. Everything else a
-# pass records is an orchestrator operation nested inside the host_orch segment.
+# Bind segments share the chip.run.bind prefix. Image staging runs during publication.
 _BIND_PHASE_NAMES = frozenset(
     {
         "args",
@@ -949,6 +793,7 @@ _BIND_PHASE_NAMES = frozenset(
         "host_orch",
         "graph_pack",
         "arena_h2d",
+        "image_stage",
         "host_view_close",
     }
 )
@@ -959,22 +804,16 @@ _BIND_PHASE_NAMES = frozenset(
 # set accepts neither. An unknown phase name is silently attributed to host_main
 # rather than rejected, so a log from either era draws its recorder work on the
 # main lane -- re-capture rather than read an old log through this tool.
-_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_definition"})
+_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_graph_image"})
 
 
 def host_record_spans(spans, passes):
-    """Turn phase records into spans nested under their pass's ``bind``.
+    """Join phase records to Host invocations by PID and invocation ID.
 
-    A record carries only ``(pid, inv)`` and a host-clock interval; the thread and
-    the tree position come from the ``chip.run.bind`` span of the same
-    invocation, which is the stage the records subdivide. Records whose pass has
-    no such span are dropped — without it there is no lane to draw them on and no
-    parent to nest them under.
-
-    A bind segment sits directly under ``bind``; an orchestrator operation sits a
-    level deeper, under the ``host_orch`` segment it happened inside.
-
-    The clock needs no conversion: both sides are the same CLOCK_MONOTONIC axis.
+    A matching bind supplies the main thread. Recorder events keep their own
+    thread IDs. Both sources use CLOCK_MONOTONIC. Original timestamps place
+    image staging inside publication even though its name uses the bind prefix.
+    Passes without a matching bind are counted as dropped.
 
     **A segment the log already carries as a span is skipped here.** The runtime
     emits each bind segment as a `[STRACE]` span, and that span carries the
@@ -1045,200 +884,6 @@ def host_record_spans(spans, passes):
                 )
             )
     return out, dropped_passes, skipped_records
-
-
-def _process_label(pid, process_spans):
-    """Name one process from the families of the spans it emitted.
-
-    Any span of ours makes the process ours, and the host family wins over the
-    chip one. Sharing is the common case rather than the exception: a producer
-    calling the public tracing API emits from inside our own host process, so
-    `ext.` spans alongside ours say nothing about whose process it is. Only a
-    process that emitted external spans and nothing else belongs to a producer,
-    and then the label carries no `simpler` prefix — it is not our process.
-    """
-    families = {span_family(span.name) for span in process_spans}
-    if "node" in families:
-        return f"simpler node (pid={pid})"
-    if families == {"external"}:
-        producers = sorted({producer for span in process_spans if (producer := external_producer(span.name))})
-        named = "/".join(producers) if producers else "unattributed"
-        return f"external producer {named} (pid={pid})"
-    return f"simpler chip child (pid={pid})"
-
-
-def to_host_swimlane(spans):
-    """Build a real-pid/tid host scheduling timeline for Perfetto.
-
-    Host timestamps remain on their shared CLOCK_MONOTONIC axis. Chrome Trace
-    JSON has one timestamp axis, so raw ``clk=dev`` events cannot be rendered
-    alongside host events without either a false clock alignment or a huge
-    empty interval. Keep those raw events in ``unalignedDeviceSpans`` for
-    inspection, but do not add them to Perfetto's visible ``traceEvents``.
-    """
-    # (span, parsed attributes) pairs, so the attributes travel with their span
-    # through every partition below. `Span` is an unhashable dataclass, so a
-    # side table would have to be keyed on identity.
-    entries = [(span, _parsed_attrs(span)) for span in spans]
-    events = []
-
-    non_device_entries = [entry for entry in entries if not entry[0].is_device]
-    device_entries = [entry for entry in entries if entry[0].is_device]
-    non_device_pids = sorted({span.pid for span, _ in non_device_entries})
-    non_device_threads = sorted({(span.pid, span.tid) for span, _ in non_device_entries})
-
-    lane_of, lane_names = _assign_lanes(non_device_entries, non_device_threads)
-
-    for pid in non_device_pids:
-        # Every span the process emitted, device-clock ones included: a `clk=dev`
-        # span is ours too, so it is evidence about whose process this is even
-        # though it never reaches the visible timeline.
-        process_spans = [span for span in spans if span.pid == pid]
-        events.append(
-            {
-                "ph": "M",
-                "name": "process_name",
-                "pid": pid,
-                "tid": 0,
-                "args": {"name": _process_label(pid, process_spans)},
-            }
-        )
-    for (pid, lane_tid), name in sorted(lane_names.items()):
-        events.append(
-            {
-                "ph": "M",
-                "name": "thread_name",
-                "pid": pid,
-                "tid": lane_tid,
-                "args": {"name": name},
-            }
-        )
-    for span, parsed in sorted(
-        non_device_entries, key=lambda item: (item[0].ts, item[0].pid, item[0].tid, item[0].name)
-    ):
-        event_args = {
-            "inv": span.inv,
-            "hid": span.hid,
-            "depth": span.depth,
-            "attrs": span.attrs,
-            "os_tid": span.tid,
-            **parsed,
-        }
-        events.append(
-            {
-                "name": span.name,
-                "ph": "X",
-                "ts": span.ts / 1000.0,
-                "dur": span.dur / 1000.0,
-                "pid": span.pid,
-                "tid": lane_of[id(span)],
-                "args": event_args,
-            }
-        )
-
-    submits = defaultdict(list)
-    for span, attrs in non_device_entries:
-        if node_span_leaf(span.name) != "submit":
-            continue
-        key = _flow_key(span, attrs)
-        if key is not None:
-            submits[key].append(span)
-    for candidates in submits.values():
-        candidates.sort(key=lambda item: item.ts)
-
-    dispatches = []
-    for span, attrs in non_device_entries:
-        if node_span_leaf(span.name) != "dispatch":
-            continue
-        key = _flow_key(span, attrs)
-        source = None
-        if key is not None:
-            for candidate in submits.get(key, []):
-                if candidate.ts > span.ts:
-                    break
-                source = candidate
-        if source is None:
-            continue
-        dispatches.append((source, span, attrs))
-
-    for flow_id, (source, destination, attrs) in enumerate(sorted(dispatches, key=lambda item: item[1].ts), start=1):
-        dispatch_key = (
-            f"dispatch:{source.pid}:{attrs['run_id']}:{attrs.get('task_slot', attrs.get('slot'))}:"
-            f"{attrs.get('group_index', -1)}:{attrs.get('worker_id', -1)}:{attrs.get('dispatch_id', 0)}"
-        )
-        source_ts = min(source.ts + source.dur, destination.ts)
-        source_args = {"dispatch_key": dispatch_key}
-        destination_args = {"dispatch_key": dispatch_key}
-        events.append(
-            {
-                "name": "task dispatch",
-                "cat": "host.scheduler",
-                "ph": "s",
-                "id": flow_id,
-                "ts": source_ts / 1000.0,
-                "pid": source.pid,
-                "tid": lane_of[id(source)],
-                "args": source_args,
-            }
-        )
-        events.append(
-            {
-                "name": "task dispatch",
-                "cat": "host.scheduler",
-                "ph": "f",
-                "id": flow_id,
-                "ts": destination.ts / 1000.0,
-                "pid": destination.pid,
-                "tid": lane_of[id(destination)],
-                "args": destination_args,
-            }
-        )
-
-    unaligned_device_spans = []
-    for span, attrs in sorted(
-        device_entries, key=lambda item: (item[0].pid, item[0].inv, item[0].ts, item[0].tid, item[0].name)
-    ):
-        unaligned_device_spans.append(
-            {
-                "name": span.name,
-                "ts_ns": span.ts,
-                "dur_ns": span.dur,
-                "pid": span.pid,
-                "tid": span.tid,
-                "inv": span.inv,
-                "hid": span.hid,
-                "depth": span.depth,
-                "attrs": {"raw": span.attrs, **attrs},
-            }
-        )
-
-    return _trace_document(events, unalignedDeviceSpans=unaligned_device_spans)
-
-
-def host_process_lanes(spans):
-    """Group Host spans into the per-process thread lanes the swimlane draws.
-
-    Public because the cross-Rank merge draws the same lanes for the processes
-    that dispatched to the Ranks — the L3 scheduler, and any level above it —
-    beside the Ranks themselves. Those spans are already on CLOCK_MONOTONIC, so
-    they need no placement and carry no slack.
-
-    Returns ``{pid: {"label", "lanes": {tid: name}, "spans": [(span, attrs, tid)]}}``.
-    """
-    entries = [(span, _parsed_attrs(span)) for span in spans if not span.is_device]
-    threads = sorted({(span.pid, span.tid) for span, _ in entries})
-    if not threads:
-        return {}
-    lane_of, lane_names = _assign_lanes(entries, threads)
-    processes = {}
-    for pid in sorted({span.pid for span, _ in entries}):
-        on_process = [(span, attrs) for span, attrs in entries if span.pid == pid]
-        processes[pid] = {
-            "label": _process_label(pid, [span for span, _ in on_process]),
-            "lanes": {tid: name for (lane_pid, tid), name in sorted(lane_names.items()) if lane_pid == pid},
-            "spans": [(span, attrs, lane_of[id(span)]) for span, attrs in on_process],
-        }
-    return processes
 
 
 def _print_agg_tree(invs, stream=sys.stdout):
@@ -1334,43 +979,6 @@ def print_tree(buckets, stream=sys.stdout):
         print(file=stream)
 
 
-def write_host_swimlane(args, spans):
-    """Write the host swimlane, adding whatever prepare-path detail is available.
-
-    A runtime's bind segments are `[STRACE]` spans and are already in ``spans``.
-    The per-event artifact adds what has no span form — the orchestrator
-    operations inside ``host_orch`` — and stands in for the segments themselves on
-    a run that collected records without emitting their spans.
-    """
-    lane_spans = spans
-    record_count = 0
-    skipped = 0
-    if args.host_phase_records:
-        passes = load_host_phase_records(args.host_phase_records)
-        extra, orphaned, skipped = host_record_spans(spans, passes)
-        lane_spans = lane_spans + extra
-        record_count = len(extra)
-        if orphaned:
-            print(
-                f"warning: {orphaned} phase-record pass(es) had no matching chip.run.bind span "
-                "in this log and were dropped — is the log from the same run as the artifact?",
-                file=sys.stderr,
-            )
-    with open(args.swimlane, "w", encoding="utf-8") as f:
-        json.dump(to_host_swimlane(lane_spans), f)
-    host_count = sum(not span.is_device for span in spans)
-    extras = []
-    if record_count:
-        extras.append(f"{record_count} host phase records")
-    if args.host_phase_records and skipped:
-        extras.append(f"{skipped} segment(s) already in the log")
-    suffix = (", " + ", ".join(extras)) if extras else ""
-    print(
-        f"Wrote host swimlane: {args.swimlane} "
-        f"({host_count} host spans, {len(spans) - host_count} unaligned device spans{suffix})"
-    )
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
@@ -1379,22 +987,6 @@ def main(argv=None):
         help="one or more host/CANN logs containing [STRACE] lines, '-' for stdin, or a directory holding "
         f"{_LOG_FILE_GLOB} files. Several inputs are concatenated: records carry their "
         "own pid, so a whole run's per-process logs, or logs from several runs, can be passed together.",
-    )
-    ap.add_argument(
-        "--trace-out", help="write a Chrome-trace/Perfetto JSON here (load in chrome://tracing or perfetto)"
-    )
-    ap.add_argument(
-        "--swimlane",
-        help="write a real-pid/tid L3/L4 host swimlane JSON here (load in chrome://tracing or perfetto)",
-    )
-    ap.add_argument(
-        "--host-phase-records",
-        action="append",
-        metavar="PATH",
-        help="a host_phase_records.jsonl from the same run; its per-event orchestrator operations are "
-        "drawn inside the matching chip.run.bind, along with any bind segment the log does not "
-        "already carry as a span. Repeatable. Only affects --swimlane, because the summed host-orch "
-        "timing lines are cost shares and cannot be placed on a timeline",
     )
     ap.add_argument(
         "--rounds-table",
@@ -1421,19 +1013,8 @@ def main(argv=None):
     )
     args = ap.parse_args(argv)
 
-    lines = []
-    for source in args.log:
-        if source == "-":
-            lines.extend(sys.stdin.readlines())
-            continue
-        for path in expand_log_source(source):
-            with open(path, encoding="utf-8", errors="replace") as f:
-                lines.extend(f.readlines())
-
-    spans = list(parse_spans(lines))
-    warn_about_lost_records(lines, spans)
-    keyed = invocation_spans(spans)
-    invocations = group_invocations(keyed)
+    spans = read_log_spans(args.log)
+    invocations = group_invocations(invocation_spans(spans))
     buckets = bucket_by_hid(invocations)
 
     if args.assert_native_overlap:
@@ -1449,14 +1030,6 @@ def main(argv=None):
         print_tree(buckets)
     else:
         print_tpot_table(buckets)
-
-    if args.trace_out:
-        with open(args.trace_out, "w", encoding="utf-8") as f:
-            json.dump(to_chrome_trace(invocations, buckets), f)
-        print(f"Wrote Chrome trace: {args.trace_out} ({len(keyed)} spans)")
-
-    if args.swimlane:
-        write_host_swimlane(args, spans)
 
     return 0
 

@@ -136,7 +136,7 @@ simpler_init(ctx, device_id,                          // attach + binary takeove
              aicpu_binary, aicpu_size,
              aicore_binary, aicore_size,
              dispatcher_binary, dispatcher_size,
-             prewarm_config);
+             runtime_env);
 size_t size = get_runtime_size();
 size_t alignment = get_runtime_alignment();
 void *runtime = allocate_zeroed_aligned(size, alignment); // stable until finalize
@@ -172,7 +172,6 @@ worker.init(device_id=0, bins=bins)   # bins = RuntimeBuilder(platform).get_bina
 
 config = CallConfig()
 # A run always takes the whole device; there is no per-call width knob.
-config.aicpu_thread_num = 0  # auto
 config.enable_pmu = 0
 worker.run(callable, args, config)
 worker.finalize()
@@ -236,7 +235,7 @@ binding — they must be called from the same thread that called `init()`.
 ### 3. Execution Phase
 
 ```text
-worker.run(callable, args, CallConfig(aicpu_thread_num))
+worker.run(callable, args, CallConfig())
   │
   └─→ run_runtime(ctx, runtime, callable, args, ...)
        │

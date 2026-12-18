@@ -17,6 +17,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,6 +29,7 @@ from simpler_setup.scene_test import (
     run_class_cases,
     standalone_pytest_options,
 )
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 
 
 def _root_conftest():
@@ -37,6 +39,22 @@ def _root_conftest():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a5_session_never_fetches_isa_during_allocation(monkeypatch, tmp_path, required):
+    conftest = _root_conftest()
+    options = {"--platform": "a5", "--require-pto-isa": required}
+    config = SimpleNamespace(getoption=options.__getitem__)
+    monkeypatch.setenv("TASK_DEVICE", "2,3")
+    monkeypatch.setattr("simpler_setup.pto_isa.get_pto_isa_clone_path", lambda: tmp_path / "missing")
+    monkeypatch.setattr("simpler_setup.pto_isa._clone", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+    if required:
+        with pytest.raises(pytest.exit.Exception, match="PTO-ISA required"):
+            conftest._prepare_session_pto_isa(config)
+    else:
+        conftest._prepare_session_pto_isa(config)
+    assert not (tmp_path / ".pto-isa.lock").exists()
 
 
 def _recording_converter(calls, merged=True):
@@ -54,23 +72,19 @@ def _recording_converter(calls, merged=True):
     return run
 
 
-def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epoch=4):
-    """One retained run's artifact and the sidecar that names it.
-
-    The artifact is not called `chip_swimlane_records.json` and does not sit in
-    the capture directory, so both the discovery and the per-Rank fallback have
-    to find it by the identity the two publish.
-    """
+def _write_execution(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, sequence=4, task_slot=5, group_size=1, level=4):
+    """One Device execution, its dispatch identity and its Host prefix."""
     rank = int(capture.parent.name.removeprefix("rank"))
     capture_index = int(capture.name.removeprefix("d"))
-    (capture / "swimlane-0").mkdir(parents=True)
-    artifact = capture / "swimlane-0" / f"records_e{epoch}.json"
+    artifact = capture / "recording_0" / f"execution_{sequence}" / "chip_swimlane_records.json"
+    artifact.parent.mkdir(parents=True)
     artifact.write_text(
         json.dumps(
             {
+                "chip_swimlane_level": level,
                 "metadata": {
                     "collection": {
-                        "run_epoch": epoch,
+                        "execution_end": {"sequence": sequence},
                         "dispatch": {
                             "status": "identified",
                             "owner_instance_id": nonce,
@@ -79,7 +93,7 @@ def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epo
                             "endpoint_dispatch_id": capture_index + 1,
                         },
                     }
-                }
+                },
             }
         )
     )
@@ -88,9 +102,9 @@ def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epo
             {
                 "schema_version": 1,
                 "run_id": run_id,
-                "task_slot": 5,
-                "group_index": 0,
-                "group_size": 1,
+                "task_slot": task_slot,
+                "group_index": rank if group_size > 1 else 0,
+                "group_size": group_size,
                 "owner_instance_id": nonce,
                 "chip_rank": rank,
                 "local_capture_index": capture_index,
@@ -104,13 +118,13 @@ def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epo
     return artifact
 
 
-def test_l3_swimlane_postprocess_converts_the_retained_runs_of_each_dispatch(tmp_path, monkeypatch) -> None:
+def test_l3_swimlane_postprocess_converts_each_dispatch(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     artifacts = []
     for dispatch, run_id in (("d0", 17), ("d1", 18)):
         capture = tmp_path / "rank0" / dispatch
         capture.mkdir(parents=True)
-        artifacts.append(_write_retained_capture(capture, run_id=run_id, epoch=4 + len(artifacts)))
+        artifacts.append(_write_execution(capture, run_id=run_id, sequence=4 + len(artifacts)))
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
@@ -120,27 +134,24 @@ def test_l3_swimlane_postprocess_converts_the_retained_runs_of_each_dispatch(tmp
     assert [call["dispatch"] for call in calls] == ["d0", "d1"]
 
 
-def test_l3_swimlane_postprocess_falls_back_to_the_retained_file_itself(tmp_path, monkeypatch) -> None:
+def test_l3_swimlane_postprocess_falls_back_to_the_execution_file(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     capture = tmp_path / "rank0" / "d0"
     capture.mkdir(parents=True)
-    artifact = _write_retained_capture(capture)
+    artifact = _write_execution(capture)
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls, merged=False))
 
     scene_test_module._convert_case_swimlane("case", tmp_path)
 
-    # The merge first, then this Rank's own capture — named by what the
-    # directory actually holds, not by the fixed name it does not.
     assert [call["input_path"] for call in calls] == [tmp_path, artifact]
 
 
 def test_l3_auto_postprocess_publishes_only_when_session_logs_exist(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     capture = tmp_path / "rank0" / "d0"
-    capture.mkdir(parents=True)
-    (capture / "chip_swimlane_records.json").write_text("{}")
+    _write_execution(capture)
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
     monkeypatch.setattr(scene_test_module, "_bound_host_logs", lambda: [tmp_path / "session" / "host.1.log"])
@@ -151,33 +162,77 @@ def test_l3_auto_postprocess_publishes_only_when_session_logs_exist(tmp_path, mo
     assert calls[0]["host_logs"] == [tmp_path / "session" / "host.1.log"]
 
 
-def test_l3_swimlane_postprocess_fallback_converts_only_the_selected_form(tmp_path, monkeypatch) -> None:
-    """A mixed directory is two units. Each failed merge falls back to the file
-    its own target selected; re-scanning the directory would convert the other
-    form again under the wrong target."""
+def test_l3_swimlane_postprocess_fallback_keeps_only_the_matching_execution(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     capture = tmp_path / "rank0" / "d0"
-    capture.mkdir(parents=True)
-    retained = _write_retained_capture(capture)
-    fixed = capture / "chip_swimlane_records.json"
-    fixed.write_text("{}")
-
+    _write_execution(capture, sequence=3, run_id=16)
+    selected = _write_execution(capture, sequence=4, run_id=17)
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls, merged=False))
 
     scene_test_module._convert_case_swimlane("case", tmp_path)
 
-    assert [call.get("dispatch") for call in calls] == ["d0:fixed", None, "d0:retained", None]
-    assert [call["input_path"] for call in calls] == [tmp_path, fixed, tmp_path, retained]
+    assert [call.get("dispatch") for call in calls] == ["d0", None]
+    assert [call["input_path"] for call in calls] == [tmp_path, selected]
+
+
+def test_single_execution_requires_an_explicit_selection_for_replays(tmp_path) -> None:
+    for name in ("recording_1/execution_0", "recording_bad/execution_5", "recording_1/execution_5.tmp"):
+        (tmp_path / name).mkdir(parents=True)
+    assert not execution_directories(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        single_execution_directory(tmp_path)
+    first = tmp_path / "recording_1/execution_5"
+    first.mkdir()
+    assert single_execution_directory(tmp_path) == first
+    (tmp_path / "recording_1/execution_6").mkdir()
+    with pytest.raises(ValueError, match="specify an execution"):
+        single_execution_directory(tmp_path)
+    assert single_execution_directory(first) == first
+
+
+def test_local_postprocessing_handles_every_execution_in_numeric_order(tmp_path, monkeypatch) -> None:
+    scene = importlib.import_module("simpler_setup.scene_test")
+    executions = [
+        tmp_path / "recording_2" / "execution_2",
+        tmp_path / "recording_2" / "execution_10",
+        tmp_path / "recording_10" / "execution_2",
+    ]
+    for directory in reversed(executions):
+        (directory / "scope_stats").mkdir(parents=True)
+        (directory / "chip_swimlane_records.json").write_text("{}")
+        (directory / "deps.json").write_text("{}")
+        (directory / "scope_stats" / "scope_stats.jsonl").write_text("")
+    (tmp_path / "recording_11").mkdir()
+    (tmp_path / "recording_11" / "host_preparation.json").write_text("{}")
+
+    calls = []
+    deps = []
+    scopes = []
+    monkeypatch.setattr(scene, "_run_swimlane_converter", _recording_converter(calls))
+    monkeypatch.setattr(scene, "_run_deps_viewer", lambda input_path, **_kwargs: deps.append(input_path))
+    monkeypatch.setattr(scene, "_plot_case_scope_stats", lambda _label, path: scopes.append(path))
+    scene.finalize_diagnostic_outputs(
+        "case",
+        tmp_path,
+        chip_swimlane=4,
+        dep_gen=True,
+        scope_stats=True,
+        callable_spec={"incores": [{"name": "only_latest", "func_id": 0}]},
+    )
+
+    assert all(call["func_names_path"] is None for call in calls)
+    assert not (tmp_path / "name_map_case.json").exists()
+    assert [call["input_path"] for call in calls] == [path / "chip_swimlane_records.json" for path in executions]
+    assert deps == [path / "deps.json" for path in executions]
+    assert scopes == executions
 
 
 def test_l3_swimlane_postprocess_merges_dispatches_present_on_every_rank(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     for rank in (0, 1):
         for dispatch in ("d0", "d1"):
-            records = tmp_path / f"rank{rank}" / dispatch / "chip_swimlane_records.json"
-            records.parent.mkdir(parents=True)
-            records.write_text("{}")
+            _write_execution(tmp_path / f"rank{rank}" / dispatch)
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
@@ -200,9 +255,7 @@ def test_l3_swimlane_postprocess_merges_below_level_four(tmp_path, monkeypatch, 
     """
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     for rank in (0, 1):
-        records = tmp_path / f"rank{rank}" / "d0" / "chip_swimlane_records.json"
-        records.parent.mkdir(parents=True)
-        records.write_text(json.dumps({"chip_swimlane_level": 3}))
+        _write_execution(tmp_path / f"rank{rank}" / "d0", level=3)
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
@@ -217,9 +270,7 @@ def test_l3_swimlane_postprocess_refuses_asymmetric_local_capture_indexes(tmp_pa
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
     for rank, dispatches in ((0, ("d0", "d1")), (1, ("d0",))):
         for dispatch in dispatches:
-            records = tmp_path / f"rank{rank}" / dispatch / "chip_swimlane_records.json"
-            records.parent.mkdir(parents=True)
-            records.write_text("{}")
+            _write_execution(tmp_path / f"rank{rank}" / dispatch)
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
@@ -232,33 +283,9 @@ def test_l3_swimlane_postprocess_refuses_asymmetric_local_capture_indexes(tmp_pa
 
 def test_l3_swimlane_postprocess_uses_parent_identity_when_rank_d_paths_are_reordered(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
-    captures = {
-        (0, "d0"): (5, 0),
-        (0, "d1"): (6, 0),
-        (1, "d0"): (6, 1),
-        (1, "d1"): (5, 1),
-    }
-    for (rank, dispatch), (task_slot, group_index) in captures.items():
-        capture = tmp_path / f"rank{rank}" / dispatch
-        capture.mkdir(parents=True)
-        (capture / "chip_swimlane_records.json").write_text("{}")
-        (capture / "dispatch_identity.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "run_id": 17,
-                    "task_slot": task_slot,
-                    "group_index": group_index,
-                    "group_size": 2,
-                    "chip_rank": rank,
-                    "local_capture_index": int(dispatch.removeprefix("d")),
-                    "endpoint_dispatch_id": int(dispatch.removeprefix("d")) + 1,
-                    "pipeline_slot": 0,
-                    "pipeline_generation": 1,
-                    "callable_digest": "ab" * 32,
-                }
-            )
-        )
+    captures = {(0, "d0"): 5, (0, "d1"): 6, (1, "d0"): 6, (1, "d1"): 5}
+    for (rank, dispatch), task_slot in captures.items():
+        _write_execution(tmp_path / f"rank{rank}" / dispatch, task_slot=task_slot, group_size=2)
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))
@@ -274,7 +301,7 @@ def test_l3_swimlane_postprocess_uses_parent_identity_when_rank_d_paths_are_reor
 
 def test_rank_local_dep_and_scope_postprocessors_follow_swimlane_output_prefix(tmp_path, monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
-    captures = [tmp_path / f"rank{rank}" / "d0" for rank in (0, 1)]
+    captures = [tmp_path / f"rank{rank}" / "d0" / "recording_0" / "execution_5" for rank in (0, 1)]
     for capture in captures:
         (capture / "scope_stats").mkdir(parents=True)
         (capture / "deps.json").write_text("{}")
@@ -297,6 +324,7 @@ def test_multi_rounds_disable_every_diagnostic() -> None:
     options = effective_diagnostic_options(
         2,
         chip_swimlane=4,
+        core_swimlane=True,
         dump_args=3,
         pmu=5,
         dep_gen=True,
@@ -304,7 +332,7 @@ def test_multi_rounds_disable_every_diagnostic() -> None:
         swimlane_overhead=True,
     )
 
-    assert options == (0, 0, 0, False, False, False)
+    assert options == (0, False, 0, 0, False, False, False)
 
 
 def test_swimlane_overhead_requires_chip_swimlane() -> None:
@@ -312,6 +340,7 @@ def test_swimlane_overhead_requires_chip_swimlane() -> None:
         effective_diagnostic_options(
             1,
             chip_swimlane=0,
+            core_swimlane=False,
             dump_args=0,
             pmu=0,
             dep_gen=False,
@@ -339,6 +368,8 @@ def test_dep_gen_extension_hook_uses_the_shared_multi_round_gate() -> None:
 def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
     options = {
         "--rounds": 7,
+        "--enable-core-swimlane": True,
+        "--core-swimlane-ring-size-mib": 96,
         "--skip-golden": True,
         "--enable-chip-swimlane": 3,
         "--dump-args": 2,
@@ -353,6 +384,8 @@ def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
         "rounds": 7,
         "skip_golden": True,
         "enable_chip_swimlane": 3,
+        "enable_core_swimlane": True,
+        "core_swimlane_ring_size_mib": 96,
         "dump_args": 2,
         "enable_pmu": 4,
         "enable_dep_gen": True,
@@ -389,6 +422,7 @@ def test_swimlane_overhead_allocates_a_diagnostic_output_prefix(monkeypatch) -> 
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
+        enable_core_swimlane=False,
         enable_dump_args=0,
         enable_pmu=0,
         enable_dep_gen=False,
@@ -397,6 +431,30 @@ def test_swimlane_overhead_allocates_a_diagnostic_output_prefix(monkeypatch) -> 
     )
 
     assert captured["output_prefix"] == str(output_prefix)
+
+
+@pytest.mark.parametrize(
+    ("runtime", "class_name"),
+    [("tensormap_and_ringbuffer", "TestPreparedCallable"), ("host_build_graph", "TestPreparedCallableHbgA5")],
+)
+def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch, runtime, class_name) -> None:
+    prepared = importlib.import_module(f"tests.st.a5.{runtime}.prepared_callable.test_prepared_callable")
+    scene = getattr(prepared, class_name)()
+    chip = Mock()
+    monkeypatch.setattr(prepared, "_compare_outputs", lambda *_: None)
+    scene._run_and_validate(
+        SimpleNamespace(_chip_worker=chip),
+        object(),
+        scene.CASES[0],
+        enable_core_swimlane=True,
+        core_swimlane_ring_size_mib=96,
+        output_prefix=str(tmp_path),
+    )
+
+    configs = [call.kwargs["config"] for call in chip.run.call_args_list]
+    assert [(cfg.enable_core_swimlane, cfg.core_swimlane_ring_size_mib, cfg.output_prefix) for cfg in configs] == [
+        (True, 96, str(tmp_path))
+    ] * 3
 
 
 def test_run_class_cases_reports_the_failing_case_name() -> None:
@@ -496,6 +554,8 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=4,
+        enable_core_swimlane=True,
+        core_swimlane_ring_size_mib=96,
         dump_args=3,
         enable_pmu=5,
         enable_dep_gen=True,
@@ -518,6 +578,8 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     assert len(commands) == 1
     command = commands[0]
     assert command[command.index("--enable-chip-swimlane") + 1] == "4"
+    assert "--enable-core-swimlane" in command
+    assert command[command.index("--core-swimlane-ring-size-mib") + 1] == "96"
     assert command[command.index("--dump-args") + 1] == "3"
     assert command[command.index("--enable-pmu") + 1] == "5"
     assert "--enable-dep-gen" in command
@@ -525,6 +587,32 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     assert "--enable-swimlane-overhead" in command
     assert "--resource-child" in command
     assert command[0] == sys.executable
+
+
+def test_standalone_l3_child_preserves_selected_cases(monkeypatch) -> None:
+    scene_test_module = importlib.import_module("simpler_setup.scene_test")
+
+    class Scene:
+        _st_level = 3
+        _st_runtime = "host_build_graph"
+        CASES = [{"name": name, "platforms": ["a5"], "manual": True} for name in ("first", "other", "last")]
+
+    commands = []
+
+    def capture(jobs, *_args, **_kwargs):
+        commands.extend(job.build_cmd([0, 1]) for job in jobs)
+        return [SimpleNamespace(returncode=0) for _ in jobs]
+
+    monkeypatch.setattr(scene_test_module, "ensure_pto_isa_root", lambda **_kwargs: None)
+    monkeypatch.setattr(scene_test_module, "_discover_module_test_classes", lambda _module: [Scene])
+    monkeypatch.setattr(parallel_scheduler, "run_jobs", capture)
+    argv = ["test_scene.py", "-p", "a5", "-d", "0-1", "--manual", "only", "--case", "first", "--case", "Scene::last"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as result:
+        SceneTestCase.run_module(__name__)
+    assert result.value.code == 0
+    (command,) = commands
+    assert [command[i + 1] for i, arg in enumerate(command) if arg == "--case"] == ["Scene::first", "Scene::last"]
 
 
 @pytest.mark.parametrize("child", [False, True])

@@ -32,10 +32,15 @@
 5. **No sleeping on the dispatch path — at any tier.** A wait that a task's
    latency passes through may only ever *spin* or *block on a wakeup
    primitive* (semaphore, futex, condition variable, pipe/eventfd read).
-   `sleep`, `yield`, and backoff timers are all forbidden there, on the host
-   as much as on the AICPU: a sleep quantum is added to every dispatch that
-   lands mid-quantum, and it is not recoverable by tuning — the sleep
-   interval on any general-purpose OS overshoots what you asked for.
+   `sleep` and OS scheduler yields are forbidden there. Backoff timers
+   are also forbidden except for the AICore polling case below. An OS
+   sleep can delay a dispatch that becomes ready before the sleep ends.
+
+   **AICore polling may use bounded cycle-based staggering.** Use it when
+   an on-device A/B comparison on a representative workload shows a
+   performance gain from reducing contention for a shared resource such
+   as a SoC SRAM counter. The synchronization protocol must remain correct
+   under any polling order.
 
    **Initialization and teardown paths are exempt** and may poll with a
    sleep — a startup handshake or a shutdown drain costs a one-off wait,
@@ -92,7 +97,7 @@
 
    The host↔device boundary is the sole exception, and it goes the other
    way: anything copied to the device, placed in shared memory, or uploaded
-   (task descriptors, graph/definition images, ring/SM structs) must use **C
+   (task descriptors, Graph images, ring/SM structs) must use **C
    data types in POD, contiguous storage** — trivially `memcpy`-able and
    position-independent. **Intra-image references must be offsets or indices
    from a block base, never raw pointers**: a wire struct has to survive a
@@ -127,13 +132,10 @@
     "PTO Runtime2", and a bare "Runtime2" are not names of anything** — the
     `2` never denoted a version any reader can identify.
 
-    **No `PTO2` identifier is left.** The last of them were the `PTO2_RING_*`
-    ring-sizing environment variables, retired in favour of per-task
-    `CallConfig.runtime_env`; `git grep -Io -E "PTO2|pto2_"` now finds only this
-    rule's own examples, the warning that fires if a caller still exports a
-    retired ring variable, prose recording that these names are gone, and
-    `PTO2_MANUAL_MAX_SEQ` — a pypto-lib knob two example READMEs document and this
-    repo never reads. **So a new `PTO2` match is a defect.**
+    Simpler ignores the retired `PTO2_RING_*` environment variables.
+    Use `RuntimeEnv` at worker initialization. The examples also document
+    `PTO2_MANUAL_MAX_SEQ`, a pypto-lib setting that Simpler never reads.
+    **A new `PTO2` identifier is a defect.**
 
     **The brand spellings are held by a hook, not by a count.**
     `tests/lint/check_retired_names.py` fails pre-commit on any new
@@ -167,13 +169,10 @@
     Two were found already dead — a benchmark setting `PTO2_SERIAL_ORCH_SCHED`
     against a runtime reading `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE`, and an
     error hint naming `PTO2_SCHEDULER_TIMEOUT_MS` instead of
-    `SIMPLER_SCHEDULER_TIMEOUT_MS`. The third case, `PTO2_RING_*`, is the one
-    to copy: the knob was not renamed but **removed**, because
-    `CallConfig.runtime_env` already carried the same sizing per task and was
-    strictly more expressive. Retiring an env knob outright beats renaming it —
-    and when you do, the runtime should say so on sight rather than silently
-    fall back, which is what `warn_on_retired_ring_env()` in each
-    `host/runtime_maker.cpp` is for.
+    `SIMPLER_SCHEDULER_TIMEOUT_MS`. The third case was `PTO2_RING_*`.
+    Callers now configure per-ring capacities through `RuntimeEnv` at
+    worker initialization. Update all callers and examples when removing
+    an environment variable.
 
     Three constraints make the difference between progress and churn:
 

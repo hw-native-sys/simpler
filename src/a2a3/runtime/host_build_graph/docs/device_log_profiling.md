@@ -41,9 +41,10 @@ Thread 0: Scheduler summary: total_time=3460.100us, loops=147, tasks_scheduled=3
 | `loops` | Scheduler-loop iterations |
 | `tasks_scheduled` | Mixed tasks this thread completed |
 
-All launched AICPU threads participate in scheduling their assigned cores. The
-highest-index thread performs one-time prebuilt-runtime attachment before it
-enters the same scheduler path; it is not an orchestrator thread.
+Count one pair of records per core-owning scheduler. The affinity gate admits
+only the selected threads. Of those, one resolves completions and, for recorded
+Graphs, another materializes Graph bodies. These roles do not own cores or
+emit scheduler summaries.
 
 ## Optional Phase Breakdown
 

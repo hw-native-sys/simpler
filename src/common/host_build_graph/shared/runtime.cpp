@@ -17,6 +17,7 @@
 
 #include "host_build_graph/runtime.h"
 
+#include <atomic>
 #include <cstring>
 
 // =============================================================================
@@ -24,13 +25,17 @@
 // =============================================================================
 
 Runtime::Runtime() {
+    static std::atomic<uint64_t> next_shared_state_generation{1};
     // Initialize the device-copied descriptor (`dev`).
     std::memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
     dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
     dev.scheduler_bootstrap.runtime_mode = 0;
-    dev.scheduler_bootstrap.reserved_ = 0;
+    dev.scheduler_bootstrap.calendar_worker_limits = 0;
     dev.scheduler_bootstrap.worker_context_base = 0;
-    dev.scheduler_bootstrap.context_ready_address = 0;
+    dev.scheduler_bootstrap.lifecycle_notify_address = 0;
+    dev.scheduler_bootstrap.rejected_exit_address = 0;
+    dev.scheduler_bootstrap.shared_state_generation =
+        next_shared_state_generation.fetch_add(1, std::memory_order_relaxed);
     dev.worker_count = 0;
     dev.chip_swimlane_level = 0;
     dev.pmu_event_type = 0;
@@ -43,6 +48,11 @@ Runtime::Runtime() {
     dev.host_total_tasks = 0;
     dev.graph_section_base = 0;
     dev.graph_section_bytes = 0;
+    dev.graph_section_offset = 0;
+    dev.image_section = {};
+    dev.calendar_start_gate_local = 0;
+    dev.calendar_start_gate_config = 0;
+    dev.calendar_start_gate_epoch = 0;
     dev.graph_section_source = static_cast<uint32_t>(GraphSectionSource::None);
     dev.sm_image_bytes = 0;
     dev.gm_sm_ptr_ = nullptr;
@@ -89,7 +99,8 @@ size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtim
 // The callable this runtime is stamped with. The orchestration .so and its entry
 // symbols stay in the platform's `CallableArtifacts`, because host_build_graph
 // resolves and runs them on the host.
-void Runtime::set_active_callable_id(int32_t callable_id) {
+void Runtime::set_active_callable_id(int32_t callable_id, uint64_t content_hash) {
+    host_.callable_content_hash_ = content_hash;
     if (host_.active_callable_id_ != callable_id) host_.callable_input_cache_proofs_ = nullptr;
     host_.active_callable_id_ = callable_id;
 }
@@ -150,7 +161,7 @@ size_t runtime_device_initialized_prefix_size(const Runtime &) { return Runtime:
 size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_extent_bytes(); }
 
 // Tensor arguments use the descriptor route, published on the launch stream.
-// Graph Definitions have their own launch-envelope section, independent of this plan.
+// recorded Graphs have their own launch-envelope section, independent of this plan.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) { return LaunchEntryArgsPlan{}; }
 
 uint32_t runtime_graph_section_bytes(const Runtime &rt) { return rt.get_graph_section_bytes(); }

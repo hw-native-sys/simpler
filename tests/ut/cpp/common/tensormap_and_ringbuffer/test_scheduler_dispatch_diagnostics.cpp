@@ -378,14 +378,14 @@ TEST_F(SchedulerDispatchDiagnostics, TimeoutWinnerPublishesOwnerRecordsAndLatche
     orch->end_scope();
 }
 
-TEST_F(SchedulerDispatchDiagnostics, TimeoutPublishesItsSnapshotAfterOrchestrationClaimsShutdown) {
+TEST_F(SchedulerDispatchDiagnostics, OrchestrationFailurePreservesAnEarlierTimeoutSnapshot) {
     orch->begin_scope();
     TaskId waiter, producer;
     make_counterexample(waiter, producer);
     auto *header = shared->header;
+    MixAdmissionTestPeer::timeout_dump(*context, header);
     header->orch_error_code.store(SIMPLER_ERROR_INVALID_ARGS);
-    MixAdmissionTestPeer::fatal_dump(*context, header, true);
-    const std::string later = MixAdmissionTestPeer::timeout_dump(*context, header);
+    const std::string later = MixAdmissionTestPeer::fatal_dump(*context, header, true);
     EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_INVALID_ARGS);
     EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(header->sched_stall_detail.load(), SIMPLER_STALL_DETAIL_RUNNING_STALLED);

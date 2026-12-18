@@ -21,6 +21,7 @@
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_types.h"
 #include "tensor.h"
+#include "graph_prestage_handoff.h"
 
 #include "graph.h"
 // A body's producers precede their consumers, so a fanin CSR row holds at most
@@ -65,19 +66,25 @@ struct GraphExecution {
     std::atomic<uint8_t> materialize_busy{0};
     std::atomic<int32_t> remaining_tasks{0};
     std::atomic<int32_t> retired_tasks{0};
-    // Incremental activation: tasks in [0, published_tasks) are fully
-    // materialized and registered, so a route pass may consider them. route_cursor
-    // is the next such task index a route pass will claim; roots below it have
-    // been pushed to the ready queue exactly once. Both advance monotonically and
-    // reset per (re)submission.
+    // M release-publishes constructed task storage. One S owns admission of
+    // each Graph, registers dependencies, then publishes its admitted prefix.
+    // P may route roots only below that second prefix. All cursors reset with
+    // this execution, including replay of a cached Graph.
     std::atomic<int32_t> published_tasks{0};
+    std::atomic<int32_t> admitted_tasks{0};
     std::atomic<int32_t> route_cursor{0};
     int32_t task_count{0};
     int32_t materialized_tasks{0};
     int32_t constructed_tasks{0};
     int32_t consumed_tensor_args{0};
+    bool topology_prepared{false};
+    GraphPrestageHandoff prestage_handoff;
+    // P only sets the notification. The successor's S owns retry/list state.
+    std::atomic<bool> prestage_notified{false};
+    GraphExecution *prestage_previous{nullptr};
+    GraphExecution *prestage_next{nullptr};
     ChipTaskSlotState *outer_slot{nullptr};
-    // Immutable after localization; published_tasks bounds access to constructed entries.
+    // Shell pointers stay fixed; published_tasks bounds access to constructed entries.
     ChipTaskStorage *task_storage{nullptr};
     // Polling-progress state, one ChipTaskState byte per sub-task, in the
     // storage tail. Carries the same PENDING -> PUBLISHED -> COMPLETED meaning
@@ -92,17 +99,17 @@ struct GraphExecution {
     // read-mostly — each byte is written once per execution at completion —
     // so concurrent scanners share those lines rather than contend for them.
     std::atomic<ChipTaskState> *task_states{nullptr};
-    // Argument storage belongs to this execution. Tensor spans use Definition
+    // Argument storage belongs to this execution. Tensor spans use Graph
     // offsets. Scalar-only storage uses scalar_offset; kernel-vector storage
     // gives each task GRAPH_KERNEL_ARGUMENT_WORDS words and aliases its Scalar
     // span to the vector's tail.
     simpler::hbg::Tensor *task_tensor_pool{nullptr};
     uint64_t *task_argument_pool{nullptr};
-    // Where this execution's Definition image starts inside the launch section,
+    // Where this execution's Graph image starts inside the launch section,
     // not a pointer into it. The section belongs to whichever thread's launch
     // arguments carried it, and that thread may return while a peer is still
     // reading, so every reader resolves this offset against its own view.
-    uint32_t definition_offset{0};
+    uint32_t graph_image_offset{0};
     // The fanin CSR, copied by value into this execution's own storage tail.
     // The dependency rows are read on every fanin scan, producer lookup, wait
     // registration and completion, so they are the one part of the image the
@@ -177,18 +184,18 @@ static_assert(
     "the sub-task array's alignment must subsume the execution header's"
 );
 
-// The outer GRAPH task's heap tail occupies
+// Each outer GRAPH task's private execution storage occupies
 // [GraphExecution][ChipTaskStorage x task_count][simpler::hbg::Tensor x tensor_arg_count]
 // [argument words][int32_t x (task_count + 1)][uint16_t x edge_count]
 // [std::atomic<ChipTaskState> x task_count].
 //
-// Tensor spans follow Definition tensor_offset. The selected runtime uses either
+// Tensor spans follow Graph tensor_offset. The selected runtime uses either
 // scalar_arg_count words or a fixed kernel vector per body task. Both layouts
 // keep each payload and its relative argument references in the same allocation.
 //
-// The two regions after them are this execution's own copy of the Definition's fanin
-// CSR, rows then indices, filled by value at localize because the image they come from
-// is the localizing thread's launch arguments and no peer may address it. A sub-task
+// The two regions after them are this execution's own copy of the Graph's fanin
+// CSR, rows then indices. Topology initialization copies them because only the
+// calling thread can read the image in its launch arguments. A sub-task
 // payload still carries no fanin region of its own: its dependencies are those rows, so
 // its fanin_count stays 0 and its fanin delta unbound.
 struct GraphExecutionStorageLayout {
@@ -245,12 +252,20 @@ inline bool graph_execution_storage_bytes(
     return true;
 }
 
-// Both take the calling thread's own view of the Definition section: the bytes
+// Both take the calling thread's own view of the Graph section: the bytes
 // live in that thread's launch arguments (or, in simulation, in the run-owned
 // host snapshot), and no view is ever stored where another thread could read it
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
+struct GraphImageValue;
 
+// On A2/A3, M initializes and publishes the shell, then copies the recorded fanin
+// into the execution before publishing the first prepared task prefix.
+GraphExecution *graph_execution_initialize_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image,
+    GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
+);
+bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &image);
 GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
@@ -260,16 +275,23 @@ GraphMaterializeResult graph_execution_materialize_slice(
     int32_t *tasks_materialized = nullptr
 );
 
-// An outer GRAPH slot's graph_context is null until graph_execution_localize puts the
-// execution there — the task names its Definition by descriptor offset, not by a
-// context pointer — so this cast is only valid after that call. What makes it safe is
-// the boot sequence, not this slot: every
-// AICPU thread localizes a disjoint slice of the task window in classify_partition and
-// all of them barrier before runtime_init_ready_ is published, so no dispatch — and
-// therefore no caller of this function — observes an unlocalized GRAPH slot. A slot
-// whose localization failed carries nullptr.
+// A scheduler that materializes the whole Graph before dispatch may validate
+// the argument partition once, write disjoint intervals, then publish on join.
+bool graph_execution_check_partition(
+    const GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object
+);
+bool graph_execution_materialize_interval(
+    GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object, int32_t begin, int32_t end
+);
+void graph_execution_publish_materialized(GraphExecution &execution);
+
+// M release-publishes the shell after initializing its execution header. A caller
+// may arrive before that publication; nullptr is valid and external readiness
+// must remain latched in the outer slot until M consumes it.
 inline GraphExecution *graph_execution_from_outer_slot(ChipTaskSlotState &slot) {
-    return slot.task_kind == TaskKind::GRAPH ? static_cast<GraphExecution *>(slot.graph_context) : nullptr;
+    return slot.task_kind == TaskKind::GRAPH ?
+               static_cast<GraphExecution *>(slot.graph_context.load(std::memory_order_acquire)) :
+               nullptr;
 }
 
 inline GraphExecutionPhase

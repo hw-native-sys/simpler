@@ -14,6 +14,7 @@
 #include <array>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include "run_completion_fence.h"
@@ -50,6 +51,7 @@ public:
         const int rc = prepare_resources_locked(caller != nullptr, caller == aicpu);
         if (rc != 0) return rc;
         identity_ = id;
+        tail_observation_budget_.reset();
         streams_ = {caller, aicpu, aicore};
         active_ = true;
         return 0;
@@ -126,65 +128,23 @@ public:
     int poll_discharge(const NativeRunIdentity &id, bool boundaries_complete) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-        if (!active_) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
-        if (!owns(id)) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        if (submitted_ && !consumed_) {
-            if (streams_[Caller] == nullptr && boundaries_complete) {
-                consumed_ = true;
-            } else if (tail_recorded_) {
-                bool complete = false;
-                if (ops_.query(events_[Tail], &complete) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-                if (!complete) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-                consumed_ = true;
-            } else {
-                return SIMPLER_NATIVE_RUN_POLL_ERROR;
-            }
-        }
-        if (reference_.valid()) {
-            const int rc = reference_.committed() ? fence_->release_wait_reference(reference_, Role::Caller) :
-                                                    fence_->revoke_wait_reference(reference_);
-            if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        }
-        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+        const auto rc = discharge_locked(id, std::nullopt, boundaries_complete, false, std::nullopt);
+        if (!rc) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        return *rc == 0 ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
 
     int discharge(
         const NativeRunIdentity &id, int timeout_ms, bool boundaries_complete = false, bool allow_stream_sync = true
     ) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!active_) return 0;
-        if (!owns(id)) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (submitted_ && !consumed_) {
-            if (streams_[Caller] == nullptr && boundaries_complete) {
-                consumed_ = true;
-            } else if (tail_recorded_) {
-                int rc = ops_.wait(events_[Tail], timeout_ms);
-                if (rc != 0) return rc;
-            } else {
-                if (!allow_stream_sync) return PTO_RUNTIME_ERR_INTERNAL;
-                // Partial enqueue has no tail proof. Both private streams and
-                // the borrowed caller may still name a fork or completion event.
-                int first = 0;
-                for (size_t i = 0; i < streams_.size(); ++i) {
-                    void *stream = streams_[i];
-                    if (stream == nullptr) continue;
-                    bool duplicate = false;
-                    for (size_t j = 0; j < i; ++j)
-                        duplicate = duplicate || streams_[j] == stream;
-                    if (duplicate) continue;
-                    const int rc = sync_(stream, timeout_ms);
-                    if (first == 0) first = rc;
-                }
-                if (first != 0) return first;
-            }
-            consumed_ = true;
-        }
-        if (reference_.valid()) {
-            int rc = reference_.committed() ? fence_->release_wait_reference(reference_, Role::Caller) :
-                                              fence_->revoke_wait_reference(reference_);
-            if (rc != 0) return rc;
-        }
-        return 0;
+        return *discharge_locked(id, timeout_ms, boundaries_complete, allow_stream_sync, std::nullopt);
+    }
+
+    std::optional<int>
+    progress_discharge(const NativeRunIdentity &id, int timeout_ms, EventObservationBudget::TimePoint now) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        return discharge_locked(id, timeout_ms, true, false, now);
     }
 
     // The external owner has ended all uses and drained execution.
@@ -232,6 +192,57 @@ public:
     }
 
 private:
+    // No timeout means query-only: never wait, arm a budget or synchronize.
+    // A supplied timeout with now selects cooperative rather than blocking wait.
+    std::optional<int> discharge_locked(
+        const NativeRunIdentity &id, std::optional<int> timeout_ms, bool boundaries_complete, bool allow_stream_sync,
+        std::optional<EventObservationBudget::TimePoint> now
+    ) {
+        if (!active_) return 0;
+        if (!owns(id)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (submitted_ && !consumed_) {
+            if (streams_[Caller] == nullptr && boundaries_complete) {
+                consumed_ = true;
+            } else if (tail_recorded_) {
+                bool complete = false;
+                if (now || !timeout_ms) {
+                    const int rc = ops_.query(events_[Tail], &complete);
+                    if (rc != 0) return rc;
+                }
+                if (!complete) {
+                    if (!timeout_ms) return std::nullopt;
+                    const auto step = tail_observation_budget_.wait_pending(*timeout_ms, now, [&](int budget_ms) {
+                        return ops_.wait(events_[Tail], budget_ms);
+                    });
+                    if (!step || *step != 0) return step;
+                }
+            } else {
+                if (!allow_stream_sync || !timeout_ms) return PTO_RUNTIME_ERR_INTERNAL;
+                // Partial enqueue has no tail proof. Both private streams and
+                // the borrowed caller may still name a fork or completion event.
+                int first = 0;
+                for (size_t i = 0; i < streams_.size(); ++i) {
+                    void *stream = streams_[i];
+                    if (stream == nullptr) continue;
+                    bool duplicate = false;
+                    for (size_t j = 0; j < i; ++j)
+                        duplicate = duplicate || streams_[j] == stream;
+                    if (duplicate) continue;
+                    const int rc = sync_(stream, *timeout_ms);
+                    if (first == 0) first = rc;
+                }
+                if (first != 0) return first;
+            }
+            consumed_ = true;
+        }
+        if (reference_.valid()) {
+            int rc = reference_.committed() ? fence_->release_wait_reference(reference_, Role::Caller) :
+                                              fence_->revoke_wait_reference(reference_);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
     int prepare_resources_locked(bool has_caller, bool aliases_aicpu) {
         for (size_t i = 0; i < events_.size(); ++i) {
             if (!has_caller && i != Fork) continue;
@@ -257,6 +268,7 @@ private:
     NativeRunIdentity identity_{};
     RunCompletionFence *fence_{nullptr};
     RunCompletionFence::WaitReference reference_;
+    EventObservationBudget tail_observation_budget_;
     bool active_{false};
     bool submitted_{false};
     bool tail_recorded_{false};

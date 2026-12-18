@@ -334,6 +334,21 @@ def test_allocate_request_round_trip_and_header_layout():
     assert decoded.payload_consumer_adapter_profile is AdapterProfile.HOST_VMM_COPY
 
 
+@pytest.mark.parametrize(
+    ("kind", "profile"),
+    [
+        (AdapterKind.DIRECT_MAP, AdapterProfile.HOST_VMM_COPY),
+        (AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_SVM_MAP),
+    ],
+)
+def test_allocate_refuses_mismatched_counter_adapter(kind, profile):
+    request = dataclasses.replace(
+        _allocate_request(), counter_consumer_adapter_kind=kind, counter_consumer_adapter_profile=profile
+    )
+    with pytest.raises(RegionControlError, match="COUNTER consumer adapter"):
+        encode_request(request, staged_capacity=ALLOCATE_REPLY_BYTES)
+
+
 def test_release_request_round_trip_has_empty_body():
     staged = encode_request(_release_request(), staged_capacity=72)
     magic, request_bytes, operation, session, transaction_id, provider_len, initiator_len = struct.unpack_from(

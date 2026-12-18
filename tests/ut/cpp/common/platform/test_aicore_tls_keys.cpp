@@ -62,20 +62,18 @@ void aicore_execute(Runtime *, int, CoreType) {
     const int before = pthread_writes.load();
     set_aicore_profiling_flag(17);
     EXPECT_EQ(get_aicore_profiling_flag(), 17u);
-    set_aicore_report_epoch(73);
-    EXPECT_EQ(get_aicore_report_epoch(), 73u);
     EXPECT_EQ(pthread_writes.load(), before) << "running setters must not write pthread TLS";
 }
-#if TEST_TLS_KEY_COUNT == 6
+#if TEST_TLS_KEY_COUNT == 5
 extern "C" std::remove_pointer_t<SimA2a3CoreEntryFn> aicore_execute_wrapper_checked;
 #else
 extern "C" std::remove_pointer_t<SimA5CoreEntryFn> aicore_execute_wrapper_checked;
 #endif
 static int invoke_wrapper(Runtime &runtime, bool (*ready)(void *, int), void *context) {
-#if TEST_TLS_KEY_COUNT == 6
-    return aicore_execute_wrapper_checked(&runtime, 0, CoreType::AIC, 0, 0, 0, 0, 0, ready, context);
+#if TEST_TLS_KEY_COUNT == 5
+    return aicore_execute_wrapper_checked(&runtime, 0, CoreType::AIC, 0, 0, 0, 0, ready, context);
 #else
-    return aicore_execute_wrapper_checked(&runtime, 0, CoreType::AIC, 0, 0, 0, 0, 0, 0, 0, ready, context);
+    return aicore_execute_wrapper_checked(&runtime, 0, CoreType::AIC, 0, 0, 0, 0, 0, 0, ready, context);
 #endif
 }
 TEST(AicoreTlsBinding, FailedBindingNeverEntersExecutor) {
@@ -234,7 +232,6 @@ int partial_failure(size_t free_slots) {
 }  // namespace
 
 TEST(AicoreTlsKeysDeathTest, PartialCreationRollsBackBeforeModuleUnload) {
-    // Covers every failure position in both the six-key and ten-key owners.
     for (size_t free_slots = 0; free_slots < TEST_TLS_KEY_COUNT; ++free_slots) {
         SCOPED_TRACE(free_slots);
         ASSERT_EXIT(_exit(partial_failure(free_slots)), ::testing::ExitedWithCode(0), "");

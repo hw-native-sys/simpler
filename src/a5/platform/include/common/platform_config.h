@@ -44,6 +44,8 @@ constexpr int PLATFORM_CORES_PER_BLOCKDIM = 3;
 constexpr int PLATFORM_AIC_CORES_PER_BLOCKDIM = 1;
 constexpr int PLATFORM_AIV_CORES_PER_BLOCKDIM = 2;
 constexpr uint32_t PLATFORM_SSBUF_SIZE = 3 * 1024;
+// Bootstrap marker shared between the Host, AICPU and AICore.
+constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 
 /**
  * Maximum AICPU scheduling threads
@@ -52,10 +54,8 @@ constexpr uint32_t PLATFORM_SSBUF_SIZE = 3 * 1024;
 constexpr int PLATFORM_MAX_AICPU_THREADS = 5;
 
 /**
- * Default active AICPU thread count when aicpu_thread_num is left at 0 (auto):
- * 1 orchestrator + 4 schedulers. Keep this distinct from the active upper
- * bound even while both values are 5; the two settings have different runtime
- * semantics and match the A2/A3 platform contract.
+ * Target active AICPU thread count. The platform caps it at the number
+ * of stably reachable CPUs and requires at least two.
  */
 constexpr int PLATFORM_DEFAULT_AICPU_THREAD_NUM = 5;  // 1 orch + 4 sched
 
@@ -214,15 +214,15 @@ constexpr int PLATFORM_PROF_ORCH_BUFFERS_PER_THREAD = 8;
  * here would allocate 4 MB to hold 11 KB.
  *
  * A bind has one producer per thread that records: the submitting thread plus one
- * per concurrently-recorded Graph Definition. Each claims whole buffers and fills
+ * per concurrently recorded Graph. Each claims whole buffers and fills
  * them alone, so `PLATFORM_HOST_PHASE_BUFFERS` must exceed the producer count or
  * a producer is denied a buffer and its records are dropped. The recorder pool
- * caps itself at GRAPH_MAX_DEFINITIONS (16) threads, so 17 producers is the
+ * caps itself at MAX_RECORDED_GRAPHS_PER_RUN (16) threads, so 17 producers is the
  * ceiling; the buffer count is above that so a producer whose first buffer fills
  * can chain another.
  *
  * Per-buffer capacity is what a producer holds before chaining, not what a bind
- * needs: the widest observed single producer is a 1-Definition workload's lone
+ * needs: the widest observed single producer is a 1-Graph workload's lone
  * recorder at ~1900 records, which chains four 512-record buffers.
  */
 constexpr int PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER = 512;
@@ -297,6 +297,7 @@ inline double cycles_to_us(uint64_t cycles) {
 #define SIMPLER_DFX_FLAG_PMU (1u << 2)
 #define SIMPLER_DFX_FLAG_DEP_GEN (1u << 3)
 #define SIMPLER_DFX_FLAG_SCOPE_STATS (1u << 4)
+#define SIMPLER_DFX_FLAG_L0_SWIMLANE (1u << 6)
 #define SIMPLER_GET_DFX_FLAG(flags, bit) ((((uint32_t)(flags)) & ((uint32_t)(bit))) != 0u)
 #define SIMPLER_SET_DFX_FLAG(flags, bit) ((flags) |= (uint32_t)(bit))
 #define SIMPLER_CLEAR_DFX_FLAG(flags, bit) ((flags) &= ~((uint32_t)(bit)))
@@ -492,6 +493,17 @@ constexpr uint32_t REG_SPR_CTRL_OFFSET = 0x0;             // AICore internal CTR
 
 // Exit signal for AICore shutdown
 constexpr uint32_t AICORE_EXIT_SIGNAL = 0x7FFFFFF0;
+// A calendar lifecycle word advances the START generation in bits 1–30 on each launch.
+// EXIT sets the low bit.
+constexpr uint32_t AICORE_LIFECYCLE_EXIT_BIT = 1U;
+constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = 0x7ffffffeU;
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint32_t aicore_lifecycle_next_start(uint32_t previous) {
+    return (previous + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
+}
 
 // Physical core ID mask for get_coreid()
 constexpr uint32_t AICORE_COREID_MASK = 0x0FFF;
@@ -529,6 +541,15 @@ constexpr uint32_t REG_MMIO_PMU_CNT6_IDX_OFFSET = 0x2518;    // Event selector f
 constexpr uint32_t REG_MMIO_PMU_CNT7_IDX_OFFSET = 0x251C;    // Event selector for CNT7
 constexpr uint32_t REG_MMIO_PMU_CNT8_IDX_OFFSET = 0x2520;    // Event selector for CNT8 (a5 only)
 constexpr uint32_t REG_MMIO_PMU_CNT9_IDX_OFFSET = 0x2524;    // Event selector for CNT9 (a5 only)
+
+constexpr uint32_t REG_MMIO_L0_EN_OFFSET = 0x00C4;
+constexpr uint32_t REG_MMIO_L0_GLOBAL_EN_OFFSET = 0xB000;
+constexpr uint32_t REG_MMIO_L0_BUF_LEN_OFFSET = 0xB004;
+constexpr uint32_t REG_MMIO_L0_GLITCH_FILTER_OFFSET = 0xB008;
+constexpr uint32_t REG_MMIO_L0_BASE_LO_OFFSET = 0xB00C;
+constexpr uint32_t REG_MMIO_L0_BASE_HI_OFFSET = 0xB010;
+constexpr uint32_t REG_MMIO_L0_WPTR_OFFSET = 0xB01C;
+constexpr uint32_t REG_MMIO_L0_SAMP_WRT_OFFSET = 0xB028;
 
 // PMU_CTRL_0 enable value: GLB_PMU_EN | (USER_PMU_MODE_EN << 1) | (SAMPLE_PMU_MODE_EN << 2)
 constexpr uint32_t REG_MMIO_PMU_CTRL_0_ENABLE_VAL = 0x7;
@@ -585,6 +606,14 @@ enum class RegId : uint8_t {
     PMU_CNT7_IDX = 28,
     PMU_CNT8_IDX = 29,
     PMU_CNT9_IDX = 30,
+    L0_EN = 31,
+    L0_GLOBAL_EN = 32,
+    L0_BUF_LEN = 33,
+    L0_GLITCH_FILTER = 34,
+    L0_BASE_LO = 35,
+    L0_BASE_HI = 36,
+    L0_WPTR = 37,
+    L0_SAMP_WRT = 38,
 };
 
 static_assert(
@@ -663,6 +692,22 @@ constexpr uint32_t reg_offset(RegId reg) {
         return REG_MMIO_PMU_CNT8_IDX_OFFSET;
     case RegId::PMU_CNT9_IDX:
         return REG_MMIO_PMU_CNT9_IDX_OFFSET;
+    case RegId::L0_EN:
+        return REG_MMIO_L0_EN_OFFSET;
+    case RegId::L0_GLOBAL_EN:
+        return REG_MMIO_L0_GLOBAL_EN_OFFSET;
+    case RegId::L0_BUF_LEN:
+        return REG_MMIO_L0_BUF_LEN_OFFSET;
+    case RegId::L0_GLITCH_FILTER:
+        return REG_MMIO_L0_GLITCH_FILTER_OFFSET;
+    case RegId::L0_BASE_LO:
+        return REG_MMIO_L0_BASE_LO_OFFSET;
+    case RegId::L0_BASE_HI:
+        return REG_MMIO_L0_BASE_HI_OFFSET;
+    case RegId::L0_WPTR:
+        return REG_MMIO_L0_WPTR_OFFSET;
+    case RegId::L0_SAMP_WRT:
+        return REG_MMIO_L0_SAMP_WRT_OFFSET;
     }
     return 0;  // unreachable: all RegId cases handled above
 }

@@ -14,7 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "host/profiling_copy.h"
 #include "support/test_task_id.h"
 
@@ -154,7 +154,7 @@ protected:
         tracked_buffer_source = nullptr;
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         collector.finalize(nullptr, release);
         std::filesystem::remove_all(root);
     }
@@ -167,7 +167,7 @@ protected:
 
     void begin(uint64_t epoch) {
         collector.begin_run(root.string(), DumpArgsLevel::FULL, epoch);
-        set_platform_run_result(0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     }
 
@@ -299,7 +299,7 @@ TEST_P(ArgsDumpReadFailure, UnattributableOrMalformedHeldBufferLeavesLossCountIn
     ASSERT_EQ(record(42), 0);
     auto *buffer = reinterpret_cast<DumpMetaBuffer *>(get_dump_buffer_state(device, 0)->current_buf_ptr);
     if (GetParam()) {
-        buffer->run_epoch++;
+        buffer->recording_key++;
     } else {
         buffer->count = PLATFORM_DUMP_RECORDS_PER_BUFFER + 1;
     }
@@ -332,7 +332,7 @@ TEST_P(ArgsDumpReadFailure, FailedReadCannotRecoverCachedRecordsAndCanRetry) {
         EXPECT_EQ(dump_arg_record(0, info), 0);
     };
     collector.begin_run((root / "old").string(), DumpArgsLevel::FULL, 11);
-    set_platform_run_result(0, 11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     dump_args_init(1, DumpArgsLevel::FULL);
     record(11);
     tracked_buffer_source = reinterpret_cast<const void *>(get_dump_buffer_state(device, 0)->current_buf_ptr);
@@ -341,13 +341,13 @@ TEST_P(ArgsDumpReadFailure, FailedReadCannotRecoverCachedRecordsAndCanRetry) {
     ASSERT_NE(last_buffer_shadow, nullptr);
 
     collector.begin_run((root / "new").string(), DumpArgsLevel::FULL, 22);
-    set_platform_run_result(0, 22);
+    simpler::dfx::device_execution::current.recording_key = 22;
     dump_args_init(1, DumpArgsLevel::FULL);
     record(42);
     // Matching identity isolates the copy-result guard from the epoch guard:
     // cached bytes alone are not evidence that a recovery read succeeded.
-    static_cast<DumpMetaBuffer *>(last_buffer_shadow)->run_epoch = 22;
-    get_dump_buffer_state(host, 0)->run_epoch = 22;
+    static_cast<DumpMetaBuffer *>(last_buffer_shadow)->recording_key = 22;
+    get_dump_buffer_state(host, 0)->recording_key = 22;
     refused_source =
         GetParam() ? device : reinterpret_cast<const void *>(get_dump_buffer_state(device, 0)->current_buf_ptr);
     refused_copies = 0;
@@ -445,7 +445,7 @@ TEST_P(ArgsDumpMultiLaneReadFailure, UnknownLanePreservesOtherLaneKnownLossCount
     record_tensor(1, 42);
     const int unknown_lane = GetParam() ? 1 : 0;
     auto *unknown_state = get_dump_buffer_state(device, unknown_lane);
-    unknown_state->run_epoch = 72;
+    unknown_state->recording_key = 72;
     unknown_state->run_dropped_record_count = 3;
     get_dump_buffer_state(device, 1 - unknown_lane)->run_dropped_record_count = 7;
 
@@ -529,7 +529,7 @@ TEST_P(ArgsDumpReadFailure, RecordedCloseReplacesAFailedCursorSnapshotAfterReade
         return std::thread(std::move(fn));
     });
     ASSERT_TRUE(collector.begin_recorded_window(9951, root.string(), DumpArgsLevel::FULL));
-    set_platform_run_result(0, 9951);
+    simpler::dfx::device_execution::current.recording_key = 9951;
     dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     ASSERT_EQ(record(41), 0);
     dump_args_flush(0);
@@ -561,7 +561,7 @@ TEST_P(ArgsDumpReadFailure, FailedCutRetirementNeverReusesStorageUnderAnUnacknow
         return std::thread(std::move(fn));
     });
     ASSERT_TRUE(collector.begin_recorded_window(9961, root.string(), DumpArgsLevel::FULL));
-    set_platform_run_result(0, 9961);
+    simpler::dfx::device_execution::current.recording_key = 9961;
     dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     collector.quiesce();
     cursor_collector = &collector;

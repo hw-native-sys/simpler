@@ -9,8 +9,8 @@ For the broader picture see
 kernels sit in the L0–L6 layering),
 [task-flow.md](task-flow.md) (end-to-end task data flow), and
 [chip-level-arch.md](chip-level-arch.md) (Host / AICPU / AICore tiers).
-The kernel-author contract for the `host_build_graph` runtime is not
-covered here; this guide is `tensormap_and_ringbuffer`-specific.
+The SPMD argument layout below is specific to `tensormap_and_ringbuffer`.
+The register-state contract also applies to `host_build_graph`.
 
 ---
 
@@ -42,6 +42,19 @@ The constants live in
 [`src/{a2a3,a5}/runtime/tensormap_and_ringbuffer/common/intrinsic.h`](../src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h);
 treat them as private to the runtime and always go through the
 accessor functions defined in that header.
+
+### Register state at incore entry
+
+On A2/A3 and A5 hardware, both TMR and HBG initialize registers before each
+callable. An AIV starts in Normal mode with a full vector mask. A callable
+that needs Count mode switches to it and writes the element count.
+An AIC starts with zero padding and, on A2/A3, the full L1 range for 3D
+loads. On A5, the GM-to-L1 (AIC) and GM-to/from-UB (AIV) copy loops start
+with one inner and one outer iteration. Atomic accumulation starts disabled
+on both core types. A5 preserves the active PMU enable bit (`CTRL[0]`) and
+the floating-point saturation policy (`CTRL[48]`). It sets bits 60 and 3
+to their SDK defaults of one, clears the remaining writable CTRL bits,
+and resets `ST_ATOMIC_CFG` to `0x24` with accumulation disabled.
 
 ### Reporting invalid kernel data (A2/A3 TMR)
 
@@ -144,8 +157,21 @@ communication window. Cleanup cannot interrupt a kernel blocked inside `TWAIT`;
 the kernel must return before the finalizer can drain its records. Use
 cooperative polling or deferred completion for waits that require cancellation.
 
-SDMA and registered counters are covered locally; cross-rank cancellation,
-HBG and A5 require their own protocols. Checks belong before the unsafe
+For A2/A3 TMR ChipWorkers directly managed by the same local L3 Worker, a
+failed task requests cancellation of the other active tasks in that L3 run.
+The parent checks each mailbox entry's identity before publishing the request.
+The native wait sets the cancellation flag in the active invocation's private
+result storage. AICPU polls it even while scheduling makes progress. After a
+cancellation attempt the runner discards the storage at last use.
+The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
+an earlier local error already owns the primary result. This is a runtime
+status, not an additional value accepted by `report_kernel_error`.
+
+Cancellation uses the same cooperative core exit and registered-request drain.
+It does not manufacture missing notifications, prove remote retirement, or
+make a failed Worker reusable. AICPU/stream failure and failed-output isolation
+remain in force. Remote or nested L3 propagation, HBG, A5 and direct Kernel
+mode require separate cancellation protocols. Checks belong before the unsafe
 operation and must respect the operator's valid shape, masking, and index
 semantics. The runtime does not insert checks into existing kernels.
 
@@ -161,7 +187,7 @@ shared by every incore kernel on the Worker:
 | `get_block_idx(args)` | logical block index in `[0, block_num)` | per-dispatch | `LocalContext.block_idx` |
 | `get_block_num(args)` | total logical blocks for this task | per-dispatch | `LocalContext.block_num` |
 | `get_sub_block_id(args)` | AIV lane in cluster (0 = AIV0, 1 = AIV1) | per-core, init once | `GlobalContext.sub_block_id` |
-| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker init (SDMA-enabled) | `GlobalContext.dma_workspace[kind]` |
+| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker lifetime | A5 HBG uses `PercounterControl`. TMR and A2/A3 HBG use `GlobalContext`. |
 | `get_l2_cache_offset(args)` | distance to this device's nocache GM alias, or zero | Worker init | `GlobalContext.l2_cache_offset` |
 
 `sub_block_id` is **only meaningful for AIV kernels in MIX tasks**.
@@ -172,15 +198,21 @@ binary and use `sub_block_id` to pick which half of the work they own
 
 The scheduler initialises `GlobalContext.sub_block_id` once per AIV core at
 startup, based on each core's position in its cluster
-(`scheduler_cold_path.cpp::SchedulerContext::init`). It also copies the
-async-DMA workspace addresses from `KernelArgs` into
-`GlobalContext.dma_workspace`.
-Async-DMA is opt-in per Worker: construct the Worker with `enable_sdma=True`
-and the runtime provisions the SDMA workspace once at init, latches its address
-into `KernelArgs`, and injects it into every run's `GlobalContext`. A Worker
-that does not opt in creates no SDMA streams, and `get_dma_workspace` returns
-`nullptr`. Provisioning fails fast (Worker init raises) on a platform/runtime
-without support for the requested workspace kind. Every event submitted through the workspace must be waited
+(`scheduler_cold_path.cpp::SchedulerContext::init`).
+
+TMR and A2/A3 HBG copy the resident DMA workspace addresses into each core's
+`GlobalContext`. On A5 HBG the AICPU publishes the slots in `PercounterControl`
+before START. The kernel reads them through its lane's image pointer, even for
+tasks that never request deferred completion.
+
+Use `enable_sdma=True` on A2/A3 onboard or on either simulator. On `a5sim`,
+the [HBG example](../examples/a5/host_build_graph/prefetch_async_demo/) and
+[TMR example](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+exercise address injection with inert scratch. A5 onboard rejects the Worker
+option. Its [communication-domain workspace](comm-domain.md#4-backends)
+is accessed through `CommContext` and does not populate the Worker slot.
+
+Every event submitted through the workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
 mechanism.
 An invalid kind or unprovisioned slot returns `nullptr` and must not be used to
@@ -193,6 +225,31 @@ zero means that the device exposes no nocache alias and leaves an address
 unchanged. See [L2 Cache Bypass](l2-cache-bypass.md) for the native CANN
 delivery path, why it cannot configure a text-only incore payload, and the
 remaining PTOAS handoff.
+
+### Enabling deferred completion on A5 HBG
+
+Use `args.launch_spec.set_may_defer(true)` for a task that can call
+`get_async_ctx` to register deferred completion. A MIX launch must enable
+the option if any participating role can register it. The default is `false`.
+
+With the declaration set to `false`, the calendar skips checking for
+deferred completion from that producer. Consumers still wait on their
+other inputs, including any deferred completion from other producers.
+Calling `get_async_ctx` without enabling deferred completion reports
+`SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED`.
+
+### External ordering constraints on A5 HBG
+
+Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
+for a remote signal, including tasks recorded inside a Graph. Mark both ends
+when the local DAG cannot express their ordering. In a phase with an anchor,
+the planner keeps partial barriers justified by DAG dependencies and skips
+optional waits between independent branches. This includes collecting Cube
+returns across Vector lanes and aligning a Cube exit with an unrelated MIX.
+For ordinary tasks the anchor also preserves submission order relative to
+Graph invocations in cold and trained calendars. Use DAG edges for local
+dependencies. A synchronous task can need an anchor even when `may_defer`
+is false.
 
 ### Logical vs physical block_dim
 
@@ -209,7 +266,9 @@ When the device reports 24 clusters and a task requests one logical block,
 that task does not execute once on every physical cluster. Multiple logical
 blocks can be dispatched in batches as compatible cores become available.
 `require_sync_start` requests admission of one task's fitting cohort; it does
-not reserve resources for another task or a remote producer. See the
+not reserve resources for another task or a remote producer. Cohort blocks
+can enter at different times. A kernel that requires a rendezvous between
+blocks must perform that synchronization itself. See the
 [TMR task dependency and progress constraints](aicore-kernel-programming/task-progress.md)
 before adding waits between logical blocks or tasks.
 
@@ -355,27 +414,31 @@ the lane split explicitly with `setEntryOffset` computed inline from
 ## 4. The AICore loader runs a linked `.text`
 
 simpler loads a kernel by copying the **literal `.text` section bytes** and
-jumping to offset 0. To make those bytes self-contained,
-[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) links
-each compiled object with `ld.lld` (`-e kernel_entry`) before
-[`elf_parser.extract_text_section`](../simpler_setup/elf_parser.py) takes the
-payload. Linking is what:
+jumping to offset 0. On A2/A3 and A5,
+[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) uses
+`-ffunction-sections` to give `kernel_entry` its own input section. It passes
+`-e kernel_entry` to `ld.lld` to set the ELF entry address. A linker script
+places `.text.kernel_entry` before the remaining code in the output `.text`.
+Symbol ordering alone can leave other code ahead of the entry in large images.
 
-- applies ELF relocations (`.rela.text`), and
-- folds out-of-line template instantiations (`.text._Z*` COMDAT groups) into
-  the single output `.text`.
+The linker applies ELF relocations (`.rela.text`) and folds out-of-line
+template instantiations (`.text._Z*` COMDAT groups) into the same `.text`.
+Changing `--image-base` leaves the position-independent `.text` bytes
+unchanged. The device load address must still satisfy the section's
+`sh_addralign` and the loader's minimum alignment of 16 bytes.
 
-The linked image is position-independent — `--image-base` does not change the
-emitted `.text` — so the loader can place it anywhere.
+[`extract_text_section`](../simpler_setup/elf_parser.py) rejects these
+sections by type and name, so custom section names can escape the checks.
 
-`extract_text_section` still refuses an image that carries either, and also one
-whose `kernel_entry` is not at the start of `.text` (the loader would enter the
-wrong function). Reaching one of those now means the **link** left the image
-incomplete — an undefined symbol kept as a relocation, or out-of-line code the
-linker placed ahead of the entry point — not that a kernel merely needs
-inlining. The alternative, loading a binary whose `BL`/`B` targets are left as
-`imm26 = 0`, branches to garbage on device: CANN 507018 watchdog timeouts or
-silently-wrong partial output (issue #900, PR #830 / issue #831).
+- `SHT_PROGBITS` sections named `.text.*`
+- `SHT_RELA` sections whose names start with `.rela.text`
+- Nonempty `SHT_PROGBITS` sections with `SHF_ALLOC` named `.rodata` or `.rodata.*`
+
+When the ELF symbol table contains `kernel_entry`, the parser also checks
+that it belongs to `.text` and points to its first byte. An offset entry
+would send the loader to the wrong function. Unresolved `BL`/`B` instructions with
+`imm26 = 0` can cause CANN 507018 watchdog timeouts or silently incorrect
+partial output (issue #900, PR #830 / issue #831).
 
 What linking does and does not rescue:
 
@@ -474,6 +537,40 @@ sums into the existing `NotifPerfResult`. Build the producer once
 with `-DCCE_AICORE_ARCH=dav-c220-cube` for AIC and once with
 `-DCCE_AICORE_ARCH=dav-c220-vec` for AIV; both findings need the
 AIC/AIV comparison to be meaningful.
+
+## Reporting invalid kernel data
+
+In A2/A3 TMR, check data-dependent indices before using them to compute a
+memory address, or before publishing a computed index as an output. Apply the
+operator's valid-row and mask rules before the check. Pass the argument number
+and bounds when the caller needs the offending value.
+
+```cpp
+#include "kernel_error_api.h"
+
+// Inside kernel_entry, after reading a valid row's signed index.
+if (index < 0 || index >= vocab_size) {
+    auto ctx = get_async_ctx(args);
+    KernelErrorDetail detail{index, 0, vocab_size, 0};  // argument 0, upper bound exclusive
+    report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE, detail);
+    return;
+}
+```
+
+The two-argument form reports just the error code. A negative `arg_index`
+also reports the code alone. The first report wins, including its choice
+of whether to supply argument details. The scheduler associates
+the failure with its task, function and block before consumers can run. In
+Program mode the Host can read the original error from that execution's result.
+In Kernel mode the framework observes failure when it synchronizes the
+execution stream or replays the captured graph. A kernel waiting for a peer
+can poll `kernel_cancel_requested(ctx)` from `kernel_cancellation_api.h` and
+return when cancellation is requested.
+
+After a failed dispatch the caller stops submitting dependent work. The
+runtime retains buffers and communication resources while a participant or
+asynchronous request may still use them. Successful work on a new stream
+only establishes the health of that particular operation.
 
 ## 6. Related
 

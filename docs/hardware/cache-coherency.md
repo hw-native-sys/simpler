@@ -25,10 +25,18 @@ and a5 has a stronger DMA/HBM coherency model:
 | **AICore** (AIC / AIV / MIX) | **Yes** | **No** | **No** |
 | Host DMA (`rtMemcpy` from host RAM) | No | **Yes** | **No** |
 | SDMA engine (device-side DMA) | No (assumed) | **Yes** | **No** |
-| Device writes to RDMA/URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
+| Device writes to RDMA completion records (CQEs) | Conservatively treated as non-coherent for A3 IN_DIE | **Yes** | **No** |
+| Device writes to URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
 
-The RDMA/URMA backends are supported only on A5. A2/A3 is outside their
-supported platform scope; the corresponding cache-policy entries are not applicable.
+A3 TMR can build the optional IN_DIE RDMA backend. Its AICPU consumer
+invalidates each cache line before acquire-loading workspace metadata and CQEs,
+then writes back successful CQ/SQ tails, using the AICore/AICPU coherence contract
+for shared producer/consumer control memory. NIC doorbells use ordered volatile
+MMIO stores without atomics or cache maintenance. AIV only posts WQEs and never
+calls the provider's CQ-draining `Progress/Wait/Test` path. This is a
+conservative implementation policy, not a measured A3 NIC coherency guarantee.
+CQE atomic publication and reuse still require A3 hardware acceptance. URMA
+remains A5-only.
 
 These are AICPU-side data-cache rules, not instructions to flush an
 AICore L2 cache. The AICPU cache can contain an old copy of a GM address;
@@ -236,7 +244,7 @@ that code already assumes — it does not establish those preconditions:
   plain `Device-nGnRE` store carrying no release semantics of its own. No core can read
   its gate before its window opens.
 - **RELEASE after window-close.** The quiesce pass, then the CLOSE pass and its
-  readbacks, then `rmb()`, then the relaxed `post_close_release` stores
+  readbacks, then `rmb()`, then the relaxed release stores
   in `platform_retire_aicore_group`. The drain is what orders every store after
   the CLOSE it belongs to, so an open return gate is never paired with an open window.
 
@@ -246,13 +254,19 @@ releases the same gates is **not** established — the recovery path is untraced
 neither the premise nor the two edges above settle it. See
 [the exceptional-exit limit in the descriptor visibility investigation](../investigations/2026-09-runtime-descriptor-input-visibility-chain.md#exceptional-and-partial-exits-audited-separately).
 
-The AICore reads the release word with `acknowledge_aicore_cond_nonce_and_wait` in
-`src/a2a3/platform/onboard/aicore/inner_kernel.h`: bypass `ld_dev` loads followed
-by a final `dsb(DSB_DDR)`. The release word is permission-to-return. It shares an
+The AICore reads the release word with `acknowledge_aicore_cond_nonce_and_wait`
+or `acknowledge_aicore_exit_and_wait` in
+`src/a2a3/platform/onboard/aicore/inner_kernel.h`. Both use bypass `ld_dev`
+loads followed by a final `dsb(DSB_DDR)`. A5 HBG Calendar calls
+`wait_for_post_close_release` directly after publishing its EXIT response.
+The release word grants permission to return. It shares an
 AICPU-owned 64-byte line with `exit_request`. AICore publishes its response in
-COND, so no GM ACK field or AICore writeback shares this line.
+COND for the nonce protocol, in `Handshake::exit_ack` for A2/A3 TMR or in
+`Handshake::retired_lifecycle` for A5 HBG Calendar. Both GM responses use the
+Core's separate report line.
 `AicoreTeardownControl` has 64-byte size and alignment and requires matching
-host, AICPU and AICore builds.
+host, AICPU and AICore builds. See [runtime binary deployment](../developer-guide.md#runtime-binaries)
+for the A5 Calendar build and rollback requirements.
 
 ### Exit acknowledgement freshness
 
@@ -260,11 +274,105 @@ host, AICPU and AICore builds.
 current core has observed EXIT, and failure can precede its first IDLE. Waiting
 for IDLE or using one fixed exit marker does not establish current retirement.
 
-#### Unified COND nonce
+#### Startup publication and reuse
 
-A2/A3 and A5 HBG/TMR use `platform_retire_aicore_group` for Native, legacy and
-unstamped launches. Native report epochs still commit the current physical-core
-report; the epoch neither selects an exit protocol nor acknowledges retirement.
+Program and Kernel use the same report on every execution, including replay.
+On hardware the Host initializes each worker array once. The simulator
+initializes the live array on each run. AICore writes the physical ID, core
+type and any startup resets, orders those stores, then publishes
+`aicore_done` and writes back the line. AICPU waits for this marker and orders
+the payload reads before opening the register window. A5 HBG Calendar acquires
+each ready marker and issues one `rmb()` before reading the identities of that
+batch. Register-path launches reset
+the separate CPU-owned request and release gate before any READY or EXIT; A5 HBG
+Calendar launches clear them on first use or after wrap, backing change, growth,
+external slot mutation, cold close, startup abort or incomplete retirement.
+
+On the register paths, the AICPU retirement owner clears `aicore_done` and
+`aicpu_ready` after the core's final writeback, current exit acknowledgement
+and window close. On A5 HBG Calendar, each accepted AICore clears both
+markers before publishing its retirement ACK. AICPU clears any remaining
+markers only on released reports. In both cases the markers are clear before
+serialized reuse and the payload remains available for post-run diagnostics.
+
+An A5 Calendar lane that receives its explicit rejection after discovery has
+no retirement target. It withdraws its own `aicore_done` and writes back the
+line before returning. This leaves retirement unproved and the release gate
+closed. Reuse requires completion of both execution streams or confirmed
+device recovery.
+
+#### A2/A3 TMR exit
+
+`Handshake::exit_ack` is a 32-bit field on the Core-owned report line.
+AICore clears it before publishing `aicore_done` on **every** execution.
+After observing EXIT and draining preceding accesses it publishes
+`AICORE_EXIT_ACKNOWLEDGED`, writes back the line and performs no further
+SPR or report writes. AICPU checks this value only for claimed workers
+with accepted startup reports. It never resets a running Core's ACK.
+
+AICPU closes only acknowledged targets, reads back each close and drains
+the reads before publishing `AICORE_POST_CLOSE_RELEASE` to the separate
+CPU-owned `post_close_release` word. AICore bypass-polls that word and
+completes a final drain before returning. Silent targets remain open and
+unreleased.
+
+#### A5 HBG Calendar exit
+
+In A5 HBG Calendar mode (`lifecycle_notify_ != nullptr`), each accepted core publishes the
+full EXIT generation in `Handshake::retired_lifecycle`. This word occupies
+offset 40 of the core's 64-byte report line. The 64-bit `work_start_cycle`
+and `work_end_cycle` fields occupy offsets 24 and 32.
+
+At startup the core clears the ACK and both work-window endpoints.
+`OUT_OF_ORDER_STORE_BARRIER()` orders these stores and the identity fields
+before the nonzero `aicore_done` marker. The core writes back the line once
+with `dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` followed by `dsb(0)`.
+
+On normal completion, a `Start` lane derives `EXIT` directly from its
+observed `START` generation (`launch_signal | AICORE_LIFECYCLE_EXIT_BIT`) without
+polling SoC SRAM for `EXIT`. A pre-start `Retire` lane that observes `EXIT`
+before `START` skips execution and uses the observed `EXIT` word. Before writing
+`retired_lifecycle`, each accepted lane clears `aicpu_ready` and `aicore_done`,
+while any active `Start` lane writes its nonzero work-window endpoints into
+the same line. Each lane then orders these stores before `retired_lifecycle`
+with `OUT_OF_ORDER_STORE_BARRIER()`, writes back the report line once with
+`dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` and `dsb(0)`, and bypass-polls its own
+`post_close_release`. Idle `Start` lanes retain the `{0, 0}` endpoints from
+startup. A rejected lane acknowledges through its separate rejection slot and
+withdraws its `aicore_done` before returning.
+
+AICPU clears the release gates before `START` or early `EXIT` on first use, after
+incomplete retirement, wrap (`lifecycle_start == 0`), slot or gate backing
+change, worker count growth, external slot mutation, cold close or startup
+abort, and skips redundant zeroing across consecutive retired launches on the
+same lifecycle slot and gate array (when the lifecycle slot still holds the
+prior retired run's published word — even `START` after steady-state one-shot
+self-retire or odd `EXIT` after an `EXIT` broadcast). When `args_dump` and chip
+swimlane are inactive, AICPU partitions skip supervisor sink polling and
+unconditional `EXIT` broadcasts: `OneshotMonitor` monitors `lane_error`, Graph
+preparation failures, `sched_error_code`, and a two-stage progress watchdog
+during `platform_retire_calendar_handshake_group`, publishing `EXIT` on demand
+(`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT`) and arming the teardown deadline
+upon fault or stall so waiting peer cores can still retire. Runs with
+`args_dump` or chip swimlane retain supervisor completion polling and explicit
+`EXIT` broadcast. The helper checks each ACK with relaxed atomic loads against
+`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT` (or the broadcast word). Once
+all cores match or the shared deadline expires, the helper issues
+`std::atomic_thread_fence(std::memory_order_acq_rel)` and `rmb()` once for
+the group and sets `post_close_release` to that same odd `EXIT` generation with
+a relaxed atomic store for each matching core, distinguishing each release wave
+by generation parity and value instead of constant `1`. Calendar retirement
+skips register window closure and readback. When a released report has already
+self-cleared `aicore_done` and `aicpu_ready`, AICPU skips dirtying the line;
+otherwise (fallback or abnormal exit) it clears `aicore_done`, `aicpu_ready`,
+and `retired_lifecycle` before flushing. Unacknowledged cores remain with host
+recovery. COND-nonce fallback and A2/A3 TMR continue clearing release gates
+before launch and publishing `AICORE_POST_CLOSE_RELEASE` (`1`).
+
+#### COND nonce fallback
+
+A2/A3 HBG, A5 TMR and non-calendar A5 HBG (`lifecycle_notify_ == nullptr`)
+use a challenge in `platform_retire_aicore_group`.
 
 | Order | AICPU | AICore |
 | ----- | ----- | ------ |
@@ -280,18 +388,17 @@ Selection uses the actual target's old COND, rather than a global launch parity:
 a physical core can skip intervening launches. Only this physical core writes
 its COND, and a uniquely claimed retirement publishes one request.
 
-A5 HBG resident shutdown can broadcast EXIT before the partition's retirement
-helper publishes its request. The Core waits for the reserved request before
-echoing it; this ordering does not require a second protocol or a request
-update. Its pre-READY failure and local-watchdog paths wait for actual AICPU
-DMB EXIT before reading the control, because AICPU resets it before that signal.
-Thus a prior request or RELEASE cannot let an early failure acknowledge or return.
+Non-calendar A5 HBG fallback paths accept EXIT before the request arrives by
+waiting for the request without requiring a second protocol. Early-failure
+paths on `platform_retire_aicore_group` wait for actual AICPU EXIT before
+reading the reused control because AICPU resets it before that signal; thus a
+prior request or RELEASE cannot let an early failure acknowledge or return.
 
-The Core's completion barrier precedes the request load and dependent COND
-write. AICPU accepts the MMIO nonce match itself; there is no following GM ACK
-load, ACK-line invalidate, or AICore ACK-line initialization/writeback.
-The a2a3 descriptor retains its Host DMA maintenance below; A5 uses
-completion ordering without descriptor-wide cache operations.
+On COND nonce paths, the Core's completion barrier precedes the request load
+and dependent COND write, and AICPU accepts the MMIO nonce match directly
+without a following GM ACK load. The a2a3 descriptor retains its Host DMA
+maintenance below; A5 uses completion ordering without descriptor-wide cache
+operations.
 
 The protocol proves a response to this retirement request without requiring an IDLE
 observation. A silent core retains EXIT, its open window and its closed return
@@ -299,9 +406,13 @@ gate when the shared deadline expires; the original host recovery owns it.
 Descriptor reuse still requires the previous generation to have completed or
 been recovered. The nonce match does not make concurrent reuse valid.
 
-The gate protocol alone does not decide descriptor cache policy. On a2a3,
-the descriptor-wide `cache_invalidate_range` in `deinit` stays for the
-non-coherent Host DMA path. On A5, the broader GM coherence premise covers
+The A2/A3 Host DMA path still requires cache maintenance. Onboard TMR
+retirement threads clean and invalidate their released workers' reports and
+gates before publishing `RELEASED`. After a successful join, `deinit` covers
+only the unused suffix of those arrays. Simulation, incomplete or failed
+retirement and invalid counts require the full sweep.
+
+On A5, the broader GM coherence premise covers
 both incoming reads and outgoing completed AICPU writes, so neither side
 requires a descriptor clean/invalidate. Required completion and retirement
 ordering remains separate. The earlier, narrower audit is preserved in
@@ -367,13 +478,14 @@ clarified coherence contract; the a2a3 descriptor maintenance stays.
 ## The "SDMA → AICPU" path: a2a3 is conservative, a5 is coherent
 
 SDMA is a separate device-side DMA engine. On a2a3 it writes GM but is
-not known to snoop AICPU's data cache. Current a2a3 runtime code (see
-`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/sdma/sdma_completion_scheduler.h`
-and the SDMA-engine async-wait completion path in
-`runtime/async_wait.h` / `runtime/scheduler/scheduler.h`)
-**does** invalidate before reading SDMA-written counters and records,
-on the conservative assumption that SDMA is not in AICPU's coherency
-domain.
+not known to snoop AICPU's data cache. Both a2a3 runtimes invalidate the
+post-done record's cache line in `CompletionCondition::test()`, before
+`poll_completion`, and only for `SDMA_EVENT_RECORD`
+(`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h` and
+`src/a2a3/runtime/host_build_graph/runtime/async_wait.h`).
+SDMA-written counters are still invalidated on the async-wait poll path
+in each runtime's `runtime/scheduler/scheduler.h`. This is the
+conservative assumption that SDMA is not in AICPU's coherency domain.
 
 On a5, SDMA writes are coherent with AICPU reads, so the matching a5
 SDMA completion helpers do not invalidate or flush cache lines. The same

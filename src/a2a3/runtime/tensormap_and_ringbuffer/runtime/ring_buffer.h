@@ -31,8 +31,7 @@
  * Based on: docs/RUNTIME_LOGIC.md
  */
 
-#ifndef PTO_RING_BUFFER_H
-#define PTO_RING_BUFFER_H
+#pragma once
 
 #include <algorithm>
 #include <inttypes.h>
@@ -78,9 +77,7 @@ public:
     /**
      * Initialize the allocator with task ring and heap ring resources.
      *
-     * All pointer arguments are device addresses (live in SM / GM heap); this
-     * function only stores them, no dereferences, so it is safe to invoke
-     * from host code that constructs a prebuilt arena image.
+     * Store SM and heap addresses without reading the uninitialized SM counters.
      *
      * Production callers leave `initial_local_task_id` at 0: the SM ring
      * flow-control counters that current_index_ptr / last_alive_ptr point at
@@ -104,6 +101,11 @@ public:
         heap_base_ = heap_base;
         heap_size_ = heap_size;
         error_code_ptr_ = error_code_ptr;
+        reset_for_reuse(initial_local_task_id);
+    }
+
+    // The instance retains its ring and heap bindings across invocations.
+    void reset_for_reuse(int32_t initial_local_task_id = 0) {
         local_task_id_ = initial_local_task_id;
         heap_top_ = 0;
         heap_tail_ = 0;
@@ -467,7 +469,8 @@ private:
             LOG_ERROR("  2. Size the ring for the peak live-set retained behind the oldest open-scope task.");
         } else if (heap_blocked) {
             LOG_ERROR(
-                "  Increase heap (current: %" PRIu64 "); CallConfig.runtime_env.ring_heap=<bytes> (e.g. %" PRIu64 ")",
+                "  Increase heap (current: %" PRIu64
+                "); at worker init, set runtime_env.ring_heap=<bytes> (e.g. %" PRIu64 ")",
                 heap_size_, heap_size_ * 2
             );
             LOG_ERROR(
@@ -475,7 +478,8 @@ private:
             );
         } else {
             LOG_ERROR(
-                "  Increase task window (current: %d); CallConfig.runtime_env.ring_task_window=<pow2> (e.g. %d)",
+                "  Increase task window (current: %d); at worker init, set runtime_env.ring_task_window=<pow2> (e.g. "
+                "%d)",
                 window_size_, active_tasks * 2
             );
             LOG_ERROR(
@@ -525,14 +529,15 @@ struct FaninPool {
         error_code_ptr = in_error_code_ptr;
     }
 
-    void reset_for_reuse(std::atomic<int32_t> *in_error_code_ptr) {
+    void reset_for_reuse() {
         top = 1;
         tail = 1;
         high_water = 0;
         reclaim_task_cursor = 0;
         base[0].clear();
-        error_code_ptr = in_error_code_ptr;
     }
+
+    bool is_clean_for_reuse() const { return top == 1 && tail == 1 && high_water == 0 && reclaim_task_cursor == 0; }
 
     void reclaim(SharedMemoryRingHeader &ring, int32_t sm_last_task_alive);
 
@@ -551,7 +556,7 @@ struct FaninPool {
             LOG_ERROR("Solution:");
             LOG_ERROR("  Increase fanin spill pool capacity (current: %d, recommended: %d).", capacity, capacity * 2);
             LOG_ERROR("  Compile-time: CHIP_DEP_LIST_POOL_SIZE in runtime_types.h");
-            LOG_ERROR("  Per task:     CallConfig.runtime_env.ring_dep_pool=%d", capacity * 2);
+            LOG_ERROR("  At worker init, set runtime_env.ring_dep_pool=%d", capacity * 2);
             LOG_ERROR("========================================");
             if (error_code_ptr) {
                 int32_t expected = SIMPLER_ERROR_NONE;
@@ -706,15 +711,16 @@ struct DepListPool {
         error_code_ptr = in_error_code_ptr;
     }
 
-    void reset_for_reuse(std::atomic<int32_t> *in_error_code_ptr) {
+    void reset_for_reuse() {
         top = 1;
         tail = 1;
         high_water = 0;
         last_reclaimed = 0;
         base[0].slot_state = nullptr;
         base[0].next = nullptr;
-        error_code_ptr = in_error_code_ptr;
     }
+
+    bool is_clean_for_reuse() const { return top == 1 && tail == 1 && high_water == 0 && last_reclaimed == 0; }
 
     /**
      * Reclaim dead entries based on the slot state dep_pool_mark.
@@ -759,7 +765,7 @@ struct DepListPool {
             LOG_ERROR("Solution:");
             LOG_ERROR("  Increase dep pool capacity (current: %d, recommended: %d).", capacity, capacity * 2);
             LOG_ERROR("  Compile-time: CHIP_DEP_LIST_POOL_SIZE in runtime_types.h");
-            LOG_ERROR("  Per task:     CallConfig.runtime_env.ring_dep_pool=%d", capacity * 2);
+            LOG_ERROR("  At worker init, set runtime_env.ring_dep_pool=%d", capacity * 2);
             LOG_ERROR("========================================");
             if (error_code_ptr) {
                 int32_t expected = SIMPLER_ERROR_NONE;
@@ -820,5 +826,3 @@ struct ChipRingSet {
     TaskAllocator task_allocator;
     FaninPool fanin_pool;
 };
-
-#endif  // PTO_RING_BUFFER_H

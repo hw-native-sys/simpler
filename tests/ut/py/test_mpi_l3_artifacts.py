@@ -114,7 +114,7 @@ class _SessionComm:
         self.statuses.append(value)
         if self.on_gate is not None:
             self.on_gate(len(self.statuses))
-        peer = (1, True, "")
+        peer = (1, True, value[2] if value[1] else "")
         if len(self.statuses) == self.failure_gate:
             peer = (1, False, "peer injected failure")
         return [value, peer]
@@ -189,10 +189,12 @@ def session_harness(monkeypatch, tmp_path):
 
     class InnerWorker:
         def __init__(self, **kwargs):
+            self.level = kwargs["level"]
             self.initialized = False
             state.worker = self
 
-        def init(self, *, _startup_deadline):
+        def init(self, *, runtime_env, _startup_deadline):
+            self.runtime_env = runtime_env
             assert threading.current_thread() is threading.main_thread()
             self.startup_deadline = _startup_deadline
             events.append("init")
@@ -333,6 +335,7 @@ def test_parent_manifest_contains_descriptors_and_rank_specific_hooks(monkeypatc
     artifact, _payload = _archive(tmp_path)
     hook = api.NodeStartupHook("user_module:prepare", {"local_device": 0})
     worker = Worker(level=4, num_sub_workers=0)
+    worker._runtime_env = worker_mod.RuntimeEnv(ring_task_window=64)
     worker.add_mpirun_worker_group(_spec(startup_artifacts=(artifact,), startup_hooks_by_rank=(hook, None)))
     mailbox = _Mailbox([])
     worker._worker = MagicMock()
@@ -350,6 +353,8 @@ def test_parent_manifest_contains_descriptors_and_rank_specific_hooks(monkeypatc
         assert manifest["startup_artifacts"] == [artifact.to_manifest()]
         assert manifest["rank_manifests"][0]["startup_hook"] == hook.to_manifest()
         assert manifest["rank_manifests"][1]["startup_hook"] is None
+        for rank in manifest["rank_manifests"]:
+            assert rank["runtime_env"]["ring_task_window"] == [64] * 4
         assert "payload" not in manifest["startup_artifacts"][0]
         assert "cache_root" not in json.dumps(manifest)
     finally:
@@ -437,6 +442,12 @@ def test_manifest_rejects_aggregate_artifacts_before_broadcast(monkeypatch, tmp_
         with pytest.raises(RuntimeError, match="artifact.*(count|total).*limit"):
             mpi_l3_session._load_group_manifest_from_rank0(comm, str(manifest_path))
     assert root.envelope is not None and root.envelope[0] is False
+
+
+def test_group_session_delivers_rank_runtime_capacities(session_harness):
+    session_harness.manifest["runtime_env"] = {"ring_task_window": [8, 16, 32, 64]}
+    assert session_harness.run() == 0
+    assert session_harness.worker.runtime_env.ring_task_window == [8, 16, 32, 64]
 
 
 def test_archive_is_active_before_real_dispatcher_import(session_harness, tmp_path, monkeypatch):
@@ -534,6 +545,21 @@ def test_peer_failure_at_each_stage_blocks_ready_and_later_stages(session_harnes
     assert "worker_close" in state.events and state.mailbox.closed
 
 
+def test_mixed_task_protocol_fails_in_shared_startup_stage_before_hook(session_harness):
+    class OlderPeer(_SessionComm):
+        def allgather(self, value):
+            self.statuses.append(value)
+            return [value, (1, True, "")]
+
+    state = session_harness
+    comm = OlderPeer()
+    assert state.run(comm) == 1
+    assert not state.mailbox.ready
+    assert "init" not in state.events
+    assert "incompatible MPI group task coordination protocol" in state.mailbox.terminal_reason()
+    assert comm.statuses[-1][1] is False
+
+
 @pytest.mark.parametrize("stage", ["artifact", "registry", "hook", "init"])
 def test_local_startup_error_names_rank_and_stage_and_stops_before_ready(
     session_harness, hook_module, monkeypatch, tmp_path, stage
@@ -603,7 +629,8 @@ def test_wedged_processor_exits_rank_without_closing_live_hook_state(
         context.inner_worker.close = lambda: worker_closed.write_text("closed", encoding="utf-8")
         return HookState()
 
-    def stalled_processor(connection, *args):
+    def stalled_processor(connection, *args, cancellation):
+        assert cancellation is not None
         connection.sendall(encode_frame(FrameHeader(FrameType.HELLO, 11, 3, 0), b""))
         threading.Event().wait(10.0)
 

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include "common/core_type.h"
@@ -19,22 +20,54 @@
 #include "common/platform_config.h"
 
 class Runtime;
-struct AicpuThreadLifecycleTrace;
 class AicoreLifecycleTestPeer;
+struct AicoreTeardownControl;
 
 class AicoreLifecycle {
 public:
+    static constexpr int32_t kMaxWorkers = 108;
+
+    struct alignas(64) PartitionDiscoverySummary {
+        uint64_t seen_phys_lo{0};
+        uint64_t seen_phys_hi{0};
+        uint32_t active_die_mask[PLATFORM_NUM_DIES]{};
+        int32_t lo{0};
+        int32_t hi{0};
+        int32_t aic_count{0};
+        int32_t aiv_count{0};
+        bool populated{false};
+        bool discovery_valid{false};
+        bool topology_valid{false};
+        bool barrier_topology_ordered{false};
+        uint8_t worker_clusters[kMaxWorkers]{};
+    };
+
+    using HandshakeIdleCallback = bool (*)(void *context, Runtime *runtime, int32_t tidx, int32_t nthreads);
+    using RetirePollCallback = uint64_t (*)(void *context, size_t remaining, uint64_t current_deadline);
+
     int32_t pre_handshake_init(Runtime *runtime, int32_t aicpu_thread_num, uint64_t regs_base);
-    void handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
+    void handshake_partition(
+        Runtime *runtime, int32_t tidx, int32_t nthreads, HandshakeIdleCallback idle_step = nullptr,
+        void *idle_context = nullptr
+    );
     int32_t validate_discovery();
-    int32_t post_handshake_init(Runtime *runtime);
-    void publish_context_partition(Runtime *runtime, int32_t thread_idx);
-    void begin_bootstrap_wait(int32_t thread_idx);
-    void end_bootstrap_wait(int32_t thread_idx);
-    int32_t wait_bootstrap_complete(Runtime *runtime);
+    int32_t initialize_pmu(Runtime *runtime);
+    void publish_lifecycle_start();
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
+    bool uses_lifecycle_broadcast() const { return lifecycle_notify_ != nullptr; }
     void signal_shutdown_partition(int32_t thread_idx);
-    int32_t finish_shutdown_partition(int32_t thread_idx, Runtime *runtime);
+    int32_t finish_shutdown_partition(
+        int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn = nullptr, void *poll_context = nullptr
+    );
+    int32_t retired_core_count() const { return retired_core_count_.load(std::memory_order_acquire); }
+    uint64_t oneshot_teardown_deadline() const { return oneshot_teardown_deadline_.load(std::memory_order_acquire); }
+    bool claim_oneshot_abort() {
+        // The owner may wait for Graph publication before arming the teardown deadline.
+        if (oneshot_abort_claimed_.load(std::memory_order_acquire)) return false;
+        bool expected = false;
+        return oneshot_abort_claimed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+    }
+    void complete_oneshot_abort();
     /**
      * Settle every enabled owner's run data, once, if this run proved its cores
      * stopped.
@@ -55,7 +88,7 @@ public:
      *
      * The one fact that licenses reading what a core wrote or writing the
      * registers it counts with. Arrival at the run's completion gate does not
-     * establish it: a partition whose `platform_retire_aicore_group` reported
+     * establish it: a partition whose retirement helper reported
      * an unreleased core returns that failure and still arrives.
      */
     bool cores_retired() const {
@@ -66,15 +99,22 @@ public:
     // This run's discovered cores, for a scheduler mode that configures them
     // itself. Valid once every thread has finished handshake_partition.
     int32_t core_count() const { return core_count_; }
+    int32_t aicpu_thread_num() const { return aicpu_thread_num_; }
     CoreType core_type(int32_t worker) const { return cores_[worker].core_type; }
     // Whether `worker` reported to this run: only an accepted report fills its
     // register address, so a silent worker must not be told READY.
     bool core_reported(int32_t worker) const { return cores_[worker].reg_addr != 0; }
+    uint32_t physical_core_id(int32_t worker) const { return physical_core_ids_[worker]; }
+    const PartitionDiscoverySummary &partition_summary(int32_t thread_idx) const {
+        return partition_summaries_[thread_idx];
+    }
+    bool has_valid_topology_summary() const;
+    void begin_native_entry_reset();
+    void reset_teardown_gate_history();
     void deinit();
 
 private:
     friend class AicoreLifecycleTestPeer;
-    static constexpr int32_t kMaxWorkers = 108;
 
     struct CoreState {
         uint64_t reg_addr;
@@ -82,30 +122,46 @@ private:
         CoreType core_type;
     };
 
-    struct ThreadHandshakeTiming {
-        uint64_t start_cycles;
-        uint64_t end_cycles;
-    };
-
     struct alignas(64) ThreadWorkWindow {
         AicoreWorkWindowAccumulator summary;
     };
 
-    AicpuThreadLifecycleTrace *thread_lifecycle_trace(int32_t thread_idx);
-    void collect_run_swimlane_records(Runtime *runtime);
-    bool collect_run_pmu_records(Runtime *runtime, uint64_t *missing_out);
-
     CoreState cores_[kMaxWorkers]{};
     uint32_t physical_core_ids_[kMaxWorkers]{};
-    ThreadHandshakeTiming thread_handshake_timing_[PLATFORM_MAX_AICPU_THREADS]{};
     ThreadWorkWindow thread_work_windows_[PLATFORM_MAX_AICPU_THREADS]{};
+    PartitionDiscoverySummary partition_summaries_[PLATFORM_MAX_AICPU_THREADS]{};
     std::atomic<bool> handshake_failed_{false};
+    std::atomic<bool> oneshot_abort_claimed_{false};
+    std::atomic<uint64_t> oneshot_teardown_deadline_{0};
     // Cores this run proved are no longer executing, counted only after their
     // acknowledged release. A missing startup report supplies no such proof.
     std::atomic<int32_t> retired_core_count_{0};
-    AicpuThreadLifecycleTrace *lifecycle_traces_{nullptr};
     bool pmu_initialized_{false};
     int32_t core_count_{0};
     int32_t aicpu_thread_num_{0};
     uint64_t regs_base_{0};
+    bool regs_injective_{false};
+    volatile uint32_t *lifecycle_notify_{nullptr};
+    uint32_t lifecycle_start_{0};
+    uint32_t *rejected_exit_{nullptr};
+    AicoreTeardownControl *teardown_gates_{nullptr};
+    bool clear_teardown_gates_{true};
+    uint64_t shared_state_generation_{0};
+    enum class TeardownGateHistoryState : uint8_t {
+        kEmpty = 0,
+        kRetained = 1,
+        kArmedForCurrentEntry = 2,
+    };
+    TeardownGateHistoryState teardown_gate_history_state_{TeardownGateHistoryState::kEmpty};
+    enum class LifecyclePublishState : uint8_t {
+        kNone = 0,
+        kStart = 1,
+        kExit = 2,
+    };
+    std::atomic<uint8_t> lifecycle_publish_state_{static_cast<uint8_t>(LifecyclePublishState::kNone)};
+    const volatile uint32_t *last_lifecycle_notify_{nullptr};
+    const AicoreTeardownControl *last_teardown_gates_{nullptr};
+    uint64_t last_shared_state_generation_{0};
+    int32_t last_teardown_core_count_{0};
+    uint32_t last_expected_prior_{0};
 };

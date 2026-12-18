@@ -31,7 +31,7 @@ across both dies, drives the comm-window protocol to completion, and terminates
 cleanly.
 
 **The parameters live in child memory.** Each of the 78 per-rank parameters is
-one ``Worker.alloc_child_tensor`` buffer on its own rank, allocated once before
+one device buffer on its own rank, allocated once before
 the first round and reused by every round: the runtime passes a device-resident
 tensor through without malloc, H2D staging or copy-back. What goes into those
 buffers is the one knob: by default the harvest's fixture is streamed in one
@@ -60,6 +60,7 @@ See README.md for provenance pins and the regeneration recipe.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -70,9 +71,11 @@ from simpler.task_interface import (
     CallConfig,
     CommBufferSpec,
     DataType,
+    RuntimeEnv,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
+    get_element_size,
 )
 from simpler.worker import Worker
 
@@ -655,10 +658,9 @@ def _allocate_params(worker: Worker, n_ranks: int) -> dict[str, Buffer]:
         if step[0] != "param":
             continue
         spec = PARAM_SPEC_BY_NAME[step[1]]
+        nbytes = math.prod(spec.shape) * get_element_size(getattr(DataType, spec.dtype))
         for rank in range(n_ranks):
-            buffers[f"{spec.name}_r{rank}"] = worker.alloc_child_tensor(
-                worker_id=rank, shapes=spec.shape, dtype=getattr(DataType, spec.dtype)
-            )
+            buffers[f"{spec.name}_r{rank}"] = worker.device_memory(worker_id=rank).malloc(nbytes)
     return buffers
 
 
@@ -723,7 +725,6 @@ def _upload_fixture(worker: Worker, params: dict[str, Buffer], seed: int) -> Non
 
 
 def _build_config(
-    runtime: str,
     *,
     dump_args: int,
     enable_pmu: int,
@@ -732,10 +733,6 @@ def _build_config(
     output_prefix: str,
 ) -> CallConfig:
     config = CallConfig()
-    runtime_env = _RUNTIME_ENV[runtime]
-    config.runtime_env.ring_task_window = runtime_env.get("ring_task_window", 0)
-    config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
-    config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
     # An args-dump level, not a flag: 0=off, 1=partial, 2=hybrid (what
     # simpler_setup.tools.core_swimlane replays from), 3=full.
     config.enable_dump_args = dump_args
@@ -851,13 +848,14 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
         print(f"[dsv4] HBG heap capacity per context={_RUNTIME_ENV[runtime]['ring_heap']} bytes", flush=True)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=0,
         platform=platform,
         runtime=runtime,
     )
     chip_handle = worker.register(chip)
-    worker.init()
+    worker.init(runtime_env=RuntimeEnv(**_RUNTIME_ENV[runtime]))
     try:
         params = _allocate_params(worker, N_RANKS)
         whole = _allocate_whole(worker, N_RANKS)
@@ -865,7 +863,6 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
             print("[dsv4] uploading the host fixture into child memory...", flush=True)
             _upload_fixture(worker, params, seed)
         config = _build_config(
-            runtime,
             dump_args=diagnostics.dump_args,
             enable_pmu=diagnostics.pmu,
             enable_dep_gen=diagnostics.dep_gen,

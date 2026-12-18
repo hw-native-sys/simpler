@@ -13,8 +13,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <vector>
 
 #include "host/raii_scope_guard.h"
 #include "runtime_c_api.h"
@@ -200,105 +198,17 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
     return result;
 }
 
-/**
- * The single prebuilt runtime-arena image entry an arena bank can hold.
- *
- * The entry advertises the bank's three region bases alongside the image built
- * for them, so it is only answerable while those bases stand. A publication
- * that moves any of them invalidates it; a transaction that changed nothing
- * leaves it answerable, which is what lets a prepare whose layout the existing
- * regions already cover keep skipping the rebuild.
- */
-class PrebuiltRuntimeArenaCache {
-public:
-    void invalidate() {
-        valid_ = false;
-        hash_ = 0;
-        key_.clear();
-        gm_heap_base_ = nullptr;
-        sm_base_ = nullptr;
-        runtime_arena_base_ = nullptr;
-        runtime_off_ = 0;
-        image_.clear();
-    }
-
-    bool is_valid() const { return valid_; }
-
-    bool lookup(
-        uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-        void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-    ) const {
-        if (!valid_ || hash_ != hash || key_.size() != key_size || key_data == nullptr || gm_heap_base == nullptr ||
-            sm_base == nullptr || runtime_arena_base == nullptr || runtime_off == nullptr || image_data == nullptr ||
-            image_size == nullptr) {
-            return false;
-        }
-        if (std::memcmp(key_.data(), key_data, key_size) != 0) return false;
-        *gm_heap_base = gm_heap_base_;
-        *sm_base = sm_base_;
-        *runtime_arena_base = runtime_arena_base_;
-        *runtime_off = runtime_off_;
-        *image_data = image_.data();
-        *image_size = image_.size();
-        return true;
-    }
-
-    void store(
-        uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-        void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
-    ) {
-        valid_ = false;
-        hash_ = hash;
-        key_.assign(static_cast<const uint8_t *>(key_data), static_cast<const uint8_t *>(key_data) + key_size);
-        gm_heap_base_ = gm_heap_base;
-        sm_base_ = sm_base;
-        runtime_arena_base_ = runtime_arena_base;
-        runtime_off_ = runtime_off;
-        image_.assign(static_cast<const uint8_t *>(image_data), static_cast<const uint8_t *>(image_data) + image_size);
-        valid_ = true;
-    }
-
-private:
-    bool valid_{false};
-    uint64_t hash_{0};
-    std::vector<uint8_t> key_;
-    void *gm_heap_base_{nullptr};
-    void *sm_base_{nullptr};
-    void *runtime_arena_base_{nullptr};
-    size_t runtime_off_{0};
-    std::vector<uint8_t> image_;
-};
-
 struct BankArenaSetupOutcome {
     // What the caller returns. A staging failure is an error rather than a
     // success at the capacity the bank already had.
     int rc{PTO_RUNTIME_ERR_INTERNAL};
     ArenaTransactionResult transaction{};
-    // Whether this call ran the entry's invalidation, which it does whenever a
-    // base moved on the bank that owns the entry. A no-op when nothing was
-    // stored, so this reports the step rather than a retired entry.
-    bool cache_invalidated{false};
 };
 
-/**
- * Commit one bank's regions to `requests` and settle its prebuilt-image entry.
- *
- * `owns_prebuilt_cache` is whether this bank is the one the entry describes;
- * only that bank's publication can invalidate it. A staging failure returns an
- * error with the entry untouched — no base moved, so what it advertises is
- * still true.
- */
-inline BankArenaSetupOutcome run_bank_arena_setup(
-    ArenaRegionRequest *requests, size_t count, bool owns_prebuilt_cache, PrebuiltRuntimeArenaCache *cache,
-    size_t base_align = DeviceArena::kDefaultBaseAlign
-) {
+inline BankArenaSetupOutcome
+run_bank_arena_setup(ArenaRegionRequest *requests, size_t count, size_t base_align = DeviceArena::kDefaultBaseAlign) {
     BankArenaSetupOutcome outcome;
     outcome.transaction = run_arena_replacement_transaction(requests, count, base_align);
-    if (!outcome.transaction.published) return outcome;
-    if (outcome.transaction.changed_regions != 0 && owns_prebuilt_cache && cache != nullptr) {
-        cache->invalidate();
-        outcome.cache_invalidated = true;
-    }
-    outcome.rc = 0;
+    if (outcome.transaction.published) outcome.rc = 0;
     return outcome;
 }

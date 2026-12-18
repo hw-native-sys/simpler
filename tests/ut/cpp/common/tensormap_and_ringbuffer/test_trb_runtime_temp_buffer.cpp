@@ -29,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -37,7 +38,6 @@
 #include "call_config.h"
 #include "common/host_api.h"
 #include "host/kernel_pipeline_contract.h"
-#include "host/runtime_launch_metadata.h"
 #include "runtime_status.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
@@ -47,6 +47,7 @@
 #include "worker/runtime_c_api.h"
 #include "worker/pipeline_contract.h"
 
+extern "C" int runtime_initialize_worker(const HostApi *api, const RuntimeEnv *runtime_env);
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
@@ -56,9 +57,6 @@ extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *ap
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int concurrent_native_prepare_supported_impl(void);
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
 extern "C" int prepared_run_config_compatible_impl(
     const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
 );
@@ -81,50 +79,19 @@ struct FakeHostApi {
     int device_memset_count = 0;
     int setup_static_arena_count = 0;
     int fail_copy_to_on_call = 0;
-    int sync_copy_error = 0;
-    bool ordered_images = false;
-    int metadata_stage_error = 0;
-    std::vector<std::shared_ptr<RuntimeLaunchMetadata>> metadata_batches;
+    int create_status = 0;
+    int instances_created = 0;
+    uint32_t instance_bank = 0;
+    DeviceArena::AllocFn arena_alloc = DeviceArena::default_alloc;
     int fail_device_malloc_on_call = 0;
     // The retained temporary-buffer slot the platform remembers across runs.
     void *retained_addr = nullptr;
     size_t retained_size = 0;
     std::unordered_set<void *> live_mallocs;
     std::vector<uint8_t> gm_heap;
-    std::vector<uint8_t> gm_sm;
-    std::vector<uint8_t> runtime_arena;
-    bool compatibility_key_valid = false;
-    uint64_t compatibility_hash = 0;
-    std::vector<uint8_t> compatibility_key;
-    uint64_t observed_hash = 0;
-    std::vector<uint8_t> observed_key;
-    // A real prebuilt-arena cache, rather than the key-probe stand-in above.
-    //
-    // The default hooks record nothing and answer a hit with placeholder addresses, which is
-    // enough for a case that only asks which key was probed — but it means every bind takes the
-    // miss path and rebuilds. A case about what a *hit* does needs the entry the production
-    // store would have written: the same pointers, offset and image the build published, handed
-    // back unchanged on every later lookup.
-    bool cache_recording = false;
-    bool cache_recorded = false;
-    uint64_t cached_hash = 0;
-    std::vector<uint8_t> cached_key;
-    void *cached_gm_heap = nullptr;
-    void *cached_gm_sm = nullptr;
-    void *cached_runtime_arena = nullptr;
-    size_t cached_runtime_off = 0;
-    const void *cached_image = nullptr;
-    std::vector<uint8_t> cached_image_storage;
-    size_t cached_image_size = 0;
-    int cache_store_count = 0;
-    int cache_hit_count = 0;
-    int cache_miss_count = 0;
-    // The run-owned terminal snapshot this run published, or empty for a run
-    // that published none. Host storage: the platform's real region is device
-    // memory the device wrote before its kernel returned, and the host reads it
-    // through a cached copy, so no D2H happens on this path.
-    std::vector<uint8_t> run_result;
-    int run_result_reads = 0;
+    std::shared_ptr<DeviceArena> gm_sm;
+    std::shared_ptr<DeviceArena> runtime_arena;
+    RuntimeContext *instance = nullptr;
 
     ~FakeHostApi() { release_all(); }
 
@@ -174,28 +141,11 @@ void fake_device_free(void * /*runner_ctx*/, void *ptr) {
 
 int fake_copy_to_device(void * /*runner_ctx*/, void *dev_ptr, const void *host_ptr, size_t size) {
     ++g_fake->copy_to_count;
-    if (g_fake->sync_copy_error != 0) return g_fake->sync_copy_error;
     if (g_fake->fail_copy_to_on_call != 0 && g_fake->copy_to_count == g_fake->fail_copy_to_on_call) {
         return -7;
     }
     std::memcpy(dev_ptr, host_ptr, size);
     return 0;
-}
-
-int fake_stage_launch_metadata(void *context, uint32_t, const HostMetadataRegion *regions, size_t count) {
-    if (g_fake->metadata_stage_error != 0) return g_fake->metadata_stage_error;
-    if (!g_fake->ordered_images) {
-        for (size_t i = 0; i < count; ++i) {
-            const int rc =
-                fake_copy_to_device(context, regions[i].device_target, regions[i].host_source, regions[i].bytes);
-            if (rc != 0) return rc;
-        }
-        return 0;
-    }
-    auto snapshot = std::make_shared<RuntimeLaunchMetadata>();
-    const int rc = snapshot->prepare(regions, count);
-    if (rc == 0) g_fake->metadata_batches.push_back(std::move(snapshot));
-    return rc;
 }
 
 int fake_copy_from_device(void * /*runner_ctx*/, void *host_ptr, const void *dev_ptr, size_t size) {
@@ -230,9 +180,22 @@ int fake_setup_static_arena(
 ) {
     ++g_fake->setup_static_arena_count;
     if (g_fake->arena_status != 0) return g_fake->arena_status;
+    if (g_fake->runtime_arena) {
+        if (g_fake->gm_heap.size() != gm_heap_size || g_fake->gm_sm->total_size() != gm_sm_size ||
+            g_fake->runtime_arena->total_size() != runtime_arena_size)
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        return 0;
+    }
     g_fake->gm_heap.assign(gm_heap_size, 0);
-    g_fake->gm_sm.assign(gm_sm_size, 0);
-    g_fake->runtime_arena.assign(runtime_arena_size, 0);
+    g_fake->gm_sm = std::make_shared<DeviceArena>();
+    g_fake->gm_sm->reserve(gm_sm_size, alignof(SharedMemoryHeader));
+    if (!g_fake->gm_sm->commit()) return PTO_RUNTIME_ERR_INTERNAL;
+    std::memset(g_fake->gm_sm->base(), 0, gm_sm_size);
+    auto arena = std::make_shared<DeviceArena>(g_fake->arena_alloc, DeviceArena::default_free, nullptr);
+    arena->reserve(runtime_arena_size, DeviceArena::kDefaultBaseAlign);
+    if (!arena->commit()) return PTO_RUNTIME_ERR_INTERNAL;
+    std::memset(arena->base(), 0xa5, runtime_arena_size);
+    g_fake->runtime_arena = std::move(arena);
     return 0;
 }
 
@@ -240,84 +203,35 @@ void *fake_acquire_pooled_gm_heap(void * /*runner_ctx*/, uint32_t /*pipeline_slo
     return g_fake->gm_heap.empty() ? nullptr : g_fake->gm_heap.data();
 }
 void *fake_acquire_pooled_gm_sm(void * /*runner_ctx*/, uint32_t /*arena_bank*/) {
-    return g_fake->gm_sm.empty() ? nullptr : g_fake->gm_sm.data();
+    return g_fake->gm_sm ? g_fake->gm_sm->base() : nullptr;
 }
 void *fake_acquire_pooled_runtime_arena(void * /*runner_ctx*/, uint32_t /*arena_bank*/) {
-    return g_fake->runtime_arena.empty() ? nullptr : g_fake->runtime_arena.data();
+    return g_fake->runtime_arena ? g_fake->runtime_arena->base() : nullptr;
 }
-bool fake_lookup_prebuilt_runtime_arena_cache(
-    void * /*runner_ctx*/, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size,
-    void **gm_heap_base, void **sm_base, void **runtime_arena_base, size_t *runtime_off, const void **image_data,
-    size_t *image_size
-) {
-    const auto *key = static_cast<const uint8_t *>(key_data);
-    g_fake->observed_hash = hash;
-    g_fake->observed_key.assign(key, key + key_size);
-    if (g_fake->cache_recording) {
-        const bool hit = arena_bank == 0 && g_fake->cache_recorded && hash == g_fake->cached_hash &&
-                         g_fake->observed_key == g_fake->cached_key;
-        if (!hit) {
-            g_fake->cache_miss_count++;
-            return false;
-        }
-        // Exactly what the store recorded, which is what makes a hit a reuse rather than a
-        // second arena wearing the same key.
-        g_fake->cache_hit_count++;
-        *gm_heap_base = g_fake->cached_gm_heap;
-        *sm_base = g_fake->cached_gm_sm;
-        *runtime_arena_base = g_fake->cached_runtime_arena;
-        *runtime_off = g_fake->cached_runtime_off;
-        *image_data = g_fake->cached_image;
-        *image_size = g_fake->cached_image_size;
-        return true;
-    }
-    const bool hit = arena_bank == 0 && g_fake->compatibility_key_valid && hash == g_fake->compatibility_hash &&
-                     g_fake->observed_key == g_fake->compatibility_key;
-    if (hit) {
-        *gm_heap_base = reinterpret_cast<void *>(1);
-        *sm_base = reinterpret_cast<void *>(2);
-        *runtime_arena_base = reinterpret_cast<void *>(3);
-        *runtime_off = 4;
-        *image_data = reinterpret_cast<const void *>(5);
-        *image_size = 6;
-    }
-    return hit;
-}
-void fake_mark_prebuilt_runtime_arena_cached(
-    void * /*runner_ctx*/, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size,
-    void *gm_heap_base, void *sm_base, void *runtime_arena_base, size_t runtime_off, const void *image_data,
-    size_t image_size
-) {
-    if (!g_fake->cache_recording || arena_bank != 0) return;
-    const auto *key = static_cast<const uint8_t *>(key_data);
-    g_fake->cache_store_count++;
-    g_fake->cache_recorded = true;
-    g_fake->cached_hash = hash;
-    g_fake->cached_key.assign(key, key + key_size);
-    g_fake->cached_gm_heap = gm_heap_base;
-    g_fake->cached_gm_sm = sm_base;
-    g_fake->cached_runtime_arena = runtime_arena_base;
-    g_fake->cached_runtime_off = runtime_off;
-    const auto *image = static_cast<const uint8_t *>(image_data);
-    g_fake->cached_image_storage.assign(image, image + image_size);
-    g_fake->cached_image = g_fake->cached_image_storage.data();
-    g_fake->cached_image_size = image_size;
-}
-uint64_t fake_upload_chip_callable_buffer(void * /*runner_ctx*/, const void * /* callable */) { return 0; }
 
-// The run-owned snapshot, as the platform serves it: a host-readable copy of
-// what the device published into this slot before its kernel returned. A run
-// that published none reads as absent, which is what an empty buffer models.
-const void *
-fake_get_run_result(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, uint64_t /*run_epoch*/, size_t *bytes_out) {
-    ++g_fake->run_result_reads;
-    if (g_fake->run_result.empty()) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-    if (bytes_out != nullptr) *bytes_out = g_fake->run_result.size();
-    return g_fake->run_result.data();
+int fake_initialize_runtime_arena(void *, uint32_t bank, const void *source, size_t bytes) {
+    if (!source || !g_fake->runtime_arena || bytes != sizeof(RuntimeInstanceArgs)) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto &args = *static_cast<const RuntimeInstanceArgs *>(source);
+    const auto &arena = *g_fake->runtime_arena;
+    const auto &offsets = args.layout.offsets;
+    if (offsets.arena_size != arena.total_size() || offsets.arena_size < sizeof(RuntimeContext) ||
+        offsets.off_runtime > offsets.arena_size - sizeof(RuntimeContext) ||
+        args.arena != reinterpret_cast<uint64_t>(arena.base()) ||
+        args.sm != reinterpret_cast<uint64_t>(g_fake->gm_sm->base()) ||
+        args.heap != reinterpret_cast<uint64_t>(g_fake->gm_heap.data()))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto *instance = static_cast<RuntimeContext *>(arena.region_ptr(offsets.off_runtime));
+    if (g_fake->instance) return g_fake->instance == instance ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (g_fake->create_status != 0) return g_fake->create_status;
+    const int rc = runtime_create_instance(args);
+    if (rc != 0) return rc;
+    g_fake->instance = instance;
+    g_fake->instance_bank = bank;
+    ++g_fake->instances_created;
+    return 0;
 }
+
+uint64_t fake_upload_chip_callable_buffer(void * /*runner_ctx*/, const void * /* callable */) { return 0; }
 
 // The grow the platform now owns, as the sequence the bump used to run itself.
 int fake_acquire_retained_temp(
@@ -355,22 +269,10 @@ HostApi make_host_api(uint32_t arena_bank = 0) {
         .acquire_pooled_gm_heap = fake_acquire_pooled_gm_heap,
         .acquire_pooled_gm_sm = fake_acquire_pooled_gm_sm,
         .acquire_pooled_runtime_arena = fake_acquire_pooled_runtime_arena,
-        .lookup_prebuilt_runtime_arena_cache = fake_lookup_prebuilt_runtime_arena_cache,
-        .mark_prebuilt_runtime_arena_cached = fake_mark_prebuilt_runtime_arena_cached,
+        .initialize_runtime_arena = fake_initialize_runtime_arena,
         .upload_chip_callable_buffer = fake_upload_chip_callable_buffer,
-        .get_run_result = fake_get_run_result,
-        .stage_launch_metadata = fake_stage_launch_metadata,
     };
-    return HostApi(nullptr, 0, arena_bank, 0, &ops);
-}
-
-// One run's terminal error tail, in the layout `get_run_result` serves: the
-// bytes of a `SharedMemoryHeader` from its first error field to its end.
-std::vector<uint8_t> published_error_tail(int32_t orch_error_code) {
-    SharedMemoryHeader header{};
-    header.orch_error_code.store(orch_error_code, std::memory_order_relaxed);
-    const auto *bytes = reinterpret_cast<const uint8_t *>(&header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
-    return std::vector<uint8_t>(bytes, bytes + SHARED_MEMORY_ERROR_TAIL_BYTES);
+    return HostApi(nullptr, 0, arena_bank, &ops);
 }
 
 ChipTensor make_tensor(std::vector<uint8_t> &storage, bool child_memory = false) {
@@ -399,14 +301,22 @@ ChipTensor null_source_tensor(size_t bytes) {
     return tensor;
 }
 
+RuntimeEnv small_kernel_env() {
+    RuntimeEnv env;
+    for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
+        env.ring_task_window[i] = 4;
+        env.ring_heap[i] = 1024;
+        env.ring_dep_pool[i] = 4;
+    }
+    return env;
+}
+
 int bind_runtime(
     Runtime &runtime, const HostApi &api, const ChipStorageTaskArgs &args, const ArgDirection *signature, int sig_count
 ) {
-    uint64_t ring_task_window[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    uint64_t ring_heap[CHIP_MAX_RING_DEPTH] = {1024, 1024, 1024, 1024};
-    uint64_t ring_dep_pool[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
+    const auto env = small_kernel_env();
     return bind_callable_to_runtime_impl(
-        &runtime, &api, &args, nullptr, signature, sig_count, ring_task_window, ring_heap, ring_dep_pool
+        &runtime, &api, &args, nullptr, signature, sig_count, env.ring_task_window, env.ring_heap, env.ring_dep_pool
     );
 }
 
@@ -430,188 +340,131 @@ protected:
         return rc != 0 ? rc : release_rc;
     }
 
+    void publish_error(int32_t code) {
+        SharedMemoryHeader header{};
+        header.orch_error_code.store(code, std::memory_order_relaxed);
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
+        static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES <= sizeof(result_.payload));
+        std::memcpy(result_.payload, bytes, SHARED_MEMORY_ERROR_TAIL_BYTES);
+        result_.payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
+        result_.completion_code = code;
+        result_.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+        result_.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+        api_.bind_run_result(result_);
+    }
+
+    DeviceRunResultRegion result_{};
     FakeHostApi fake_;
     HostApi api_ = make_host_api();
 };
 
 }  // namespace
 
-TEST_F(TrbRuntimeTempBufferTest, ColdArenaPreparationSnapshotsWithoutSynchronousDeviceCopy) {
-    fake_.ordered_images = true;
-    fake_.sync_copy_error = 107030;
-    fake_.cache_recording = true;
+TEST_F(TrbRuntimeTempBufferTest, WorkerInitConstructsTheInstanceBeforeFirstBind) {
+    const auto env = small_kernel_env();
+    ASSERT_EQ(runtime_initialize_worker(&api_, &env), 0);
+    ASSERT_NE(fake_.instance, nullptr);
+    auto *const instance = fake_.instance;
+    EXPECT_EQ(instance->gm_heap, fake_.gm_heap.data());
+    EXPECT_EQ(instance->orchestrator.sm_header, fake_.gm_sm->base());
+    EXPECT_EQ(instance->orchestrator.scheduler, &instance->scheduler);
     Runtime runtime;
-    std::vector<uint8_t> input(64, 3), output(64, 0);
     ChipStorageTaskArgs args;
-    args.add_tensor(make_tensor(input, true));
-    args.add_tensor(make_tensor(output, true));
-    const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::OUT};
-
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    EXPECT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(fake_.copy_to_count, 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    EXPECT_EQ(fake_.metadata_batches[0]->size(), fake_.runtime_arena.size());
-    EXPECT_TRUE(std::all_of(fake_.runtime_arena.begin(), fake_.runtime_arena.end(), [](uint8_t value) {
-        return value == 0;
-    }));
+    EXPECT_EQ(runtime.get_prebuilt_arena_base(), fake_.runtime_arena->base());
+    EXPECT_EQ(instance, fake_.runtime_arena->region_ptr(runtime.get_prebuilt_runtime_offset()));
+    EXPECT_EQ(runtime.get_gm_sm_ptr(), fake_.gm_sm->base());
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, CancelledPreparationLeavesTheCacheHitWithItsOwnImage) {
-    fake_.ordered_images = true;
-    fake_.cache_recording = true;
-    fake_.sync_copy_error = 107030;
-    const ArgDirection signature[] = {ArgDirection::INOUT};
-    std::vector<uint8_t> data(64, 3);
-    ChipStorageTaskArgs args;
-    args.add_tensor(make_tensor(data, true));
-    Runtime cancelled;
-    ASSERT_EQ(bind_runtime(cancelled, api_, args, signature, 1), 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    ASSERT_EQ(release_run_bindings_impl(&cancelled, &api_), 0);
-    fake_.metadata_batches.clear();
+TEST_F(TrbRuntimeTempBufferTest, WorkerInitCanRetryAfterArenaAllocationFailure) {
+    const auto env = small_kernel_env();
+    fake_.arena_alloc = [](void *, size_t) -> void * {
+        return nullptr;
+    };
+    EXPECT_EQ(runtime_initialize_worker(&api_, &env), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_FALSE(fake_.runtime_arena);
+    EXPECT_EQ(fake_.instance, nullptr);
+    fake_.arena_alloc = DeviceArena::default_alloc;
+    ASSERT_EQ(runtime_initialize_worker(&api_, &env), 0);
+    ASSERT_NE(fake_.instance, nullptr);
+    EXPECT_TRUE(runtime_reset_for_reuse(fake_.instance, fake_.gm_sm->base()));
+}
 
-    Runtime successor;
-    ASSERT_EQ(bind_runtime(successor, api_, args, signature, 1), 0);
-    EXPECT_EQ(fake_.cache_hit_count, 1);
-    EXPECT_EQ(fake_.setup_static_arena_count, 1);
+TEST_F(TrbRuntimeTempBufferTest, CancelledPreparationLeavesTheInstanceUsable) {
+    ChipStorageTaskArgs args;
+    Runtime cancelled, successor;
+    ASSERT_EQ(bind_runtime(cancelled, api_, args, nullptr, 0), 0);
+    auto *const instance = fake_.instance;
+    ASSERT_NE(instance, nullptr);
+    ASSERT_EQ(release_run_bindings_impl(&cancelled, &api_), 0);
+    ASSERT_EQ(bind_runtime(successor, api_, args, nullptr, 0), 0);
+    EXPECT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(fake_.copy_to_count, 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    const auto expected = fake_.cached_image_storage;
-    std::fill(fake_.cached_image_storage.begin(), fake_.cached_image_storage.end(), 0xee);
-    std::vector<std::byte> pinned(fake_.metadata_batches[0]->size());
-    const void *queued_source = nullptr;
-    void *queued_target = nullptr;
-    size_t queued_bytes = 0;
-    ASSERT_EQ(
-        fake_.metadata_batches[0]->publish(
-            pinned.data(), pinned.size(),
-            [&](void *target, const void *source, size_t bytes) {
-                queued_target = target;
-                queued_source = source;
-                queued_bytes = bytes;
-                return 0;
-            }
-        ),
-        0
-    );
-    EXPECT_EQ(queued_target, fake_.runtime_arena.data());
-    EXPECT_EQ(queued_source, pinned.data());
-    ASSERT_EQ(queued_bytes, expected.size());
-    fake_.cached_image_storage.clear();
-    for (int replay = 0; replay < 3; ++replay) {
-        std::fill(fake_.runtime_arena.begin(), fake_.runtime_arena.end(), 0xa5);
-        std::memcpy(queued_target, queued_source, queued_bytes);
-        EXPECT_EQ(fake_.runtime_arena, expected);
-    }
+    ASSERT_EQ(instance, fake_.runtime_arena->region_ptr(successor.get_prebuilt_runtime_offset()));
+    EXPECT_TRUE(runtime_reset_for_reuse(instance, successor.get_gm_sm_ptr()));
     EXPECT_EQ(release_run_bindings_impl(&successor, &api_), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, NonzeroBankStagesWithoutACacheRoundTrip) {
-    fake_.ordered_images = true;
-    fake_.cache_recording = true;
-    fake_.sync_copy_error = 107030;
+TEST_F(TrbRuntimeTempBufferTest, RetainedInstanceIsCreatedInTheSelectedBank) {
     const auto api = make_host_api(1);
     Runtime runtime;
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind_runtime(runtime, api, args, nullptr, 0), 0);
-    EXPECT_EQ(fake_.cache_store_count, 0);
-    EXPECT_EQ(fake_.cache_hit_count, 0);
+    ASSERT_EQ(fake_.instances_created, 1);
+    EXPECT_EQ(fake_.instance_bank, 1u);
     EXPECT_EQ(fake_.copy_to_count, 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    EXPECT_EQ(fake_.metadata_batches[0]->size(), fake_.runtime_arena.size());
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, FailedImageSnapshotCanRetryWithoutReplacingAnOlderBatch) {
-    fake_.ordered_images = true;
-    fake_.cache_recording = true;
-    fake_.metadata_stage_error = -73;
-    Runtime failed, first, second;
-    ChipStorageTaskArgs args;
-    EXPECT_EQ(bind_runtime(failed, api_, args, nullptr, 0), -73);
-    EXPECT_EQ(fake_.cache_store_count, 0);
-    EXPECT_TRUE(fake_.metadata_batches.empty());
-    fake_.metadata_stage_error = 0;
-    ASSERT_EQ(bind_runtime(first, api_, args, nullptr, 0), 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    const auto first_batch = fake_.metadata_batches[0];
-    const size_t bytes = first_batch->size();
-    fake_.metadata_stage_error = -74;
-    EXPECT_EQ(bind_runtime(second, api_, args, nullptr, 0), -74);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    EXPECT_EQ(first_batch->size(), bytes);
-    fake_.metadata_stage_error = 0;
-    ASSERT_EQ(bind_runtime(second, api_, args, nullptr, 0), 0);
-    EXPECT_EQ(fake_.metadata_batches.size(), 2u);
-    EXPECT_EQ(fake_.cache_store_count, 1);
-    EXPECT_EQ(release_run_bindings_impl(&first, &api_), 0);
-    EXPECT_EQ(release_run_bindings_impl(&second, &api_), 0);
-}
-
-TEST_F(TrbRuntimeTempBufferTest, ExplicitPrewarmPublishesImmediatelyAndTheRunStillSnapshots) {
-    fake_.ordered_images = true;
-    fake_.cache_recording = true;
-    uint64_t window[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    uint64_t heap[CHIP_MAX_RING_DEPTH] = {1024, 1024, 1024, 1024};
-    uint64_t dep[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    ASSERT_EQ(prewarm_config_impl(&api_, window, heap, dep), 0);
-    EXPECT_EQ(fake_.copy_to_count, 1);
-    EXPECT_TRUE(fake_.metadata_batches.empty());
+TEST_F(TrbRuntimeTempBufferTest, FailedCreationRefusesBindAndRetriesBeforePublishingTheDescriptor) {
+    fake_.create_status = -73;
     Runtime runtime;
     ChipStorageTaskArgs args;
+    EXPECT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), -73);
+    EXPECT_EQ(fake_.instances_created, 0);
+    EXPECT_EQ(fake_.copy_to_count, 0);
+    EXPECT_EQ(runtime.get_prebuilt_arena_base(), nullptr);
+    EXPECT_FALSE(runtime.scope_stats_capacity().values);
+    fake_.create_status = 0;
     ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
-    EXPECT_EQ(fake_.cache_hit_count, 1);
-    EXPECT_EQ(fake_.copy_to_count, 1);
-    EXPECT_EQ(fake_.metadata_batches.size(), 1u);
+    EXPECT_EQ(fake_.instances_created, 1);
+    EXPECT_EQ(runtime.get_prebuilt_arena_base(), fake_.runtime_arena->base());
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, SeparateBackingsKeepTheirImagesAcrossSizingAndCacheChanges) {
-    FakeHostApi first_owner, second_owner;
-    first_owner.ordered_images = second_owner.ordered_images = true;
-    first_owner.cache_recording = second_owner.cache_recording = true;
+TEST_F(TrbRuntimeTempBufferTest, SeparateWorkersKeepIndependentInstancesAndCapacity) {
+    FakeHostApi second_owner;
     Runtime first, second;
     ChipStorageTaskArgs args;
-    g_fake = &first_owner;
-    const auto first_api = make_host_api();
-    ASSERT_EQ(bind_runtime(first, first_api, args, nullptr, 0), 0);
-    ASSERT_EQ(first_owner.metadata_batches.size(), 1u);
-    const auto first_image = first_owner.metadata_batches[0];
-    const auto expected_first = first_owner.cached_image_storage;
-    first_owner.cached_image_storage.clear();
-    first_owner.cache_recorded = false;
+    ASSERT_EQ(bind_runtime(first, api_, args, nullptr, 0), 0);
+    ASSERT_NE(fake_.instance, nullptr);
 
     g_fake = &second_owner;
     const auto second_api = make_host_api(1);
-    uint64_t window[CHIP_MAX_RING_DEPTH] = {8, 8, 8, 8};
-    uint64_t heap[CHIP_MAX_RING_DEPTH] = {2048, 2048, 2048, 2048};
-    uint64_t dep[CHIP_MAX_RING_DEPTH] = {8, 8, 8, 8};
-    ASSERT_EQ(bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, nullptr, 0, window, heap, dep), 0);
-    ASSERT_EQ(second_owner.metadata_batches.size(), 1u);
-    EXPECT_NE(first.get_prebuilt_arena_base(), second.get_prebuilt_arena_base());
-    EXPECT_GT(second_owner.metadata_batches[0]->size(), first_image->size());
-    std::fill(first_owner.runtime_arena.begin(), first_owner.runtime_arena.end(), 0x11);
-    std::fill(second_owner.runtime_arena.begin(), second_owner.runtime_arena.end(), 0x22);
-    std::vector<std::byte> first_pinned(first_image->size());
+    uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
+    uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2048, 4096, 8192, 16384};
+    uint64_t pools[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
     ASSERT_EQ(
-        first_image->publish(
-            first_pinned.data(), first_pinned.size(),
-            [](void *target, const void *source, size_t bytes) {
-                std::memcpy(target, source, bytes);
-                return 0;
-            }
-        ),
-        0
+        bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, nullptr, 0, windows, heaps, pools), 0
     );
-    EXPECT_EQ(first_owner.runtime_arena, expected_first);
-    EXPECT_TRUE(std::all_of(second_owner.runtime_arena.begin(), second_owner.runtime_arena.end(), [](uint8_t value) {
-        return value == 0x22;
-    }));
+    ASSERT_EQ(second_owner.instances_created, 1);
+    EXPECT_NE(first.get_prebuilt_arena_base(), second.get_prebuilt_arena_base());
+    EXPECT_NE(first.get_gm_sm_ptr(), second.get_gm_sm_ptr());
+    ASSERT_NE(second_owner.instance, nullptr);
+    EXPECT_NE(fake_.instance->gm_heap, second_owner.instance->gm_heap);
+    const auto &sizing = second_owner.instance->prebuilt_layout.sizing;
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        EXPECT_EQ(sizing.task_window_sizes[r], windows[r]);
+        EXPECT_EQ(sizing.heap_sizes[r], heaps[r]);
+        EXPECT_EQ(sizing.dep_pool_capacities[r], pools[r]);
+        EXPECT_EQ(fake_.instance->prebuilt_layout.sizing.task_window_sizes[r], 4u);
+    }
     EXPECT_EQ(release_run_bindings_impl(&second, &second_api), 0);
-    g_fake = &first_owner;
-    EXPECT_EQ(release_run_bindings_impl(&first, &first_api), 0);
     g_fake = &fake_;
+    EXPECT_EQ(release_run_bindings_impl(&first, &api_), 0);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
@@ -627,9 +480,12 @@ TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
     std::memset(runtime.tensor_leases_[0].dev_ptr, 0x2a, output.size());
 
     // A private diagnostic record cannot turn SDK success into a failure.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
-    ASSERT_EQ(finish_run(runtime, 0), 0);
-    EXPECT_EQ(fake_.run_result_reads, 0);
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    testing::internal::CaptureStderr();
+    const int rc = finish_run(runtime, 0);
+    const std::string diagnostic = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(diagnostic.find("orch_error_code="), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 1);
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
         return value == 0x2a;
@@ -645,11 +501,9 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    // The run-owned channel, the only one a status may come from: the device
-    // folds this run's error tail into the region its own slot holds and
-    // publishes before its kernel returns, so the host reads it without a
-    // device transfer and without naming anything a later run could have reset.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    // A previous pipeline slot can already belong to a successor. Only
+    // this execution's bound region supplies the terminal snapshot.
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
     // A different code in the shared header, so reading the wrong channel is a
     // wrong *value* here rather than an indistinguishable pass.
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
@@ -667,7 +521,6 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     EXPECT_EQ(
         diagnostic.find("orch_error_code=" + std::to_string(SIMPLER_ERROR_SCOPE_DEADLOCK) + " "), std::string::npos
     );
-    EXPECT_EQ(fake_.run_result_reads, 1);
     EXPECT_EQ(fake_.copy_from_count, 0);
     EXPECT_TRUE(runtime.tensor_leases_.empty());
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
@@ -702,7 +555,6 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutio
     const int rc = finish_run(runtime, -1);
     const std::string diagnostic = testing::internal::GetCapturedStderr();
     EXPECT_EQ(rc, 0);
-    EXPECT_EQ(fake_.run_result_reads, 1);
     EXPECT_NE(diagnostic.find("this run published no terminal record"), std::string::npos);
     EXPECT_EQ(diagnostic.find("simpler runtime failed:"), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 0);
@@ -726,8 +578,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionTreatsAShortTerminalRecordAsNone
     // this runtime can read, so it reads as absent rather than being decoded at
     // whatever offsets happen to fit. Absent and unreadable are deliberately the
     // same outcome: neither yields a status of its own.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
-    fake_.run_result.pop_back();
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    --result_.payload_bytes;
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_relaxed);
@@ -753,12 +605,11 @@ TEST_F(TrbRuntimeTempBufferTest, TemporaryBufferSlicesWithoutChangingCopies) {
     EXPECT_EQ(fake_.device_malloc_count, 1);
     // Over-sized by the headroom RetainedTempBump may spend aligning its base.
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) * 2 + kAlign - 1);
-    // One H2D, and it is the runtime arena image: the bind names the tensors'
-    // buffers and moves none of their bytes.
-    EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(fake_.instances_created, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(fake_.device_memset_count, 0);
     ASSERT_EQ(stage_inputs(buffer_runtime), 0);
-    EXPECT_EQ(fake_.copy_to_count, 2);
+    EXPECT_EQ(fake_.copy_to_count, 1);
     ASSERT_EQ(finish_run(buffer_runtime, 0), 0);
     // Retained buffer is NOT freed at end of run — it lives on the slot.
     EXPECT_EQ(fake_.device_free_count, 0);
@@ -788,7 +639,7 @@ TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsOnlyLeaseHostSlices) {
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) * 2 + kAlign - 1);
 
     ASSERT_EQ(stage_inputs(runtime), 0);
-    EXPECT_EQ(fake_.copy_to_count, 2);
+    EXPECT_EQ(fake_.copy_to_count, 1);
     ASSERT_EQ(finish_run(runtime, 0), 0);
     EXPECT_EQ(fake_.copy_from_count, 1);
     EXPECT_EQ(fake_.device_free_count, 0);
@@ -867,22 +718,16 @@ TEST_F(TrbRuntimeTempBufferTest, ChildMemoryIsPassThroughAndPureOutSkipsStaging)
     // staging; the child is passed through.
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) + kAlign - 1);
-    // The pure-OUT tensor is neither copied nor memset and the child is passed
-    // through, so no tensor copy-in and no memset — the single copy_to is the
-    // runtime arena image upload that every bind performs.
-    EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(fake_.device_memset_count, 0);
     // Staging has nothing to do either: an OUT tensor has no host content worth
     // moving and a child-memory tensor was never given a slice.
     ASSERT_EQ(stage_inputs(runtime), 0);
-    EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
     ASSERT_EQ(finish_run(runtime, 0), 0);
     EXPECT_EQ(fake_.device_free_count, 0);
 }
 
-// The bind settles which device buffer each tensor gets; the run's own staging
-// step settles what is in it. If the bind still moved the bytes, the copy count
-// after it would already be 2.
 TEST_F(TrbRuntimeTempBufferTest, BindNamesTheBufferAndStagingMovesTheBytes) {
     fake_.reset();
     Runtime runtime = make_runtime();
@@ -897,13 +742,13 @@ TEST_F(TrbRuntimeTempBufferTest, BindNamesTheBufferAndStagingMovesTheBytes) {
     EXPECT_FALSE(runtime.tensor_leases_[0].needs_copy_back);
     EXPECT_FALSE(runtime.tensor_leases_[1].needs_copy_in);
     EXPECT_TRUE(runtime.tensor_leases_[1].needs_copy_back);
-    EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
 
     // A sentinel the staging has to overwrite, so the assertion below cannot
     // pass on bytes that were already there.
     std::memset(runtime.tensor_leases_[0].dev_ptr, 0xab, input.size());
     ASSERT_EQ(stage_inputs(runtime), 0);
-    EXPECT_EQ(fake_.copy_to_count, 2);
+    EXPECT_EQ(fake_.copy_to_count, 1);
     EXPECT_EQ(std::memcmp(runtime.tensor_leases_[0].dev_ptr, input.data(), input.size()), 0);
 }
 
@@ -1028,7 +873,7 @@ TEST_F(TrbRuntimeTempBufferTest, AnUnlaunchedRunReadsNoDeviceStatus) {
 
     EXPECT_EQ(copy_back_run_outputs_impl(&runtime, &api_, PTO_RUNTIME_ERR_INTERNAL, /*launched=*/0), 0);
     EXPECT_EQ(fake_.copy_from_count, 0) << "an unlaunched run read device state";
-    EXPECT_EQ(runtime.get_gm_sm_ptr(), gm_sm_before) << "the image must survive a run that never launched";
+    EXPECT_EQ(runtime.get_gm_sm_ptr(), gm_sm_before) << "binding survives a run that never launched";
     EXPECT_EQ(runtime.tensor_leases_.size(), 1u);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
@@ -1075,10 +920,9 @@ TEST_F(TrbRuntimeTempBufferTest, GrowAllocationFailureFailsBindWithoutLeak) {
     EXPECT_TRUE(runtime.tensor_leases_.empty());
 }
 
-TEST_F(TrbRuntimeTempBufferTest, FailedImageSnapshotDoesNotFreeRetainedBuffer) {
+TEST_F(TrbRuntimeTempBufferTest, FailedCreationDoesNotFreeRetainedBuffer) {
     fake_.reset();
-    fake_.ordered_images = true;
-    fake_.metadata_stage_error = -7;
+    fake_.create_status = -7;
     Runtime runtime = make_runtime();
     std::vector<uint8_t> input(64, 9);
     ChipStorageTaskArgs args;
@@ -1097,136 +941,66 @@ TEST_F(TrbRuntimeTempBufferTest, FailedImageSnapshotDoesNotFreeRetainedBuffer) {
     EXPECT_TRUE(runtime.tensor_leases_.empty());
 }
 
-TEST_F(TrbRuntimeTempBufferTest, PreparedRuntimeEnvRequiresTheActiveArenaKey) {
-    fake_.reset();
-    HostApi compatibility_api = make_host_api();
-    uint64_t task_window[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    uint64_t heap[CHIP_MAX_RING_DEPTH] = {1024, 1024, 1024, 1024};
-    uint64_t dep_pool[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-
-    EXPECT_EQ(concurrent_native_prepare_supported_impl(), 1);
-    EXPECT_EQ(prepared_run_config_compatible_impl(&compatibility_api, task_window, heap, dep_pool), 0);
-    fake_.compatibility_key_valid = true;
-    fake_.compatibility_hash = fake_.observed_hash;
-    fake_.compatibility_key = fake_.observed_key;
-
-    EXPECT_EQ(prepared_run_config_compatible_impl(&compatibility_api, task_window, heap, dep_pool), 1);
-    heap[2] = 2048;
-    EXPECT_EQ(prepared_run_config_compatible_impl(&compatibility_api, task_window, heap, dep_pool), 0);
-    EXPECT_NE(fake_.observed_key, fake_.compatibility_key);
+TEST_F(TrbRuntimeTempBufferTest, ConcurrentPreparationUsesFixedWorkerCapacities) {
+    EXPECT_EQ(concurrent_native_prepare_supported_impl(), PTO_NATIVE_PREPARE_CONCURRENT);
+    EXPECT_EQ(prepared_run_config_compatible_impl(&api_, nullptr, nullptr, nullptr), 1);
+    EXPECT_EQ(prepared_run_config_compatible_impl(nullptr, nullptr, nullptr, nullptr), 0);
+    EXPECT_EQ(fake_.setup_static_arena_count, 0);
+    EXPECT_EQ(fake_.instances_created, 0);
 }
 
-// Compatible preparation can overlap an active reader of the shared arena.
-// Its image snapshot must not write that arena before the ordered launch.
-TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsReuseTheArenaWithoutWritingIt) {
-    fake_.reset();
-    fake_.ordered_images = true;
-    // A real cache: the default hooks record nothing and answer with placeholders, so every bind
-    // would take the miss path and this case would be about nothing.
-    fake_.cache_recording = true;
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
+TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUntouched) {
+    const ArgDirection signature[] = {ArgDirection::IN};
+    std::vector<uint8_t> input(64, 3);
+    ChipStorageTaskArgs args;
+    args.add_tensor(make_tensor(input, true));
+    args.add_scalar(uint64_t{0x1234});
+    Runtime first;
+    ASSERT_EQ(bind_runtime(first, api_, args, signature, 1), 0);
+    ASSERT_EQ(fake_.instances_created, 1);
+    auto *const base = static_cast<uint8_t *>(fake_.runtime_arena->base());
+    auto *const sm = first.get_gm_sm_ptr();
+    auto *instance = fake_.instance;
+    ASSERT_NE(instance, nullptr);
+    ASSERT_TRUE(runtime_reset_for_reuse(instance, sm));
+    instance->total_cycles = 99;
+    const auto bytes = fake_.runtime_arena->total_size();
+    const std::vector<uint8_t> active(base, base + bytes);
 
-    // Every run has its own storage, identical in shape, so the retained temp buffer never grows
-    // after the first and a later allocation would be a finding rather than noise.
-    constexpr size_t kRetained = 8;
-    std::vector<std::vector<uint8_t>> inputs(kRetained + 1, std::vector<uint8_t>(64, 3));
-    std::vector<std::vector<uint8_t>> outputs(kRetained + 1, std::vector<uint8_t>(64, 0));
-    // Child-memory inputs and plain outputs: neither is staged at bind, so any `copy_to` below
-    // is the arena image and nothing else. A host input's own staging is checked at the end,
-    // because a bind that stopped copying *those* would be a different defect.
-    auto args_for = [&](size_t index) {
-        ChipStorageTaskArgs args;
-        args.add_tensor(make_tensor(inputs[index], /*child_memory=*/true));
-        args.add_tensor(make_tensor(outputs[index]));
-        return args;
-    };
-
-    // The first run builds a host template and snapshots it without a device write.
-    std::vector<Runtime> runtimes(kRetained + 1);
-    ChipStorageTaskArgs warm_args = args_for(0);
-    ASSERT_EQ(bind_runtime(runtimes[0], api_, warm_args, signature, 2), 0);
-    ASSERT_EQ(fake_.cache_miss_count, 1) << "the warm bind found an entry it could not have stored yet";
-    ASSERT_EQ(fake_.cache_store_count, 1) << "the warm bind did not record what it built";
-    ASSERT_EQ(fake_.setup_static_arena_count, 1);
-    ASSERT_FALSE(fake_.runtime_arena.empty());
-    ASSERT_EQ(fake_.cached_runtime_arena, fake_.runtime_arena.data());
-    const int copies_after_warm = fake_.copy_to_count;
-    ASSERT_EQ(copies_after_warm, 0);
-    ASSERT_EQ(fake_.metadata_batches.size(), 1u);
-    const int mallocs_after_warm = fake_.device_malloc_count;
-    const int frees_after_warm = fake_.device_free_count;
-    const int memsets_after_warm = fake_.device_memset_count;
-    void *const arena_addr = fake_.runtime_arena.data();
-    void *const cached_sm = fake_.cached_gm_sm;
-    const size_t cached_off = fake_.cached_runtime_off;
-
-    // A pattern over the whole arena, so a later write is detectable byte for byte rather than
-    // only through a counter. Nothing in this fixture executes a device, so the contents are
-    // this case's to own from here.
-    std::vector<uint8_t> sentinel(fake_.runtime_arena.size());
-    for (size_t index = 0; index < sentinel.size(); index++) {
-        sentinel[index] = static_cast<uint8_t>(0xA5u ^ (index & 0xFFu));
+    std::vector<Runtime> successors(8);
+    for (size_t i = 0; i < successors.size(); ++i) {
+        auto &next = successors[i];
+        ChipStorageTaskArgs next_args;
+        next_args.add_tensor(make_tensor(input, true));
+        next_args.add_scalar(i);
+        ASSERT_EQ(bind_runtime(next, api_, next_args, signature, 1), 0);
+        EXPECT_EQ(next.get_prebuilt_arena_base(), base);
+        EXPECT_EQ(next.get_prebuilt_runtime_offset(), first.get_prebuilt_runtime_offset());
+        EXPECT_EQ(next.get_gm_sm_ptr(), sm);
+        EXPECT_EQ(next.get_orch_args().scalar(0), i);
+        EXPECT_EQ(first.get_orch_args().scalar(0), uint64_t{0x1234});
     }
-    fake_.runtime_arena = sentinel;
-    ASSERT_EQ(fake_.runtime_arena.data(), arena_addr) << "overwriting the arena moved it; the sentinel is not in "
-                                                         "the storage the cache recorded";
+    EXPECT_EQ(fake_.instances_created, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
+    EXPECT_EQ(fake_.device_memset_count, 0);
+    EXPECT_EQ(fake_.device_malloc_count, 0);
+    EXPECT_EQ(instance->total_cycles, 99u);
+    EXPECT_EQ(std::memcmp(base, active.data(), bytes), 0);
 
-    std::vector<ChipStorageTaskArgs> retained_args;
-    retained_args.reserve(kRetained);
-    for (size_t index = 1; index <= kRetained; index++) {
-        retained_args.push_back(args_for(index));
-        ASSERT_EQ(bind_runtime(runtimes[index], api_, retained_args.back(), signature, 2), 0)
-            << "compatible run " << index << " failed to bind while " << index << " earlier runs were still bound";
-        // Wired to the cached arena, by address: a bind that quietly rebuilt would answer here
-        // with storage of its own.
-        EXPECT_EQ(runtimes[index].get_prebuilt_arena_base(), arena_addr) << "run " << index << " bound its own arena";
-        EXPECT_EQ(runtimes[index].get_prebuilt_runtime_offset(), cached_off);
-        EXPECT_EQ(runtimes[index].get_gm_sm_ptr(), cached_sm);
-        EXPECT_EQ(fake_.cache_hit_count, static_cast<int>(index)) << "run " << index << " did not hit the cache";
-        EXPECT_EQ(fake_.cache_miss_count, 1) << "run " << index << " probed as a miss";
-    }
-
-    // Every run owns a snapshot, while preparation leaves the active device bytes alone.
-    EXPECT_EQ(fake_.metadata_batches.size(), kRetained + 1);
-    EXPECT_EQ(fake_.copy_to_count, copies_after_warm)
-        << kRetained << " compatible binds uploaded an arena image between them";
-    EXPECT_EQ(fake_.setup_static_arena_count, 1) << "a compatible bind set a static arena up again";
-    EXPECT_EQ(fake_.cache_store_count, 1) << "a compatible bind replaced the entry it hit";
-    EXPECT_EQ(fake_.device_memset_count, memsets_after_warm) << "a compatible bind cleared device storage";
-    EXPECT_EQ(fake_.device_malloc_count, mallocs_after_warm) << "a compatible bind of the same shape allocated again";
-    EXPECT_EQ(fake_.device_free_count, frees_after_warm);
-    EXPECT_EQ(fake_.runtime_arena.data(), arena_addr) << "the arena the cache recorded was reallocated underneath it";
-    EXPECT_EQ(fake_.runtime_arena, sentinel) << "a compatible bind wrote into the arena a live run is using";
-
-    // And the other half of the claim: a host input's own staging still moves its bytes. The
-    // clause is about the arena, not about forbidding every H2D a run legitimately needs.
-    std::vector<uint8_t> host_input(64, 9);
-    std::vector<uint8_t> host_output(64, 0);
-    Runtime staged_runtime = make_runtime();
-    ChipStorageTaskArgs staged_args = make_args(host_input, host_output);
-    ASSERT_EQ(bind_runtime(staged_runtime, api_, staged_args, signature, 2), 0);
-    EXPECT_EQ(fake_.copy_to_count, copies_after_warm) << "the bind moved the input's bytes; staging does that";
-    ASSERT_EQ(stage_inputs(staged_runtime), 0);
-    EXPECT_GT(fake_.copy_to_count, copies_after_warm) << "a host input was never staged";
-    EXPECT_EQ(fake_.runtime_arena, sentinel) << "staging a host input wrote into the shared arena";
-
-    ASSERT_EQ(finish_run(staged_runtime, 0), 0);
-    for (size_t index = 0; index <= kRetained; index++) {
-        ASSERT_EQ(finish_run(runtimes[index], 0), 0) << "run " << index << " did not release its bindings";
-    }
+    Runtime staged;
+    ChipStorageTaskArgs host_args;
+    host_args.add_tensor(make_tensor(input));
+    ASSERT_EQ(bind_runtime(staged, api_, host_args, signature, 1), 0);
+    ASSERT_EQ(stage_inputs(staged), 0);
+    EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(std::memcmp(base, active.data(), bytes), 0);
+    ASSERT_EQ(release_run_bindings_impl(&staged, &api_), 0);
+    for (auto &next : successors)
+        ASSERT_EQ(release_run_bindings_impl(&next, &api_), 0);
+    ASSERT_EQ(release_run_bindings_impl(&first, &api_), 0);
 }
 
 namespace {
-
-CallConfig small_kernel_config() {
-    CallConfig config;
-    for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-        config.runtime_env.ring_task_window[i] = 4;
-        config.runtime_env.ring_heap[i] = 1024;
-        config.runtime_env.ring_dep_pool[i] = 4;
-    }
-    return config;
-}
 
 uint64_t required_bytes(const PipelineContract &contract, PipelineResourceKind kind) {
     for (uint32_t i = 0; i < contract.resource_count; ++i) {
@@ -1249,39 +1023,26 @@ void expect_same_contract(const PipelineContract &a, const PipelineContract &b) 
 
 }  // namespace
 
-TEST(KernelPipelineBuilder, DefaultAndPackedInputsPreserveProgramContract) {
+TEST(KernelPipelineBuilder, SizingPreservesInputAndProgramContract) {
     const PipelineContract program_before = *get_pipeline_contract();
-    CallConfig defaults;
+    RuntimeEnv defaults;
     PipelineContract contract{};
     ASSERT_EQ(build_kernel_pipeline_contract_impl(&defaults, &contract), 0);
     EXPECT_TRUE(is_valid_tmr_kernel_pipeline_contract(&contract));
-    EXPECT_EQ(contract.pipeline_depth, 2u);
+    EXPECT_EQ(contract.pipeline_depth, program_before.pipeline_depth);
     // Per-run args are a pipelined host buffer: one copy per slot, of the size a
     // launch actually hands over.
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_TASK_ARGS), sizeof(ChipStorageTaskArgs));
 
-    // CallConfig is packed and may start at any byte; use a genuinely unaligned input.
-    alignas(uint64_t) std::array<unsigned char, sizeof(CallConfig) + 1> packed{};
-    ASSERT_NE(
-        reinterpret_cast<uintptr_t>(packed.data() + 1 + offsetof(CallConfig, runtime_env)) % alignof(uint64_t), 0u
-    );
-    const CallConfig small = small_kernel_config();
-    std::memcpy(packed.data() + 1, &small, sizeof(small));
-    const auto before = packed;
-    PipelineContract expected{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&small, &expected), 0);
-    ASSERT_EQ(
-        build_kernel_pipeline_contract_impl(reinterpret_cast<const CallConfig *>(packed.data() + 1), &contract), 0
-    );
-    expect_same_contract(contract, expected);
-    EXPECT_EQ(packed, before);
+    auto env = small_kernel_env();
+    const auto before = env;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &contract), 0);
+    EXPECT_EQ(std::memcmp(&env, &before, sizeof(env)), 0);
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), RUNTIME_ENV_RING_COUNT * 1024u);
     expect_same_contract(*get_pipeline_contract(), program_before);
     EXPECT_TRUE(is_valid_pipeline_contract(get_pipeline_contract()));
-    // The program declares no depth limit of its own: one shared scratch serves any number of runs
-    // because the AICPU stream is a FIFO and that order is transitive, so what bounds concurrency
-    // is the per-run task-args region — one per set a context was granted. The kernel contract
-    // asserted above still declares two, which is why both are checked here rather than one
-    // standing in for the other.
+    // Both modes share scratch in stream order. The slot grant bounds
+    // per-run arguments, whose storage is independent of that scratch.
     EXPECT_EQ(get_pipeline_contract()->pipeline_depth, UINT32_MAX);
 }
 
@@ -1290,46 +1051,46 @@ TEST(KernelPipelineBuilder, InvalidSizesLeaveOutputUntouched) {
     std::memset(&output, 0x5a, sizeof(output));
     std::array<unsigned char, sizeof(output)> original{};
     std::memcpy(original.data(), &output, sizeof(output));
-    auto reject = [&](const CallConfig *config) {
-        EXPECT_EQ(build_kernel_pipeline_contract_impl(config, &output), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    auto reject = [&](const RuntimeEnv *env) {
+        EXPECT_EQ(build_kernel_pipeline_contract_impl(env, &output), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(std::memcmp(&output, original.data(), sizeof(output)), 0);
     };
     reject(nullptr);
-    auto config = small_kernel_config();
-    EXPECT_EQ(build_kernel_pipeline_contract_impl(&config, nullptr), PTO_RUNTIME_ERR_INTERNAL);
+    auto env = small_kernel_env();
+    EXPECT_EQ(build_kernel_pipeline_contract_impl(&env, nullptr), PTO_RUNTIME_ERR_INTERNAL);
     for (uint64_t bad : {uint64_t{1}, uint64_t{3}, uint64_t{6}, uint64_t{1} << 31}) {
-        config = small_kernel_config();
-        config.runtime_env.ring_task_window[0] = bad;
-        reject(&config);
+        env = small_kernel_env();
+        env.ring_task_window[0] = bad;
+        reject(&env);
     }
-    config = small_kernel_config();
-    config.runtime_env.ring_task_window[0] = uint64_t{1} << 30;
-    config.runtime_env.ring_task_window[1] = uint64_t{1} << 30;
-    reject(&config);
-    config = small_kernel_config();
-    config.runtime_env.ring_heap[0] = 1023;
-    reject(&config);
-    config.runtime_env.ring_heap[0] = std::numeric_limits<uint64_t>::max();
-    reject(&config);
+    env = small_kernel_env();
+    env.ring_task_window[0] = uint64_t{1} << 30;
+    env.ring_task_window[1] = uint64_t{1} << 30;
+    reject(&env);
+    env = small_kernel_env();
+    env.ring_heap[0] = 1023;
+    reject(&env);
+    env.ring_heap[0] = std::numeric_limits<uint64_t>::max();
+    reject(&env);
     for (uint64_t bad : {uint64_t{3}, uint64_t{INT32_MAX} + 1}) {
-        config = small_kernel_config();
-        config.runtime_env.ring_dep_pool[0] = bad;
-        reject(&config);
+        env = small_kernel_env();
+        env.ring_dep_pool[0] = bad;
+        reject(&env);
     }
     // Sum fits uint64_t but adding DeviceArena base-alignment slack would overflow.
-    config = small_kernel_config();
-    config.runtime_env.ring_heap[0] = std::numeric_limits<uint64_t>::max() - 3 * 1024;
-    reject(&config);
+    env = small_kernel_env();
+    env.ring_heap[0] = std::numeric_limits<uint64_t>::max() - 3 * 1024;
+    reject(&env);
     // Last usable byte before that alignment limit is legal; reserve must not allocate it.
-    config.runtime_env.ring_heap[0] -= 1023;
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &output), 0);
+    env.ring_heap[0] -= 1023;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &output), 0);
     EXPECT_EQ(required_bytes(output, PTO_PIPELINE_GM_HEAP), std::numeric_limits<uint64_t>::max() - 1023);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySideEffects) {
-    auto config = small_kernel_config();
+    auto env = small_kernel_env();
     PipelineContract contract{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &contract), 0);
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &contract), 0);
     EXPECT_EQ(fake_.setup_static_arena_count, 0);
     EXPECT_EQ(fake_.device_malloc_count, 0);
     EXPECT_EQ(fake_.copy_to_count, 0);
@@ -1337,21 +1098,21 @@ TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySide
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), fake_.gm_heap.size());
-    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm.size());
-    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena.size());
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm->total_size());
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena->total_size());
     ASSERT_EQ(finish_run(runtime, 0), 0);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, LargestRingCountsOnlyReserveLayout) {
-    auto config = small_kernel_config();
+    auto env = small_kernel_env();
     PipelineContract small{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &small), 0);
-    config.runtime_env.ring_task_window[0] = uint64_t{1} << 30;
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &small), 0);
+    env.ring_task_window[0] = uint64_t{1} << 30;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
-        config.runtime_env.ring_dep_pool[r] = INT32_MAX;
+        env.ring_dep_pool[r] = INT32_MAX;
     }
     PipelineContract large{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&config, &large), 0);
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &large), 0);
     EXPECT_TRUE(is_valid_tmr_kernel_pipeline_contract(&large));
     EXPECT_EQ(required_bytes(large, PTO_PIPELINE_GM_HEAP), required_bytes(small, PTO_PIPELINE_GM_HEAP));
     EXPECT_GT(required_bytes(large, PTO_PIPELINE_GM_SM), required_bytes(small, PTO_PIPELINE_GM_SM));
@@ -1361,26 +1122,26 @@ TEST_F(TrbRuntimeTempBufferTest, LargestRingCountsOnlyReserveLayout) {
     EXPECT_EQ(fake_.copy_to_count, 0);
 }
 
-// Sizing reads only its own config and writes only its own output: no static or
+// Sizing reads only its own env and writes only its own output: no static or
 // thread-local state backs it, so concurrent calls cannot interfere.
 TEST(KernelPipelineBuilder, SizingKeepsNoSharedState) {
     constexpr size_t count = 4;
-    std::array<CallConfig, count> configs;
+    std::array<RuntimeEnv, count> envs;
     std::array<PipelineContract, count> expected{};
     std::array<std::thread, count> threads;
     for (size_t i = 0; i < count; ++i) {
-        configs[i] = small_kernel_config();
-        configs[i].runtime_env.ring_task_window[0] = uint64_t{4} << i;
-        configs[i].runtime_env.ring_heap[0] = 1024 * (i + 1);
-        configs[i].runtime_env.ring_dep_pool[0] = 4 + i;
-        ASSERT_EQ(build_kernel_pipeline_contract_impl(&configs[i], &expected[i]), 0);
+        envs[i] = small_kernel_env();
+        envs[i].ring_task_window[0] = uint64_t{4} << i;
+        envs[i].ring_heap[0] = 1024 * (i + 1);
+        envs[i].ring_dep_pool[0] = 4 + i;
+        ASSERT_EQ(build_kernel_pipeline_contract_impl(&envs[i], &expected[i]), 0);
     }
     for (size_t i = 0; i < count; ++i) {
         threads[i] = std::thread([&, i] {
-            const CallConfig config = configs[i];
+            const RuntimeEnv env = envs[i];
             for (int iteration = 0; iteration < 32; ++iteration) {
                 PipelineContract actual{};
-                EXPECT_EQ(build_kernel_pipeline_contract_impl(&config, &actual), 0);
+                EXPECT_EQ(build_kernel_pipeline_contract_impl(&env, &actual), 0);
                 expect_same_contract(actual, expected[i]);
             }
         });
@@ -1413,6 +1174,35 @@ TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedTransferBeforeReadingEarlierA
         EXPECT_EQ(fake_.copy_to_count, 0);
         EXPECT_EQ(fake_.device_malloc_count, 0);
     }
+}
+
+TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPreservesStrides) {
+    Runtime runtime = make_runtime();
+    std::vector<uint8_t> storage(127, 0x37);
+    const uint32_t shape[] = {64, 1};
+    const ArgDirection sig[] = {ArgDirection::IN};
+    const uint32_t gapped_strides[] = {2, 64};
+    ChipStorageTaskArgs gapped;
+    gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
+    EXPECT_EQ(bind_runtime(runtime, api_, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(fake_.device_malloc_count, 0);
+    EXPECT_TRUE(runtime.tensor_leases_.empty());
+
+    const uint32_t dense_strides[] = {1, 64};
+    ChipStorageTaskArgs dense;
+    dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
+    ASSERT_EQ(bind_runtime(runtime, api_, dense, sig, 1), 0);
+    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(runtime.tensor_leases_[0].size, 64u);
+    ASSERT_EQ(stage_inputs(runtime), 0);
+    ASSERT_NE(runtime.tensor_leases_[0].dev_ptr, nullptr);
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases_[0].dev_ptr, storage.data(), 64), 0);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    const auto &bound = runtime.get_orch_args().tensor(0);
+    EXPECT_TRUE(bound.is_contiguous);
+    EXPECT_EQ(bound.strides[0], 1u);
+    EXPECT_EQ(bound.strides[1], 64u);
+    EXPECT_EQ(finish_run(runtime, 0), 0);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedHostLayoutBeforeReadingEarlierArguments) {
@@ -1510,9 +1300,33 @@ TEST_F(TrbRuntimeTempBufferTest, ManagedResourceStatusesSurviveBothAdapterBridge
     }
 }
 
+TEST_F(TrbRuntimeTempBufferTest, DeviceBuildBindsPoolsInsideItsOwnArena) {
+    Runtime runtime;
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    auto *instance = fake_.instance;
+    ASSERT_NE(instance, nullptr);
+    auto &arena = *fake_.runtime_arena;
+    const auto &offsets = instance->prebuilt_layout.offsets;
+    EXPECT_EQ(instance, arena.region_ptr(offsets.off_runtime));
+    EXPECT_EQ(instance->sm_handle, arena.region_ptr(offsets.off_sm_handle));
+    EXPECT_EQ(instance->aicore_mailbox, arena.region_ptr(offsets.off_mailbox));
+    EXPECT_EQ(instance->orchestrator.scheduler, &instance->scheduler);
+    EXPECT_EQ(instance->scheduler.ready_queues[0].slots, arena.region_ptr(offsets.sched.off_ready_queue_slots[0]));
+    EXPECT_EQ(instance->orchestrator.tensor_map.buckets, arena.region_ptr(offsets.orch.tensor_map.off_buckets));
+    for (int ring = 0; ring < CHIP_MAX_RING_DEPTH; ++ring) {
+        EXPECT_EQ(
+            instance->orchestrator.rings[ring].fanin_pool.base, arena.region_ptr(offsets.orch.off_fanin_pool[ring])
+        );
+        EXPECT_EQ(
+            instance->scheduler.ring_sched_states[ring].dep_pool.base,
+            arena.region_ptr(offsets.sched.off_dep_pool_entries[ring])
+        );
+    }
+    EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
 TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdAndWarmEmptyRuns) {
-    fake_.reset();
-    fake_.cache_recording = true;
     uint64_t windows[CHIP_MAX_RING_DEPTH] = {4, 8, 16, 32};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {1025, 2049, 4097, 8193};
     uint64_t pools[CHIP_MAX_RING_DEPTH] = {5, 7, 9, 11};
@@ -1522,164 +1336,45 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
     ASSERT_TRUE(cold.scope_stats_capacity().required);
     ASSERT_TRUE(cold.scope_stats_capacity().values);
     const auto expected = *cold.scope_stats_capacity().values;
-    ASSERT_EQ(fake_.cache_miss_count, 1);
-    auto device_runtime = std::make_unique<RuntimeContext>();
-    ASSERT_LE(fake_.cached_runtime_off + sizeof(RuntimeContext), fake_.runtime_arena.size());
-    std::memcpy(device_runtime.get(), fake_.runtime_arena.data() + fake_.cached_runtime_off, sizeof(RuntimeContext));
+    auto *instance = fake_.instance;
+    ASSERT_NE(instance, nullptr);
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         EXPECT_EQ(expected.task_window[r], windows[r]);
-        EXPECT_EQ(expected.task_window[r], device_runtime->orchestrator.rings[r].task_allocator.window_size());
+        EXPECT_EQ(expected.task_window[r], instance->orchestrator.rings[r].task_allocator.window_size());
         EXPECT_EQ(expected.heap[r], heaps[r]);
-        EXPECT_EQ(expected.heap[r], device_runtime->orchestrator.rings[r].task_allocator.heap_capacity());
+        EXPECT_EQ(expected.heap[r], instance->orchestrator.rings[r].task_allocator.heap_capacity());
         EXPECT_EQ(expected.dep_pool[r], pools[r]);
-        EXPECT_EQ(expected.dep_pool[r], device_runtime->prebuilt_layout.sizing.dep_pool_capacities[r]);
+        EXPECT_EQ(expected.dep_pool[r], instance->prebuilt_layout.sizing.dep_pool_capacities[r]);
     }
     EXPECT_GT(expected.tensormap, 0);
-    EXPECT_EQ(expected.tensormap, device_runtime->orchestrator.tensor_map.pool_capacity());
+    EXPECT_EQ(expected.tensormap, instance->orchestrator.tensor_map.pool_capacity());
 
-    // Device execution may rewrite the arena; the cache's host image is stable.
-    std::fill(fake_.runtime_arena.begin(), fake_.runtime_arena.end(), 0xdd);
-    const int copies = fake_.copy_to_count;
-    fake_.ordered_images = true;
+    // The host derives diagnostics from the worker's layout independently
+    // of the instance under device execution.
+    instance->prebuilt_layout.sizing.heap_sizes[0] = 0;
     Runtime warm;
     ASSERT_EQ(bind_callable_to_runtime_impl(&warm, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_hit_count, 1);
     ASSERT_TRUE(warm.scope_stats_capacity().values);
     const auto &actual = *warm.scope_stats_capacity().values;
     EXPECT_EQ(actual.task_window, expected.task_window);
     EXPECT_EQ(actual.heap, expected.heap);
     EXPECT_EQ(actual.dep_pool, expected.dep_pool);
     EXPECT_EQ(actual.tensormap, expected.tensormap);
-    EXPECT_EQ(fake_.copy_to_count, copies);
-    EXPECT_TRUE(std::all_of(fake_.runtime_arena.begin(), fake_.runtime_arena.end(), [](uint8_t v) {
-        return v == 0xdd;
-    }));
-    windows[0] = 64;
-    heaps[0] = 16385;
-    pools[0] = 13;
-    Runtime changed;
-    ASSERT_EQ(bind_callable_to_runtime_impl(&changed, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_miss_count, 2);
-    ASSERT_TRUE(changed.scope_stats_capacity().values);
-    EXPECT_EQ(changed.scope_stats_capacity().values->task_window[0], 64);
-    EXPECT_EQ(changed.scope_stats_capacity().values->heap[0], 16385u);
-    EXPECT_EQ(changed.scope_stats_capacity().values->dep_pool[0], 13);
-    EXPECT_EQ(cold.scope_stats_capacity().values->task_window, expected.task_window);
-    EXPECT_EQ(cold.scope_stats_capacity().values->heap, expected.heap);
-    EXPECT_EQ(warm.scope_stats_capacity().values->dep_pool, expected.dep_pool);
-    EXPECT_EQ(finish_run(changed, 0, 0), 0);
+    EXPECT_EQ(fake_.instances_created, 1);
+    EXPECT_EQ(fake_.copy_to_count, 0);
+    EXPECT_EQ(instance->prebuilt_layout.sizing.heap_sizes[0], 0u);
     EXPECT_EQ(finish_run(cold, 0, 0), 0);
     EXPECT_EQ(finish_run(warm, 0, 0), 0);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, CachedCompleteLayoutSizeMismatchRefusesBeforeMetadataStaging) {
-    fake_.cache_recording = true;
-    fake_.ordered_images = true;
-    uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
-    uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2049, 4097, 8193, 16385};
-    uint64_t pools[CHIP_MAX_RING_DEPTH] = {7, 9, 11, 13};
-    ASSERT_EQ(prewarm_config_impl(&api_, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_store_count, 1);
-    ASSERT_GT(fake_.cached_image_size, 0u);
-    ASSERT_LE(fake_.cached_runtime_off + sizeof(RuntimeContext), fake_.cached_image_size);
-    const size_t layout_offset = fake_.cached_runtime_off + offsetof(RuntimeContext, prebuilt_layout);
-    RuntimeArenaLayout layout;
-    std::memcpy(&layout, fake_.cached_image_storage.data() + layout_offset, sizeof(layout));
-    ASSERT_EQ(layout.offsets.arena_size, fake_.cached_image_size);
-    ASSERT_GT(layout.offsets.arena_size, 1u);
-    --layout.offsets.arena_size;
-    std::memcpy(fake_.cached_image_storage.data() + layout_offset, &layout, sizeof(layout));
-    ASSERT_TRUE(fake_.metadata_batches.empty());
-    const int copies = fake_.copy_to_count;
-    const int allocations = fake_.setup_static_arena_count;
-
+TEST_F(TrbRuntimeTempBufferTest, FailedRebindClearsPriorScopeCapacity) {
     ChipStorageTaskArgs args;
     Runtime runtime;
-    EXPECT_NE(bind_callable_to_runtime_impl(&runtime, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
-    EXPECT_EQ(fake_.cache_hit_count, 1);
-    EXPECT_EQ(fake_.cache_store_count, 1);
-    EXPECT_TRUE(fake_.metadata_batches.empty());
-    EXPECT_EQ(fake_.copy_to_count, copies);
-    EXPECT_EQ(fake_.setup_static_arena_count, allocations);
-    EXPECT_TRUE(runtime.scope_stats_capacity().required);
-    EXPECT_FALSE(runtime.scope_stats_capacity().values);
-    EXPECT_EQ(finish_run(runtime, 0, 0), 0);
-}
-
-TEST_F(TrbRuntimeTempBufferTest, PrewarmedBindingCapturesCapacityAndFailedRebindCannotKeepIt) {
-    fake_.reset();
-    fake_.cache_recording = true;
-    uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
-    uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2049, 4097, 8193, 16385};
-    uint64_t pools[CHIP_MAX_RING_DEPTH] = {7, 9, 11, 13};
-    ASSERT_EQ(prewarm_config_impl(&api_, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_store_count, 1);
-    ChipStorageTaskArgs args;
-    Runtime runtime;
-    ASSERT_EQ(bind_callable_to_runtime_impl(&runtime, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
-    ASSERT_EQ(fake_.cache_hit_count, 1);
+    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
     ASSERT_TRUE(runtime.scope_stats_capacity().values);
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        EXPECT_EQ(runtime.scope_stats_capacity().values->task_window[r], windows[r]);
-        EXPECT_EQ(runtime.scope_stats_capacity().values->heap[r], heaps[r]);
-        EXPECT_EQ(runtime.scope_stats_capacity().values->dep_pool[r], pools[r]);
-    }
-    EXPECT_GT(runtime.scope_stats_capacity().values->tensormap, 0);
-    EXPECT_EQ(finish_run(runtime, 0, 0), 0);
-    fake_.cached_image_size = 0;
-    EXPECT_NE(bind_callable_to_runtime_impl(&runtime, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
+    ASSERT_EQ(finish_run(runtime, 0, 0), 0);
+    fake_.arena_status = PTO_RUNTIME_ERR_INTERNAL;
+    EXPECT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_TRUE(runtime.scope_stats_capacity().required);
     EXPECT_FALSE(runtime.scope_stats_capacity().values);
-}
-
-TEST_F(TrbRuntimeTempBufferTest, EverySizingFieldChangesTheCacheKey) {
-    fake_.reset();
-    uint64_t windows[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    uint64_t heaps[CHIP_MAX_RING_DEPTH] = {1024, 1024, 1024, 1024};
-    uint64_t pools[CHIP_MAX_RING_DEPTH] = {4, 4, 4, 4};
-    EXPECT_EQ(prepared_run_config_compatible_impl(&api_, windows, heaps, pools), 0);
-    fake_.compatibility_key_valid = true;
-    fake_.compatibility_hash = fake_.observed_hash;
-    fake_.compatibility_key = fake_.observed_key;
-    for (auto *values : {windows, heaps, pools}) {
-        for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
-            values[r] *= 2;
-            EXPECT_EQ(prepared_run_config_compatible_impl(&api_, windows, heaps, pools), 0);
-            values[r] /= 2;
-            EXPECT_EQ(prepared_run_config_compatible_impl(&api_, windows, heaps, pools), 1);
-        }
-    }
-}
-
-TEST_F(TrbRuntimeTempBufferTest, HostImageSurvivesDeviceArenaMutationAndNewArguments) {
-    fake_.reset();
-    fake_.ordered_images = true;
-    fake_.cache_recording = true;
-    Runtime first = make_runtime();
-    std::vector<uint8_t> input(64, 7), next_input(64, 19);
-    ChipStorageTaskArgs args, next_args;
-    args.add_tensor(make_tensor(input));
-    next_args.add_tensor(make_tensor(next_input));
-    args.add_scalar(uint64_t{0x1234});
-    next_args.add_scalar(uint64_t{0x5678});
-    ArgDirection signature[1] = {ArgDirection::IN};
-    ASSERT_EQ(bind_runtime(first, api_, args, signature, 1), 0);
-    const auto saved_host = fake_.cached_image_storage;
-    const int copies = fake_.copy_to_count;
-    std::fill(fake_.runtime_arena.begin(), fake_.runtime_arena.end(), 0xa5);
-    const auto saved_device = fake_.runtime_arena;
-    Runtime next = make_runtime();
-    ASSERT_EQ(bind_runtime(next, api_, next_args, signature, 1), 0);
-    ASSERT_EQ(first.get_orch_args().scalar_count(), 1);
-    ASSERT_EQ(next.get_orch_args().scalar_count(), 1);
-    EXPECT_EQ(first.get_orch_args().scalar(0), uint64_t{0x1234});
-    EXPECT_EQ(next.get_orch_args().scalar(0), uint64_t{0x5678});
-    EXPECT_EQ(fake_.cache_hit_count, 1);
-    EXPECT_EQ(fake_.cache_store_count, 1);
-    EXPECT_EQ(fake_.metadata_batches.size(), 2u);
-    EXPECT_EQ(fake_.copy_to_count, copies);
-    EXPECT_EQ(fake_.cached_image_storage, saved_host);
-    EXPECT_EQ(fake_.runtime_arena, saved_device);
-    ASSERT_EQ(release_run_bindings_impl(&first, &api_), 0);
-    ASSERT_EQ(release_run_bindings_impl(&next, &api_), 0);
 }

@@ -21,6 +21,8 @@ from pathlib import Path
 from time import monotonic
 from typing import NamedTuple, Union
 
+from .elf_parser import ExtractedText
+
 _logger = logging.getLogger(__name__)
 _ELF_FLAGS = {"aiv": 0x990000, "aic": 0x9A0000}
 _CORE_MASK = {"aiv": 2, "aic": 1}
@@ -536,4 +538,7 @@ def annotate_a5_hbg_text(text: bytes, core_type: str | None = None, *, deadline:
                 return text
             for byte in segment[offset : offset + 65536]:
                 digest = ((digest ^ byte) * 0x100000001B3) & _MASK
-    return text + prefix + struct.pack("<Q", digest) + records
+    annotated = text + prefix + struct.pack("<Q", digest) + records
+    if type(text) is ExtractedText:
+        return ExtractedText._from_bytes(annotated, text.alignment)
+    return annotated

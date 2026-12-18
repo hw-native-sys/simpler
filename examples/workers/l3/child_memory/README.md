@@ -1,25 +1,14 @@
 # child_memory — load weight once, run kernel many times
 
-Demonstrates the **`child_memory=True`** opt-out from the runtime's auto
-malloc/free for tensors whose lifetime you manage yourself. The idiom is
-"upload weights once, fire many kernels against them" — the LLM serving
-pattern in miniature.
+Child 0 owns a weight buffer that two kernel submissions read. The Host uploads the
+weights once and checks both results.
 
-## What this exercises
-
-| Step | API | What's new vs `multi_chip_dispatch` |
-| ---- | --- | ----------------------------------- |
-| 1 | `orch.malloc(worker_id=0, nbytes)` | Control-plane device-side `malloc` forwarded to chip child via mailbox IPC. |
-| 2 | `orch.copy_to(worker_id=0, dev, host, n)` | Same, for H2D byte copy. |
-| 3 | `ChipTensor.make(dev_ptr, ..., child_memory=True)` | Flag the runtime to **skip auto-malloc and skip auto-free** for this tensor — the buffer survives task teardown. |
-| 4 | `orch.submit_next_level(...)` × 2 | Both kernel invocations share `w_dev`. The second proves the buffer was **not** freed after the first. |
-
-There is no `orch.free` — the buffer is reclaimed by `DeviceRunner::finalize`
-when `worker.close()` runs. That asymmetry is the whole point of
-`child_memory`: you opt out of the runtime's **automatic lifecycle** (no
-auto-malloc, no auto-free). The pointer is still tracked for **ownership**: its
-`(worker_id, ptr)` provenance is validated on every `copy_*` and dispatch, so it
-cannot be freed, copied, or run on a worker that did not allocate it.
+| Step | Application call | Lifetime |
+| ---- | ---------------- | -------- |
+| Select and allocate | `memory = worker.device_memory(worker_id=0)`, then `weight = memory.malloc(nbytes)` | The caller owns the device allocation. |
+| Upload | `worker.copy_to(weight, host_buffer)` | The bytes remain available across both submissions. |
+| Submit | `weight.tensor(shapes, dtype)` in two calls to `orch.submit_next_level(..., worker=0)` | Each Tensor view refers to the same buffer. |
+| Release | `memory.free(weight)` after `worker.run(...)` returns | Both consumers have completed. |
 
 ## Run
 
@@ -37,6 +26,5 @@ which are a2a3-only.
 The example asserts two things:
 
 1. **Both outputs match a torch golden** — `f = (a + w + 1) * (a + w + 2) + (a + w)`.
-2. **`f1 == f2` byte-for-byte** — if `child_memory` were ignored and the
-   weight buffer freed after the first task, the second task would read
-   garbage; this cross-task check is what catches the regression.
+2. **Both outputs match byte-for-byte.** The second submission reads the same
+   device weight after the first submission completes.

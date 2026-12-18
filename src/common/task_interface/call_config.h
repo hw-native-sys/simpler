@@ -10,13 +10,11 @@
  */
 
 /**
- * CallConfig — per-NEXT_LEVEL-task config. Carries the execution knob
- * (`aicpu_thread_num`), per-task runtime-environment overrides
- * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a per-ring array) plus the five parallel
- * diagnostics sub-features under the profiling umbrella: `enable_chip_swimlane` (swimlane), `enable_dump_args`,
- * `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All five require `output_prefix` because they each write
- * sibling artifacts into that directory
- * (`chip_swimlane_records.json` / `args_dump/` / `pmu.csv` / `deps.json` /
+ * CallConfig carries per-task tracing and calendar options. Diagnostics
+ * include `enable_chip_swimlane` (swimlane), `enable_core_swimlane`
+ * (onboard hardware capture), `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All six
+ * require `output_prefix` because they each write sibling artifacts into that directory
+ * (`chip_swimlane_records.json` / `core_swimlane/` / `args_dump/` / `pmu.csv` / `deps.json` /
  * `scope_stats/scope_stats.jsonl`).
  *
  * There is no block_dim knob: a run always takes the whole device. Onboard that
@@ -36,7 +34,7 @@
  * across compilers (sizeof(bool) is implementation-defined).
  *
  * `output_prefix` is a NUL-terminated directory path under which all
- * diagnostic artifacts (chip_swimlane_records.json / args_dump/ / pmu.csv /
+ * diagnostic artifacts (chip_swimlane_records.json / core_swimlane/raw/ / args_dump/ / pmu.csv /
  * deps.json / scope_stats/scope_stats.jsonl) are written. The caller is
  * responsible for filling it whenever any diagnostic flag is enabled — `validate()` enforces
  * this contract at every submit/run entry point so the runtime never has to
@@ -45,20 +43,20 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 inline constexpr int RUNTIME_ENV_RING_COUNT = 4;
 inline constexpr int RUNTIME_ENV_FIELD_GROUPS = 3;  // ring_task_window, ring_heap, ring_dep_pool
 inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS * RUNTIME_ENV_RING_COUNT;
 
 #pragma pack(push, 1)
-// Per-task runtime-environment overrides — the programmatic equivalent of the
-// ring sizes, grouped under their own sub-struct so they read as a
-// distinct configuration tier from the top-level `aicpu_thread_num` knob.
+// Worker ring capacities are copied at initialization. The platform determines the active AICPU threads.
 // TMR consumes all rings. A2/A3 and A5 HBG use ring_task_window[0] and ring_heap[0];
-// ring_heap[0] fixes the context heap capacity on first prepare (0 = 256 MiB).
+// ring_heap[0] sets the context heap capacity (0 = 256 MiB). WSE uses only ring_task_window[0].
 //
 // Each resource is a per-scope-depth-ring array (index 0..3). A 0 entry is
 // unset and falls through to the next precedence tier: per-ring entry >
@@ -66,7 +64,7 @@ inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS *
 // The Python/scene-test layer accepts a scalar and broadcasts it to every ring
 // before populating these arrays, so a one-value "size all rings the same"
 // request arrives here as [v, v, v, v].
-struct RuntimeEnv {
+struct alignas(uint64_t) RuntimeEnv {
     uint64_t ring_task_window[RUNTIME_ENV_RING_COUNT] = {};
     uint64_t ring_heap[RUNTIME_ENV_RING_COUNT] = {};
     uint64_t ring_dep_pool[RUNTIME_ENV_RING_COUNT] = {};
@@ -108,43 +106,96 @@ struct RuntimeEnv {
     }
 };
 
-struct CallConfig {
-    // 0 = auto: use the architecture default (a2a3: 4; a5: 5).
-    // Explicit normal-run values must be at least 2.
-    int32_t aicpu_thread_num = 0;
+struct alignas(uint64_t) CallConfig {
     int32_t enable_chip_swimlane = 0;
+    int32_t enable_core_swimlane =
+        0;  // 0 = disabled; 1 = capture on hardware (writes <output_prefix>/core_swimlane/raw/)
     int32_t enable_dump_args = 0;
     int32_t enable_pmu = 0;  // 0 = disabled; >0 = enabled, value selects event type
     int32_t enable_dep_gen = 0;
-    int32_t enable_scope_stats = 0;  // writes <output_prefix>/scope_stats/scope_stats.jsonl
-    RuntimeEnv runtime_env;          // per-task ring sizing
+    int32_t enable_scope_stats = 0;             // writes <output_prefix>/scope_stats/scope_stats.jsonl
+    int32_t core_swimlane_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
+    int32_t calendar_pgo_mode = 0;              // 0 = default, 1 = graph_only, 2 = disabled
+    int32_t has_outer_calendar_hash = 0;        // 0 = unset, 1 = explicit outer_calendar_hash provided
+    int32_t outer_calendar_hash_reserved_ = 0;  // Local mailbox alignment word, required to be zero.
+    uint64_t outer_calendar_hash = 0;  // Top-level A5 HBG calendar bucket key when has_outer_calendar_hash == 1
     char output_prefix[1024] = {};
 
     bool diagnostics_any() const noexcept {
-        return enable_chip_swimlane != 0 || enable_dump_args != 0 || enable_pmu != 0 || enable_dep_gen != 0 ||
-               enable_scope_stats != 0;
+        return enable_chip_swimlane != 0 || enable_core_swimlane != 0 || enable_dump_args != 0 || enable_pmu != 0 ||
+               enable_dep_gen != 0 || enable_scope_stats != 0;
     }
 
     bool output_prefix_set() const noexcept { return output_prefix[0] != '\0'; }
+    bool outer_calendar_hash_set() const noexcept { return has_outer_calendar_hash != 0; }
 
-    // Throws if any diagnostic flag is enabled but `output_prefix` is empty,
-    // or if a ring sizing override violates the ring buffer's constraints.
+    void set_outer_calendar_hash(uint64_t value) noexcept {
+        has_outer_calendar_hash = 1;
+        outer_calendar_hash = value;
+    }
+
+    void clear_outer_calendar_hash() noexcept {
+        has_outer_calendar_hash = 0;
+        outer_calendar_hash = 0;
+    }
+
+    // The L0 sampler's byte-length register is uint32_t.
+    static constexpr int32_t kMaxCoreSwimlaneRingSizeMiB = UINT32_MAX >> 20;
+    static constexpr int32_t kCalendarPgoDefault = 0;
+    static constexpr int32_t kCalendarPgoGraphOnly = 1;
+    static constexpr int32_t kCalendarPgoDisabled = 2;
+
+    static void validate_core_swimlane_ring_size_mib(int32_t value) {
+        if (value < 0 || value > kMaxCoreSwimlaneRingSizeMiB) {
+            throw std::invalid_argument(
+                "CallConfig: core_swimlane_ring_size_mib must be in [0, 4095] MiB per physical subcore"
+            );
+        }
+    }
+
+    static void validate_calendar_pgo_mode(int32_t value) {
+        if (value < kCalendarPgoDefault || value > kCalendarPgoDisabled) {
+            throw std::invalid_argument(
+                "CallConfig: calendar_pgo_mode must be 0 (default), 1 (graph_only), or 2 (disabled)"
+            );
+        }
+    }
+
+    const char *outer_calendar_hash_error() const noexcept {
+        if (outer_calendar_hash_reserved_ != 0) return "CallConfig.outer_calendar_hash_reserved_ must be 0";
+        if (has_outer_calendar_hash != 0 && has_outer_calendar_hash != 1)
+            return "CallConfig.has_outer_calendar_hash must be 0 or 1";
+        if (!has_outer_calendar_hash && outer_calendar_hash != 0)
+            return "CallConfig.outer_calendar_hash must be 0 when unset";
+        return nullptr;
+    }
+
+    bool missing_default_calendar_hash() const noexcept {
+        return calendar_pgo_mode == kCalendarPgoDefault && !outer_calendar_hash_set();
+    }
+
+    // Throws if a diagnostic flag is enabled but `output_prefix` is empty.
     // Called at every submit/run entry point so the failure surfaces as close
     // to the user's call site as possible (no IPC round-trip).
     void validate() const {
         if (diagnostics_any() && !output_prefix_set()) {
             throw std::invalid_argument(
                 "CallConfig: output_prefix must be set whenever any of "
-                "enable_chip_swimlane / enable_dump_args / enable_pmu / enable_dep_gen / "
+                "enable_chip_swimlane / enable_core_swimlane / enable_dump_args / enable_pmu / enable_dep_gen / "
                 "enable_scope_stats is enabled"
             );
         }
-        runtime_env.validate();
+        validate_core_swimlane_ring_size_mib(core_swimlane_ring_size_mib);
+        validate_calendar_pgo_mode(calendar_pgo_mode);
+        if (const auto *error = outer_calendar_hash_error()) throw std::invalid_argument(error);
     }
 };
 #pragma pack(pop)
-static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv wire layout drift");
-static_assert(
-    sizeof(CallConfig) == 6 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
-    "CallConfig wire layout drift"
-);
+static_assert(std::is_trivially_copyable_v<CallConfig> && std::is_standard_layout_v<CallConfig>);
+static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv layout drift");
+static_assert(sizeof(CallConfig) == 10 * sizeof(int32_t) + sizeof(uint64_t) + 1024, "CallConfig wire layout drift");
+static_assert(alignof(RuntimeEnv) == alignof(uint64_t) && alignof(CallConfig) == alignof(uint64_t));
+static_assert(offsetof(CallConfig, has_outer_calendar_hash) == 8 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, outer_calendar_hash_reserved_) == 9 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, outer_calendar_hash) == 10 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, output_prefix) == 10 * sizeof(int32_t) + sizeof(uint64_t));

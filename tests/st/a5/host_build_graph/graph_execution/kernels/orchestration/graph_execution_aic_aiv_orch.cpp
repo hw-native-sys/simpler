@@ -53,7 +53,9 @@ void decoder_layer(const GraphTaskArgs &args) {
     rt_submit_aiv_task(FUNC_ADD, add_args);
 }
 
-void submit_layer(const GraphTaskArgs &args) { rt_submit_graph(&decoder_layer, args); }
+void submit_layer(const GraphTaskArgs &args) {
+    rt_submit_graph(&decoder_layer, args, simpler::hbg::GraphSubmitOptions{0});
+}
 
 }  // namespace
 

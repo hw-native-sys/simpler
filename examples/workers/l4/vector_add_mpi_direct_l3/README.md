@@ -1,21 +1,20 @@
 # L4 direct MPI L3 vector add
 
-This example launches one static MPI world across two machines: rank 0 owns
-L4, rank 1 owns a real L3 on the L4 machine, and rank 2 owns a real L3 on the
-peer. L4 sends SLR3 task and control frames directly to both L3 ranks, and
-each L3 dispatches to its local L2 workers.
+This example launches one static MPI world across two machines. Rank 0 owns
+L4, each machine has an L3 rank, and each selected card has its own L2 rank.
+L4 sends SLR3 frames directly to both L3 ranks, which in turn dispatch to
+their L2 ranks over Direct MPI.
 
 ```text
-machine A                                      machine B
-
-MPI rank 0 / L4 -------- direct MPI --------> MPI rank 2 / real L3
-       |
-       +------------- direct MPI -----------> MPI rank 1 / real L3
+L4 (rank 0)
+├── Direct MPI → L3 (machine A) → Direct MPI → per-card L2 ranks
+└── Direct MPI → L3 (machine B) → Direct MPI → per-card L2 ranks
 ```
 
 The example validates direct MPI startup and teardown, remote memory copy,
-L3-to-L2 vector-add execution, result checking, and Global CommDomain
-lifecycle. The vector-add kernel does not perform a peer `TLOAD`.
+L3-to-L2 vector-add execution, result checking, and rank cleanup. Use
+`--no-direct-l2` to exercise the existing L4 Global CommDomain example with
+L2 workers inside each L3 rank.
 
 ## Prerequisites beyond the sibling example
 
@@ -59,10 +58,40 @@ vector_add_mpi_direct_l3 cleanup reports passed
 ```
 
 Any failed vector validation exits non-zero.
-After the launcher succeeds, the example checks every expected L4/L3 rank's
+After the launcher succeeds, the example checks every expected L4/L3/L2 rank's
 job/session and worker/role identity, final sequence, shutdown observation,
 and successful local release result. A missing remote report fails the example
 even when its workload and launcher exit succeeded.
+
+## A5 declarative compute tests
+
+The A5 cases use the tensor-map and ring-buffer runtime without a global
+communication domain. The A5Sim compute tests run on one host by default.
+The Network1 tests use two hosts and one A5 device per host.
+
+| Case | Controller host | Peer host |
+| ---- | --------------- | --------- |
+| `two-l3` | L4, L3 and its L2 | L3 and its L2 |
+| `one-l3` | L4, L3 and its first L2 | The same L3's second L2 |
+
+On the controller, prepare the callable, inputs and expected results before
+allocating either device. Use the same checkout and cache for execution.
+
+```bash
+source .venv/bin/activate
+python -m examples.workers.l4.vector_add_mpi_direct_l3.prepare
+```
+
+On A5 hosts with IPoURMA interfaces, Simpler filters these interfaces
+during MPI initialization. To select a specific reachable interface, set
+`UCX_NET_DEVICES` in the controller and rank environments.
+
+The Network1 test reads the prepared data and requires a cache hit. Select
+one parameter of `test_network1_declarative_l4_compute` per device allocation.
+The two rounds reuse Host Buffers on both routes. Each L3 checks its own
+rank and uses an intermediate owned by the expected L2 to compute
+`(lhs + rhs) + rhs`. The controller checks the returned bytes and the final
+cleanup report from every rank.
 
 ## Running it in CI
 
@@ -78,11 +107,18 @@ The MPI path carries the current SLR3 wire protocol through the existing
 `RemoteL3Transport` interface. MPI tags separate requests, replies, health,
 and lifecycle frames. Python checks tags and frame limits against the native
 extension before ranks enter MPI. The supervisor passes one inline manifest
-to every rank and releases the startup gate after all L3 workers have forked;
-launch through the example CLI above or `simpler.mpi_direct_supervisor`.
-The L4 controller must have no local SubWorker, chip, or Worker children;
-configure those children on the L3 executor ranks, which fork before MPI
-initialization. Attachment and startup reject local controller children.
+to every rank and releases the startup gate after the ranks have prepared their
+workers. L3 ranks fork local chip workers before the gate when using
+`--no-direct-l2`. Launch through the example CLI above or
+`simpler.mpi_direct_supervisor`.
+Configure the L4 controller's children as L3 executor ranks. In the default
+topology, each L3's `device_ids` expands to one MPI rank per card. An optional
+`device_ips` list places each card on the given host, with `null` selecting
+the L3's host. An L3 can also pair `subworker_ids` with `subworker_ips`,
+one address per Python SubWorker. An omitted IP list, a `null` entry, or
+a loopback address selects the L3's own host. Use `num_sub_workers` alone
+for an automatically numbered pool. Explicit IDs belong to the L3 and
+stay fixed when MPI ranks are grouped by host.
 
 MPI calls use `MPI_THREAD_SERIALIZED`. Controller progress and executor
 receive loops poll without sleeping on the task path; an idle rank can
@@ -98,10 +134,9 @@ than the missing-heartbeat detection window. Healthy long-running commands
 continue while heartbeats arrive, but heartbeats do not extend command deadlines.
 The Worker's `remote_session_timeout_s` can further limit the command timeout.
 Changing the health timeout does not change the existing close wait budget.
-A progress failure
-calls `MPI_Abort` from the progress thread even when the controller callback is
-waiting for an external event. If progress cannot drain, rank 0 exits without
-making another concurrent MPI call and the launcher reaps the world.
+A fatal MPI progress error can abort the job. When the supervisor broadcasts
+a coordinated failure, rank 0 wakes pending operations and lets the supervisor
+wait for cleanup reports up to the job's cleanup deadline.
 
 A missing heartbeat indicates suspected loss of progress, not proof that an
 executor has exited or released its device and communication resources. Resource
@@ -120,7 +155,7 @@ buffer release, heartbeat channel close, and local `Worker.close()` attempt.
 Command-processing errors remain fatal runtime errors and do not by themselves
 make the release result `failed`. Buffer-release errors are collected separately,
 so they remain visible even when a command also fails; the original command
-exception still propagates to the MPI Abort path.
+exception still propagates as a job failure.
 The L4 context reports its own close separately; its `command=not_observed`
 means close started locally, without an incoming shutdown command. An L4
 report does not acknowledge any L3's shutdown or release.

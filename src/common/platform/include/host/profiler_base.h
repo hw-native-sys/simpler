@@ -260,6 +260,13 @@ struct ProfilerDerivedShardAwareCollector<
     static constexpr bool value = true;
 };
 
+template <typename Derived, typename = void>
+struct ProfilerDerivedDeviceControl : std::false_type {};
+
+template <typename Derived>
+struct ProfilerDerivedDeviceControl<Derived, std::void_t<decltype(std::declval<Derived &>().poll_device_control())>>
+    : std::true_type {};
+
 // Common subsystem callback signatures. All four collectors (PMU / ArgsDump
 // / ChipSwimlane / DepGen) used to declare their own typedefs with identical
 // shapes; these are the canonical types stashed in ProfilerBase via
@@ -1458,7 +1465,7 @@ protected:
     HandoffTrust settle_handoff_trust(DataHeader *header) {
         HandoffTrust settled = handoff_trust_.load(std::memory_order_acquire);
         if (settled != HandoffTrust::kUnsettled) return settled;
-        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        std::scoped_lock lk(handoff_schema_mu_);
         // A sibling may have settled it while this shard waited for the lock.
         settled = handoff_trust_.load(std::memory_order_relaxed);
         if (settled != HandoffTrust::kUnsettled) return settled;
@@ -1514,7 +1521,7 @@ protected:
 
     /** Forget a previous region's declaration. Called with the new context. */
     void reset_handoff_identity_trust() {
-        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        std::scoped_lock lk(handoff_schema_mu_);
         handoff_schema_attempts_ = 0;
         handoff_trust_.store(HandoffTrust::kUnsettled, std::memory_order_release);
     }
@@ -2078,7 +2085,7 @@ protected:
 
     /** Bounded failure-only output; a logger failure cannot replace the original error. */
     void log_transport_failure(
-        const char *reason, uint64_t run_epoch, int slot, uint64_t cut_request, uint64_t reference_request
+        const char *reason, uint64_t recording_key, int slot, uint64_t cut_request, uint64_t reference_request
     ) const noexcept {
         try {
             const auto snapshot = transport_failure_snapshot(slot);
@@ -2086,7 +2093,7 @@ protected:
                 "%s transport failure: reason=%s run=%llu cut=%d request=%llu capture_now=%llu "
                 "reference_request=%llu control_now=%llu state=%d exhausted=%d shards=%d queues=%d "
                 "mixed_time=1 (diagnostic only)",
-                Module::kSubsystemName, reason, static_cast<unsigned long long>(run_epoch), slot,
+                Module::kSubsystemName, reason, static_cast<unsigned long long>(recording_key), slot,
                 static_cast<unsigned long long>(cut_request), static_cast<unsigned long long>(snapshot.capture_request),
                 static_cast<unsigned long long>(reference_request),
                 static_cast<unsigned long long>(snapshot.control_epoch), snapshot.cut_state, snapshot.exhausted ? 1 : 0,
@@ -2097,7 +2104,7 @@ protected:
                 LOG_ERROR(
                     "%s transport shard: run=%llu cut=%d shard=%d capture_ack=%llu control_ack=%llu "
                     "stage1=%u pushed=%llu watermark=%llu processed=%llu",
-                    Module::kSubsystemName, static_cast<unsigned long long>(run_epoch), slot, i,
+                    Module::kSubsystemName, static_cast<unsigned long long>(recording_key), slot, i,
                     static_cast<unsigned long long>(shard.capture_ack),
                     static_cast<unsigned long long>(shard.control_ack), static_cast<unsigned>(shard.stage1),
                     static_cast<unsigned long long>(shard.pushed), static_cast<unsigned long long>(shard.watermark),
@@ -2107,7 +2114,7 @@ protected:
             for (int q = 0; q < snapshot.queue_count; q++) {
                 LOG_ERROR(
                     "%s transport queue: run=%llu cut=%d queue=%d state=%u consumed=%llu", Module::kSubsystemName,
-                    static_cast<unsigned long long>(run_epoch), slot, q,
+                    static_cast<unsigned long long>(recording_key), slot, q,
                     static_cast<unsigned>(snapshot.queues[q].state),
                     static_cast<unsigned long long>(snapshot.queues[q].consumed)
                 );
@@ -2129,7 +2136,7 @@ protected:
         // their own epoch value while a shard, which only ever adopts the
         // newest, could skip the older one entirely — so the older waiter would
         // time out and quarantine a bucket that was in fact released.
-        std::lock_guard<std::mutex> lk(control_mu_);
+        std::scoped_lock lk(control_mu_);
         if (!simpler::dfx::runs::counter_headroom(control_epoch_.load(std::memory_order_relaxed))) {
             note_counter_exhausted("retained-run control epoch");
             return false;
@@ -2165,7 +2172,7 @@ private:
         if (!cut_counter_exhausted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
         LOG_ERROR("%s: %s counter is out of headroom; no further cut is trustworthy", Module::kSubsystemName, what);
         {
-            std::lock_guard<std::mutex> lk(cut_mu_);
+            std::scoped_lock lk(cut_mu_);
             cut_cv_.notify_all();
         }
         notify_transport_progress(0);
@@ -2179,7 +2186,7 @@ private:
      * blocked and is woken here. There is no window in between.
      */
     void cut_notify_ack() {
-        std::lock_guard<std::mutex> lk(cut_mu_);
+        std::scoped_lock lk(cut_mu_);
         cut_cv_.notify_all();
     }
 
@@ -2227,6 +2234,9 @@ private:
             // polling it flat out for the whole budget would burn a core.
             bool found_any = false;
             bool retired_or_delivered = false;
+            if constexpr (ProfilerDerivedDeviceControl<Derived>::value) {
+                if (queue_start == 0) retired_or_delivered = static_cast<Derived *>(this)->poll_device_control();
+            }
             for (int q = queue_start; q < queue_count_; q += queue_stride) {
                 // Entry boundary: nothing of this queue's head is half-processed
                 // here, so the capture and its stage-1 check see a

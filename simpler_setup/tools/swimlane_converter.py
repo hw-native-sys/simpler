@@ -14,11 +14,12 @@ Converts performance data JSON (.json) to Chrome Trace Event Format JSON
 for visualization in Perfetto (https://ui.perfetto.dev/).
 
 Usage:
-    python -m simpler_setup.tools.swimlane_converter  # latest chip_swimlane_records_*.json under ./outputs/
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -o out.json
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -k kernel_config.py
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -v
+    python -m simpler_setup.tools.swimlane_converter  # latest chip_swimlane_records.json under ./outputs/
+    records=outputs/example/recording_1/execution_1/chip_swimlane_records.json
+    python -m simpler_setup.tools.swimlane_converter "$records"
+    python -m simpler_setup.tools.swimlane_converter "$records" -o out.json
+    python -m simpler_setup.tools.swimlane_converter "$records" -k kernel_config.py
+    python -m simpler_setup.tools.swimlane_converter "$records" -v
 
 SPMD (block_num>1): Worker View fans dependency flows out to every consumer
 slice. Scheduler View uses the earliest slice per (func_id, task_id). See
@@ -47,14 +48,27 @@ from typing import Any
 
 from simpler_setup.tools import containment
 from simpler_setup.tools._runtime_dispatch import (
-    LaneContext,
+    CALENDAR_MODEL,
+    HBG_RUNTIME,
     WorkerLaneContext,
+    execution_sequence,
     get,
     normalize_task_id_int,
     resolve_runtime,
 )
-from simpler_setup.tools.percounter import scheduler_view as percounter_scheduler_view
-from simpler_setup.tools.strace_timing import host_process_lanes, parse_span_records, parse_spans, span_family
+from simpler_setup.tools.dfx_output import execution_directories, execution_prefix, recording_directories
+from simpler_setup.tools.hbg.calendar import scheduler_view as calendar_scheduler_view
+from simpler_setup.tools.hbg.graph_scheduler import integrate_graph_scheduler
+from simpler_setup.tools.hbg.phases import scheduler_role_label
+from simpler_setup.tools.hbg.resource_view import capture_context
+from simpler_setup.tools.strace_timing import (
+    _parsed_attrs,
+    external_producer,
+    node_span_leaf,
+    parse_span_records,
+    parse_spans,
+    span_family,
+)
 
 
 def _func_id_to_letter(func_id):
@@ -129,17 +143,6 @@ def _group_l2_spmd_kernels(events, spmd_ids, task_display):
         for event in members:
             event["args"] = {**event["args"], "kernel_slice_label": event["name"], "correlation_id": f"spmd/{task_id}"}
             event["name"] = label
-
-
-def _scheduler_task_key(row):
-    """Join key for a ``scheduler_tasks.records`` row: ``(run_epoch, core_id, reg_task_id)``.
-
-    A five-column row carries ``run_epoch`` last. A four-column row is a capture
-    written before run identity existed; its epoch is reported as ``None`` rather
-    than 0, because 0 is an epoch a device can really be given and coercing to it
-    would let such a capture collide with a real run.
-    """
-    return (int(row[4]) if len(row) > 4 else None, int(row[0]), int(row[1]))
 
 
 # A scheduler thread index has to fit the runtime's `int8_t core_to_thread[]`,
@@ -235,7 +238,7 @@ def _is_recorded_window(raw):
     return isinstance(collection, dict) and collection.get("recorded_window") is True
 
 
-def _hbg_l1_worker_lanes(core_types):
+def _l1_worker_lanes(core_types):
     """Map captured worker IDs to type-local names and numeric display order, counting idle cores."""
     lanes = {}
     for kind in ("aic", "aiv"):
@@ -245,19 +248,19 @@ def _hbg_l1_worker_lanes(core_types):
     return lanes
 
 
-def _aicore_record_fields(row, runtime, row_index):
-    expected = 9 if runtime == "percounter" else 7
+def _aicore_record_fields(row, calendar_capture, row_index):
+    expected = 8 if calendar_capture else 6
     if not isinstance(row, list) or len(row) != expected:
         raise ValueError(f"aicore_tasks[{row_index}] must contain {expected} columns")
-    if runtime != "percounter":
+    if not calendar_capture:
         return {}
-    block, blocks = row[7:9]
+    block, blocks = row[6:8]
     if type(block) is not int or type(blocks) is not int or not 0 <= block < blocks:
-        raise ValueError("invalid percounter AICore block identity")
+        raise ValueError("invalid calendar AICore block identity")
     return {"block_idx": block, "block_num": blocks}
 
 
-def _percounter_worker_lanes(core_types):
+def _calendar_worker_lanes(core_types):
     cluster_count = core_types.count("aic")
     return {
         worker: (worker, 0)
@@ -268,15 +271,16 @@ def _percounter_worker_lanes(core_types):
 
 
 def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
-    """Keep received intervals without inventing a replay identity or task join."""
+    """Keep received intervals and the device's collection metadata."""
     level = int(raw.get("chip_swimlane_level"))
     if level not in (1, 2, 3, 4):
         raise ValueError(f"Unsupported chip_swimlane_level: {level} (expected 1, 2, 3, or 4)")
     metadata = raw.get("metadata") or {}
+    sequence = execution_sequence(metadata)
     frequency = metadata.get("clock_freq_hz")
     if type(frequency) is not int or frequency <= 0:
         raise ValueError("recorded window needs a positive clock_freq_hz")
-    for name in ("aicpu_lifecycle_records", "aicore_execution_identities", "aicore_protocol", "percounter_task_events"):
+    for name in ("aicpu_lifecycle_records", "calendar_task_events"):
         if raw.get(name):
             raise ValueError(f"recorded window has no replay-local provenance for {name}")
     device, host = [], []
@@ -291,6 +295,8 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
             raise ValueError(f"invalid {population} interval {index}")
         if type(lane) is not int or lane < 0:
             raise ValueError(f"invalid {population} lane {lane!r}")
+        if destination is device and sequence is not None:
+            fields["execution_sequence"] = sequence
         destination.append(
             {
                 "population": population,
@@ -304,17 +310,21 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
         )
 
     runtime = resolve_runtime(metadata.get("runtime"))
-    worker_lanes = (
-        _hbg_l1_worker_lanes(metadata.get("core_types") or []) if runtime == "host_build_graph" and level == 1 else {}
-    )
-    if runtime == "percounter":
+    scheduler_model = metadata.get("scheduler_model")
+    get(runtime, scheduler_model)
+    calendar_capture = scheduler_model == CALENDAR_MODEL
+    core_types = metadata.get("core_types") or []
+    worker_lanes = {}
+    if level == 1:
+        worker_lanes = _l1_worker_lanes(core_types)
+    elif calendar_capture:
         worker_lanes = {
-            worker: percounter_scheduler_view.worker_lane(cluster, role)
-            for worker, (cluster, role) in _percounter_worker_lanes(metadata.get("core_types") or []).items()
+            worker: calendar_scheduler_view.worker_lane(cluster, role)
+            for worker, (cluster, role) in _calendar_worker_lanes(core_types).items()
         }
     for index, row in enumerate(rows(raw.get("aicore_tasks", []), "aicore_tasks")):
-        row_fields = _aicore_record_fields(row, runtime, index)
-        core, token, reg, start, end, receive, epoch = row[:7]
+        row_fields = _aicore_record_fields(row, calendar_capture, index)
+        core, token, reg, start, end, receive = row[:6]
         if type(receive) is not int or not 0 <= receive < start:
             raise ValueError(f"invalid aicore_tasks receive_to_start_cycles at {index}")
         append(
@@ -329,7 +339,6 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
                 "task_id": token,
                 "reg_task_id": reg,
                 "receive_to_start_cycles": receive,
-                "run_epoch": epoch,
                 **row_fields,
             },
         )
@@ -340,9 +349,9 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
         if not isinstance(scheduler, dict) or scheduler.get("producer") not in ("aicpu", "aicore"):
             raise ValueError("scheduler_tasks needs an aicpu/aicore producer")
         for index, row in enumerate(rows(scheduler.get("records"), "scheduler_tasks.records")):
-            if not isinstance(row, list) or len(row) != 5:
-                raise ValueError("recorded scheduler_tasks.records must contain five-column arrays")
-            core, reg, start, end, epoch = row
+            if not isinstance(row, list) or len(row) != 4:
+                raise ValueError("recorded scheduler_tasks.records must contain four-column arrays")
+            core, reg, start, end = row
             append(
                 device,
                 "scheduler_tasks",
@@ -353,7 +362,6 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
                 {
                     "core_id": core,
                     "reg_task_id": reg,
-                    "run_epoch": epoch,
                     "producer": scheduler["producer"],
                 },
             )
@@ -378,7 +386,6 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
                 record_fields = {
                     "start_cycles",
                     "end_cycles",
-                    "run_epoch",
                     "loop_iter",
                     "kind",
                     "tasks_processed",
@@ -419,8 +426,10 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
     return {
         "chip_swimlane_level": level,
         "runtime": runtime,
+        "scheduler_model": scheduler_model,
         "tasks": device,
         "host_preparation": host,
+        "host_preparation_source": metadata.get("host_preparation_file"),
         "timeline_metadata": {
             "recorded_window": True,
             "clock_domain": "device_syscnt_cycles",
@@ -505,10 +514,16 @@ def _read_clock_alignment(raw):
     lo, hi = record["host_anchor_min_ns"], record["host_anchor_max_ns"]
     if record["device_anchor_cycles"] <= 0 or not 0 < lo <= record["host_anchor_ns"] <= hi:
         raise ValueError("invalid clock_alignment bounds")
+    invocation = _capture_host_invocation(raw)
+    identity = record.get("host_identity") or {}
+    if invocation is not None and (
+        not isinstance(identity, dict) or (identity.get("os_pid"), identity.get("host_invocation")) != invocation
+    ):
+        raise ValueError("saved clock alignment disagrees with host_invocation")
     return _StoredClockAlignment(record, frequency_hz)
 
 
-def _clock_alignment_record(placement):
+def _clock_alignment_record(placement, spans=()):
     """Serialize one mapping, bounding both window slack and phase-join freedom."""
     if placement.capture is None or placement.join is None:
         raise ValueError("clock alignment requires device records")
@@ -523,13 +538,27 @@ def _clock_alignment_record(placement):
     ]
     lo = math.floor(min(item.map_cycles_to_host_ns(anchor) for item in candidates))
     hi = math.ceil(max(item.map_cycles_to_host_ns(anchor) + item.slack_ns for item in candidates))
-    return {
+    record = {
         "status": "bounded",
         "device_anchor_cycles": anchor,
         "host_anchor_ns": int(round(placement.map_cycles_to_host_ns(anchor))),
         "host_anchor_min_ns": lo,
         "host_anchor_max_ns": hi,
     }
+    roots = [
+        s
+        for s in spans
+        if (s.pid, s.inv) == (placement.host.pid, placement.host.inv)
+        and s.name == containment.RUN_SPAN
+        and not s.is_device
+    ]
+    if len(roots) == 1:
+        attrs = _parsed_attrs(roots[0])
+        identity = dict(os_pid=placement.host.pid, host_invocation=placement.host.inv)
+        if all(type(attrs.get(field)) is int for field in containment._HOST_IDENTITY_FIELDS):
+            identity.update({field: attrs[field] for field in containment._HOST_IDENTITY_FIELDS})
+        record["host_identity"] = identity
+    return record
 
 
 def _json_object_members(text, start):
@@ -615,40 +644,28 @@ def _host_record_bounds(raw):
     return (min(values), max(values)) if values else None
 
 
-def _capture_run_epoch(raw):
-    """The run a background-collected capture names, or ``None`` for any other.
-
-    ``metadata.collection`` is written only for a capture the collector kept
-    past its own run boundary, so its absence is what a single-run capture
-    looks like and not a defect.
-    """
-    collection = (raw.get("metadata") or {}).get("collection")
-    if not isinstance(collection, dict):
+def _capture_host_invocation(raw):
+    collection = (raw.get("metadata") or {}).get("collection") or {}
+    if "host_invocation" not in collection:
+        if "execution_end" in collection:
+            raise ValueError("Device execution has no host_invocation for clock alignment")
         return None
-    epoch = collection.get("run_epoch")
-    return epoch if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > 0 else None
-
-
-def _span_run_epoch(span):
-    """``run_epoch`` off a root ``chip.run`` span's attrs, or ``None``.
-
-    The same number the capture carries, written by the run that produced both.
-    Read on its own rather than through ``containment._host_identity``, whose
-    four-field key is absent for a synchronous launch that still has an epoch.
-    """
-    if span is None:
-        return None
-    for item in span.attrs.split():
-        key, separator, value = item.partition("=")
-        if separator and key == "run_epoch":
-            try:
-                return int(value)
-            except ValueError:
-                return None
-    return None
+    invocation = collection["host_invocation"]
+    if not isinstance(invocation, dict) or any(
+        type(invocation.get(key)) is not int or invocation[key] <= 0 for key in ("pid", "inv")
+    ):
+        raise ValueError("invalid metadata.collection.host_invocation")
+    return invocation["pid"], invocation["inv"]
 
 
 def _matching_capture_host_windows(raw, spans, sidecar):
+    invocation = _capture_host_invocation(raw)
+    if invocation is not None:
+        spans = [s for s in spans if (s.pid, s.inv) == invocation]
+        for name in (containment.RUN_SPAN, containment.RUNNER_SPAN, containment.DEVICE_WALL_SPAN):
+            matching = [s for s in spans if s.name == name]
+            if len(matching) != 1 or matching[0].is_device != (name == containment.DEVICE_WALL_SPAN):
+                raise ValueError(f"host_invocation {invocation} requires one valid {name} span")
     windows = containment.host_windows(spans)
     by_name = {(span.pid, span.inv, span.name): span for span in spans}
     windows = [
@@ -675,26 +692,6 @@ def _matching_capture_host_windows(raw, spans, sidecar):
     windows = [
         window for window in windows if window.start_ns > 0 and window.duration_ns > 0 and window.device_wall_ns > 0
     ]
-    # A background-collected capture names its run, and that run's root
-    # `chip.run` span carries the same number. Adjacent runs overlap on the Host
-    # clock — a predecessor's root span is still open while its successor binds
-    # — so containment alone can leave one candidate per overlapping run.
-    #
-    # The number is per process and nothing in a capture names its own process,
-    # so a candidate set the pid and identity filters did not collapse carries
-    # no comparable identity. Where the logs identify runs, this capture's run
-    # must be among them; logs carrying no `run_epoch` predate it, and absence
-    # is not contradiction.
-    epoch = _capture_run_epoch(raw)
-    if epoch is not None and windows:
-        if len({window.pid for window in windows}) > 1:
-            raise ValueError("candidate Host invocations span processes, and a run_epoch is per process")
-        identified = [(window, _span_run_epoch(roots.get((window.pid, window.inv)))) for window in windows]
-        if any(found is not None for _, found in identified):
-            matched = [window for window, found in identified if found == epoch]
-            if len(matched) != 1:
-                raise ValueError(f"no single Host invocation carries this capture's run_epoch {epoch}")
-            windows = matched
     if not windows:
         raise ValueError("no matching Host runner_run/device_wall windows")
     return windows
@@ -722,6 +719,23 @@ def _is_host_orchestrated_capture(raw):
     )
 
 
+def _select_alignment_window(raw, spans, sidecars):
+    matches = {}
+    last_error = None
+    for sidecar in [one for one in sidecars if one] or [None]:
+        try:
+            for window in _matching_capture_host_windows(raw, spans, sidecar):
+                matches[window.pid, window.inv] = window
+        except ValueError as error:
+            last_error = error
+    if not matches and last_error is not None:
+        raise last_error
+    if len(matches) != 1:
+        raise ValueError("capture does not uniquely identify a Host invocation")
+    window = next(iter(matches.values()))
+    return window
+
+
 def _prepare_capture_clock_alignment(path, host_logs=None):
     """Return an enriched host-orchestrated capture and any available placement diagnostics.
 
@@ -729,7 +743,12 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
     mapping is sufficient and no log or sidecar is read.
     """
     path = Path(path)
-    raw = json.loads(path.read_text())
+    if path.name == "chip_swimlane_records.json" and (path.parent / "wse_sram.json").is_file():
+        from simpler_setup.tools.wse.calendar_recording import read_recording  # noqa: PLC0415
+
+        raw = read_recording(path)
+    else:
+        raw = json.loads(path.read_text())
     if _is_recorded_window(raw):
         if host_logs is not None:
             raise ValueError("recorded windows cannot use single-invocation Host placement")
@@ -745,7 +764,8 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
 
     placement = None
     try:
-        companions = _companion_directory(path)
+        # A (pid, inv) pair can select an exact span even from a shared Host log.
+        companions = _companion_directory(path, clock_log=True)
         logs = (
             [Path(log) for log in host_logs]
             if host_logs is not None
@@ -757,14 +777,15 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
         for log in logs:
             with log.open() as input_file:
                 spans.extend(parse_spans(input_file))
-        sidecar_path = companions / "dispatch_identity.json"
-        sidecar = json.loads(sidecar_path.read_text()) if sidecar_path.is_file() else None
-        windows = _matching_capture_host_windows(raw, spans, sidecar)
-        if len(windows) != 1:
-            raise ValueError("capture does not uniquely identify a Host invocation")
+
+        sidecars = []
+        for name in ("dispatch_identity.json", "dispatch_identity.timing.json"):
+            candidate = companions / name
+            sidecars.append(json.loads(candidate.read_text()) if candidate.is_file() else None)
+        window = _select_alignment_window(raw, spans, sidecars)
         capture = containment.capture_windows(raw)
-        placement = containment.place(windows[0], capture)
-        record = _clock_alignment_record(placement)
+        placement = containment.place(window, capture)
+        record = _clock_alignment_record(placement, spans)
     except (OSError, ValueError, KeyError, TypeError) as error:
         placement = None
         record = {"status": "unavailable", "reason": str(error)}
@@ -800,34 +821,24 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             "core_to_thread": [<int>, ...]      # optional (level >= 3)
           },
           "aicore_tasks": [[core_id, task_token, reg_task_id, start_cycles,
-                            end_cycles, receive_to_start_cycles, run_epoch], ...],
+                            end_cycles, receive_to_start_cycles], ...],
           "scheduler_tasks": {
             "producer": "<aicpu|aicore>",
-            "records": [[core_id, reg_task_id, dispatch_cycles, finish_cycles, run_epoch], ...]
+            "records": [[core_id, reg_task_id, dispatch_cycles, finish_cycles], ...]
           },
           "scheduler_records": {"streams": [...]},
           "aicpu_lifecycle_records": [{aicpu_thread_id, ..._cycles}, ...],
-          "aicpu_orchestrator_phases":  [ [ {submit_idx, task_id, start_cycles, end_cycles, run_epoch}, ... ], ... ],
+          "aicpu_orchestrator_phases":  [ [ {submit_idx, task_id, start_cycles, end_cycles}, ... ], ... ],
           "host_orchestrator_phases":   [ [ {submit_idx, task_id, start_host_ns, end_host_ns}, ... ], ... ]
         }
 
-    Run identity. Per-task tokens are per-run: reg_task_id restarts at 0 every
-    run, and a graph's task ids repeat whenever it is re-executed. So the join
-    key is (run_epoch, core_id, reg_task_id) — the epoch is not decoration, it
-    is what makes the key unique once one file holds more than one run. Task
-    rows and graph execution instances carry it for the same reason.
+    A Device execution owns one file. Within it, scheduler and AICore
+    records join on (core_id, reg_task_id). The decoder propagates
+    metadata.collection.execution_end.sequence to the rendered events.
 
-    Every row carries it: aicore_tasks rows carry seven timing columns plus
-    the block index and count for Percounter. The scheduler_tasks
-    rows five, and each phase record has a ``run_epoch`` field. A row of any
-    other width is a producer this module does not read.
-
-    Shape is read from the data, not from a version field: these artifacts are
-    written by platform C++ in this repo and read by this module from the same
-    checkout and the same build, so a declared version can never disagree with
-    the rows it describes, and a producer wrong about its own rows would be
-    wrong about the number too. Consistency *within* a stream is what is
-    enforced instead — a row of the wrong width is rejected.
+    The runtime selects the TaskId format. The optional scheduler_model
+    selects the calendar row layout for A5 HBG. Each row must match its declared
+    layout.
 
     aicore_tasks columns: the trailing receive_to_start_cycles is a uint32
     delta = AICore-side `start_time - receive_time`, where receive_time is
@@ -882,7 +893,12 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         raise ValueError(f"Unsupported chip_swimlane_level: {level} (expected 1, 2, 3, or 4)")
 
     metadata = data.get("metadata") or {}
+    sequence = execution_sequence(metadata)
     saved_alignment = metadata.get("clock_alignment")
+    if isinstance(placement, containment.Placement):
+        invocation = _capture_host_invocation(data)
+        if invocation is not None and invocation != (placement.host.pid, placement.host.inv):
+            raise ValueError("supplied placement disagrees with host_invocation")
     if placement is None:
         try:
             placement = _read_clock_alignment(data)
@@ -908,9 +924,9 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         # that is wrong about its own rows would be wrong about the number too,
         # and one row of the wrong width is enough to say so.
         if not isinstance(scheduler_task_rows, list) or any(
-            not isinstance(row, list) or len(row) != 5 for row in scheduler_task_rows
+            not isinstance(row, list) or len(row) != 4 for row in scheduler_task_rows
         ):
-            raise ValueError("scheduler_tasks.records must contain five-column arrays")
+            raise ValueError("scheduler_tasks.records must contain four-column arrays")
     else:
         # No scheduler_tasks section: a level-1 capture, which times AICore
         # execution and nothing that dispatched it.
@@ -940,7 +956,6 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             record_fields = {
                 "start_cycles",
                 "end_cycles",
-                "run_epoch",
                 "loop_iter",
                 "kind",
                 "tasks_processed",
@@ -1017,14 +1032,22 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         metadata.get("runtime"),
         source=f"{source}: metadata.runtime" if source else "metadata.runtime",
     )
-    percounter_events_raw = None
-    if "percounter_task_events" in data:
-        if runtime_name != "percounter" or level < 2 or scheduler_task_producer != "aicore":
-            raise ValueError("percounter_task_events requires an AICore-produced Percounter L2 or higher capture")
-        percounter_events_raw = percounter_scheduler_view.parse_capture(data["percounter_task_events"])
-    decode_task_id_fields = get(runtime_name).task_id_fields
+    scheduler_model = metadata.get("scheduler_model")
+    runtime = get(runtime_name, scheduler_model)
+    calendar_capture = scheduler_model == CALENDAR_MODEL
+    calendar_events_raw = None
+    if "calendar_task_events" in data:
+        if not calendar_capture or level < 2 or scheduler_task_producer != "aicore":
+            raise ValueError("calendar_task_events requires an AICore-produced HBG calendar L2 or higher capture")
+        calendar_events_raw = calendar_scheduler_view.parse_capture(data["calendar_task_events"])
+    calendar_task_ranges = []
+    if "calendar_task_id_ranges" in data:
+        if not calendar_capture or level != 1:
+            raise ValueError("calendar_task_id_ranges requires a level 1 HBG calendar capture")
+        calendar_task_ranges = calendar_scheduler_view.parse_calendar_task_ranges(data["calendar_task_id_ranges"])
+    decode_task_id_fields = runtime.task_id_fields
 
-    def task_id_fields(task_token, core_id, run_epoch):
+    def task_id_fields(task_token, core_id):
         """This id's layout-dependent row fields, naming the row if it will not decode.
 
         A corrupt id space raises from the owning runtime's TaskId rather than
@@ -1036,7 +1059,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             return decode_task_id_fields(task_token)
         except ValueError as exc:
             raise ValueError(
-                f"{exc} -- carried by an aicore_tasks row with core_id={core_id}, run_epoch={run_epoch}"
+                f"{exc} -- carried by an aicore_tasks row with core_id={core_id}, execution_sequence={sequence}"
             ) from exc
 
     actual_host_record_count = sum(len(records) for records in host_orch_phases_raw)
@@ -1099,26 +1122,16 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
     # its seam is not a measurement of cross-domain latency.
     host_composite_end_us = (max(composite_timestamps) - host_origin_ns) / 1000.0 if composite_timestamps else 0.0
 
-    # AICore lookup keyed by (run_epoch, core_id, reg_task_id). Two dispatches of
-    # the same task_token to the same core (SPMD over-subscription, MIX
-    # cluster spread) each get their own reg_task_id, so core+reg_task_id is
-    # unique per dispatch *within one run* even when task_token collides.
-    # It is not unique across runs: reg_task_id restarts at 0 every run, so a
-    # file holding two runs has the same core+reg_task_id twice. run_epoch is
-    # what separates them, which is why it leads the key.
-    #
-    # Key is (run_epoch, core_id, reg_task_id). Spelled loosely because this
-    # module has no `from __future__ import annotations` and pyright targets 3.9.
-    aicore_lookup: dict[tuple, tuple[int, int, int, int]] = {}
-    percounter_worker_lanes = _percounter_worker_lanes(core_types) if runtime_name == "percounter" else {}
+    # Repeated SPMD blocks on one core have distinct registration IDs.
+    aicore_lookup: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    calendar_worker_lanes = _calendar_worker_lanes(core_types) if calendar_capture else {}
     worker_fields = {}
     for row_index, row in enumerate(aicore_rows):
-        row_fields = _aicore_record_fields(row, runtime_name, row_index)
-        core_id, task_token, reg_task_id, start_cycles, end_cycles, r2s_cycles, run_epoch = row[:7]
+        row_fields = _aicore_record_fields(row, calendar_capture, row_index)
+        core_id, task_token, reg_task_id, start_cycles, end_cycles, r2s_cycles = row[:6]
         start_cycles = int(start_cycles)
         end_cycles = int(end_cycles)
         r2s_cycles = int(r2s_cycles)
-        run_epoch = int(run_epoch)
         if not (0 < start_cycles <= end_cycles):
             raise ValueError(f"aicore_tasks[{row_index}] has invalid timing: expected 0 < start_cycles <= end_cycles")
         if not (0 <= r2s_cycles < start_cycles):
@@ -1126,11 +1139,11 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
                 f"aicore_tasks[{row_index}] has invalid receive_to_start_cycles: "
                 "expected 0 <= receive_to_start_cycles < start_cycles"
             )
-        key = (run_epoch, int(core_id), int(reg_task_id))
+        key = (int(core_id), int(reg_task_id))
         if key in aicore_lookup:
             raise ValueError(f"duplicate aicore_tasks join key: {key}")
         if row_fields:
-            cluster, role = percounter_worker_lanes[int(core_id)]
+            cluster, role = calendar_worker_lanes[int(core_id)]
             row_fields.update(cluster_index=cluster, cluster_lane=role, kernel_only=True)
             worker_fields[key] = row_fields
         aicore_lookup[key] = (
@@ -1140,9 +1153,9 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             r2s_cycles,
         )
 
-    scheduler_task_keys = [_scheduler_task_key(row) for row in scheduler_task_rows]
+    scheduler_task_keys = [(int(row[0]), int(row[1])) for row in scheduler_task_rows]
     if len(scheduler_task_keys) != len(set(scheduler_task_keys)):
-        raise ValueError("scheduler_tasks contains duplicate (run_epoch, core_id, reg_task_id) join keys")
+        raise ValueError("scheduler_tasks contains duplicate (core_id, reg_task_id) join keys")
     for row_index, row in enumerate(scheduler_task_rows):
         dispatch_cycles = int(row[2])
         finish_cycles = int(row[3])
@@ -1180,28 +1193,18 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         r2s_c = int(row[5])
         _track(start_c - r2s_c)
         _track(end_c)
-    identity_section = data.get("aicore_execution_identities") or {}
-    if (
-        isinstance(identity_section, dict)
-        and identity_section.get("version") == 3
-        and isinstance(identity_section.get("records"), list)
-    ):
-        for record in identity_section["records"]:
-            values = record.get("schedule_cycles") if isinstance(record, dict) else None
-            if isinstance(values, list):
-                for cycles in values:
-                    if type(cycles) is int and cycles > 0:
-                        _track(cycles)
-    for _, _, d, f, _epoch in scheduler_task_rows:
+    for _, _, d, f in scheduler_task_rows:
         _track(int(d))
         _track(int(f))
-    if percounter_events_raw is not None:
-        for record in percounter_events_raw["records"]:
+    if calendar_events_raw is not None:
+        for record in calendar_events_raw["records"]:
             _track(record["cycles"])
             _track(record.get("claim_start_cycles", 0))
             _track(record.get("kernel_start_cycles", 0))
-        for record in percounter_events_raw["range_records"]:
+            _track(record.get("wait_start_cycles", 0))
+        for record in calendar_events_raw["boundary_records"]:
             _track(record["cycles"])
+            _track(record.get("end_cycles", 0))
     for thread_records in sched_phases_raw:
         for pr in thread_records:
             _track(int(pr.get("start_cycles", 0)))
@@ -1233,7 +1236,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         "shutdown_start_cycles",
         "shutdown_end_cycles",
         "materialize_start_cycles",
-        "graph_watermark_published_cycles",
+        "graph_prepare_start_cycles",
+        "graph_prepare_end_cycles",
         "materialize_end_cycles",
     )
     for record in lifecycle_raw:
@@ -1279,11 +1283,10 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
 
     if scheduler_task_rows:
         for row in scheduler_task_rows:
-            core_id, reg_task_id, dispatch_cycles, finish_cycles, run_epoch = row
+            core_id, reg_task_id, dispatch_cycles, finish_cycles = row
             core_id = int(core_id)
             reg_task_id = int(reg_task_id)
-            run_epoch = int(run_epoch)
-            ac = aicore_lookup.get((run_epoch, core_id, reg_task_id))
+            ac = aicore_lookup.get((core_id, reg_task_id))
             if ac is None:
                 unmatched_per_core[core_id] += 1
                 continue
@@ -1302,8 +1305,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
                     "func_id": -1,
                     "core_id": core_id,
                     "core_type": _core_type(core_id),
-                    **task_id_fields(task_token, core_id, run_epoch),
-                    **worker_fields.get((run_epoch, core_id, int(reg_task_id)), {}),
+                    **task_id_fields(task_token, core_id),
+                    **worker_fields.get((core_id, int(reg_task_id)), {}),
                     "start_time_us": start_us,
                     "end_time_us": end_us,
                     "duration_us": end_us - start_us,
@@ -1312,16 +1315,15 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
                     "receive_time_us": receive_us,
                     "local_setup_us": local_setup_us,
                     "propagation_us": receive_us - dispatch_us,
-                    "run_epoch": run_epoch,
+                    "execution_sequence": sequence,
                 }
             )
     elif aicore_rows and level == 1:
         for row in aicore_rows:
-            core_id, task_token, reg_task_id, start_cycles, end_cycles, r2s_cycles, run_epoch = row[:7]
+            core_id, task_token, reg_task_id, start_cycles, end_cycles, r2s_cycles = row[:6]
             r2s_cycles = int(r2s_cycles)
-            run_epoch = int(run_epoch)
             core_id = int(core_id)
-            task_token = int(task_token)
+            task_token = calendar_scheduler_view.calendar_task_token(calendar_task_ranges, int(task_token))
             start_us = _to_us(int(start_cycles))
             end_us = _to_us(int(end_cycles))
             receive_us = _to_us(int(start_cycles) - r2s_cycles)
@@ -1333,46 +1335,26 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
                     "func_id": -1,
                     "core_id": core_id,
                     "core_type": _core_type(core_id),
-                    **task_id_fields(task_token, core_id, run_epoch),
-                    **worker_fields.get((run_epoch, core_id, int(reg_task_id)), {}),
+                    **task_id_fields(task_token, core_id),
+                    **worker_fields.get((core_id, int(reg_task_id)), {}),
                     "start_time_us": start_us,
                     "end_time_us": end_us,
                     "duration_us": end_us - start_us,
                     "receive_time_us": receive_us,
                     "local_setup_us": local_setup_us,
-                    "run_epoch": run_epoch,
+                    "execution_sequence": sequence,
                     # propagation_us requires a Scheduler dispatch timestamp.
                 }
             )
     elif aicore_rows:
         raise ValueError(f"level {level} requires Scheduler task timing records")
 
-    if runtime_name == "host_build_graph" and level == 1:
-        lanes = _hbg_l1_worker_lanes(core_types)
+    if level == 1:
+        lanes = _l1_worker_lanes(core_types)
         for task in tasks:
             task["worker_lane"] = lanes.get(task["core_id"])
 
-    if "aicore_execution_identities" in data:
-        from simpler_setup.tools.hbg.execution_identity import attach_execution_identities  # noqa: PLC0415
-
-        attach_execution_identities(
-            data["aicore_execution_identities"],
-            tasks,
-            runtime_name,
-            schedule_clock=_to_us if level == 2 and scheduler_task_producer == "aicore" else None,
-        )
-
-    protocol_audit = None
-    if "aicore_protocol" in data:
-        from simpler_setup.tools.hbg.native_causality import audit_native_protocol  # noqa: PLC0415
-
-        if runtime_name != "host_build_graph" or level != 4 or scheduler_task_producer != "aicore":
-            raise ValueError("native protocol requires an AICore-produced HBG L4 capture")
-        protocol_audit = audit_native_protocol(data["aicore_protocol"], tasks)
-
-    # Sorting by task_id alone would interleave two runs' executions of the same
-    # task. Epoch leads so each run's tasks stay contiguous.
-    tasks.sort(key=lambda t: (t["run_epoch"], int(t["task_id"])))
+    tasks.sort(key=lambda t: int(t["task_id"]))
 
     total_unmatched = sum(unmatched_per_core.values())
     if total_unmatched > 0:
@@ -1390,6 +1372,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         # Host already omits pop_hit / pop_miss for Complete records (terse
         # emit), so we don't need to re-strip zero deltas here.
         out = dict(pr)
+        out["execution_sequence"] = sequence
         out["start_time_us"] = _to_us(int(pr.get("start_cycles", 0)))
         out["end_time_us"] = _to_us(int(pr.get("end_cycles", 0)))
         out.pop("start_cycles", None)
@@ -1471,34 +1454,36 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
     # decode did, rather than re-deriving it from something that only correlates.
     # Unconditional: resolve_runtime above already refused a document without it.
     out["runtime"] = runtime_name
+    if scheduler_model is not None:
+        out["scheduler_model"] = scheduler_model
     if scheduler_task_producer is not None:
         out["scheduler_task_producer"] = scheduler_task_producer
-    if scheduler_records and runtime_name in ("host_build_graph", "percounter"):
+    if scheduler_records and runtime_name == HBG_RUNTIME:
         from importlib import import_module  # noqa: PLC0415
 
-        scalar_profile = import_module(f"{get(runtime_name).__name__}.scalar_profile")
+        scalar_profile = import_module(f"{runtime.__name__}.scalar_profile")
 
         profiles = scalar_profile.analyze_streams(
             sched_phases_raw,
             scheduler_stream_metadata,
             data.get("aicore_tasks", []),
-            data.get("aicore_execution_identities"),
+            sequence=sequence,
         )
-        idle_by_worker_epoch = defaultdict(list)
-        if runtime_name == "host_build_graph" and level == 3:
+        idle_by_worker = defaultdict(list)
+        if runtime_name == HBG_RUNTIME and level == 3 and not calendar_capture:
             for records, stream in zip(sched_phases_raw, scheduler_stream_metadata):
                 if stream["producer"] == "aicore":
                     for record in records:
                         if record["kind"] == "idle":
-                            key = stream["worker_id"], record["run_epoch"]
-                            idle_by_worker_epoch[key].append((record["start_cycles"], record["end_cycles"]))
+                            key = stream["worker_id"]
+                            idle_by_worker[key].append((record["start_cycles"], record["end_cycles"]))
         for profile in profiles:
-            if runtime_name == "host_build_graph" and level == 3:
+            if runtime_name == HBG_RUNTIME and level == 3 and not calendar_capture:
                 scalar_profile.apply_l3_detail_policy(profile)
             profile["clock_freq_hz"] = clock_freq_hz
-            if idle_by_worker_epoch and profile.get("complete"):
-                key = profile["worker_id"], profile["run_epoch"]
-                profile["no_progress_intervals"] = idle_by_worker_epoch.get(key, [])
+            if idle_by_worker and profile.get("complete"):
+                key = profile["worker_id"]
+                profile["no_progress_intervals"] = idle_by_worker.get(key, [])
             for key in ("rows", "exclusive"):
                 for row in profile[key]:
                     row["start_time_us"] = _to_us(row["start_cycles"])
@@ -1513,8 +1498,12 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         out["orchestrator_source"] = "aicpu"
     if aicpu_lifecycle_records:
         out["aicpu_lifecycle_records"] = aicpu_lifecycle_records
-    if percounter_events_raw is not None:
-        out["percounter_task_events"] = percounter_scheduler_view.decode_capture(percounter_events_raw, _to_us)
+    if level in (1, 2) and calendar_capture and data.get("graph_instances"):
+        out["graph_instances"] = [dict(row, execution_sequence=sequence) for row in data["graph_instances"]]
+    if calendar_events_raw is not None:
+        out["calendar_task_events"] = calendar_scheduler_view.decode_capture(
+            calendar_events_raw, _to_us, sequence=sequence
+        )
     if host_device_uploads:
         out["host_device_uploads"] = host_device_uploads
     if host_mode:
@@ -1555,9 +1544,11 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             "source_timeline_origin_ns": source_host_origin_ns,
             "timeline_origin_ns": host_origin_ns,
         }
-    if saved_alignment is not None and "timeline_metadata" not in out:
+    if (saved_alignment is not None or metadata.get("collection")) and "timeline_metadata" not in out:
         out["timeline_metadata"] = {"layout": "device_relative", "cross_domain_latency_available": False}
     if "timeline_metadata" in out:
+        if metadata.get("collection"):
+            out["timeline_metadata"]["collection"] = metadata["collection"]
         if saved_alignment is not None:
             out["timeline_metadata"]["clock_alignment"] = saved_alignment
         if isinstance(placement, containment.Placement):
@@ -1567,10 +1558,6 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             out["timeline_metadata"]["host_clock_domain_id"] = str(host_clock_domain_id)
     if core_to_thread:
         out["core_to_thread"] = core_to_thread
-    if protocol_audit is not None:
-        out["native_protocol"] = data["aicore_protocol"]
-        out["protocol_audit"] = protocol_audit
-        out.setdefault("timeline_metadata", {})["hbg_protocol_audit"] = protocol_audit
     return out
 
 
@@ -1730,7 +1717,7 @@ def _identify_spmd_task_ids(task_maps_by_run, deps_block_map=None):
 
 def _task_slice_start_us(task):
     """Start of the task slice emitted in Worker View."""
-    if "schedule_checkpoints" in task or task.get("kernel_only"):
+    if task.get("kernel_only"):
         return task["start_time_us"]
     receive_time_us = task.get("receive_time_us")
     return receive_time_us if receive_time_us is not None else task["start_time_us"]
@@ -1745,110 +1732,27 @@ def _scheduler_slice_start_us(task):
     return dispatch_time_us
 
 
-def _with_run_epoch(args, row):
-    """Stamp an event's args with the run its record belongs to, where it has one.
-
-    Every device-side record carries one: it is the trailing column on a task
-    row and a field on every scheduler phase record. Host-side records do not
-    and never will -- a submit or an upload is timed on the Host clock, which
-    no device run bounds -- so the field is absent rather than unknown, and an
-    event drawn from one is stamped with nothing.
-    """
-    if "run_epoch" in row:
-        args["run_epoch"] = row["run_epoch"]
+def _with_execution_sequence(args, row):
+    """Host-side submits and uploads have no Device execution sequence."""
+    if row.get("execution_sequence") is not None:
+        args["execution_sequence"] = row["execution_sequence"]
     return args
 
 
-def _with_execution_identity(args, row):
-    _with_run_epoch(args, row)
+def _with_block_identity(args, row):
+    _with_execution_sequence(args, row)
     if "block_idx" in row:
         for field in (
             "reg_task_id",
             "block_idx",
             "block_num",
             "subtask_slot",
-            "pending_slot",
-            "order_key",
-            "group_seq",
-            "group_kind",
             "cluster_index",
             "cluster_lane",
-            "executed",
         ):
             if field in row:
                 args[field] = row[field]
     return args
-
-
-def _cluster_track_label(position, name, compact):
-    if position is None:
-        return name
-    cluster, lane = position
-    if compact:
-        return f"C{cluster:02d} / {('AIC', 'AIV0', 'AIV1')[lane]}"
-    return f"Cluster {cluster:02d} / {('C', 'V0', 'V1')[lane]} / {name}"
-
-
-def _order_hbg_cluster_lanes(events, tasks, core_to_tid, scheduler_streams, *, compact_workers=False):
-    """Use captured 1C2V membership for every view; retain IDs and flow endpoints."""
-    observed = defaultdict(set)
-
-    def observe(worker, row):
-        cluster, lane = row.get("cluster_index"), row.get("cluster_lane")
-        if type(worker) is int and type(cluster) is int and type(lane) is int and cluster >= 0 and 0 <= lane < 3:
-            observed[worker].add((cluster, lane))
-
-    for task in tasks:
-        observe(task["core_id"], task)
-    for stream in scheduler_streams or []:
-        if stream.get("producer") == "aicore":
-            observe(stream.get("worker_id"), stream)
-    # A legacy multi-run capture can move a worker between clusters. Such a
-    # worker has no single truthful cluster label for the whole view.
-    positions = {worker: next(iter(values)) for worker, values in observed.items() if len(values) == 1}
-    if not positions:
-        return
-    lane_workers = {}
-    for worker, tid in core_to_tid.items():
-        lane_workers[(4, tid)] = worker
-        lane_workers[(3, tid)] = worker
-        lane_workers[(3, tid + 1)] = worker
-    for index, stream in enumerate(scheduler_streams or []):
-        if stream.get("producer") == "aicore" and type(stream.get("worker_id")) is int:
-            tid = 30000 + index * 10
-            lane_workers[(2, tid)] = stream["worker_id"]
-            lane_workers[(2, tid + 2)] = stream["worker_id"]
-    workers = sorted(set(lane_workers.values()), key=lambda w: (w not in positions, positions.get(w, (w, 0)), w))
-    order = {worker: index for index, worker in enumerate(workers)}
-    desired, present = {}, set()
-    for event in events:
-        if event.get("ph") != "M":
-            continue
-        key = (event.get("pid"), event.get("tid"))
-        worker = lane_workers.get(key)
-        if worker is None:
-            continue
-        sort_index = order[worker] * 10 + key[1] % 10
-        if event["name"] == "thread_name":
-            event["args"]["name"] = _cluster_track_label(
-                positions.get(worker), event["args"]["name"], compact_workers and key[0] == 4
-            )
-            desired[key] = sort_index
-        elif event["name"] == "thread_sort_index":
-            event["args"]["sort_index"] = sort_index
-            present.add(key)
-    for (pid, tid), index in desired.items():
-        if (pid, tid) not in present:
-            events.append(
-                {
-                    "ph": "M",
-                    "cat": "__metadata",
-                    "name": "thread_sort_index",
-                    "pid": pid,
-                    "tid": tid,
-                    "args": {"sort_index": index},
-                }
-            )
 
 
 # An absent (thread, run) bucket: no phases, and therefore no starts.
@@ -1873,11 +1777,13 @@ def _build_complete_index(scheduler_phases):
         )
         by_run: dict = defaultdict(list)
         for record in sorted_completes:
-            by_run[record.get("run_epoch")].append(record)
+            by_run[record.get("execution_sequence")].append(record)
         index.append(
             {
                 "all": sorted_completes,
-                "by_run": {epoch: (phases, [c["start_time_us"] for c in phases]) for epoch, phases in by_run.items()},
+                "by_run": {
+                    sequence: (phases, [c["start_time_us"] for c in phases]) for sequence, phases in by_run.items()
+                },
             }
         )
     return index
@@ -1908,14 +1814,14 @@ def _select_complete_for_finish(indexed_phases, finish_us):
 
 
 def _execution_key(row):
-    """Identity of one dispatch: ``(run_epoch, task_id, core_id, reg_task_id)``.
+    """Identity of one dispatch: ``(execution_sequence, task_id, core_id, reg_task_id)``.
 
     Multi-block tasks can execute repeatedly on one core within the same run.
     The dispatch id distinguishes those executions; the static dependency graph
     still uses the original task_id. Older normalized rows without a dispatch
     id retain their run/task/core identity.
     """
-    return (row["run_epoch"], row["task_id"], row["core_id"], row.get("reg_task_id"))
+    return (row["execution_sequence"], row["task_id"], row["core_id"], row.get("reg_task_id"))
 
 
 def _flow_anchor_rows(task_id, task_map, spmd_task_ids, slice_start, aicpu_worker_anchor_map=None):
@@ -2275,20 +2181,8 @@ def print_task_statistics(tasks, func_id_to_name=None, chip_swimlane_level=None)
         level_value = chip_swimlane_level
     print(f"  Source chip_swimlane_level: {level_value} ({level_description}; recorded in chip_swimlane_records.json)")
     print("  Exec = kernel time on AICore; Latency = dispatch->finish (incl. head OH + Exec + tail OH)")
-    head_note, pickup_label, entry_label = (
-        (
-            "HBG resident measures READY to executor pickup and pickup to kernel entry.",
-            "Avg Pickup(us)",
-            "Avg Entry(us)",
-        )
-        if any("schedule_checkpoints" in task for task in tasks)
-        else (
-            "Head OH split (v3): Prop = NoC propagation (dispatch_ts→AICore receive); Local = dcci+ack (receive→start)",
-            "Avg Prop(us)",
-            "Avg Local(us)",
-        )
-    )
-    print(f"  {head_note}")
+    print("  Head OH split (v3): Prop = NoC propagation (dispatch_ts→AICore receive); Local = dcci+ack (receive→start)")
+    pickup_label, entry_label = "Avg Prop(us)", "Avg Local(us)"
     print("=" * 140)
     print(
         f"{'Func_ID':<8} {'Func_Name':<12} {'Count':>5}   {'Avg Exec(us)':>12}  "
@@ -2440,10 +2334,10 @@ def build_overhead_counter_events(tasks, deps_edges, pid=2):  # noqa: PLR0912
         tid = _u64(t.get("task_id"))
         if tid is None:
             continue
-        # Keyed by (run_epoch, task_id): the same task id in two runs is two
+        # Keyed by (execution_sequence, task_id): the same task id in two runs is two
         # executions. Keying on the id alone would take min(dispatch) from one
         # run and max(end) from the other, producing a span covering both.
-        key = (t.get("run_epoch"), tid)
+        key = (t.get("execution_sequence"), tid)
         types_of[key].add(t.get("core_type"))
         disp[key] = min(disp.get(key, t["dispatch_time_us"]), t["dispatch_time_us"])
         end[key] = max(end.get(key, t["end_time_us"]), t["end_time_us"])
@@ -2456,12 +2350,12 @@ def build_overhead_counter_events(tasks, deps_edges, pid=2):  # noqa: PLR0912
             if p is not None and ss is not None and p != ss:
                 preds[ss].add(p)
     ready = {}
-    for (epoch, tid), dp in disp.items():
+    for (sequence, tid), dp in disp.items():
         # deps_edges is the run-independent static graph, so it is looked up by
         # bare task id — but the predecessor *execution* must be the one from
         # this same run, or a run-2 successor would wait on a run-1 producer.
-        in_perf = [p for p in preds.get(tid, ()) if (epoch, p) in end]
-        ready[(epoch, tid)] = max(end[(epoch, p)] for p in in_perf) if in_perf else dp
+        in_perf = [p for p in preds.get(tid, ()) if (sequence, p) in end]
+        ready[(sequence, tid)] = max(end[(sequence, p)] for p in in_perf) if in_perf else dp
 
     w0 = min(t["start_time_us"] for t in tasks)
     w1 = max(t["end_time_us"] for t in tasks)
@@ -2551,6 +2445,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     orchestrator_name=None,
     orchestrator_source=None,
     runtime_name=None,
+    scheduler_model=None,
     timeline_metadata=None,
     deps_edges=None,
     deps_kernel_map=None,
@@ -2561,8 +2456,14 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     scalar_profiles=None,
     scheduler_task_producer=None,
     chip_swimlane_level=None,
-    percounter_task_events=None,
+    calendar_task_events=None,
     sources_by_consumer=None,
+    host_context=None,
+    graph_instances=None,
+    graph_definitions=(),
+    graph_rank=0,
+    graph_palette=None,
+    graph_color_by="graph",
 ):
     """Generate Chrome Trace Event Format JSON from task data.
 
@@ -2584,13 +2485,16 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         chip_swimlane_level: Profiling level declared by the capture
 
     Generates processes in the trace:
-        - pid=5 "Graph Execution": one end-to-end envelope per Graph task
         - pid=1 "Host/AICPU Orchestrator": orchestrator phase bars (chip_swimlane_level >= 4)
         - pid=2 "AICPU/AICore Scheduler": scheduler record bars (chip_swimlane_level >= 3)
-        - pid=3 "Scheduler View": dispatch→finish, or the Percounter block lifetime view
-        - pid=7 "AICore Schedule (L2)": Percounter physical slot and MIX handoffs
+        - pid=3 "Scheduler View": dispatch→finish, or the calendar block lifetime view
+        - pid=7 "AICore Schedule (L2)": calendar physical slot and MIX handoffs
         - pid=4 "Worker View": per-subtask kernel execution on physical cores
     """
+    runtime = get(runtime_name, scheduler_model)
+    calendar_capture = scheduler_model == CALENDAR_MODEL
+    if calendar_capture:
+        timeline_metadata = {**(timeline_metadata or {}), "scheduler_model": scheduler_model}
     if (timeline_metadata or {}).get("recorded_window"):
         if deps_edges is not None or emit_overhead:
             raise ValueError("recorded windows cannot derive dependency flows or invocation overhead")
@@ -2617,7 +2521,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     # its phase names and colours, the lanes it draws. Resolved once, from the runtime
     # the document names, because nothing in a task_id value or a phase name says which
     # runtime produced it.
-    runtime = get(runtime_name)
     task_display = runtime.display
 
     # Recover func_id for TASK_TIMING (level=1) records, which the host
@@ -2630,7 +2533,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     if deps_kernel_map is not None:
         for task in tasks:
             if int(task["func_id"]) < 0:
-                resolved = resolve_func_id_from_kernel_map(task["task_id"], task.get("core_type"), deps_kernel_map)
+                kernel_ids = deps_kernel_map.get(task["task_id"])
+                if calendar_capture and kernel_ids is not None and "cluster_lane" in task:
+                    role = calendar_scheduler_view.calendar_subtask_slot(kernel_ids, task["cluster_lane"])
+                    task["subtask_slot"] = role
+                    resolved = kernel_ids[role]
+                else:
+                    resolved = resolve_func_id_from_kernel_map(task["task_id"], task.get("core_type"), deps_kernel_map)
                 if resolved >= 0:
                     task["func_id"] = resolved
 
@@ -2655,6 +2564,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             ("Publish core READY", "ready_publish_start_time_us", "ready_publish_end_time_us"),
             ("Observe run completion", "observe_start_time_us", "observe_end_time_us"),
             ("Wait for shutdown", "shutdown_start_time_us", "shutdown_end_time_us"),
+            ("Prepare Calendar", "graph_prepare_start_time_us", "graph_prepare_end_time_us"),
             ("Materialize Graph", "materialize_start_time_us", "materialize_end_time_us"),
         )
         seen_threads = set()
@@ -2677,8 +2587,9 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             shell = record.get("graph_shell_id")
             if shell is not None:
                 identity["graph_shell_id"] = shell
-            if "watermark" in record:
-                identity["watermark"] = record["watermark"]
+            if "graph_tasks_prepared" in record:
+                identity["graph_tasks_prepared"] = record["graph_tasks_prepared"]
+                identity["calendar_bytes_written"] = record["calendar_bytes_written"]
             for name, start_field, end_field in lifecycle_intervals:
                 start = float(record.get(start_field, 0.0))
                 end = float(record.get(end_field, 0.0))
@@ -2697,10 +2608,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     }
                 )
 
-            for field, label in (
-                ("graph_watermark_published_time_us", "Graph watermark published"),
-                ("sinks_observed_time_us", "Sinks and deferred completions observed"),
-            ):
+            for field, label in (("sinks_observed_time_us", "Sinks and deferred completions observed"),):
                 if field in record and record[field] >= 0:
                     events.append(
                         {
@@ -2716,9 +2624,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     )
 
     # Metadata event: Process names and sort order.
-    # pid is renumbered in pipeline order (top → bottom in Perfetto):
-    #   pid=1  AICPU Orchestrator  (submits tasks — earliest)
-    #   pid=5  Graph Execution     (Scheduler-local expansion + execution)
+    # Process groups follow their numeric identifiers (top → bottom in Perfetto):
+    #   pid=1  Host CPU / AICPU Orchestrator
     #   pid=2  AICPU Scheduler     (pops ready, dispatches, completes)
     #   pid=3  Scheduler View      (AICPU-eye view of each worker's dispatch→finish)
     #   pid=4  Worker View         (physical AIC/AIV execution rows)
@@ -2733,7 +2640,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     # other's consumer.
     task_maps_by_run: dict[object, dict[int, list]] = defaultdict(lambda: defaultdict(list))
     for t in tasks:
-        task_maps_by_run[t.get("run_epoch")][t["task_id"]].append(t)
+        task_maps_by_run[t.get("execution_sequence")][t["task_id"]].append(t)
     if not task_maps_by_run:
         # A capture can legitimately have no AICore task rows and still have
         # dependency arrows, anchored on AICPU dummy/alloc slices. Keep one
@@ -2754,23 +2661,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         func_id = resolve_task_func_id_from_kernel_map(task_id, deps_kernel_map)
         return _task_display_name(func_id, func_id_to_name, task_label, spmd=task_id in spmd_task_ids)
 
-    # The lane this runtime draws for itself, if it draws one. pid 5 and the tid
-    # block above 5000 are reserved here rather than in the contributor, so the
-    # numbering of the whole trace stays owned by one place.
-    events.extend(
-        runtime.contribute_events(
-            tasks,
-            scheduler_phases,
-            LaneContext(
-                pid=5,
-                tid_base=5000,
-                display=task_display,
-                with_run_epoch=_with_run_epoch,
-                task_slice_start_us=_task_slice_start_us,
-            ),
-        )
-    )
-
     events.append({"args": {"name": "Worker View"}, "cat": "__metadata", "name": "process_name", "ph": "M", "pid": 4})
     events.append({"args": {"sort_index": 4}, "cat": "__metadata", "name": "process_sort_index", "ph": "M", "pid": 4})
 
@@ -2778,21 +2668,20 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     has_scheduler_task_data = any(
         task.get("dispatch_time_us", 0) >= 0 and task.get("finish_time_us", 0) > 0 for task in tasks
     )
-    hbg_l2 = runtime_name == "host_build_graph" and any("schedule_checkpoints" in task for task in tasks)
-    if hbg_l2:
-        from simpler_setup.tools.hbg.schedule_timing import schedule_events  # noqa: PLC0415
-
-        events.extend(schedule_events(tasks, task_display))
-    worker_scheduler_details = hbg_l2 or (
-        runtime_name in ("host_build_graph", "percounter")
-        and scheduler_task_producer == "aicore"
-        and chip_swimlane_level in (3, 4)
+    worker_scheduler_details = (
+        runtime_name == HBG_RUNTIME and scheduler_task_producer == "aicore" and chip_swimlane_level in (3, 4)
     )
-    show_scheduler_view = has_scheduler_task_data and not worker_scheduler_details and runtime_name != "percounter"
+    show_scheduler_view = has_scheduler_task_data and not worker_scheduler_details and not calendar_capture
 
-    pc_l2_events = percounter_task_events if chip_swimlane_level == 2 else None
-    if percounter_task_events is not None:
-        events.extend(percounter_scheduler_view.trace_events(percounter_task_events, pid=3, task_name=task_display))
+    calendar_l2_events = calendar_task_events if chip_swimlane_level == 2 else None
+    if calendar_task_events is not None:
+        if chip_swimlane_level is None or chip_swimlane_level not in (2, 3, 4):
+            raise ValueError("calendar_task_events requires chip_swimlane_level 2, 3, or 4")
+        events.extend(
+            calendar_scheduler_view.trace_events(
+                calendar_task_events, pid=3, task_name=task_display, level=chip_swimlane_level
+            )
+        )
 
     if show_scheduler_view:
         events.append(
@@ -2802,14 +2691,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             {"args": {"sort_index": 3}, "cat": "__metadata", "name": "process_sort_index", "ph": "M", "pid": 3}
         )
 
-    hbg_l1 = runtime_name == "host_build_graph" and chip_swimlane_level == 1
     for core_id, tid in core_to_tid.items():
         task = worker_rows[core_id]
         track = {"ph": "M", "cat": "__metadata", "pid": 4, "tid": tid}
-        worker_lane = task.get("worker_lane") if hbg_l1 else None
-        if runtime_name == "percounter" and "cluster_index" in task:
+        worker_lane = task.get("worker_lane")
+        if worker_lane is None and calendar_capture and "cluster_index" in task:
             cluster, role = task["cluster_index"], task["cluster_lane"]
-            worker_lane = percounter_scheduler_view.worker_lane(cluster, role)
+            worker_lane = calendar_scheduler_view.worker_lane(cluster, role)
         if worker_lane is not None:
             name, order = worker_lane
             events.append({**track, "name": "thread_sort_index", "args": {"sort_index": order}})
@@ -2822,7 +2710,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     task_to_event_id: dict[tuple, int] = {}
     task_to_scheduler_event_id: dict[tuple, int] = {}
     task_to_scheduler_tid: dict[tuple, int] = {}
-    # Non-kernel endpoints, including recorded Percounter control completions.
+    # Non-kernel endpoints, including calendar control completions.
     # Task ids repeat on successive runs.
     worker_marker_anchors_by_run: dict[object, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
     event_id = 0
@@ -2847,22 +2735,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         max(scheduler_thread_indices) + 1 if scheduler_thread_indices else len(scheduler_phases or [])
     )
     orchestrator_thread_base = scheduler_thread_count
-    aicpu_worker_thread_count = scheduler_thread_count + len(orchestrator_phases or [])
-
-    # core_to_thread and non-empty phase pools carry runtime scheduler indices;
-    # phase arrays may also contain trailing empty capacity slots. Orchestrator
-    # pools are ordinal-only and occupy the dedicated threads after schedulers.
-    for thread_idx in range(aicpu_worker_thread_count):
-        events.append(
-            {
-                "args": {"name": f"AICPU_{thread_idx}"},
-                "cat": "__metadata",
-                "name": "thread_name",
-                "ph": "M",
-                "pid": 4,
-                "tid": AICPU_TID_BASE + thread_idx,
-            }
-        )
 
     def worker_flow_endpoint(row):
         event_id_key = row.get("event_id")
@@ -2878,7 +2750,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             for succ in succs:
                 fanin_map[succ].append(pred)
 
-    l2_dependencies = chip_swimlane_level == 2 and runtime_name in ("host_build_graph", "percounter")
+    l2_dependencies = chip_swimlane_level == 2 and runtime_name == HBG_RUNTIME
     source_hints = (
         {
             consumer: ", ".join(f"{task_display(pred)} ({', '.join(sorted(kinds))})" for pred, kinds in sources.items())
@@ -2887,12 +2759,12 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         if l2_dependencies
         else {}
     )
-    if pc_l2_events is not None and deps_kernel_map and deps_edges:
+    if calendar_l2_events is not None and deps_kernel_map and deps_edges:
         # A control has no worker kernel, but its final counter issue is a measured flow endpoint.
         marker_track = {"pid": 4, "tid": AICPU_TID_BASE - 1}
-        for row in percounter_scheduler_view.control_completions(pc_l2_events, deps_kernel_map, deps_block_map):
-            ref, epoch, ts = row["task_id"], row["run_epoch"], row["time_us"]
-            if ref in task_maps_by_run.get(epoch, {}):
+        for row in calendar_scheduler_view.control_completions(calendar_l2_events, deps_kernel_map, deps_block_map):
+            ref, sequence, ts = row["task_id"], row["execution_sequence"], row["time_us"]
+            if ref in task_maps_by_run.get(sequence, {}):
                 continue
             marker_id = _next_event_id()
             events.append(
@@ -2900,13 +2772,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     **marker_track,
                     "ph": "i",
                     "s": "t",
-                    "cat": "Percounter L2 control",
+                    "cat": "calendar_control",
                     "ts": ts,
                     "id": marker_id,
                     "name": f"{task_display(ref)}-Control completion",
                     "args": {
                         "task_id": ref,
-                        "run_epoch": epoch,
+                        "execution_sequence": sequence,
                         "worker_id": row["worker_id"],
                         "cluster_index": row["cluster_index"],
                         "cluster_lane": row["cluster_lane"],
@@ -2917,10 +2789,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     },
                 }
             )
-            worker_marker_anchors_by_run[epoch][ref].append(
+            worker_marker_anchors_by_run[sequence][ref].append(
                 {
                     "task_id": ref,
-                    "run_epoch": epoch,
+                    "execution_sequence": sequence,
                     "trace_tid": marker_track["tid"],
                     "event_id": marker_id,
                     "start_time_us": ts,
@@ -2933,25 +2805,29 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     worker_edges_by_run = {}
     control_hints_by_run = {}
     if l2_dependencies and deps_edges and deps_kernel_map:
-        for epoch in task_maps_by_run.keys() | worker_marker_anchors_by_run.keys():
-            visible = task_maps_by_run.get(epoch, {}).keys() | worker_marker_anchors_by_run.get(epoch, {}).keys()
-            worker_edges_by_run[epoch], control_hints_by_run[epoch] = _worker_dependencies(
+        for sequence in task_maps_by_run.keys() | worker_marker_anchors_by_run.keys():
+            visible = task_maps_by_run.get(sequence, {}).keys() | worker_marker_anchors_by_run.get(sequence, {}).keys()
+            worker_edges_by_run[sequence], control_hints_by_run[sequence] = _worker_dependencies(
                 deps_edges, fanin_map, deps_kernel_map, visible, task_display
             )
 
+    if calendar_l2_events is not None:
+        events.extend(
+            calendar_scheduler_view.handoff_events(
+                calendar_l2_events, worker_edges_by_run, deps_kernel_map, deps_block_map, events, 3, task_display
+            )
+        )
         # Show the graph inputs beside the measured wait as well as on the kernel.
         for event in events:
-            if event.get("cat") not in ("Percounter L2", "HBG L2", "percounter_task_timing"):
-                continue
-            if event.get("ph") not in ("b", "X") or not event["name"].split("-", 2)[-1].startswith(
-                ("Bound", "Predecessor pending", "Claim →", "Ideal ready →")
-            ):
+            if event.get("cat") != "calendar_task_timing" or event.get("ph") != "X":
                 continue
             args = event["args"]
+            if args["kind"] != calendar_scheduler_view.INPUT_WAIT:
+                continue
             ref = args["task_id"]
             if ref in source_hints:
                 args["fanin-sources"] = source_hints[ref]
-            via = control_hints_by_run.get(args["run_epoch"], {}).get(ref)
+            via = control_hints_by_run.get(args["execution_sequence"], {}).get(ref)
             if via:
                 args["kernel-fanin-via-control"] = via
 
@@ -2969,8 +2845,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         tdisp = task_display(task["task_id"])
         task_name = _task_display_name(func_id, func_id_to_name, tdisp, spmd=task["task_id"] in spmd_task_ids)
 
-        if scalar_profiles and runtime_name == "host_build_graph" and task.get("reg_task_id") is not None:
-            key = (task["run_epoch"], task["core_id"], task["reg_task_id"])
+        if scalar_profiles and runtime_name == HBG_RUNTIME and task.get("reg_task_id") is not None:
+            key = (task["execution_sequence"], task["core_id"], task["reg_task_id"])
             block = task.get("block_idx")
             hbg_kernel_labels[key] = task_name if block is None else f"{task_name} [b{block}]"
 
@@ -2985,21 +2861,21 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         if worker_scheduler_details and _scheduler_slice_start_us(task) != float("inf"):
             timing_details = {
                 "dispatch-time-us": task["dispatch_time_us"],
-                "receive-time-us": task["receive_time_us"] if "schedule_checkpoints" in task else ts,
+                "receive-time-us": ts,
                 "kernel-start-time-us": task["start_time_us"],
                 "kernel-end-time-us": task["end_time_us"],
                 "finish-time-us": task["finish_time_us"],
                 "scheduler-duration-us": task["finish_time_us"] - task["dispatch_time_us"],
             }
 
-        control_hint = control_hints_by_run.get(task.get("run_epoch"), {}).get(task["task_id"])
+        control_hint = control_hints_by_run.get(task.get("execution_sequence"), {}).get(task["task_id"])
         if control_hint:
             timing_details["kernel-fanin-via-control"] = control_hint
         if task["task_id"] in source_hints:
             timing_details["fanin-sources"] = source_hints[task["task_id"]]
         events.append(
             {
-                "args": _with_execution_identity(
+                "args": _with_block_identity(
                     {
                         "event-hint": f"Task:{tdisp}, FuncId:{func_id}, CoreId:{task['core_id']}",
                         "fanout-hint": fanout_str,
@@ -3112,7 +2988,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
             events.append(
                 {
-                    "args": _with_execution_identity(
+                    "args": _with_block_identity(
                         {
                             "event-hint": f"Task:{tdisp}, FuncId:{func_id}, CoreId:{task['core_id']}",
                             "dispatch-time-us": dispatch_us,
@@ -3141,11 +3017,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     edges_by_pred = deps_edges or {}
 
     # AICPU Scheduler phase events (chip_swimlane_level >= 3)
+    def sched_lane_tid(thread_idx, lane=0):
+        return 30000 + thread_idx * 10 + lane
+
     if scheduler_phases:
-
-        def sched_lane_tid(thread_idx, lane=0):
-            return 30000 + thread_idx * 10 + lane
-
         # Process metadata
         producers = {stream.get("producer") for stream in (scheduler_streams or []) if stream.get("producer")}
         scheduler_process_name = "AICore Scheduler" if producers == {"aicore"} else "AICPU Scheduler"
@@ -3201,7 +3076,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 if t_thr < 0 or t_thr >= len(complete_index):
                     continue
                 t_comp = _select_complete_for_finish(
-                    complete_index[t_thr]["by_run"].get(t.get("run_epoch"), _NO_COMPLETES), f_us
+                    complete_index[t_thr]["by_run"].get(t.get("execution_sequence"), _NO_COMPLETES), f_us
                 )
                 if t_comp is None:
                     continue
@@ -3231,6 +3106,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             if is_aicore_scheduler:
                 display_id = worker_id if worker_id is not None else scheduler_id
                 lane_name = f"Scheduler_{display_id}"
+            elif runtime_name == HBG_RUNTIME:
+                label = scheduler_role_label(thread_records, assigned_thread_indices, thread_idx, nested_resolve_ids)
+                if label:
+                    lane_name += " / " + label
             events.append(
                 {
                     "args": {"name": lane_name},
@@ -3272,18 +3151,20 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 thread_idx,
                 WorkerLaneContext(
                     display=task_display,
-                    with_run_epoch=_with_run_epoch,
+                    with_execution_sequence=_with_execution_sequence,
                     event_name=_marker_event_name,
                     tid=lambda idx: AICPU_TID_BASE + idx,
                     next_event_id=_next_event_id,
                 ),
             )
             events.extend(marker_events)
-            for run_epoch, task_id, row in marker_anchors:
-                worker_marker_anchors_by_run[run_epoch][task_id].append(row)
+            for execution_sequence, task_id, row in marker_anchors:
+                worker_marker_anchors_by_run[execution_sequence][task_id].append(row)
 
             for record in thread_records:
                 raw_phase = record.get("phase", "unknown")
+                if runtime_name == HBG_RUNTIME and not calendar_capture and raw_phase == "graph_prepare":
+                    continue
                 phase = runtime.canonical_sched_phase(raw_phase)
                 if phase not in sched_lane_phases:
                     continue
@@ -3306,7 +3187,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 # Phase block. When queue depths are present, fold them into
                 # args so hover on a complete/dispatch bar surfaces the
                 # before/after queue state alongside the phase metadata.
-                phase_args = _with_run_epoch(
+                phase_args = _with_execution_sequence(
                     {
                         "phase": phase,
                         "loop_iter": record.get("loop_iter", 0),
@@ -3375,7 +3256,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 # Complete/Dispatch and every HBG P-thread phase carry live
                 # shared-queue snapshots. Other runtime phases zero-fill them.
                 phase_has_live_depths = phase in ("complete", "dispatch") or (
-                    is_resolution_thread and phase in ("resolve", "async_poll", "dummy")
+                    is_resolution_thread and phase in runtime.RESOLUTION_PHASES
                 )
                 if not phase_has_live_depths:
                     continue
@@ -3467,7 +3348,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 kernel_labels=hbg_kernel_labels,
             )
         )
-        if runtime_name == "host_build_graph" and chip_swimlane_level == 3:
+        if runtime_name == HBG_RUNTIME and chip_swimlane_level == 3 and not calendar_capture:
             from simpler_setup.tools.hbg.kernel_gaps import kernel_gap_events  # noqa: PLC0415
 
             events.extend(kernel_gap_events(scalar_profiles, scheduler_streams, tasks, fanin_map))
@@ -3543,7 +3424,9 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     label = f"{display_name}({submit_idx})"
 
                 event = {
-                    "args": _with_run_epoch({"phase": phase, "submit_idx": submit_idx, "task_id": task_id}, record),
+                    "args": _with_execution_sequence(
+                        {"phase": phase, "submit_idx": submit_idx, "task_id": task_id}, record
+                    ),
                     "cat": "orchestrator",
                     "cname": orch_phase_colors.get(phase, "generic_work"),
                     "name": label,
@@ -3558,7 +3441,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 # deps.json identifies submitted tasks independently of the
                 # timing buffers. Runtime records provide the fallback for
                 # captures without task metadata.
-                if phase == "orch_submit" and task_id >= 0:
+                if orchestrator_source != "host" and phase == "orch_submit" and task_id >= 0:
                     if deps_kernel_map is not None and task_id in deps_kernel_map:
                         is_dummy = task_id in deps_dummy_task_ids
                         is_regular = not is_dummy
@@ -3576,7 +3459,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     if not is_regular and not is_dummy and not is_predicated_skip:
                         events.append(
                             {
-                                "args": _with_run_epoch(
+                                "args": _with_execution_sequence(
                                     {
                                         "phase": "alloc",
                                         "task_id": task_id,
@@ -3595,10 +3478,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                                 "dur": max(dur, 0.02),
                             }
                         )
-                        worker_marker_anchors_by_run[record.get("run_epoch")][task_id].append(
+                        worker_marker_anchors_by_run[record.get("execution_sequence")][task_id].append(
                             {
                                 "task_id": task_id,
-                                "run_epoch": record.get("run_epoch"),
+                                "execution_sequence": record.get("execution_sequence"),
                                 "start_time_us": start_us,
                                 "end_time_us": start_us + max(dur, 0.02),
                                 "receive_time_us": start_us,
@@ -3618,13 +3501,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     # row at all), and iterating the task map alone would skip it entirely.
     dependency_run_keys = sorted(
         set(task_maps_by_run) | set(worker_marker_anchors_by_run),
-        key=lambda epoch: (epoch is not None, epoch or 0),
+        key=lambda sequence: (sequence is not None, sequence or 0),
     ) or [None]
-    for run_epoch, pred_id, succ_ids in (
+    for execution_sequence, pred_id, succ_ids in (
         (_e, _p, _s) for _e in dependency_run_keys for _p, _s in worker_edges_by_run.get(_e, edges_by_pred).items()
     ):
-        run_task_map = task_maps_by_run.get(run_epoch) or {}
-        run_anchor_map = worker_marker_anchors_by_run.get(run_epoch) or {}
+        run_task_map = task_maps_by_run.get(execution_sequence) or {}
+        run_anchor_map = worker_marker_anchors_by_run.get(execution_sequence) or {}
         pred_rows = _worker_flow_anchor_rows(pred_id, run_task_map, spmd_task_ids, run_anchor_map)
         if not pred_rows:
             continue
@@ -3768,13 +3651,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         # records a second time.
 
         # Group subtask records by task_id; SPMD tasks have multiple rows.
-        # Keyed by (run_epoch, task_id): completion attribution and fanin
+        # Keyed by (execution_sequence, task_id): completion attribution and fanin
         # release describe one execution, so two runs of the same task are two
         # entries. Merging them would let run 2's complete satisfy run 1's
         # consumer and push its fanin past its total.
         tasks_by_id: dict[tuple, list[dict]] = defaultdict(list)
         for t in tasks:
-            tasks_by_id[(t.get("run_epoch"), t["task_id"])].append(t)
+            tasks_by_id[(t.get("execution_sequence"), t["task_id"])].append(t)
 
         # For each task: completion = LAST subtask's finish observation.
         # The owning thread is determined by core_to_thread of that last
@@ -3783,16 +3666,16 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         # own earliest visible subtask slice; both flows end at the LAST
         # subtask's Scheduler finish timestamp, preserving completion attribution.
         task_to_complete: dict[tuple, dict] = {}
-        # (run_epoch, task_id) -> (last_end_us, last_finish_us, core_id)
+        # (execution_sequence, task_id) -> (last_end_us, last_finish_us, core_id)
         task_last_subtask: dict[tuple, tuple[float, float, int]] = {}
         task_worker_anchors: dict[tuple, list[dict]] = {}
         task_scheduler_anchors: dict[tuple, list[dict]] = {}
         for task_key, recs in tasks_by_id.items():
-            run_epoch, tid = task_key
+            execution_sequence, tid = task_key
             # This run's rows only: the merged map either returns both runs'
             # rows, or — when they look like two SPMD subtasks of one task —
             # collapses to the earliest run's row for every run.
-            run_task_map = task_maps_by_run.get(run_epoch) or {}
+            run_task_map = task_maps_by_run.get(execution_sequence) or {}
             valid_finishes = [
                 (r.get("finish_time_us"), r.get("end_time_us"), r["core_id"])
                 for r in recs
@@ -3818,7 +3701,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             # (rare: AICore reported the finish but the scheduler hadn't
             # entered its next complete phase by run end). Bisect for O(log N).
             chosen = _select_complete_for_finish(
-                complete_index[owning_thread]["by_run"].get(run_epoch, _NO_COMPLETES), last_finish_us
+                complete_index[owning_thread]["by_run"].get(execution_sequence, _NO_COMPLETES), last_finish_us
             )
             if chosen is not None:
                 task_to_complete[task_key] = chosen
@@ -3831,7 +3714,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         # completion attribution is unchanged; only the visual source differs.
         FLOW_EPSILON_US = 0.01
         for task_key, comp in task_to_complete.items():
-            run_epoch, tid = task_key
+            execution_sequence, tid = task_key
             _last_end_us, last_finish_us, last_cid = task_last_subtask[task_key]
             owning_thread = core_to_thread[last_cid]
             dst_tid = sched_lane_tid(owning_thread, 0)
@@ -3911,8 +3794,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 for succ in succs:
                     preds_for_consumer[succ].append(pred)
             fanin_total = {c: len(preds) for c, preds in preds_for_consumer.items()}
-            # Satisfied counts are per (run_epoch, consumer): deps.json is the
-            # run-independent graph, so without the epoch a second run's
+            # Satisfied counts are per (execution_sequence, consumer): deps.json is the
+            # run-independent graph, so without the sequence a second run's
             # completions would keep incrementing the first run's consumers.
             fanin_satisfied: dict[tuple, int] = defaultdict(int)
 
@@ -3959,11 +3842,11 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 if not completed_keys:
                     continue
                 triggered: list[tuple] = []
-                for completed_epoch, completed_tid in completed_keys:
+                for completed_sequence, completed_tid in completed_keys:
                     # Static graph looked up by bare id; the consumer it
                     # releases is the one in the same run.
                     for consumer in deps_edges.get(completed_tid, ()):
-                        consumer_key = (completed_epoch, consumer)
+                        consumer_key = (completed_sequence, consumer)
                         fanin_satisfied[consumer_key] += 1
                         if fanin_satisfied[consumer_key] == fanin_total.get(consumer, 0):
                             triggered.append(consumer_key)
@@ -4198,18 +4081,37 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         if verbose:
             print(f"  Overhead Analysis: {sum(1 for e in oh if e.get('ph') == 'C')} counter points (8 tracks)")
 
-    if runtime_name == "host_build_graph" and not hbg_l1:
-        _order_hbg_cluster_lanes(events, tasks, core_to_tid, scheduler_streams, compact_workers=hbg_l2)
-
-    if chip_swimlane_level == 2 and runtime_name in ("host_build_graph", "percounter"):
-        color_tasks = spmd_task_ids | {
-            t["task_id"] for t in tasks if (t.get("block_num") or 0) > 1 or t.get("group_kind") == 2
-        }
-        if percounter_task_events:
+    if chip_swimlane_level == 2 and runtime_name == HBG_RUNTIME:
+        color_tasks = spmd_task_ids | {t["task_id"] for t in tasks if (t.get("block_num") or 0) > 1}
+        if calendar_task_events:
             color_tasks.update(
-                r["task_id"] for r in percounter_task_events["records"] if r["block_count"] > 1 or r.get("mix")
+                r["task_id"] for r in calendar_task_events["records"] if r["block_count"] > 1 or r.get("mix")
             )
         _group_l2_spmd_kernels(events, color_tasks, task_display)
+
+    if graph_instances and chip_swimlane_level in (1, 2) and runtime_name == HBG_RUNTIME:
+        from .hbg.graph_colors import apply_graph_colors  # noqa: PLC0415
+
+        apply_graph_colors(
+            events, graph_instances, graph_definitions, color_by=graph_color_by, rank=graph_rank, palette=graph_palette
+        )
+
+    worker_marker_tracks = {
+        e["tid"]
+        for e in events
+        if e.get("pid") == 4 and e.get("ph") in {"X", "i"} and e.get("tid", 0) >= AICPU_TID_BASE
+    }
+    for tid in sorted(worker_marker_tracks):
+        events.append(
+            dict(
+                ph="M",
+                cat="__metadata",
+                pid=4,
+                tid=tid,
+                name="thread_name",
+                args=dict(name=f"AICPU_{tid - AICPU_TID_BASE}"),
+            )
+        )
 
     trace: dict[str, object] = {"traceEvents": events}
     metadata = dict(timeline_metadata) if timeline_metadata else {}
@@ -4221,17 +4123,30 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         metadata["scalar_function_capture"] = {
             "minimum_cycles": sorted({p.get("function_min_cycles", 0) for p in scalar_profiles}),
             "short_intervals_omitted": sum(p.get("short_function_intervals_omitted", 0) for p in scalar_profiles),
-            "memory_operations": (
-                "disabled" if runtime_name == "percounter" and chip_swimlane_level == 3 else "per_call"
-            ),
+            "memory_operations": ("disabled" if calendar_capture and chip_swimlane_level == 3 else "per_call"),
         }
     if metadata:
         trace["metadata"] = metadata
+    if runtime_name == HBG_RUNTIME and not calendar_capture:
+        integrate_graph_scheduler(
+            trace,
+            scheduler_phases,
+            tasks,
+            tid_for_thread=sched_lane_tid,
+            worker_tid_for_task=lambda task: core_to_tid[task["core_id"]],
+            scheduler_streams=scheduler_streams,
+        )
+    if runtime_name == HBG_RUNTIME and host_context is not None:
+        metadata["host_orch"] = dict(
+            host_context.get("native_invocations") or {}, passes=host_context.get("passes", [])
+        )
+    if scheduler_model is not None:
+        metadata["scheduler_model"] = scheduler_model
     if output_path is not None:
-        _atomic_json(Path(output_path), trace)
+        _atomic_json(Path(output_path), trace, allow_native=True)
 
     if verbose and output_path is not None:
-        print(f"JSON written to: {output_path}")
+        print(f"Trace written to: {output_path}")
     return trace
 
 
@@ -4242,11 +4157,11 @@ def _build_parser():
         epilog="""
 Examples:
   %(prog)s                                            # Use latest .json in outputs/, output to outputs/
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json   # Output: outputs/merged_swimlane_20260210_143526.json
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json -o custom_output.json
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json \
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json -o custom_output.json
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json \
       -k examples/host_build_graph/paged_attention/kernels/kernel_config.py
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json -v
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json -v
   %(prog)s build_output/<case>/dfx_outputs --dispatch d0
         """,
     )
@@ -4255,7 +4170,7 @@ Examples:
         nargs="?",
         help=(
             "Input JSON file, or a dfx_outputs directory containing rank*/dN/. "
-            "If omitted, uses the latest chip_swimlane_records_*.json in outputs/."
+            "If omitted, uses the latest chip_swimlane_records.json in outputs/."
         ),
     )
     parser.add_argument(
@@ -4271,34 +4186,37 @@ Examples:
     parser.add_argument(
         "--func-names",
         help=(
-            "Path to name_map*.json for func_id to function name mapping. "
-            "Defaults to a unique sibling name_map*.json next to the input."
+            "Path to name_map*.json for callable names or WSE task names. "
+            "Defaults to a unique name_map*.json in the output prefix."
         ),
     )
     parser.add_argument(
         "--deps-json",
         help=(
-            "Path to a dep_gen replay deps.json (defaults to sibling of the perf JSON). "
+            "Path to deps.json (defaults to the execution directory or the Host output prefix). "
             "Without one the trace has no dependency arrows — re-run with --enable-dep-gen first."
         ),
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     parser.add_argument(
+        "--graph-color-by",
+        choices=("graph", "instance"),
+        default="graph",
+        help="Group L1/L2 colours by Graph definition (graph, default) or by invocation (instance).",
+    )
+    parser.add_argument(
         "--dispatch",
-        help="Local capture directory to merge for directory input, for example d0. A directory holding both a "
-        "chip_swimlane_records.json and a retained swimlane-*/ artifact offers two separate units; name one of "
-        "them with d0:fixed or d0:retained",
+        help="Local capture directory to merge for directory input, for example d0",
     )
     parser.add_argument(
         "--dispatch-id",
-        help="Parent dispatch identity to merge for directory input, formatted as RUN_ID:TASK_SLOT, optionally "
-        "suffixed with :fixed or :retained",
+        help="Parent dispatch identity to merge for directory input, formatted as RUN_ID:TASK_SLOT",
     )
     parser.add_argument(
         "--host-log",
         action="append",
         help="Host [STRACE] log holding the chip.run.runner_run windows the captures are placed in "
-        "(repeatable). Single-file input prefers sibling host_clock_alignment.*.log over host.*.log. "
+        "(repeatable). Single-file input prefers host_clock_alignment.*.log over host.*.log in the output prefix. "
         "Directory input follows derived Host log paths in dispatch_identity.json, then legacy logs. "
         "A single capture with no matching logs remains unaligned; valid saved alignment needs no logs.",
     )
@@ -4317,11 +4235,19 @@ Examples:
         help="Add an 'Overhead Analysis' track (8 counter lines: per-engine "
         "idle/ready/overhead + system all_overhead/has_overhead). Needs deps.json.",
     )
+    parser.add_argument(
+        "--wse-level", type=int, choices=(1, 2, 3, 4), help="render a WSE capture at this level or lower its detail"
+    )
+    parser.add_argument(
+        "--wse-memory",
+        choices=("none", "remote", "all"),
+        help="display recorded WSE memory accesses (defaults to the captured mode)",
+    )
     return parser
 
 
 def _resolve_input_path(args):
-    """Resolve input path, auto-selecting newest outputs/<case>/chip_swimlane_records.json if unspecified."""
+    """Select the newest Chip Swimlane recording under outputs/ when no file is given."""
     if args.input is not None:
         input_path = Path(args.input)
         if not input_path.exists():
@@ -4330,9 +4256,9 @@ def _resolve_input_path(args):
         return input_path
 
     outputs_dir = Path.cwd() / "outputs"
-    json_files = list(outputs_dir.glob("*/chip_swimlane_records.json"))
+    json_files = [path for path in outputs_dir.rglob(_RECORDS_NAME) if path.is_file()]
     if not json_files:
-        print(f"Error: No outputs/*/chip_swimlane_records.json found under {outputs_dir}", file=sys.stderr)
+        print(f"Error: No chip_swimlane_records.json found under {outputs_dir}", file=sys.stderr)
         print("Run a test with --enable-chip-swimlane first, or specify an explicit input.", file=sys.stderr)
         return None
 
@@ -4350,8 +4276,6 @@ def _resolve_output_path(args, input_path):
     if input_path.is_dir():
         return input_path / "l3_swimlane.json"
 
-    # Default: write merged_swimlane.json next to the input. The parent
-    # directory name (e.g. outputs/<case>_<ts>/) already disambiguates runs.
     return input_path.parent / "merged_swimlane.json"
 
 
@@ -4388,14 +4312,7 @@ def _print_verbose_data_info(data, verbose):
 
 
 def _find_sibling_name_map(input_path, companion_dir=None):
-    """Return the unique ``name_map*.json`` beside one capture, if one exists.
-
-    ``companion_dir`` is the directory this capture's companions were already
-    verified to live in. Without one it is resolved here, because a retained
-    artifact's own directory holds records files and nothing else — its name
-    map, deps and sidecar sit in the capture directory above it, and reaching
-    them unverified would hand this run another run's map.
-    """
+    """Return the unique name map in the verified output prefix."""
     directory = Path(companion_dir) if companion_dir is not None else _companion_directory(input_path)
     candidates = sorted(path for path in Path(directory).glob("name_map*.json") if path.is_file())
     if len(candidates) == 1:
@@ -4410,16 +4327,19 @@ def _find_sibling_name_map(input_path, companion_dir=None):
     return None
 
 
-def _load_func_names(args, input_path):
+def _resolve_name_map_path(args, input_path, companion_dir=None):
+    if args.func_names:
+        return Path(args.func_names)
+    return None if args.kernel_config else _find_sibling_name_map(input_path, companion_dir)
+
+
+def _load_func_names(args, input_path, companion_dir=None):
     """Load func_id→name mapping from an explicit or sibling source.
 
     Returns:
         tuple: (func_id_to_name dict, orchestrator_name str or None)
     """
-    func_names_path = Path(args.func_names) if args.func_names else None
-    if func_names_path is None and not args.kernel_config:
-        func_names_path = _find_sibling_name_map(input_path)
-
+    func_names_path = _resolve_name_map_path(args, input_path, companion_dir)
     if func_names_path is not None:
         if args.verbose:
             source = "Auto-discovered" if not args.func_names else "Loading"
@@ -4451,17 +4371,7 @@ def _load_func_names(args, input_path):
 _RANK_DIR_PATTERN = re.compile(r"rank([0-9]+)")
 _DISPATCH_DIR_PATTERN = re.compile(r"d[0-9]+")
 _DISPATCH_ID_PATTERN = re.compile(r"([0-9]+):([0-9]+)")
-_CAPTURE_FORM_SUFFIX = re.compile(r"(.+):(fixed|retained)")
-# A retained run's artifact: one file per run inside a directory the collector
-# reserved under that run's own output prefix. `chip_swimlane_records.json` is
-# the one-file-per-boundary name the non-retained path still writes, and the two
-# are read by different rules — see `_capture_units`.
-_RETAINED_DIR_PATTERN = re.compile(r"swimlane-[0-9]+")
-_RETAINED_FILE_PATTERN = re.compile(r"records_e[0-9]+\.json")
-_FIXED_RECORDS_NAME = "chip_swimlane_records.json"
-# The two forms a capture directory can offer, in the order a listing shows
-# them. They are separate conversion units and are never merged.
-_CAPTURE_FORMS = ("fixed", "retained")
+_RECORDS_NAME = "chip_swimlane_records.json"
 _NONCE_PATTERN = re.compile(r"[0-9a-f]{16}")
 # The widest value a `uint32_t` Rank can hold. The in-tree producer states
 # absence through the all-zero nonce rather than this, so Rank 0 is a real
@@ -4488,24 +4398,28 @@ def _dispatch_key(nonce, chip_rank, run_id, endpoint_dispatch_id):
     return (nonce, chip_rank, run_id, endpoint_dispatch_id)
 
 
-def _artifact_dispatch_key(records_path):
-    """The submission a retained artifact names, or None when it names none.
+def _capture_graph_rank(raw, records_path):
+    dispatch = raw.get("metadata", {}).get("collection", {}).get("dispatch", {})
+    if dispatch.get("chip_rank") is not None:
+        return dispatch["chip_rank"]
+    rank_dir = _RANK_DIR_PATTERN.fullmatch(_capture_directory_of(records_path).parent.name)
+    return int(rank_dir.group(1)) if rank_dir else 0
 
-    None covers four cases a caller must not confuse with a mismatch: an
-    artifact written before the field existed, one whose producer stated no
-    identity, one whose `dispatch` object is not a usable object, and one whose
-    key carries an absent component. Invalid final JSON is reported and treated
-    as naming nothing, because a crash can leave a partial file under a final
-    name.
-    """
+
+def _artifact_dispatch_key(records_path):
+    """Read a Device execution's dispatch key, checking its directory against its END."""
     try:
         raw = json.loads(Path(records_path).read_text())
+        metadata = raw.get("metadata") if isinstance(raw, dict) else None
+        if not isinstance(metadata, dict):
+            return None
+        sequence = execution_sequence(metadata)
+        if sequence is None or records_path.parent.name != f"execution_{sequence}":
+            return None
     except (OSError, ValueError) as error:
         print(f"Warning: ignoring unreadable capture {records_path}: {error}", file=sys.stderr)
         return None
-    if not isinstance(raw, dict):
-        return None
-    dispatch = raw.get("metadata", {}).get("collection", {}).get("dispatch")
+    dispatch = metadata["collection"].get("dispatch")
     if not isinstance(dispatch, dict) or dispatch.get("status") != "identified":
         return None
     return _dispatch_key(
@@ -4528,115 +4442,99 @@ def _sidecar_dispatch_key(identity):
     )
 
 
-def _retained_artifacts(capture_dir):
-    """Every retained artifact under one capture directory, by final name only.
-
-    A temporary a crash left behind is skipped rather than read: publication is
-    a `link` onto the final name, so only that name is a complete artifact.
-    """
-    found = []
-    for directory in sorted(Path(capture_dir).glob("swimlane-*")):
-        if not directory.is_dir() or not _RETAINED_DIR_PATTERN.fullmatch(directory.name):
-            continue
-        for path in sorted(directory.glob("records_e*.json")):
-            if path.is_file() and _RETAINED_FILE_PATTERN.fullmatch(path.name):
-                found.append(path)
-    return found
-
-
-def _retained_capture_for_sidecar(capture_dir, identity):
-    """The one retained artifact in `capture_dir` that this sidecar names.
-
-    Returns None when nothing matches, and reports rather than guesses when more
-    than one does. Matching is on the whole key — nonce, Rank, parent run and
-    endpoint dispatch — never on a filename, a directory index or an epoch
-    order, because every one of those repeats across incarnations.
-    """
+def _dispatch_records(capture_dir, identity):
+    """Select one execution by its complete dispatch identity across recordings."""
+    capture_dir = Path(capture_dir)
+    executions = execution_directories(capture_dir)
+    if not executions:
+        # WSE and standalone collectors publish directly into their capture directory.
+        standalone = capture_dir / _RECORDS_NAME
+        return standalone if standalone.is_file() else None
     wanted = _sidecar_dispatch_key(identity)
     if wanted is None:
         return None
-    matches = [path for path in _retained_artifacts(capture_dir) if _artifact_dispatch_key(path) == wanted]
+    candidates = (execution / _RECORDS_NAME for execution in executions)
+    matches = [path for path in candidates if path.is_file() and _artifact_dispatch_key(path) == wanted]
     if len(matches) > 1:
         print(
-            f"Warning: {capture_dir} holds {len(matches)} retained captures claiming one dispatch identity; "
-            "none is paired",
+            f"Warning: {capture_dir} holds {len(matches)} executions claiming one dispatch identity; none is paired",
             file=sys.stderr,
         )
         return None
     return matches[0] if matches else None
 
 
-def _capture_units(capture_dir, identity):
-    """Every conversion unit one capture directory offers, keyed by form.
-
-    The two forms are separate units and are never merged. `fixed` is
-    `chip_swimlane_records.json`, the one-per-boundary file the non-retained
-    path and every historical capture write, paired by directory adjacency with
-    or without a sidecar. `retained` is the one artifact below `swimlane-<k>/`
-    that this directory's sidecar names, by the whole key. A directory holding
-    both offers both.
-    """
-    units = {}
-    fixed = Path(capture_dir) / _FIXED_RECORDS_NAME
-    if fixed.is_file():
-        units["fixed"] = fixed
-    retained = _retained_capture_for_sidecar(capture_dir, identity)
-    if retained is not None:
-        units["retained"] = retained
-    return units
+def _is_rank_dispatch(prefix):
+    return _RANK_DIR_PATTERN.fullmatch(prefix.parent.name) and _DISPATCH_DIR_PATTERN.fullmatch(prefix.name)
 
 
-def _capture_records_paths(capture_dir):
-    """Every records file one capture directory offers, in form order.
+def _capture_records_path(capture_dir):
+    """Resolve one local execution or a Rank's verified dispatch."""
+    capture_dir = Path(capture_dir)
+    if not _is_rank_dispatch(capture_dir):
+        local = capture_dir / _RECORDS_NAME
+        if local.is_file():
+            return local
+        if execution_prefix(capture_dir) is not None or len(recording_directories(capture_dir)) != 1:
+            return None
+        executions = execution_directories(capture_dir)
+        if len(executions) != 1:
+            return None
+        records = executions[0] / _RECORDS_NAME
+        return records if records.is_file() else None
 
-    A sidecar this reader cannot parse withholds the retained form and is
-    reported; the fixed name does not depend on it and still answers.
-    """
     try:
         identity = _load_dispatch_identity(capture_dir)
     except ValueError as error:
         print(f"Warning: {error}", file=sys.stderr)
-        identity = None
-    units = _capture_units(capture_dir, identity)
-    return [units[form] for form in _CAPTURE_FORMS if form in units]
-
-
-def _capture_form_of(records_path):
-    """Which of the two rules a records file is read under."""
-    return "retained" if _RETAINED_DIR_PATTERN.fullmatch(Path(records_path).parent.name) else "fixed"
+        return None
+    return _dispatch_records(capture_dir, identity)
 
 
 def _capture_directory_of(records_path):
-    """The `dN` directory a records file belongs to, under either rule."""
+    """Return the output prefix for a Device execution or standalone capture."""
+    directory = Path(records_path).parent
+    return execution_prefix(directory) or directory
+
+
+def _companion_directory(records_path, *, clock_log=False):
+    """Use shared Host files only when their recording can be identified."""
     path = Path(records_path)
-    return path.parent.parent if _capture_form_of(path) == "retained" else path.parent
-
-
-def _companion_directory(records_path):
-    """The directory holding one capture's sidecar, Host log, deps and name map.
-
-    For a fixed-name capture that is its own directory. For a retained artifact
-    it is the capture directory one level up — but only once that directory's
-    sidecar is confirmed to name this very artifact. An unverified step would
-    hand a run the companions of whichever run reserved the directory first,
-    which is a wrong answer rather than a missing one.
-    """
-    path = Path(records_path)
-    if _capture_form_of(path) == "fixed":
+    prefix = execution_prefix(path.parent)
+    if prefix is None:
         return path.parent
-    capture_dir = path.parent.parent
-    identity = None
-    try:
-        identity = _load_dispatch_identity(capture_dir)
-    except ValueError as error:
-        print(f"Warning: ignoring dispatch identity beside {path}: {error}", file=sys.stderr)
-    if identity is not None and _retained_capture_for_sidecar(capture_dir, identity) == path:
-        return capture_dir
-    print(
-        f"Warning: {path} is not paired with a dispatch identity; its companions are not used",
-        file=sys.stderr,
-    )
+    if _is_rank_dispatch(prefix):
+        if path == _capture_records_path(prefix):
+            return prefix
+        print(f"Warning: {path} is not paired with a dispatch identity; its companions are not used", file=sys.stderr)
+    elif clock_log or len(recording_directories(prefix)) == 1:
+        return prefix
+    else:
+        print(
+            f"Warning: multiple recordings under {prefix}. "
+            "Use --deps-json and --func-names to select Host files for this execution.",
+            file=sys.stderr,
+        )
     return path.parent
+
+
+def capture_dependencies(records_path, companion_dir=None):
+    """Prefer Device dependencies for this execution, then the Host dependency graph."""
+    local = Path(records_path).parent / "deps.json"
+    if local.is_file():
+        return local
+    prefix = companion_dir if companion_dir is not None else _companion_directory(records_path)
+    return Path(prefix) / "deps.json"
+
+
+def _optional_host_context(companion_dir, runtime_name):
+    if runtime_name != HBG_RUNTIME:
+        return None
+    try:
+        return capture_context(companion_dir)
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"Warning: optional Host context unavailable for {companion_dir}: {error}", file=sys.stderr)
+        return None
 
 
 _RANK_PID_STRIDE = 100
@@ -4756,19 +4654,11 @@ def _validate_parent_dispatch_group(discovered, expected_key):
             f"incomplete parent dispatch {expected_key[0]}:{expected_key[1]}: "
             f"expected group indexes 0..{group_size - 1}, found {sorted(group_indexes)}"
         )
-    # Every Rank of one submission is served by one parent Worker, so one
-    # incarnation nonce. Legacy grouping is unchanged — a fixed-name capture is
-    # paired by directory adjacency and never carried a nonce — but two
-    # retained incarnations that happen to agree on (run_id, task_slot) are
-    # different submissions and must not be merged into one trace.
-    nonces = {
-        identity.get("owner_instance_id")
-        for _, records_path, identity in discovered
-        if _capture_form_of(records_path) == "retained"
-    }
+    # The same (run_id, task_slot) can occur in different Worker incarnations.
+    nonces = {identity.get("owner_instance_id") for identity in identities}
     if len(nonces) > 1:
         raise ValueError(
-            f"parent dispatch {expected_key[0]}:{expected_key[1]} draws retained captures from "
+            f"parent dispatch {expected_key[0]}:{expected_key[1]} draws captures from "
             f"{len(nonces)} owner incarnations {sorted(str(nonce) for nonce in nonces)}; "
             "one submission has one owner"
         )
@@ -4781,50 +4671,6 @@ def _validate_parent_dispatch_group(discovered, expected_key):
             "callable_digest": next(iter(callable_digests)),
         },
     }
-
-
-def _split_capture_form(selector):
-    """Split an optional ``:fixed`` / ``:retained`` suffix off a selector.
-
-    One directory can hold both forms, and they are separate conversion units
-    that are never merged, so a selector that would otherwise name two says
-    which it means. A selector without the suffix keeps its original meaning.
-    """
-    match = _CAPTURE_FORM_SUFFIX.fullmatch(selector or "")
-    if match is None:
-        return selector, None
-    return match.group(1), match.group(2)
-
-
-def _select_capture_unit(units, capture_dir, form):
-    """The one unit a selector names, or None when the directory offers none."""
-    if form is not None:
-        return units.get(form)
-    if len(units) > 1:
-        offered = ", ".join(f"{capture_dir.name}:{name}" for name in sorted(units))
-        raise ValueError(
-            f"{capture_dir} holds both capture forms, which are separate conversion units and are never "
-            f"merged; name one of {offered}"
-        )
-    return next(iter(units.values()), None)
-
-
-def _require_common_capture_form(captures, selector):
-    """Refuse a selection that spans both capture forms.
-
-    Each Rank resolves its own unit, so a selector with no form suffix can land
-    on a fixed capture for one Rank and a retained one for another even though
-    no single directory offers two. The forms are read by different rules and
-    are never merged into one trace, so a selection that spans them is refused
-    rather than spliced, and the refusal names the suffix that resolves it.
-    """
-    forms = sorted({_capture_form_of(records_path) for _, records_path, _ in captures})
-    if len(forms) > 1:
-        named = ", ".join(f"{selector}:{form}" for form in forms)
-        raise ValueError(
-            f"{selector} selects both capture forms across Ranks, which are separate conversion units and are "
-            f"never merged; name one of {named}"
-        )
 
 
 def _rank_dispatch_dirs(rank_dir, *, strict):
@@ -4849,15 +4695,7 @@ def _rank_dispatch_dirs(rank_dir, *, strict):
 
 
 def _ambiguous_sidecar_keys(rank_dirs):
-    """Dispatch keys more than one capture directory below this root claims.
-
-    A retained artifact is found by its whole key, so a key two directories
-    claim identifies neither of them. Reported here and withheld from retained
-    pairing everywhere below this root — which only a traversal can see, since
-    a single directory cannot know what another one claims. The fixed-name
-    captures in those directories are unaffected: their pairing has always been
-    directory adjacency.
-    """
+    """Exclude identities claimed by multiple dispatch directories from automatic pairing."""
     claimants = defaultdict(list)
     for _, rank_dir in rank_dirs:
         for capture_dir in _rank_dispatch_dirs(rank_dir, strict=False):
@@ -4873,30 +4711,17 @@ def _ambiguous_sidecar_keys(rank_dirs):
             named = ", ".join(str(path) for path in sorted(directories))
             print(
                 f"Warning: dispatch identity {':'.join(str(part) for part in key)} is claimed by {named}; "
-                "no retained capture below them is paired",
+                "no Device execution below them is paired",
                 file=sys.stderr,
             )
             ambiguous.add(key)
     return ambiguous
 
 
-def _pairable_identity(identity, ambiguous):
-    """The sidecar a retained artifact may be matched against, or None.
-
-    A key two directories claim pairs nothing, so the identity is withheld from
-    retained matching while every other use of it — grouping, `host_pid`,
-    the parent key — stays exactly as it was.
-    """
-    return None if _sidecar_dispatch_key(identity) in ambiguous else identity
-
-
 def _discover_l3_parent_dispatch_inputs(rank_dirs, dispatch_identity):
-    selector, form = _split_capture_form(dispatch_identity)
-    match = _DISPATCH_ID_PATTERN.fullmatch(selector or "")
+    match = _DISPATCH_ID_PATTERN.fullmatch(dispatch_identity or "")
     if match is None:
-        raise ValueError(
-            "--dispatch-id must use RUN_ID:TASK_SLOT (for example, 17:5), optionally suffixed with :fixed or :retained"
-        )
+        raise ValueError("--dispatch-id must use RUN_ID:TASK_SLOT (for example, 17:5)")
     expected_key = (int(match.group(1)), int(match.group(2)))
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
     discovered = []
@@ -4905,47 +4730,31 @@ def _discover_l3_parent_dispatch_inputs(rank_dirs, dispatch_identity):
             identity = _load_dispatch_identity(capture_dir)
             if identity is None or (identity["run_id"], identity["task_slot"]) != expected_key:
                 continue
-            units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-            records_path = _select_capture_unit(units, capture_dir, form)
+            if _sidecar_dispatch_key(identity) in ambiguous:
+                continue
+            records_path = _dispatch_records(capture_dir, identity)
             if records_path is None:
                 continue
             discovered.append((rank, records_path, identity))
-    _require_common_capture_form(discovered, f"{expected_key[0]}:{expected_key[1]}")
     pairing = _validate_parent_dispatch_group(discovered, expected_key)
     return [(rank, records_path) for rank, records_path, _ in sorted(discovered)], pairing
 
 
-def _discover_l3_local_capture_inputs(rank_dirs, dispatch):
-    dispatch_name, form = _split_capture_form(dispatch)
+def _discover_l3_local_capture_inputs(rank_dirs, dispatch_name):
     if not _DISPATCH_DIR_PATTERN.fullmatch(dispatch_name or ""):
-        raise ValueError(
-            "--dispatch must name dN, optionally suffixed with :fixed or :retained (for example, --dispatch d0)"
-        )
+        raise ValueError("--dispatch must name dN (for example, --dispatch d0)")
 
-    # One list of (rank, records_path, identity) triples rather than two parallel
-    # lists: the identity belongs to the capture it was read from, and a pairing
-    # that depends on two lists staying index-aligned is the failure this
-    # function exists to prevent.
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
     captures = []
     for rank, rank_dir in rank_dirs:
         capture_dir = rank_dir / dispatch_name
         identity = _load_dispatch_identity(capture_dir)
-        units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-        records_path = _select_capture_unit(units, capture_dir, form)
+        if _sidecar_dispatch_key(identity) in ambiguous:
+            raise ValueError(f"rank{rank} has an ambiguous dispatch identity for {dispatch_name}")
+        records_path = _dispatch_records(capture_dir, identity)
         if records_path is None:
-            raise ValueError(
-                f"rank{rank} has no capture for {dispatch_name}: neither {dispatch_name}/{_FIXED_RECORDS_NAME} nor a "
-                f"retained capture under {dispatch_name}/swimlane-*/ that its dispatch identity names"
-            )
-        # The identity belongs to the capture directory, never to the records
-        # file's own parent: a retained artifact lives one level below it and
-        # the sidecar stays up here.
+            raise ValueError(f"rank{rank} has no capture for {dispatch_name} matching its dispatch identity")
         captures.append((rank, records_path, identity))
-
-    # Before any identity question: the individual-submission path below asks
-    # none, so a mixed-form selection would otherwise reach the merge there.
-    _require_common_capture_form(captures, dispatch_name)
 
     present_count = sum(identity is not None for _, _, identity in captures)
     if present_count not in (0, len(captures)):
@@ -4978,108 +4787,61 @@ def _discover_l3_rank_inputs(root, dispatch, dispatch_identity=None):
 
 
 def discover_l3_conversion_targets(root):
-    """Discover safe automatic conversion units below one L3 output root.
-
-    Public because the SceneTest postprocessor needs the same units this
-    module's directory mode would pick, one CLI invocation per unit.
-
-    A capture directory holding both forms yields two units, never one merged
-    target, and each carries the selector that names it again plus the exact
-    files it selected.
-
-    Raises ValueError only when nothing below ``root`` can be paired safely. A
-    remainder that cannot be paired by dN downgrades to a stderr warning while
-    the parent-identity targets are still returned.
-    """
+    """Group rank captures by parent dispatch or symmetric local capture indexes."""
     rank_dirs = _l3_rank_dirs(root)
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
-    captures_by_rank = {}
+    local = {}
     parent_groups = defaultdict(list)
-    forms_by_dispatch = defaultdict(set)
     for rank, rank_dir in rank_dirs:
-        captures = []
+        local[rank] = {}
         for capture_dir in _rank_dispatch_dirs(rank_dir, strict=True):
             identity = _load_dispatch_identity(capture_dir)
-            units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-            for form, records_path in sorted(units.items()):
-                capture = (rank, records_path, identity)
-                captures.append((capture_dir, form, capture))
-                forms_by_dispatch[capture_dir.name].add(form)
-                if identity is not None and identity["group_size"] > 1:
-                    parent_groups[(identity["run_id"], identity["task_slot"], form)].append(capture)
-        captures_by_rank[rank] = captures
-
-    group_forms = defaultdict(set)
-    for run_id, task_slot, form in parent_groups:
-        group_forms[(run_id, task_slot)].add(form)
+            if _sidecar_dispatch_key(identity) in ambiguous:
+                continue
+            records = _dispatch_records(capture_dir, identity)
+            if records is None:
+                continue
+            if identity is not None and identity["group_size"] > 1:
+                parent_groups[(identity["run_id"], identity["task_slot"])].append((rank, records, identity))
+            else:
+                local[rank][capture_dir.name] = records
 
     targets = []
-    semantically_paired_paths = set()
-    for (run_id, task_slot, form), captures in sorted(parent_groups.items()):
+    for (run_id, task_slot), captures in sorted(parent_groups.items()):
         pairing = _validate_parent_dispatch_group(captures, (run_id, task_slot))
-        paths = [records_path for _, records_path, _ in sorted(captures)]
-        semantically_paired_paths.update(paths)
-        qualified = len(group_forms[(run_id, task_slot)]) > 1
+        paths = [path for _, path, _ in sorted(captures)]
         targets.append(
             {
                 "dispatch": None,
-                "dispatch_id": f"{run_id}:{task_slot}:{form}" if qualified else f"{run_id}:{task_slot}",
-                "output_stem": f"l3_swimlane_run{run_id}_task{task_slot}" + (f"_{form}" if qualified else ""),
+                "dispatch_id": f"{run_id}:{task_slot}",
+                "output_stem": f"l3_swimlane_run{run_id}_task{task_slot}",
                 "capture_dirs": [_capture_directory_of(path) for path in paths],
-                # The exact files this target selected, in the same order as
-                # `capture_dirs`. A consumer whose merge failed converts these
-                # one by one; re-deriving them from the directories would offer
-                # the other form too and could resurrect a unit this traversal
-                # rejected.
                 "records_paths": paths,
                 "pairing": pairing,
             }
         )
 
-    fallback_sets = []
-    for rank, captures in sorted(captures_by_rank.items()):
-        fallback_sets.append(
-            (
-                rank,
-                {
-                    # Keyed by the capture directory and the form, never by the
-                    # records file's own parent: a retained artifact's parent is
-                    # `swimlane-<k>`, which carries no dN and repeats across
-                    # dispatch directories.
-                    (capture_dir.name, form): (capture_dir, records_path)
-                    for capture_dir, form, (_, records_path, _) in captures
-                    if records_path not in semantically_paired_paths
-                },
-            )
+    indexes = next(iter(local.values()), {}).keys()
+    if any(captures.keys() != indexes for captures in local.values()):
+        # An asymmetric remainder does not invalidate complete parent groups.
+        detail = ", ".join(f"rank{rank}={sorted(captures)}" for rank, captures in local.items())
+        message = f"refusing to pair asymmetric local capture indexes under {root}: {detail}"
+        if not targets:
+            raise ValueError(message)
+        print(f"Warning: {message}", file=sys.stderr)
+        return targets
+    for name in sorted(indexes, key=lambda key: int(key.removeprefix("d"))):
+        paths = [captures[name] for captures in local.values()]
+        targets.append(
+            {
+                "dispatch": name,
+                "dispatch_id": None,
+                "output_stem": f"l3_swimlane_{name}",
+                "capture_dirs": [_capture_directory_of(path) for path in paths],
+                "records_paths": paths,
+                "pairing": {"dispatch_pairing": "local_capture_index"},
+            }
         )
-    if fallback_sets:
-        expected = set(fallback_sets[0][1])
-        if any(set(captures) != expected for _, captures in fallback_sets[1:]):
-            # Only the dN-paired remainder is unsafe here. A parent-identity
-            # target is paired by (run_id, task_slot) and is unaffected by what
-            # the leftover dN sets look like, so dropping those too would
-            # discard exactly the pairings this identity exists to make.
-            detail = ", ".join(
-                f"rank{rank}={sorted(f'{name}:{form}' for name, form in captures)}" for rank, captures in fallback_sets
-            )
-            message = f"refusing to pair asymmetric local capture indexes under {root}: {detail}"
-            if not targets:
-                raise ValueError(message)
-            print(f"Warning: {message}", file=sys.stderr)
-            return targets
-        for dispatch_name, form in sorted(expected, key=lambda unit: (int(unit[0].removeprefix("d")), unit[1])):
-            qualified = len(forms_by_dispatch[dispatch_name]) > 1
-            selected = [captures[(dispatch_name, form)] for _, captures in fallback_sets]
-            targets.append(
-                {
-                    "dispatch": f"{dispatch_name}:{form}" if qualified else dispatch_name,
-                    "dispatch_id": None,
-                    "output_stem": f"l3_swimlane_{dispatch_name}" + (f"_{form}" if qualified else ""),
-                    "capture_dirs": [capture_dir for capture_dir, _ in selected],
-                    "records_paths": [records_path for _, records_path in selected],
-                    "pairing": {"dispatch_pairing": "local_capture_index"},
-                }
-            )
     return targets
 
 
@@ -5189,10 +4951,10 @@ def _scalar_display_lanes(events):
         if event.get("ph") != "X" or event.get("cat") != "aicore_scalar":
             continue
         key = event["pid"], event["tid"]
-        lane = lanes.setdefault(key, {"epochs": set(), "complete": set()})
+        lane = lanes.setdefault(key, {"sequences": set(), "complete": set()})
         args = event.get("args", {})
-        if "run_epoch" in args:
-            lane["epochs"].add(args["run_epoch"])
+        if "execution_sequence" in args:
+            lane["sequences"].add(args["execution_sequence"])
         if "capture_complete" in args:
             lane["complete"].add(args["capture_complete"])
     return lanes
@@ -5227,8 +4989,8 @@ def _scalar_display_event(event, lanes):
         "scalar_schema",
     }
     lane = lanes[event["pid"], event["tid"]]
-    if len(lane["epochs"]) == 1:
-        omitted.add("run_epoch")
+    if len(lane["sequences"]) == 1:
+        omitted.add("execution_sequence")
     if len(lane["complete"]) == 1:
         omitted.add("capture_complete")
     retained = {key: value for key, value in args.items() if key not in omitted}
@@ -5254,7 +5016,7 @@ def _dump_trace_json(output, data):
                 {
                     "pid": pid,
                     "tid": tid,
-                    "run_epochs": sorted(lane["epochs"]),
+                    "execution_sequences": sorted(lane["sequences"]),
                     "capture_complete_values": sorted(lane["complete"]),
                 }
                 for (pid, tid), lane in lanes.items()
@@ -5279,12 +5041,21 @@ def _dump_trace_json(output, data):
     output.write("}\n")
 
 
-def _atomic_json(path, data):
+def _atomic_json(path, data, *, allow_native=False):
     """Write the merged trace completely before replacing its previous file."""
+    if path.suffix == ".pftrace" and not allow_native:
+        raise ValueError("this capture requires .json or .json.gz output to preserve its metadata")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        if path.suffix == ".gz":
+        if path.suffix == ".pftrace":
+            from .l2_pftrace import encode_l2_trace  # noqa: PLC0415
+
+            with temporary.open("xb") as raw:
+                raw.write(encode_l2_trace(data["traceEvents"], metadata=data.get("metadata")))
+                raw.flush()
+                os.fsync(raw.fileno())
+        elif path.suffix == ".gz":
             with temporary.open("xb") as raw:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
                     with io.TextIOWrapper(compressed, encoding="utf-8") as output:
@@ -5425,6 +5196,15 @@ def _place_rank_captures(host_log_paths, raw_inputs, identities, host_pids, pins
     captures = {rank: containment.capture_windows(raw) for rank, raw in raw_inputs.items()}
     pins = dict(pins)
     for rank, raw in raw_inputs.items():
+        invocation = _capture_host_invocation(raw)
+        if invocation is not None:
+            if rank in pins and pins[rank] not in (invocation, invocation[0]):
+                raise ValueError(f"Rank {rank} pin disagrees with host_invocation {invocation}")
+            [window] = _matching_capture_host_windows(raw, spans, {"host_pid": host_pids.get(rank)})
+            if window.identity is not None and identities.get(rank) not in (None, window.identity):
+                raise ValueError(f"Rank {rank} dispatch disagrees with host_invocation {invocation}")
+            pins[rank] = invocation
+            continue
         if rank in pins or host_pids.get(rank) is None or not _is_host_orchestrated_capture(raw):
             continue
         # Host orchestration records fall within their own chip.run invocation.
@@ -5572,6 +5352,107 @@ def _dispatcher_spans(spans, chip_pids, window_ns, dispatch_key=None):
     return selected
 
 
+# Highest-precedence match wins. One OS thread emits spans of several roles: the
+# scheduler loop is the sole caller of both `dispatch_ready` and
+# `manager->progress`, so it emits `node.dispatch` (role=scheduler) alongside
+# `node.frame_submit` / `node.activate` / `node.complete`, whose `role=worker` names
+# the worker a dispatch targets rather than the thread doing the work.
+_HOST_THREAD_ROLES = ("facade", "scheduler", "worker")
+
+
+def _lane_name(entries):
+    """Name one OS thread's lane from every span it emitted.
+
+    `entries` are that thread's (span, parsed attributes) pairs.
+
+    Role inference reads only our own spans. `role` is an ordinary attribute key,
+    so an external producer is free to use it for its own meaning; letting one
+    reach the loop below would name its lane after one of our roles.
+    """
+    phase_threads = {attrs.get("host_phase_thread") for _, attrs in entries}
+    if "graph_record_worker" in phase_threads:
+        return "graph record worker"
+    if "graph_submit_main" in phase_threads:
+        return "graph submit main"
+
+    roles = set()
+    worker_ids = set()
+    external = [(span, attrs) for span, attrs in entries if span_family(span.name) == "external"]
+    for span, attrs in entries:
+        if span_family(span.name) == "external":
+            continue
+        role = attrs.get("role")
+        leaf = node_span_leaf(span.name)
+        if role == "facade" or leaf in {"graph_build", "submit"}:
+            roles.add("facade")
+        elif role in ("scheduler", "worker"):
+            roles.add(role)
+        elif leaf is not None:
+            roles.add("worker")
+        if role == "worker":
+            worker_ids.add(attrs.get("worker_id"))
+
+    for role in _HOST_THREAD_ROLES:
+        if role not in roles:
+            continue
+        if role == "facade":
+            return "orchestrator / facade"
+        if role == "scheduler":
+            return "scheduler"
+        worker_id = worker_ids.pop() if len(worker_ids) == 1 else None
+        return f"worker {worker_id}" if worker_id is not None else "worker"
+
+    if any(span_family(span.name) == "chip" for span, _ in entries):
+        return "chip child"
+    if len(external) == len(entries):
+        producers = sorted({producer for span, _ in external if (producer := external_producer(span.name))})
+        if producers:
+            return f"ext {'/'.join(producers)}"
+    return f"tid {entries[0][0].tid}"
+
+
+def _process_label(pid, process_spans):
+    """Name one process from the families of the spans it emitted.
+
+    Any span of ours makes the process ours, and the host family wins over the
+    chip one. Sharing is the common case rather than the exception: a producer
+    calling the public tracing API emits from inside our own host process, so
+    `ext.` spans alongside ours say nothing about whose process it is. Only a
+    process that emitted external spans and nothing else belongs to a producer,
+    and then the label carries no `simpler` prefix — it is not our process.
+    """
+    families = {span_family(span.name) for span in process_spans}
+    if "node" in families:
+        return f"simpler node (pid={pid})"
+    if families == {"external"}:
+        producers = sorted({producer for span in process_spans if (producer := external_producer(span.name))})
+        named = "/".join(producers) if producers else "unattributed"
+        return f"external producer {named} (pid={pid})"
+    return f"simpler chip child (pid={pid})"
+
+
+def _host_process_lanes(spans):
+    """Group Host spans into the per-process thread lanes the swimlane draws.
+
+    Returns ``{pid: {"label", "lanes": {tid: name}, "spans": [(span, attrs, tid)]}}``.
+    """
+    by_pid = defaultdict(list)
+    for span in spans:
+        if not span.is_device:
+            by_pid[span.pid].append((span, _parsed_attrs(span), span.tid))
+    processes = {}
+    for pid, entries in sorted(by_pid.items()):
+        threads = defaultdict(list)
+        for span, attrs, tid in entries:
+            threads[tid].append((span, attrs))
+        processes[pid] = {
+            "label": _process_label(pid, [span for span, _, _ in entries]),
+            "lanes": {tid: _lane_name(items) for tid, items in sorted(threads.items())},
+            "spans": entries,
+        }
+    return processes
+
+
 def _dispatcher_block_events(spans, global_origin_ns):
     """The processes that dispatched to these Ranks, drawn above them.
 
@@ -5581,7 +5462,7 @@ def _dispatcher_block_events(spans, global_origin_ns):
     onto the axis: no containment, no slack. Containment is only needed for the device
     clock, which is why nothing in this block carries a bound.
     """
-    processes = host_process_lanes(spans)
+    processes = _host_process_lanes(spans)
     if len(processes) > _DISPATCHER_PID_LIMIT:
         raise ValueError(
             f"{len(processes)} dispatching processes is more than the {_DISPATCHER_PID_LIMIT} the Host block "
@@ -5755,20 +5636,14 @@ def _placement_bound_events(rank, placement, global_origin_ns):
 
 
 def _load_rank_local_artifacts(records_path, companion_dir):
-    """One Rank's sidecar, name map and dependency files.
-
-    ``companion_dir`` is where this capture's companions were verified to live.
-    A retained artifact's own directory holds records files only, so resolving
-    these from the file's parent would silently drop the sidecar, the
-    dependency edges and the name map.
-    """
+    """Load one execution's dependencies and its verified Host companions."""
     name_map_path = _find_sibling_name_map(records_path, companion_dir)
     if name_map_path is None:
         func_names, orchestrator_name = {}, None
     else:
         func_names, orchestrator_name = load_func_names_json(name_map_path)
 
-    deps_path = Path(companion_dir) / "deps.json"
+    deps_path = capture_dependencies(records_path, companion_dir)
     sources_by_consumer = {}
     return {
         "dispatch_identity": _load_dispatch_identity(companion_dir),
@@ -5832,13 +5707,12 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     for rank, records_path in rank_inputs:
         with records_path.open() as f:
             raw_inputs[rank] = json.load(f)
+        if (raw_inputs[rank].get("metadata") or {}).get("platform") == "wsesim":
+            raise ValueError("WSE captures have per-host clocks; convert each Rank records file independently")
         if _is_recorded_window(raw_inputs[rank]):
             raise ValueError("recorded windows cannot be merged into a single-invocation Host timeline")
-        # Resolved once per Rank and reused for every companion read below. For
-        # a fixed-name capture this is the file's own directory; for a retained
-        # artifact it is the capture directory one level up, and only after
-        # that directory's sidecar is confirmed to name this very artifact.
-        companion_dirs[rank] = _companion_directory(records_path)
+        # Dispatch discovery already verified the execution's identity.
+        companion_dirs[rank] = _capture_directory_of(records_path)
         # The sidecar names both halves of the pairing: `host_pid` is the
         # ChipWorker child that served this capture, and the dispatch key is
         # which of that child's invocations it was. The Host log's root
@@ -5910,6 +5784,16 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     global_origin_ns = min([window_lo] + [span.ts for span in dispatcher_spans])
     all_events = _dispatcher_block_events(dispatcher_spans, global_origin_ns)
     rank_metadata = []
+    from .hbg.graph_colors import instance_palette  # noqa: PLC0415
+
+    rank_graphs = {
+        rank: [
+            dict(row, execution_sequence=execution_sequence(raw["metadata"])) for row in raw.get("graph_instances", ())
+        ]
+        for rank, raw in raw_inputs.items()
+    }
+    graph_definitions = {row["definition"] for rows in rank_graphs.values() for row in rows}
+    palette = instance_palette(rank_graphs) if args.graph_color_by == "instance" else None
     # Every Rank of one L3 run is the same runtime, so the merged trace names it for
     # downstream tools. A set rather than a scalar so a mixed input is refused below
     # instead of silently taking whichever Rank came last.
@@ -5918,12 +5802,14 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
         placement = placements[rank]
         raw = raw_inputs[rank]
         if _is_host_orchestrated_capture(raw):
-            record = _clock_alignment_record(placement)
+            record = _clock_alignment_record(placement, host_spans)
             try:
                 _write_clock_alignment_record(records_path, raw, record)
             except (OSError, ValueError) as error:
                 print(f"Warning: could not save clock alignment: {error}", file=sys.stderr)
-        data = _decode_perf_data(raw, timeline_origin_ns=global_origin_ns, placement=placement)
+        data = _decode_perf_data(
+            raw, timeline_origin_ns=global_origin_ns, placement=placement, source=str(records_path)
+        )
         artifacts = _load_rank_local_artifacts(records_path, companion_dirs[rank])
         dispatch_identity = artifacts["dispatch_identity"]
         trace = generate_chrome_trace_json(
@@ -5940,11 +5826,17 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             orchestrator_phases=data.get("aicpu_orchestrator_phases"),
             orchestrator_source=data.get("orchestrator_source"),
             runtime_name=data.get("runtime"),
+            scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
-            percounter_task_events=data.get("percounter_task_events"),
+            calendar_task_events=data.get("calendar_task_events"),
+            graph_instances=data.get("graph_instances"),
+            graph_definitions=graph_definitions,
+            graph_rank=rank,
+            graph_palette=palette,
+            graph_color_by=args.graph_color_by,
             deps_edges=artifacts["deps_edges"],
             sources_by_consumer=artifacts["sources_by_consumer"],
             deps_kernel_map=artifacts["deps_kernel_map"],
@@ -5977,6 +5869,8 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
                 "placement": placement.metadata(),
                 "host_pairing": host_pairing[rank],
                 "host_capture": timeline.get("host_capture"),
+                **({"collection": timeline["collection"]} if "collection" in timeline else {}),
+                **({"scheduler_model": data["scheduler_model"]} if data.get("scheduler_model") else {}),
                 "dispatch_identity": dispatch_identity,
             }
         )
@@ -6031,7 +5925,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             # fewer than two Ranks were placed, never that the comparison is exact.
             "cross_rank_uncertainty_ns": containment.cross_uncertainty_ns(placements.values()),
         }
-        _atomic_json(output_path, {"traceEvents": all_events, "metadata": metadata})
+        _atomic_json(output_path, {"traceEvents": all_events, "metadata": metadata}, allow_native=True)
     except BaseException:
         if original_sidecars is not None:
             _publish_identity_updates(companion_dirs, original_sidecars, original_sidecars)
@@ -6039,14 +5933,34 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     return output_path, rank_metadata
 
 
+def _require_separate_output(input_path, output_path):
+    if output_path.exists() and output_path.samefile(input_path):
+        raise ValueError("recorded trace output must not replace its raw input")
+
+
 def _convert_recorded_window(data, input_path, output_path):
     """Publish separate traces while leaving the original observations untouched."""
+    if output_path.suffix == ".pftrace":
+        raise ValueError("recorded windows require .json or .json.gz output to preserve clock and companion metadata")
     timeline = dict(data["timeline_metadata"])
+    if data.get("scheduler_model") is not None:
+        timeline["scheduler_model"] = data["scheduler_model"]
+    source_name = data.get("host_preparation_source")
+    if source_name is not None:
+        if source_name != "../host_preparation.json" or execution_prefix(input_path.parent) is None:
+            raise ValueError("invalid host_preparation_file for this execution")
+        source = input_path.parent.parent / "host_preparation.json"
+        if source.is_symlink() or source.parent.resolve() != input_path.resolve().parent.parent:
+            raise ValueError("host_preparation_file must stay in the recording directory")
+        if source.exists():
+            _require_separate_output(source, output_path)
+        elif source.resolve() == output_path.resolve():
+            raise ValueError("recorded trace output must not replace its raw input")
+        timeline["host_preparation_source"] = os.path.relpath(source, output_path.parent)
     companion = output_path.with_name(f"{output_path.stem}.host-preparation.{uuid.uuid4().hex}.json")
     destinations = [output_path, companion] if data["host_preparation"] else [output_path]
     for destination in destinations:
-        if destination.resolve() == input_path.resolve() or (destination.exists() and destination.samefile(input_path)):
-            raise ValueError("recorded trace output must not replace its raw input")
+        _require_separate_output(input_path, destination)
     if data["host_preparation"]:
         timeline["host_preparation_file"] = companion.name
         host_timeline = {**timeline, "clock_domain": "host_monotonic_ns", "preparation_only": True}
@@ -6057,7 +5971,29 @@ def _convert_recorded_window(data, input_path, output_path):
         if data["host_preparation"]:
             companion.unlink(missing_ok=True)
         raise
-    print(f"Recorded-window observations: {output_path} (no replay identity or Host alignment)")
+    end = (timeline.get("collection") or {}).get("execution_end")
+    label = f"Device execution {end['sequence']}" if isinstance(end, dict) and "sequence" in end else "Model window"
+    print(f"{label} observations written to {output_path}")
+    return 0
+
+
+def _reject_wse_options(args):
+    if args.wse_level is not None or args.wse_memory is not None:
+        raise ValueError("WSE detail options require a single WSE capture file")
+
+
+def _convert_wse(args, input_path, raw):
+    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane, load_task_names  # noqa: PLC0415
+
+    output = _resolve_output_path(args, input_path)
+    _require_separate_output(input_path, output)
+    name_map_path = _resolve_name_map_path(args, input_path)
+    task_names = load_task_names(name_map_path) if name_map_path is not None else None
+    trace = convert_recorded_swimlane(
+        raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory, task_names=task_names
+    )
+    _atomic_json(output, trace)
+    print(f"  Output: {output}")
     return 0
 
 
@@ -6070,6 +6006,7 @@ def main():
 
     try:
         if input_path.is_dir():
+            _reject_wse_options(args)
             output_path, rank_metadata = _generate_l3_trace(args, input_path)
             print("\n✓ Multi-Rank conversion complete")
             print(f"  Input:  {input_path}")
@@ -6098,18 +6035,22 @@ def main():
         if args.verbose:
             print(f"Reading performance data from: {input_path}")
         raw, placement = _prepare_capture_clock_alignment(input_path, args.host_log)
-        data = _decode_perf_data(raw, placement=placement)
+        if (raw.get("metadata") or {}).get("platform") == "wsesim":
+            return _convert_wse(args, input_path, raw)
+        _reject_wse_options(args)
+        data = _decode_perf_data(raw, placement=placement, source=str(input_path))
         if (data.get("timeline_metadata") or {}).get("recorded_window"):
             if args.overhead or args.deps_json:
                 raise ValueError("recorded windows cannot derive dependency flows or invocation overhead")
             return _convert_recorded_window(data, input_path, _resolve_output_path(args, input_path))
         _print_verbose_data_info(data, args.verbose)
 
-        func_names, orchestrator_name = _load_func_names(args, input_path)
+        companion_dir = _companion_directory(input_path)
+        func_names, orchestrator_name = _load_func_names(args, input_path, companion_dir)
 
         output_path = _resolve_output_path(args, input_path)
 
-        deps_path = Path(args.deps_json) if args.deps_json else Path(input_path).parent / "deps.json"
+        deps_path = Path(args.deps_json) if args.deps_json else capture_dependencies(input_path, companion_dir)
         sources_by_consumer = {}
         deps_edges = load_deps_json(deps_path, sources_by_consumer=sources_by_consumer)
         # Load the per-task kernel_ids map separately so the trace generator
@@ -6144,11 +6085,16 @@ def main():
             orchestrator_phases=data.get("aicpu_orchestrator_phases"),
             orchestrator_source=data.get("orchestrator_source"),
             runtime_name=data.get("runtime"),
+            scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
+            host_context=_optional_host_context(companion_dir, data["runtime"]),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
-            percounter_task_events=data.get("percounter_task_events"),
+            calendar_task_events=data.get("calendar_task_events"),
+            graph_instances=data.get("graph_instances"),
+            graph_rank=_capture_graph_rank(raw, input_path),
+            graph_color_by=args.graph_color_by,
             deps_edges=deps_edges,
             sources_by_consumer=sources_by_consumer,
             deps_kernel_map=deps_kernel_map,

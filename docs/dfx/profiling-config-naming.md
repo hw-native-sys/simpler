@@ -72,10 +72,10 @@ translation unit (`CHIP_HEAP_SIZE`, `CHIP_ALIGN_UP`). Configuration surface expo
 to users / CI / external consumers is unified under `SIMPLER_`, and status codes
 under `SIMPLER_ERROR_*`.
 
-There is no `PTO2_` configuration surface left. `PTO2_RING_TASK_WINDOW` /
-`PTO2_RING_HEAP` / `PTO2_RING_DEP_POOL` were the last of it; ring sizing is per
-task now, on `CallConfig.runtime_env`, and the runtime warns if one of those names
-is still exported so a stale export cannot quietly become the compile-time default.
+Simpler ignores the retired `PTO2_RING_TASK_WINDOW`,
+`PTO2_RING_HEAP` and `PTO2_RING_DEP_POOL` environment variables.
+Pass a `RuntimeEnv` to `Worker.init(runtime_env=env)` to override each
+default.
 
 ## Compile-time gates vs runtime emission
 

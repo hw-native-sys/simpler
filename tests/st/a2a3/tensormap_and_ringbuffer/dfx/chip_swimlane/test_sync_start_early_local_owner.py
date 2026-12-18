@@ -9,15 +9,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Regression for #1548: an early sync-start cohort fits one scheduler.
 
-The idle cases use a slow flagged AIC producer and exercise both one and three
-scheduler threads. The dependent AIV sync-start consumer fits one owner's local
-tracker and must not stop its peers.
-
-The pending case instead keeps every AIV core busy with a blocker. A
-pre-submit scheduler-loop fence retires all blocker ACKs. A second fence after
-consumer submission completes only after an early-dispatch opportunity while
-the measured one-second hold keeps every running slot occupied. Phase capture
-verifies all eight blocks staged locally.
+The four-block consumer fits within a single owner's local AIV slots. The
+idle case checks that dispatch leaves peers running. The pending case fills
+every AIV running slot with a blocker. A scheduler-loop fence retires all
+blocker ACKs before submission. A second fence ensures an early-dispatch
+opportunity during the blockers' measured one-second hold. Phase capture
+checks that all four blocks staged locally.
 
 The phase assertion runs only with chip swimlane level >= 3. The ordinary scene
 test still checks workload correctness when diagnostics are disabled.
@@ -32,6 +29,7 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 FLOATS_PER_CACHE_LINE = 16
@@ -80,33 +78,19 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
 
     CASES = [
         {
-            "name": "single_scheduler_idle",
+            "name": "local_idle",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
-            # One orchestrator plus one scheduler. That scheduler owns all AIV
-            # cores, so the eight-block consumer fits its local idle capacity.
-            "config": {"aicpu_thread_num": 2},
-            "params": {"mode": 0, "consumer_blocks": 8},
-        },
-        {
-            "name": "three_schedulers_idle",
-            "platforms": ["a2a3sim", "a2a3"],
-            "manual": True,
-            # One orchestrator plus three schedulers. Whichever scheduler pops
-            # the four-block cohort owns enough AIV cores to stage it locally,
-            # so no non-owner scheduler should participate in a global drain.
-            "config": {"aicpu_thread_num": 4},
             "params": {"mode": 0, "consumer_blocks": 4},
         },
         {
-            "name": "single_scheduler_pending_only",
+            "name": "local_pending",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             # Every blocker reports started before an ACK-sweep fence. A second
             # scheduler-loop fence completes during their measured one-second
             # hold, proving the consumer used pending rather than idle slots.
-            "config": {"aicpu_thread_num": 2},
-            "params": {"mode": 1, "consumer_blocks": 8},
+            "params": {"mode": 1, "consumer_blocks": 4},
         },
     ]
 
@@ -127,7 +111,7 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
         config = super()._build_config(config_dict, *args, **kwargs)
         self._trace_perf_level = int(kwargs.get("enable_chip_swimlane", args[0] if args else 0))
         output_prefix = kwargs.get("output_prefix", "")
-        self._trace_perf_path = Path(output_prefix) / "chip_swimlane_records.json" if output_prefix else None
+        self._trace_prefix = Path(output_prefix) if output_prefix else None
         return config
 
     def compare_outputs(self, test_args, golden_args, output_names, params):
@@ -135,8 +119,8 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
         if getattr(self, "_trace_perf_level", 0) < 3:
             return
 
-        perf_path = self._trace_perf_path
-        assert perf_path is not None, "chip swimlane enabled without an output prefix"
+        assert self._trace_prefix is not None, "chip swimlane enabled without an output prefix"
+        perf_path = single_execution_directory(self._trace_prefix) / "chip_swimlane_records.json"
         assert perf_path.exists(), f"chip_swimlane_records.json missing under {perf_path.parent}"
 
         perf = read_perf_data(perf_path)

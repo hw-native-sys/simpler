@@ -52,11 +52,8 @@
 
 #include "tensor_geometry.h"
 
-// Leading sentinel of a BufferDescriptor, NOT a version. A descriptor decoder needs a cheap
-// leading discriminator because `TaskArgs.add_tensor` accepts raw bytes; the sentinel rejects most
-// non-descriptor input before any field is trusted. It does not by itself prove the bytes are a
-// descriptor — every other field is still validated. There is no multi-version wire: every endpoint
-// of a run is built from one `pip install`, and build skew is caught by SIMPLER_BUILD_COMMIT.
+// A descriptor decoder checks this sentinel before validating the remaining fields.
+// All endpoints use the same wire format. SIMPLER_BUILD_COMMIT detects build skew.
 inline constexpr uint16_t BUFFER_DESCRIPTOR_MAGIC = 0x5342;  // 'BS' little-endian
 
 // owner_instance_id is a fixed-width opaque nonce (compared bytewise; no integer/endianness meaning).
@@ -197,6 +194,12 @@ static_assert(offsetof(BufferDescriptor, nbytes) == 40);
 static_assert(offsetof(BufferDescriptor, owner_worker_path_id) == 48);
 static_assert(offsetof(BufferDescriptor, body_len) == 52);
 static_assert(offsetof(BufferDescriptor, body) == 56);
+
+inline bool is_fork_host_buffer(const BufferDescriptor &descriptor) {
+    const auto kind = static_cast<BackendKind>(descriptor.backend_kind);
+    return descriptor.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW);
+}
 
 // Field-wise, so neither the struct padding nor the unused tail of `body` takes part: two decodes of
 // one backing describe the same buffer whatever bytes sit outside the fields that carry meaning.
@@ -365,10 +368,9 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
 /**
  * Reject any Tensor whose fields are not self-consistent, BEFORE any of them is trusted.
  *
- * This is the single implementation behind the trust boundaries that build or decode a Tensor —
- * construction and the builder (`TaskArgs.add_tensor`, which accepts raw bytes) today, blob decode
- * on receipt when the wire carries a Tensor — so they can never drift apart. Throws
- * `std::invalid_argument` naming the field.
+ * Tensor construction and mailbox decoding both validate the view here. The Python
+ * TaskArgs.add_tensor binding takes a Tensor and repeats this check in Debug builds.
+ * Throws `std::invalid_argument` naming the field.
  *
  * Materialization is NOT behind this gate yet: `ImportRegistry.materialize` takes an already-decoded
  * descriptor and adds no endpoint check, so nothing there refuses a DEVICE backing handed to a host

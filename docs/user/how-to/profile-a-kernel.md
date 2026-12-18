@@ -59,10 +59,10 @@ cfg.output_prefix = "outputs/my_run"    # required once any diagnostic is on
 worker.run(handle, args, cfg)
 ```
 
-In a `@scene_test`, per-case knobs live under `"config"`, including
-`aicpu_thread_num` and `runtime_env`. TRB uses `ring_task_window`, `ring_heap`,
-and `ring_dep_pool`; HBG reads `ring_task_window[0]` for graph task capacity
-and sizes its graph heap after orchestration.
+In a `@scene_test`, set `CASES[*]["config"]["runtime_env"]` to select worker
+capacity. The harness groups cases by capacity before initialization. TRB uses
+`ring_task_window`, `ring_heap` and `ring_dep_pool`. HBG reads `ring_task_window[0]`
+for graph task capacity and, on A2/A3 and A5, `ring_heap[0]` for heap capacity.
 
 ## Reading the results
 
@@ -73,16 +73,19 @@ The analysis CLIs ship in the wheel under `simpler_setup.tools`; run them with
 | Tool | Consumes | Gives you |
 | ---- | -------- | --------- |
 | `strace_timing` | the run log | host/device wall-clock breakdown, per-round table |
-| `swimlane_converter` | `chip_swimlane_records_*.json` | a Perfetto trace plus a per-function task summary; `--overhead` overlays the scheduler-overhead counters |
+| `swimlane_converter` | `chip_swimlane_records.json` | a Perfetto trace plus a per-function task summary; `--overhead` overlays the scheduler-overhead counters |
 | `sched_overhead_analysis` | swimlane + deps | whether the scheduler is the bottleneck or starved |
 | `core_swimlane` | an args dump | intra-core pipeline trace for one task |
 | `deps_viewer`, `critical_path` | `deps.json` | the dependency graph, and its critical path |
 | `dump_viewer` | an args dump | the captured per-task arguments |
 | `scope_stats_plot` | `scope_stats.jsonl` | per-scope resource peaks |
 
+Choose an [execution directory](../../dfx/README.md#ascend-output-layout)
+under your call prefix. The example uses recording 0 and execution 1.
+
 ```bash
 python -m simpler_setup.tools.strace_timing <run.log> --rounds-table
-python -m simpler_setup.tools.swimlane_converter <chip_swimlane_records_*.json>
+python -m simpler_setup.tools.swimlane_converter "$OUTPUT_PREFIX/recording_0/execution_1/chip_swimlane_records.json"
 ```
 
 ## Before optimizing anything

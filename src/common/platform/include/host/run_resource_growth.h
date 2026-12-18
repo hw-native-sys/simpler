@@ -33,8 +33,8 @@ class RunResourceEndpoint {
 public:
     virtual ~RunResourceEndpoint() = default;
 
-    /** Run-resource sets this endpoint was granted. */
-    virtual std::size_t run_resource_sets() const = 0;
+    /** Release idle scratch, snapshot current reservations and return the number of sets to inspect. */
+    virtual std::size_t begin_trim() = 0;
 
     /** Whether a live run holds this set's slot. */
     virtual bool slot_reserved(uint32_t slot) const = 0;
@@ -64,17 +64,8 @@ public:
      */
     virtual std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) = 0;
 
-    /** Whether this set's bank owns the prebuilt runtime-image entry. */
-    virtual bool owns_prebuilt_cache(uint32_t slot) const = 0;
-
-    /** The prebuilt runtime-image entry, or null when this set owns none. */
-    virtual PrebuiltRuntimeArenaCache *prebuilt_cache(uint32_t slot) = 0;
-
     /** Withdraw the proof that a run's resources can be held in this set. */
     virtual void withdraw_run_resource_proof(uint32_t slot) = 0;
-
-    /** Withdraw idle shared scratch before a pressure retry; endpoints without pools have nothing to trim. */
-    virtual void trim_idle_scratch() {}
 
     /** Release every obsolete generation whose consumers are finished. */
     virtual int reclaim_obsolete() = 0;
@@ -86,6 +77,8 @@ enum class GrowthAttempt : uint8_t {
     Served,
     /** Refused, and returning storage could change the answer. */
     Refused,
+    /** The refused attempt released its idle retained backing; a retry can use the returned bytes. */
+    SpaceReturned,
     /**
      * Refused by a ledger that will publish nothing further. Neither a retry
      * nor a wait can differ, so this is the caller's own failure to report.
@@ -127,7 +120,7 @@ public:
      *
      * @return 0 when this plan may grow now, else a typed resource-wait code
      */
-    int claim_permission(uint32_t slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase);
+    int claim_permission(uint32_t slot, const WorkspaceManager::Run &run, AutoAdmissionState::Phase phase);
 
     /** Whether a waiting plan may not yet try again. */
     bool still_blocked(uint32_t slot, AutoAdmissionState::Phase phase);

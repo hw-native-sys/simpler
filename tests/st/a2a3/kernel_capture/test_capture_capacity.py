@@ -12,9 +12,11 @@ import re
 
 import pytest
 
-from tests.st.a2a3.kernel_capture._capture_capacity import build_probe, probe_output, run_probe, write_input_identities
+from tests.st.a2a3.kernel_capture._capture_capacity import probe_output, run_probe, write_input_identities
+from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 pytestmark = [
+    pytest.mark.device_count(1),
     pytest.mark.requires_hardware,
     pytest.mark.platforms(["a2a3", "a5"]),
     pytest.mark.runtime_product("kernel"),
@@ -26,17 +28,23 @@ pytestmark = [
     "runtime",
     [
         pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
-        pytest.param("tensormap_and_ringbuffer", marks=pytest.mark.runtime("tensormap_and_ringbuffer")),
+        pytest.param(
+            "tensormap_and_ringbuffer",
+            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3"])],
+        ),
     ],
 )
 def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
-    command, identity = build_probe(
-        tmp_path / "build", request.config.getoption("--platform"), runtime, "capture_capacity"
+    command, identity = probe_inputs(
+        tmp_path / "build", request.config.getoption("--platform"), "capture_capacity", runtime
     )
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     output = probe_output(f"capacity-{runtime}-device-{device}-")
     write_input_identities(output, identity)
     stdout = run_probe(command, device, output)
+    if runtime == "tensormap_and_ringbuffer":
+        assert "TMR_CALLER_EAGER_PASS" in stdout
+        assert "TMR_CALLER_STREAM_ORDER_PASS" in stdout
     refused = -1004 if runtime == "host_build_graph" else -1007
     assert re.search(
         rf"CAPTURE_WORKSPACE_CAPACITY_PASS runtime={runtime} budget=268435456 "
@@ -47,9 +55,9 @@ def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
         "launch-observer-reached",
         "refusal-before-kernel-submission",
         "refusal-budget-balanced",
-        "abort-only-refused-plan",
+        "refused-prepare-released",
         "refusal-keeps-live-callable",
-        "readmit-small-capture",
+        "readmit-capture",
         "workspace-reclaimed",
     ):
         assert f"stage={stage} rc=0" in stdout
@@ -59,12 +67,15 @@ def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
     "runtime",
     [
         pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
-        pytest.param("tensormap_and_ringbuffer", marks=pytest.mark.runtime("tensormap_and_ringbuffer")),
+        pytest.param(
+            "tensormap_and_ringbuffer",
+            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3", "a5"])],
+        ),
     ],
 )
 def test_cumulative_workspace_release_readmits_same_request(tmp_path, request, runtime):
-    command, identity = build_probe(
-        tmp_path / "build", request.config.getoption("--platform"), runtime, "capture_capacity_pressure"
+    command, identity = probe_inputs(
+        tmp_path / "build", request.config.getoption("--platform"), "capture_capacity_pressure", runtime
     )
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     output = probe_output(f"cumulative-{runtime}-device-{device}-")
@@ -93,7 +104,7 @@ def test_cumulative_workspace_release_readmits_same_request(tmp_path, request, r
     for stage in (
         "at-least-three-live-models",
         "refusal-before-kernel-submission",
-        "abort-only-refused-plan",
+        "refused-prepare-released",
         "refusal-budget-balanced",
         "bounded-cumulative-refusal",
         "same-pressure-readmitted",

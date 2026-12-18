@@ -14,7 +14,7 @@ import json
 import pytest
 
 from simpler_setup.tools import critical_path
-from simpler_setup.tools._runtime_dispatch import HBG_RUNTIME, TMR_RUNTIME
+from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
 
 
 def _write_rank_artifacts(rank_dir, name_map_filename):
@@ -23,8 +23,12 @@ def _write_rank_artifacts(rank_dir, name_map_filename):
         json.dumps(
             {
                 "chip_swimlane_level": 4,
-                "metadata": {"runtime": TMR_RUNTIME, "clock_freq_hz": 1_000_000},
-                "aicore_tasks": [[0, 1, 0, 0, 10, 0, 42]],
+                "metadata": {
+                    "runtime": TMR_RUNTIME,
+                    "clock_freq_hz": 1_000_000,
+                    "collection": {"execution_end": {"sequence": 42}},
+                },
+                "aicore_tasks": [[0, 1, 0, 0, 10, 0]],
             }
         )
     )
@@ -45,11 +49,15 @@ def _write_visualization_artifacts(rank_dir):
         json.dumps(
             {
                 "chip_swimlane_level": 4,
-                "metadata": {"runtime": TMR_RUNTIME, "clock_freq_hz": 1_000_000},
+                "metadata": {
+                    "runtime": TMR_RUNTIME,
+                    "clock_freq_hz": 1_000_000,
+                    "collection": {"execution_end": {"sequence": 42}},
+                },
                 "aicore_tasks": [
-                    [0, 1, 0, 0, 10, 0, 42],
-                    [1, 2, 0, 0, 19, 0, 42],
-                    [1, 3, 0, 20, 30, 0, 42],
+                    [0, 1, 0, 0, 10, 0],
+                    [1, 2, 0, 0, 19, 0],
+                    [1, 3, 1, 20, 30, 0],
                 ],
             }
         )
@@ -141,7 +149,7 @@ def _write_visualization_artifacts(rank_dir):
     ]
     for event in events:
         if "taskId" in event.get("args", {}):
-            event["args"]["run_epoch"] = 42
+            event["args"]["execution_sequence"] = 42
     (rank_dir / "merged_swimlane_20260720_120000.json").write_text(
         json.dumps(
             {
@@ -156,14 +164,17 @@ def _write_visualization_artifacts(rank_dir):
     )
 
 
-@pytest.mark.parametrize("row_width", [5, 6, 7])
+@pytest.mark.parametrize("row_width", [6, 8])
 def test_build_graph_accepts_task_record_widths(tmp_path, row_width):
     output_dir = tmp_path / "outputs" / "case"
     _write_visualization_artifacts(output_dir)
     records_path = output_dir / "chip_swimlane_records.json"
     records = json.loads(records_path.read_text())
-    records["aicore_tasks"].append([2, 1, 7, 2, 12, 3, 42])
-    records["aicore_tasks"] = [row[:row_width] for row in records["aicore_tasks"]]
+    records["aicore_tasks"].append([2, 1, 7, 2, 12, 3])
+    if row_width == 8:
+        records["metadata"].update(runtime=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL)
+        for row in records["aicore_tasks"]:
+            row.extend([0, 1])
     records_path.write_text(json.dumps(records))
 
     graph = critical_path.build_graph(output_dir, tmp_path, tol=2)
@@ -198,6 +209,21 @@ def test_main_accepts_name_map_variants_and_writes_report_beside_each_records(tm
         assert report.exists()
         assert "kernel_add" in report.read_text()
     assert not (tmp_path / "critical_path_report.md").exists()
+
+
+def test_execution_report_uses_the_prefix_name_map_and_its_own_dependencies(tmp_path):
+    execution = tmp_path / "recording_0" / "execution_42"
+    _write_rank_artifacts(execution, "name_map.json")
+    (execution / "name_map.json").rename(tmp_path / "name_map.json")
+    (tmp_path / "deps.json").write_text("not this execution's graph")
+
+    assert critical_path.main([str(tmp_path)]) == 0
+    report = execution / "critical_path_report.md"
+    assert "kernel_add" in report.read_text()
+
+    (execution / "deps.json").replace(tmp_path / "deps.json")
+    assert critical_path.main([str(execution)]) == 0
+    assert "kernel_add" in report.read_text()
 
 
 def test_main_writes_static_and_observed_full_traces(tmp_path):
@@ -239,7 +265,7 @@ def test_main_writes_static_and_observed_full_traces(tmp_path):
         other_view_tasks = [event for event in events if event.get("ph") == "X" and event.get("pid") != 4]
         assert other_view_tasks == [
             {
-                "args": {"taskId": 1, "run_epoch": 42},
+                "args": {"taskId": 1, "execution_sequence": 42},
                 "cat": "event",
                 "name": "kernel_a(r0t1)",
                 "ph": "X",
@@ -279,17 +305,17 @@ def test_main_reports_stale_merged_trace_and_continues_without_partial_cpm_outpu
     assert (good_output / "CPM_observed.json").exists()
     error = capsys.readouterr().err
     assert "error: invalid merged_swimlane*.json" in error
-    assert "missing 1 critical task(s): run 42: task 2" in error
+    assert "missing 1 critical task(s): execution 42: task 2" in error
 
 
-def _write_two_run_artifacts(output_dir, runtime):
+def _write_execution(output_dir, runtime, sequence):
     _write_visualization_artifacts(output_dir)
     records_path = output_dir / "chip_swimlane_records.json"
     records = json.loads(records_path.read_text())
     records["metadata"]["runtime"] = runtime
-    # The same task ids recur, but the second run is gated by task 1 rather
-    # than task 2. Their critical paths must be chosen independently.
-    records["aicore_tasks"].extend([[0, 1, 0, 100, 119, 0, 43], [1, 2, 0, 100, 110, 0, 43], [1, 3, 0, 120, 130, 0, 43]])
+    records["metadata"]["collection"]["execution_end"]["sequence"] = sequence
+    if sequence == 43:
+        records["aicore_tasks"] = [[0, 1, 0, 100, 119, 0], [1, 2, 0, 100, 110, 0], [1, 3, 1, 120, 130, 0]]
     records_path.write_text(json.dumps(records))
     trace_path = output_dir / "merged_swimlane_20260720_120000.json"
     trace = json.loads(trace_path.read_text())
@@ -304,7 +330,7 @@ def _write_two_run_artifacts(output_dir, runtime):
         if "ts" in cloned:
             cloned["ts"] += 100
         if "taskId" in cloned.get("args", {}):
-            cloned["args"]["run_epoch"] = 43
+            cloned["args"]["execution_sequence"] = 43
             if cloned.get("pid") == 4:
                 cloned["dur"] = {1: 19, 2: 10, 3: 10}[cloned["args"]["taskId"]]
         second_run.append(cloned)
@@ -315,10 +341,9 @@ def _write_two_run_artifacts(output_dir, runtime):
 
 @pytest.mark.parametrize("runtime", [TMR_RUNTIME, HBG_RUNTIME])
 def test_repeated_task_ids_keep_per_run_paths_and_trace_highlights(tmp_path, runtime):
-    trace_path = _write_two_run_artifacts(tmp_path / "case", runtime)
-    output_dir = trace_path.parent
-    graphs = critical_path.build_graphs(output_dir, tmp_path, tol=2)
-    assert [g.run_epoch for g in graphs] == [42, 43]
+    paths = [_write_execution(tmp_path / f"case{sequence}", runtime, sequence) for sequence in (42, 43)]
+    graphs = [critical_path.build_graph(path.parent, tmp_path, tol=2) for path in paths]
+    assert [g.execution_sequence for g in graphs] == [42, 43]
     assert [g.dur["1"] for g in graphs] == [10, 19]
     assert all(g.nblock == {"1": 1, "2": 1, "3": 1} for g in graphs)
     assert all(g.hb_pred == {"3": ["1"]} for g in graphs)
@@ -327,100 +352,67 @@ def test_repeated_task_ids_keep_per_run_paths_and_trace_highlights(tmp_path, run
     assert [r.cpm_len for r in results] == [20, 29]
     assert [[s.task for s in r.segments] for r in results] == [["2", "3"], ["1", "3"]]
     assert all((r.compute_total, r.stall_total, r.makespan) == (29, 1, 30) for r in results)
-    with pytest.raises(ValueError, match="multiple runs"):
-        critical_path.build_graph(output_dir, tmp_path, tol=2)
 
-    assert critical_path.main([str(output_dir)]) == 0
-    report = (output_dir / "critical_path_report.md").read_text()
-    assert "case / run 42" in report and "case / run 43" in report
-    assert report.count("compute+stall = 30 ticks vs makespan 30 ticks (exact)") == 2
-    source = json.loads(trace_path.read_text())["traceEvents"]
-    expected = {
-        critical_path.STATIC_TRACE_NAME: {(42, 1), (42, 3), (43, 1), (43, 3)},
-        critical_path.OBSERVED_TRACE_NAME: {(42, 2), (42, 3), (43, 1), (43, 3)},
-    }
-    for filename, selected in expected.items():
-        events = json.loads((output_dir / filename).read_text())["traceEvents"]
-        assert len(events) == len(source)
-        highlighted = set()
-        for event, original in zip(events, source):
-            if event.get("ph") == "X" and event.get("pid") == 4 and "taskId" in event.get("args", {}):
-                if not event["name"].startswith("·("):
-                    highlighted.add((event["args"]["run_epoch"], event["args"]["taskId"]))
-                assert {k: v for k, v in event.items() if k != "name"} == {
-                    k: v for k, v in original.items() if k != "name"
-                }
-            else:
-                assert event == original
-        assert highlighted == selected
+    assert critical_path.main([str(tmp_path)]) == 0
+    for sequence, trace_path in enumerate(paths, start=42):
+        report = (trace_path.parent / "critical_path_report.md").read_text()
+        assert f"case{sequence} / execution {sequence}" in report
+        assert report.count("compute+stall = 30 ticks vs makespan 30 ticks (exact)") == 1
+        source = json.loads(trace_path.read_text())["traceEvents"]
+        expected = {
+            critical_path.STATIC_TRACE_NAME: {1, 3},
+            critical_path.OBSERVED_TRACE_NAME: {2, 3} if sequence == 42 else {1, 3},
+        }
+        for filename, selected in expected.items():
+            events = json.loads((trace_path.parent / filename).read_text())["traceEvents"]
+            assert len(events) == len(source)
+            highlighted = {
+                (event["args"]["execution_sequence"], event["args"]["taskId"])
+                for event in events
+                if event.get("ph") == "X"
+                and event.get("pid") == 4
+                and "taskId" in event.get("args", {})
+                and not event["name"].startswith("·(")
+            }
+            assert highlighted == {(sequence, task) for task in selected}
 
 
-def test_two_ten_tick_runs_do_not_turn_inter_run_idle_into_compute(tmp_path):
-    _write_rank_artifacts(tmp_path / "case", "name_map.json")
-    path = tmp_path / "case" / "chip_swimlane_records.json"
-    data = json.loads(path.read_text())
-    data["aicore_tasks"] = [[0, 1, 0, 0, 10, 0, 0], [0, 1, 0, 100, 110, 0, 8]]
-    path.write_text(json.dumps(data))
-    graphs = critical_path.build_graphs(path.parent, tmp_path, tol=2)
-    assert [g.run_epoch for g in graphs] == [0, 8]
-    for graph in graphs:
-        result = critical_path.analyze_rank(graph, tol=2)
-        assert (result.compute_total, result.stall_total, result.makespan) == (10, 0, 10)
-        assert graph.nblock == {"1": 1}
-
-
-@pytest.mark.parametrize("row_width", [5, 6])
-def test_legacy_records_and_unstamped_traces_remain_readable(tmp_path, row_width):
-    output_dir = tmp_path / "case"
-    _write_visualization_artifacts(output_dir)
-    records_path = output_dir / "chip_swimlane_records.json"
-    data = json.loads(records_path.read_text())
-    data["aicore_tasks"] = [row[:row_width] for row in data["aicore_tasks"]]
-    records_path.write_text(json.dumps(data))
-    trace_path = output_dir / "merged_swimlane_20260720_120000.json"
-    trace = json.loads(trace_path.read_text())
-    for event in trace["traceEvents"]:
-        event.get("args", {}).pop("run_epoch", None)
-    trace_path.write_text(json.dumps(trace))
-    assert critical_path.main([str(output_dir)]) == 0
-    assert (output_dir / critical_path.OBSERVED_TRACE_NAME).exists()
-
-
-@pytest.mark.parametrize("bad_epoch", [None, -1, True, "42"])
-def test_invalid_epoch_is_rejected_before_writing_a_report(tmp_path, capsys, bad_epoch):
+@pytest.mark.parametrize("bad_sequence", [None, 0, -1, True, "42"])
+def test_invalid_sequence_is_rejected_before_writing_a_report(tmp_path, capsys, bad_sequence):
     output_dir = tmp_path / "case"
     _write_rank_artifacts(output_dir, "name_map.json")
     path = output_dir / "chip_swimlane_records.json"
     data = json.loads(path.read_text())
-    data["aicore_tasks"][0][6] = bad_epoch
+    data["metadata"]["collection"]["execution_end"]["sequence"] = bad_sequence
     path.write_text(json.dumps(data))
     assert critical_path.main([str(output_dir)]) == 2
-    assert "invalid run_epoch" in capsys.readouterr().err
+    assert "invalid metadata.collection.execution_end.sequence" in capsys.readouterr().err
     assert not (output_dir / "critical_path_report.md").exists()
 
 
-def test_mixed_legacy_and_identified_rows_are_not_assigned_to_a_run(tmp_path, capsys):
+@pytest.mark.parametrize("width", [5, 7, 8])
+def test_rows_must_match_the_declared_runtime_layout(tmp_path, capsys, width):
     output_dir = tmp_path / "case"
     _write_visualization_artifacts(output_dir)
     path = output_dir / "chip_swimlane_records.json"
     data = json.loads(path.read_text())
-    data["aicore_tasks"][1] = data["aicore_tasks"][1][:6]
+    data["aicore_tasks"][1] = (data["aicore_tasks"][1] + [0, 1])[:width]
     path.write_text(json.dumps(data))
     assert critical_path.main([str(output_dir)]) == 2
-    assert "mixing identified and legacy" in capsys.readouterr().err
+    assert "expected 6 aicore_tasks columns" in capsys.readouterr().err
     assert not (output_dir / "critical_path_report.md").exists()
 
 
 def test_same_task_id_in_another_run_cannot_hide_a_missing_trace_bar(tmp_path, capsys):
-    trace_path = _write_two_run_artifacts(tmp_path / "case", TMR_RUNTIME)
+    trace_path = _write_execution(tmp_path / "case", TMR_RUNTIME, 43)
     trace = json.loads(trace_path.read_text())
     trace["traceEvents"] = [
         event
         for event in trace["traceEvents"]
-        if not (event.get("pid") == 4 and event.get("args", {}) == {"taskId": 1, "run_epoch": 43})
+        if not (event.get("pid") == 4 and event.get("args", {}) == {"taskId": 1, "execution_sequence": 43})
     ]
     trace_path.write_text(json.dumps(trace))
     assert critical_path.main([str(trace_path.parent)]) == 2
-    assert "run 43: task 1" in capsys.readouterr().err
+    assert "execution 43: task 1" in capsys.readouterr().err
     assert not (trace_path.parent / critical_path.STATIC_TRACE_NAME).exists()
     assert not (trace_path.parent / critical_path.OBSERVED_TRACE_NAME).exists()

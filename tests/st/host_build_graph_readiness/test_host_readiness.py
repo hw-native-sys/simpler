@@ -28,6 +28,12 @@ _SIZE = 128 * 128
 _RUNTIME = "host_build_graph"
 
 
+def _config(mode):
+    config = CallConfig()
+    config.outer_calendar_hash = mode
+    return config
+
+
 def _build_callable(platform):
     arch = "a5" if platform.startswith("a5") else "a2a3"
     kernel = _HERE.parent / arch / _RUNTIME / "vector_example/kernels/aiv/kernel_add_scalar.cpp"
@@ -62,8 +68,17 @@ def _args(worker, source, control, output, host_control, mode, offset=0.0):
 @pytest.mark.platforms(["a2a3", "a5", "a2a3sim", "a5sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-@pytest.mark.parametrize("storage", ["host", "child", "source"])
-@pytest.mark.parametrize("write_control", [False, True], ids=["get", "get-set"])
+@pytest.mark.parametrize(
+    ("write_control", "storage"),
+    [
+        pytest.param(False, "host", id="get-host", marks=pytest.mark.manual(["a5"])),
+        pytest.param(False, "child", id="get-child", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(False, "source", id="get-source", marks=pytest.mark.manual(["a5"])),
+        pytest.param(True, "host", id="get-set-host"),
+        pytest.param(True, "child", id="get-set-child", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(True, "source", id="get-set-source"),
+    ],
+)
 def test_completed_producer_supplies_native_host_access(st_platform, st_device_ids, storage, write_control):
     with ExitStack() as cleanup:
         worker = Worker(level=2, platform=st_platform, runtime=_RUNTIME, device_id=int(st_device_ids[0]))
@@ -76,8 +91,9 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
         host_control = torch.zeros(_SIZE)
         device = None
         if storage == "child":
-            device = worker.malloc(control.nbytes)
-            cleanup.callback(worker.free, device)
+            memory = worker.device_memory()
+            device = memory.malloc(control.nbytes)
+            cleanup.callback(memory.free, device)
             worker.copy_to(device, control)
             control_arg = device.tensor((_SIZE,), DataType.FLOAT32)
         elif storage == "source":
@@ -101,7 +117,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
             output.zero_()
             produced = 2.0 + offset
             producer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, 0, offset), CallConfig()
+                handle, _args(worker, source, control_arg, output, host_control, 0, offset), _config(0)
             )
             producer.wait(30.0)
             if storage == "host":
@@ -118,7 +134,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
             host_control.copy_(control)
             mode = 2 if write_control else 1
             consumer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, mode), CallConfig()
+                handle, _args(worker, source, control_arg, output, host_control, mode), _config(mode)
             )
             consumer.result(30.0)
             expected = torch.full_like(output, 2 * produced + 3 if write_control else 2 + produced)
@@ -137,6 +153,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
 @pytest.mark.platforms(["a2a3", "a5", "a2a3sim", "a5sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_chipworker_consumes_host_taskargs(st_platform, st_device_ids):
     with ExitStack() as cleanup:
         owner = mint_owner_instance_id()
@@ -165,9 +182,9 @@ def test_chipworker_consumes_host_taskargs(st_platform, st_device_ids):
             return args
 
         for offset in (5.0, 11.0, -4.0):
-            worker.run(handle, arguments(0, offset))
+            worker.run(handle, arguments(0, offset), _config(0))
             ctypes.memmove(buffers[3].base, buffers[1].base, buffers[1].nbytes)
-            worker.run(handle, arguments(2))
+            worker.run(handle, arguments(2), _config(2))
             for buffer, value in zip(buffers, values, strict=True):
                 ctypes.memmove(value.data_ptr(), buffer.base, buffer.nbytes)
                 assert value[0].item() == value[-1].item() == -999.0

@@ -11,6 +11,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -297,9 +302,10 @@ def test_l2_dispatch_stays_serial_under_pdb_without_an_explicit_worker_count(mon
 
 
 class _Marker:
-    def __init__(self, name, *args):
+    def __init__(self, name, *args, **kwargs):
         self.name = name
         self.args = args
+        self.kwargs = kwargs
 
 
 class _Item:
@@ -312,8 +318,8 @@ class _Item:
         self.function = None
         self._markers = {m.name: m for m in markers}
 
-    def iter_markers(self):
-        return iter(self._markers.values())
+    def iter_markers(self, name=None):
+        return (marker for marker in self._markers.values() if name is None or marker.name == name)
 
     def get_closest_marker(self, name):
         return self._markers.get(name)
@@ -330,7 +336,8 @@ def test_a_standalone_resource_function_needs_no_runtime_marker():
     ]
 
 
-def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
+@pytest.mark.parametrize("require_direct_mpi", [False, True])
+def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone(monkeypatch, require_direct_mpi):
     # The child marker is separate from runtime selection, so a runtime-agnostic
     # job needs only its nodeid and the marker.
     cf = _load_root_conftest()
@@ -339,11 +346,19 @@ def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
     )
     config = _Config(xdist_active=False, xdist_blocked=False)
 
+    getoption = config.getoption
+    monkeypatch.setattr(
+        config,
+        "getoption",
+        lambda name, default=None: require_direct_mpi if name == "--require-direct-mpi" else getoption(name, default),
+    )
+
     command = cf._resource_child_command(spec, [4, 5], "a2a3", "exclude", config)
 
     assert "--runtime" not in command
     assert "--resource-child" in command
     assert "t.py::test_two_rank" in command
+    assert ("--require-direct-mpi" in command) == require_direct_mpi
 
 
 def test_an_item_no_phase_runs_is_reported_as_unclaimed():
@@ -361,6 +376,79 @@ def test_an_item_no_phase_runs_is_reported_as_unclaimed():
     unclaimed = cf._collect_unclaimed_items([resource, l2, plain], jobs, ["host_build_graph"])
 
     assert [item.nodeid for item in unclaimed] == ["u.py::test_plain"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "platform", "strict", "expected"),
+    [
+        ("setup", "a2a3", True, 1),
+        ("different_reason", "a2a3", True, 1),
+        ("declared", "a2a3sim", True, 1),
+        ("declared", "a2a3", True, 0),
+        ("xfail", "a2a3", True, 1),
+        ("xpass", "a2a3", True, 1),
+        ("setup", "a2a3", False, 0),
+    ],
+)
+def test_required_direct_mpi_resource_child_exit_status(tmp_path, mode, platform, strict, expected):
+    shutil.copyfile(_ROOT / "conftest.py", tmp_path / "conftest.py")
+    test_file = tmp_path / "test_probe.py"
+    test_file.write_text(
+        """
+import os
+
+import pytest
+
+MODE = os.environ["SIMPLER_MPI_SKIP_TEST_MODE"]
+
+
+@pytest.fixture
+def maybe_skip():
+    if MODE == "setup":
+        pytest.skip("missing MPI prerequisite")
+
+
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.coverage_skip(reason="confirmed A2", platforms=["a2a3"])
+@pytest.mark.xfail(MODE == "xpass", reason="confirmed A2")
+def test_direct_mpi_probe(maybe_skip):
+    if MODE == "xfail":
+        pytest.xfail("confirmed A2")
+    if MODE == "declared":
+        pytest.skip("confirmed A2")
+    if MODE == "different_reason":
+        pytest.skip("confirmed A2 (different reason)")
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, SIMPLER_MPI_SKIP_TEST_MODE=mode, PYTEST_ADDOPTS="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    # This standalone pytest session needs both device IDs, even when its parent is an xdist worker.
+    env.pop("PYTEST_XDIST_WORKER", None)
+    paths = [str(_ROOT), str(_ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        test_file.name,
+        "--platform",
+        platform,
+        "--device",
+        "0,1",
+        "--max-parallel",
+        "1",
+    ]
+    if strict:
+        command.append("--require-direct-mpi")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45, check=False)
+    output = result.stdout + result.stderr
+    assert "[scheduler] START standalone test_direct_mpi_probe" in output, output
+    assert result.returncode == expected, output
+    if expected:
+        assert "Required Direct MPI test did not run successfully" in output, output
 
 
 class _Hook:
@@ -400,6 +488,44 @@ def _leftover_session(items, on_run=None):
     for item in items:
         item.config = SimpleNamespace(hook=hook)
     return session, hook
+
+
+def _device_session(devices, aligned):
+    items = [
+        _Item("t.py::test_single", markers=[_Marker("device_count", 1)]),
+        _Item("t.py::test_four", markers=[_Marker("device_count", 4, aligned=aligned)]),
+    ]
+    session, _ = _leftover_session(items)
+    base = session.config.getoption
+    session.config.getoption = lambda name, default=None: devices if name == "--device" else base(name, default)
+    return session
+
+
+@pytest.mark.parametrize(("aligned", "expected"), [(True, "4-7"), (False, "5-8")])
+def test_resource_dispatch_waits_for_a_complete_block_only_when_aligned(monkeypatch, aligned, expected):
+    cf = _load_root_conftest()
+    session = _device_session("4-8", aligned)
+    devices = []
+    popen = cf.subprocess.Popen
+
+    def launch(command, **kwargs):
+        devices.append(command[command.index("--device") + 1])
+        return popen([command[0], "-c", "pass"], **kwargs)
+
+    monkeypatch.setattr(cf.subprocess, "Popen", launch)
+    assert cf.pytest_runtestloop(session) is True
+    assert session.testsfailed == 0
+    assert devices == ["4", expected]
+
+
+def test_resource_dispatch_rejects_an_impossible_block_before_launch(monkeypatch, capsys):
+    cf = _load_root_conftest()
+    session = _device_session("0,5,6,9", aligned=True)
+    monkeypatch.setattr(cf.subprocess, "Popen", lambda *a, **k: pytest.fail("dispatched an impossible batch"))
+
+    assert cf.pytest_runtestloop(session) is True
+    assert session.testsfailed == 1
+    assert "aligned block of 4" in capsys.readouterr().out
 
 
 def test_the_leftover_phase_runs_each_unclaimed_item_once_in_order():
@@ -519,3 +645,36 @@ def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypa
 
     assert cf.pytest_runtestloop(session) is True
     assert [(job.nodeid, job.device_count) for job in jobs] == [("t.py::test_two_rank", 2)]
+
+
+@pytest.mark.parametrize(
+    ("module_name", "function_name"),
+    [
+        ("test_capture_capacity", "test_finite_workspace_refusal_preserves_graphs"),
+        ("test_capture_capacity", "test_cumulative_workspace_release_readmits_same_request"),
+        ("test_hbg_capture", "test_hbg_model_replays_with_original_run"),
+        ("test_hbg_capture", "test_hbg_retained_models_replay_fixed_heap_after_oversize_refusal"),
+    ],
+)
+def test_native_capture_tests_request_isolated_resource_jobs(module_name, function_name):
+    module = import_module(f"tests.st.a2a3.kernel_capture.{module_name}")
+    function = getattr(module, function_name)
+    markers = [*module.pytestmark, *getattr(function, "pytestmark", [])]
+    item = _Item(f"{module_name}.py::{function_name}", markers=markers)
+    cf = _load_root_conftest()
+    jobs = cf._collect_resource_jobs([item], "a5")
+    assert len(jobs) == 1
+    assert jobs[0].device_count == 1
+    assert cf._collect_unclaimed_items([item], jobs, []) == []
+    command = cf._resource_child_command(
+        jobs[0],
+        [3],
+        "a5",
+        "exclude",
+        _Config(
+            xdist_active=False,
+            xdist_blocked=True,
+        ),
+    )
+    assert command[command.index("--device") + 1] == "3"
+    assert "--resource-child" in command

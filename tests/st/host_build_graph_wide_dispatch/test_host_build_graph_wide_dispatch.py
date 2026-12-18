@@ -12,8 +12,7 @@
 Sizes every cohort from ``rt_available_cluster_count`` / ``rt_available_aiv_count``, so
 coverage follows the device. The simulator cohort has ``SIM_AUTO_BLOCKDIM`` (8)
 clusters and checks that MIX, sync-start and AIV work agree on block-to-core mapping.
-A2A3 uses one AICPU dispatch thread (``aicpu_thread_num=2`` also reserves one
-resolution thread); A5 uses resident AICore scheduling. The simulator cohort does
+A2A3 dispatches through its AICPU schedulers. A5 uses resident AICore scheduling. The simulator cohort does
 not reach CoreTracker offsets above bit 63. A2A3's larger tracker is covered by
 ``tests/ut/cpp/a2a3/runtime/host_build_graph/test_hbg_core_tracker.cpp`` at ``MAX_CLUSTERS``.
 """
@@ -36,7 +35,7 @@ MAX_TOTAL_CL = MAX_AIV + 2 * MAX_CLUSTERS * SLOTS_PER_MIX_BLOCK
 
 @scene_test(level=2, runtime="host_build_graph")
 class TestHostBuildGraphWideDispatch(SceneTestCase):
-    """Exercise wide AIV plus sync-start and normal MIX placement with one scheduler."""
+    """Exercise wide AIV plus sync-start and normal MIX placement across the available clusters."""
 
     RTOL = 0
     ATOL = 0
@@ -79,14 +78,11 @@ class TestHostBuildGraphWideDispatch(SceneTestCase):
         ],
     }
 
-    # Two AICPU threads leave one scheduler, which owns every cluster used by
-    # the AIV and MIX placement assertions.
     CASES = [
         {
-            "name": "TwoThreads",
+            "name": "WideDispatch",
             "platforms": ["a2a3sim", "a5sim"],
             "manual": ["a2a3sim", "a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {},
         }
     ]

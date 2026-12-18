@@ -1,0 +1,279 @@
+<template data-op="rmsnorm" data-title="RMSNorm" id="rmsnorm-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 194" role="img" aria-label="RMSNorm"
+         style="display:block;width:min(100%,940px);min-width:818px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="rmsnorm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#rmsnorm-arrow)">
+        <path d="M92 86H124"/>
+        <path d="M198 86H230"/>
+        <path d="M338 86H370"/>
+        <path d="M434 86H466"/>
+        <path d="M530 86H562"/>
+        <path d="M628 86H660"/>
+        <path d="M736 86H772"/>
+        <path d="M832 86H864"/>
+        <path d="M68 68 Q90 23 140 23 H620 Q676 23 688 64"/>
+        <path d="M733 149 Q779 140 794 105"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="52" cy="86" rx="40" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="52" y="91">x[D]</text>
+        <rect x="124" y="64" width="74" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="161" y="83">mul</text>
+        <text x="161" y="100" font-size="13">x × x</text>
+        <rect x="230" y="67" width="108" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="284" y="91">reduce_sum</text>
+        <rect x="370" y="64" width="64" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="402" y="83">div</text>
+        <text x="402" y="100" font-size="13">÷ D</text>
+        <rect x="466" y="64" width="64" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="498" y="83">add</text>
+        <text x="498" y="100" font-size="13">+ ε</text>
+        <rect x="562" y="67" width="66" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="595" y="91">rsqrt</text>
+        <rect x="660" y="64" width="76" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="698" y="83">mul</text>
+        <text x="698" y="100" font-size="13">x × r</text>
+        <ellipse cx="698" cy="156" rx="38" ry="20" fill="#e5dac4" stroke="#9c701e" stroke-width="1.5"/>
+        <text x="698" y="161">γ[D]</text>
+        <rect x="772" y="67" width="60" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="802" y="91">mul</text>
+        <ellipse cx="896" cy="86" rx="32" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="896" y="91">y[D]</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">For each vector of length D, r = 1 / √(Σⱼ xⱼ² / D + ε) and yᵢ = γᵢ xᵢ r. Bind ε and the rounding points at each call.</p>
+</template>
+<template data-op="projection" data-title="Linear projection" id="projection-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 152" role="img" aria-label="Linear projection"
+         style="display:block;width:min(100%,520px);min-width:452px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="projection-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#projection-arrow)">
+        <path d="M96 48L158 67"/>
+        <path d="M96 104L158 85"/>
+        <path d="M278 76H311"/>
+        <path d="M417 76H450"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="55" cy="42" rx="43" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="55" y="47">x[K]</text>
+        <ellipse cx="55" cy="110" rx="43" ry="20" fill="#e5dac4" stroke="#9c701e" stroke-width="1.5"/>
+        <text x="55" y="115">W[i, :]</text>
+        <rect x="158" y="54" width="120" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="218" y="73">mul</text>
+        <text x="218" y="90" font-size="13">x[j] × W[i, j]</text>
+        <rect x="311" y="57" width="106" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="364" y="81">reduce_sum</text>
+        <ellipse cx="479" cy="76" rx="29" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="479" y="81">z[i]</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">Optional scalar derivation of MatMul(X, Wᵀ). For output i, z[i] = Σⱼ x[j] W[i,j] over all K inputs.</p>
+</template>
+<template data-op="rope" data-title="RoPE" id="rope-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 636 324" role="img" aria-label="RoPE"
+         style="display:block;width:min(100%,636px);min-width:553px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="rope-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#rope-arrow)">
+        <path d="M78 143C112 16 195 22 335 38"/>
+        <path d="M78 181C112 308 195 302 335 286"/>
+        <path d="M238 74L335 58"/>
+        <path d="M238 90L335 190"/>
+        <path d="M238 154L335 114"/>
+        <path d="M238 170L335 210"/>
+        <path d="M238 234L335 134"/>
+        <path d="M238 250L335 266"/>
+        <path d="M407 48L457 76"/>
+        <path d="M407 124L457 96"/>
+        <path d="M407 200L457 228"/>
+        <path d="M407 276L457 248"/>
+        <path d="M545 86H575"/>
+        <path d="M545 238H575"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="61" cy="162" rx="49" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="61" y="167">c = cos θ</text>
+        <ellipse cx="195" cy="82" rx="47" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="195" y="87">a</text>
+        <ellipse cx="195" cy="162" rx="47" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="195" y="167">s = sin θ</text>
+        <ellipse cx="195" cy="242" rx="47" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="195" y="247">b</text>
+        <rect x="335" y="26" width="72" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="371" y="45">mul</text>
+        <text x="371" y="62" font-size="13">a × c</text>
+        <rect x="335" y="102" width="72" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="371" y="121">mul</text>
+        <text x="371" y="138" font-size="13">b × s</text>
+        <rect x="335" y="178" width="72" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="371" y="197">mul</text>
+        <text x="371" y="214" font-size="13">a × s</text>
+        <rect x="335" y="254" width="72" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="371" y="273">mul</text>
+        <text x="371" y="290" font-size="13">b × c</text>
+        <rect x="457" y="64" width="88" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="501" y="83">sub</text>
+        <text x="501" y="100" font-size="13">ac − bs</text>
+        <rect x="457" y="216" width="88" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="501" y="235">add</text>
+        <text x="501" y="252" font-size="13">as + bc</text>
+        <ellipse cx="601" cy="86" rx="26" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="601" y="91">y₁</text>
+        <ellipse cx="601" cy="238" rx="26" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="601" y="243">y₂</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">Rotate the pair (a, b) to (ac − bs, as + bc), with c = cos θ and s = sin θ. Negate θ for the inverse.</p>
+</template>
+<template data-op="mxquant" data-title="MX32 quantization · E4M3FN" id="mxquant-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1056 202" role="img" aria-label="MX32 quantization · E4M3FN"
+         style="display:block;width:min(100%,1056px);min-width:919px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="mxquant-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#mxquant-arrow)">
+        <path d="M88 83H116"/>
+        <path d="M222 83H250"/>
+        <path d="M360 83H388"/>
+        <path d="M520 83H548"/>
+        <path d="M624 83H652"/>
+        <path d="M730 83H758"/>
+        <path d="M826 83H854"/>
+        <path d="M938 83H966"/>
+        <path d="M65 65Q85 18 140 18H621Q674 18 685 61"/>
+        <path d="M465 105Q480 163 540 163H966"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="49" cy="83" rx="39" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="49" y="88">g[32]</text>
+        <rect x="116" y="61" width="106" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="169" y="80">Abs</text>
+        <text x="169" y="97" font-size="13">|gⱼ|</text>
+        <rect x="250" y="61" width="110" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="305" y="80">reduce_max</text>
+        <text x="305" y="97" font-size="13">a = maxⱼ |gⱼ|</text>
+        <rect x="388" y="61" width="132" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="454" y="80">E8M0 scale</text>
+        <text x="454" y="97" font-size="13">k = 127 + e</text>
+        <rect x="548" y="61" width="76" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="586" y="80">Scale</text>
+        <text x="586" y="97" font-size="13">2ᵉ</text>
+        <rect x="652" y="61" width="78" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="691" y="80">Div</text>
+        <text x="691" y="97" font-size="13">gⱼ / 2ᵉ</text>
+        <rect x="758" y="61" width="68" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="792" y="80">clip</text>
+        <text x="792" y="97" font-size="13">±448</text>
+        <rect x="854" y="61" width="84" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="896" y="80">RNE</text>
+        <text x="896" y="97" font-size="13">E4M3FN</text>
+        <ellipse cx="1006" cy="83" rx="40" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="1006" y="88">q[32]</text>
+        <ellipse cx="1006" cy="163" rx="40" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="1006" y="168">k · E8M0</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">DSv4.1 finite BF16 reference. For each 32-value group compute u = FP32(max(a, 1e−4) × FP32(1/448)). Choose e = ceil(log₂ u), leaving exact powers of two unchanged. Store k = 127 + e as E8M0. Divide by 2ᵉ, clamp to ±448 and round to nearest, ties to even (RNE) in E4M3FN. At a midpoint choose the code with an even low bit. Preserve signed zero. An all-zero group uses the same floor. The reference rejects nonfinite inputs. Dequantize as decode(q) × 2ᵉ.</p>
+</template>
+<template data-op="silu" data-title="SiLU" id="silu-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 616 141" role="img" aria-label="SiLU"
+         style="display:block;width:min(100%,616px);min-width:536px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="silu-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#silu-arrow)">
+        <path d="M72 89H110"/>
+        <path d="M168 89H206"/>
+        <path d="M264 89H302"/>
+        <path d="M364 89H402"/>
+        <path d="M486 89H524"/>
+        <path d="M55 71Q80 22 127 22H382Q429 22 444 67"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="42" cy="89" rx="30" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="42" y="94">g</text>
+        <rect x="110" y="70" width="58" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="139" y="94">neg</text>
+        <rect x="206" y="70" width="58" height="38" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="235" y="94">exp</text>
+        <rect x="302" y="67" width="62" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="333" y="86">add</text>
+        <text x="333" y="103" font-size="13">+ 1</text>
+        <rect x="402" y="67" width="84" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="444" y="86">div</text>
+        <text x="444" y="103" font-size="13">g / d</text>
+        <ellipse cx="564" cy="89" rx="40" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="564" y="94">SiLU(g)</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">Apply SiLU(g) = g / d elementwise, with d = 1 + exp(−g).</p>
+</template>
+<template data-op="softmax" data-title="Softmax" id="softmax-graph">
+  <div class="qn-canvas" style="overflow-x:auto">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 805 146" role="img" aria-label="Softmax"
+         style="display:block;width:min(100%,805px);min-width:700px;height:auto;margin:auto;font:14px system-ui,sans-serif;fill:#17352c">
+      <defs>
+        <marker id="softmax-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L8 4 L0 8 Z" fill="#48665d"/>
+        </marker>
+      </defs>
+      <g fill="none" stroke="#48665d" stroke-width="1.5" marker-end="url(#softmax-arrow)">
+        <path d="M84 91H119"/>
+        <path d="M231 91H266"/>
+        <path d="M344 91H379"/>
+        <path d="M441 91H476"/>
+        <path d="M582 91H617"/>
+        <path d="M691 91H726"/>
+        <path d="M62 73Q85 22 130 22H249Q291 22 305 69"/>
+        <path d="M421 69Q440 22 488 22H598Q641 22 654 69"/>
+      </g>
+      <g text-anchor="middle">
+        <ellipse cx="48" cy="91" rx="36" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="48" y="96">v[N]</text>
+        <rect x="119" y="69" width="112" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="175" y="88">reduce_max</text>
+        <text x="175" y="105" font-size="13">m</text>
+        <rect x="266" y="69" width="78" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="305" y="88">sub</text>
+        <text x="305" y="105" font-size="13">v − m</text>
+        <rect x="379" y="69" width="62" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="410" y="88">exp</text>
+        <text x="410" y="105" font-size="13">e</text>
+        <rect x="476" y="69" width="106" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="529" y="88">reduce_sum</text>
+        <text x="529" y="105" font-size="13">Z</text>
+        <rect x="617" y="69" width="74" height="44" fill="white" stroke="#405e52" stroke-width="1.35"/>
+        <text x="654" y="88">div</text>
+        <text x="654" y="105" font-size="13">e / Z</text>
+        <ellipse cx="759" cy="91" rx="33" ry="20" fill="#c1e0db" stroke="#128773" stroke-width="1.5"/>
+        <text x="759" y="96">p[N]</text>
+      </g>
+    </svg>
+  </div>
+  <p class="qn-caption">For N ≥ 1 visible inputs, m = maxⱼ vⱼ, eᵢ = exp(vᵢ − m), Z = Σⱼ eⱼ and pᵢ = eᵢ / Z. Include the entire normalization domain.</p>
+</template>

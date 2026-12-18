@@ -81,6 +81,8 @@ public:
 
     void reset() { packed_.store(0, std::memory_order_release); }
 
+    void reset_relaxed() { packed_.store(0, std::memory_order_relaxed); }
+
 private:
     static uint64_t pack(int32_t code, DeviceRunCodeSource source) {
         // A recorded code is never 0, so the packed word is never 0 whatever

@@ -46,15 +46,9 @@ struct FakeRunner {
         pooled_banks.push_back(bank);
     }
 
-    void record_run_epoch(uint64_t epoch) {
-        std::lock_guard<std::mutex> lock(mutex);
-        run_epochs.push_back(epoch);
-    }
-
     std::mutex mutex;
     std::vector<uint32_t> pipeline_slots;
     std::vector<uint32_t> arena_banks;
-    std::vector<uint64_t> run_epochs;
     std::vector<RegionBanks> bank_sets;
     std::vector<uint32_t> pooled_banks;
 };
@@ -95,18 +89,11 @@ const HostApiOps &bank_routing_ops() {
     return ops;
 }
 
-const void *get_run_result(void *runner_ctx, uint32_t, uint64_t run_epoch, size_t *bytes_out) {
-    static_cast<FakeRunner *>(runner_ctx)->record_run_epoch(run_epoch);
-    if (bytes_out != nullptr) *bytes_out = 0;
-    return nullptr;
-}
-
 const HostApiOps &fake_ops() {
     static const HostApiOps ops = []() {
         HostApiOps result{};
         result.set_retained_temp_buffer = set_retained_temp_buffer;
         result.setup_static_arena = setup_static_arena;
-        result.get_run_result = get_run_result;
         return result;
     }();
     return ops;
@@ -143,29 +130,35 @@ bool throwing_extension_callback(void *, uint64_t, ChipSwimlaneExtensionSection,
     throw std::runtime_error("publication failed");
 }
 
-/** Records the run epoch a publication was addressed with. */
-uint64_t g_published_epoch = 0;
+/** Records the DFX key a publication was addressed with. */
+uint64_t g_published_key = 0;
 
-bool recording_extension_callback(void *, uint64_t run_epoch, ChipSwimlaneExtensionSection, const char *, size_t) {
-    g_published_epoch = run_epoch;
+bool recording_extension_callback(void *, uint64_t recording_key, ChipSwimlaneExtensionSection, const char *, size_t) {
+    g_published_key = recording_key;
     return true;
 }
 
 }  // namespace
 
-TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) {
+TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls) {
     constexpr uint32_t kRunnerASlot = 1;
     constexpr uint32_t kRunnerABank = 3;
-    constexpr uint64_t kRunnerAEpoch = 41;
     constexpr uint32_t kRunnerBSlot = 7;
     constexpr uint32_t kRunnerBBank = 5;
-    constexpr uint64_t kRunnerBEpoch = 97;
     constexpr int kCallsPerThread = 128;
 
     FakeRunner runner_a;
     FakeRunner runner_b;
-    const HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, kRunnerAEpoch, &fake_ops());
-    const HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, kRunnerBEpoch, &fake_ops());
+    HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, &fake_ops());
+    HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, &fake_ops());
+    DeviceRunResultRegion a{}, b{};
+    a.verdict = b.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    a.completion_code = b.completion_code = -1;
+    a.code_source = b.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
+    a.payload_bytes = 1;
+    b.payload_bytes = 2;
+    api_a.bind_run_result(a);
+    api_b.bind_run_result(b);
     StartGate start_gate;
 
     std::thread first([&]() {
@@ -174,7 +167,8 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
             api_a.set_retained_temp_buffer(nullptr, 0);
             api_b.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
-            api_a.run_result(&bytes);
+            EXPECT_EQ(api_a.run_result(&bytes), a.payload);
+            EXPECT_EQ(bytes, a.payload_bytes);
         }
     });
     std::thread second([&]() {
@@ -183,7 +177,8 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
             api_b.set_retained_temp_buffer(nullptr, 0);
             api_a.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
-            api_b.run_result(&bytes);
+            EXPECT_EQ(api_b.run_result(&bytes), b.payload);
+            EXPECT_EQ(bytes, b.payload_bytes);
         }
     });
 
@@ -198,15 +193,11 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
     EXPECT_TRUE(all_equal(runner_a.arena_banks, kRunnerABank));
     EXPECT_TRUE(all_equal(runner_b.pipeline_slots, kRunnerBSlot));
     EXPECT_TRUE(all_equal(runner_b.arena_banks, kRunnerBBank));
-    EXPECT_EQ(runner_a.run_epochs.size(), kCallsPerThread);
-    EXPECT_EQ(runner_b.run_epochs.size(), kCallsPerThread);
-    EXPECT_TRUE(all_equal(runner_a.run_epochs, kRunnerAEpoch));
-    EXPECT_TRUE(all_equal(runner_b.run_epochs, kRunnerBEpoch));
 }
 
 TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
     FakeRunner runner;
-    const HostApi api(&runner, 2, RegionBanks{3, 4, 5}, 9, &bank_routing_ops());
+    const HostApi api(&runner, 2, RegionBanks{3, 4, 5}, &bank_routing_ops());
     EXPECT_EQ(api.setup_static_arena(1, 2, 3), 0);
     (void)api.acquire_pooled_gm_heap();
     (void)api.acquire_pooled_gm_sm();
@@ -221,9 +212,29 @@ TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
 
 TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     const HostApiOps ops{};
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     size_t bytes = 123;
+    EXPECT_EQ(api.run_result(&bytes), nullptr);
+    EXPECT_EQ(bytes, 0u);
+}
+
+TEST(HostApiTest, MappedRunResultRequiresCommittedFailureAndBoundedPayload) {
+    const HostApiOps ops{};
+    HostApi api(nullptr, 0, 0, &ops);
+    DeviceRunResultRegion region{};
+    api.bind_run_result(region);
+    region.payload_bytes = 1;
+    size_t bytes = 123;
+    EXPECT_EQ(api.run_result(&bytes), nullptr);
+    EXPECT_EQ(bytes, 0u);
+    region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    EXPECT_EQ(api.run_result(nullptr), nullptr);
+    region.completion_code = -1;
+    region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+    EXPECT_EQ(api.run_result(&bytes), region.payload);
+    EXPECT_EQ(bytes, 1u);
+    region.payload_bytes = sizeof(region.payload) + 1;
     EXPECT_EQ(api.run_result(&bytes), nullptr);
     EXPECT_EQ(bytes, 0u);
 }
@@ -231,23 +242,25 @@ TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
 TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = throwing_extension_callback;
-    const HostApi api(nullptr, 0, 0, 0, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
-    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2));
+    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2, 1));
 }
 
 // A publication is addressed by the caller's own run, not by the runner's
 // state: a retaining collector keeps one bucket per open run, and a predecessor
 // publishes after its successor has been admitted.
-TEST(HostApiTest, PublicationCarriesTheCallersOwnRunEpoch) {
-    constexpr uint64_t kEpoch = 4242;
+TEST(HostApiTest, PublicationRequiresAnExplicitRecordingKey) {
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = recording_extension_callback;
-    const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, kEpoch, &ops);
+    const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, &ops);
 
-    g_published_epoch = 0;
-    EXPECT_TRUE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2));
-    EXPECT_EQ(g_published_epoch, kEpoch);
+    g_published_key = 0;
+    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2, 0));
+    EXPECT_EQ(g_published_key, 0u);
+    constexpr uint64_t kRecordingKey = 98;
+    EXPECT_TRUE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2, kRecordingKey));
+    EXPECT_EQ(g_published_key, kRecordingKey);
 }
 
 TEST(ChipSwimlaneExtensionTest, ExposesOnlyFixedSectionNamesAndShapes) {
@@ -282,9 +295,9 @@ TEST(HostApi, OrchestrationScratchIsIsolatedByRunnerAndPipelineSlot) {
     ops.set_orchestration_scratch = [](void *ctx, uint32_t slot, std::shared_ptr<void> scratch) {
         (*static_cast<ScratchSlots *>(ctx))[slot] = std::move(scratch);
     };
-    const HostApi a(&first, 0, 0, 1, &ops);
-    const HostApi b(&first, 1, 0, 2, &ops);
-    const HostApi other(&second, 0, 0, 1, &ops);
+    const HostApi a(&first, 0, 0, &ops);
+    const HostApi b(&first, 1, 0, &ops);
+    const HostApi other(&second, 0, 0, &ops);
     auto value = std::make_shared<int>(7);
     std::weak_ptr<int> lifetime = value;
     a.set_orchestration_scratch(value);
@@ -296,14 +309,14 @@ TEST(HostApi, OrchestrationScratchIsIsolatedByRunnerAndPipelineSlot) {
     a.set_orchestration_scratch({});
     EXPECT_TRUE(lifetime.expired());
     HostApiOps unsupported{};
-    const HostApi fallback(nullptr, 0, 0, 0, &unsupported);
+    const HostApi fallback(nullptr, 0, 0, &unsupported);
     EXPECT_EQ(fallback.get_orchestration_scratch(), nullptr);
     fallback.set_orchestration_scratch({});
 }
 
 TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
     HostApiOps ops{};
-    HostApi absent(nullptr, 0, 0, 0, &ops);
+    HostApi absent(nullptr, 0, 0, &ops);
     EXPECT_TRUE(absent.pmu_enabled());
     EXPECT_EQ(absent.chip_swimlane_level(), 0u);
     struct Selection {
@@ -316,7 +329,7 @@ TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
     ops.get_chip_swimlane_level = [](void *ctx) {
         return static_cast<Selection *>(ctx)->level;
     };
-    HostApi legacy(&selection, 0, 0, 0, &ops);
+    HostApi legacy(&selection, 0, 0, &ops);
     EXPECT_FALSE(legacy.pmu_enabled());
     EXPECT_EQ(legacy.chip_swimlane_level(), 0u);
     selection = {1, 3};

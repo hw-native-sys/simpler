@@ -55,13 +55,9 @@ class Runtime;
 [[block_local]] static __gm__ ChipSwimlaneActiveHead *s_chip_swimlane_aicore_head;
 [[block_local]] static __gm__ PmuAicoreRing *s_aicore_pmu_ring;
 [[block_local]] static uint64_t s_aicore_pmu_reg_base;
-[[block_local]] static uint64_t s_aicore_report_epoch;
 
 __attribute__((weak)) __aicore__ void set_aicore_profiling_flag(uint32_t flag) { s_aicore_profiling_flag = flag; }
 __attribute__((weak)) __aicore__ uint32_t get_aicore_profiling_flag() { return s_aicore_profiling_flag; }
-
-__attribute__((weak)) __aicore__ void set_aicore_report_epoch(uint64_t epoch) { s_aicore_report_epoch = epoch; }
-__attribute__((weak)) __aicore__ uint64_t get_aicore_report_epoch() { return s_aicore_report_epoch; }
 
 __attribute__((weak)) __aicore__ void set_chip_swimlane_aicore_head_slot(__gm__ uint64_t *slot_ptr) {
     s_chip_swimlane_aicore_head_slot = slot_ptr;
@@ -113,14 +109,13 @@ extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, Co
  *        of per-core PmuAicoreRing addresses, or 0
  * @param pmu_reg_addrs Device address of the per-core PMU MMIO register table,
  *        indexed by physical core id, or 0
- * @param report_epoch This run's handshake report identity; 0 selects the
- *        pre-existing kernel/persistent report protocol
  */
-extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
+extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel_abi2)(
     uint64_t runtime_args, uint32_t enable_profiling_flag, uint32_t force_simt_anchor,
     uint64_t chip_swimlane_aicore_rotation_table, uint64_t aicore_pmu_ring_addrs, uint64_t pmu_reg_addrs,
-    uint64_t report_epoch
+    uint64_t execution_gate_address, uint64_t execution_gate_identity, uint64_t execution_gate_generation
 ) {
+    if (execution_gate_address != 0 || execution_gate_identity != 0 || execution_gate_generation != 0) return;
     // Calculate block_idx for this core
 #ifdef __DAV_VEC__
     block_idx = get_block_idx() * get_subblockdim() + get_subblockid() + get_block_num();
@@ -137,11 +132,6 @@ extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     // parameter block, so the resolved base is valid from Phase 1 onward and
     // does not depend on any AICPU init ordering.
     set_aicore_profiling_flag(enable_profiling_flag);
-    // Published unconditionally for the same reason as the head slot below:
-    // [[block_local]] storage survives across launches on the same loaded
-    // binary, so a native run followed by a kernel-mode one must not inherit
-    // the native run's epoch.
-    set_aicore_report_epoch(report_epoch);
     // Always publish the head slot (nullptr when this launch is disabled or
     // has no rotation table). [[block_local]] storage persists across launches
     // on the same loaded kernel binary, so without an explicit nullptr

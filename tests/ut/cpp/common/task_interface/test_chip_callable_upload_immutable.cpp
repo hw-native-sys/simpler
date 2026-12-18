@@ -124,16 +124,106 @@ TEST(ChipCallableUploadImmutable, CallerBufferUnchangedAfterScratchFixup) {
 }
 
 // ---------------------------------------------------------------------------
-// Each child's recorded offset must land on a CALLABLE_ALIGN boundary in
-// storage_. make_callable enforces this; upload arithmetic relies on it.
+// Each child's binary payload must land on its declared binary_align()
+// boundary from the start of ChipCallable, while keeping child_offset(i)
+// aligned for CoreCallable struct access.
 // ---------------------------------------------------------------------------
-TEST(ChipCallableUploadImmutable, ChildOffsetsAreCallableAligned) {
-    auto chip_buf = build_test_chip_callable();
+TEST(ChipCallableUploadImmutable, ChildBinaryOffsetsHonorPerChildAlignment) {
+    constexpr int kCoreSig = 1;
+    ArgDirection core_sig[kCoreSig] = {ArgDirection::IN};
+    const uint8_t code0[20] = {0x01};
+    const uint8_t code1[84] = {0x02};
+    const uint8_t code2[12] = {0x03};
+    const uint8_t code3[280] = {0x04};
+
+    std::vector<uint8_t> children[4] = {
+        make_callable<CORE_MAX_TENSOR_ARGS>(core_sig, kCoreSig, code0, sizeof(code0), 4),
+        make_callable<CORE_MAX_TENSOR_ARGS>(core_sig, kCoreSig, code1, sizeof(code1), 256),
+        make_callable<CORE_MAX_TENSOR_ARGS>(core_sig, kCoreSig, code2, sizeof(code2), 64),
+        make_callable<CORE_MAX_TENSOR_ARGS>(core_sig, kCoreSig, code3, sizeof(code3), 4096),
+    };
+    const int32_t child_ids[4] = {0, 1, 2, 3};
+    const uint8_t fake_orch_so[37] = {0x7f, 'E', 'L', 'F'};
+
+    const auto chip_buf = make_chip_callable(
+        nullptr, 0, "orch_fn", fake_orch_so, sizeof(fake_orch_so), child_ids, children, 4, "cfg_name"
+    );
     const auto *callable = reinterpret_cast<const ChipCallable *>(chip_buf.data());
+    ASSERT_EQ(callable->child_count(), 4);
+    const uint32_t expected_aligns[4] = {CALLABLE_CHILD_ALIGN, 256, 64, 4096};
+
     for (int32_t i = 0; i < callable->child_count(); ++i) {
-        EXPECT_EQ(callable->child_offset(i) % CALLABLE_ALIGN, 0u)
-            << "child_offset(" << i << ") = " << callable->child_offset(i)
-            << " is not a multiple of CALLABLE_ALIGN=" << CALLABLE_ALIGN;
+        const CoreCallable &child = callable->child(i);
+        EXPECT_EQ(child.binary_align(), expected_aligns[i]);
+        EXPECT_EQ(callable->child_offset(i) % CALLABLE_CHILD_ALIGN, 0u);
+        const size_t total_text_off =
+            offsetof(ChipCallable, storage_) + callable->child_offset(i) + CoreCallable::binary_data_offset();
+        EXPECT_EQ(total_text_off % expected_aligns[i], 0u)
+            << "child " << i << " total_text_off=" << total_text_off << " misaligned for align=" << expected_aligns[i];
+    }
+}
+
+TEST(ChipCallableUploadImmutable, UntaggedChildIsNotEligibleForHardwareUpload) {
+    const uint8_t code[16] = {};
+    std::vector<uint8_t> children[2] = {
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, code, sizeof(code), 256),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, code, sizeof(code)),
+    };
+    const int32_t ids[2] = {0, 1};
+    const auto packed = make_chip_callable(nullptr, 0, "orch", code, sizeof(code), ids, children, 2, "");
+    const auto &callable = *reinterpret_cast<const ChipCallable *>(packed.data());
+
+    EXPECT_EQ(callable.child(0).binary_align(), 256U);
+    EXPECT_EQ(callable.child(1).binary_align(), CALLABLE_BINARY_ALIGN_UNKNOWN);
+    EXPECT_EQ(chip_callable_first_child_without_hardware_alignment(callable), 1);
+}
+
+TEST(ChipCallableUploadImmutable, DeviceBaseAlignmentOverallocatesAndAlignsScratchEntries) {
+    const uint8_t code_simd[280] = {0x11};
+    const uint8_t code_page[64] = {0x22};
+    std::vector<uint8_t> children[2] = {
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, code_simd, sizeof(code_simd), 256),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, code_page, sizeof(code_page), 4096),
+    };
+    const int32_t child_ids[2] = {1, 2};
+    const uint8_t orch[53] = {0xaa};
+    const auto chip_buf = make_chip_callable(nullptr, 0, "orch_fn", orch, sizeof(orch), child_ids, children, 2, "");
+    const auto *callable = reinterpret_cast<const ChipCallable *>(chip_buf.data());
+    EXPECT_EQ(chip_callable_first_child_without_hardware_alignment(*callable), -1);
+    const ChipCallableLayout layout = compute_chip_callable_layout(callable);
+    EXPECT_EQ(layout.max_code_align, 4096u);
+
+    const size_t payload_bytes = layout.total_size + 2 * CALLABLE_ALIGN;
+    const AlignedChipCallableAlloc plan = compute_aligned_chip_callable_alloc(payload_bytes, layout.max_code_align);
+    EXPECT_EQ(plan.block_align, 4096u);
+    EXPECT_EQ(plan.alloc_bytes, payload_bytes + 4095u);
+
+    // Simulate an rtMalloc pointer that is only 64-byte aligned, not 256/4096-byte aligned.
+    constexpr uint64_t kRawAllocAddr = 0x1240'0000'0040ULL;
+    uint64_t chip_dev = 0;
+    ASSERT_TRUE(align_chip_callable_device_base(kRawAllocAddr, plan.block_align, &chip_dev));
+    EXPECT_EQ(chip_dev % 4096u, 0u);
+    EXPECT_LE(chip_dev + payload_bytes, kRawAllocAddr + plan.alloc_bytes);
+
+    std::vector<uint8_t> scratch(layout.total_size);
+    std::memcpy(scratch.data(), chip_buf.data(), layout.total_size);
+    patch_chip_callable_scratch_for_device(callable, layout, chip_dev, scratch.data());
+    const auto *patched = reinterpret_cast<const ChipCallable *>(scratch.data());
+    EXPECT_TRUE(chip_callable_scratch_entries_are_aligned(patched));
+    EXPECT_EQ(patched->child(0).resolved_addr() % 256u, 0u);
+    EXPECT_EQ(patched->child(1).resolved_addr() % 4096u, 0u);
+
+    // A misaligned target_base is caught by chip_callable_scratch_entries_are_aligned.
+    patch_chip_callable_scratch_for_device(callable, layout, kRawAllocAddr, scratch.data());
+    EXPECT_FALSE(chip_callable_scratch_entries_are_aligned(patched));
+}
+
+TEST(ChipCallableUploadImmutable, MakeCallableRejectsInvalidBinaryAlignment) {
+    const uint8_t code[8] = {0};
+    for (uint32_t bad_align : {3u, 6u, 12u, 255u, CALLABLE_MAX_BINARY_ALIGN * 2u}) {
+        EXPECT_THROW(
+            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, code, sizeof(code), bad_align), std::invalid_argument
+        );
     }
 }
 

@@ -29,18 +29,19 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 
-#include "host/run_progress_slots.h"
 #include "host/scheduler_notification_cache.h"
 
 #include "callable.h"
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
 #include "utils/device_arena.h"
+#include "calendar_fault_recovery.h"
 #include "device_runner_base.h"     // common DeviceRunnerBase
 #include "device_runner_helpers.h"  // common KernelArgsHelper
 #include "common/kernel_args.h"
@@ -58,6 +59,8 @@
 #include "aicpu_loader/host/load_aicpu_op.h"
 #include "runtime.h"
 #include "aicpu_topology_probe.h"
+#include "aicpu_launch_state_cache.h"
+#include "host/l0_retained_runs.h"
 
 // KernelArgsHelper is defined in
 // src/common/platform/onboard/host/device_runner_helpers.h (included above).
@@ -75,10 +78,6 @@
  * - Runtime execution workflow
  */
 class DeviceRunner : public DeviceRunnerBase {
-    // #2267's retention probe. There is no stream pair here to retire — every
-    // run submits on the persistent bootstrap streams — so what the probe needs
-    // instead is the single-run poll slot, which a successor's launch takes
-    // over and no path restores.
     friend class RunRetentionProbePeer;
 
 public:
@@ -109,21 +108,22 @@ public:
     ) override;
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
     int poll_execution(const ActiveExecution &active) override;
+    int wait_execution_proofs(ActiveExecution &active) override;
+    std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
-    bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
+    bool can_accept_run() const override {
+        return !device_unusable_.load(std::memory_order_acquire) && !l0_runs_.poisoned();
+    }
 
     /**
      * Whether a run may be ordered behind another on this runner right now.
      *
-     * There is no stream ownership to wait for: every run submits on the two
-     * persistent bootstrap streams, which this runner holds for its lifetime.
-     * What does disqualify the runner is poison — a context that may not accept
-     * a new submission must not have ordering edges built into it either, and
-     * the boundary events such an edge would name are exactly the resources a
-     * poisoned runner has quarantined rather than proved retired.
+     * A joined launch waits on the predecessor's boundary event on its own
+     * AICPU stream, which may be a different caller stream. A poisoned runner
+     * quarantines its boundary events and cannot accept a new dependency.
      */
-    bool ready_to_join_launch() const override { return !device_unusable_.load(std::memory_order_acquire); }
+    bool ready_to_join_launch() const override { return can_accept_run(); }
 
     // `set_chip_swimlane_enabled`, `set_dump_args_enabled`,
     // `set_pmu_enabled`, `set_scope_stats_enabled`, `set_output_prefix`,
@@ -139,21 +139,16 @@ public:
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
-    bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
-    uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
+    bool dep_gen_can_admit_joined_run(uint64_t recording_key) const override;
+    uint64_t dep_gen_run_terminal_bank(uint64_t recording_key) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
     bool dep_gen_retained_runs_outstanding() const override;
-    void withdraw_dep_gen_run(uint64_t run_epoch) noexcept override;
+    void withdraw_dep_gen_run(uint64_t recording_key) noexcept override;
     bool dep_gen_flush_retained(int timeout_ms, std::string *error) override;
     void dep_gen_finish_retained() override;
-
-    /**
-     * a5 fills the per-core register table only: it has no ffts_base_addr
-     * field. The table is allocated on `mem_alloc_`.
-     */
 
     // `upload_chip_callable_buffer`, `register_callable`,
     // `record_host_orch_callable`, `unregister_callable`, `has_callable`,
@@ -203,6 +198,15 @@ public:
     int destroy_comm_stream(void *stream);
 
 private:
+    int run_stream_abort_error(const PreparedExecution &prepared) const;
+    using FaultClock = std::chrono::steady_clock;
+    CalendarFaultRecovery::Watch
+    arm_calendar_fault(const PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
+    bool retire_calendar_fault(PreparedExecution &prepared, bool blocking);
+    bool calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error = false);
+    CalendarFaultRecovery::Outcome recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure);
+    int settle_calendar_fault(PreparedExecution &prepared, int sdk_rc);
+    int wait_with_aicpu_fault_watch(PreparedExecution &prepared);
     static std::shared_ptr<SchedulerNotificationStorage>
     make_scheduler_notification_storage(void *context, SchedulerNotificationPurpose purpose);
     SchedulerNotificationCache scheduler_notifications_;
@@ -210,6 +214,20 @@ private:
     int prepare_kernel_arch_context(rtStream_t control_stream) override;
     int release_arch_context_resources(bool abandon_device_resources) override;
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override;
+    int validate_l0_ring_size(uint32_t requested_mib) const override {
+        return l0_runs_.validate_ring_size(requested_mib);
+    }
+    int start_l0_capture(PreparedExecution &prepared);
+    bool l0_can_admit_joined_run() const override { return l0_runs_.can_admit(); }
+    bool withdraw_l0_run(uint64_t recording_key) noexcept override;
+    bool flush_l0_runs(int timeout_ms, std::string *error) override { return l0_runs_.flush(timeout_ms, error); }
+    int launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config);
+    int warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink);
+    int stop_l0_session(void *ack);
+    int close_l0_run(
+        PreparedExecution &prepared, bool device_execution_complete, const DfxExecutionEndRecord *end
+    ) noexcept;
+    int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
 
     int finalize_impl() override;
 
@@ -231,6 +249,7 @@ private:
     // dep_gen collector — captures orchestrator submit_task inputs for
     // offline replay. a5-specific (the base keeps dep_gen as a virtual hook).
     DepGenCollector dep_gen_collector_;
+    L0RetainedRuns l0_runs_;
 
     // `query_max_block_dim`, `validate_block_dim`, `ensure_aicpu_runtime_registered`,
     // `configure_aicore_op_timeout`, and `validate_active_callable` are inherited
@@ -261,41 +280,26 @@ private:
     // recovery. See launch_execution() and recover_device_or_mark_unusable().
     // Admission and recovery execute on different host threads.
     std::atomic<bool> device_unusable_{false};
+    // Stream abort discards pending AICore work for every run joined on this pair.
+    std::atomic<int> calendar_stream_abort_rc_{0};
+    std::atomic<bool> skip_next_fatal_drain_{false};
+    CalendarFaultRecovery calendar_faults_;
+    // Order kernel enqueue against abort on the owned AICore stream.
+    std::mutex calendar_submit_mu_;
 
-    // Where each run-resource set is in its run, and which run that is. Per set
-    // rather than per runner: with two runs launched a predecessor reaching
-    // `Drained` says nothing about a successor still executing. See
-    // `host/run_progress_slots.h` for the single-owner precondition the epoch
-    // check relies on.
-    RunProgressSlots run_progress_;
-
-protected:
-    /** The progress table holds one slot per run-resource set. */
-    ArchRunResourceStaging build_arch_run_resources(size_t granted) override {
-        ArchRunResourceStaging staged;
-        staged.run_progress = RunProgressSlots::build(granted);
-        return staged;
-    }
-    void commit_arch_run_resources(ArchRunResourceStaging &&staged) noexcept override {
-        run_progress_.commit(std::move(staged.run_progress));
-    }
-
-private:
     // Queue this run's own AICore boundary into the AICPU stream, ahead of the
     // AICPU boundary record that then covers the whole operator. The reservation
     // is taken by the caller, so a refusal costs only joinability; this is the
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on the AICore stream it submits first, and record the event
-    // that proves the wait consumed. Its AICPU side needs no edge: that stream
-    // already holds the predecessor's kernel and boundary record ahead of this
-    // run's payload, and it is one FIFO.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Release execution-owned per-run resources. Idempotent so prepare rollback
-    // and drain share one path. `launched` publishes this set's terminal state,
+    // and drain share one path. `launched` publishes the execution's terminal state,
     // which only a run that reached the streams may claim. Discharges the queued
     // waits naming this run's boundaries first, and reads the poison only after
     // that, because the discharge is what may raise it. Collectors are not
@@ -392,18 +396,20 @@ private:
 
     int query_aicpu_device_occupancy(simpler::a5::AicpuDeviceOccupancy &out, rtStream_t control_stream);
     int query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream_t control_stream);
+    int acquire_aicpu_launch_state(
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out, rtStream_t control_stream
+    );
+    std::mutex aicpu_topology_probe_mutex_;
     void *aicpu_topology_query_result_{nullptr};
     bool aicpu_topology_query_pending_{false};
     rtStream_t aicpu_topology_query_stream_{nullptr};
     void clear_aicpu_topology_cache();
-    // Device-side occupancy and the merged Host topology are immutable during
-    // one DeviceRunner attach/reset lifetime. Cache successful probes only;
-    // allowed CPU selection still runs per call because the requested active
-    // count may change. Recovery, reset, and finalize clear both values.
-    bool aicpu_device_occupancy_cached_{false};
-    simpler::a5::AicpuDeviceOccupancy aicpu_device_occupancy_{};
-    bool aicpu_topology_cached_{false};
-    simpler::a5::AicpuTopology aicpu_topology_{};
+    // Device-side occupancy, merged Host topology, and the derived AICPU launch
+    // plan are immutable during one DeviceRunner attach/reset lifetime.
+    // Synchronized via immutable shared_ptr snapshots + generation guard so
+    // concurrent Program recovery cannot free cached vectors while another slot
+    // reads them in prepare_execution(). Recovery, reset, and finalize clear it.
+    simpler::a5::AicpuLaunchStateCache aicpu_launch_state_cache_;
 
     int init_pmu(int num_cores, int num_threads, int device_id, KernelArgsHelper &kernel_args);
     int init_scope_stats(int num_threads, int device_id, KernelArgsHelper &kernel_args);
@@ -429,7 +435,8 @@ private:
      * shared and publishes nothing.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Per-run collector teardown: stops mgmt + poll threads on every collector

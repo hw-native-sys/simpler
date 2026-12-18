@@ -80,7 +80,7 @@ inputs to each submit are captured and the graph is reconstructed afterwards.
   cannot independently validate their recorded kind bytes. The a2a3/a5
   dep_gen chain scene tests validate that capture/replay round-trip across
   inline and overflow records.
-- **Output.** `<output_prefix>/deps.json` — strided-Tensor schema with
+- **Output.** `<output_prefix>/recording_N/execution_M/deps.json` uses the strided-Tensor schema with
   `tasks[]`, `tensors[]`, and tensor-annotated `edges[]` (see §4).
 - **Edges are as-constructed, not as-reduced.** Both passes replay the same
   fanin construction, so `deps.json` records the pre-reduction edge set.
@@ -116,7 +116,7 @@ nothing to capture-then-reconstruct.
   shared-memory ring, and the drain thread are all skipped
   (`dep_gen_host_graph_active()` tells the runner). Nothing is dropped under
   back-pressure because nothing is streamed.
-- **Output.** The same `deps.json`, written at the end of the run's own `bind` —
+- **Output.** The Host writes `<output_prefix>/deps.json` at the end of the run's own `bind` —
   the point where host orchestration completes and the graph is final. The graph
   is thread-local, so it is written on the thread that captured it rather than
   waiting for the drain, which the run lane does not pin to that thread: it

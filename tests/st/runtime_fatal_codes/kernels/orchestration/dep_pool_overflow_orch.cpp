@@ -15,7 +15,7 @@
  * One consumer with more fanin edges than the dep pool can hold. The first
  * CHIP_FANIN_INLINE_CAP (64) edges live in the consumer's inline fanin slots;
  * only edge 65+ spills into the per-ring fanin spill pool. With the pool pinned
- * to 4 entries (CallConfig.runtime_env.ring_dep_pool) and 64 spill edges that
+ * to 4 entries (the worker RuntimeEnv.ring_dep_pool) and 64 spill edges that
  * all belong to the one in-construction consumer (so none can be reclaimed), the
  * spill allocator exhausts and the orchestrator latches FANIN_CAPACITY_EXCEEDED.
  *

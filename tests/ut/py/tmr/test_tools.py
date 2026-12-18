@@ -81,17 +81,3 @@ def test_display_disagrees_with_hbgs_reading_of_the_same_word():
     the document carries is what picks the layout, not anything in the id itself.
     """
     assert tmr.display(_id(1, 9)) == "r1t9"
-
-
-def test_this_runtime_contributes_no_lane_of_its_own():
-    """Empty is tmr's real answer, not an unimplemented stub.
-
-    The lane hbg contributes draws modular-task expansion, which tmr has no
-    counterpart for. Everything tmr shows is drawn by the common converter from
-    records both runtimes emit, so it adds nothing here even for a capture full
-    of its own data.
-    """
-    tasks = [{"task_id": _id(0, 1), "start_time_us": 1.0, "end_time_us": 2.0}]
-    phases = [[{"phase": "resolve", "task_id": _id(0, 1), "start_time_us": 1.0, "end_time_us": 2.0}]]
-
-    assert tmr.contribute_events(tasks, phases, ctx=None) == []

@@ -12,7 +12,7 @@ import argparse
 import socket
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -56,7 +56,7 @@ def build_callable(runtime="tensormap_and_ringbuffer"):
     return compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_gather", "a5", runtime))
 
 
-def make_worker(devices, staged, *, num_sub_workers=0):
+def make_worker(devices, *, num_sub_workers=0):
     if len(devices) < 2 or len(set(devices)) != len(devices):
         raise ValueError("at least two distinct A5 devices are required")
     return Worker(
@@ -65,9 +65,6 @@ def make_worker(devices, staged, *, num_sub_workers=0):
         runtime=RUNTIME,
         device_ids=list(devices),
         num_sub_workers=num_sub_workers,
-        pipeline_depth=2 if staged else 1,
-        pending_run_depth=2 if staged else 1,
-        launch_depth=1,
     )
 
 
@@ -79,8 +76,8 @@ def host_array(worker, value):
     return buffer
 
 
-def device_array(worker, rank, value, dtype):
-    buffer = worker.alloc_child_tensor(rank, value.shape, dtype)
+def device_array(worker, rank, value):
+    buffer = worker.device_memory(worker_id=rank).malloc(value.nbytes)
     source = host_array(worker, value)
     worker.copy_to(buffer, source)
     return buffer
@@ -125,6 +122,21 @@ def hold_run_at_gate(path):
     return hold
 
 
+@contextmanager
+def cold_mapping_gate(listener, pending):
+    connection, _ = listener.accept()
+    with connection:
+        connection.settimeout(60)
+        try:
+            assert connection.recv(1) == b"E", "first run did not enter its gate"
+            assert not pending.done, "first run completed before the second submission"
+            yield
+            assert not pending.done, "first run escaped its gate during the second submission"
+            print("PASS staged gate round=0: second graph submitted with first L3 run active", flush=True)
+        finally:
+            connection.sendall(b"R")
+
+
 def run(devices=(0, 1), *, staged=False, output_prefix=""):
     compiled = build_callable()
     with ExitStack() as resources:
@@ -133,7 +145,7 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
         listener.bind(str(Path(gate_dir) / "gate"))
         listener.listen(1)
         listener.settimeout(60)
-        worker = make_worker(devices, staged, num_sub_workers=int(staged))
+        worker = make_worker(devices, num_sub_workers=int(staged))
         entry = worker.register(compiled)
         gate = worker.register(hold_run_at_gate(listener.getsockname())) if staged else None
         try:
@@ -144,9 +156,9 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
             outputs = [
                 [
                     [
-                        device_array(worker, rank, np.zeros((6, WIDTH), np.uint16), DataType.BFLOAT16),
-                        device_array(worker, rank, np.zeros((6, WIDTH), np.float32), DataType.FLOAT32),
-                        device_array(worker, rank, np.zeros(1, np.int32), DataType.INT32),
+                        device_array(worker, rank, np.zeros((6, WIDTH), np.uint16)),
+                        device_array(worker, rank, np.zeros((6, WIDTH), np.float32)),
+                        device_array(worker, rank, np.zeros(1, np.int32)),
                     ]
                     for rank in range(len(devices))
                 ]
@@ -183,6 +195,9 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                         worker.copy_to(gathered, zero)
                 worker.release_buffer(zero)
 
+                # Only the cold pair has the initial grant. Later rounds may admit one graph at a time.
+                cold_gate = gate if round_id == 0 else None
+
                 def orchestrate(invocation):
                     def dispatch(orch, outer, config):
                         view = outer.tensor(0)
@@ -199,8 +214,8 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                             args.add_scalar(count)
                             args_by_rank.append(args)
                         orch.submit_next_level_group(entry, args_by_rank, config, workers=list(range(len(devices))))
-                        if invocation == 0 and gate is not None:
-                            orch.submit_sub(gate)
+                        if invocation == 0 and cold_gate is not None:
+                            orch.submit_sub(cold_gate)
 
                     return dispatch
 
@@ -214,24 +229,12 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 else:
                     raise AssertionError("accepted calls must retain shared Host backing")
                 if staged:
-                    connection, _ = listener.accept()
-                    with connection:
-                        connection.settimeout(60)
-                        try:
-                            assert connection.recv(1) == b"E", "first run did not enter its gate"
-                            assert not pending.done, "first run completed before the second submission"
-                            following = worker.submit(
-                                orchestrate(1),
-                                outer_args(tables[1 - table_index]),
-                                diagnostics(output_prefix, round_id + 100),
-                            )
-                            assert not pending.done, "first run escaped its gate during the second submission"
-                            print(
-                                f"PASS staged gate round={round_id}: second graph submitted with first L3 run active",
-                                flush=True,
-                            )
-                        finally:
-                            connection.sendall(b"R")
+                    with cold_mapping_gate(listener, pending) if cold_gate is not None else nullcontext():
+                        following = worker.submit(
+                            orchestrate(1),
+                            outer_args(tables[1 - table_index]),
+                            diagnostics(output_prefix, round_id + 100),
+                        )
                     following.wait()
                 pending.wait()
                 for invocation, ranks in enumerate(outputs):

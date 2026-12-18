@@ -18,25 +18,24 @@ from time import monotonic
 from unittest.mock import Mock, call
 
 import pytest
-from simpler import chip_process
-from simpler.chip_process import _pack_config, _unpack_config, launch_chip
-from simpler.task_interface import CallConfig
+from simpler import RuntimeEnv, chip_process
+from simpler._runtime_env import pack_runtime_env, unpack_runtime_env
+from simpler.chip_process import launch_chip
 from simpler.worker import Worker
 
 from ._harness import TEST_WALL_BUDGET_S, chip_callable, hard_timeout
 
 
-def test_bootstrap_config_keeps_per_ring_sizes_and_diagnostics():
-    config = CallConfig()
-    config.aicpu_thread_num = 2
-    config.enable_chip_swimlane = 3
-    config.enable_scope_stats = True
-    config.output_prefix = "capture"
-    config.runtime_env.ring_task_window = [4, 8, 16, 32]
-    config.runtime_env.ring_heap = [1024, 2048, 4096, 8192]
-    config.runtime_env.ring_dep_pool = [4, 8, 12, 16]
-    assert _pack_config(_unpack_config(_pack_config(config))) == _pack_config(config)
-    assert _unpack_config(_pack_config(None)) is None
+def test_bootstrap_snapshots_per_ring_capacities():
+    env = RuntimeEnv(ring_task_window=[4, 8, 16, 32], ring_heap=[1024, 2048, 4096, 8192], ring_dep_pool=[4, 8, 12, 16])
+    packed = pack_runtime_env(env)
+    env.ring_heap = 4096
+    snapshot = unpack_runtime_env(packed)
+    assert snapshot is not None
+    assert snapshot.ring_heap == [1024, 2048, 4096, 8192]
+    assert snapshot.ring_task_window == [4, 8, 16, 32]
+    assert snapshot.ring_dep_pool == [4, 8, 12, 16]
+    assert unpack_runtime_env(pack_runtime_env(None)) is None
 
 
 def test_spawn_preserves_only_the_requested_descriptors(tmp_path):
@@ -140,11 +139,11 @@ def test_exec_startup_failure_reaps_created_chip(monkeypatch, child_bootstrap):
 
 
 def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
-    def corrupt(worker, index, device_id, snapshots, log_level, requested_depth, deadline):
+    def corrupt(worker, index, device_id, snapshots, log_level, deadline):
         snapshots = [
             (bytes(32), target, count, kind, namespace) for _digest, target, count, kind, namespace in snapshots
         ]
-        return launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, deadline)
+        return launch_chip(worker, index, device_id, snapshots, log_level, deadline)
 
     monkeypatch.setattr(Worker, "_launch_chip_process", corrupt)
     worker = Worker(
@@ -166,8 +165,8 @@ def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
 
 
 def test_expired_bootstrap_rejects_without_initializing_chip(monkeypatch):
-    def expired(worker, index, device_id, snapshots, log_level, requested_depth, deadline):
-        return launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, monotonic() - 1)
+    def expired(worker, index, device_id, snapshots, log_level, deadline):
+        return launch_chip(worker, index, device_id, snapshots, log_level, monotonic() - 1)
 
     monkeypatch.setattr(Worker, "_launch_chip_process", expired)
     worker = Worker(
@@ -266,7 +265,7 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", True)
     worker._exec_chip = worker._uses_exec_chip()
     assert worker._exec_chip is exec_chip
-    assert worker._launch_chip_process(0, 0, [], 25, 1, monotonic() + 30) == (123 if exec_chip else 456)
+    assert worker._launch_chip_process(0, 0, [], 25, monotonic() + 30) == (123 if exec_chip else 456)
     worker._is_startup_root = False
     assert not worker._uses_exec_chip()
 
@@ -274,8 +273,18 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
     import simpler.worker as worker_module  # noqa: PLC0415
 
+    from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
+
+    bins = RuntimeBinaries(
+        host_path=Path("host.so"),
+        aicpu_path=Path("aicpu.so"),
+        aicore_path=Path("aicore.o"),
+    )
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
-    monkeypatch.setattr("simpler_setup.runtime_builder.RuntimeBuilder", lambda _platform: Mock())
+    monkeypatch.setattr(
+        "simpler_setup.runtime_builder.RuntimeBuilder",
+        lambda _platform: Mock(get_binaries=Mock(return_value=bins)),
+    )
     runtime = "tensormap_and_ringbuffer"
     direct = Worker(level=2, platform="a5", runtime=runtime, device_id=-1)
     try:

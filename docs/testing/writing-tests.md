@@ -4,15 +4,15 @@
 
 ## New Scene Test
 
-An L3 scene that qualifies default automatic admission declares
-`@scene_test(level=3, runtime=..., automatic_admission=True)`. Both pytest and
-standalone factories then omit `pipeline_depth`, `launch_depth`,
-`pending_run_depth`, and `workspace_budget_bytes`; supplying any of them in its
-case config is an error, including `None` or zero. Existing scenes retain their
-explicit launch-depth policy. Each automatic class gets a fresh standalone
-Worker so cold-start assertions cannot inherit another class's capacity.
-This is scene metadata, not a Worker configuration option. Assert the actual
-Worker mode and use endpoint capacity/identity evidence in the scene.
+Omit `pipeline_depth`, `launch_depth` and `pending_run_depth` from scene
+configs. The runtime determines admission for pytest and standalone runs.
+For a serial control, wait for each handle before submitting the next run.
+
+A cold-start L3 admission test can request a fresh Worker with
+`@scene_test(level=3, runtime=..., automatic_admission=True)`.
+This metadata isolates the test from previous resource use. Check
+actual capacity, blocked callers, slot identities and launch markers to
+establish which operations overlapped.
 
 Create a `test_*.py` file using the `@scene_test` decorator:
 
@@ -68,7 +68,7 @@ python test_my_kernel.py -p a2a3sim
 
 # On hardware (SDMA demos and the isolated fault case use separate tasks)
 pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4
-pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5
+pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4
 ```
 
@@ -89,15 +89,22 @@ Key fields:
   where nothing survived (that means the SDK is missing). Used by
   [`qwen3_14b_decode`](../../examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode/)
   for its CANN attention extern.
-- `CASES[].config` is optional. Ordinary cases should omit `aicpu_thread_num`
-  and use the architecture default; set it only when the test specifically
-  exercises a thread-count or scheduler-topology behavior.
+- `CASES[].config` is optional. The runtime selects the AICPU thread count.
 - The framework owns the `config` namespace. Its keys are
-  `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`;
+  `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and
+  `outer_calendar_hash`. The default outer bucket uses a stable 64-bit digest of
+  the case name, or zero for unnamed cases. Select distinct buckets for
+  incompatible task layouts submitted to the same A5 HBG callable.
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
-  Which of those the runtime under test reads differs: `host_build_graph` reads
-  only `ring_task_window` and warns when `ring_heap` is set, since it commits its
-  graph heap to the size orchestration measured.
+  Pytest and the standalone runner group cases by the capacity their runtime
+  consumes. The harness passes it to `Worker.init(runtime_env=...)`. TMR uses
+  all four rings and accepts a scalar broadcast or four values per field.
+  On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
+  `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
+  capacity, use the required byte count in the bind diagnostic to size the
+  heap for the largest graph sharing the Worker. Keep the capacity fixed
+  across those cases. Use a fresh Worker for a different capacity.
+  WSE sizes its graph heap from the measured graph and ignores `ring_heap`.
   Unknown keys fail when the `@scene_test` class is imported instead of being
   silently ignored. Case-level extension keys outside `config` remain allowed.
 
@@ -204,8 +211,10 @@ still gets checked, whereas a skipped case only proves the run didn't crash.
 | `--case A::x --case B::y` | multiple selectors (repeatable) |
 
 `--manual exclude` (default) skips `manual: True` cases and standalone tests
-marked `@pytest.mark.manual`; `--manual include` runs them alongside normal
-tests; `--manual only` runs only manual tests. The `only` filter applies to the
+marked `@pytest.mark.manual`. A marked pytest scene method or parameter also
+moves all of its cases on the specified platforms. When marks apply at multiple
+levels, their platform lists are combined. `--manual include` runs manual and
+ordinary tests together; `--manual only` runs only manual tests. The `only` filter applies to the
 entire pytest session, so it also deselects ordinary standalone tests without a
 `manual` marker. These compose orthogonally with `--case`: explicit selectors
 still respect the manual filter — to run a manual case by name, pass
@@ -220,9 +229,11 @@ Dedicated DFX steps are the exception: they use `--manual include` in normal
 Per-PR and Daily jobs, so marking a case under their target path removes only
 its duplicate main-sweep execution. A caller selecting `--manual only` keeps
 that mode in the DFX steps. The A2/A3 `network1` cases run in the same Daily
-workflow through their existing two-machine job, and the DeepSeek smokes run
-Per-PR in their own parallel job (`st-deepseek-onboard-a2a3`, `--manual only`
-over the two `deepseek_v4_flash_decode` directories).
+workflow through their existing two-machine job. Qwen golden checks and
+DeepSeek smokes for both A2/A3 runtimes run Per-PR in their own parallel job
+(`st-model-onboard-a2a3`, `--manual only` over the four model directories).
+Their manual markers exclude them from the main Per-PR sweep; Daily retains
+them in its full onboard sweep without a separate model job.
 
 To move only selected platforms, pass the platform list to the same marker:
 use `@pytest.mark.manual(["a2a3sim", "a5sim"])` (or the equivalent

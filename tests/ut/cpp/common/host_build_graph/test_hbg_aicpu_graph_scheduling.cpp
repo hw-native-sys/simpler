@@ -10,17 +10,20 @@
  */
 
 #include <gtest/gtest.h>
+
+#include <thread>
 #include "scheduler/scheduler.h"
 #include "graph_execution.h"
 #include "hbg_graph_image_test_support.h"
 
 TEST(GraphExecutionReplay, PublishedTaskCompletesBeforeRemainingTasksMaterialize) {
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition = make_test_definition(0x1234, reinterpret_cast<uint64_t>(boundary.data()));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition, 0xAA);
+    const std::vector<std::byte> recorded_graph =
+        make_test_graph_image(0x1234, reinterpret_cast<uint64_t>(boundary.data()));
+    const TestGraphImageObject graph_object(recorded_graph);
+    OuterHeap heap(recorded_graph, 0xAA);
     GraphExecution *execution =
-        heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+        heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
     ASSERT_NE(execution, nullptr);
     ChipTaskStorage *const tasks = execution->task_storage;
     ASSERT_NE(tasks, nullptr);
@@ -48,22 +51,24 @@ TEST(GraphExecutionReplay, PublishedTaskCompletesBeforeRemainingTasksMaterialize
     queue.slots = queue_slots;
     queue.capacity = 2;
     queue.mask = 1;
-    EXPECT_EQ(scheduler.signal_graph_external_ready(outer.slot), 0);
+    EXPECT_EQ(scheduler.signal_graph_external_ready(outer.slot, 0), 0);
 
     execution->materialize_busy.store(1);
     EXPECT_EQ(graph_execution_materialize_slice(outer.slot, *execution, heap.image(), 1), GraphMaterializeResult::BUSY);
     EXPECT_EQ(execution->materialized_tasks, 0);
     execution->materialize_busy.store(0);
 
-    ASSERT_EQ(scheduler.prepare_graph_task(outer.slot, heap.image(), 1), GraphMaterializeResult::PENDING);
+    ASSERT_EQ(scheduler.prepare_graph_task(outer.slot, heap.image(), 0, 1), GraphMaterializeResult::PENDING);
     EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::SUBMITTED);
     EXPECT_EQ(execution->materialized_tasks, 1);
     EXPECT_EQ(execution->constructed_tasks, 1);
     EXPECT_EQ(execution->published_tasks.load(), 1);
     ChipTaskSlotState *ready[2]{};
+    EXPECT_EQ(queue.pop_batch(ready, 2), 0) << "M publishes prepared storage; admission owns ready routing";
+    scheduler.admit_graph_tasks(*execution, 0, 1, 0);
     ASSERT_EQ(queue.pop_batch(ready, 2), 1);
     ASSERT_EQ(ready[0], &tasks[0].slot);
-    const auto first = scheduler.complete_task(*ready[0]);
+    const auto first = scheduler.complete_task(*ready[0], 0);
     EXPECT_EQ(first.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(first.stream_tasks_completed, 0);
     EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::SUBMITTED);
@@ -72,7 +77,7 @@ TEST(GraphExecutionReplay, PublishedTaskCompletesBeforeRemainingTasksMaterialize
     EXPECT_TRUE(execution->is_completed(0));
     EXPECT_FALSE(header.tasks.is_completed(7));
 
-    ASSERT_EQ(scheduler.prepare_graph_task(outer.slot, heap.image(), 1), GraphMaterializeResult::MATERIALIZED);
+    ASSERT_EQ(scheduler.prepare_graph_task(outer.slot, heap.image(), 0, 1), GraphMaterializeResult::MATERIALIZED);
     EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::MATERIALIZED);
     EXPECT_TRUE(graph_execution_external_ready(*execution));
     EXPECT_EQ(execution->task_storage, tasks);
@@ -87,9 +92,11 @@ TEST(GraphExecutionReplay, PublishedTaskCompletesBeforeRemainingTasksMaterialize
     EXPECT_EQ(execution->constructed_tasks, 2);
     EXPECT_TRUE(execution->is_completed(0));
 
+    EXPECT_EQ(queue.pop_batch(ready, 2), 0);
+    scheduler.admit_graph_tasks(*execution, 1, 2, 0);
     ASSERT_EQ(queue.pop_batch(ready, 2), 1);
     ASSERT_EQ(ready[0], &tasks[1].slot);
-    const auto last = scheduler.complete_task(*ready[0]);
+    const auto last = scheduler.complete_task(*ready[0], 0);
     EXPECT_EQ(last.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(last.stream_tasks_completed, 1);
     EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::COMPLETED);
@@ -121,9 +128,9 @@ TEST(GraphExecutionPhase, ShellReadinessOpensTheGateInsteadOfQueueing) {
         executions[i].outer_slot = &graph_slots[i];
     }
 
-    scheduler.push_ready_routed(&graph_slots[0]);
-    scheduler.push_ready_routed(&graph_slots[1]);
-    scheduler.push_ready_routed(&graph_slots[2]);
+    scheduler.push_ready_routed(&graph_slots[0], 0);
+    scheduler.push_ready_routed(&graph_slots[1], 0);
+    scheduler.push_ready_routed(&graph_slots[2], 0);
 
     for (const GraphExecution &execution : executions) {
         EXPECT_TRUE(graph_execution_external_ready(execution));
@@ -132,38 +139,14 @@ TEST(GraphExecutionPhase, ShellReadinessOpensTheGateInsteadOfQueueing) {
     EXPECT_EQ(header.sched_error_code.load(std::memory_order_acquire), SIMPLER_ERROR_NONE);
 }
 
-TEST(GraphExecutionErrors, GraphPrepareQueueOverflowIsReported) {
-    SharedMemoryHeader header{};
-    SchedulerState scheduler{};
-    scheduler.sm_header = &header;
-    ChipReadyQueueSlot queue_slots[2]{};
-    queue_slots[0].sequence.store(0, std::memory_order_relaxed);
-    queue_slots[1].sequence.store(1, std::memory_order_relaxed);
-    scheduler.graph_prepare_queue.slots = queue_slots;
-    scheduler.graph_prepare_queue.capacity = 2;
-    scheduler.graph_prepare_queue.mask = 1;
-    scheduler.graph_prepare_queue.enqueue_pos.store(0, std::memory_order_relaxed);
-    scheduler.graph_prepare_queue.dequeue_pos.store(0, std::memory_order_relaxed);
-    ChipTaskSlotState graph_slots[3]{};
-
-    EXPECT_TRUE(scheduler.push_graph_prepare(&graph_slots[0], TaskId::make_global(10), 3));
-    EXPECT_TRUE(scheduler.push_graph_prepare(&graph_slots[1], TaskId::make_global(11), 3));
-    EXPECT_FALSE(scheduler.push_graph_prepare(&graph_slots[2], TaskId::make_global(12), 3));
-
-    EXPECT_EQ(header.sched_error_code.load(std::memory_order_acquire), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    EXPECT_EQ(header.sched_error_thread.load(std::memory_order_acquire), 3);
-    EXPECT_EQ(header.sched_error_bitmap.load(std::memory_order_acquire), 1U << 3);
-}
-
 TEST(GraphExecutionErrors, InvalidSubTaskCompletionIsReported) {
     SchedulerState scheduler{};
     ChipTaskSlotState slot{};
-    // Membership without a usable execution: graph_context names one, but neither its
-    // definition nor its sub-task array was ever bound.
+    // The slot names an execution whose Graph image and sub-tasks were never bound.
     GraphExecution execution{};
     slot.graph_context = &execution;
 
-    const SchedulerState::TaskCompletionOutcome outcome = scheduler.complete_task(slot);
+    const SchedulerState::TaskCompletionOutcome outcome = scheduler.complete_task(slot, 0);
 
     EXPECT_EQ(outcome.error_code, SIMPLER_ERROR_INVALID_ARGS);
     EXPECT_EQ(outcome.stream_tasks_completed, 0);
@@ -175,8 +158,8 @@ TEST(GraphExecutionProgress, SubTaskResolutionIsNotAHostCompletion) {
     std::atomic<ChipTaskState> states[1]{};
     GraphExecution execution{};
     // Any non-zero offset: the completion path only asks whether this execution
-    // names a Definition, not what is at that offset.
-    execution.definition_offset = sizeof(GraphImageHeader);
+    // names a Graph, not what is at that offset.
+    execution.graph_image_offset = sizeof(GraphImageHeader);
     execution.task_storage = &task;
     execution.task_states = states;
     execution.task_count = 1;
@@ -191,7 +174,7 @@ TEST(GraphExecutionProgress, SubTaskResolutionIsNotAHostCompletion) {
     wait_list.entries[0].normal_done = true;
     wait_list.count = 1;
 
-    const AsyncPollResult result = wait_list.poll_and_complete<false>(nullptr, &scheduler);
+    const AsyncPollResult result = wait_list.poll_and_complete<false>(nullptr, &scheduler, 0);
 
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(result.resolved, 1);

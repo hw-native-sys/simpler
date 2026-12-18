@@ -35,6 +35,7 @@
 
 #include <stddef.h>
 
+#include <cassert>
 #include <cstring>
 
 #include "assert_compat.h"
@@ -138,7 +139,13 @@ struct alignas(64) SharedMemoryTaskHeader {
     // Serial invocation boundary: no scheduler or completion writer may still use this table.
     // Restore all producers before classification can inspect their state or register a waiter.
     void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
-        for (int32_t id = 0; id < total_tasks; ++id) {
+        reset_execution_state_range(0, total_tasks, initial);
+    }
+
+    // Disjoint ranges may initialize concurrently; all ranges must finish before any reader runs.
+    void reset_execution_state_range(int32_t begin, int32_t end, const ChipTaskStorage *initial = nullptr) {
+        assert(begin >= 0 && begin <= end && end <= total_tasks);
+        for (int32_t id = begin; id < end; ++id) {
             auto &entry = task_storage[id];
             if (initial != nullptr) entry.bind_initial_task(initial[id]);
             entry.slot.reset_execution_state();
@@ -176,18 +183,35 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     // copy of this header. The orchestrator runs on the host and latches its own
     // fatal code in OrchestratorState, so no orchestrator error crosses here.
     std::atomic<uint32_t> sched_error_bitmap;  // Bit X set = thread X had error
-    std::atomic<int32_t> sched_error_code;     // Last scheduler error code (last-writer-wins)
-    std::atomic<int32_t> sched_error_thread;   // Thread index of last error writer
+    std::atomic<int32_t> sched_error_code;     // Scheduler error selected for this run
+    std::atomic<int32_t> sched_error_thread;   // Reporting thread, or -1 when unavailable
 
     // Exclusive invocation initialization, before publishing readiness to schedulers.
     // Historical fault evidence belongs to NativeInvocationEvidence, not this header.
     void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
         tasks.reset_execution_state(initial);
+        reset_scheduler_errors();
+    }
+
+    void reset_scheduler_errors() {
         sched_error_bitmap.store(0, std::memory_order_relaxed);
         sched_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
         sched_error_thread.store(-1, std::memory_order_relaxed);
     }
 };
+
+// During execution the detector publishes the failure for all scheduler threads.
+// A thread observing an existing failure must not report itself as its source.
+inline void report_scheduler_error(SharedMemoryHeader &header, int32_t thread_idx, int32_t code) {
+    if (code == SIMPLER_ERROR_NONE) return;
+    int32_t expected = SIMPLER_ERROR_NONE;
+    if (header.sched_error_code.compare_exchange_strong(expected, code, std::memory_order_acq_rel) && thread_idx >= 0) {
+        header.sched_error_thread.store(thread_idx, std::memory_order_release);
+    }
+    if (thread_idx >= 0 && thread_idx < 32) {
+        header.sched_error_bitmap.fetch_or(1U << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+    }
+}
 
 static_assert(sizeof(SharedMemoryHeader) == 128, "SharedMemoryHeader layout drift");
 static_assert(

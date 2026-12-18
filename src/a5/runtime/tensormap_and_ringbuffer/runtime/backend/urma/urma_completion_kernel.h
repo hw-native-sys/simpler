@@ -18,9 +18,10 @@
 #include "intrinsic.h"
 #include "completion_token.h"
 #include "runtime_status.h"
-#include "urma/urma_request.h"
+#include "comm/async/backends/urma/submit.h"
 
 #if defined(__CPU_SIM)
+#include "platform_comm/async/io.h"
 inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
     __gm__ LocalContext *lc =
         reinterpret_cast<__gm__ LocalContext *>(static_cast<uintptr_t>(args[PAYLOAD_LOCAL_CONTEXT_INDEX]));
@@ -29,7 +30,6 @@ inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
     ctx.completion_error_code = lc->async_ctx.completion_error_code;
     ctx.completion_entries = lc->async_ctx.completion_entries;
     ctx.completion_capacity = lc->async_ctx.completion_capacity;
-    ctx.urma_sender_id = lc->async_ctx.urma_sender_id;
     TaskId::assign(ctx.task_token, lc->async_ctx.task_token);
     return ctx;
 }
@@ -57,11 +57,9 @@ inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const Comple
     *ctx.completion_count = idx + 1;
     return true;
 }
-#endif
 
 namespace pto2::detail {
 
-#if defined(__CPU_SIM)
 inline __aicore__ void defer_load_slab(AsyncCtx & /*ctx*/) { __asm__ __volatile__("" ::: "memory"); }
 
 inline __aicore__ void defer_error(AsyncCtx &ctx, int32_t error_code) {
@@ -71,7 +69,14 @@ inline __aicore__ void defer_error(AsyncCtx &ctx, int32_t error_code) {
 }
 
 inline __aicore__ void defer_flush(AsyncCtx & /*ctx*/) { __asm__ __volatile__("" ::: "memory"); }
+
+}  // namespace pto2::detail
+
+// slab_writer.h calls register_completion_condition and pto2::detail::defer_flush.
+#include "platform_comm/async/slab_writer.h"
 #endif
+
+namespace pto2::detail {
 
 inline __aicore__ void set_urma_error(AsyncCtx &ctx, int32_t error_code) {
     if (ctx.completion_error_code != nullptr && *ctx.completion_error_code == SIMPLER_ERROR_NONE) {
@@ -81,48 +86,6 @@ inline __aicore__ void set_urma_error(AsyncCtx &ctx, int32_t error_code) {
 
 }  // namespace pto2::detail
 
-namespace simpler::urma {
-
-class TmrRequestAdapter {
-public:
-    explicit __aicore__ TmrRequestAdapter(AsyncCtx &ctx) :
-        ctx_(ctx) {}
-
-    inline __aicore__ uint32_t sender_id() const { return ctx_.urma_sender_id; }
-
-    inline __aicore__ bool capacity_available(uint64_t required) const {
-        return ctx_.task_token.is_valid() && ctx_.completion_count != nullptr && ctx_.completion_entries != nullptr &&
-               ctx_.completion_error_code != nullptr && *ctx_.completion_error_code == SIMPLER_ERROR_NONE &&
-               *ctx_.completion_count <= ctx_.completion_capacity &&
-               required <= ctx_.completion_capacity - *ctx_.completion_count;
-    }
-
-    inline __aicore__ bool reserve(uint64_t required) const { return capacity_available(required); }
-    inline __aicore__ bool finish() const { return true; }
-
-    inline __aicore__ void set_error(RequestError error) {
-        pto2::detail::set_urma_error(
-            ctx_, error == RequestError::INVALID ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID :
-                                                   SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED
-        );
-    }
-
-    inline __aicore__ bool register_target(const CompletionTarget &target) {
-        const CompletionToken token{
-            (static_cast<uint64_t>(target.queue_row) << 32) | target.target_bb, target.target_cqe,
-            COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, reinterpret_cast<uint64_t>(target.workspace)
-        };
-        return register_completion_condition(ctx_, token);
-    }
-
-    inline __aicore__ void publish() { pto2::detail::defer_flush(ctx_); }
-
-private:
-    AsyncCtx &ctx_;
-};
-
-}  // namespace simpler::urma
-
 // Kernel callers use this namespace for remote MR addressing.
 namespace pto2::urma_backend {
 using simpler::urma::peer_mr_base_addr;
@@ -131,8 +94,80 @@ using simpler::urma::peer_mr_ptr;
 
 template <typename DstTensor, typename SrcTensor>
 inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> desc) {
-    simpler::urma::TmrRequestAdapter runtime(ctx);
-    const bool submitted = simpler::urma::submit_chunked_urma_request(runtime, desc);
-    runtime.publish();
-    return submitted;
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    auto request = desc.op == UrmaOp::TPUT ?
+                       simpler::comm::async::urma::tput(desc.dst, desc.src, desc.workspace, desc.remote_rank) :
+                       simpler::comm::async::urma::tget(desc.dst, desc.src, desc.workspace, desc.remote_rank);
+    request.domain = desc.domain;
+    const auto result = simpler::comm::async::submit_request(writer, request);
+    return !result.failed();
 }
+
+#if defined(PTO_URMA_SUPPORTED)
+namespace simpler::urma {
+
+#if !defined(__CPU_SIM)
+struct LaneCqIo {
+    __aicore__ uint32_t load_u32(uint64_t address) const {
+        return ld_dev(reinterpret_cast<__gm__ uint32_t *>(address), 0);
+    }
+    __aicore__ uint64_t load_u64(uint64_t address) const {
+        return ld_dev(reinterpret_cast<__gm__ uint64_t *>(address), 0);
+    }
+    __aicore__ void store_u32(uint64_t address, uint32_t value) const {
+        __builtin_cce_st_dev(value, reinterpret_cast<__gm__ uint32_t *>(address), 0);
+        dsb(DSB_DDR);
+    }
+};
+#endif
+
+// The lane must be the sole consumer until FIN publishes its deferred entries.
+inline __aicore__ bool
+wait_native_event(AsyncCtx &, const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+#if defined(__CPU_SIM)
+    comm::async::HostAtomicIo io;
+#else
+    LaneCqIo io;
+#endif
+    return wait_native_rows(session, event, [&](const CompletionToken &token) __aicore__ {
+        return comm::async::urma::poll(token, io);
+    });
+}
+
+}  // namespace simpler::urma
+
+template <typename DstTensor, typename SrcTensor>
+inline __aicore__ bool
+send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, pto::comm::AsyncSession &session) {
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    auto request = desc.op == UrmaOp::TPUT ?
+                       simpler::comm::async::urma::tput(desc.dst, desc.src, desc.workspace, desc.remote_rank) :
+                       simpler::comm::async::urma::tget(desc.dst, desc.src, desc.workspace, desc.remote_rank);
+    request.domain = desc.domain;
+    const auto result = simpler::comm::async::submit_request(writer, request, session);
+    return !result.failed();
+}
+
+inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaGatherRequest desc, pto::comm::AsyncSession &session) {
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    const simpler::comm::async::urma::GatherRequest request{
+        desc.dst, desc.segments, desc.segment_count, desc.remote_rank
+    };
+    const auto result = simpler::comm::async::submit_request(writer, request, session);
+    return !result.failed();
+}
+
+template <typename Request>
+inline __aicore__ bool send_request_entry(AsyncCtx &ctx, Request desc, const __gm__ CommWorkspace &workspace) {
+    pto::comm::AsyncSession session;
+    auto *root = reinterpret_cast<__gm__ uint8_t *>(workspace.addr);
+    if (simpler::urma::valid_domain_workspace(workspace) &&
+        pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(root, session)) {
+        return send_request_entry(ctx, desc, session);
+    }
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    writer.fail(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    writer.publish();
+    return false;
+}
+#endif

@@ -15,6 +15,7 @@
 #include "common/chip_swimlane_profiling.h"
 #include "common/unified_log.h"
 #include "scheduler_types.h"
+#include "tensormap_and_ringbuffer/cancelled_run_result.h"
 
 #include "scheduler/scheduler.h"
 #include "tensormap_and_ringbuffer/scheduler_failure.h"
@@ -34,20 +35,6 @@ class Runtime;
 struct Handshake;
 struct RuntimeContext;
 
-// Error-path retirement evidence. It does not authorize Host or Worker reuse.
-struct KernelErrorCleanup {
-    uint64_t run_epoch;
-    uint64_t task_token;
-    int32_t core_error;
-    int32_t async_error;
-    uint32_t source;
-    int32_t core;
-    uint32_t expected_cores;
-    uint32_t released_cores;
-    uint32_t drained_conditions;
-    uint32_t complete;
-};
-
 /**
  * SchedulerContext: owns all scheduler-side state and methods.
  *
@@ -58,7 +45,7 @@ struct KernelErrorCleanup {
  * member methods, split across the following files:
  *   - scheduler_completion.cpp  (completion polling, drain protocol)
  *   - scheduler_cold_path.cpp   (core retirement, stall diagnostics, profiling)
- *   - scheduler_failure.cpp     (shared TMR failure handling and exit checks)
+ *   - scheduler_failure.cpp     (shared TMR failure handling)
  *   - scheduler_dispatch.cpp    (task dispatch loop and helpers)
  */
 class SchedulerContext {
@@ -132,6 +119,23 @@ public:
     // Final consumers read this after every participant has joined. A zero
     // result alone does not prove that all cores or asynchronous work retired.
     int32_t retirement_error() const { return retirement_error_.load(std::memory_order_acquire); }
+    // After all participants join, each active worker covers one report and
+    // one gate. Unused slots beyond cores_total_num_ still need maintenance.
+    bool active_workers_clean_invalidated() const noexcept {
+        if (cores_total_num_ <= 0 || cores_total_num_ > RUNTIME_MAX_WORKER ||
+            fatal_shutdown_started_.load(std::memory_order_acquire) ||
+            handshake_failed_.load(std::memory_order_acquire) ||
+            retirement_error_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        for (int32_t i = 0; i < cores_total_num_; ++i) {
+            if ((__atomic_load_n(&retirement_state_[i], __ATOMIC_ACQUIRE) & RETIREMENT_STATE_MASK) !=
+                RETIREMENT_STATE_MASK) {
+                return false;
+            }
+        }
+        return true;
+    }
     // Only the last participant may call this, after all producers joined.
     void drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result);
 
@@ -222,13 +226,21 @@ private:
     std::atomic<bool> orchestrator_done_{false};
     std::atomic<bool> completed_{false};
     std::atomic<bool> fatal_shutdown_started_{false};
+    // A timeout publisher reserves the shutdown path before publishing code 100.
+    // Only a scheduler can finish that path, after capturing its running outputs.
+    enum class ShutdownPath : uint8_t { Open, PublishingTimeout, SchedulerTimeout, Retiring };
+    std::atomic<ShutdownPath> shutdown_path_{ShutdownPath::Open};
     // READY publishes completed initialization, or an opened window on startup
     // failure. REQUESTED retains an exit request before that publication. Only
-    // the operation adding the second bit owns the core's window and return gate.
+    // the operation adding the second claim bit owns the core's window and return gate.
+    // RELEASED follows clean-invalidation of the report and gate. On normal
+    // retirement no AICPU thread may touch either line again during this run.
     // Indexed by core id and reset before handshake in each generation.
-    static constexpr uint8_t RETIREMENT_READY = 1;
-    static constexpr uint8_t RETIREMENT_REQUESTED = 2;
-    static constexpr uint8_t RETIREMENT_RELEASED = 4;
+    enum class RetirementBit : uint8_t { Ready, Requested, Released, Count };
+    static constexpr uint8_t RETIREMENT_READY = 1u << static_cast<uint8_t>(RetirementBit::Ready);
+    static constexpr uint8_t RETIREMENT_REQUESTED = 1u << static_cast<uint8_t>(RetirementBit::Requested);
+    static constexpr uint8_t RETIREMENT_RELEASED = 1u << static_cast<uint8_t>(RetirementBit::Released);
+    static constexpr uint8_t RETIREMENT_STATE_MASK = (1u << static_cast<uint8_t>(RetirementBit::Count)) - 1u;
     simpler::tmr::CorePublication core_publications_[PLATFORM_MAX_CORES]{};
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
     std::atomic<int32_t> retirement_error_{0};
@@ -281,8 +293,12 @@ private:
 
     // Publish fatal state before completion, then elect one thread to broadcast
     // exit to every handshake'd core. Idempotent.
-    bool begin_emergency_shutdown();
-    void signal_emergency_shutdown(Runtime *runtime);
+    ShutdownPath reserve_shutdown_path(ShutdownPath path);
+    bool latch_timeout_error(SharedMemoryHeader *header, int32_t thread_idx);
+    bool begin_emergency_shutdown(int32_t thread_idx);
+#if SIMPLER_DFX
+    void dump_timeout_outputs(int32_t thread_idx);
+#endif
     // Request the named cores; an unpublished core is retired by its publisher.
     // The second-bit winner alone reads execution state and manages the window.
     int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
@@ -291,9 +307,10 @@ private:
     void publish_retirement_group(Runtime *runtime, int32_t owner_thread);
     int32_t retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
     int32_t retire_all_cores(Runtime *runtime);
-    void log_fatal_shutdown(int32_t thread_idx, const simpler::tmr::SharedFailure *shared);
-
-    void emergency_shutdown(Runtime *runtime);
+    void emergency_shutdown(
+        Runtime *runtime, int32_t thread_idx = -1, int32_t idle_iterations = 0, int32_t last_progress = 0
+    );
+    static void poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header);
 
     // =========================================================================
     // Dispatch (scheduler_dispatch.cpp)
@@ -518,10 +535,8 @@ private:
     __attribute__((noinline, cold)) LoopAction
     handle_orchestrator_exit(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t &task_count);
 
-    __attribute__((noinline, cold)) LoopAction check_idle_fatal_error(
-        int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations = 0,
-        int32_t last_progress_count = -1
-    );
+    __attribute__((noinline, cold)) LoopAction
+    check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime);
 
     __attribute__((noinline, cold)) void
     log_stall_diagnostics(int32_t thread_idx, int32_t idle_iterations, StallDumpReport report);
@@ -562,7 +577,7 @@ private:
     // StallClassification. Pure reads — safe to call from any scheduler thread.
     __attribute__((noinline, cold)) StallClassification classify_stall_reason() const;
 
-    void record_progress_timeout(int32_t thread_idx, SharedMemoryHeader *header, int32_t idle_iterations);
+    void retire_after_failure(Runtime *runtime, int32_t thread_idx, const simpler::tmr::Failure &failure);
     __attribute__((noinline, cold)) int32_t handle_timeout_exit(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,
         int32_t last_progress_count

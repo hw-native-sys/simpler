@@ -1,0 +1,495 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""DFX keeps remote physical SRAM ownership distinct from executing Core identity."""
+
+import json
+
+import pytest
+
+from simpler_setup.tools.wse.memory_capture import _access_locality, _Windows
+
+
+def test_domain_windows_keep_device_core_and_sync_word_identity():
+    windows = _Windows()
+    windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
+    windows.add(dict(owner=7, base=2000, bytes=128, core_id=2, source_device_id=3))
+    windows.add(dict(owner=7, base=3000, bytes=64, core_id=-2, app_bytes=32))
+    windows.add(dict(owner=7, base=4000, bytes=32, core_id=-2, app_bytes=32, source_device_id=3))
+    local, peer = windows.location(1008, 8), windows.location(2008, 8)
+    assert "source_device_id" not in local
+    assert peer == dict(memory="local", core_id=2, source_device_id=3, offset=8, bytes=8)
+    assert _access_locality({**local, "actor": "pe", "issuer_core_id": 2}, 0) == "local"
+    assert _access_locality({**peer, "actor": "pe", "issuer_core_id": 2}, 0) == "remote"
+    assert windows.location(4008, 8) == dict(memory="sync", source_device_id=3, offset=8, bytes=8)
+    with pytest.raises(ValueError, match="private calendar"):
+        windows.location(3032, 8)
+    with pytest.raises(ValueError, match="exceeds"):
+        windows.location(4032, 8)
+    windows.add(dict(owner=7, base=5000, bytes=128, core_id=7, source_device_id=3))
+    assert 7 not in windows.cores
+    with pytest.raises(ValueError, match="duplicate"):
+        windows.add(dict(owner=7, base=6000, bytes=128, core_id=2, source_device_id=3))
+
+
+def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers():
+    windows = _Windows()
+    windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
+    windows.add(dict(owner=7, base=2000, bytes=128, core_id=6, source_device_id=3))
+    row = dict(
+        owner=7,
+        rows=1,
+        row_bytes=4,
+        issuer_core_id=2,
+        src=2000,
+        src_stride_bytes=4,
+        dst=1000,
+        dst_stride_bytes=4,
+        pe_id=1,
+        request_id=2,
+        monotonic_ns=5,
+    )
+    source, destination = list(windows.dma(row, "all", 0))
+    assert source["source_device_id"] == 3 and source["core_id"] == 6 and source["op"] == "read"
+    assert destination["core_id"] == 2 and destination["op"] == "write"
+    push = {**row, "src": 1000, "dst": 2000}
+    local, remote = list(windows.dma(push, "all", 0))
+    assert local["op"] == "read" and local["core_id"] == 2
+    assert remote["op"] == "write" and remote["source_device_id"] == 3
+    assert list(windows.dma(push, "remote", 0)) == [remote]
+    with pytest.raises(ValueError, match="DMA destination"):
+        list(windows.dma({**row, "src": 1000, "dst": 2000, "issuer_core_id": 0}, "all", 0))
+
+
+def test_dma_report_requires_the_measured_remote_device_and_core():
+    from simpler_setup.tools.wse.memory_events import _join_dma_completion  # noqa: PLC0415
+
+    row = dict(issuer_core_id=2, pe_id=1, source_device_id=3)
+    access = dict(
+        request_id=9,
+        op="read",
+        stamp=1000,
+        window="Device 3 / core-6",
+        start=8,
+        rows=1,
+        row_bytes=4,
+        stride_bytes=4,
+        measured_bytes=4,
+    )
+    args = dict(
+        pe_id=1,
+        src_core=6,
+        src_device_id=3,
+        src_offset=8,
+        dst_offset=0,
+        rows=1,
+        row_bytes=4,
+        src_stride_bytes=4,
+        dst_stride_bytes=4,
+        bytes=4,
+    )
+    ends = {(2, 9): (900, 0)}
+    _join_dma_completion(row, access, ends, {"traceEvents": [{"ts": 1, "args": args}]})
+    assert (access["src_device_id"], access["src_core"], access["dma_event_index"]) == (3, 6, 0)
+    for field, value in (("src_device_id", 4), ("src_device_id", None), ("src_core", 7)):
+        with pytest.raises(ValueError, match="DMA"):
+            _join_dma_completion(row, dict(access), ends, {"traceEvents": [{"ts": 1, "args": {**args, field: value}}]})
+
+
+def test_remote_only_push_trace_resolves_the_destination():
+    from simpler_setup.tools.wse.capture_export import _native_trace  # noqa: PLC0415
+    from simpler_setup.tools.wse.memory_events import (  # noqa: PLC0415
+        _dma_intervals,
+        _join_dma_completion,
+        _verify_dma_coverage,
+    )
+
+    row = dict(
+        actor="dma",
+        issuer_core_id=2,
+        pe_id=0,
+        request_id=1,
+        memory="local",
+        core_id=2,
+        source_device_id=3,
+        op="write",
+        offset=16,
+        rows=2,
+        row_bytes=4,
+        stride_bytes=8,
+        measured_bytes=8,
+        monotonic_ns=1000,
+    )
+    trace = _native_trace(dict(kernel_scopes=[], accesses=[row], capture_id="push", mode="remote", windows=[row]))
+    ends = _dma_intervals(trace["traceEvents"], "remote")
+    access = dict(row, path="remote", stamp=0, window="Device 3 / core-2", start=16)
+    _join_dma_completion(row, access, ends, trace)
+    assert access["dst_device_id"] == 3
+    _verify_dma_coverage([access], ends, "remote")
+    with pytest.raises(ValueError, match="DMA endpoint"):
+        _join_dma_completion(dict(row, source_device_id=4), access, ends, trace)
+
+
+def test_gm_grants_preserve_source_offsets_and_retire_only_the_matching_mapping():
+    windows = _Windows()
+    windows.add(dict(owner=7, base=1000, bytes=128, core_id=-1, gm_domain_id=1, backing_offset=16384))
+    for token, base, origin in ((11, 2000, 4096), (12, 3000, 8192)):
+        windows.add(
+            dict(
+                owner=7,
+                base=base,
+                bytes=128,
+                core_id=-1,
+                gm_domain_id=0,
+                backing_offset=origin,
+                mapping_id=token,
+                source_byte_origin=origin,
+                source_capacity=16384,
+                read_only=1,
+            )
+        )
+    first = windows.location(2008, 8)
+    second = windows.location(3008, 8)
+    assert (first["offset"], first["mapping_offset"], first["mapping_id"]) == (4104, 8, 11)
+    assert (second["offset"], second["mapping_offset"], second["mapping_id"]) == (8200, 8, 12)
+    with pytest.raises(ValueError, match="read-only"):
+        windows.resolve(dict(owner=7, kind="host", op="write", addr=2008, bytes=8, monotonic_ns=1))
+    windows.remove(dict(owner=7, mapping_id=11, monotonic_ns=2))
+    with pytest.raises(ValueError, match="exceeds"):
+        windows.location(2008, 8)
+    assert windows.location(3008, 8) == second
+    assert len(windows.history) == 3
+    with pytest.raises(ValueError, match="unknown"):
+        windows.remove(dict(owner=7, mapping_id=11, monotonic_ns=3))
+    windows.add(
+        dict(
+            owner=7,
+            base=2000,
+            bytes=128,
+            core_id=-1,
+            gm_domain_id=0,
+            backing_offset=12288,
+            mapping_id=13,
+            source_byte_origin=12288,
+            source_capacity=16384,
+            read_only=1,
+        )
+    )
+    assert windows.location(2008, 8)["mapping_id"] == 13
+
+
+def test_gm_report_counts_source_capacity_once_for_multiple_partial_grants():
+    from simpler_setup.tools.wse.gm_report import summarize  # noqa: PLC0415
+
+    shared = dict(backing_device=7, backing_inode=19, complete=True, capture_id="grant-capture", accesses=[])
+    source = dict(
+        **shared,
+        device_id=0,
+        gm_domain_id=0,
+        windows=[
+            dict(memory="global", gm_domain_id=0, backing_offset=0, bytes=16384),
+        ],
+    )
+    reader = dict(
+        **shared,
+        device_id=4,
+        gm_domain_id=1,
+        windows=[
+            dict(memory="global", gm_domain_id=1, backing_offset=16384, bytes=16384),
+            dict(
+                memory="global",
+                gm_domain_id=0,
+                backing_offset=4096,
+                bytes=4096,
+                source_byte_origin=4096,
+                source_capacity=16384,
+                mapping_id=11,
+                read_only=1,
+            ),
+            dict(
+                memory="global",
+                gm_domain_id=0,
+                backing_offset=8192,
+                bytes=4096,
+                source_byte_origin=8192,
+                source_capacity=16384,
+                mapping_id=12,
+                read_only=1,
+            ),
+        ],
+    )
+    reader["accesses"] = [
+        dict(
+            memory="global",
+            gm_domain_id=0,
+            mapping_id=11,
+            mapping_offset=8,
+            offset=4104,
+            bytes=8,
+            measured_bytes=24,
+            actor="pe",
+            issuer_core_id=2,
+            pe_id=3,
+            op="read",
+        )
+    ]
+    result = summarize(
+        dict(mode="all", tile_detail="semantic", capture_id="grant-capture", devices=[source, reader]), None
+    )
+    first, second = result["domains"]
+    assert first["capacity_bytes"] == second["capacity_bytes"] == 16384
+    assert first["device_ids"] == [0] and first["mapped_device_ids"] == [0, 4]
+    assert first["traffic"][0]["read_ranges"] == [[4104, 4112]]
+    assert first["traffic"][0]["read_bytes"] == 24
+
+
+def test_replay_uses_full_source_capacity_without_merging_grant_permissions():
+    from simpler_setup.tools.wse.memory_events import _window_sizes  # noqa: PLC0415
+
+    windows = [dict(memory="global", gm_domain_id=1, bytes=16384, backing_offset=16384)]
+    for token, origin in ((11, 4096), (12, 8192)):
+        windows.append(
+            dict(
+                memory="global",
+                gm_domain_id=0,
+                bytes=4096,
+                backing_offset=origin,
+                mapping_id=token,
+                source_byte_origin=origin,
+                source_capacity=16384,
+                read_only=1,
+            )
+        )
+    assert _window_sizes(windows) == {"GM 0": 16384, "GM 1": 16384}
+
+
+@pytest.mark.parametrize("target,offset,expected", [(3, 256, False), (3, 258, False), (0, 256, True), (3, 260, True)])
+def test_dispatch_dma_notification_requires_an_unambiguous_physical_word(target, offset, expected):
+    from simpler_setup.tools.wse.memory_events import _dispatch_capture  # noqa: PLC0415
+    from simpler_setup.tools.wse.sync_events import _dma_notifications  # noqa: PLC0415
+
+    lane = dict(task=1, block_idx=0, core_id=2, pe_id=0)
+    events = [
+        dict(pid=1, tid=2, name="wait", ph="X", cat="wse.kernel", ts=0, dur=1, args=lane),
+        dict(
+            cat="wse.dma",
+            ts=0.1,
+            args=dict(phase="complete", core_id=2, request_id=1, notify_offset=256, notify_value=7),
+        ),
+    ]
+    trace = dict(
+        traceEvents=events,
+        metadata=dict(
+            platform="wsesim",
+            runtime="host_build_graph",
+            device_clock_domain="host_monotonic_ns",
+            timeline_origin_ns=0,
+            chip_swimlane_level=1,
+        ),
+    )
+    reads = [
+        dict(
+            task_id=1,
+            block_idx=0,
+            issuer_core_id=2,
+            pe_id=0,
+            offset=256,
+            bytes=4,
+            op="read",
+            order="acquire",
+            observed=value,
+            monotonic_ns=stamp,
+            end_ns=stamp + 1,
+        )
+        for stamp, value in [(10, 0), (300, 7)]
+    ]
+    write = dict(op="write", bytes=2, offset=offset, written=7, monotonic_ns=200, end_ns=201)
+    if target != 0:
+        write["source_device_id"] = target
+    stream = dict(
+        device_id=3,
+        capture_id="same",
+        accesses=[],
+        windows=[],
+        kernel_scopes=[],
+        record_counts=None,
+        remote_bytes=None,
+        sync_accesses=reads,
+    )
+    other = dict(device_id=0, capture_id="same", sync_accesses=[write])
+    view = _dispatch_capture(dict(capture_id="same", devices=[stream, other]), trace, 3)
+    assert view["sync_accesses"] == reads
+    edges = _dma_notifications(events, reads, 0, view["sync_write_words"])
+    assert (1 in edges) == expected
+    combined = [reads[0], {**write, "source_device_id": target}, reads[1]]
+    assert (2 in _dma_notifications(events, combined, 0, device_id=3)) == expected
+
+
+def test_detailed_report_keeps_peer_sram_and_gm_in_one_capture(tmp_path):
+    from simpler_setup.tools.wse import gm_report  # noqa: PLC0415
+
+    shared = dict(capture_id="mixed", complete=True, backing_device=1, backing_inode=2)
+    issuer = dict(actor="pe", issuer_core_id=2, pe_id=1, op="read", offset=8, bytes=8)
+    device3 = dict(
+        **shared,
+        device_id=3,
+        gm_domain_id=0,
+        windows=[dict(memory="global", bytes=4096), dict(memory="local", source_device_id=0, core_id=6, bytes=256)],
+        accesses=[dict(**issuer, memory="local", core_id=6, source_device_id=0, measured_bytes=24)],
+    )
+    device4 = dict(
+        **shared,
+        device_id=4,
+        gm_domain_id=1,
+        windows=[dict(memory="global", bytes=4096, backing_offset=4096)],
+        accesses=[dict(**issuer, memory="global")],
+    )
+    capture = dict(mode="all", tile_detail="semantic", capture_id="mixed", devices=[device3, device4])
+    summary = gm_report.summarize(capture, None)
+    page = tmp_path / "wse_memory_report.html"
+    gm_report.write(summary, tmp_path, page)
+    assert summary["domains"][1]["traffic"][0]["read_bytes"] == 8
+    assert not summary["domains"][0]["traffic"]
+    assert "Device 0 / Core 6" in page.read_text()
+    assert "GM 1" in page.read_text()
+    assert summary["sram_traffic"] == [
+        dict(
+            device_id=3,
+            source_device_id=0,
+            source_core_id=6,
+            actor="pe",
+            core_id=2,
+            pe_id=1,
+            read_bytes=24,
+            read_ranges=[[8, 16]],
+            write_bytes=0,
+            write_ranges=[],
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "memory, target, offset, size, stamp, ambiguous",
+    [
+        ("sync", 3, 0, 4, 70, True),
+        ("sync", 3, 2, 2, 70, True),
+        ("sync", 0, 0, 4, 70, False),
+        ("sync", 3, 4, 4, 70, False),
+        ("sync", 3, 0, 4, 110, False),
+        ("local", 3, 0, 4, 70, True),
+        ("local", 3, 2, 2, 110, True),
+        ("local", 0, 0, 4, 70, False),
+        ("local", 3, 4, 4, 70, False),
+        ("local", 3, 0, 4, 121, False),
+        ("global", 0, 0, 4, 70, True),
+    ],
+)
+def test_declared_protocol_checks_other_device_streams(tmp_path, memory, target, offset, size, stamp, ambiguous):
+    from simpler_setup.tools.wse.device_export import export_devices  # noqa: PLC0415
+    from simpler_setup.tools.wse.memory_capture import RAW  # noqa: PLC0415
+
+    def actor(core, when):
+        return dict(task_id=core, block_idx=0, issuer_core_id=core, pe_id=0, monotonic_ns=when, pc=1)
+
+    def scope(core):
+        return dict(task_id=core, block_idx=0, core_id=core, pe_id=0, begin_ns=1, end_ns=150)
+
+    gm = memory == "global"
+    data = dict(memory="global", offset=0, bytes=4) if gm else dict(memory="local", core_id=1, offset=0, bytes=4)
+    protocol = dict(
+        name="ready",
+        offset=0,
+        bytes=4,
+        target=7,
+        data=data,
+        producer=dict(core_id=1, pe_id=0),
+        consumer=dict(core_id=2, pe_id=0),
+    )
+    (tmp_path / "memory_annotations.json").write_text(json.dumps(dict(regions=[], sync_protocols=[protocol])))
+    windows = [dict(memory="local", core_id=i, bytes=128) for i in range(3)]
+    windows.append(dict(memory="sync", app_bytes=32, bytes=64))
+    if gm:
+        windows.append(dict(memory="global", bytes=128))
+    shared = dict(
+        version=2,
+        clock="CLOCK_MONOTONIC",
+        capture_id="exchange",
+        mode="all",
+        tile_detail="semantic",
+        memory_capture=True,
+        sync_capture=True,
+        complete=True,
+        gm_domain_id=0,
+        backing_device=1,
+        backing_inode=2,
+    )
+    store = dict(memory="sync", op="write", order="release", written=7)
+    local = dict(
+        **shared,
+        device_id=3,
+        windows=windows,
+        kernel_scopes=[scope(1), scope(2)],
+        record_counts=dict(pe=2, host=0),
+        remote_bytes=dict(read=0 if gm else 4, write=0),
+        accesses=[
+            dict(
+                **actor(1, 10),
+                **data,
+                actor="pe",
+                op="write",
+                locality="global" if gm else "local",
+                instruction="scalar",
+            ),
+            dict(
+                **actor(2, 120),
+                **data,
+                actor="pe",
+                op="read",
+                locality="global" if gm else "remote",
+                instruction="scalar",
+            ),
+        ],
+        sync_accesses=[
+            dict(**actor(1, 20), **store, offset=0, bytes=4, end_ns=21),
+            dict(**actor(2, 100), memory="sync", op="read", order="acquire", observed=7, offset=0, bytes=4, end_ns=101),
+        ],
+    )
+    competing = dict(**actor(2, stamp), offset=offset, bytes=size, op="write", memory=memory)
+    if memory == "sync":
+        competing.update(order="release", written=7, end_ns=stamp + 1)
+    else:
+        competing.update(actor="pe", instruction="scalar", locality="global" if gm else "remote")
+        if not gm:
+            competing["core_id"] = 1
+    if target != 0:
+        competing["source_device_id"] = target
+    other = dict(
+        **shared,
+        device_id=0,
+        kernel_scopes=[scope(2)],
+        accesses=[] if memory == "sync" else [competing],
+        record_counts=dict(pe=int(memory != "sync"), host=0),
+        windows=[
+            *windows,
+            dict(memory="sync", source_device_id=3, app_bytes=32, bytes=64),
+            dict(memory="local", source_device_id=3, core_id=1, bytes=128),
+        ],
+        remote_bytes=dict(read=0, write=size if memory == "local" else 0),
+        sync_accesses=[competing] if memory == "sync" else [],
+    )
+    for device in (0, 3):
+        header = dict(capture_id="exchange", device_id=device, pid=100 + device)
+        (tmp_path / f"{RAW}.{100 + device}").write_text(json.dumps(header))
+    capture = dict(capture_id="exchange", mode="all", tile_detail="semantic", devices=[local, other])
+    output = export_devices(tmp_path, capture, memory=True, sync=True, chip_level=0)
+    trace = json.loads(output.read_text())
+    assert sum(r.get("cat") == "wse.sync.kernel" for r in trace["traceEvents"]) == (3 if memory == "sync" else 2)
+    flows = [r for r in trace["traceEvents"] if r["name"] == "ready" and r.get("cat") == "flow"]
+    assert len(flows) == (0 if ambiguous else 2)
+    result = next(p for p in trace["metadata"]["sync_protocols"] if p["device_id"] == 3)
+    assert result["status"] == ("warning" if ambiguous else "ok")

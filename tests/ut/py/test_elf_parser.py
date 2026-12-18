@@ -25,7 +25,7 @@ import struct
 
 import pytest
 
-from simpler_setup.elf_parser import extract_text_section
+from simpler_setup.elf_parser import ExtractedText, extract_text_section
 
 _EHDR_SIZE = 64
 _SHDR_SIZE = 64
@@ -110,7 +110,35 @@ class TestSingleTextNoRelocations:
     def test_returns_text_bytes_verbatim(self):
         text_bytes = b"\xd6\x5f\x03\xc0" * 4  # RET x 4; arbitrary payload, never executed
         elf = _build_single_text_elf(text_bytes)
-        assert extract_text_section(elf) == text_bytes
+        extracted = extract_text_section(elf)
+        assert extracted == text_bytes
+        assert isinstance(extracted, bytes)
+        assert extracted.alignment == 4
+
+    def test_extracted_alignment_cannot_be_supplied_or_changed(self):
+        with pytest.raises(TypeError, match="Use extract_text_section"):
+            ExtractedText(b"\x00" * 4, alignment=16)
+        text = extract_text_section(_build_single_text_elf(b"\x00" * 4, sh_addralign=256))
+        with pytest.raises(AttributeError, match="read-only"):
+            setattr(text, "alignment", 16)
+        assert text.alignment == 256
+
+    @pytest.mark.parametrize(
+        "sh_addralign,expected_align", [(0, 1), (1, 1), (4, 4), (8, 8), (16, 16), (256, 256), (4096, 4096)]
+    )
+    def test_preserves_elf_sh_addralign_on_extracted_bytes(self, sh_addralign, expected_align):
+        text_bytes = b"\xd6\x5f\x03\xc0" * 2
+        elf = _build_single_text_elf(text_bytes, sh_addralign=sh_addralign)
+        extracted = extract_text_section(elf)
+        assert extracted == text_bytes
+        assert extracted.alignment == expected_align
+
+    @pytest.mark.parametrize("bad_align", [3, 6, 12, 255, (1 << 20) + 1, 1 << 21])
+    def test_rejects_non_power_of_two_or_excessive_sh_addralign(self, bad_align):
+        text_bytes = b"\xd6\x5f\x03\xc0"
+        elf = _build_single_text_elf(text_bytes, sh_addralign=bad_align)
+        with pytest.raises(ValueError, match=r"sh_addralign"):
+            extract_text_section(elf)
 
 
 class TestRejectsOutOfLineCodeSection:
@@ -245,7 +273,7 @@ class TestMalformedHeaderRejected:
 # ---------------------------------------------------------------------------
 
 
-def _build_single_text_elf(text_bytes: bytes) -> bytes:
+def _build_single_text_elf(text_bytes: bytes, *, sh_addralign: int = 4) -> bytes:
     shstr_bytes, [text_name, shstr_name] = _strtab([".text", ".shstrtab"])
 
     shdr_count = 3
@@ -264,7 +292,7 @@ def _build_single_text_elf(text_bytes: bytes) -> bytes:
             sh_flags=_SHF_ALLOC | _SHF_EXECINSTR,
             sh_offset=text_off,
             sh_size=len(text_bytes),
-            sh_addralign=4,
+            sh_addralign=sh_addralign,
         )
         + _pack_shdr(
             sh_name=shstr_name,

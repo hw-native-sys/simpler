@@ -36,6 +36,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const TaskId init = initialized.task_id();
     const auto submit = [&](int32_t role, int32_t index, const std::vector<TaskId> &dependencies) {
         CoreTaskArgs task;
+        task.launch_spec.set_may_defer(role == 1);
         task.add_no_dep(state, out);
         task.add_scalar(role, index, waiters);
         task.set_dependencies(dependencies.data(), static_cast<uint32_t>(dependencies.size()));

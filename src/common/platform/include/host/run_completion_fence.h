@@ -11,18 +11,63 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include "native_run_execution.h"
 #include "runtime_c_api.h"
 #include "common/host_span.h"
 #include "common/strace.h"
+
+/**
+ * A cooperative wait budgets one pending synchronization operation, not an
+ * entire run. Its owner resets it with the corresponding event's generation.
+ * The expiry check asks the SDK for the actual wait verdict with the smallest
+ * positive timeout; a query alone cannot report the blocking wait's error.
+ */
+class EventObservationBudget {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    // The owner has established that its event is still incomplete. A
+    // blocking caller uses the full SDK wait; cooperative progress keeps
+    // this event's deadline and checks the actual SDK verdict at expiry.
+    template <typename Wait>
+    std::optional<int> wait_pending(int timeout_ms, std::optional<TimePoint> now, Wait &&wait) {
+        if (!now) return std::forward<Wait>(wait)(timeout_ms);
+        if (timeout_ms < 0) return std::nullopt;
+        if (!deadline_) deadline_ = *now + std::chrono::milliseconds(timeout_ms);
+        if (*now < *deadline_) return std::nullopt;
+        return std::forward<Wait>(wait)(1);
+    }
+
+    template <typename Wait>
+    std::optional<int> wait_slice(int timeout_ms, TimePoint now, int slice_ms, int timeout_rc, Wait &&wait) {
+        using Ms = std::chrono::milliseconds;
+        if (!deadline_) deadline_ = now + Ms(timeout_ms);
+        const auto remaining = std::chrono::ceil<Ms>(*deadline_ - now).count();
+        const bool expired = remaining <= 0;
+        const int budget_ms = expired ? 1 : static_cast<int>(std::min<int64_t>(slice_ms, remaining));
+        const int rc = wait(budget_ms);
+        if (!expired && rc == timeout_rc) return std::nullopt;
+        return rc;
+    }
+
+    void reset() noexcept { deadline_.reset(); }
+
+private:
+    std::optional<TimePoint> deadline_;
+};
 
 /**
  * One launched run's completion boundary on the two streams it submits to.
@@ -75,6 +120,20 @@ public:
         Unfenced,
     };
 
+private:
+    struct WaitCounts {
+        unsigned pending{0};
+        std::array<unsigned, kWaiterCount> committed{};
+
+        unsigned total() const {
+            unsigned count = 0;
+            for (unsigned waits : committed)
+                count += waits;
+            return count;
+        }
+    };
+
+public:
     /**
      * Boundary reference held by a successor or caller that queued a stream
      * wait on it.
@@ -91,11 +150,9 @@ public:
      * source, and move assignment is deleted rather than allowed to overwrite —
      * and so drop — a live destination token.
      *
-     * It also remembers which fence and which run it was minted against.
-     * Neither is decoration: the counters are per boundary role, so a token
-     * offered to the wrong fence, or to the right fence after it re-armed for a
-     * later run, would otherwise decrement whichever counter happened to match
-     * its two roles.
+     * Each token pins the counters for the event it reserved. Ordinary
+     * rearming requires zero references. A reset drops the event and its
+     * counters even if a token survives with identical launch metadata.
      */
     class WaitReference {
     public:
@@ -106,7 +163,7 @@ public:
 
         WaitReference(WaitReference &&other) noexcept :
             fence_(other.fence_),
-            identity_(other.identity_),
+            counts_(std::move(other.counts_)),
             boundary_(other.boundary_),
             waiter_(other.waiter_),
             state_(other.state_) {
@@ -124,14 +181,14 @@ public:
 
         void clear() {
             fence_ = nullptr;
-            identity_ = NativeRunIdentity{};
+            counts_.reset();
             boundary_ = StreamRole::Aicore;
             waiter_ = StreamRole::Aicore;
             state_ = State::Empty;
         }
 
         const RunCompletionFence *fence_{nullptr};
-        NativeRunIdentity identity_{};
+        std::shared_ptr<WaitCounts> counts_;
         StreamRole boundary_{StreamRole::Aicore};
         StreamRole waiter_{StreamRole::Aicore};
         State state_{State::Empty};
@@ -197,14 +254,14 @@ public:
     }
 
     /** Record this run's boundary on one stream, after that stream's kernel. */
-    int record(const NativeRunIdentity &identity, StreamRole role, void *stream) {
+    int record(const NativeRunIdentity &identity, StreamRole role, void *stream, bool whole_operator = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!owns(identity) || stream == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         Boundary &target = boundary(role);
         if (target.event == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         // A boundary another run's join still waits on cannot be re-recorded:
         // its wait would then be satisfied by this run's kernel instead.
-        if (target.committed_waits_total() > 0 || target.pending_reservations > 0) {
+        if (target.referenced()) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         int rc = ops_.record(target.event, stream);
@@ -213,7 +270,9 @@ public:
             return rc;
         }
         target.recorded = true;
+        target.whole_operator = whole_operator;
         target.complete = false;
+        target.observation_budget.reset();
         trace_record(role, target.event, stream);
         return 0;
     }
@@ -225,6 +284,13 @@ public:
     bool fenced(const NativeRunIdentity &identity) const {
         std::lock_guard<std::mutex> lock(mutex_);
         return owns(identity) && fully_fenced();
+    }
+
+    // A successor may wait on AICPU only when its record followed the
+    // intra-run wait for AICore. Re-arming the event clears that fact.
+    bool covers_operator(const NativeRunIdentity &identity) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return owns(identity) && boundary(StreamRole::Aicpu).whole_operator;
     }
 
     /** Whether any device operation still names this run's resources. */
@@ -280,22 +346,27 @@ public:
      */
     int wait(const NativeRunIdentity &identity, int timeout_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
-        // AICPU first, mirroring the whole-stream wait this replaces, so an
-        // op-timeout keeps surfacing on the same side.
-        const unsigned cached = cached_completion_mask();
-        for (StreamRole role : {StreamRole::Aicpu, StreamRole::Aicore}) {
-            Boundary &target = boundary(role);
-            if (target.complete) continue;
-            int rc = ops_.wait(target.event, timeout_ms);
-            trace_observation(role, "wait", rc, rc == 0, cached, true);
-            if (rc != 0) {
-                if (target.error == 0) target.error = rc;
-                return rc;
-            }
-            target.complete = true;
-        }
-        return 0;
+        return *wait_boundaries_locked(identity, timeout_ms, std::nullopt);
+    }
+
+    // Release the fence between SDK waits so an independent recovery observer
+    // can inspect the AICore boundary. Each event owns its deadline and asks
+    // the SDK for a final verdict when that deadline has elapsed.
+    std::optional<int> wait_slice(
+        const NativeRunIdentity &identity, int timeout_ms, int slice_ms, int timeout_rc,
+        EventObservationBudget::TimePoint now
+    ) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return wait_boundaries_locked(identity, timeout_ms, std::nullopt, WaitSlice{slice_ms, timeout_rc, now});
+    }
+
+    // Same ordered physical wait as wait(), but return pending instead of
+    // occupying the progress owner while the current event has time left.
+    std::optional<int>
+    progress_wait(const NativeRunIdentity &identity, int timeout_ms, EventObservationBudget::TimePoint now) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        return wait_boundaries_locked(identity, timeout_ms, now);
     }
 
     /**
@@ -424,9 +495,9 @@ public:
         if (!owns(identity)) return PTO_RUNTIME_ERR_INTERNAL;
         Boundary &target = boundary(boundary_role);
         if (!target.recorded) return PTO_RUNTIME_ERR_INTERNAL;
-        ++target.pending_reservations;
+        ++target.counts->pending;
         out->fence_ = this;
-        out->identity_ = identity;
+        out->counts_ = target.counts;
         out->boundary_ = boundary_role;
         out->waiter_ = waiter_role;
         out->state_ = WaitReference::State::Reserved;
@@ -450,9 +521,8 @@ public:
         if (ref.state_ != WaitReference::State::Reserved || !recognises(ref)) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        Boundary &target = boundary(ref.boundary_);
-        --target.pending_reservations;
-        ++target.committed_waits[static_cast<size_t>(ref.waiter_)];
+        --ref.counts_->pending;
+        ++ref.counts_->committed[static_cast<size_t>(ref.waiter_)];
         ref.state_ = WaitReference::State::Committed;
         return 0;
     }
@@ -463,7 +533,7 @@ public:
         if (ref.state_ != WaitReference::State::Reserved || !recognises(ref)) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        --boundary(ref.boundary_).pending_reservations;
+        --ref.counts_->pending;
         ref.clear();
         return 0;
     }
@@ -524,7 +594,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ref.valid()) return PTO_RUNTIME_ERR_INTERNAL;
         if (ref.fence_ != this) return PTO_RUNTIME_ERR_INTERNAL;
-        if (owns(ref.identity_)) return PTO_RUNTIME_ERR_INTERNAL;
+        if (recognises(ref)) return PTO_RUNTIME_ERR_INTERNAL;
         ref.clear();
         return 0;
     }
@@ -568,9 +638,8 @@ private:
             if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
             const int size = std::snprintf(
-                attrs, sizeof(attrs), "f=%p e=%p s=%p role=%zu ep=%llu gen=%llu disp=%llu slot=%u",
+                attrs, sizeof(attrs), "f=%p e=%p s=%p role=%zu gen=%llu disp=%llu slot=%u",
                 static_cast<const void *>(this), event, stream, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.run_epoch),
                 static_cast<unsigned long long>(identity_.generation),
                 static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot
             );
@@ -590,9 +659,8 @@ private:
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
             const int size = std::snprintf(
                 attrs, sizeof(attrs),
-                "f=%p e=%p role=%zu ep=%llu gen=%llu disp=%llu slot=%u op=%s rc=%d c=%d cache=%u owner=%d",
+                "f=%p e=%p role=%zu gen=%llu disp=%llu slot=%u op=%s rc=%d c=%d cache=%u owner=%d",
                 static_cast<const void *>(this), boundary(role).event, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.run_epoch),
                 static_cast<unsigned long long>(identity_.generation),
                 static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot, operation, rc,
                 complete ? 1 : 0, cached, owner ? 1 : 0
@@ -608,6 +676,12 @@ private:
     int prepare_resources_locked() {
         for (Boundary &boundary : boundaries_) {
             if (boundary.event != nullptr) continue;
+            // Allocate only when creating the event, never while submitting a wait.
+            try {
+                boundary.counts = std::make_shared<WaitCounts>();
+            } catch (const std::bad_alloc &) {
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
             void *event = nullptr;
             const int rc = ops_.create(&event);
             if (rc != 0) return rc;
@@ -620,41 +694,78 @@ private:
         void *event{nullptr};
         bool kernel_submitted{false};
         bool recorded{false};
+        bool whole_operator{false};
         bool complete{false};
         // First query / wait / record failure seen on this boundary.
         int error{0};
-        unsigned pending_reservations{0};
-        // Committed references, indexed by the stream holding the wait.
-        std::array<unsigned, kWaiterCount> committed_waits{};
+        EventObservationBudget observation_budget;
+        std::shared_ptr<WaitCounts> counts;
 
         /** Drop the previous run's facts, keeping the event and its references. */
         void reset_run_facts() {
             kernel_submitted = false;
             recorded = false;
+            whole_operator = false;
             complete = false;
             error = 0;
+            observation_budget.reset();
         }
 
-        unsigned committed_waits_total() const {
-            unsigned total = 0;
-            for (unsigned count : committed_waits)
-                total += count;
-            return total;
-        }
+        unsigned committed_waits_total() const { return counts ? counts->total() : 0; }
+        bool referenced() const { return counts && (counts->pending || counts->total()); }
     };
+
+    struct WaitSlice {
+        int ms;
+        int timeout_rc;
+        EventObservationBudget::TimePoint now;
+    };
+
+    std::optional<int> wait_boundaries_locked(
+        const NativeRunIdentity &identity, int timeout_ms, std::optional<EventObservationBudget::TimePoint> now,
+        std::optional<WaitSlice> slice = std::nullopt
+    ) {
+        if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
+        // AICPU first, with a separate wait budget for each boundary.
+        const unsigned cached = cached_completion_mask();
+        for (StreamRole role : {StreamRole::Aicpu, StreamRole::Aicore}) {
+            Boundary &target = boundary(role);
+            if (target.complete) continue;
+            int rc = 0;
+            bool complete = false;
+            if ((now || slice) && target.error != 0) return target.error;
+            if (now) {
+                rc = ops_.query(target.event, &complete);
+                if (rc != 0 || complete) trace_observation(role, "query", rc, complete, cached, true);
+            }
+            if (rc == 0 && !complete) {
+                auto wait = [&](int budget_ms) {
+                    const int wait_rc = ops_.wait(target.event, budget_ms);
+                    trace_observation(role, "wait", wait_rc, wait_rc == 0, cached, true);
+                    return wait_rc;
+                };
+                const auto step = slice ? target.observation_budget.wait_slice(
+                                              timeout_ms, slice->now, slice->ms, slice->timeout_rc, wait
+                                          ) :
+                                          target.observation_budget.wait_pending(timeout_ms, now, wait);
+                if (!step) return std::nullopt;
+                rc = *step;
+            }
+            if (rc != 0) {
+                if (target.error == 0) target.error = rc;
+                return rc;
+            }
+            target.complete = true;
+            if (slice && role == StreamRole::Aicpu && !boundary(StreamRole::Aicore).complete) return std::nullopt;
+        }
+        return 0;
+    }
 
     bool owns(const NativeRunIdentity &identity) const { return armed_ && identity_ == identity; }
 
-    /**
-     * Whether this token names a reference on *this* fence's current arming.
-     *
-     * Both halves matter. The counters are per boundary role, so a token minted
-     * on another fence would decrement whichever of this fence's counters
-     * happened to share its roles; and a token minted before this fence
-     * re-armed names a generation whose counts are gone, so charging its
-     * release here would consume the current run's.
-     */
-    bool recognises(const WaitReference &ref) const { return ref.fence_ == this && owns(ref.identity_); }
+    bool recognises(const WaitReference &ref) const {
+        return armed_ && ref.fence_ == this && ref.counts_ == boundary(ref.boundary_).counts;
+    }
 
     Boundary &boundary(StreamRole role) { return boundaries_[static_cast<size_t>(role)]; }
     const Boundary &boundary(StreamRole role) const { return boundaries_[static_cast<size_t>(role)]; }
@@ -682,7 +793,7 @@ private:
 
     bool references_outstanding() const {
         for (const Boundary &target : boundaries_) {
-            if (target.pending_reservations > 0 || target.committed_waits_total() > 0) return true;
+            if (target.referenced()) return true;
         }
         return false;
     }
@@ -693,7 +804,7 @@ private:
      * what makes the counter this decrements the token's own.
      */
     int drop_committed_reference(WaitReference &ref) {
-        unsigned &count = boundary(ref.boundary_).committed_waits[static_cast<size_t>(ref.waiter_)];
+        unsigned &count = ref.counts_->committed[static_cast<size_t>(ref.waiter_)];
         if (count == 0) return PTO_RUNTIME_ERR_INTERNAL;
         --count;
         ref.clear();

@@ -265,6 +265,10 @@ def test_python_and_cpp_mailbox_layouts_agree():
         "OFF_RESPONSE_COUNT": mailbox_mod._OFF_RESPONSE_COUNT,  # noqa: SLF001
         "OFF_RESPONSE_BYTES": mailbox_mod._OFF_RESPONSE_BYTES,  # noqa: SLF001
         "OFF_ERROR_BYTES": mailbox_mod._OFF_ERROR_BYTES,  # noqa: SLF001
+        "OFF_CANCEL_SEQUENCE": mailbox_mod._OFF_CANCEL_SEQUENCE,  # noqa: SLF001
+        "OFF_FIRST_ERROR_BYTES": mailbox_mod._OFF_FIRST_ERROR_BYTES,  # noqa: SLF001
+        "OFF_LAUNCHER_EXIT_STATUS": mailbox_mod._OFF_LAUNCHER_EXIT_STATUS,  # noqa: SLF001
+        "OFF_LAUNCHER_EXITED": mailbox_mod._OFF_LAUNCHER_EXITED,  # noqa: SLF001
         "RESERVED_OFFSET": mailbox_mod._OFF_RESERVED,  # noqa: SLF001
         "GROUP_STATE_INITIALIZING": int(MailboxGroupState.INITIALIZING),
         "GROUP_STATE_READY": int(MailboxGroupState.READY),
@@ -299,6 +303,40 @@ def test_attach_rejects_nonzero_reserved_header_bytes():
         buffer[200] = 0
         del buffer
         owner.close(unlink=True)
+
+
+def test_long_terminal_reason_ends_on_a_utf8_character_boundary():
+    mailbox = MpiGroupMailbox.create(world_size=1)
+    try:
+        mailbox.mark_terminal("xx" + "\u4e2d" * mailbox_mod.MAILBOX_ERROR_BYTES)
+        reason = mailbox.terminal_reason()
+        assert reason.startswith("xx")
+        assert "\ufffd" not in reason
+        assert len(reason.encode("utf-8")) <= mailbox_mod.MAILBOX_ERROR_BYTES
+    finally:
+        mailbox.close(unlink=True)
+
+
+def test_launcher_exit_leaves_published_rank_error_bytes_immutable():
+    mailbox = MpiGroupMailbox.create(world_size=1)
+    try:
+        mailbox.publish_ready()
+        mailbox.write_request(
+            sequence_id=1, opcode=MailboxOpcode.TASK, target=MailboxTarget.RANK, target_rank=0, payloads=(b"task",)
+        )
+        mailbox.accept_request(last_sequence_id=0)
+        mailbox.fail_request(sequence_id=1, errors=(MpiRankError(0, "Error", "original 106"),), terminal=False)
+        before = mailbox.terminal_reason()
+        mailbox.launcher_exited(-9)
+        assert mailbox.request_state is MailboxRequestState.TASK_FAILED
+        size = mailbox._read_u32(mailbox_mod._OFF_ERROR_BYTES)
+        assert mailbox._read_bytes(mailbox_mod.MAILBOX_ERROR_OFFSET, size).decode() == before
+        assert mailbox.terminal_reason() == before + "; mpirun exited unexpectedly with status -9"
+        with pytest.raises(MpiGroupError, match="original 106.*status -9"):
+            mailbox.read_result(sequence_id=1)
+        assert mailbox.group_state is MailboxGroupState.TERMINAL
+    finally:
+        mailbox.close(unlink=True)
 
 
 def test_rank_error_json_stays_parseable_when_truncated():

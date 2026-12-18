@@ -27,6 +27,7 @@ import contextlib
 import ctypes
 import operator
 import os
+import struct
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Sequence
@@ -46,11 +47,13 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     Tensor,
     TensorTransfer,
+    _StorageReceipt,
     read_args_from_blob,
 )
 
-from ._host_exports import HostSharedMemory
+from ._host_exports import HostMemfd, HostSharedMemory
 from ._shared_memory import SharedMemoryAttachment
+from .comm_domain import HostBufferMapping
 from .comm_endpoints import (
     DEVICE_AICORE,
     DEVICE_AICPU,
@@ -72,6 +75,7 @@ __all__ = [
     "BackendKind",
     "Buffer",
     "BufferLocation",
+    "FixedMemoryAddress",
     "BufferCapability",
     "BufferDescriptor",
     "CanonicalIdentity",
@@ -211,9 +215,22 @@ class BufferLocation:
 
 
 @dataclass
+class _NativeRegistration:
+    worker: Any
+    capsule: object
+    identity: CanonicalIdentity | None = None
+
+
+@dataclass
 class _SourceBufferRecord:
     snapshot: Buffer
     uses: int = 0
+    native_worker: weakref.ReferenceType | None = None
+    receipt: _StorageReceipt | None = None
+    rollback: bool = False
+
+    def live(self) -> bool:
+        return self.receipt is None or (not self.rollback and self.receipt.live)
 
 
 class _DeviceBufferSource:
@@ -237,7 +254,9 @@ class _DeviceBufferSource:
         if not self._alive():
             raise ValueError("Buffer location is not a live device context in this process")
 
-    def wrap(self, address: int, nbytes: int, access: AccessMode) -> Buffer:
+    def wrap(
+        self, address: int, nbytes: int, access: AccessMode, *, native_owner: _NativeRegistration | None = None
+    ) -> Buffer:
         self._check_process()
         if any(isinstance(value, bool) for value in (address, nbytes)):
             raise TypeError("Buffer.wrap requires integer address and nbytes")
@@ -248,9 +267,15 @@ class _DeviceBufferSource:
             raise ValueError("Buffer.wrap requires a valid access grant")
         with self._lock:
             self._check_context()
-            for record in self._records.values():
+            for record in tuple(self._records.values()):
                 other = record.snapshot
                 if address < other.base + other.nbytes and other.base < address + nbytes:
+                    if record.receipt is not None:
+                        if record.rollback and not record.uses and native_owner is not None and record.receipt.live:
+                            record.receipt.release(native_owner.worker._chip_worker)
+                        if record.receipt.inactive:
+                            del self._records[other.identity]
+                            continue
                     raise ValueError("Buffer.wrap range overlaps a live Buffer; derive another Tensor view")
             identity = self._allocator.burn_identity()
             handle = wrap_device_malloc(
@@ -263,16 +288,41 @@ class _DeviceBufferSource:
             )
             snapshot = replace(handle)
             snapshot.freeze_descriptor()
-            self._records[identity] = _SourceBufferRecord(snapshot)
+            record = _SourceBufferRecord(snapshot)
             handle._source_registration = (self, identity)
-            return handle
+            if native_owner is None:
+                self._records[identity] = record
+                return handle
+            worker = native_owner.worker
+            record.native_worker = weakref.ref(worker)
+            receipt = record.receipt = _StorageReceipt()
+            record.rollback = True
+            try:
+                self._records[identity] = record
+                worker._chip_worker._adopt_device_storage(native_owner.capsule, address, nbytes, receipt)
+                # Publish the rollback key before unlocking can interrupt handle delivery.
+                native_owner.identity = identity
+                record.rollback = False
+                return handle
+            except BaseException as primary:
+                if native_owner.identity is not None:
+                    raise
+                record.rollback = True
+                try:
+                    if receipt.live:
+                        receipt.release(worker._chip_worker)
+                except BaseException as cleanup:
+                    raise primary from cleanup
+                if receipt.inactive:
+                    self._records.pop(identity, None)
+                raise
 
     def validate(self, identity: CanonicalIdentity, descriptor: BufferDescriptor) -> None:
         self._check_process()
         with self._lock:
             self._check_context()
             record = self._records.get(identity)
-            if record is None:
+            if record is None or not record.live():
                 raise ValueError("Buffer source registration is released")
             if descriptor != record.snapshot.to_descriptor():
                 raise ValueError("Buffer descriptor does not match its source registration")
@@ -286,8 +336,8 @@ class _DeviceBufferSource:
             for index in range(args.tensor_count()):
                 desc = args.tensor(index).buffer
                 record = self._records.get(desc.identity)
-                if record is None:
-                    if desc.identity in attached:
+                if record is None or not record.live():
+                    if record is not None or desc.identity in attached:
                         raise ValueError("Buffer source registration is released")
                     continue
                 if desc != record.snapshot.to_descriptor():
@@ -306,7 +356,19 @@ class _DeviceBufferSource:
     def live(self, identity: CanonicalIdentity) -> bool:
         self._check_process()
         with self._lock:
-            return identity in self._records
+            record = self._records.get(identity)
+            return record is not None and record.live()
+
+    def rollback_registration(self, identity: CanonicalIdentity) -> None:
+        self._check_process()
+        with self._lock:
+            record = self._records.get(identity)
+            if record is None:
+                return
+            record.rollback = True
+        # Reacquire a valid Worker lease outside the source lock. A refused
+        # close leaves the registration unavailable until an overlapping retry.
+        self.close(identity)
 
     def close(self, identity: CanonicalIdentity) -> None:
         self._check_process()
@@ -316,6 +378,22 @@ class _DeviceBufferSource:
                 return
             if record.uses:
                 raise RuntimeError("Buffer has in-flight or unproven device uses; close is not a device fence")
+            if record.native_worker is None:
+                del self._records[identity]
+                return
+            worker = record.native_worker()
+        # Take the lifecycle lease before the source lock, as submission does.
+        # A new use or a concurrent close may have won in between.
+        if worker is None:
+            raise RuntimeError("Native storage Worker is no longer available")
+        with worker._operation_lease("release_device_storage"), self._lock:
+            if identity not in self._records:
+                return
+            self._check_context()
+            if record.uses:
+                raise RuntimeError("Buffer has in-flight or unproven device uses; close is not a device fence")
+            assert record.receipt is not None
+            record.receipt.release(worker._chip_worker)
             del self._records[identity]
 
 
@@ -330,7 +408,7 @@ class Buffer:
     nbytes: int
     body: bytes = b""
     owner_worker_path_id: int = 0
-    shm: SharedMemory | None = None
+    shm: SharedMemory | SharedMemoryAttachment | None = None
     base: int = 0
     # Owner-side only, never serialized into the descriptor: which next-level worker a DEVICE_MALLOC
     # backing lives on (0 for a host backing or an L2 own-device malloc). The device-pointer provenance
@@ -352,6 +430,7 @@ class Buffer:
         default=None, init=False, compare=False, repr=False
     )
 
+    _release_mpi_imports: Any = field(default=None, init=False, compare=False, repr=False)
     _host_lock: Any = field(default_factory=threading.RLock, init=False, compare=False, repr=False)
 
     _mapping_registration: tuple[HostMappingRegistry, CanonicalIdentity] | None = field(
@@ -364,18 +443,24 @@ class Buffer:
         The export retains the underlying mapping; close refuses while exports exist.
         CPU writes must finish before submitting readers of mapped device views.
         """
+        with self._pin_host_mapping() as view:
+            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
+                raise ValueError("host_view requires a readable Host grant")
+            return view.toreadonly() if self.access == AccessMode.READ else view[:]
+
+    def _pin_host_mapping(self) -> memoryview:
+        """Pin local storage for a caller that has checked its transfer direction."""
         if self.shm is not None and hasattr(self.shm, "_check_pid"):
             self.shm._check_pid()
         with self._host_lock:
             if self.closed or self.address_space != AddressSpace.HOST or self.shm is None:
                 raise ValueError("host_view requires live local Host storage")
-            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
-                raise ValueError("host_view requires a readable Host grant")
+            if not 0 <= self.nbytes <= self.shm.size:
+                raise ValueError("Host buffer extent exceeds local storage")
             memory = self.shm.buf
             if memory is None:
                 raise ValueError("host_view requires live local Host storage")
-            view = memory[: self.nbytes]
-            return view.toreadonly() if self.access == AccessMode.READ else view
+            return memory[: self.nbytes]
 
     @classmethod
     def wrap(
@@ -444,7 +529,7 @@ class Buffer:
         A failed unregister retains the sealed backing for cleanup retry. A busy
         refusal leaves healthy storage available; close is not a device fence.
         """
-        if self.backend_kind == BackendKind.VMM_WINDOW and self.shm is not None:
+        if isinstance(self.shm, HostBufferMapping):
             raise ValueError("Host domain buffers borrow shared memory; use domain.release()")
         registration = self._mapping_registration
         admission = contextlib.nullcontext()
@@ -465,6 +550,9 @@ class Buffer:
                 self.shm.seal()
             if self._mapping_registration is not None:
                 registry.close(identity)
+            if self._release_mpi_imports is not None:
+                self._release_mpi_imports(self.identity)
+                self._release_mpi_imports = None
             if self._source_registration is not None:
                 source, identity = self._source_registration
                 source.close(identity)
@@ -475,7 +563,7 @@ class Buffer:
             try:
                 shm.close()
             finally:
-                if not self.unlinked:
+                if not self.unlinked and not isinstance(shm, SharedMemoryAttachment):
                     shm.unlink()
                     self.unlinked = True
             self.shm = None
@@ -492,6 +580,33 @@ def _owned_host_release(buffer_ref):
             registry, identity = buffer._mapping_registration
             registry.check_unregistered(identity)
         yield
+
+
+def create_host_fd_buffer(
+    identity: CanonicalIdentity, nbytes: int, access: AccessMode = AccessMode.READWRITE, fd: int | None = None
+) -> Buffer:
+    """Create an owner or a forwarding rank's independent reference to the same anonymous file."""
+    if nbytes <= 0:
+        raise ValueError("Host FD size must be positive")
+    shm = HostMemfd(nbytes, fd)
+    try:
+        buffer = Buffer(
+            identity=identity,
+            address_space=AddressSpace.HOST,
+            access=access,
+            backend_kind=BackendKind.SHARED_FD_SLICE,
+            nbytes=nbytes,
+            body=struct.pack("<IIQ", os.getpid(), shm.fileno(), 0),
+            shm=shm,
+            base=_shm_base_addr(shm),
+            unlinked=True,
+        )
+        buffer_ref = weakref.ref(buffer)
+        shm._release_guard = lambda: _owned_host_release(buffer_ref)
+        return buffer
+    except BaseException:
+        shm.close()
+        raise
 
 
 def create_host_shared_buffer(
@@ -524,6 +639,56 @@ def create_host_shared_buffer(
     buffer_ref = weakref.ref(buffer)
     shm._release_guard = lambda: _owned_host_release(buffer_ref)
     return buffer
+
+
+@dataclass(frozen=True)
+class FixedMemoryAddress:
+    """Byte address within a platform-owned window. The owning Worker retains its backing."""
+
+    _window: Buffer = field(repr=False)
+    _offset: int = 0
+
+    def __post_init__(self) -> None:
+        if self._window.closed:
+            raise ValueError("fixed memory window is closed")
+        if not 0 <= self._offset <= self._window.nbytes:
+            raise ValueError("address exceeds the fixed memory window")
+
+    @property
+    def identity(self) -> CanonicalIdentity:
+        """The window's registered identity, shared by every byte offset."""
+        return self._window.identity
+
+    @property
+    def base(self) -> int:
+        """The address on the owning device."""
+        return self._window.base + self._relative_offset(0)
+
+    @property
+    def nbytes(self) -> int:
+        """Number of bytes from this address to the end of the window."""
+        return self._window.nbytes - self._relative_offset(0)
+
+    def _relative_offset(self, byte_offset: int) -> int:
+        if self._window.closed:
+            raise ValueError("fixed memory window is closed")
+        offset = operator.index(byte_offset)
+        if offset < 0 or offset > self._window.nbytes - self._offset:
+            raise ValueError("byte offset exceeds the fixed memory window")
+        return self._offset + offset
+
+    def __add__(self, byte_offset: int) -> FixedMemoryAddress:
+        return FixedMemoryAddress(self._window, self._relative_offset(byte_offset))
+
+    def tensor(
+        self,
+        shapes: Iterable[int],
+        dtype: int | DataType,
+        strides: Iterable[int] | None = None,
+        byte_offset: int = 0,
+    ) -> Tensor:
+        """Construct a Tensor with the whole backing descriptor and the accumulated byte offset."""
+        return self._window.tensor(shapes, dtype, strides, self._relative_offset(byte_offset))
 
 
 def re_export(source: BufferDescriptor) -> Buffer:
@@ -737,13 +902,10 @@ def wrap_vmm_window(
     access: AccessMode = AccessMode.READWRITE,
     owner_worker_id: int = 0,
 ) -> Buffer:
-    """Wrap a domain-window-carved device VA as a ``VMM_WINDOW`` ``Buffer``.
+    """Wrap an address in a comm-domain or fixed device window as a ``VMM_WINDOW`` buffer.
 
-    A comm domain's per-rank window is device memory carved by ``allocate_domain``; each named buffer
-    slice is one such backing. The backend body is the device VA (u64 LE); the consumer materializes to
-    that VA with no mapping. The VA is valid only on the chip that owns the window, so a tensor over this
-    buffer must be dispatched only to that chip (``owner_worker_id``). Unlike ``DEVICE_MALLOC`` it is
-    not freed by ``worker.free`` — the domain owns its lifetime and reclaims it at ``release_domain``.
+    The owner rank selects the chip that resolves a tensor backed by this device VA. A comm domain
+    reclaims its slices at ``release_domain``. The Worker closes its fixed device windows on teardown.
     """
     identity = CanonicalIdentity(owner_instance_id, buffer_id, generation)
     return Buffer(
@@ -1002,9 +1164,14 @@ def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
     fd = int.from_bytes(body[4:8], "little")
     if pid == os.getpid():
         return True
+    return _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd) or (
+        context.exec_parent == (bytes(desc.identity.owner_instance_id), pid) and os.getppid() == pid
+    )
+
+
+def _has_inherited_host_fd(context: ImportContext, owner: bytes, pid: int, fd: int) -> bool:
     return any(
-        owner == bytes(desc.identity.owner_instance_id) and producer == pid and fd in fds
-        for owner, producer, fds in context.shared_heap_files
+        owner == expected and producer == pid and fd in fds for expected, producer, fds in context.shared_heap_files
     )
 
 
@@ -1017,11 +1184,12 @@ def _shared_mapping_key(desc: BufferDescriptor) -> tuple[bytes, int, int]:
     )
 
 
-def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | None]:
+def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAttachment]:
     """Map the named POSIX shm object into this process."""
     name = desc.body.decode("utf-8")
     try:
-        shm = SharedMemory(name=name)
+        # An MPI importer has its own resource tracker. Only the creating process may unlink.
+        shm = SharedMemoryAttachment.from_name(name)
     except FileNotFoundError as exc:
         # The owner unlinks on release, so a missing name is the expected shape of "this identity
         # was released", not a corrupt descriptor. Naming both the identity and that reading
@@ -1039,7 +1207,7 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | N
         raise ValueError(
             f"ImportRegistry: shm object {name!r} is {shm.size} bytes, short of the {desc.nbytes} its descriptor claims"
         )
-    return _shm_base_addr(shm), shm
+    return shm.address, shm
 
 
 # One resolver per mechanism, so a mechanism shared by several backends is carried out once.
@@ -1077,6 +1245,7 @@ class ImportedBuffer:
     capabilities: frozenset[BufferCapability] = frozenset()
     mapping_offset: int = 0
     mapping_key: tuple[bytes, int, int] | None = None
+    staged_view: memoryview | None = None
 
 
 @dataclass
@@ -1084,7 +1253,9 @@ class MappedArg:
     """A Python compute (sub-worker) task arg: a ``Tensor`` materialized into this process, exposing a
     ``buffer`` at the view origin plus the view geometry. The callable computes with e.g.
     ``torch.frombuffer(arg.buffer, dtype=<from arg.dtype>, count=prod(arg.shapes))`` — reads/writes
-    land in the shared backing the owner sees, except when the descriptor's ``access`` is
+    for a shared-backed argument are visible to its owner. Staged arguments use a private
+    copy whose writable views reach the parent on successful completion. Failed tasks discard
+    staged writes. The view is read-only when the descriptor's ``access`` is
     ``AccessMode.READ``, where ``buffer`` is a read-only view (a ``FORK_COW`` backing's writes are
     invisible to the owner and are the reason ``access`` is forced to ``READ`` for it).
     """
@@ -1100,7 +1271,9 @@ class MappedArg:
         """A memoryview over the mapped backing at this view's origin (``byte_offset``); read-only
         when the descriptor's ``access`` is ``AccessMode.READ``."""
         ib = self.imported
-        if ib.shm is not None:
+        if ib.staged_view is not None:
+            base = ib.staged_view
+        elif ib.shm is not None:
             base = ib.shm.buf
             assert base is not None
             if ib.mapping_key is not None:
@@ -1189,6 +1362,7 @@ class ImportContext:
     device_owner_instance_id: bytes | None = None
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
+    exec_parent: tuple[bytes, int] | None = None
 
 
 class ImportRegistry:
@@ -1264,7 +1438,15 @@ class ImportRegistry:
             shm = self._shared_backings.get(mapping_key)
             created = shm is None
             if shm is None:
-                shm = SharedMemoryAttachment(fd)
+                owner, pid, fd = mapping_key
+                if pid == os.getpid() or _has_inherited_host_fd(self._context, owner, pid, fd):
+                    shm = SharedMemoryAttachment(fd)
+                else:
+                    backing_fd = os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR | os.O_CLOEXEC)
+                    try:
+                        shm = SharedMemoryAttachment(backing_fd)
+                    finally:
+                        os.close(backing_fd)
             if mapping_offset > shm.size or desc.nbytes > shm.size - mapping_offset:
                 if created:
                     shm.close()
@@ -1304,6 +1486,11 @@ class ImportRegistry:
                 base, space = self.host_mappings.resolve(tensor)
                 resolved.append((base, space, int(TensorTransfer.NONE)))
             else:
+                if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+                    host_base = self.host_mappings.resolve_host_fd(tensor)
+                    if host_base is not None:
+                        resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
+                        continue
                 imported = self.materialize(tensor.buffer)
                 resolved.append((imported.base, int(imported.address_space), int(transfer)))
         return resolved

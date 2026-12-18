@@ -5,39 +5,65 @@ A5 Scalar-side publication follows the [shared hardware and scheduling premises]
 How an onboard run's completion is established, who owns the resources that
 establish it, and what runs queued on the same streams may rely on.
 
+Each prepared execution retains its own last boundary observation. It starts
+pending, moves with the execution, and remains available after the slot's fence
+is retired and rearmed. A successful stream synchronization can prove physical
+completion independently. A late observer never queries a successor's events.
+
 ## Initial publication of the run-result region
 
-Each live call retains its epoch's result region through observation,
-independently of its reusable execution slot. `RunResultStorage` keeps the call's
-read state and a `ReportedPool` lease: the run's finalize ends its internal
-lease, an external retain adds one, and the pool releases the region only when
-both are gone. Late observers never read the successor's result address.
-Sequential finalized calls can reuse the idle region, while overlapping
-observations or model references keep their own pool allocation until the last
-lease ends.
+Each onboard `KernelArgsHelper` holds its own optional `OnboardRunResult`.
+The result owns the host read state and a noncopyable device lease. Moving
+the helper transfers the result. Releasing the launch view leaves the result
+available for late observation, even after the execution slot is reused.
+`HostApi` reads only its bound host region. Without one it returns no
+payload. A slot lookup could return a successor's result. The A5 Calendar
+recovery callback pins the same result during device readback. While a
+publisher may still be active, the callback reads the four-byte verdict
+first. Only a committed failure permits the subsequent detail copy.
+
+The runner retains outstanding results for checked close, including those
+left by failed preparation cleanup. A bind that parks for resources precedes
+result allocation. After proof of last use the runner returns reusable
+storage to `ReportedPool`, which keeps at most one idle region. The pool also
+holds failed allocation outputs awaiting checked free on their originating slot.
+
+Context close first reads all required replay evidence. A read failure keeps
+every lease for retry. Once those reads succeed, each successful free retires
+its own lease. A failed free leaves the lease and its observed evidence with
+the call so a close retry can finish without repeating the read. Device reset
+invalidates the addresses and skips individual frees.
+
+Peer cancellation uses a host-written flag on a separate cache line in
+the live call's result storage. The A2/A3 TMR scheduler invalidates that line
+before polling. The host may post a request before the first callback, so
+device initialization leaves the flag alone. Once a transfer is attempted,
+even if the copy reports an error, the host keeps that allocation through
+last use and excludes it from the idle cache. The terminal
+record covers both the TMR error tail and the optional retirement details,
+so the host validates their publication together.
 
 Program execution retains its structured result record. Kernel execution
 requests that record when any diagnostic in its own `CallConfig` is enabled;
-DFX-off eager and captured Kernel calls have no private record. Their existing
-nonzero run epoch still identifies the invocation and Core reports. A zero
-result address means no private publication, independently of that identity.
+DFX-off eager and captured Kernel calls have no private record. A zero
+result address disables private publication. AICPU binds each invocation
+when its entry gate admits the callback group.
 Required terminal handoff, signed callback errors and explicit RTS observation
 remain part of execution without a private record.
 
-Kernel context initialization reserves mandatory execution resources before
-warming the initial granted result caches. Only an allocation returning the
-explicit out-of-memory status with no address may leave an optional cache
-missing; other allocation and initialization-copy errors still fail init.
-A requested capture preparation requires initialized backing and refuses before
-publication when it is unavailable. Program and requested eager preparation
-retain strict lazy initialization. No request silently falls back to no record.
+Preparation initializes a cold `NativeInvocationResultStorage` once. When
+reacquiring idle storage it clears just the four-byte verdict before exposing
+the address, preserving replay evidence even if the next launch fails before
+AICPU entry. A failed copy leaves the lease unreadable and available for
+checked retry. Diagnostic capture prepares its allocation before recording.
 
-For a requested record, cold preparation initializes
-`NativeInvocationResultStorage` once, including its result prefix and private
-replay-evidence tail. Device entry invalidates the current publication before
-every execution. This does not add a host reset task to the captured sequence
-or erase evidence on replay. A failed cold copy retains the original allocation
-for checked cleanup.
+Each actual device entry clears the verdict, including on replay. The last
+callback writes the status, source and optional payload, completes any
+required cache writeback, then commits the verdict with a release store and
+flushes its cache line where required. Replay adds no host reset task. If a
+replay fails before entry its prefix can still describe an earlier execution.
+The host therefore reads only the retained evidence history for a recording
+at external-use cleanup. The SDK supplies the per-call outcome.
 
 Kernel result allocation failures retain the platform's original status.
 Program preserves its existing INTERNAL allocation-failure result and lazy
@@ -75,15 +101,13 @@ result observation. Its native carrier, original streams, Program IO and error
 attribution remain owned until explicit wait/finalize or owner close.
 `RunHandle.done()` caches that call's execution completion or terminal error;
 it does not observe SDK success or deliver Program outputs. A later explicit
-wait can still observe subsequent work queued on the same streams.
+wait can still observe subsequent work queued on shared streams. A3 Program
+early enqueue instead leases an exclusive stream pair through observation.
 
-The pipeline depth therefore bounds concurrent *execution*, not the worker's
-host footprint: a retired call leaves the depth while keeping its carrier and
-staging, so the retained set grows with the number of results a caller has not
-taken. That is not a leak — each one is a result its handle still entitles the
-caller to — and it is deliberately uncapped, because capping it would reinstate
-the wait-before-refill coupling this separation exists to remove. Program
-staging pressure reclaims through the typed resource-wait path, which delivers
+The current admission capacity bounds new leases. A retired call
+can still hold its carrier and staging until the caller collects its result.
+The retained set can grow with the number of outstanding results.
+Program staging pressure triggers the typed resource wait, which delivers
 an older completed call to free its backing; a caller-owned-IO workload reaches
 no such pressure, so `ChipWorker.unobserved_completed_run_count` and its
 `..._high_water` peak are what make the retained set visible before it becomes
@@ -100,9 +124,32 @@ remain result-terminal, as does public L3 `RunHandle.done`.
 
 Explicit wait requests observation, including when the request precedes task
 publication. Eligible installed activations reach the child before it enters a
-blocking observer. Idle or entry-pressure delivery and close also finish retained
-results; physical progress never requires a whole-stream observation merely to
-admit a successor. One-resource-set and staged execution use the same child loop.
+blocking observer. Before calling the observer, the child also rechecks request
+frames so that publication during native preparation or launch can reach the
+same admission loop. For local A2/A3 TMR runs, the child can continue receiving frames
+while the requested run still executes. The first observation of the running
+front sets its native progress deadline. Later polling and cleanup use that
+same deadline, so retrying an observation cannot extend the budget. A run
+that exhausts the budget keeps its ownership until last use is proved.
+Idle or entry-pressure delivery and close also finish retained results.
+Physical progress never requires a whole-stream observation simply to admit a
+successor. One-resource-set and staged execution use the same child loop.
+
+When a Program runs on the runner's shared bootstrap streams and someone is
+waiting for its result, the lane finishes its stream-wide observation before
+launching the next call onto the idle lane. A successor may still prepare.
+Independent streams, caller-owned submissions and already launched successors
+keep their normal progress order.
+
+A5 Program Calendar submissions on the owned stream pair attach a fault watch
+to each prepared execution. Each registration has independent notice and
+readback deadlines, even when observations overlap on a reused slot. A recovery
+callback reads device state outside the recovery lock. Until it returns, polling
+defers retirement and blocking cleanup waits for that watch. A stream-wide SDK
+error also waits for pending watches on the pair. The observer retains its SDK
+result and a retired predecessor keeps its own physical completion proof.
+Shutdown joins the recovery worker and settles outstanding watches before
+releasing the device monitor.
 
 A still-unobserved call that the lane already rejects does not publish Program
 HOST outputs during finalization. The internal finalization operation receives
@@ -117,6 +164,10 @@ completion does not replace strong error observation or Program output delivery.
 A host wait deadline and the configured RTS stream-synchronization budget are
 separate limits; this host protocol does not change either timeout budget.
 
+Hierarchical callers can additionally require [explicit predecessor
+success](hierarchical-success-dependencies.md), including outer-runtime cleanup
+and output publication, before activating a prepared successor.
+
 ## Stream binding
 
 `PreparedExecution::streams` records the actual AICPU/AICore handles at launch,
@@ -126,18 +177,54 @@ that binding. The handles borrow their lifetime from the existing owner: A2/A3's
 `RunStreamPair` retains active execution owners and separate references to the
 original Core stream for live observers. Stale code can replace the current Core
 stream after physical retirement while an old observer keeps its handle alive.
+The A3 stream-pair pool retains these same owners per selected pair.
 A5 retains its bootstrap streams for owned execution and its kernel-context
 streams for borrowed execution until runner teardown. Preparing a successor does not select
 or replace a stream.
 
+A5 keeps progress in `PreparedExecution::device_progress`. The lane publishes
+transitions with release stores and observers use acquire loads. Moving the
+execution transfers its progress and physical completion proof. Reusing a
+resource slot leaves the retired execution's proof available to its observer.
+
+A partial launch can require a drain while still `Enqueuing`. Only a
+`Submitted` execution with live resources queries its fences. A successful
+query publishes `DeviceComplete`, so a successor's stream abort cannot erase
+the predecessor's proof. Cleanup publishes `Drained` even on failure, and
+polling a drained execution checks `physical_complete`. Caller-owned
+submissions stay `Idle` because the caller observes completion.
+
 On an execution failure, an owned Program context keeps its bounded device drain
 and reset policy. A borrowed kernel context is poisoned without a device-wide
-drain or reset; the caller owns device recovery. The native eager entry
+drain or reset; the caller owns device recovery. The native entry
 `simpler_launch_run_on_stream` binds a borrowed caller stream to an already
 prepared run. Public `Worker.init(borrowed_context_generation=...)` and
-`Worker.submit(..., caller_stream=...)` use this same native path. Kernel capture uses the same launch entry with explicitly retained preparation
-resources; Program remains eager-only. The [capture execution contract](native-capture-common-contract.md)
+`Worker.submit(..., caller_stream=...)` use this same native path. Caller-owned
+Kernel submissions use `simpler_prepare_caller_run` and
+`simpler_submit_run_on_stream` over the common preparation and launch machinery,
+retaining the original run through all model uses when recorded.
+Program has no eager/capture mode selection. The [capture execution contract](native-capture-common-contract.md)
 specifies preparation purpose, recording behavior and support limits.
+
+### A3 Program stream ownership across refill
+
+For a joinable Program invocation with no caller stream, both A3 runtimes lease
+an exclusive AICPU/AICore pair at launch. A physical END releases the execution
+slot but not this lease. Only release of both the physical submission owner and
+the retained call's stream lease makes the pair available for reuse. As a result,
+the strong SDK observation of N does not wait for N+1 merely because N+1 is
+queued behind it. The existing whole-operator event dependency on the successor's
+AICPU stream, followed by the CPU-to-Core fork, still serializes execution of
+the two operators. An event never becomes an SDK success verdict.
+
+Pairs are created lazily, then reused. Their high-water mark follows outstanding
+stream-owning calls, not physical slot identities or total invocations. The L3
+retained-entry capacity already bounds live carriers; direct clients retaining
+unobserved results may keep more pairs, just as they retain result backing.
+Code publication marks all pairs stale; recovery, checked destruction and
+reset abandonment cover every owned pair. Kernel, caller-stream, A5 and ordinary
+non-joinable paths retain their existing stream contract. This separates
+queue-local waiting, not device-wide failures.
 
 ## Borrowed caller ordering
 
@@ -204,7 +291,7 @@ before retirement. The helper still supports a distinct caller, whose queued
 exit wait holds the AICPU boundary reference until its tail completes. No caller
 stream is owned, destroyed, reset or assigned a new failure policy by this helper.
 
-Ordinary program launch without a caller retains its owned stream pair. A
+Ordinary non-joinable Program launch without a caller retains the shared pair. A
 publication or an earlier cross-run dependency uses the same CPU-to-Core fork;
 a cached descriptor with no caller and no preceding dependency queues neither
 a copy nor a fork. Timing marks do not substitute for these ordering edges.
@@ -223,11 +310,12 @@ callers cannot consume output merely because launch returned an error.
 The entry validates the current borrowed RTS context. Caller-owned Kernel
 preparation checks read-only HOST controls before orchestration. The original
 run holds live resources until the last use on any execution stream. Program
-capture is refused before changing caller or claim state. The common eager launch
-publishes its Runtime descriptor asynchronously on the actual AICPU stream;
-its entry fork orders the AICore reader behind that copy. The slot retains a
-pinned immutable source through run retirement. A copy attempt marks Partial
-before entering RTS, so enqueue failure cannot acquire a no-submission receipt.
+capture is refused before changing caller or claim state. RTS carries the Runtime
+descriptor in the AICPU launch packet. When the launch includes prerequisite
+copies, the entry fork also orders the AICore reader after those copies. The
+slot retains any pinned publication source through run retirement. A copy
+attempt marks Partial before entering RTS, so enqueue failure cannot acquire
+a no-submission receipt.
 The two kernel boundaries consume an ordinary publication fork; unproven partial
 work requires bounded private-stream discharge or quarantine. Bulk HBG arena
 publication and DFX writes retain their own synchronization. The compatibility
@@ -246,14 +334,22 @@ internal binary-path/logging adapter and executes through the existing native
 run lane. `Worker`'s operation lease and owner-thread close checks remain the
 direct L2 lifecycle authority.
 
+On A2/A3 and A5, direct L2 uses the same resource checks for owned and
+borrowed contexts. The native lane reads the current admissible capacity
+before assigning a slot. Both Program and Kernel runs may join a predecessor
+when the runtime supports it, the two runs retain the necessary storage,
+and the streams and diagnostic resources are available. Register external
+allocations through `Worker.register_device_storage`. An address alone
+provides no ownership proof. The predecessor's whole-operator event orders
+the new run on the device.
+
 The direct `ChipWorker::submit_chip_run` / internal `_submit_chip_run_direct`
-entry accepts an optional caller stream. The lane validates it before admitting
-or preparing any new run. A successful return guarantees actual enqueue, not
-merely a prepared handle: it tries the existing joined-launch route, and drains
-a predecessor before launch if that route declines or the configured launch
-depth is one. Launch errors are thrown before returning instead of being deferred
-to the handle. Without a caller stream, the existing prepared-successor behavior
-is unchanged.
+entry accepts an optional caller stream. Both routes attempt an ordered
+launch as soon as the run is ready. With a caller stream, the lane validates
+the stream before admission and must enqueue the work before returning.
+If a join is unavailable it drains the predecessor first and surfaces launch
+errors immediately. Without a caller stream, a prepared successor can wait
+in the lane until it becomes eligible.
 
 The stream is recorded on that run, including a declined join's ordinary-launch
 fallback. Poll/wait/finalize and argument borrows remain the lane's existing
@@ -318,12 +414,16 @@ eager calls. Captured-graph ownership remains a separate requirement.
 
 A failed preparation is a distinct terminal outcome. Only a rollback that
 released its bindings, execution preparation and saved resource plan publishes
-its host-slot release marker with the attempt's run_epoch. ChipWorker consumes
-that exact epoch and reports `RunPreparationRefused`. The lane releases that
-run's caller borrow, and Python releases that invocation's source reservation.
-Unknown or stale release state retains borrows and poisons lane admission;
-carrier destruction alone is not release evidence. Resource-wait flow control
-keeps its existing live plan and is not a terminal release verdict.
+a release marker in the destroyed host carrier. The call owns its storage
+exclusively. ChipWorker checks the original context and storage addresses and
+consumes the marker once before it can return the storage to the slot. A new
+prepare discards an unconsumed marker before descriptor checks. A copied
+marker, an uncertain cleanup or zeroed storage cannot prove input release.
+
+On a proven refusal, ChipWorker reports `RunPreparationRefused`, the lane
+releases that run's caller borrow and Python releases that invocation's source
+reservation. Unknown release state retains borrows and poisons lane admission.
+A resource wait keeps the live plan and its borrows for retry.
 
 A launch setup failure uses the same release verdict only after an explicit
 `NotStarted` result and successful finalize. The platform clears this proof
@@ -343,6 +443,14 @@ failure-isolation rules decide retirement. Partial results and backend
 exceptions close runner admission through the same policy, after the owner
 is installed. A failing recovery policy cannot discard the owner or replace
 the launch rc. An exception or missing receipt is never a no-submission proof.
+
+In A2/A3 and A5 simulation, `PreparedExecution` owns the result region,
+invocation evidence and peer cancellation word at a stable address. A launch
+retry keeps that object. Once launched, `ActiveExecution` keeps it and a
+reference to the context lease through finalization. Physical retirement
+can return the pipeline slot while the original `HostApi` still reads the
+same region. The committed verdict validates the record. The context can
+close once all execution owners have released their references.
 
 ## Callable registration and execution mode identity
 
@@ -471,6 +579,11 @@ propagation on hardware.
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those
 same events under the existing timeout when admission needs physical capacity.
+On A2/A3 the blocking observer then waits up to the configured stream timeout
+to retire the named stream-pair owner. A lock timeout retains the execution for
+a later attempt. Its stream lease and slot remain held through diagnostics.
+The active execution retains its own proof of stream-owner retirement so a
+later poll can resume cleanup even after a joined run retires on the pair.
 Neither operation synchronizes the whole streams or consumes a semantic result.
 An event/observer error without independent stop proof retains unknown debt.
 
@@ -484,6 +597,13 @@ the same workspace allocator and budget. Live-call facts remain until their IO
 and bindings end; they are not an automatic result cache or a new depth quota.
 Ordinary finalized carriers and idle result allocations remain reusable.
 
+For diagnostics, `ChipWorker.runtime_buffer_addr(run)` reads the carrier of that
+native run under the worker lock. A submitted `ChipRun` queries its own native
+handle under the lane lock. The address follows the call through slot reuse
+and physical completion. An empty, foreign, busy, isolated or finalized handle
+returns zero. A snapshot holds no lease, so a reader must keep the run from
+being finalized while dereferencing its address.
+
 For direct L2 calls, `RunHandle.done` reports own execution completion or an
 already cached terminal failure. A known true value stays true while a later
 explicit observer waits, so it does not promise an immediately nonblocking
@@ -491,6 +611,22 @@ explicit observer waits, so it does not promise an immediately nonblocking
 reclamation is safe on a failed/abandoned host future. Program host-readable
 publication follows explicit observation and successful required tensor copyback.
 Hierarchical L3 `done` remains result-terminal rather than this L2 physical-progress query.
+The chip child is the single owner of mailbox admission and native lane progress.
+A parent's observation request is sticky, not a command to block the child:
+while physical completion is pending, the child continues to stage and activate
+new frames. The requested executing head advances the runtime's existing
+physical wait in order: peer-cancel progress (where supported), AICPU and AICore
+completion Events, caller-tail proof and queued-wait proofs. Each pending
+synchronization owns its own budget from the resolved runtime configuration;
+one Event's time is not charged to the next. Repeated polls do not renew a
+pending operation's budget. At expiry, the runtime queries the actual Event
+wait verdict with a bounded positive SDK wait; it does not fabricate an SDK
+error or assert physical END. Ordinary pending progress is nonblocking.
+When observation fails, the lane retains the runtime error, poisons admission
+and enters the existing native error/finalization path without Program output
+delivery. Failed cleanup retains its native ownership.
+Physical END returns execution credit; the strong observer still establishes
+the semantic result and completes required output delivery before terminal publication.
 The hierarchical Program child calls `ChipRun._raise_if_failed()` before sending
 its completion message; that result-delivery step can synchronize streams. It is
 separate from native physical progress and is not a Kernel progression gate.
@@ -591,56 +727,29 @@ later stream faults, and capture/replay lifetime ownership remain separate work.
 cache semantic success from event or nonblocking-query success. Explicit
 wait/result can therefore surface an error even after a completed poll.
 
-### Measured: the verdict read does wait, and the record read does not
+### Reading a completed run while its successor executes
 
-The earlier record-authority implementation measured that a stream verdict
-read can wait for a successor. Those retained measurements are on a2a3, both runtimes — by `tests/st/run_retention`, which reaches a
-controlled state (a predecessor complete and read but not finalized, while
-its successor executes on the same streams) through the fixture
-in `src/common/platform/onboard/host/run_retention_probe.h`.
+The `tests/st/run_retention` fixture keeps a completed predecessor's result
+available while its successor runs on the same AICPU and AICore streams.
+A single AIV task signals that the successor has started and waits for the
+Host to release it. The probe checks that the successor's fence is Pending.
+In the direct-read case it reads the predecessor's record, checks Pending
+again, then releases the successor. In the control it releases the successor,
+synchronizes both streams and checks for Complete. Both cases also verify
+that the predecessor's record yields a successful outcome. A device-side
+timeout fails the test if the Host cannot release the task.
 
-Two arms over one sequence, differing only in whether `sync_stream_pair` runs
-before the predecessor's result is read:
+The earlier workload-based fixture produced these measurements on A2/A3:
 
 | Arm | Successor's boundary, before → after the read | Successor's drain afterwards |
 | --- | --------------------------------------------- | ---------------------------- |
 | read the published record directly | Pending → **Pending** | 476 µs |
 | `sync_stream_pair` first (the fallback shapes' path) | Pending → **Complete** | 17 µs |
 
-**The Pending reading is the whole proof, and it is one-sided.** A read that
-waited for the successor could not have produced it, so an observed Pending
-settles the question. `Complete` does not settle the converse — the successor may
-simply have finished on its own — and the drain does not separate those two
-causes: a drain costs time on an already-finished run too, which is exactly what
-the control arm's 17 µs measures. The drain column is a cross-arm comparison, not
-a per-sample discriminator.
-
-What does separate them is the read's own cost, measured twice on the same box.
-A read that waits for the successor absorbs that successor's remaining device
-work, so it cannot come out near the same read with nothing in flight — and the
-successor's residency is the arm's to set, since the workload is a task count
-passed as an argument rather than a constant compiled into the orchestration.
-`tests/st/run_retention` therefore treats a `Complete` attempt as inconclusive,
-escalates the successor's task count so the next attempt has more window, and
-reports a `Complete` reached by a read that cost several times the unblocked
-baseline as the read-ordering regression it is. It fails as "never observed"
-only when the escalation is exhausted with every read at its ordinary cost.
-
-The escalation's ceiling is half the default 16384-slot ring task window. A
-single scope cannot fill that window — fanout references are released only at
-scope_end, so a scope reaching the cap reports `SCOPE_DEADLOCK` instead of
-running; measured on `tensormap_and_ringbuffer`, which admits 12288 tasks in one
-scope and refuses 16384.
-
-So:
-
-- **the record read is successor-independent** — 11–13 µs, flat across runtimes
-  and across successor size, and it yields a decided verdict rather than merely
-  returning early;
-- **the retained synchronize costs 283–429 µs with a successor in flight**, which
-  on `host_build_graph` is 3.6× the entire candidate drain (≈77 µs). It scales
-  with the successor's work where the candidate drain does not, which is the
-  argument in one line.
+The record read took 11–13 µs across both runtimes and the successor sizes
+tested. Synchronizing with a successor in flight took 283–429 µs. On
+`host_build_graph` it took 3.6× as long as the entire direct-read drain
+(about 77 µs).
 
 The rule combining the two channels into one outcome is
 `decide_run_execution` (`host/run_outcome_decision.h`), which is pure and covered
@@ -661,7 +770,7 @@ The events are runner-owned per pipeline slot rather than created per run.
 `aclrtResetEvent`, so one pair can serve every run a slot hosts; creating and
 destroying a pair per run would add four device calls to every dispatch and buy
 nothing. This is the same arrangement as the slot's `SlotPersistentArgs` device
-blocks and its retained graph-definition block.
+blocks and its retained Graph image block.
 
 What keeps that safe is that the *facts* are not slot-scoped. Every read and
 mutation on the fence carries the run's `NativeRunIdentity`, so a poller holding
@@ -742,6 +851,8 @@ storage last-use dependency, not a check of the predecessor's semantic result.
 3. Commit the reference once the wait is attempted, including an API error that
    does not prove refusal. A reservation may be revoked only before submission.
 4. Release the reference exactly once, after its own CPU proof event is observed.
+   If the successor retires first it checks this event itself. Its descriptor
+   can then be reused while the predecessor still awaits host retirement.
    An unproved CPU cross-run wait survives generic predecessor-pair quiescence;
    without actual stream provenance that fallback cannot establish consumption.
    Unknown completion retains the reference and refuses unsafe reuse/release.
@@ -750,36 +861,21 @@ A verified device reset can invalidate device references. Terminal quarantine
 instead retains backing with unknown use and stops admission. Neither makes an
 ordinary event or successful pair sync a cross-run retirement proof.
 
-A reference *is* a count, and there is exactly one way to get a count wrong:
-decrement one that is not yours. Every rule below closes one route to that.
+The fence records whether its AICPU event covers both kernels under the same
+lock as the event record. Rearming clears that fact. A slot number, dispatch
+ID or lease generation can repeat and cannot prove that the wait was queued.
 
-- **The token moves, never copies, and a move empties the source.** Two tokens
-  naming one reference would each be releasable, and the second release would
-  consume some other live wait's count. Move assignment is deleted rather than
-  allowed to overwrite — and so silently drop — a live destination token.
-- **The token carries the fence and the arming it was minted against, and every
-  mutation re-checks both.** The counters are per boundary role, so a token
-  offered to the wrong fence, or to the right fence after it re-armed for a
-  later run, would otherwise decrement whichever counter happened to share its
-  two roles. Both are refused.
-- **A fence holding any reservation or committed reference refuses `arm`,
-  `record`, `retire` and `release`.** The first three keep it from re-recording
-  an event a queued wait still names; `release` is the last place the event
-  could be destroyed under one, so it is guarded rather than trusted, and leaves
-  handles and counters intact for a caller that has since released.
-- **Only a verified reset may drop a count without a per-stream proof, and it
-  does so wholesale.** `abandon()` invalidates the generation and its counts
-  together. Tokens still held against it then name counters that are gone, and
-  `discard_stale_wait_reference` is how their holders drop them. Only the fence
-  that minted a token may judge it stale, and it refuses two cases rather than
-  one: a token it still recognises is current, so emptying it would leak the
-  count it holds; and a token *another* fence minted is not stale here either —
-  emptying it would strand the count over there, leaving that fence blocked from
-  retiring with no token left to release it. "Not mine" and "no longer live" are
-  different questions.
-- **`NotStarted` kernels do not imply no reference.** A run whose own kernels
-  never launched can still have queued a wait, and that reference has to be
-  released rather than assumed away.
+Each event owns its wait counters. The fence allocates them when it creates
+the event and reuses them on ordinary launches. A move-only wait reference
+retains these counters until the wait is discharged. Recording over the
+event, rearming the fence, retiring it or releasing its events requires that
+all affected references have been discharged. A wait can exist even if the
+successor never submitted its own kernels.
+
+After a verified reset, `abandon()` detaches the old counters. A stale token
+still holds those counters, so it cannot decrement the counters of a new
+event even with identical launch metadata. Only the original fence may
+discard the detached reference. It refuses to discard a live reference.
 
 ## Where this lives
 
@@ -804,18 +900,48 @@ instant the submission is accepted, and the transaction grades a later failure
 Simulation records no events: its submit callbacks take the sink and ignore it,
 and its grading is unchanged.
 
+## TMR arena lifetime
+
+A2/A3 and A5 use the same lifecycle for Program and Kernel. Worker ring
+capacities determine the layout. Each binding names three device allocations,
+the GM heap, the shared-memory rings and the runtime arena. The arena holds
+the orchestrator, scheduler, pools and completion mailbox. The run retains
+the addresses it uses through the last execution or model reference.
+
+Worker initialization creates the first instance. A retained recording can
+require an independent set of addresses while another instance is still in
+use. Before exposing any new set, the platform sends its three addresses and
+layout as RTS arguments to `simpler_aicpu_init_instance` on the worker's
+control stream. The AICPU constructs the runtime, connects its internal
+pointers and initializes the shared memory. The platform waits for construction
+to finish. Failed construction cannot publish an instance. Unconfirmed
+completion makes the context unusable.
+
+An ordered successor can prepare while the predecessor still executes.
+Its device entry waits for the predecessor's whole-operator boundary.
+Only then can reset discard any remaining queue entries and mailbox messages,
+reset the ring and dependency state and bind the current operation. This also
+covers speculative dispatch entries left over after normal task completion.
+The reset preserves the instance addresses and the user heap. Both initial
+execution and graph replay use this same entry.
+
+The boundary establishes that previous users have exited. Error reporting
+and device health remain independent. A recoverable failure can leave work
+queued, so reset releases pending cells without dereferencing their task
+pointers. Fatal faults and uncertain retirement remain subject to the context
+recovery and quarantine rules. A reset never authorizes reuse on its own.
+
 ## Borrowed TMR eager invocation ownership
 
 Borrowed TMR eager calls use the existing native-run lane, caller ordering and
-completion fence. Their launch package carries a 40-byte invocation header,
-the device Runtime address and nonzero run epoch, followed by DEVICE Tensor
-descriptors and scalar values. The callable occupancy generation is allocated
+completion fence. Their launch package carries the common header, the
+Runtime descriptor, DEVICE Tensor descriptors and scalar values. The callable occupancy generation is allocated
 by the runner's registry and recorded independently by AICPU registration.
 ID reuse gets a new generation.
 
-The Host packet is a snapshot of the prepared Runtime image. It survives until
+The Host packet contains the run descriptor and arguments. It survives until
 RTS copies the launch package. AICPU checks framing, registered counts and
-generation, the run binding and Tensor geometry before materializing argument
+generation, payload bounds and Tensor geometry before materializing argument
 storage owned by the executor. Orchestration borrows that storage through the
 same completion and teardown path as a program call; cleanup drops the
 orchestration view before clearing the storage.

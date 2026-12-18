@@ -32,7 +32,7 @@ def _host_log(*, pid=42, inv=1, runner=(1_000, 5_000), wall_ns=2_000, phases=(("
         run_id, dispatch_id, slot_id, generation = dispatch
         lines.append(
             f"{prefix}{head} depth=0 name=chip.run ts={runner[0] - 500} dur={runner[1] + 900} "
-            f"run_id={run_id} dispatch_id={dispatch_id} slot_id={slot_id} generation={generation} run_epoch=7"
+            f"run_id={run_id} dispatch_id={dispatch_id} slot_id={slot_id} generation={generation} ctx=0x42"
         )
     lines += [
         f"{prefix}{head} depth=1 name=chip.run.runner_run ts={runner[0]} dur={runner[1]} ",
@@ -74,6 +74,13 @@ def _capture(*, base=0, sched=(1_900, 1_950), tasks=((2_100, 2_200),), frequency
 def _window(**kwargs):
     (window,) = containment.host_windows(parse_spans(_host_log(**kwargs)))
     return window
+
+
+def test_capture_extent_includes_the_last_handoff_end():
+    document = _capture(
+        calendar_task_events={"records": [{"kind": "handoff_spill_row", "cycles": 2500, "end_cycles": 2800}]}
+    )
+    assert containment.capture_windows(document).extent[1] == 2800
 
 
 def test_host_windows_need_both_ends_of_the_bracket():

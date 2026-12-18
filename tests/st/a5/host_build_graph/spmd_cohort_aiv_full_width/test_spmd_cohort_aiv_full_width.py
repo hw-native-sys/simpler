@@ -122,10 +122,11 @@ def test_full_width_aiv_cohort_uses_every_aiv_once(
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
 
         slots = 2 * MAX_BLOCKS * FLOATS_PER_CACHE_LINE
         host_out = torch.full((slots,), UNWRITTEN, dtype=torch.float32)
-        buffer = worker.malloc(host_out.nbytes)
+        buffer = memory.malloc(host_out.nbytes)
         worker.copy_to(buffer, host_out)
 
         args = TaskArgs()
@@ -135,6 +136,7 @@ def test_full_width_aiv_cohort_uses_every_aiv_once(
         output_prefix = tmp_path / "aiv_full_width"
         output_prefix.mkdir(parents=True, exist_ok=True)
         config = CallConfig()
+        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = 3
         config.output_prefix = str(output_prefix)
         worker.run(handle, args, config)
@@ -194,7 +196,7 @@ def test_full_width_aiv_cohort_uses_every_aiv_once(
         # bury whatever actually failed. Closing the worker releases it.
         if buffer is not None:
             try:
-                worker.free(buffer)
+                memory.free(buffer)
             except Exception:  # noqa: BLE001
                 pass
         worker.close()

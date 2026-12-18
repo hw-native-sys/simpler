@@ -179,10 +179,13 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 domain.release()
 
         run = worker.submit(second)
-        assert run._resources.requires_ordered_cleanup
         if cached:
+            # Remote output slots require a release RPC even when the domain is retained.
+            assert run._resources.requires_ordered_cleanup == bool(remote_nodes)
             assert run._resources.live_global_domains["tp"] is domain
+            assert domain._run_uses[id(run._resources)] is run._resources
         else:
+            assert run._resources.requires_ordered_cleanup
             assert domain in run._resources.pending_release_global_domains
         domain.release()
         assert domain.released and not domain.freed

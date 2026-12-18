@@ -47,7 +47,7 @@ namespace {
 
 // One producer's counters and in-flight claim, on its own cache lines.
 //
-// The producers of a bind are independent -- each records its own Definition and
+// The producers of a bind are independent -- each records its own Graph and
 // counts only its own operations -- so nothing here is shared, and the per-record
 // path performs no atomic read-modify-write at all. Sharing them cost the emitting
 // thread about 0.8 us per record at eight producers, purely in cache-line
@@ -76,7 +76,7 @@ struct alignas(64) ProducerLane {
 };
 
 // One lane per thread that can record: the submitting thread plus one per
-// concurrently-recorded Definition, so the ceiling is GRAPH_MAX_DEFINITIONS + 1 =
+// concurrently-recorded Graph, so the ceiling is MAX_RECORDED_GRAPHS_PER_RUN + 1 =
 // 17. Matches the pool's buffer count, which is sized the same way, so a producer
 // that got a buffer also has a lane and neither denial is reachable in a sized
 // run.
@@ -260,6 +260,12 @@ void reset_lanes(TraceState &s) {
 
 }  // namespace
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+std::atomic<bool>
+    g_host_phase_trace_active{false};
+
 bool host_phase_breakdown_enabled() {
     // Read once: the value cannot change within a process, and the orchestrator
     // asks per submit-level operation.
@@ -287,9 +293,8 @@ host_phase_record(uint64_t start_ns, uint64_t end_ns, uint32_t kind, uint64_t pa
     if (!s.active.load(std::memory_order_acquire) || kind >= kHostPhaseKindCount || end_ns < start_ns) {
         return;
     }
-    // ORCH_PHASE_END calls this on every submit-level operation, so the load
-    // above stays the whole cost when tracing is off. Admission then re-checks
-    // under the in-flight claim, which is what actually closes the boundary.
+    // ORCH_PHASE_END checks host_phase_trace_is_active() inline before calling
+    // here; this acquire load + RecordAdmission closes the disable boundary.
     uint32_t claimed_generation = 0;
     ProducerLane *lane = producer_lane(s, claimed_generation);
     if (lane == nullptr) {
@@ -343,14 +348,17 @@ void host_phase_record_bind(uint32_t kind, uint64_t start_ns, const char *attrs,
 void host_phase_trace_begin(const void *host_api) {
     TraceState &s = state();
     std::scoped_lock lock(s.lifecycle_mutex);
-    s.active.store(false, std::memory_order_release);
-    drain_in_flight_records(s);
+    g_host_phase_trace_active.store(false, std::memory_order_release);
+    const bool was_active = s.active.exchange(false, std::memory_order_acq_rel);
+    if (was_active) drain_in_flight_records(s);
     s.api = static_cast<const HostApi *>(host_api);
     HostPhaseRecordPool *pool =
         s.api != nullptr ?
             static_cast<HostPhaseRecordPool *>(s.api->host_phase_pool_arm(host_phase_records_enabled())) :
             nullptr;
     s.pool.store(pool, std::memory_order_release);
+    const bool enable = pool != nullptr || host_phase_breakdown_enabled();
+    if (!enable && !was_active) return;
     // Timestamps are taken whenever either sink wants them. Gating the clock on
     // one switch alone would leave the other sink recording zeros.
     s.submitted_tasks.store(0, std::memory_order_relaxed);
@@ -366,7 +374,8 @@ void host_phase_trace_begin(const void *host_api) {
     // per-bind-reset, so no two binds ever share an identity.
     s.next_lane.store(0, std::memory_order_relaxed);
     s.generation.fetch_add(1, std::memory_order_release);
-    s.active.store(s.pool != nullptr || host_phase_breakdown_enabled(), std::memory_order_release);
+    s.active.store(enable, std::memory_order_release);
+    g_host_phase_trace_active.store(enable, std::memory_order_release);
 }
 
 void host_phase_trace_note_submitted(uint64_t submitted_tasks) {
@@ -379,6 +388,7 @@ void host_phase_trace_end(const void *host_api) {
     if (s.api != host_api || !s.active.load(std::memory_order_relaxed)) {
         return;
     }
+    g_host_phase_trace_active.store(false, std::memory_order_release);
     s.active.store(false, std::memory_order_release);
     // Every record already past the `active` check finishes its counter and pool
     // work before the totals below are read and the pool is handed back, so no

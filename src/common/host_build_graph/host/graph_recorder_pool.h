@@ -60,7 +60,7 @@
 // Deliberately no runtime_core.h: it defines the full RuntimeContext while
 // orchestration_api.h defines a partial one, so a translation unit that sees both fails
 // to compile. Only the ops implementations in graph_recorder_pool.cpp need it.
-#include "graph_host_state.h"                       // GRAPH_MAX_DEFINITIONS
+#include "graph_host_state.h"                       // MAX_RECORDED_GRAPHS_PER_RUN
 #include "host_build_graph/host/graph_recording.h"  // graph_recorder_stand_up_storage
 #include "host_build_graph/types.h"                 // GraphTaskArgs, GRAPH_MAX_{TENSOR,SCALAR}_ARGS
 
@@ -72,10 +72,10 @@ public:
     GraphAsyncRecordingState(const GraphAsyncRecordingState &) = delete;
     GraphAsyncRecordingState &operator=(const GraphAsyncRecordingState &) = delete;
 
-    // A workload that cuts its forward pass into up to eight Definitions should
+    // A workload that cuts its forward pass into up to eight Graphs should
     // not create pthreads between outer shell submissions. Callable registration
     // parks those workers before the first run; start() can still grow to the
-    // Definition limit if a workload records more identities concurrently.
+    // Graph limit if a workload records more identities concurrently.
     bool prewarm() {
         std::unique_lock<std::mutex> lock(mutex_);
         if (stopping_) return false;
@@ -196,8 +196,8 @@ private:
     bool storage_failed_{false};
 
     static constexpr size_t kPrewarmedWorkerCount = 8;
-    static constexpr size_t kMaxWorkerCount = GRAPH_MAX_DEFINITIONS;
-    static constexpr size_t kJobCapacity = GRAPH_MAX_DEFINITIONS;
+    static constexpr size_t kMaxWorkerCount = MAX_RECORDED_GRAPHS_PER_RUN;
+    static constexpr size_t kJobCapacity = MAX_RECORDED_GRAPHS_PER_RUN;
 
     struct PendingJob {
         std::function<void(const GraphTaskArgs &)> function;

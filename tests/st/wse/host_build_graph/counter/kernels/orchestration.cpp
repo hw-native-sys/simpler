@@ -29,6 +29,7 @@ void protocol(const GraphTaskArgs &args) {
         launch.thread_num = 2;
         task.launch_spec.set_block_num(split ? 1 : 2);
         if (split) launch.placement = {{static_cast<uint32_t>(child), {0, 1}}};
+        else launch.placement = {{0}, {1}};
         rt_submit_wse_task(split ? child + 1 : 0, task, launch);
     }
 }
@@ -40,6 +41,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         graph.add_inout(args.tensor(t).ref());
     for (int scalar = 3; scalar < 9; ++scalar)
         graph.add_scalar(args.scalar<int64_t>(scalar - 3));
-    if (args.scalar<int64_t>(5)) rt_submit_graph(&protocol<true>, graph);
-    else rt_submit_graph(&protocol<false>, graph);
+    if (args.scalar<int64_t>(5)) rt_submit_graph(&protocol<true>, graph, simpler::hbg::GraphSubmitOptions{0});
+    else rt_submit_graph(&protocol<false>, graph, simpler::hbg::GraphSubmitOptions{0});
 }

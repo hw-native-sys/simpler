@@ -9,13 +9,36 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "host_build_graph/host/orchestration/orchestration_api.h"
-#include "wse_submission.h"
+#include "host_build_graph/host/orchestration/orchestration_base.h"
+#include "host_build_graph/host/orchestration/calendar_graph_submit.h"
+#include "launch_spec.h"
 
 static inline TaskOutputTensors
-rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchSpec &launch = {}) {
+rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
     auto *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->submit_wse(ctx, kernel_id, args, launch);
 }
+// Resolve a contiguous GM range in the address space of the Device executing this orchestration.
+static inline simpler::hbg::Tensor
+rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->global_tensor(ctx, domain_id, byte_offset, shape, ndims, dtype);
+}
+// Bind only an aligned application synchronization word in this Device's native domain.
+static inline uint64_t rt_wse_kernel_sync_address(uint32_t device, uint64_t byte_offset, uint32_t word_bytes = 4) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return 0;
+    return static_cast<const WseOrchOps *>(ctx->ops)->kernel_sync_address(ctx, device, byte_offset, word_bytes);
+}
+static inline uint32_t rt_wse_device_id() {
+    return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
+}
+static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, members);
+}
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }
+
+#include "arg_with_deps.h"  // NOLINT(build/include_subdir)

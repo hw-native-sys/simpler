@@ -161,33 +161,19 @@ struct OrchestratorState {
         const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]
     );
 
-    // Phase 3a: write everything *except* arena-internal pointer fields.
-    // sm_dev_base is the SM device address (only stored, never dereferenced);
-    // task_window_size feeds the per-ring SM address arithmetic. Safe to call
-    // on a host arena that holds the prebuilt image.
+    // Bind SM addresses and ring capacities for the lifetime of this instance.
     bool init_data_from_layout(
-        const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
+        const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
         uint64_t task_window_size
     );
     bool init_data_from_layout(
-        const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap,
+        const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap,
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
     );
-    bool reset_for_reuse(
-        const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap,
-        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
-    );
-    bool reset_for_reuse_prepared(
-        const OrchestratorLayout &layout, void *sm_dev_base, void *gm_heap,
-        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
-        const PreparedRunLayout &prepared
-    );
+    void reset_for_reuse(const OrchestratorLayout &layout);
 
-    // Phase 3b: write the arena-internal pointer fields (scope_tasks,
-    // scope_begins, rings[].fanin_pool.base, tensor_map.{buckets,entry_pool,
-    // free_entry_list,task_entry_heads}, scheduler reference).
-    // Idempotent — host runs once on the image, AICPU runs once after attach.
-    void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArena &arena, SchedulerState *scheduler);
+    // Bind the scheduler and the arena-owned maps and pools.
+    void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArenaView arena, SchedulerState *scheduler);
 
     // Forget pointers; arena owns the backing buffers.
     void destroy();

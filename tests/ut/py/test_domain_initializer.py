@@ -29,7 +29,12 @@ from simpler.worker import Worker
 def host_domain_worker(request, monkeypatch, native_host_memory):
     platform = request.param
     worker = Worker(
-        level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0
+        l2_transport="mailbox",
+        level=3,
+        platform="a2a3sim",
+        runtime="tensormap_and_ringbuffer",
+        device_ids=[0, 1],
+        num_sub_workers=0,
     )
     try:
         worker.init()

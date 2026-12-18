@@ -121,6 +121,7 @@ public:
     // skips the heap bump entirely (slot-only allocation).
     AllocResult alloc(uint64_t bytes = 0, int32_t scope_depth = 0);
 
+    uint8_t *resolve_local_heap(const BufferDescriptor &descriptor) const;
     BufferDescriptor shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const;
 
     // Release a slot. Reads the slot's `ring_idx` / `ring_slot_idx` to find

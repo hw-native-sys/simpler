@@ -41,7 +41,7 @@ def shared_memory_granularity(monkeypatch, request):
     monkeypatch.setattr(f"{__name__}.SharedMemory", allocate)
 
 
-def _run_controls(
+def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native control ABI independently
     _monkeypatch,
     init_results,
     commands,
@@ -50,13 +50,18 @@ def _run_controls(
     urma_jetties=1,
     urma_sq_depth=0,
     ccu_mode=1,
+    rdma_qp_num=1,
+    rdma_base_port=0,
+    rdma_local_ip="",
     host_shm_name="",
     abort_initialization=False,
+    release_results=None,
 ):
     cw = MagicMock(
         spec_set=(
             "comm_init",
             "comm_alloc_domain_windows",
+            "comm_query_domain_fabric_handle",
             "comm_release_domain_windows",
             "comm_abort_domain_windows",
             "set_exported_device_regions_live",
@@ -65,7 +70,9 @@ def _run_controls(
         )
     )
     cw.comm_init.side_effect = init_results
+    cw.comm_release_domain_windows.side_effect = release_results
     cw.comm_alloc_domain_windows.return_value = (0xC7, 0xB000, 4096)
+    cw.comm_query_domain_fabric_handle.return_value = b""
     responses = []
     owner = worker_mod.mint_owner_instance_id()
     store = ProviderRegionStore(
@@ -93,7 +100,14 @@ def _run_controls(
         worker_mod._DOMAIN_REQ_HEADER.pack_into(domain_buf, 0, 7, 1, 0, 64, 0)
         struct.pack_into("<I", domain_buf, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET, workspace_mask)
         worker_mod._DOMAIN_WORKSPACE_CONFIG.pack_into(
-            domain_buf, worker_mod._DOMAIN_WORKSPACE_CONFIG_OFFSET, urma_jetties, urma_sq_depth, ccu_mode
+            domain_buf,
+            worker_mod._DOMAIN_WORKSPACE_CONFIG_OFFSET,
+            urma_jetties,
+            urma_sq_depth,
+            ccu_mode,
+            rdma_qp_num,
+            rdma_base_port,
+            rdma_local_ip.encode("ascii"),
         )
         struct.pack_into("<I", domain_buf, worker_mod._DOMAIN_REQ_HEADER.size, 0)
         if host_shm_name:
@@ -102,7 +116,7 @@ def _run_controls(
         release_buf = release_request.buf
         assert release_buf is not None
         worker_mod._DOMAIN_REQ_HEADER.pack_into(release_buf, 0, 7, 1, 0, int(abort_initialization), 0)
-        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size)
+        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size + worker_mod._DOMAIN_REPLY_FABRIC.size)
         with memoryview(bytearray(worker_mod.mailbox_size(1))) as mailbox:
             address = ctypes.addressof(ctypes.c_char.from_buffer(mailbox))
 
@@ -174,6 +188,23 @@ def _run_controls(
     return cw, responses, published
 
 
+def test_release_deferral_uses_structured_mailbox_result_and_allows_retry(monkeypatch):
+    cw, responses, _ = _run_controls(
+        monkeypatch,
+        [0x1234],
+        [
+            worker_mod._CTRL_COMM_INIT,
+            worker_mod._CTRL_ALLOC_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+        ],
+        release_results=[worker_mod.CommTeardownDeferred("rank still holds an active lease"), None],
+    )
+    assert [err for err, _ in responses] == [0, 0, worker_mod.MAILBOX_ERROR_DEFERRED, 0]
+    assert "rank still holds an active lease" in responses[2][1]
+    assert cw.comm_release_domain_windows.call_count == 2
+
+
 def test_unpublished_domain_abort_reaches_the_creating_chip(monkeypatch):
     cw, responses, _ = _run_controls(
         monkeypatch,
@@ -207,6 +238,9 @@ def test_bootstrap_handle_is_forwarded_without_mutating_runtime(monkeypatch):
         "urma_jetties_per_aiv": 1,
         "urma_sq_depth": 0,
         "ccu_mode": 1,
+        "rdma_qp_num": 1,
+        "rdma_base_port": 0,
+        "rdma_local_ip": "",
     }
     cw.comm_release_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
     assert published == (1, 0xC7, 0xB000, 4096, 0)
@@ -232,6 +266,9 @@ def test_async_workspace_mask_reaches_native_unmodified(monkeypatch, workspace_m
         "urma_jetties_per_aiv": 1,
         "urma_sq_depth": 0,
         "ccu_mode": 1,
+        "rdma_qp_num": 1,
+        "rdma_base_port": 0,
+        "rdma_local_ip": "",
     }
 
 
@@ -303,4 +340,25 @@ def test_workspace_configuration_survives_child_control(monkeypatch, host_shm_na
         "urma_jetties_per_aiv": 2,
         "urma_sq_depth": 512,
         "ccu_mode": ccu_mode,
+        "rdma_qp_num": 1,
+        "rdma_base_port": 0,
+        "rdma_local_ip": "",
     }
+
+
+def test_rdma_configuration_survives_child_control(monkeypatch):
+    cw, responses, _ = _run_controls(
+        monkeypatch,
+        [0x1234],
+        [worker_mod._CTRL_COMM_INIT, worker_mod._CTRL_ALLOC_DOMAIN],
+        workspace_mask=4,
+        rdma_qp_num=3,
+        rdma_base_port=61011,
+        rdma_local_ip="192.0.2.11",
+    )
+    assert responses == [(0, "")] * 2
+    config = cw.comm_alloc_domain_windows.call_args.kwargs
+    assert config["workspace_mask"] == 4
+    assert config["rdma_qp_num"] == 3
+    assert config["rdma_base_port"] == 61011
+    assert config["rdma_local_ip"] == "192.0.2.11"

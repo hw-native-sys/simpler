@@ -18,6 +18,8 @@
 #include <iterator>
 #include <vector>
 #include "runtime_c_api.h"
+#include "common/launch_entry_args.h"
+#include "platform/include/host/platform_compile_info.h"
 #include "capture_submit_fault.h"
 #include "call_config.h"
 #include "task_args.h"
@@ -27,6 +29,28 @@ namespace capture_test = simpler::capture_test;
 
 using capture_test::check;
 using capture_test::require;
+
+static uint64_t expected_image_references() {
+    // A2/A3 binds the initial task table. A5 stages the Calendar as a separate metadata region.
+    return std::strcmp(get_platform(), "a2a3") == 0 ? 1u : 0u;
+}
+
+static uint64_t logical_image_bytes(const capture_test::CapturedSubmission &submission) {
+    const auto &packet = submission.cpu_launches.front();
+    if (packet.image_bytes != HBG_SNAPSHOT_HEADER_BYTES) return packet.image_bytes;
+
+    // Only the body immediately following the inline header extends the image.
+    const auto body = packet.working_address + packet.image_bytes;
+    uint64_t body_bytes = 0;
+    for (const auto &copy : submission.publications) {
+        if (copy.source_kind == capture_test::PublicationSource::Device &&
+            reinterpret_cast<uintptr_t>(copy.destination) == body) {
+            require(body_bytes == 0 && copy.bytes > 0, "single-image-body");
+            body_bytes = copy.bytes;
+        }
+    }
+    return packet.image_bytes + body_bytes;
+}
 
 static std::vector<uint8_t> read(const char *path) {
     std::ifstream in(path, std::ios::binary);
@@ -41,11 +65,11 @@ static void check_program_packet(
     auto ctx = create_device_context();
     require(ctx != nullptr, "program-context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
+    config.set_outer_calendar_hash(0);
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 0, nullptr, 0
+            nullptr, 0, nullptr, 0
         ),
         "program-init"
     );
@@ -63,7 +87,7 @@ static void check_program_packet(
     args.add_tensor(make_tensor_external(&control, one, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D));
     args.add_scalar(0);
     NativeRunDescriptor descriptor{};
-    descriptor.run_epoch = descriptor.generation = 1;
+    descriptor.generation = 1;
     auto run = reinterpret_cast<void *>(aligned);
     check(simpler_prepare_run(ctx, run, 0, &args, &config, &descriptor), "program-prepare");
     capture_test::begin_capture_publication_probe();
@@ -79,8 +103,9 @@ static void check_program_packet(
         );
     require(
         record.cpu_launches.size() == 1 && record.cpu_launches.front().inline_runtime &&
-            record.cpu_launches.front().image_bytes > 0 && record.cpu_launches.front().references == 0,
-        "program-inline-packet-with-zero-references"
+            record.cpu_launches.front().image_bytes > 0 &&
+            record.cpu_launches.front().references == expected_image_references(),
+        "program-inline-packet"
     );
     for (int i = 0; i < 16; ++i)
         require(output[i] == i + 10, "program-output");
@@ -122,11 +147,11 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
+    const RuntimeEnv capacity{};
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 1
+            &capacity, 1
         ),
         "kernel-init"
     );
@@ -147,6 +172,28 @@ int main(int argc, char **argv) {
         make_tensor_external(&host_control, control_shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::NONE)
     );
     args.add_scalar(scenario);
+    const auto eager_args_for = [&](int graph) {
+        ChipStorageTaskArgs eager_args;
+        for (int i = 0; i < args.tensor_count(); ++i)
+            eager_args.add_tensor(args.tensor(i));
+        eager_args.add_scalar(graph);
+        return eager_args;
+    };
+    uint64_t next_generation = 1;
+    if (scenario == 14 && std::strcmp(get_platform(), "a5") == 0) {
+        // The interleaved eager run uses the warm bucket and shared workspace.
+        NativeRunDescriptor warmup{};
+        warmup.generation = next_generation++;
+        auto warmup_args = eager_args_for(6);
+        config.set_outer_calendar_hash(6);
+        host_control = 13;
+        check(aclrtMemcpy(input, bytes, host_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "warmup-input");
+        check(simpler_prepare_run(ctx, run, 0, &warmup_args, &config, &warmup), "prepare-warmup");
+        check(simpler_launch_run_on_stream(ctx, run, caller, nullptr), "launch-warmup");
+        check(simpler_finalize_run(ctx, run), "finalize-warmup");
+        host_control = 3;
+        check(aclrtMemcpy(output, bytes, poison, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "poison-after-warmup");
+    }
     const bool cancellation_scenario = scenario >= 7 && scenario <= 11;
     const int capture_count = cancellation_scenario ? 2 : 1;
     int total_replays = 0;
@@ -154,8 +201,8 @@ int main(int argc, char **argv) {
         const bool failed_end = scenario >= 9 && scenario <= 11 && cycle == 0;
         const bool partial_submission = scenario == 11 && cycle == 0;
         NativeRunDescriptor descriptor{};
-        descriptor.generation = cycle + 1;
-        descriptor.run_epoch = cycle + 1;
+        descriptor.generation = next_generation++;
+        config.set_outer_calendar_hash(scenario);
         const size_t publishes_before = capture_test::prepare_snapshot(ctx, scenario);
         check(simpler_prepare_caller_run(ctx, run, 0, &args, &config, &descriptor), "prepare-once");
         capture_test::check_prepare(ctx, scenario, publishes_before);
@@ -197,8 +244,9 @@ int main(int argc, char **argv) {
         if (probe_publications && !partial_submission)
             require(
                 submission.cpu_launches.size() == 1 && submission.cpu_launches.front().inline_runtime &&
-                    submission.cpu_launches.front().image_bytes > 0 && submission.cpu_launches.front().references == 0,
-                "kernel-inline-packet-with-zero-references"
+                    submission.cpu_launches.front().image_bytes > 0 &&
+                    submission.cpu_launches.front().references == expected_image_references(),
+                "kernel-inline-packet"
             );
         capture_test::check_publications(scenario, submission);
         if (scenario == 4) {
@@ -341,13 +389,12 @@ int main(int argc, char **argv) {
                 const auto aligned = (reinterpret_cast<uintptr_t>(eager_storage.data()) + get_runtime_alignment() - 1) &
                                      ~(get_runtime_alignment() - 1);
                 auto eager_run = reinterpret_cast<void *>(aligned);
-                ChipStorageTaskArgs eager_args;
-                for (int i = 0; i < args.tensor_count(); ++i)
-                    eager_args.add_tensor(args.tensor(i));
                 host_control = 13;
-                eager_args.add_scalar(same_size ? 6 : 16);
+                const int eager_scenario = same_size ? 6 : 16;
+                auto eager_args = eager_args_for(eager_scenario);
+                config.set_outer_calendar_hash(eager_scenario);
                 NativeRunDescriptor eager_descriptor{};
-                eager_descriptor.generation = eager_descriptor.run_epoch = round + 2;
+                eager_descriptor.generation = next_generation++;
                 check(simpler_prepare_run(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-eager");
                 capture_test::begin_capture_publication_probe();
                 check(simpler_launch_run_on_stream(ctx, eager_run, caller, nullptr), "launch-eager");
@@ -355,14 +402,19 @@ int main(int argc, char **argv) {
                 require(submission.cpu_launches.size() == 1 && eager_submission.cpu_launches.size() == 1, "cpu-launch");
                 const auto &original = submission.cpu_launches.front();
                 const auto &eager = eager_submission.cpu_launches.front();
-                require(original.image_bytes > 0 && eager.inline_runtime && eager.references == 0, "original-image");
+                require(
+                    original.image_bytes > 0 && eager.inline_runtime && eager.references == expected_image_references(),
+                    "original-image"
+                );
+                const auto original_bytes = logical_image_bytes(submission);
+                const auto eager_bytes = logical_image_bytes(eager_submission);
                 if (same_size) {
-                    require(eager.image_bytes == original.image_bytes, "same-size-image");
+                    require(eager_bytes == original_bytes, "same-size-image");
                     require(
                         original.working_address && eager.working_address == original.working_address,
                         "shared-runtime-workspace"
                     );
-                    // Resident A5 workers have a second writable region for their scheduler.
+                    // A5 calendar workers share a separate writable control region.
                     const auto worker_base = submission.launches.at(0).worker_context_base;
                     if (worker_base)
                         require(
@@ -370,7 +422,7 @@ int main(int argc, char **argv) {
                             "shared-scheduler-workspace"
                         );
                 } else {
-                    require(eager.image_bytes > original.image_bytes, "larger-image");
+                    require(eager_bytes > original_bytes, "larger-image");
                 }
                 check(simpler_finalize_run(ctx, eager_run), "finalize-eager");
                 check(aclrtMemcpy(observed, bytes, output, bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read-eager-output");

@@ -66,6 +66,7 @@ class TestPagedAttentionUnrollManualScope(SceneTestCase):
         {
             "name": "Case1",
             "platforms": ["a5"],
+            "manual": ["a5"],
             "params": {
                 "batch": 256,
                 "num_heads": 16,
@@ -110,7 +111,7 @@ class TestPagedAttentionUnrollManualScope(SceneTestCase):
         {
             "name": "SmallCase1",
             "platforms": ["a5sim", "a5"],
-            "manual": ["a5sim"],
+            "manual": ["a5sim", "a5"],
             "params": {
                 "batch": 1,
                 "num_heads": 16,
