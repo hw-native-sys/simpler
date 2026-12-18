@@ -733,10 +733,17 @@ and is unusable for the current session.
 
 ### Remote Buffer Export and Import Controls
 
-Direct MPI shares an L2 device allocation with another process on its host:
+Direct MPI can share an L2 device allocation with a trusted consumer:
 
-- `ALLOC_SHARED_L2_DEVICE_BUFFER` takes a `uint64` size and returns four `uint64`
-  fields (buffer id, generation, VMM shareable handle, extent) plus a `uint32` device id.
+- `ALLOC_SHARED_L2_DEVICE_BUFFER` (50) takes a `uint64` logical size. Peers reject
+  unknown commands before allocation. The L2 checks its deployment topology.
+  A controller on another host requires Fabric V2. Only a local controller
+  can receive an IPC fallback.
+- The packed little-endian reply is 173 bytes. It contains two `uint64` fields
+  (buffer ID and generation), a `uint8` kind (1 IPC, 2 Fabric), a `uint32`
+  device ID, an `int64` SuperPoD ID (-1 for IPC), two `uint64` sizes (logical
+  and mapped), and 128 handle bytes. IPC uses the first eight bytes and
+  zeroes the rest. Keep the entire reply confidential.
 - `LEASE_L2_DEVICE_BUFFER` takes `uint64` buffer id, generation and token, then a
   byte (1 for retain, 0 for release). L2 validates the allocation and token.
   On timeout the transport discards the late L2 reply. Release the exact token

@@ -44,8 +44,9 @@ def _make_l2_worker(platform="a2a3sim"):
 
 
 class TestCommittedDeviceMemory:
-    def test_simulator_refuses_vmm_storage_before_any_acl_access(self):
-        worker = _make_l2_worker()
+    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+    def test_simulator_refuses_vmm_storage_before_any_acl_access(self, platform):
+        worker = _make_l2_worker(platform)
         try:
             worker.init()
             memory = worker.device_memory()

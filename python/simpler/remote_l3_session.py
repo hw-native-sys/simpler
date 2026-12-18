@@ -55,10 +55,10 @@ from .buffer import (
 )
 from .buffer_export import (
     _EXTERNAL_BORROW_TOKEN_BASE,
-    _MPI_ALLOC_REPLY,
     _MPI_LEASE_REQUEST,
     _REMOTE_EXPORT_RETIRE,
     BufferExport,
+    _pack_allocation,
 )
 from .callable_identity import (
     CallableHandle,
@@ -1716,7 +1716,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
                         if exportable and not isinstance(manifest.get("mpi_worker_path"), str):
                             raise ValueError("shared allocation requires a Direct MPI L2")
-                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=exportable)
+                        buf = inner_worker._malloc_device_buffer(
+                            0,
+                            nbytes,
+                            exportable=exportable,
+                            require_fabric=exportable and not manifest.get("local_mpi_chip"),
+                        )
                         buffer_id = next_buffer_id
                         next_buffer_id += 1
                         generation = 1
@@ -1725,13 +1730,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         )
                         if exportable:
                             allocation = inner_worker._vmm_buffers[buf.identity]
-                            result = _MPI_ALLOC_REPLY.pack(
-                                buffer_id,
-                                generation,
-                                allocation.shareable_handle,
-                                allocation.mapping_bytes,
-                                allocation.device_id,
-                            )
+                            result = _pack_allocation(buffer_id, generation, allocation, nbytes)
                         else:
                             result = struct.pack("<QQ", buffer_id, generation)
                         _control_result_reply(

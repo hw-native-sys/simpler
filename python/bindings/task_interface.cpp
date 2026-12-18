@@ -137,6 +137,13 @@ struct LocalAclMemAccessDesc {
 
 void append_cleanup_error(std::string &cleanup_error, const std::string &message);
 
+using FabricHandle = std::array<uint8_t, 128>;
+
+class FabricUnsupported : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class AclRuntimeApi {
 public:
     AclRuntimeApi() = default;
@@ -202,10 +209,10 @@ public:
         aclrtGetDeviceInfo = reinterpret_cast<int (*)(uint32_t, int, int64_t *)>(find_symbol("aclrtGetDeviceInfo"));
         aclrtMemMapSetLink = reinterpret_cast<int (*)(void *, int)>(find_symbol("aclrtMemMapSetLink"));
         aclrtMemExportToShareableHandle = reinterpret_cast<int (*)(void *, int, uint64_t, uint64_t *)>(
-            resolve_symbol("aclrtMemExportToShareableHandle")
+            find_symbol("aclrtMemExportToShareableHandle")
         );
         aclrtMemImportFromShareableHandle =
-            reinterpret_cast<int (*)(uint64_t, int32_t, void **)>(resolve_symbol("aclrtMemImportFromShareableHandle"));
+            reinterpret_cast<int (*)(uint64_t, int32_t, void **)>(find_symbol("aclrtMemImportFromShareableHandle"));
     }
 
     void init() {
@@ -254,44 +261,77 @@ public:
         acl_check(aclrtMemcpy(dst, dst_size, src, count, kAclMemcpyDeviceToHost), "aclrtMemcpy D2H");
     }
 
-    uint64_t vmm_granularity_with_check(int device_id) const {
+    int64_t shareable_superpod(int device_id) const {
+        if (!aclrtGetDeviceInfo || !find_symbol("aclrtMemExportToShareableHandleV2") ||
+            !find_symbol("aclrtMemImportFromShareableHandleV2")) {
+            return -1;
+        }
+        return superpod(device_id);
+    }
+
+    int64_t superpod(int device_id) const {
+        if (!aclrtGetDeviceInfo) return -1;
+        int64_t pod = -1;
+        const int rc = aclrtGetDeviceInfo(device_id, kAclDevAttrSuperPodId, &pod);
+        if (unsupported(rc)) return -1;
+        acl_check(rc, "aclrtGetDeviceInfo SuperPoD");
+        if (pod == -1 || pod == UINT32_MAX) return -1;
+        if (pod < 0 || pod > UINT32_MAX) throw std::runtime_error("invalid ACL SuperPoD ID");
+        return pod;
+    }
+
+    FabricHandle export_fabric(void *handle) const {
+        auto issue = reinterpret_cast<int (*)(void *, uint64_t, int, void *)>(
+            resolve_symbol("aclrtMemExportToShareableHandleV2")
+        );
+        FabricHandle fabric{};
+        allocation_check(
+            issue(handle, kAclRtVmmExportFlagDisablePidValidation, kAclMemShareHandleTypeFabric, fabric.data()),
+            "aclrtMemExportToShareableHandleV2", true
+        );
+        return fabric;
+    }
+
+    static LocalAclPhysicalMemProp vmm_prop(int device_id, bool fabric) {
         LocalAclPhysicalMemProp prop{};
         prop.handleType = kAclMemHandleTypeNone;
         prop.allocationType = kAclMemAllocationTypePinned;
-        prop.memAttr = kAclHbmMemNormal;
+        prop.memAttr = fabric ? kAclHbmMemHuge : kAclHbmMemNormal;
         prop.location.id = static_cast<uint32_t>(device_id);
         prop.location.type = kAclMemLocationTypeDevice;
+        return prop;
+    }
+
+    uint64_t vmm_granularity_with_check(int device_id, bool fabric = false) const {
+        auto prop = vmm_prop(device_id, fabric);
         size_t granularity = 0;
-        acl_check(
+        allocation_check(
             aclrtMemGetAllocationGranularity(&prop, kAclRtMemAllocGranularityMinimum, &granularity),
-            "aclrtMemGetAllocationGranularity"
+            "aclrtMemGetAllocationGranularity", fabric
         );
         return static_cast<uint64_t>(granularity);
     }
 
-    void *vmm_malloc_physical_with_check(uint64_t bytes, int device_id) const {
-        LocalAclPhysicalMemProp prop{};
-        prop.handleType = kAclMemHandleTypeNone;
-        prop.allocationType = kAclMemAllocationTypePinned;
-        prop.memAttr = kAclHbmMemNormal;
-        prop.location.id = static_cast<uint32_t>(device_id);
-        prop.location.type = kAclMemLocationTypeDevice;
+    void *vmm_malloc_physical_with_check(uint64_t bytes, int device_id, bool fabric) const {
+        auto prop = vmm_prop(device_id, fabric);
         void *handle = nullptr;
-        acl_check(aclrtMallocPhysical(&handle, static_cast<size_t>(bytes), &prop, 0), "aclrtMallocPhysical");
+        allocation_check(
+            aclrtMallocPhysical(&handle, static_cast<size_t>(bytes), &prop, 0), "aclrtMallocPhysical", fabric
+        );
         return handle;
     }
 
     void *vmm_reserve_with_check(uint64_t bytes, bool huge_pages = false) const {
         void *va = nullptr;
-        acl_check(
+        allocation_check(
             aclrtReserveMemAddress(&va, static_cast<size_t>(bytes), 0, nullptr, huge_pages ? kAclHugePageType : 0),
-            "aclrtReserveMemAddress"
+            "aclrtReserveMemAddress", huge_pages
         );
         return va;
     }
 
-    void vmm_map_with_check(void *va, uint64_t bytes, void *handle) const {
-        acl_check(aclrtMapMem(va, static_cast<size_t>(bytes), 0, handle, 0), "aclrtMapMem");
+    void vmm_map_with_check(void *va, uint64_t bytes, void *handle, bool fabric = false) const {
+        allocation_check(aclrtMapMem(va, static_cast<size_t>(bytes), 0, handle, 0), "aclrtMapMem", fabric);
     }
 
     bool try_vmm_set_host_access(void *va, uint64_t bytes) const {
@@ -325,6 +365,9 @@ public:
     }
 
     uint64_t vmm_export_shareable_with_check(void *handle) const {
+        if (!aclrtMemExportToShareableHandle || !aclrtMemImportFromShareableHandle) {
+            throw std::runtime_error("ACL IPC sharing is unavailable");
+        }
         uint64_t shareable = 0;
         acl_check(
             aclrtMemExportToShareableHandle(
@@ -336,6 +379,7 @@ public:
     }
 
     void *vmm_import_shareable_with_check(uint64_t shareable, int device_id) const {
+        if (!aclrtMemImportFromShareableHandle) throw std::runtime_error("ACL IPC import is unavailable");
         void *handle = nullptr;
         acl_check(
             aclrtMemImportFromShareableHandle(shareable, device_id, &handle), "aclrtMemImportFromShareableHandle"
@@ -344,7 +388,7 @@ public:
     }
 
     void *vmm_import_fabric_with_check(std::string_view fabric) const {
-        std::array<uint8_t, 128> mutable_handle{};
+        FabricHandle mutable_handle{};
         if (fabric.size() != mutable_handle.size()) {
             throw std::invalid_argument("invalid ACL fabric handle size");
         }
@@ -379,6 +423,8 @@ private:
     static constexpr int kAclMemcpyDeviceToHost = 2;
     static constexpr int kAclMemHandleTypeNone = 0;
     static constexpr int kAclMemAllocationTypePinned = 0;
+    static constexpr int kAclDevAttrSuperPodId = 405;
+    static constexpr int kAclHbmMemHuge = 4;
     static constexpr int kAclHbmMemNormal = 5;
     static constexpr int kAclMemLocationTypeHost = 0;
     static constexpr int kAclMemLocationTypeDevice = 1;
@@ -391,6 +437,7 @@ private:
     static constexpr int kAclUbOnePortPath = 2;
     static constexpr int kAclUbMultiPortPath = 3;
     static constexpr int kAclLinkTypeNotSupported = 207021;
+    // ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION and the Fabric V2 IPC flag both use bit 0.
     static constexpr uint64_t kAclRtVmmExportFlagDisablePidValidation = 0x1ULL;
 
     void *lib_{nullptr};
@@ -410,6 +457,20 @@ private:
             throw std::runtime_error(std::string("CANN ACL symbol not found: ") + name);
         }
         return sym;
+    }
+
+    static bool unsupported(int rc) {
+        constexpr int kAclErrorApiNotSupport = 200001;
+        constexpr int kAclErrorFeatureUnsupported = 200006;
+        constexpr int kAclErrorRtFeatureNotSupport = 207000;
+        return rc == kAclErrorApiNotSupport || rc == kAclErrorFeatureUnsupported || rc == kAclErrorRtFeatureNotSupport;
+    }
+
+    static void allocation_check(int rc, const char *op, bool fabric) {
+        if (fabric && unsupported(rc)) {
+            throw FabricUnsupported(std::string(op) + " is unsupported, code " + std::to_string(rc));
+        }
+        acl_check(rc, op);
     }
 
     static void acl_check(int rc, const char *op) {
@@ -1181,6 +1242,8 @@ enum class RegionVmmFailWhen { Before, After };
 enum class RegionVmmUnmapClass { Success, AlreadyGone, Failed };
 
 struct RegionVmmExport {
+    FabricHandle fabric_handle{};
+    int64_t superpod_id{-1};
     uint64_t device_addr{0};
     uint64_t mapping_bytes{0};
     uint64_t shareable_handle{0};
@@ -1210,6 +1273,7 @@ struct RegionVmmInspect {
 };
 
 struct RegionVmmAllocation {
+    int64_t superpod_id{-1};
     void *borrowed_context{nullptr};
     int device_id{-1};
     void *physical_handle{nullptr};
@@ -1355,12 +1419,12 @@ void region_vmm_bind_device(int device_id) {
     acl_api().bind_device_with_check(device_id);
 }
 
-uint64_t region_vmm_granularity_under_lock(int device_id) {
+uint64_t region_vmm_granularity_under_lock(int device_id, bool fabric = false) {
     region_vmm_record_issued("granularity");
     if (region_vmm_test_hooks().use_fake) {
         return region_vmm_test_hooks().fake_granularity;
     }
-    return acl_api().vmm_granularity_with_check(device_id);
+    return acl_api().vmm_granularity_with_check(device_id, fabric);
 }
 
 uint64_t region_vmm_query_granularity(int device_id) {
@@ -1368,17 +1432,17 @@ uint64_t region_vmm_query_granularity(int device_id) {
     return region_vmm_granularity_under_lock(device_id);
 }
 
-void *region_vmm_malloc_physical(uint64_t bytes, int device_id) {
+void *region_vmm_malloc_physical(uint64_t bytes, int device_id, bool fabric) {
     region_vmm_record_issued("physical_alloc");
     if (region_vmm_test_hooks().use_fake) {
         (void)bytes;
         (void)device_id;
         return region_vmm_next_fake_ptr();
     }
-    return acl_api().vmm_malloc_physical_with_check(bytes, device_id);
+    return acl_api().vmm_malloc_physical_with_check(bytes, device_id, fabric);
 }
 
-void *region_vmm_reserve(uint64_t bytes) {
+void *region_vmm_reserve(uint64_t bytes, bool fabric) {
     region_vmm_record_issued("va_reserve");
     if (region_vmm_test_hooks().use_fake) {
         void *va = region_vmm_next_fake_ptr();
@@ -1386,10 +1450,10 @@ void *region_vmm_reserve(uint64_t bytes) {
             std::vector<uint8_t>(static_cast<size_t>(bytes), 0xff);
         return va;
     }
-    return acl_api().vmm_reserve_with_check(bytes);
+    return acl_api().vmm_reserve_with_check(bytes, fabric);
 }
 
-void region_vmm_map(void *va, uint64_t bytes, void *handle) {
+void region_vmm_map(void *va, uint64_t bytes, void *handle, bool fabric) {
     region_vmm_record_issued("map");
     if (region_vmm_test_hooks().use_fake) {
         (void)va;
@@ -1397,7 +1461,7 @@ void region_vmm_map(void *va, uint64_t bytes, void *handle) {
         (void)handle;
         return;
     }
-    acl_api().vmm_map_with_check(va, bytes, handle);
+    acl_api().vmm_map_with_check(va, bytes, handle, fabric);
 }
 
 uint64_t region_vmm_export_shareable(void *handle) {
@@ -1566,13 +1630,15 @@ RegionVmmExport region_vmm_allocate_export(uint64_t handle, uint64_t logical_byt
     } else {
         region_vmm_bind_device(record.device_id);
     }
-    uint64_t mapping_bytes = align_vmm_bytes(logical_bytes, region_vmm_granularity_under_lock(record.device_id));
+    const bool fabric = record.superpod_id >= 0;
+    uint64_t mapping_bytes =
+        align_vmm_bytes(logical_bytes, region_vmm_granularity_under_lock(record.device_id, fabric));
     record.mapping_bytes = mapping_bytes;
 
     region_vmm_run_allocate_stage(
         RegionVmmStage::PhysicalAlloc,
         [&]() {
-            record.physical_handle = region_vmm_malloc_physical(mapping_bytes, record.device_id);
+            record.physical_handle = region_vmm_malloc_physical(mapping_bytes, record.device_id, fabric);
         },
         [&]() {
             record.physical_allocated = true;
@@ -1581,7 +1647,7 @@ RegionVmmExport region_vmm_allocate_export(uint64_t handle, uint64_t logical_byt
     region_vmm_run_allocate_stage(
         RegionVmmStage::VaReserve,
         [&]() {
-            record.va = region_vmm_reserve(mapping_bytes);
+            record.va = region_vmm_reserve(mapping_bytes, fabric);
         },
         [&]() {
             record.va_reserved = true;
@@ -1590,7 +1656,7 @@ RegionVmmExport region_vmm_allocate_export(uint64_t handle, uint64_t logical_byt
     region_vmm_run_allocate_stage(
         RegionVmmStage::Map,
         [&]() {
-            region_vmm_map(record.va, mapping_bytes, record.physical_handle);
+            region_vmm_map(record.va, mapping_bytes, record.physical_handle, fabric);
         },
         [&]() {
             record.mapped = true;
@@ -1599,20 +1665,25 @@ RegionVmmExport region_vmm_allocate_export(uint64_t handle, uint64_t logical_byt
     // MapMem grants read/write access to the device that owns the physical
     // handle; this allocation relies on that owner grant and issues no
     // explicit access grant.
+    RegionVmmExport exported{};
     region_vmm_run_allocate_stage(
         RegionVmmStage::Export,
         [&]() {
-            record.shareable_handle = region_vmm_export_shareable(record.physical_handle);
+            if (fabric) {
+                exported.fabric_handle = acl_api().export_fabric(record.physical_handle);
+            } else {
+                record.shareable_handle = region_vmm_export_shareable(record.physical_handle);
+            }
         },
         [&]() {
             record.exported = true;
         }
     );
 
-    RegionVmmExport exported{};
     exported.device_addr = reinterpret_cast<uint64_t>(record.va);
     exported.mapping_bytes = record.mapping_bytes;
     exported.shareable_handle = record.shareable_handle;
+    exported.superpod_id = record.superpod_id;
     exported.registry_handle = handle;
     return exported;
 }
@@ -1672,7 +1743,10 @@ void region_vmm_release(uint64_t handle) {
     record.release_once_done = true;
     try {
         if (record.borrowed_context != nullptr) {
-            acl_api().set_context_with_check(record.borrowed_context);
+            void *current = nullptr;
+            if (acl_api().aclrtGetCurrentContext(&current) != 0 || current != record.borrowed_context) {
+                throw std::runtime_error("shared buffer release requires its allocation context");
+            }
         } else {
             region_vmm_bind_device(record.device_id);
         }
@@ -1744,12 +1818,7 @@ int release_shared_vmm(void *storage, void *) noexcept {
     }
 }
 
-RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes) {
-    if (!worker.supports_shareable_storage()) {
-        throw std::invalid_argument("VMM storage requires an initialized onboard ChipWorker in program mode");
-    }
-    worker.validate_execution_context();
-    void *context = acl_api().current_context_with_check(worker.device_id());
+RegionVmmExport allocate_shared_backing(ChipWorker &worker, uint64_t nbytes, void *context, int64_t pod) {
     auto storage = std::make_unique<uint64_t>(0);
     worker.retain_pending_storage(release_shared_vmm, storage.get());
     auto *owned = storage.release();
@@ -1757,7 +1826,9 @@ RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes) {
         const auto handle = *owned = region_vmm_begin(worker.device_id());
         {
             std::lock_guard<std::mutex> lock(region_vmm_mu());
-            g_region_vmm_allocations().at(handle).borrowed_context = context;
+            auto &record = g_region_vmm_allocations().at(handle);
+            record.borrowed_context = context;
+            record.superpod_id = pod;
         }
         auto result = region_vmm_allocate_export(handle, nbytes);
         worker.adopt_shared_buffer(result.device_addr, nbytes, result.mapping_bytes, release_shared_vmm, owned);
@@ -1776,6 +1847,27 @@ RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes) {
         }
         throw;
     }
+}
+
+RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes, bool require_fabric) {
+    if (!worker.supports_shareable_storage()) {
+        throw std::invalid_argument("VMM storage requires an initialized onboard ChipWorker");
+    }
+    worker.validate_execution_context();
+    auto &api = acl_api();
+    void *context = api.current_context_with_check(worker.device_id());
+    const auto pod = api.shareable_superpod(worker.device_id());
+    if (pod >= 0) {
+        try {
+            return allocate_shared_backing(worker, nbytes, context, pod);
+        } catch (const FabricUnsupported &error) {
+            if (require_fabric) throw std::runtime_error(std::string("Fabric required: ") + error.what());
+            // Only a fully rolled-back attempt reaches here. IPC needs a fresh normal-page allocation.
+        }
+    } else if (require_fabric) {
+        throw std::runtime_error("Fabric required for cross-host sharing but unavailable");
+    }
+    return allocate_shared_backing(worker, nbytes, context, -1);
 }
 
 // One receipt per registration. Native transitions precede delivery of pending
@@ -4766,7 +4858,7 @@ NB_MODULE(_task_interface, m) {
         .def("import_gm_range", &ChipWorker::import_gm_range)
         .def("release_gm_range", &ChipWorker::release_gm_range)
         .def("_adopt_device_storage", &adopt_device_storage)
-        .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"))
+        .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"), nb::arg("require_fabric") = false)
         .def(
             "_vmm_borrow",
             [](ChipWorker &worker, uint64_t base, uint64_t bytes, uint64_t token, bool retain) {
@@ -5014,6 +5106,13 @@ NB_MODULE(_task_interface, m) {
         .def_ro("device_addr", &RegionVmmExport::device_addr)
         .def_ro("mapping_bytes", &RegionVmmExport::mapping_bytes)
         .def_ro("shareable_handle", &RegionVmmExport::shareable_handle)
+        .def_ro("superpod_id", &RegionVmmExport::superpod_id)
+        .def_prop_ro(
+            "fabric_handle",
+            [](const RegionVmmExport &v) {
+                return nb::bytes(v.fabric_handle.data(), v.fabric_handle.size());
+            }
+        )
         .def_ro("registry_handle", &RegionVmmExport::registry_handle);
 
     nb::class_<RegionVmmInspect>(m, "_RegionVmmInspect")
@@ -5050,6 +5149,12 @@ NB_MODULE(_task_interface, m) {
             device, shareable, size, token, "invalid buffer device", "invalid mapping size",
             "missing buffer export identity", context
         );
+    });
+    m.def("_fabric_import_device", [](int64_t superpod_id) {
+        auto &api = acl_api();
+        const int device = api.current_device_with_check();
+        if (api.superpod(device) != superpod_id) throw std::invalid_argument("Fabric SuperPoD mismatch");
+        return device;
     });
     m.def("_buffer_import_fabric", [](int device, const nb::bytes &shareable, uint64_t size, const std::string &token) {
         if (shareable.size() == 0) throw std::invalid_argument("empty ACL fabric handle");

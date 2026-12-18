@@ -34,7 +34,6 @@
 #include "host/dep_gen_collector.h"  // make_deps_json_path
 #include "host/kernel_entry_validation.h"
 #include "host/kernel_pipeline_contract.h"
-#include "host/platform_compile_info.h"
 #include "worker/pipeline_contract.h"
 #include "prepare_callable_common.h"
 #include "run_retention_probe.h"
@@ -777,7 +776,6 @@ int device_adopt_caller_buffer_ctx(
     DeviceContextHandle ctx, void *base, size_t logical_bytes, size_t physical_bytes,
     CallerStorageReleaseFn release_storage, void *storage
 ) {
-    if (std::strcmp(get_platform(), "a2a3") != 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     try {
         return static_cast<DeviceRunnerBase *>(ctx)->adopt_caller_buffer(

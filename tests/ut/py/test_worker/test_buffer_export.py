@@ -8,10 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Public export recovery uses the same lease API as normal retirement."""
 
+import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from enum import IntEnum
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
@@ -19,14 +21,18 @@ from unittest.mock import Mock
 
 import pytest
 from _task_interface import _DeviceLeaseControlNotSent, _DeviceLeaseReplyPending
-from simpler import remote_l3_session
+from simpler import remote_l3_protocol, remote_l3_session
 from simpler.buffer_export import (
-    _MPI_ALLOC_REPLY,
     _MPI_LEASE_REQUEST,
+    _SHARE,
     BufferExport,
     BufferExportError,
     DomainWindowMapping,
+    _AllocationInfo,
     _ExternalExportsActive,
+    _HandleType,
+    _pack_allocation,
+    _unpack_share,
 )
 from simpler.comm_domain import CommDomainRef
 from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
@@ -38,6 +44,8 @@ from simpler.remote_l3_protocol import (
     FrameType,
     RemoteAddressSpace,
     decode_frame,
+    read_frame,
+    send_frame,
 )
 from simpler.remote_l3_session import _RemoteBufferEntry
 from simpler.task_interface import CallConfig, CommDomainHandle, CommDomainMember, RunPreparationRefused, TaskArgs
@@ -48,13 +56,35 @@ from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
 
 @pytest.fixture
 def shareable_storage(monkeypatch):
-    def allocate(chip, size):
+    def allocate(chip, size, *, require_fabric=False):
+        assert not require_fabric
         base = chip.malloc(size)
-        return SimpleNamespace(device_addr=base, mapping_bytes=4096, shareable_handle=base + 1)
+        return SimpleNamespace(
+            device_addr=base,
+            mapping_bytes=4096,
+            shareable_handle=base + 1,
+            superpod_id=-1,
+            fabric_handle=b"",
+        )
 
     monkeypatch.setattr(_FakeChipImpl, "device_id", 0, raising=False)
     monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate, raising=False)
     monkeypatch.setattr(_FakeChipImpl, "_vmm_borrow", lambda *args: None, raising=False)
+
+
+def test_shared_allocation_rejects_corrupt_metadata():
+    fields = [_HandleType.IPC, 0, -1, 512, 4096, bytes(128)]
+    for index, invalid in (
+        (0, 255),  # unknown kind
+        (2, 0),  # IPC with a SuperPoD
+        (3, 511),  # logical size disagrees with the request
+        (4, 511),  # mapping too small
+        (5, bytes(127) + b"\x01"),  # IPC with a nonzero handle tail
+    ):
+        corrupt = fields.copy()
+        corrupt[index] = invalid
+        with pytest.raises(ValueError, match="shared allocation"):
+            _unpack_share(_SHARE.pack(*corrupt), 512)
 
 
 @pytest.mark.parametrize("failure", ["retain-before", "retain-after", "release-before", "release-after"])
@@ -73,6 +103,8 @@ def test_export_lease_lifetime_and_recovery(monkeypatch, shareable_storage, fail
         first, second = owner.export_buffer(root), owner.export_buffer(root)
         assert first.token != second.token and first.token >= 1 << 63
         owner.release_export(first)
+        with pytest.raises(ValueError, match="matching live"):
+            owner.release_export(first)
         with pytest.raises(RuntimeError, match="external"):
             memory.free(root)
         owner.release_export(second)
@@ -270,7 +302,7 @@ def test_mpi_reclaims_unpublished_device_allocation(monkeypatch, bad_reply):
             assert command == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
             extent = 256 if len(seen) == 1 and bad_reply == "extent" else 4096
             device = 1 if len(seen) == 1 and bad_reply == "device" else 0
-            return _MPI_ALLOC_REPLY.pack(*handle, 123, extent, device)
+            return _pack_allocation(*handle, _AllocationInfo(0, 123, extent, device), 512)
 
         with monkeypatch.context() as patch:
             patch.setattr(owner, "_mpi_direct_worker_ids", [0])
@@ -292,7 +324,7 @@ def test_mpi_reclaims_unpublished_device_allocation(monkeypatch, bad_reply):
 @pytest.mark.parametrize(
     ("exportable", "malformed_reply"),
     [
-        pytest.param(True, _MPI_ALLOC_REPLY.pack(1, 1, 123, 256, 0), id="duplicate"),
+        pytest.param(True, _pack_allocation(1, 1, _AllocationInfo(0, 123, 256, 0), 512), id="duplicate"),
         pytest.param(True, struct.pack("<Q", 3), id="short"),
         pytest.param(True, struct.pack("<QQ", 3, 1), id="short-with-reference"),
         pytest.param(False, struct.pack("<QQ", 3, 1) + b"invalid", id="ordinary-trailing"),
@@ -306,7 +338,9 @@ def test_mpi_invalid_allocation_reply_leaves_existing_export_releasable(monkeypa
             )
         )
         session = SimpleNamespace(parent_rank=0, topology=topology, job_failed=None)
-        replies = iter((struct.pack("<QQ", 1, 1), _MPI_ALLOC_REPLY.pack(2, 1, 123, 4096, 0), malformed_reply))
+        replies = iter(
+            (struct.pack("<QQ", 1, 1), _pack_allocation(2, 1, _AllocationInfo(0, 123, 4096, 0), 512), malformed_reply)
+        )
         controls = []
         owner_leases = set()
 
@@ -449,7 +483,7 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
         connection = Mock(sendall=lambda packet: replies.append(decode_frame(packet)))
         remote_l3_session._run_command_loop(
             connection,
-            {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]"},
+            {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": True},
             owner,
             {(CallableKind.CHIP_CALLABLE, digest): Mock()},
         )
@@ -642,11 +676,11 @@ def test_unknown_export_retires_by_original_token_after_a_newer_export(monkeypat
 
     def control(_worker_id, command, payload):
         if command == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER:
-            return _MPI_ALLOC_REPLY.pack(next(buffers), 1, 251, 4096, 7)
+            return _pack_allocation(next(buffers), 1, _AllocationInfo(0, 251, 4096, 7), 64)
         if command == ControlName.FREE_REMOTE_BUFFER:
             return b""
-        _, _, token, operation = _MPI_LEASE_REQUEST.unpack(payload)
-        if operation == 1:
+        _, _, token, retain = _MPI_LEASE_REQUEST.unpack(payload)
+        if retain:
             retains.append(token)
             if len(retains) == 1:
                 if created:
@@ -654,7 +688,6 @@ def test_unknown_export_retires_by_original_token_after_a_newer_export(monkeypat
                 raise TimeoutError("creation reply lost")
             active.add(token)
         else:
-            assert operation == 0
             releases.append(token)
             if len(releases) == 1:
                 raise TimeoutError("release pending")
@@ -684,3 +717,163 @@ def test_unknown_export_retires_by_original_token_after_a_newer_export(monkeypat
         assert retains == [error.value.exported.token, later.token]
         assert releases == [retains[0], retains[1], retains[0]]
         assert not active and not worker._buffer_exports
+
+
+def test_fabric_leases_share_one_handle_and_protect_the_backing(monkeypatch, shareable_storage):
+    fabric = bytes(range(128))
+
+    def allocate(chip, size, *, require_fabric=False):
+        assert not require_fabric
+        return SimpleNamespace(
+            device_addr=chip.malloc(size),
+            mapping_bytes=4096,
+            shareable_handle=0,
+            superpod_id=0,
+            fabric_handle=fabric,
+        )
+
+    monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate)
+    with fake_chip_l3(monkeypatch) as worker:
+        memory = worker.device_memory(worker_id=0)
+        buf = memory.malloc(123, exportable=True)
+        first, second = worker.export_buffer(buf), worker.export_buffer(buf)
+        assert first.handle_type == "fabric" and first.fabric_handle == second.fabric_handle == fabric
+        assert repr(fabric) not in repr(first)
+        assert first.token != second.token
+        with pytest.raises(ValueError, match="matching live"):
+            worker.release_export(replace(first, fabric_handle=bytes(128)))
+        worker.release_export(first)
+        with pytest.raises(ValueError, match="matching live"):
+            worker.release_export(first)
+        with pytest.raises(RuntimeError, match="external"):
+            worker.close()
+        worker.release_export(second)
+        memory.free(buf)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_unmap_keeps_export_until_retry(monkeypatch, shareable_storage, partial):
+    from simpler import buffer_export  # noqa: PLC0415
+
+    from tests.ut.py.hardware.test_fabric_buffer import _import_buffer, _retire_imports  # noqa: PLC0415
+
+    native = buffer_export._native
+    failure = RuntimeError("import cleanup failed")
+    setattr(failure, "_buffer_mapping_handle", 9)
+    monkeypatch.setattr(native, "_buffer_import_vmm", Mock(side_effect=failure if partial else None, return_value=9))
+    monkeypatch.setattr(native, "_buffer_close_vmm", Mock(side_effect=[RuntimeError("unmap failed"), None]))
+    with fake_chip_l3(monkeypatch) as worker:
+        memory = worker.device_memory(worker_id=0)
+        buf = memory.malloc(512, exportable=True)
+        pending = []
+        if partial:
+            with pytest.raises(buffer_export.BufferImportError):
+                _import_buffer(worker, buf, pending)
+        else:
+            _import_buffer(worker, buf, pending)
+        with pytest.raises(RuntimeError, match="unmap failed"):
+            _retire_imports(worker, pending)
+        assert len(pending) == 1
+        with pytest.raises(RuntimeError, match="external"):
+            memory.free(buf)
+        _retire_imports(worker, pending)
+        assert not pending
+        memory.free(buf)
+
+
+@pytest.mark.parametrize(("fabric", "same_host"), [(True, True), (True, False), (False, True), (False, False)])
+def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabric, same_host):
+    """Drive the controller and L2 command loop through real frames over a socket pair."""
+    handle = bytes(range(126)) + bytes(2)
+    allocated = []
+
+    def allocate(chip, size, require_fabric=False):
+        if require_fabric and not fabric:
+            raise RuntimeError("Fabric required")
+        allocated.append(size)
+        return SimpleNamespace(
+            device_addr=chip.malloc(size),
+            mapping_bytes=4096,
+            shareable_handle=0 if fabric else 123,
+            superpod_id=0 if fabric else -1,
+            fabric_handle=handle if fabric else bytes(128),
+        )
+
+    monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate)
+    manifest = {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": same_host}
+    topology = MpiDirectTopology.from_dict(
+        build_l3_mpi_topology(
+            "controller", [("controller" if same_host else "peer", 0)], platform="a2a3", comm_profile="a3-fabric-v1"
+        )
+    )
+    client, server = socket.socketpair()
+    client.settimeout(10)
+    server.settimeout(10)
+    sequence = 0
+
+    def control(worker_id, command, payload):
+        nonlocal sequence
+        sequence += 1
+        send_frame(
+            client,
+            FrameHeader(FrameType.CONTROL, 1, worker_id, sequence),
+            struct.pack("<III", command, 1, len(payload)) + payload,
+        )
+        reply = read_frame(client)
+        assert reply.header.sequence == sequence and reply.header.frame_type == FrameType.CONTROL_REPLY
+        if struct.unpack_from("<i", reply.payload, 16)[0]:
+            raise RuntimeError(reply.payload)
+        return reply.payload[28:]
+
+    with (
+        client,
+        server,
+        fake_chip_l3(monkeypatch) as controller,
+        Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        owner.init()
+        future = pool.submit(remote_l3_session._run_command_loop, server, manifest, owner)
+        assert read_frame(client).header.frame_type == FrameType.HELLO
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(controller, "_mpi_direct_worker_ids", [0])
+                patch.setattr(
+                    controller,
+                    "_mpi_direct_session",
+                    SimpleNamespace(parent_rank=0, topology=topology, job_failed=None),
+                )
+                patch.setattr(controller, "_mpi_device_control", control)
+                memory = controller.device_memory(worker_id=0)
+                if same_host and fabric:
+                    with pytest.raises(RuntimeError, match="36 is not a valid"):
+                        control(0, 36, struct.pack("<Q", 512))
+                    with monkeypatch.context() as peer:
+                        peer.setattr(remote_l3_protocol, "ControlName", IntEnum("OldControl", {"ALLOC_SHARED": 36}))
+                        with pytest.raises(RuntimeError, match="50 is not a valid"):
+                            control(0, ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER, struct.pack("<Q", 512))
+                    assert not allocated and not owner._vmm_buffers
+                if not same_host and not fabric:
+                    with pytest.raises(RuntimeError, match="Fabric required"):
+                        memory.malloc(512, exportable=True)
+                    assert not allocated and not owner._vmm_buffers and sequence == 1
+                    return
+                buf = memory.malloc(512, exportable=True)
+                first = controller.export_buffer(buf)
+                second = controller.export_buffer(buf)
+                assert first.token != second.token
+                assert first.logical_bytes == 512 and first.mapping_bytes == 4096
+                assert first.fabric_handle == (handle if fabric else b"")
+                assert first.handle_type == ("fabric" if fabric else "ipc")
+                controller.release_export(first)
+                with pytest.raises(ValueError, match="matching live"):
+                    controller.release_export(first)
+                with pytest.raises(RuntimeError, match="external"):
+                    memory.free(buf)
+                controller.release_export(second)
+                memory.free(buf)
+                memory.free(memory.malloc(512, exportable=True))
+                assert not owner._vmm_buffers
+        finally:
+            send_frame(client, FrameHeader(FrameType.SHUTDOWN, 1, 0, sequence + 1))
+            future.result(timeout=10)

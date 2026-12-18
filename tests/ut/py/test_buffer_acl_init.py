@@ -18,13 +18,25 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires ELF in
 
 
 @pytest.mark.parametrize("stage", [0, 1, 2, 3])
-def test_import_cleanup_retains_its_owner_and_restores_context(tmp_path, stage):
+@pytest.mark.parametrize("fabric", [False, True])
+def test_import_cleanup_retains_its_owner_and_restores_context(tmp_path, stage, fabric):
     source = tmp_path / "acl.c"
     source.write_text(
         """
 #include <stdint.h>
-#include <stdlib.h>
 #include <stddef.h>
+#include <stdlib.h>
+int aclrtGetDeviceInfo(int device, int attr, int64_t *pod) {
+    if (device != 4 || attr != 405) return 4;
+    *pod = 17;
+    return 0;
+}
+int aclrtMemImportFromShareableHandleV2(unsigned char *h, int type, uint64_t flags, void **out) {
+    if (h[0] == 19) return 19;
+    if (type != 2 || flags || h[127] != 255) return 2;
+    *out = (void *)0x55;
+    return 0;
+}
 static void *context = (void *)1;
 static int failure, counts[4];
 int aclInit(const char *config) { return 0; }
@@ -64,10 +76,22 @@ import ctypes, os, sys
 import _task_interface as native
 from simpler.buffer import wrap_device_malloc
 from simpler.buffer_export import BufferExport, BufferMapping
+from dataclasses import replace
+from simpler.task_interface import DataType
+import pytest
 stage = int(sys.argv[1])
+fabric = int(sys.argv[2])
 driver = ctypes.CDLL(os.environ["LD_PRELOAD"])
-root = wrap_device_malloc(0x200000, 4096, b"owner123", 1, "owner")
-exported = BufferExport(native._encode_buffer_descriptor_wire(root.to_descriptor()), 1 << 63, 4, 23, 4096)
+root = wrap_device_malloc(0x200000, 600000, b"owner123", 1, "owner")
+exported = BufferExport(native._encode_buffer_descriptor_wire(root.to_descriptor()), 1 << 63, 4, 23, 1048576)
+if fabric:
+    exported = replace(exported, device_id=7, shareable_handle=0, superpod_id=17, fabric_handle=bytes(127)+bytes([255]))
+    with pytest.raises(ValueError, match="SuperPoD mismatch"):
+        BufferMapping(replace(exported, superpod_id=18))
+    with pytest.raises(ValueError, match="invalid Fabric"):
+        BufferMapping(replace(exported, fabric_handle=bytes(127)))
+    with pytest.raises(RuntimeError, match="code 19"):
+        BufferMapping(replace(exported, fabric_handle=bytes([19]) + exported.fabric_handle[1:]))
 if stage:
     from simpler.buffer_export import BufferImportError
     driver.fail_stage(stage)
@@ -88,6 +112,12 @@ if stage:
     assert [driver.close_calls(i) for i in (1, 2, 3)] == [2 if stage == 1 else 0, 1 + (stage == 2), 1 + (stage == 3)]
 else:
     mapping = BufferMapping(exported)
+    assert mapping.base == 0x100000
+    tensor = root.tensor((16,), DataType.UINT8, byte_offset=96)
+    assert mapping.address(tensor) == mapping.base + 96
+    other = wrap_device_malloc(0x300000, 4096, b"owner123", 2, "other")
+    with pytest.raises(ValueError, match="backing"):
+        mapping.address(other.tensor((16,), DataType.UINT8))
     driver.aclrtSetCurrentContext(ctypes.c_void_p(2))
     del mapping
     context = ctypes.c_void_p()
@@ -96,7 +126,7 @@ else:
     assert [driver.close_calls(i) for i in (1, 2, 3)] == [1, 1, 1]
 """
     result = subprocess.run(
-        [sys.executable, "-c", program, str(stage)],
+        [sys.executable, "-c", program, str(stage), str(int(fabric))],
         check=False,
         env=dict(os.environ, LD_PRELOAD=str(library)),
         capture_output=True,

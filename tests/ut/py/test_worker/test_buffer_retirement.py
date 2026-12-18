@@ -29,9 +29,16 @@ from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
 
 
 def _shareable_storage(monkeypatch):
-    def allocate(chip, size):
+    def allocate(chip, size, *, require_fabric=False):
+        assert not require_fabric
         base = chip.malloc(size)
-        return SimpleNamespace(device_addr=base, mapping_bytes=4096, shareable_handle=base + 1)
+        return SimpleNamespace(
+            device_addr=base,
+            mapping_bytes=4096,
+            shareable_handle=base + 1,
+            superpod_id=-1,
+            fabric_handle=b"",
+        )
 
     monkeypatch.setattr(_FakeChipImpl, "device_id", 0, raising=False)
     monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate, raising=False)

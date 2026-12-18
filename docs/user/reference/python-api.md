@@ -283,6 +283,99 @@ callback. Each consuming child prepares or reuses its own mapping of the
 Worker-owned Host Buffer. See the [L3 shared-table contract](../../design/a5-host-ddr.md#l3-shared-tables)
 for backing lifetime and release behavior.
 
+### Shared device buffers
+
+On A2/A3 and A5, program-mode Workers use the same allocation and export API.
+An owner tries Fabric V2 first for `exportable=True`. If the required ACL
+functions or a SuperPoD are unavailable, or the driver reports an unsupported
+Fabric operation during allocation, the owner uses integer IPC. Partial Fabric
+storage must be completely released before allocating IPC storage. Allocation
+errors such as insufficient memory and failed imports are reported to the
+caller. Never switch the handle of an existing allocation.
+
+Mailbox and Direct MPI use the same sharing metadata on supported deployments.
+The transport does not choose the handle type. Direct MPI routes lease
+changes to the owning L2 by buffer ID, generation and token. An IPC result
+cannot be returned across hosts. For a remote L2, Direct MPI requires Fabric
+at allocation time and disables IPC fallback. This does not enable new MPI launch topologies.
+Ordinary allocations and communication windows have separate lifetimes.
+No communication domain is required.
+
+Each owner keeps its Worker and pool alive while consumers have access.
+For direct L2, keep the allocation's ACL context current when freeing shared
+buffers or closing the Worker. A mismatched context prevents release. Restore
+the allocation context and retry the failed free or close.
+
+```python
+memory = worker.device_memory(worker_id=rank)
+pool = memory.malloc(pool_bytes, exportable=True)
+exported = worker.export_buffer(pool)
+```
+
+**Keep handles confidential.** Both Fabric and IPC disable PID validation.
+Any process that can reach the allocation and obtains its handle may be able
+to map the entire backing. Share exports only with trusted processes
+over a confidential channel. The application authenticates each recipient
+and restricts distribution to authorized peers. Never log the handle or the
+control message. Consumers must discard every copy after unmapping and
+before acknowledging retirement. Lease retirement cannot revoke a leaked handle.
+
+For Fabric, select a local ACL device in the same SuperPoD before importing.
+The consumer can map the handle directly without exchanging process IDs.
+IPC requires the same host and device. Check `exported.handle_type` before
+sending a lease across hosts.
+
+Pass the `BufferExport` object to a trusted Python consumer or use the
+application's control protocol to carry its fields. Preserve the opaque
+`descriptor`, lease `token`, `device_id`, `superpod_id`, `mapping_bytes`,
+`shareable_handle` and all 128 bytes of a Fabric `fabric_handle`. The consumer
+can reconstruct the export with `BufferExport(**fields)`. The `handle_type`
+and `logical_bytes` properties are derived from the export.
+
+Map each allocation once in the consumer's current ACL context. For a Tensor
+from this pool, `mapping.address(tensor)` validates its backing and applies
+`tensor.byte_offset` once.
+
+```python
+from simpler.buffer_export import BufferMapping
+
+mapping = BufferMapping(exported)
+address = mapping.address(tensor)
+# Use the address and wait for all external accesses to finish.
+mapping.close()
+```
+
+Consumers that receive byte ranges instead of Tensors can use `mapping.base`
+plus an allocation-relative offset. Check each range against
+`exported.logical_bytes` before using an external transfer engine. The mapped
+size may include padding. Keep the importing ACL context current through close.
+
+Each consumer needs a lease. Repeated exports reuse one physical handle.
+Releasing a lease does not invalidate a handle already sent.
+The controller orders conflicting accesses. After every consumer has finished
+accesses and closed its mapping, acknowledge retirement to the respective
+owner. Call `worker.release_export(exported)` once per lease, then
+`memory.free(pool)`. Free and Worker close refuse outstanding leases.
+
+If a copy fails, some writes may have completed. Keep both leases and mappings
+until retirement is proven. A lost acknowledgment also requires retaining the
+lease. Retry a failed close on the same mapping. If construction raises
+`BufferImportError`, close `error.mapping`. If retention raises
+`BufferExportError`, use `error.exported` to reconcile release with the owner.
+A failed owner free can be retried with the same buffer.
+
+The [manual A5 test](../../../tests/st/a5/host_build_graph/vector_example/run_fabric_buffer.py)
+uses `prepare --data DIR` outside device allocation. Run `local --data DIR
+--device "$TASK_DEVICE"` on one or two cards. For two hosts, use `receive` and
+`send` with the same receiver `--host`, `--port` and private shared
+`--key-file` on a trusted network. Each host needs its own prepared directory
+and one device allocation. The control channel authenticates peers but does
+not encrypt metadata. It carries only the export and acknowledgment. Run it
+only on an isolated trusted network or through an encrypted tunnel.
+The example uses its own JSON messages and synchronous ACL copies in chunks
+of up to 512 KiB. It compares every byte and checks allocator accounting.
+Concurrent host submissions alone cannot establish device-side overlap.
+
 ### Execution
 
 | Method | Notes |
@@ -348,8 +441,8 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
-| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. A2/A3 accepts `exportable=True` for same-host VMM sharing, including Direct MPI L2. Release exports before freeing the buffer. |
-| `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable child allocation to a trusted process on the chip's host and confirm its retirement |
+| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. |
+| `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable allocation to a trusted consumer and confirm retirement |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
 Create a fresh `simpler.task_interface.TaskCompletion` for each submission whose
@@ -373,10 +466,8 @@ single target). With an unrestricted handle, omit `worker` for pool scheduling.
 Submit independent tasks before waiting to let each Subworker progress on its own.
 The application assigns card mappings and orders access to device resources.
 
-For existing KV allocations, create the buffer with `exportable=True` and
-send the resulting `BufferExport` to a consumer on the chip's host. That
-consumer maps it with `simpler.buffer_export.BufferMapping` in the ACL context
-for the exported device.
+For existing KV allocations, use `exportable=True` when allocating the pool.
+See [shared device buffers](#shared-device-buffers) for both transports.
 After the consumer closes its mapping, an L4 owner can call
 `worker.retire_remote_device_export(l3_id, exported)` outside its run. This
 retires the matching L3 export even if that L3 has stopped admitting runs.

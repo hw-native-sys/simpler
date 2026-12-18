@@ -414,7 +414,7 @@ public:
         uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage,
         void *storage
     );
-    bool supports_shareable_storage() const noexcept { return initialized_ && device_owner_reserved_; }
+    bool supports_shareable_storage() const noexcept;
     // Own rollback debt before acquiring storage; adoption transfers it to the allocator.
     void retain_pending_storage(CallerStorageReleaseFn release_storage, void *storage);
     void release_pending_storage(void *storage);
