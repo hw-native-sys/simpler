@@ -9,6 +9,7 @@
 """CPU checks for the DSpark reproduction's configuration and validation gate."""
 
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -50,6 +51,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
             "--ep": "8",
             "--dp": "8",
             "--lm-head-tp": "1",
+            "--decode-batch": "8",
             "--active-requests": "8",
             "--start-pos": "131072",
             "--experts-per-rank": "6",
@@ -69,6 +71,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
         default = bench.make_case(8)
         large = bench.make_case(8, batch=64)
         expected = default["arguments"].copy()
+        expected[expected.index("--decode-batch") + 1] = "64"
         expected[expected.index("--active-requests") + 1] = "64"
         self.assertEqual(large["arguments"], expected)
         self.assertEqual(large["device_count"], default["device_count"])
@@ -77,7 +80,9 @@ class DSparkBenchmarkTests(unittest.TestCase):
     def test_prepare_freezes_optional_round_count(self):
         defaults = {"rounds": 100, "warmup": 10}
         runtime = {"decode": "host_build_graph"}
-        golden = SimpleNamespace(ScalarSpec=object, TensorSpec=object, runner=Mock(), run=Mock())
+        golden = SimpleNamespace(
+            ScalarSpec=object, TensorSpec=object, runner=SimpleNamespace(_prepare_inputs=Mock()), run=Mock()
+        )
         modules = {"golden": golden, "cloudpickle": Mock(), "torch": Mock()}
         daily = SimpleNamespace(
             load_manifest=lambda platform: {"sampling": defaults},
@@ -86,8 +91,11 @@ class DSparkBenchmarkTests(unittest.TestCase):
         )
 
         def run_entry(*args, **kwargs):
+            self.assertEqual(os.environ["PYPTO_BENCH"], "1")
+            self.assertEqual(os.environ["PYPTO_BENCH_WARMUP"], "10")
+            self.assertEqual(os.environ["PYPTO_BENCH_ROUNDS"], str(expected))
             golden.run(specs=[], config={})
-            return {"_draft_hc_head_reference": Mock()}
+            return {"decode_steps": 10 + expected, "_draft_hc_head_reference": Mock()}
 
         previous = Path.cwd()
         with tempfile.TemporaryDirectory() as directory:
@@ -114,12 +122,90 @@ class DSparkBenchmarkTests(unittest.TestCase):
                                 runtime="host_build_graph",
                             )
                             bench.prepare(args, daily, bench.make_case(2))
-                            self.assertEqual(
-                                daily.write_json.call_args.args[1]["sampling"], {"rounds": expected, "warmup": 10}
-                            )
+                            prepared = daily.write_json.call_args.args[1]
+                            self.assertEqual(prepared["sampling"], {"rounds": expected, "warmup": 10})
+                            self.assertEqual(prepared["fixture"]["decode_steps"], 10 + expected)
             finally:
                 os.chdir(previous)
         self.assertEqual(defaults, {"rounds": 100, "warmup": 10})
+
+    def test_run_preserves_lib_placement_and_reports_continuous_progress(self):
+        import torch  # noqa: PLC0415
+
+        specs = [
+            SimpleNamespace(name=name, resident="stacked")
+            for name in (
+                "state_meta",
+                "state_tokens",
+                "state_cache_pool",
+                "mtp_logprobs_pool",
+                "mtp_logprobs_index_pool",
+            )
+        ]
+        case = bench.make_case(2)
+        fixture = dict(
+            initial_draft_count=0, batch_per_card=8, target_rows_per_card=32, start_position=131072, decode_steps=8
+        )
+        meta = dict(case=case, fixture=fixture, sampling=dict(warmup=3, rounds=5), runtime_dir="build")
+        cursors = torch.full((2, 8, 1), 131080)
+        cursors[1, 3, 0] = 131083
+        output = dict(
+            attention_num_tokens=torch.tensor([32, 32]),
+            active_widths=torch.full((2, 8), 4),
+            state_meta=cursors,
+            draft_head_hidden=torch.zeros(2, 8, 4, dtype=torch.bfloat16),
+        )
+        result = SimpleNamespace(passed=True, error=None, bench=object(), tensors=output)
+        run = Mock(return_value=result)
+        entry = dict(
+            DECODE_BATCH=8,
+            ROWS=4,
+            TARGET_ROWS=32,
+            EP_SIZE=2,
+            D=4,
+            ENGRAM_STORAGE="device",
+            engram_projection_codegen=nullcontext,
+            l3_decode_fwd_dspark=object(),
+            state_ops=SimpleNamespace(STATE_COMMITTED=0),
+            _validate_compact_metadata=Mock(),
+            _validate_published_metadata=Mock(),
+        )
+        modules = {
+            "golden": SimpleNamespace(run=run, runner=SimpleNamespace()),
+            "cloudpickle": SimpleNamespace(load=lambda stream: (specs, {})),
+            "pypto.ir": SimpleNamespace(DistributedConfig=lambda **kw: kw),
+        }
+        daily = SimpleNamespace(
+            cached_native_only=nullcontext,
+            benchmark_payload=lambda stats: {"device_wall_samples": []},
+            write_json=lambda path, data: path.write_text(json.dumps(data)),
+        )
+        self.addCleanup(os.chdir, Path.cwd())
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("sys.modules", modules),
+            patch.dict(os.environ, TASK_DEVICE="1,2"),
+            patch.object(bench, "run_entry", return_value=entry),
+        ):
+            root = Path(directory)
+            args = SimpleNamespace(stage="run", output=root, lib=root)
+            (root / "inputs.pkl").touch()
+            torch.save(torch.zeros(4, dtype=torch.bfloat16), root / "draft-head-reference.pt")
+            bench.replay(args, daily, meta)
+            record = json.loads((root / "raw-result.json").read_text())
+            self.assertTrue(record["passed"])
+            self.assertEqual(record["final_committed"], cursors[..., 0].tolist())
+            self.assertNotIn("inout_resets", record)
+            self.assertTrue(all(s.resident == "stacked" for s in run.call_args.kwargs["specs"]))
+            entry["_validate_published_metadata"].assert_called_once()
+            cursors[0, 0, 0] = 131073
+            with self.assertRaisesRegex(ValueError, "committed"):
+                bench.replay(args, daily, meta)
+            self.assertFalse(json.loads((root / "raw-result.json").read_text())["passed"])
+            fixture.pop("decode_steps")
+            with self.assertRaisesRegex(ValueError, "prepare"):
+                bench.replay(args, daily, meta)
+            self.assertEqual(run.call_count, 2)
 
     def test_replay_failures_preserve_diagnostics(self):
         run_arguments = {}
@@ -148,7 +234,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
             tensors = {"attention_num_tokens": RowCount()}
             return SimpleNamespace(passed=True, error=None, bench=stats, tensors=tensors)
 
-        golden = SimpleNamespace(run=run_frozen)
+        golden = SimpleNamespace(run=run_frozen, runner=SimpleNamespace())
         daily = SimpleNamespace(
             benchmark_payload=lambda stats: {"device_wall_samples": [{"0": [9000.0]}]},
             write_json=lambda path, payload: path.write_text(json.dumps(payload)),
@@ -178,7 +264,12 @@ class DSparkBenchmarkTests(unittest.TestCase):
             args = SimpleNamespace(output=output, lib=output, stage="run")
             meta = {
                 "case": bench.make_case(8),
-                "fixture": {"initial_draft_count": 0, "batch_per_card": 8, "target_rows_per_card": 32},
+                "fixture": {
+                    "initial_draft_count": 0,
+                    "batch_per_card": 8,
+                    "target_rows_per_card": 32,
+                    "decode_steps": 8,
+                },
                 "sampling": {"warmup": 3, "rounds": 5},
                 "runtime_dir": str(output),
             }
@@ -197,9 +288,6 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     patch.dict("sys.modules", modules),
                     patch.dict(os.environ, TASK_DEVICE="0,1,2,3,4,5,6,7"),
                     patch.object(bench, "run_entry", native_entry),
-                    patch.object(
-                        bench, "restore_inouts_between_dispatches", return_value=nullcontext(SimpleNamespace(count=8))
-                    ),
                 ):
                     with self.assertRaisesRegex(AssertionError, "Compact slot token"):
                         bench.replay(args, daily, meta)
@@ -230,6 +318,93 @@ class DSparkBenchmarkTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_summary_distinguishes_fixed_rank_medians_from_round_maxima(self):
+        meta = {
+            "case": {"device_count": 2},
+            "sampling": {"rounds": 2, "warmup": 1},
+            "fixture": {"decode_steps": 3, "batch_per_card": 1, "start_position": 131072},
+        }
+        wall = [{"0": [1.0, 3.0], "1": [3.0, 5.0]}, {"0": [3.0, 5.0], "1": [1.0, 3.0]}]
+        times = [{"0": [1.0, 1.0], "1": [2.0, 2.0]}, {"0": [2.0, 4.0], "1": [1.0, 1.0]}]
+        for metric in ("AICore wall", "Effective"):
+            with self.subTest(metric=metric):
+                samples = times if metric == "Effective" else [{k: [0.0, 0.0] for k in row} for row in times]
+                payload = dict(
+                    passed=True,
+                    devices=[0, 1],
+                    verification="ok",
+                    final_committed=[[131075], [131075]],
+                    benchmark=dict(samples=samples, aicore_wall_samples=times),
+                    device_wall_samples=wall,
+                )
+                daily = SimpleNamespace(
+                    read_json=lambda path: payload,
+                    write_json=Mock(),
+                    median_timing=lambda *a: (metric, 5.0),
+                    effective_us=lambda *a: 8.0,
+                )
+                with patch("sys.stdout", StringIO()):
+                    bench.summarize(SimpleNamespace(output=ROOT), daily, meta)
+                report = daily.write_json.call_args.args[1]
+                self.assertEqual(report["device_wall_fastest_rank_median_us"], 6.0)
+                self.assertEqual(report["device_wall_slowest_rank_per_round_median_us"], 8.0)
+                self.assertEqual(report["timing_median_us"], 3.0)
+                self.assertEqual(report["timing_rank"], "1")
+                self.assertEqual(report["timing_aggregation"], "min_rank_median")
+                self.assertEqual(report["paired_device_wall_median_us"], 6.0)
+
+    def test_prime_stages_rank_start_and_replay_rejects_a_cold_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            compiler = Mock()
+            runner = SimpleNamespace(
+                subprocess=SimpleNamespace(run=compiler), _is_collective_schedule=lambda path, n: n == 2
+            )
+
+            def adapter(host, work_dir, *, device_gate):
+                target = work_dir / f"{host.stem}-{device_gate}.so"
+                if not target.is_file():
+                    runner.subprocess.run(["g++", "-o", str(target)], check=True)
+                    target.touch()
+                return target
+
+            runner._build_rank_start_adapter = adapter
+            daily = SimpleNamespace(cached_native_only=nullcontext)
+            old = Path.cwd()
+            try:
+                with (
+                    patch.dict(sys.modules, {"golden": SimpleNamespace(runner=runner)}),
+                    patch("simpler_setup.runtime_builder.RuntimeBuilder") as builder,
+                    patch.object(bench, "compile_cached") as compile_cached,
+                ):
+                    builder.return_value.get_binaries.side_effect = lambda name: SimpleNamespace(
+                        host_path=build / (name + ".so")
+                    )
+                    for rt, gate in (("host_build_graph", True), ("tensormap_and_ringbuffer", False)):
+                        with self.subTest(runtime=rt):
+                            compile_cached.return_value = {"decode": rt}
+                            meta = dict(
+                                case=bench.make_case(2),
+                                runtime=rt,
+                                runtime_dir=str(build),
+                                artifact_runtimes={"decode": rt},
+                            )
+                            bench.prime(SimpleNamespace(output=build), daily, meta)
+                            target = build / f"{rt}-{gate}.so"
+                            self.assertTrue(target.is_file())
+                            with bench.cached_native_only(daily):
+                                self.assertEqual(
+                                    runner._build_rank_start_adapter(build / (rt + ".so"), build, device_gate=gate),
+                                    target,
+                                )
+                                target.unlink()
+                                with self.assertRaisesRegex(RuntimeError, "prime"):
+                                    runner._build_rank_start_adapter(build / (rt + ".so"), build, device_gate=gate)
+                            self.assertIs(runner.subprocess.run, compiler)
+                    self.assertEqual(compiler.call_count, 2)
+            finally:
+                os.chdir(old)
+
     def test_optional_rank_metrics_require_complete_paired_samples(self):
         case = {"device_count": 2}
         sampling = {"rounds": 2}
@@ -246,15 +421,32 @@ class DSparkBenchmarkTests(unittest.TestCase):
     def test_summary_rejects_unpaired_primary_aicore_samples(self):
         payload = {
             "passed": True,
-            "inout_resets": 2,
+            "final_committed": [[131074]],
             "benchmark": {"samples": [{"0": [0.0, 0.0]}], "aicore_wall_samples": [{"0": [1.0]}]},
         }
-        meta = {"case": {"device_count": 1}, "sampling": {"rounds": 1, "warmup": 1}}
+        meta = {
+            "case": {"device_count": 1},
+            "sampling": {"rounds": 1, "warmup": 1},
+            "fixture": {"decode_steps": 2, "batch_per_card": 1, "start_position": 131072},
+        }
         daily = SimpleNamespace(
             read_json=lambda path: payload, median_timing=lambda *a: ("AICore wall", 1.0), write_json=Mock()
         )
         with self.assertRaisesRegex(ValueError, "lack complete rank and dispatch pairing"):
             bench.summarize(SimpleNamespace(output=ROOT), daily, meta)
+        daily.write_json.assert_not_called()
+
+    def test_summary_requires_progress_for_every_rank_and_request(self):
+        meta = {
+            "case": {"device_count": 2},
+            "sampling": {"rounds": 2, "warmup": 1},
+            "fixture": {"decode_steps": 3, "batch_per_card": 2, "start_position": 131072},
+        }
+        daily = SimpleNamespace(read_json=Mock(), write_json=Mock())
+        for positions in (None, [[131075, 131075]], [[131075], [131075]], [[131075, 131075], [131075, 131085]]):
+            daily.read_json.return_value = {"passed": True, "final_committed": positions}
+            with self.subTest(positions=positions), self.assertRaisesRegex(ValueError, "committed"):
+                bench.summarize(SimpleNamespace(output=ROOT), daily, meta)
         daily.write_json.assert_not_called()
 
     def test_daily_report_rejects_a_bundle_from_another_case(self):
@@ -485,13 +677,10 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 self.assertFalse(result["start_gate_verified"])
                 self.assertFalse(result["within_performance_limits"])
 
-    def test_restore_inouts_keeps_prefix_cache_pools_resident_and_restores_recurrent_state(self):
+    def test_trace_restores_recurrent_state_for_both_passes_and_keeps_prefix_resident(self):
         class FakeTensor:
-            def __init__(self, payload, *, shared=True):
+            def __init__(self, payload):
                 self.payload = list(payload)
-                self.dtype = "uint8"
-                self.device = SimpleNamespace(type="cpu")
-                self._shared = shared
 
             def view(self, _dtype):
                 return self
@@ -500,16 +689,12 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 self.payload[:] = other.payload
                 return self
 
-            def is_contiguous(self):
-                return True
-
-            def is_shared(self):
-                return self._shared
-
         class FakeProgram:
-            @staticmethod
-            def prepare(*args, **kwargs):
-                return kwargs
+            def prepare(self, config=None, *, persistent=False, inherited_host_tensors=None):
+                return inherited_host_tensors
+
+        def share(tensors, *, overrides, readonly, mapped, preserve_storage):
+            return {**tensors, **overrides}
 
         recurrent_names = ("state_cache_pool", "state_meta", "state_tokens")
         param_names = ("weights", *sorted(bench.RESIDENT_INOUT_CACHE_POOLS), *recurrent_names)
@@ -531,15 +716,18 @@ class DSparkBenchmarkTests(unittest.TestCase):
 
         readback_seen = []
         runner = SimpleNamespace(
-            _ordered_args=lambda ordered_specs, tensors, scalars, **kwargs: tuple(ordered_specs),
+            _strip_ssa_suffix=lambda name: name,
             _readback_resident_outputs=lambda rt, resident_specs, handles, tensors: readback_seen.extend(
                 s.name for s in resident_specs
             ),
-            _share_in_place=lambda upload: None,
+            _share_in_place=share,
         )
+        runtime = SimpleNamespace(_dispatch=Mock(), DistributedWorker=SimpleNamespace(_submit_prepared_native=Mock()))
         modules = {
             "golden": SimpleNamespace(runner=runner),
-            "torch": SimpleNamespace(load=fake_load, uint8="uint8"),
+            "golden.runner": runner,
+            "pypto.runtime": SimpleNamespace(distributed_runner=runtime),
+            "torch": SimpleNamespace(load=fake_load, uint8="uint8", Tensor=FakeTensor),
             "pypto": SimpleNamespace(),
             "pypto.ir": SimpleNamespace(),
             "pypto.ir.distributed_compiled_program": SimpleNamespace(DistributedCompiledProgram=FakeProgram),
@@ -556,7 +744,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     for member in pair:
                         with self.assertRaisesRegex(ValueError, "must not be split"):
                             bench.load_frozen_inouts(entry, specs, root, exclude={member})
-                with bench.restore_inouts_between_dispatches(entry, specs, root) as resets:
+                with bench.restore_inouts_between_trace_passes(entry, specs, root) as resets:
                     by_name = {spec.name: spec for spec in specs}
                     for pool in bench.RESIDENT_INOUT_CACHE_POOLS:
                         self.assertEqual(by_name[pool].resident, "stacked")
@@ -565,17 +753,23 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertEqual(sorted(loaded_paths), sorted(frozen_files))
 
                     live = {n: FakeTensor([0, 0] if n in recurrent_names else [90]) for n in param_names}
-                    runner._share_in_place(live)
-                    prepare_kwargs = FakeProgram.prepare(FakeProgram())
-                    self.assertEqual(
-                        prepare_kwargs["inherited_host_tensors"],
-                        tuple(live[name] for name in sorted({"weights", *bench.RESIDENT_INOUT_CACHE_POOLS})),
+                    packed = FakeTensor([42])
+                    uploads = runner._share_in_place(
+                        live, overrides={"weights": packed}, readonly=set(), mapped=set(), preserve_storage=set()
                     )
-                    runner._ordered_args(specs, live, {})
-                    self.assertEqual(resets.count, 1)
-                    for i, n in enumerate(recurrent_names):
-                        self.assertEqual(live[n].payload, [10 * (i + 1), 11 * (i + 1)])
-                    self.assertEqual(live["compressed_cache_pool"].payload, [90])
+                    self.assertIs(uploads["weights"], packed)
+                    self.assertNotIn("reset_persistent_windows", inspect.signature(FakeProgram.prepare).parameters)
+                    self.assertIn("inherited_host_tensors", inspect.signature(FakeProgram.prepare).parameters)
+                    self.assertEqual(
+                        FakeProgram().prepare(persistent=True, inherited_host_tensors=(packed,)), (packed,)
+                    )
+                    for dispatch in (runtime._dispatch, runtime.DistributedWorker._submit_prepared_native):
+                        dispatch(None, None, live)
+                        for i, n in enumerate(recurrent_names):
+                            self.assertEqual(live[n].payload, [10 * (i + 1), 11 * (i + 1)])
+                            live[n].payload[:] = [0, 0]
+                        self.assertEqual(live["compressed_cache_pool"].payload, [90])
+                    self.assertEqual(resets.count, 2)
 
                     runner._readback_resident_outputs(None, specs, [], live)
                     self.assertNotIn("compressed_cache_pool", readback_seen)

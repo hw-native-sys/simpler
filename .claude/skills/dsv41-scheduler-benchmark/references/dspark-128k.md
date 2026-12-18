@@ -7,8 +7,10 @@ shape and runtime arm.
 
 ## Match the workload
 
-The full-network reproduction uses B8 by default. Choose B64 for the larger
-batch on the same eight-card topology.
+The default is B8 on eight cards. Use `EP=2` for the two-card fixture or
+`BATCH=64` for a larger batch. DP follows EP. The table describes EP8.
+With EP2, the same per-card expert counts give 12 target and 4 drafter
+experts in total, and the Engram group size is 2.
 
 | Parameter | Value |
 | --------- | ----- |
@@ -23,20 +25,22 @@ batch on the same eight-card topology.
 The corresponding CLI arguments are explicit.
 
 ```bash
-BATCH=8 # Set to 64 for the optional eight-card B64 case.
+BATCH=8
+EP=8
+ENGRAM_GROUP=$((EP < 4 ? EP : 4))
 FLAGS=(
-  -p a5 --ep 8 --dp 8 --lm-head-tp 1
-  --active-requests "$BATCH" --start-pos 131072
+  -p a5 --ep "$EP" --dp "$EP" --lm-head-tp 1
+  --decode-batch "$BATCH" --active-requests "$BATCH" --start-pos 131072
   --experts-per-rank 6 --draft-experts-per-rank 2 --balanced-routing
   --weight-bank-size 1 --draft-weight-bank-size 1 --packed-routed-weights
-  --engram-storage device --engram-parallel-size 4 --engram-table-rows 16000000
+  --engram-storage device --engram-parallel-size "$ENGRAM_GROUP" --engram-table-rows 16000000
 )
 ```
 
-Check the selected entry's `--help` and import-time shape parser. In an
-isolated Lib fixture, set `DECODE_BATCH` to the selected batch and verify `DECODE_SEQ=4` before
-importing the model. Prefer a supported CLI shape override if the selected
-version provides one. Preserve that fixture diff in the report.
+Check the selected entry's `--help` and import-time shape parser. The
+helper passes both the physical capacity (`--decode-batch`) and the live
+count (`--active-requests`). It checks S4, the initial committed position,
+the empty draft pool and the target row count on every rank.
 
 A DeepInfer comparison may require 7 target and 3 drafter physical slots
 per card, including one redundant slot each, while logical expert counts
@@ -63,21 +67,25 @@ long-context fixture and checks the selected S4 capacity before preparation.
 ```bash
 SCRIPT="$SIMPLER_ROOT/.claude/skills/dsv41-scheduler-benchmark/scripts/dspark_benchmark.py"
 PYTHON="$(command -v python)"
-OUT="/path/to/new/dspark-ep8-b${BATCH}-s4-128k"
-"$PYTHON" "$SCRIPT" inspect --lib "$LIB" --output "$OUT" --ep 8 --batch "$BATCH"
-"$PYTHON" "$SCRIPT" prepare --lib "$LIB" --output "$OUT" --ep 8 --batch "$BATCH"
+OUT="/path/to/new/dspark-ep${EP}-b${BATCH}-s4-128k"
+"$PYTHON" "$SCRIPT" inspect --lib "$LIB" --output "$OUT" --ep "$EP" --batch "$BATCH"
+"$PYTHON" "$SCRIPT" prepare --lib "$LIB" --output "$OUT" --ep "$EP" --batch "$BATCH"
 ```
 
-Preparation compiles graph and native binaries, checks cache reuse, and
-freezes input tensors and the synthetic draft-head reference. Prepare a new
-bundle if the reference file is missing. Run `prime` on CPU if a prepared artifact needs its
-native cache refreshed. Create inputs, packed weights and shared-memory
-buffers before allocating devices when the selected version supports CPU
-staging. Long-context mmap loading can still incur a large
+Preparation compiles graph and native binaries and freezes the input tensors
+and synthetic draft-head reference. Prepare a new bundle if the reference
+file is missing. For collective schedules using Golden rank synchronization,
+`prepare` and `prime` build the adapter on CPU against the selected Host
+runtime. A5 HBG uses the device gate. TMR uses HCCL stream release.
+Replay fails on an adapter cache miss. Run `prime` outside the allocation
+with the same runtime, SDK and output directory before resubmitting.
+
+Create inputs, packed weights and shared-memory buffers before allocating
+devices when the selected version supports CPU staging. Long-context mmap loading can still incur a large
 `share_memory_()` copy inside runtime. Inspect that cost and use the Lib
 prepared-input API or an owned shared-memory keeper when needed. Keep the
 keeper alive until the device job is terminal. Check host memory and
-`/dev/shm` capacity before staging B64. Audit all eight ranks for 256 target
+`/dev/shm` capacity before staging B64. Audit all ranks for 256 target
 rows and the 131072 initial prefix. The prepared bundle records the chosen
 batch. Replay imports the native callable and loads this bundle directly,
 without constructing a second fixture through the model CLI.
@@ -90,9 +98,10 @@ env_args=()
 for key in PYTHONPATH PTOAS_ROOT PTO_ISA_ROOT PYPTO_SRC PTO_ISA_COMMIT; do
   if [[ -v $key ]]; then env_args+=(--env "$key"); fi
 done
+printf -v precheck 'bash %q a5' "$SIMPLER_ROOT/.claude/skills/onboard-arch-precheck/check.sh"
 printf -v replay '%q ' "$PYTHON" "$SCRIPT" run --lib "$LIB" --output "$OUT"
-task-submit --device auto --device-num 8 --max-time 180 "${env_args[@]}" \
-  --run 'test -n "$TASK_DEVICE" && '"$replay"
+task-submit --device auto --device-num "$EP" --max-time 180 "${env_args[@]}" \
+  --run 'test -n "$TASK_DEVICE" && '"$precheck && $replay"
 "$PYTHON" "$SCRIPT" summarize --lib "$LIB" --output "$OUT"
 ```
 
@@ -103,25 +112,26 @@ timing samples on a validation failure and refuses a validated summary.
 Keep failed samples labeled diagnostic. This synthetic fixture has the
 entry's own checks and supplies no independent trained-model golden.
 
-Replay keeps the paired long-context KV cache and scale pools
-(`window_cache_pool` / `window_cache_scale_pool`,
-`compressed_cache_pool` / `compressed_cache_scale_pool`,
-`index_cache_pool` / `index_cache_scale_pool`, and
-`draft_window_cache` / `draft_window_cache_scale`) device-resident across
-rounds without per-dispatch H2D re-upload or end-of-run D2H readback, while
-restoring all recurrent `InOut` state (`state_cache_pool`, `state_meta`,
-`state_tokens`, and any other non-resident `InOut`) from the frozen bundle
-before every benchmark dispatch and before both profiling passes. Because the
-restored `state_meta` resets every request's committed cursor to
-`START_POSITION = 131072` with `initial_draft_count = 0`, each dispatch reads
-the unmodified `[0, START_POSITION)` prefix and deterministically overwrites
-the `[START_POSITION, START_POSITION + ROWS_PER_REQUEST)` tail slots before
-consulting them; splitting any `(cache, scale)` pair is rejected. `summarize`
-verifies `inout_restores == warmup + rounds` (or `2` for trace passes) together
-with the native compact MTP pool, state commit, and metadata output checks.
-Record the initial prefix and actual target rows for every rank. Use the
-selected Lib manifest sampling for daily parity and record shorter sampling
-explicitly.
+### Continuous decode timing
+
+`prepare` enables Lib benchmarking before the entry constructs its specs.
+Lib sizes the page tables and sequence limit for the whole run, including
+at least one warmup. A 10-warmup, 100-round run needs 110 steps.
+Use a fresh directory when changing sampling. Rebuild any bundle that
+lacks `fixture.decode_steps`.
+
+`run` uses the prepared specs unchanged. Lib's resident runner owns the
+weights, caches, recurrent state and workspace. Each dispatch consumes
+the preceding dispatch's state, including the transition from warmup to
+measurement. The 131072 prefix applies at the start of the run. Lib reads
+resident outputs back for final validation after the loop.
+
+`raw-result.json` and `summary.json` record `final_committed` by rank
+and request. For a run of N steps each active request must advance by
+N to 4N tokens, depending on acceptance. Report the observed range and
+the sampling counts. For Host analysis distinguish initial uploads,
+per-dispatch transfers, and final readback. Verify placement with the
+selected Lib revision before attributing transfer costs to the runtime.
 
 ## Paired scheduler timing
 
@@ -154,19 +164,25 @@ rank and every timed dispatch. Use a separately verified gate for EP8.
 
 ## Timing, trace and Ideal
 
-For unprofiled benchmark samples, report each rank's median after summing
-the dispatches belonging to a measured round. For the reproduction's
-fastest fixed-rank convention, select the smallest AICore median and pair
-its Device wall from that rank. If the user requests per-round fastest
-rank instead, label that reduction and retain its winning ranks.
+Lib checks sampling and selects the primary metric. DSpark sums dispatches
+within each round for each rank, then selects the smallest rank median.
+The summary records this as `timing_aggregation=min_rank_median` and names
+the winning `timing_rank`. Pair the fastest AICore median with Device wall
+on that same rank. Report the smallest Device wall rank median separately
+from the median of the slowest rank in each round. Lib daily reports may
+use that latter reduction. Keep the aggregation fixed across comparisons.
 
-Collect L1 timing and dependencies in a separate device task. Export on
-CPU after the cards are released.
+Collect L1 timing and dependencies in a separate device task. The two
+trace passes restore the same initial recurrent state, with paired prefix
+caches kept resident. Golden manages shared tensors and worker preparation
+for both passes. Check `inout_resets == 2` in `trace-result.json`.
+This captures the initial decode step. Use `run` for steady-state Host
+timing. Export on CPU after the cards are released.
 
 ```bash
 printf -v trace '%q ' "$PYTHON" "$SCRIPT" trace --lib "$LIB" --output "$OUT" --trace-level 1
-task-submit --device auto --device-num 8 --max-time 180 "${env_args[@]}" \
-  --run 'test -n "$TASK_DEVICE" && '"$trace"
+task-submit --device auto --device-num "$EP" --max-time 180 "${env_args[@]}" \
+  --run 'test -n "$TASK_DEVICE" && '"$precheck && $trace"
 "$PYTHON" "$SCRIPT" export-trace --output "$OUT" --trace-level 1
 ```
 
@@ -259,7 +275,8 @@ inputs and business kernels. Both modes pass explicit Graph calendar keys.
 Exact mode includes the live row count in the key.
 Bucket mode supplies a key for the row storage and launch geometry, while the
 live row counts are still passed per dispatch. The experiment rotates 1, 3, 7
-and 8 active requests. Each arm must pass a CPU-only prepare and cache check.
+and 8 active requests. The adapter keeps the restored inputs and compared
+outputs on the Host for this diagnostic. Each arm must pass a CPU-only prepare and cache check.
 Run both arms on the same pair of devices and compare their output tensors and
 timing records before using the results. Both arms emit `graph_bucket` events.
 Check for four recurring keys in exact mode and one in bucket mode. The L3
@@ -281,7 +298,7 @@ done
 for arm in exact bucket; do
   printf -v replay '%q ' "$PYTHON" "$ADAPTER" run --lib "$LIB" --output "$TRIAL/$arm"
   task-submit --device "$PAIR" --max-time 180 "${env_args[@]}" \
-    --run 'test -n "$TASK_DEVICE" && '"$replay"
+    --run 'test -n "$TASK_DEVICE" && '"$precheck && $replay"
 done
 ```
 

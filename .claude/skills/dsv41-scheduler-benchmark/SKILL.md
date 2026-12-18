@@ -1,6 +1,6 @@
 ---
 name: dsv41-scheduler-benchmark
-description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark B8 or B64 S4 128K EP8 TP1, runtime A/B and stacked-PR comparisons.
+description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark B8 or B64 S4 128K EP2 or EP8 TP1, runtime A/B and stacked-PR comparisons.
 ---
 
 # DeepSeek V4.1 scheduler benchmarks on A5
@@ -8,8 +8,9 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 ## Choose the workload
 
 - For A5 Lib decode operator performance, default to the [B8 daily cases](references/pypto-lib.md) from the selected Lib checkout: B8 S4 at 128K for attention and the matching 32-token-per-card MegaMoE EP2 case. Use another shape when requested.
-- Use [DSpark S4 full decode at 128K](references/dspark-128k.md) for EP8/DP8/LM-head TP1 target-plus-drafter benchmarks. B8 is the default. Select B64 when requested.
-- Include the separate DSpark fixture when full-network results are requested. Report its active requests and target rows per card alongside its topology, timed region, and rank aggregation.
+- Use [DSpark S4 full decode at 128K](references/dspark-128k.md) for target-plus-drafter benchmarks. Default to B8 EP8/DP8 with LM-head TP1. Use EP2/DP2 or B64 when requested.
+- Use pypto-lib's continuous decode loop for DSpark timing. Prepare with the effective warmup and round counts, preserve Lib's tensor placement, and verify that every request advances from the 128K prefix. Report active requests, target rows per card, final committed positions, timed region and rank aggregation.
+- Keep the paired trace and rotating Calendar-key experiments separate from continuous timing. They restore inputs for diagnostic comparisons. Their Host transfer costs cannot establish the cost of Lib's multi-step benchmark.
 - For [operator HBG calendar swimlanes](references/calendar-swimlane.md), capture the matching dependency graph and check that the timing records cover the executable tasks.
 
 ## Run a matched comparison
@@ -19,7 +20,7 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 3. Start with profiling disabled for performance samples. Validate golden or replay checks on every arm. Run baseline and candidate on the same physical devices under matching settings, alternating arm order where practical. For calendar scheduler traces, use L2 for scheduling transitions and L3 or L4 for finer diagnosis in a separate capture. Export after releasing devices. For a PR staircase, build each step from the same pinned base and report each absolute time and its change from the preceding step.
 4. Save the report with the run configuration and references to raw results. Keep traces, captures, bundles, and binaries on the experiment host. Label missing or failed cases explicitly.
 
-When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, timing metric, rank aggregation, median, device-wall median when collected, and run status. Link the underlying samples. Compute A/B deltas only across matching timing metrics and aggregation.
+When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, timing metric, rank aggregation, median, device-wall median when collected, and run status. Link the underlying samples. For DSpark, use the fastest fixed rank by median round total and retain the separate per-round slowest Device wall statistic. Compute A/B deltas only across matching timing metrics and aggregation.
 
 For full-network Ideal, report **Graph** and **No Graph** at zero gap by
 default. Add the 1 µs dependency-gap estimates when requested. Honor requests

@@ -284,6 +284,10 @@ def run(args, daily, meta):
     config = dict(config, distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0))
     data = args.output / "frozen/data"
     frozen = dspark.load_frozen_inouts(args.lib / dspark.ENTRY, specs, data)
+    # The rotation restores inputs and inspects these outputs on the host at each step.
+    for spec in specs:
+        if spec.name in frozen or spec.name in OUTPUTS:
+            spec.resident = None
     ordered_args = runner._ordered_args
     original_resident = runner._run_l3_resident
     rounds = []
@@ -334,7 +338,7 @@ def run(args, daily, meta):
 
     with (
         gate_runtime_scope(gate_runtime) as runtime_identity,
-        daily.cached_native_only(),
+        dspark.cached_native_only(daily),
         entry["engram_projection_codegen"](),
         patch.object(runner, "_ordered_args", restore),
         patch.object(runner, "_run_l3_resident", snapshot),

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -78,6 +78,8 @@ def make_case(ep, batch=BATCH):
             str(ep),
             "--lm-head-tp",
             "1",
+            "--decode-batch",
+            str(batch),
             "--active-requests",
             str(batch),
             "--start-pos",
@@ -112,10 +114,7 @@ def apply_fixture(specs, ep, batch):
     target_rows = batch * ROWS_PER_REQUEST
     expected = (batch, ROWS_PER_REQUEST, ep)
     if actual != expected:
-        raise ValueError(
-            f"Expected B{batch} S4 capacity and EP{ep}, got (batch, width, EP) {actual}. "
-            f"Set DECODE_BATCH={batch} in an isolated Lib config before importing the model."
-        )
+        raise ValueError(f"Expected B{batch} S4 capacity and EP{ep}, got (batch, width, EP) {actual}")
     named = {spec.name: spec for spec in specs if isinstance(spec, TensorSpec)}
     metadata = named["state_meta"].init_value
     if not torch.all(metadata[..., state.STATE_COMMITTED] == START_POSITION):
@@ -163,6 +162,47 @@ def compile_cached(build, runner):
     return {child.parent.name: runner._artifact_runtime(child) for child in children}
 
 
+def prepare_rank_start(runner, build, case, runtime):
+    """Warm the gate selected by Golden for the generated multi-rank schedule."""
+    build_adapter = getattr(runner, "_build_rank_start_adapter", None)
+    if build_adapter is None or not runner._is_collective_schedule(
+        build / "orchestration/host_orch.py", case["device_count"]
+    ):
+        return
+
+    from simpler_setup.runtime_builder import RuntimeBuilder
+
+    host = RuntimeBuilder("a5").get_binaries(runtime).host_path
+    adapter = build_adapter(host, build.resolve(), device_gate=runtime == "host_build_graph")
+    if not adapter.is_file():
+        raise RuntimeError(f"Golden rank start adapter missing after preparation: {adapter}")
+
+
+@contextmanager
+def cached_native_only(daily):
+    """Golden links its rank start adapter outside the PyPTO compiler cache."""
+    from golden import runner
+
+    build_adapter = getattr(runner, "_build_rank_start_adapter", None)
+
+    def reject_build(*args, **kwargs):
+        raise RuntimeError("Golden rank start adapter cache miss; run prime on CPU before replay")
+
+    with daily.cached_native_only():
+        if build_adapter is None:
+            yield
+            return
+
+        def cached_adapter(host, work_dir, *, device_gate):
+            # Golden owns the cache key. Restrict the compiler guard to this
+            # lookup so worker subprocesses can still start normally.
+            with patch.object(runner, "subprocess", SimpleNamespace(run=reject_build), create=True):
+                return build_adapter(host, work_dir, device_gate=device_gate)
+
+        with patch.object(runner, "_build_rank_start_adapter", cached_adapter):
+            yield
+
+
 def prime(args, daily, meta):
     """Populate and verify CPU-side caches for an existing prepared fixture."""
     from golden import runner
@@ -172,9 +212,11 @@ def prime(args, daily, meta):
     expected = meta["artifact_runtimes"]
     if compile_cached(build, runner) != expected:
         raise ValueError("prepared chip callable runtime changed")
-    with daily.cached_native_only():
+    prepare_rank_start(runner, build, meta["case"], meta["runtime"])
+    with cached_native_only(daily):
         if compile_cached(build, runner) != expected:
             raise ValueError("prepared chip callable runtime changed")
+        prepare_rank_start(runner, build, meta["case"], meta["runtime"])
     print("CPU-only replay cache check passed.", flush=True)
 
 
@@ -192,8 +234,14 @@ def prepare(args, daily, case):
     sampling = dict(daily.load_manifest("a5")["sampling"])
     if args.rounds is not None:
         sampling["rounds"] = args.rounds
-    os.environ["PYPTO_BENCH"] = "0"
-    os.environ["PYPTO_LIB_A5_RUNTIME"] = args.runtime
+    # Lib uses the full loop length to size page tables and choose resident tensors.
+    sampling["warmup"] = max(1, sampling["warmup"])
+    os.environ.update(
+        PYPTO_BENCH="1",
+        PYPTO_BENCH_WARMUP=str(sampling["warmup"]),
+        PYPTO_BENCH_ROUNDS=str(sampling["rounds"]),
+        PYPTO_LIB_A5_RUNTIME=args.runtime,
+    )
     prepared = None
 
     def capture(**kwargs):
@@ -201,6 +249,7 @@ def prepare(args, daily, case):
         if prepared is not None:
             raise ValueError("DSpark must call golden.run once")
         fixture = apply_fixture(kwargs["specs"], args.ep, args.batch)
+        fixture["decode_steps"] = sampling["warmup"] + sampling["rounds"]
         prepared = {
             "case": case,
             "fixture": fixture,
@@ -218,6 +267,7 @@ def prepare(args, daily, case):
         runtimes = compile_cached(build, runner)
         if set(runtimes.values()) != {ARTIFACT_RUNTIME[args.runtime]}:
             raise ValueError(f"expected {ARTIFACT_RUNTIME[args.runtime]} callables, got {runtimes}")
+        prepare_rank_start(runner, build, case, args.runtime)
         specs = kwargs["specs"]
         tensors = [spec for spec in specs if isinstance(spec, TensorSpec)]
         scalars = [spec for spec in specs if isinstance(spec, ScalarSpec)]
@@ -240,6 +290,8 @@ def prepare(args, daily, case):
         golden.run = original
     if prepared is None:
         raise ValueError("entry did not provide a DSpark fixture")
+    if entry["decode_steps"] != prepared["fixture"]["decode_steps"]:
+        raise ValueError("Lib prepared a different number of decode steps than requested")
     if args.stage == "prepare":
         torch.save(entry["_draft_hc_head_reference"](), output / "draft-head-reference.pt")
         daily.write_json(output / "prepared.json", prepared)
@@ -269,84 +321,6 @@ def load_frozen_inouts(entry, specs, data, *, exclude=()):
         name: torch.load(data / "in" / f"{name}.pt", weights_only=True, mmap=True).view(torch.uint8)
         for name in sorted(names - excluded)
     }
-
-
-@contextmanager
-def _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches):
-    try:
-        from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
-    except ImportError:
-        DistributedCompiledProgram = None
-
-    original_readback = getattr(runner, "_readback_resident_outputs", None)
-    original_share = getattr(runner, "_share_in_place", None)
-    resident_names = {
-        spec.name
-        for spec in specs
-        if getattr(spec, "is_resident", False) or getattr(spec, "resident", None) is not None
-    }
-    inherited_uploads = []
-
-    with ExitStack() as stack:
-        if callable(original_readback):
-
-            def skip_cache_pool_readback(rt, resident_specs, resident_handles, tensors):
-                kept = [spec for spec in resident_specs if spec.name not in resident_caches]
-                return original_readback(rt, kept, resident_handles, tensors)
-
-            stack.enter_context(patch.object(runner, "_readback_resident_outputs", skip_cache_pool_readback))
-        if callable(original_share) and DistributedCompiledProgram is not None:
-            original_prepare = DistributedCompiledProgram.prepare
-
-            def share_and_collect_residents(upload):
-                result = original_share(upload)
-                inherited_uploads[:] = [
-                    tensor
-                    for name in sorted(resident_names)
-                    if (tensor := upload.get(name)) is not None
-                    and getattr(tensor, "device", None) is not None
-                    and tensor.device.type == "cpu"
-                    and tensor.is_contiguous()
-                    and tensor.is_shared()
-                ]
-                return result
-
-            def prepare_with_inherited(program, *p_args, **p_kwargs):
-                if inherited_uploads and p_kwargs.get("inherited_host_tensors") is None:
-                    p_kwargs["inherited_host_tensors"] = tuple(inherited_uploads)
-                return original_prepare(program, *p_args, **p_kwargs)
-
-            stack.enter_context(patch.object(runner, "_share_in_place", share_and_collect_residents))
-            stack.enter_context(patch.object(DistributedCompiledProgram, "prepare", prepare_with_inherited))
-        yield
-
-
-@contextmanager
-def restore_inouts_between_dispatches(entry, specs, data):
-    """Restore recurrent host InOut state before each dispatch while keeping prefix KV caches resident."""
-    from golden import runner
-
-    resident_caches = RESIDENT_INOUT_CACHE_POOLS & {spec.name for spec in specs}
-    frozen = load_frozen_inouts(entry, specs, data, exclude=resident_caches)
-    original = runner._ordered_args
-    resets = SimpleNamespace(count=0)
-    for spec in specs:
-        if spec.name in resident_caches:
-            spec.resident = "stacked"
-        elif spec.name in frozen:
-            spec.resident = None
-
-    def ordered_args(ordered_specs, tensors, scalars, **kwargs):
-        for name, reference in frozen.items():
-            tensors[name].view(reference.dtype).copy_(reference)
-        resets.count += 1
-        return original(ordered_specs, tensors, scalars, **kwargs)
-
-    with (
-        _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches),
-        patch.object(runner, "_ordered_args", ordered_args),
-    ):
-        yield resets
 
 
 @contextmanager
@@ -386,13 +360,61 @@ def restore_inouts_between_trace_passes(entry, specs, data):
 
         return run
 
+    readback = runner._readback_resident_outputs
+
+    def skip_cache_pool_readback(rt, resident_specs, handles, tensors):
+        kept = [spec for spec in resident_specs if spec.name not in resident_caches]
+        return readback(rt, kept, handles, tensors)
+
     prepared = runtime.DistributedWorker
     with (
-        _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches),
+        patch.object(runner, "_readback_resident_outputs", skip_cache_pool_readback),
         patch.object(runtime, "_dispatch", with_restore(runtime._dispatch)),
         patch.object(prepared, "_submit_prepared_native", with_restore(prepared._submit_prepared_native)),
     ):
         yield resets
+
+
+def validate_decode_steps(meta):
+    sampling = meta["sampling"]
+    steps = sampling["warmup"] + sampling["rounds"]
+    if meta["fixture"].get("decode_steps") != steps:
+        raise ValueError("DSpark needs a matching multi-step fixture; rerun prepare on CPU")
+    return steps
+
+
+def validate_committed(meta, committed):
+    """Each active request commits at least one token and at most its verification width per step."""
+    steps = validate_decode_steps(meta)
+    fixture = meta["fixture"]
+    start = fixture["start_position"]
+    if (
+        not isinstance(committed, list)
+        or len(committed) != meta["case"]["device_count"]
+        or any(not isinstance(row, list) or len(row) != fixture["batch_per_card"] for row in committed)
+        or any(
+            type(pos) is not int or not steps <= pos - start <= steps * ROWS_PER_REQUEST
+            for row in committed
+            for pos in row
+        )
+    ):
+        raise ValueError(f"Invalid final committed positions for {steps} DSpark decode steps")
+
+
+def validate_outputs(entry, tensors, expected_draft):
+    import torch
+
+    submitted_rows = tensors["attention_num_tokens"].clamp(min=0, max=entry["TARGET_ROWS"])
+    active_requests = ((submitted_rows + entry["ROWS"] - 1) // entry["ROWS"]).tolist()
+    entry["_validate_compact_metadata"](tensors, active_requests)
+    if active_requests != [entry["DECODE_BATCH"]] * entry["EP_SIZE"]:
+        raise ValueError("DSpark submitted fewer requests than the prepared fixture")
+    for rank, count in enumerate(active_requests):
+        if not torch.all(tensors["active_widths"][rank, :count] == entry["ROWS"]):
+            raise ValueError(f"Rank {rank} did not verify {entry['ROWS']} rows per active request")
+        draft_hidden = tensors["draft_head_hidden"][rank, :count]
+        torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2**-8)
+    entry["_validate_published_metadata"](tensors, active_requests)
 
 
 def replay(args, daily, meta):
@@ -415,11 +437,11 @@ def replay(args, daily, meta):
     )
     os.chdir(args.output)
     data = args.output / "frozen/data"
-    restore = restore_inouts_between_trace_passes if trace_level else restore_inouts_between_dispatches
     record = {"passed": False, "devices": selected, "verification": "native entry validation pending"}
     try:
         if meta.get("fixture", {}).get("initial_draft_count") != 0:
             raise ValueError("DSpark replay needs an empty-draft fixture; rerun prepare on CPU")
+        validate_decode_steps(meta)
         entry = run_entry(args.lib, daily, case, selected, "dspark_replay_entry")
         validate_replay_topology(entry, meta)
         if entry["ENGRAM_STORAGE"] != "device":
@@ -440,10 +462,12 @@ def replay(args, daily, meta):
             distributed_config=DistributedConfig(device_ids=selected, num_sub_workers=0),
             enable_chip_swimlane=trace_level,
         )
+        # Only the paired dependency and timing captures replay the same step.
+        restore = restore_inouts_between_trace_passes(args.lib / ENTRY, specs, data) if trace_level else nullcontext()
         with (
             entry["engram_projection_codegen"](),
-            daily.cached_native_only(),
-            restore(args.lib / ENTRY, specs, data) as resets,
+            cached_native_only(daily),
+            restore as resets,
         ):
             result = golden.run(
                 a5_default_runtime="host_build_graph",
@@ -458,7 +482,8 @@ def replay(args, daily, meta):
                 reset_persistent_windows=False,
                 return_tensors=True,
             )
-        record["inout_resets"] = resets.count
+        if resets is not None:
+            record["inout_resets"] = resets.count
         record["error"] = str(result.error)
         if result.bench is not None:
             record["benchmark"] = daily.benchmark_payload(result.bench)
@@ -467,18 +492,13 @@ def replay(args, daily, meta):
             raise RuntimeError(result.error or "DSpark execution failed")
         if not trace_level and result.bench is None:
             raise RuntimeError("DSpark benchmark collected no timing samples; check device STRACE and replay")
-        expected = 2 if trace_level else sampling["rounds"] + sampling["warmup"]
-        if resets.count != expected:
-            raise ValueError(f"Expected {expected} frozen-state restores, got {resets.count}")
-        submitted_rows = result.tensors["attention_num_tokens"].clamp(min=0, max=entry["TARGET_ROWS"])
-        active_requests = ((submitted_rows + entry["ROWS"] - 1) // entry["ROWS"]).tolist()
-        entry["_validate_compact_metadata"](result.tensors, active_requests)
-        for rank, count in enumerate(active_requests):
-            if not torch.all(result.tensors["active_widths"][rank, :count] == entry["ROWS"]):
-                raise ValueError(f"Rank {rank} did not verify {entry['ROWS']} rows per active request")
-            draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
-            torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2**-8)
-        entry["_validate_published_metadata"](result.tensors, active_requests)
+        if resets is not None and resets.count != 2:
+            raise ValueError(f"Expected two frozen-state restores for trace capture, got {resets.count}")
+        validate_outputs(entry, result.tensors, expected_draft)
+        if not trace_level:
+            committed = result.tensors["state_meta"][..., entry["state_ops"].STATE_COMMITTED].tolist()
+            record["final_committed"] = committed
+            validate_committed(meta, committed)
         record.update(passed=True, verification="native DSpark output checks passed")
     except Exception as error:
         record.update(error=str(error), verification="native DSpark validation failed")
@@ -639,33 +659,37 @@ def rank_medians(rows, case, sampling, *, paired_to=None):
 def summarize(args, daily, meta):
     payload = daily.read_json(args.output / "raw-result.json")
     case, sampling = meta["case"], meta["sampling"]
-    if payload.get("inout_resets") != sampling["rounds"] + sampling["warmup"]:
-        raise ValueError("no verified reset of frozen InOut state for each dispatch")
     if not payload.get("passed"):
         raise ValueError(f"DSpark validation failed: {payload.get('error')}")
-    metric, effective = daily.median_timing(payload, case, sampling, "a5")
+    validate_committed(meta, payload.get("final_committed"))
+    # Lib validates its sampling and chooses the metric. DSpark reports
+    # a fixed rank across all measured rounds for either metric.
+    metric, _ = daily.median_timing(payload, case, sampling, "a5")
     bench = payload["benchmark"]
     effective_ranks = rank_medians(bench["samples"], case, sampling)
     aicore = bench.get("aicore_wall_samples", [])
     aicore_ranks = rank_medians(aicore, case, sampling, paired_to=bench["samples"])
-    if metric == "AICore wall" and aicore_ranks is None:
-        raise ValueError("DSpark AICore wall samples lack complete rank and dispatch pairing")
+    primary = aicore_ranks if metric == "AICore wall" else effective_ranks
+    if not primary:
+        raise ValueError(f"DSpark {metric} samples lack complete rank and dispatch pairing")
+    timing_rank = min(primary, key=primary.__getitem__)
     aicore_rank = min(aicore_ranks, key=lambda rank: aicore_ranks[rank]) if aicore_ranks else None
     wall = payload.get("device_wall_samples", [])
     wall_ranks = rank_medians(wall, case, sampling, paired_to=bench["samples"])
     wall_fastest = wall_critical = None
     if wall_ranks is not None:
-        wall_payload = {**payload, "benchmark": {**bench, "samples": wall}}
-        wall_fastest = daily.effective_us(wall_payload, case, sampling)
+        wall_fastest = min(wall_ranks.values())
         wall_critical = statistics.median(max(map(sum, row.values())) for row in wall)
 
     report = {
         **meta,
         "devices": payload["devices"],
-        "inout_resets": payload["inout_resets"],
+        "final_committed": payload["final_committed"],
         "timing_metric": metric,
-        "timing_median_us": effective,
-        "effective_median_us": effective if metric == "Effective" else None,
+        "timing_aggregation": "min_rank_median",
+        "timing_rank": timing_rank,
+        "timing_median_us": primary[timing_rank],
+        "effective_median_us": primary[timing_rank] if metric == "Effective" else None,
         "aicore_wall_rank_medians_us": aicore_ranks,
         "aicore_fastest_rank": aicore_rank,
         "aicore_wall_fastest_rank_median_us": aicore_ranks[aicore_rank] if aicore_ranks else None,
