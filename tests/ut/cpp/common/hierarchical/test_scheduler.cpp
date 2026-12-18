@@ -3519,6 +3519,53 @@ TEST_F(ProgressSchedulerFixture, StagedSuccessorCannotOvertakePendingPredecessor
     orchestrator.release_run(second_run);
 }
 
+TEST_F(ProgressSchedulerFixture, PreparableSuccessorGroupStagesWhileActiveGroupRuns) {
+    const RunId first_run = orchestrator.begin_run();
+    const auto first_group = orchestrator.submit_next_level_group(
+        C(101), {single_tensor_args(0xA100, TensorArgType::OUTPUT), single_tensor_args(0xA200, TensorArgType::OUTPUT)},
+        config, {0, 1}
+    );
+    orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+
+    const RunId second_run = orchestrator.begin_run();
+    const auto second_group = orchestrator.submit_next_level_group(
+        C(102), {single_tensor_args(0xA300, TensorArgType::OUTPUT), single_tensor_args(0xA400, TensorArgType::OUTPUT)},
+        config, {0, 1}
+    );
+    orchestrator.close_run_submission(second_run);
+
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    const auto worker0 = endpoint0->submitted();
+    const auto worker1 = endpoint1->submitted();
+    EXPECT_EQ(worker0[0].task_slot, first_group.task_slot);
+    EXPECT_FALSE(worker0[0].prepare_only);
+    EXPECT_EQ(worker1[0].task_slot, first_group.task_slot);
+    EXPECT_FALSE(worker1[0].prepare_only);
+    EXPECT_EQ(worker0[1].task_slot, second_group.task_slot);
+    EXPECT_TRUE(worker0[1].prepare_only);
+    EXPECT_EQ(worker1[1].task_slot, second_group.task_slot);
+    EXPECT_TRUE(worker1[1].prepare_only);
+
+    endpoint0->emit(WorkerProgressKind::FRAME_STAGED, worker0[1]);
+    endpoint1->emit(WorkerProgressKind::FRAME_STAGED, worker1[1]);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0[0]);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1[0]);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, worker0[0]);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, worker1[0]);
+    ASSERT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
+
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0[1]);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1[1]);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, worker0[1]);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, worker1[1]);
+    ASSERT_TRUE(orchestrator.wait_run_for(second_run, 3.0));
+    orchestrator.release_run(first_run);
+    orchestrator.release_run(second_run);
+}
+
 TEST_F(PartialStagingProgressSchedulerFixture, ActiveRunKeepsBlockedHeadWhileOtherWorkersAdvance) {
     const auto run = orchestrator.begin_run();
     {
@@ -4094,35 +4141,39 @@ TEST_F(CapacityOneProgressSchedulerFixture, CapacityShortageFallsBackToOrdinaryS
     orchestrator.release_run(second_run);
 }
 
-TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupRemainsQueuedUntilPromotion) {
+TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupStagesBeforePromotion) {
     RunId first_run = orchestrator.begin_run();
     orchestrator.submit_next_level(C(3), single_tensor_args(0x3000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+
     RunId second_run = orchestrator.begin_run();
-    orchestrator.submit_next_level_group(
+    SubmitResult group = orchestrator.submit_next_level_group(
         C(4), {single_tensor_args(0x4000, TensorArgType::OUTPUT), single_tensor_args(0x5000, TensorArgType::OUTPUT)},
         config, {0, 1}
     );
     orchestrator.close_run_submission(second_run);
 
-    EXPECT_TRUE(endpoint0->wait_submitted(1));
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
     EXPECT_TRUE(ready_next.singles_empty(second_run));
-    EXPECT_FALSE(ready_next.groups_empty(second_run));
-    EXPECT_FALSE(manager.has_staged_run(second_run));
-    EXPECT_TRUE(endpoint1->submitted().empty());
-    std::vector<WorkerDispatch> first_submissions = endpoint0->submitted();
-    ASSERT_EQ(first_submissions.size(), 1u);
-
-    endpoint0->emit(WorkerProgressKind::ACCEPTED, first_submissions[0]);
-    endpoint0->emit(WorkerProgressKind::COMPLETED, first_submissions[0]);
-    EXPECT_TRUE(endpoint0->wait_submitted(2));
-    EXPECT_TRUE(endpoint1->wait_submitted(1));
+    EXPECT_TRUE(ready_next.groups_empty(second_run));
+    EXPECT_TRUE(manager.has_staged_run(second_run));
     std::vector<WorkerDispatch> worker0_submissions = endpoint0->submitted();
     std::vector<WorkerDispatch> worker1_submissions = endpoint1->submitted();
     ASSERT_EQ(worker0_submissions.size(), 2u);
     ASSERT_EQ(worker1_submissions.size(), 1u);
-    EXPECT_FALSE(worker0_submissions[1].prepare_only);
-    EXPECT_FALSE(worker1_submissions[0].prepare_only);
+    EXPECT_FALSE(worker0_submissions[0].prepare_only);
+    EXPECT_EQ(worker0_submissions[1].task_slot, group.task_slot);
+    EXPECT_EQ(worker1_submissions[0].task_slot, group.task_slot);
+    EXPECT_TRUE(worker0_submissions[1].prepare_only);
+    EXPECT_TRUE(worker1_submissions[0].prepare_only);
+
+    endpoint0->emit(WorkerProgressKind::FRAME_STAGED, worker0_submissions[1]);
+    endpoint1->emit(WorkerProgressKind::FRAME_STAGED, worker1_submissions[0]);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[0]);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, worker0_submissions[0]);
+    ASSERT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
     EXPECT_EQ(orchestrator.active_run_id(), second_run);
     EXPECT_TRUE(orchestrator.preparable_run_ids().empty());
 
@@ -4130,7 +4181,6 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupRemainsQueuedUntilPromoti
     endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1_submissions[0]);
     endpoint0->emit(WorkerProgressKind::COMPLETED, worker0_submissions[1]);
     endpoint1->emit(WorkerProgressKind::COMPLETED, worker1_submissions[0]);
-    EXPECT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
     EXPECT_TRUE(orchestrator.wait_run_for(second_run, 3.0));
     if (orchestrator.run_done(first_run)) orchestrator.release_run(first_run);
     if (orchestrator.run_done(second_run)) orchestrator.release_run(second_run);
@@ -4141,6 +4191,7 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorSingleCannotBypassItsReadyGrou
     SubmitResult first =
         orchestrator.submit_next_level(C(10), single_tensor_args(0xB000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
 
     RunId second_run = orchestrator.begin_run();
     SubmitResult group = orchestrator.submit_next_level_group(
@@ -4151,24 +4202,24 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorSingleCannotBypassItsReadyGrou
         orchestrator.submit_next_level(C(12), single_tensor_args(0xE000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(second_run);
 
-    ASSERT_TRUE(endpoint0->wait_submitted(1));
-    EXPECT_EQ(endpoint0->submitted()[0].task_slot, first.task_slot);
-    EXPECT_TRUE(endpoint1->submitted().empty());
-    EXPECT_FALSE(manager.has_staged_run(second_run));
-
-    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted()[0]);
-    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
-
     ASSERT_TRUE(endpoint0->wait_submitted(2));
     ASSERT_TRUE(endpoint1->wait_submitted(1));
     std::vector<WorkerDispatch> worker0_submissions = endpoint0->submitted();
     std::vector<WorkerDispatch> worker1_submissions = endpoint1->submitted();
     ASSERT_EQ(worker0_submissions.size(), 2u);
     ASSERT_EQ(worker1_submissions.size(), 1u);
+    EXPECT_EQ(worker0_submissions[0].task_slot, first.task_slot);
     EXPECT_EQ(worker0_submissions[1].task_slot, group.task_slot);
     EXPECT_EQ(worker1_submissions[0].task_slot, group.task_slot);
-    EXPECT_FALSE(worker0_submissions[1].prepare_only);
-    EXPECT_FALSE(worker1_submissions[0].prepare_only);
+    EXPECT_TRUE(worker0_submissions[1].prepare_only);
+    EXPECT_TRUE(worker1_submissions[0].prepare_only);
+    EXPECT_FALSE(ready_next.singles_empty(second_run));
+
+    endpoint0->emit(WorkerProgressKind::FRAME_STAGED, worker0_submissions[1]);
+    endpoint1->emit(WorkerProgressKind::FRAME_STAGED, worker1_submissions[0]);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[0]);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, worker0_submissions[0]);
+    ASSERT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
 
     endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[1]);
     endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1_submissions[0]);
@@ -4183,7 +4234,6 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorSingleCannotBypassItsReadyGrou
     endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[2]);
     endpoint0->emit(WorkerProgressKind::COMPLETED, worker0_submissions[2]);
 
-    EXPECT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
     EXPECT_TRUE(orchestrator.wait_run_for(second_run, 3.0));
     if (orchestrator.run_done(first_run)) orchestrator.release_run(first_run);
     if (orchestrator.run_done(second_run)) orchestrator.release_run(second_run);

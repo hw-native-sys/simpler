@@ -674,20 +674,69 @@ void Scheduler::dispatch_preparable_next_level_singles() {
 }
 
 void Scheduler::stage_preparable_run(RunId run_id) {
-    if (run_id == INVALID_RUN_ID || !cfg_.ready_next_level_queues->groups_empty(run_id)) {
+    if (run_id == INVALID_RUN_ID) {
         return;
     }
 
-    for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+    auto *queues = cfg_.ready_next_level_queues;
+    TaskSlot group_slot;
+    while (queues->try_front_group(run_id, group_slot)) {
+        TaskSlotState &state = *cfg_.ring->slot_state(group_slot);
+        if (state.state.load(std::memory_order_acquire) != TaskState::READY) {
+            queues->pop_group_if_front(std::optional<RunId>{run_id}, group_slot);
+            continue;
+        }
+        // Keep chunked or host-prepared groups on the active lane and leave any
+        // later singles queued behind a group that cannot stage as a whole.
+        if (state.run_id != run_id || state.worker_type != WorkerType::NEXT_LEVEL || !state.is_group() ||
+            state.remote_sidecar_for(0).stage_bytes || state.remote_sidecar_for(0).prepare_host) {
+            return;
+        }
+        const int32_t group_size = state.group_size();
+        std::vector<WorkerThread *> workers;
+        workers.reserve(static_cast<size_t>(group_size));
+        std::unordered_set<int32_t> seen_workers;
+        seen_workers.reserve(static_cast<size_t>(group_size));
+        bool all_ready_to_stage = true;
+        for (int32_t i = 0; i < group_size; ++i) {
+            const int32_t worker_id = state.target_worker_id(i);
+            WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+            if (worker == nullptr || !seen_workers.insert(worker_id).second || !worker->can_stage() ||
+                worker->has_staged_run(run_id) ||
+                (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id))) {
+                all_ready_to_stage = false;
+                break;
+            }
+            workers.push_back(worker);
+        }
+        if (!all_ready_to_stage) return;
+        if (!queues->pop_group_if_front(std::optional<RunId>{run_id}, group_slot)) return;
+        PreparedGroupVectors prepared = prepare_group_vectors(state, group_size, GroupMemberState::RUNNING);
+        if (cfg_.before_claim_cb) cfg_.before_claim_cb(group_slot);
+        {
+            std::lock_guard<std::mutex> lk(state.group_mu);
+            if (!claim_for_dispatch(state)) continue;
+            commit_group_vectors_locked(state, prepared);
+            reset_group_state_locked(state, GroupMemberState::RUNNING);
+        }
+        for (int32_t i = 0; i < group_size; ++i) {
+            dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{group_slot, i}, /*prepared=*/true);
+        }
+    }
+
+    if (!queues->groups_empty(run_id)) {
+        return;
+    }
+
+    for (int32_t worker_id : queues->worker_ids()) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
-        if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        if (queues->single_empty(worker_id, run_id)) continue;
         // Tasks on this worker share their parent run's pipeline lease.
         // Leave its next task ready until the staged dispatch gives back the slot.
         if (worker->has_staged_run(run_id)) continue;
         if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
         TaskSlot slot;
-        auto *queues = cfg_.ready_next_level_queues;
         if (!queues->try_front_single(worker_id, run_id, slot)) continue;
         if (!queues->groups_empty(run_id)) return;
         TaskSlotState &state = *cfg_.ring->slot_state(slot);
