@@ -11,9 +11,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
+#include <thread>
+#include <vector>
 
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/orchestrator.h"
@@ -282,10 +286,13 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget
         uint64_t max_checks;
         bool expect_hit;
     };
+    // Bounded multi-slot LRU keeps {false, false, 0} cached across the intervening early-dispatch bind (i=4 -> i=5).
     const Bind binds[] = {
-        {true, false, 0, false}, {true, false, 0, true},   {false, false, 0, false}, {false, false, 0, true},
-        {false, true, 0, false}, {false, false, 0, false}, {false, false, 1, false}, {false, false, 0, true},
+        {true, false, 0, false}, {true, false, 0, true},  {false, false, 0, false}, {false, false, 0, true},
+        {false, true, 0, false}, {false, false, 0, true}, {false, false, 1, false}, {false, false, 0, true},
     };
+    static uint64_t repeat_epoch = 0;
+    const uint64_t host_cap = simpler::hbg::kDefaultHeapPlannerMaxHostBytes + (repeat_epoch++);
     for (size_t i = 0; i < std::size(binds); ++i) {
         SCOPED_TRACE(i);
         if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
@@ -298,6 +305,7 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget
             produce();
 
         HeapPlanOptions options{/*respect_early_dispatch=*/true};
+        options.max_host_bytes = host_cap;
         options.max_conflict_checks = bind.max_checks;
         HeapPlanStats stats{};
         ASSERT_TRUE(plan(stats, options));
@@ -316,7 +324,9 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget
 TEST_F(HbgHeapPlannerTest, RepeatedBindTracksTheBufferReadByAPredicate) {
     // Swap the readers without changing any completion edge or either buffer's user count.
     // The sink may overwrite the gate's input, but it still needs its own predicate.
-    const bool read_first[] = {true, true, false, false};
+    static uint64_t repeat_epoch = 0;
+    const uint64_t host_cap = simpler::hbg::kDefaultHeapPlannerMaxHostBytes + 1024 + (repeat_epoch++);
+    const bool read_first[] = {true, true, false, false, true};
     for (size_t i = 0; i < std::size(read_first); ++i) {
         SCOPED_TRACE(i);
         if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
@@ -343,10 +353,12 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindTracksTheBufferReadByAPredicate) {
         for (int j = 0; j < 256; ++j)
             produce();
 
+        HeapPlanOptions options{};
+        options.max_host_bytes = host_cap;
         HeapPlanStats stats{};
-        ASSERT_TRUE(plan(stats));
+        ASSERT_TRUE(plan(stats, options));
         EXPECT_FALSE(stats.fell_back_to_raw);
-        EXPECT_EQ(stats.placement_cache_hit, i % 2 == 1);
+        EXPECT_EQ(stats.placement_cache_hit, i == 1 || i == 3 || i == 4);
         EXPECT_NE(addr(first), addr(second));
         EXPECT_EQ(addr(sink), read_first[i] ? addr(second) : addr(first));
         EXPECT_EQ(reinterpret_cast<uint64_t>(entry(sink.task_id()).task.packed_buffer_base), addr(sink));
@@ -700,3 +712,84 @@ TEST_F(HbgHeapPlannerTest, CountsReusedBuffersInATaskChain) {
 }
 
 }  // namespace
+
+TEST(HbgHeapPlannerConcurrentTest, ConcurrentMultiShapeBindsAreThreadSafe) {
+    constexpr int kThreads = 4;
+    constexpr int kRounds = 24;
+    static uint64_t repeat_epoch = 0;
+    const uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 8000 + (repeat_epoch++) * 64;
+    std::atomic<bool> failed{false};
+
+    // Contend across 20 distinct keys (> 16 cache slots, forcing concurrent LRU eviction)
+    // plus same-header topology pairs (dep_index 0 vs 3 sharing budget/task-count/raw-bytes).
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([t, base_budget, &failed] {
+            DeviceArena arena;
+            auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+            if (sm == nullptr) {
+                failed.store(true);
+                return;
+            }
+            auto orch_ptr = std::make_unique<OrchestratorState>();
+            auto &orch = *orch_ptr;
+            for (int r = 0; r < kRounds; ++r) {
+                const int key_id = (t * 7 + r) % 20;
+                const bool same_header_pair = key_id < 4;
+                const int dep_index = same_header_pair ? ((key_id % 2 == 0) ? 0 : 3) : 0;
+                const int budget_bucket = same_header_pair ? (key_id / 2) : key_id;
+                const int independent = same_header_pair ? 256 : (256 + (key_id % 5));
+                if (!orch.init(
+                        sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY,
+                        CHIP_DEFAULT_GRAPH_TASKS
+                    )) {
+                    failed.store(true);
+                    return;
+                }
+                orch.begin_scope();
+                MixedKernels kernels{};
+                kernels.aiv0_kernel_id = 0;
+                uint32_t shape[] = {16};
+                TensorCreateInfo output(shape, 1, DataType::INT32);
+                CoreTaskArgs task;
+                task.add_output(output);
+                TaskId dep_task{};
+                for (int i = 0; i < independent; ++i) {
+                    const TaskId tid = orch.submit_task(kernels, task).task_id();
+                    if (!tid.is_valid()) {
+                        failed.store(true);
+                        return;
+                    }
+                    if (i == dep_index) dep_task = tid;
+                }
+                task.set_dependencies(&dep_task, 1);
+                const TaskId last = orch.submit_task(kernels, task).task_id();
+                if (!last.is_valid()) {
+                    failed.store(true);
+                    return;
+                }
+                orch.end_scope();
+
+                simpler::hbg::HeapPlanOptions options;
+                options.max_conflict_checks = base_budget + static_cast<uint64_t>(budget_bucket);
+                simpler::hbg::HeapPlanStats stats;
+                const uint64_t expected_addr =
+                    HEAP_VIRTUAL_BASE + static_cast<uint64_t>(dep_index) * PACKED_OUTPUT_ALIGN;
+                if (!simpler::hbg::plan_and_rewrite_host_heap(
+                        orch, orch.task_allocator.active_count(), options, &stats
+                    ) ||
+                    stats.fell_back_to_raw ||
+                    stats.planned_heap_bytes != static_cast<uint64_t>(independent) * PACKED_OUTPUT_ALIGN ||
+                    orch.sm_header->tasks.storage_at(last.local_id()).payload.tensor_data()[0].buffer.addr !=
+                        expected_addr) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &w : workers)
+        w.join();
+    EXPECT_FALSE(failed.load());
+}

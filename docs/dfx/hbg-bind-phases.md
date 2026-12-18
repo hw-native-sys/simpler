@@ -477,7 +477,7 @@ and `heap_plan_us=` is the standalone planner duration measured outside the
 counts buffers sharing storage within the run. `placement_cache_hit=1` means
 the planner reapplied offsets from a previous bind to the current task image.
 If allocating the cache key or saving a new placement fails, the planner
-uses the current bind's computed offsets and leaves the previous entry intact.
+uses the current bind's computed offsets and leaves existing cached entries intact.
 `fallback=1` means the planner kept the raw layout.
 
 `estimated_host_bytes=` covers the ancestry matrix, additional ancestry rows,
