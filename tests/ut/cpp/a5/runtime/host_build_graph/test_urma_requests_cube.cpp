@@ -28,7 +28,7 @@ TEST(HbgUrmaCubeRequest, RejectsNativeRequestWithoutBuildingOrPosting) {
     image.binding = {domain.addr, domain.size, reinterpret_cast<uint64_t>(owners), 0, 4, 2, 2};
     image.control.image_bytes = sizeof(image);
     image.control.urma = {offsetof(Image, binding), 1};
-    image.group.run_epoch = 1;
+    image.group.generation = 1;
     image.group.capacity = 1;
     image.group.entries_offset = offsetof(Image, entries);
     image.group.entries_bytes = sizeof(image.entries);

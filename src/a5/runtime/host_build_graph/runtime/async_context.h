@@ -102,7 +102,7 @@ inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
     if (ctx.resident_enabled != 0) {
         ctx.resident.image = reinterpret_cast<__gm__ uint8_t *>(global.async_image_address);
         ctx.resident.image_bytes = global.async_image_bytes;
-        ctx.resident.run_epoch = global.async_run_epoch;
+        ctx.resident.generation = global.async_generation;
         ctx.resident.group_offset = global.async_group_offset;
         ctx.resident.group_index = global.async_group_index;
         if (ctx.resident_enabled != 1 || global.async_output_capture_refused != 0) {

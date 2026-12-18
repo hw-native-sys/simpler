@@ -35,7 +35,7 @@ struct alignas(ASYNC_RECORD_ALIGNMENT) AsyncGroupData {
     volatile uint32_t reservation_written;
     volatile AsyncPublicationState state;
     uint32_t group_index;
-    uint64_t run_epoch;
+    uint64_t generation;
     int64_t task_ref;
     uint64_t entries_offset;
     uint64_t sdma_guards_offset;
@@ -54,7 +54,7 @@ struct alignas(ASYNC_RECORD_ALIGNMENT) AsyncSdmaSubmissionGuard {
 };
 
 struct AsyncReservation {
-    uint64_t run_epoch{0};
+    uint64_t generation{0};
     uint32_t group_index{ASYNC_INVALID_INDEX};
     uint32_t serial{0};
     uint32_t capacity{0};

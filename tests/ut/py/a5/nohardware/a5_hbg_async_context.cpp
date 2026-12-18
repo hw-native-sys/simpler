@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
     AsyncImage state{};
     auto *image = reinterpret_cast<uint8_t *>(&state);
     auto *data = &state.group;
-    data->run_epoch = 9;
+    data->generation = 9;
     data->capacity = state.entries.size();
     data->entries_bytes = sizeof(state.entries);
     data->entries_offset = offsetof(AsyncImage, entries);
@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     global.async_present = 1;
     global.async_image_address = reinterpret_cast<uint64_t>(image);
     global.async_image_bytes = sizeof(state);
-    global.async_run_epoch = data->run_epoch;
+    global.async_generation = data->generation;
     global.async_group_offset = group_offset;
     global.async_group_index = data->group_index;
     int64_t payload{};
@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
         assert(!async_ctx_is_deferred(ctx));
         assert(data->error_code == SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
     } else if (scenario == 4) {
-        ++global.async_run_epoch;
+        ++global.async_generation;
         auto ctx = get_async_ctx(args);
         assert(!async_ctx_is_deferred(ctx));
         assert(!register_completion_condition(ctx, token));
@@ -255,7 +255,7 @@ int main(int argc, char **argv) {
         }
     } else if (scenario == 33 || scenario == 34) {
         global.async_output_capture_refused = 1;
-        const pto2::resident::AsyncWriter writer{image, sizeof(state), data->run_epoch, group_offset, 0};
+        const pto2::resident::AsyncWriter writer{image, sizeof(state), data->generation, group_offset, 0};
         if (scenario == 34) {
             // Selecting an output snapshot alone does not register any deferred condition.
             assert(context.async_touched == 0);

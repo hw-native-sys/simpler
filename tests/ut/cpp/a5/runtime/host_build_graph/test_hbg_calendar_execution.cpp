@@ -246,11 +246,10 @@ TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     auto *control = region_at<PercounterControl>(image, layout.control_offset);
     control->cluster_count = cluster_count;
     const auto init_lane = [&](uint32_t lane) {
-        const uint64_t group = layout.async_groups_offset + lane * sizeof(AsyncGroupData);
-        const uint64_t entries =
-            layout.async_entries_offset + lane * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
-        percounter_init_async_record(control, lane, group, entries, control->async_run_epoch, cluster_count);
-        return AsyncWriter{static_cast<uint8_t *>(image), layout.total_size, control->async_run_epoch, group, lane};
+        const auto binding = percounter_prepare_lane_binding(control, lane, cluster_count, 0);
+        return AsyncWriter{
+            static_cast<uint8_t *>(image), layout.total_size, binding.generation, binding.group_offset, lane
+        };
     };
     const auto v0 = init_lane(2);
     const auto v1 = init_lane(3);
@@ -270,6 +269,61 @@ TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     EXPECT_FALSE(sdma_submission_guard(v0, cluster_count));
     EXPECT_TRUE(build_tables({}, layout, image, {}, {}));
     EXPECT_EQ(sdma_try_acquire(*first), SdmaGuardResult::ACQUIRED);
+}
+
+TEST(CalendarAsync, ReplayRebindsRetainedScratchAcrossStartWrapAndFailedRegistration) {
+    using namespace pto2::resident;
+    struct Image {
+        PercounterControl control;
+        AsyncGroupData group;
+        alignas(ASYNC_RECORD_ALIGNMENT) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
+    } image{};
+    PercounterControl captured{};
+    captured.image_bytes = sizeof(image);
+    captured.async_groups_offset = offsetof(Image, group);
+    captured.async_entries_offset = offsetof(Image, entries);
+    const auto replay = [&](uint32_t previous) {
+        // Replay the same control prefix over the retained lane scratch and SSBUF.
+        image.control = captured;
+        const auto binding = percounter_prepare_lane_binding(&image.control, 0, 1, previous);
+        LaneConfig cfg{};
+        percounter_prepare_lane_context(cfg, &image.control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM);
+        const auto &global = cfg.lane_context->global;
+        return AsyncWriter{
+            reinterpret_cast<uint8_t *>(global.async_image_address), global.async_image_bytes, global.async_generation,
+            global.async_group_offset, global.async_group_index
+        };
+    };
+
+    const auto stale = replay((AICORE_LIFECYCLE_GENERATION_MASK - 2U) | AICORE_LIFECYCLE_EXIT_BIT);
+    const auto abandoned = reserve_conditions(stale, 1);
+    ASSERT_NE(abandoned.serial, 0U);
+    const auto wrapped = replay(AICORE_LIFECYCLE_GENERATION_MASK | AICORE_LIFECYCLE_EXIT_BIT);
+    EXPECT_NE(wrapped.generation, 0U);
+    EXPECT_NE(wrapped.generation, stale.generation);
+    EXPECT_EQ(reserve_conditions(stale, 1).serial, 0U);
+    EXPECT_FALSE(seal_conditions(stale));
+    const auto current = reserve_conditions(wrapped, 1);
+    ASSERT_EQ(current.serial, abandoned.serial);
+    EXPECT_FALSE(finish_reservation(wrapped, abandoned, 0));
+    EXPECT_FALSE(seal_conditions(wrapped));
+    EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+
+    uint32_t signal = 0;
+    const CompletionToken token{
+        reinterpret_cast<uint64_t>(&signal), 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
+    };
+    auto prior = wrapped;
+    // Successful retirement can leave START in the slot when AICPU omits the EXIT broadcast.
+    for (uint32_t previous : {0U, 2U, 5U, 6U}) {
+        const auto fresh = replay(previous);
+        EXPECT_EQ(fresh.generation, aicore_lifecycle_next_start(previous) + 1U);
+        EXPECT_FALSE(seal_conditions(prior));
+        ASSERT_TRUE(register_completion_condition(fresh, token));
+        ASSERT_TRUE(seal_conditions(fresh));
+        EXPECT_EQ(image.group.count, 1U);
+        prior = fresh;
+    }
 }
 
 struct CalendarDeferTest : testing::Test {

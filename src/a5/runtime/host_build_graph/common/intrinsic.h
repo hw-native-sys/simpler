@@ -111,7 +111,7 @@ struct GlobalContext {
     uint32_t async_present;
     uint64_t async_image_address;
     uint64_t async_image_bytes;
-    uint64_t async_run_epoch;
+    uint64_t async_generation;
     uint64_t async_group_offset;
     uint32_t async_group_index;
     uint32_t async_output_capture_refused;

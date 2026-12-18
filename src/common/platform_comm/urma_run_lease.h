@@ -36,15 +36,16 @@ struct UrmaDomainLease {
     UrmaRunBinding binding{};
     std::shared_ptr<void> owner;
     std::shared_ptr<void> queue_claim;
+    uint64_t report_address{0};
 };
 
 struct UrmaRunLease {
     std::vector<UrmaDomainLease> domains;
-    // Captured by the image producer before preparation is published.
-    mutable uint64_t report_address{0};
-    mutable uint64_t report_epoch{0};
     std::shared_ptr<void> host_report;
     UrmaDrainState verification{UrmaDrainState::UNPROVEN};
+
+    // The first domain holds the aggregate verdict. All queue claims stay exclusive until verification.
+    uint64_t report_address() const noexcept { return domains.empty() ? 0 : domains.front().report_address; }
 
     bool needs_drain() const noexcept { return !domains.empty() && verification != UrmaDrainState::READY; }
     bool verification_failed() const noexcept { return verification == UrmaDrainState::FAILED; }

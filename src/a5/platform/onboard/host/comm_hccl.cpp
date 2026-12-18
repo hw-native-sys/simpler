@@ -170,6 +170,7 @@ struct DomainAllocation {
     void *urma_workspace_addr = nullptr;
     void *urma_row_owner_storage = nullptr;
     uint64_t urma_row_owner = 0;
+    uint64_t urma_drain_report = 0;
     uint64_t published_urma_context = 0;
     std::atomic<uint32_t> active_urma_leases{0};
     std::atomic_bool urma_run_active{false};
@@ -570,7 +571,7 @@ acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaR
     if (count == 0) return 0;
     if (!handle || !scalars || count < 0 || !use || !use->domains.empty()) return COMM_DOMAIN_URMA_CONFIG_INVALID;
     auto *h = static_cast<CommHandle_ *>(handle);
-    std::lock_guard guard(h->urma_domains_mutex);
+    std::unique_lock guard(h->urma_domains_mutex);
     UrmaRunLease acquired;
     for (auto &[id, allocation] : h->domain_allocations) {
         auto &a = *allocation;
@@ -588,7 +589,19 @@ acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaR
         std::shared_ptr<void> owner(allocation.get(), [keep_alive = allocation](void *) noexcept {
             keep_alive->active_urma_leases.fetch_sub(1, std::memory_order_release);
         });
-        acquired.domains.push_back({urma_run_binding(a), std::move(owner), std::move(queue_claim)});
+        acquired.domains.push_back(
+            {urma_run_binding(a), std::move(owner), std::move(queue_claim), a.urma_drain_report}
+        );
+    }
+    guard.unlock();
+    if (!acquired.domains.empty()) {
+        // Claims pin all domains. Clear the shared verdict before handoff so even an
+        // aborted launch cannot inherit the previous queue holder's READY report.
+        auto *report = reinterpret_cast<UrmaDrainReport *>(acquired.report_address());
+        if (!report || aclrtMemset(report, sizeof(*report), 0, sizeof(*report)) != ACL_SUCCESS) {
+            LOG_ERROR("URMA Run could not clear the drain report");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
     }
     *use = std::move(acquired);
     return 0;
@@ -1086,7 +1099,10 @@ static int init_urma_row_owners(DomainAllocation &alloc, uint32_t rank_count) {
     constexpr uint64_t mask = alignof(UrmaRowOwner) - 1;
     // Rank count and rows per peer were bounded before the HCCL allocation.
     const uint64_t rows = uint64_t{rank_count} * alloc.urma_aiv_count * alloc.workspace_config.urma_jetties_per_aiv;
-    const uint64_t bytes = rows * sizeof(UrmaRowOwner);
+    // The final contention unit holds the drain report while this domain's queues are claimed.
+    static_assert(sizeof(UrmaDrainReport) <= sizeof(UrmaRowOwner));
+    if (rows >= (SIZE_MAX - mask) / sizeof(UrmaRowOwner)) return COMM_DOMAIN_URMA_INIT_FAILED;
+    const uint64_t bytes = (rows + 1) * sizeof(UrmaRowOwner);
     if (aclrtMalloc(&alloc.urma_row_owner_storage, bytes + mask, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
         return COMM_DOMAIN_URMA_INIT_FAILED;
     const auto storage = reinterpret_cast<uint64_t>(alloc.urma_row_owner_storage);
@@ -1095,6 +1111,7 @@ static int init_urma_row_owners(DomainAllocation &alloc, uint32_t rank_count) {
     if (aclrtMemset(reinterpret_cast<void *>(owners), bytes, 0, bytes) != ACL_SUCCESS)
         return COMM_DOMAIN_URMA_INIT_FAILED;
     alloc.urma_row_owner = owners;
+    alloc.urma_drain_report = owners + rows * sizeof(UrmaRowOwner);
     return 0;
 }
 
@@ -1217,6 +1234,7 @@ static bool close_domain_resources(DomainAllocation &alloc) {
         if (aclrtFree(alloc.urma_row_owner_storage) != ACL_SUCCESS) return false;
         alloc.urma_row_owner_storage = nullptr;
         alloc.urma_row_owner = 0;
+        alloc.urma_drain_report = 0;
     }
     pto::comm::DestroyWorkspace(&alloc.rdma_workspace);
     if (alloc.rdma_workspace_addr != nullptr) {

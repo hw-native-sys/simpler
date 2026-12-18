@@ -43,7 +43,7 @@ inline auto try_retire_calendar_handshake(
     const int32_t total = rt->dev.worker_count;
     auto *rejected = reinterpret_cast<uint32_t *>(rt->dev.scheduler_bootstrap.rejected_exit_address);
     const uint32_t previous = __atomic_load_n(notify, __ATOMIC_RELAXED);
-    const uint32_t exit = ((previous + 2U) & AICORE_LIFECYCLE_GENERATION_MASK) | AICORE_LIFECYCLE_EXIT_BIT;
+    const uint32_t exit = aicore_lifecycle_next_start(previous) | AICORE_LIFECYCLE_EXIT_BIT;
     AicoreHandshakeExitTarget hs_targets[PLATFORM_MAX_CORES];
     bool has_target[PLATFORM_MAX_CORES]{};
     for (size_t i = 0; i < count; ++i) {

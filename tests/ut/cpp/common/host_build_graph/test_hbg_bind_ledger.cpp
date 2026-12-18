@@ -5134,13 +5134,12 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
             EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
             EXPECT_TRUE(pending.image_references.empty());
 #if __has_include("scheduler/wire_types.h")
-            // The calendar and epoch are staged as scheduler prerequisites,
-            // independently of the execution image.
+            // The calendar is staged independently of the execution image.
             using namespace simpler::percounter;
             const auto *control = calendar_control(runtime);
             ASSERT_NE(control, nullptr);
             const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
-            EXPECT_NE(control->async_run_epoch, 0u);
+            EXPECT_EQ(control->urma_report_address, 0u);
             const auto &calendar_region = pending.prerequisites.front();
             EXPECT_EQ(reinterpret_cast<uint64_t>(calendar_region.device_target), base + control->calendar_offset);
             CalendarRangeHeader header{};

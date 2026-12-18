@@ -108,7 +108,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
         } while (get_sys_cnt() - start < 2 * uint64_t{PLATFORM_PROF_SYS_CNT_FREQ});
     }
     sample->head = CoreCqAccess::load(sq.headAddr);
-    sample->submitted = CoreCqAccess::load(reinterpret_cast<uint64_t>(&sq.submittedWqeCount));
+    // PTO updates this counter through the posting lane's cache. A bypass
+    // load can still see the previous count until that lane retires.
+    sample->submitted =
+        after_wait ? CoreCqAccess::load(reinterpret_cast<uint64_t>(&sq.submittedWqeCount)) : sq.submittedWqeCount;
     sample->sq_tail = CoreCqAccess::load(sq.tailAddr);
     sample->sq_tail_address = sq.tailAddr;
     sample->cq_tail = CoreCqAccess::load(cq.tailAddr);

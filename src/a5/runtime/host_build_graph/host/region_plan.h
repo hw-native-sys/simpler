@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -432,11 +431,6 @@ inline bool percounter_fold_dependency_tasks(
     return true;
 }
 
-inline uint64_t next_async_run_epoch() {
-    static std::atomic<uint64_t> next{1};
-    return next.fetch_add(1, std::memory_order_relaxed);
-}
-
 template <typename T>
 inline T *region_at(void *base, uint64_t offset) {
     return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
@@ -537,7 +531,6 @@ inline bool build_tables(
     control->async_entries_offset = layout.async_entries_offset;
     control->async_completions_offset = layout.async_completions_offset;
     control->async_completion_capacity = layout.async_completion_capacity;
-    control->async_run_epoch = next_async_run_epoch();
     control->scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     control->profiling_level = layout.profiling_level;
     control->profiling_bytes = layout.profiling_bytes;

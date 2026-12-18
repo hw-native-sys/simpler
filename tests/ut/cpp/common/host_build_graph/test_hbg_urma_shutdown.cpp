@@ -71,7 +71,7 @@ protected:
     QueueMemory memory;
 
     void SetUp() override {
-        init(43);
+        init();
         memory.cqe_address = address(cqe);
     }
 
@@ -81,6 +81,17 @@ protected:
         });
     }
 };
+
+TEST_F(HbgUrmaShutdown, RejectsMissingOrMisalignedLeaseReport) {
+    const auto verdict = finish();
+    ASSERT_EQ(verdict.state, UrmaDrainState::READY);
+    image.control.urma_report_address = 0;
+    EXPECT_EQ(publish_shutdown_urma_report(image.control, verdict), UrmaDrainState::FAILED);
+    image.control.urma_report_address = address(&report) + 1;
+    EXPECT_EQ(publish_shutdown_urma_report(image.control, verdict), UrmaDrainState::FAILED);
+    EXPECT_EQ(report.published, 0u);
+    EXPECT_EQ(report.state, UrmaDrainState::UNPROVEN);
+}
 
 TEST_F(HbgUrmaShutdown, RejectsQueueAccessBeforeCoreRetirement) {
     post();
@@ -240,7 +251,6 @@ TEST_F(HbgUrmaShutdown, ReportsSecondDomainIndexWhenMultiDomainFails) {
     } two{};
     two.control.urma = {offsetof(TwoDomainImage, bindings), 2, 0};
     two.control.image_bytes = sizeof(two);
-    two.control.async_run_epoch = 44;
     two.bindings[0] = image.binding;
     two.bindings[1] = {0, sizeof(workspace), address(owners.data()), 0, 1, 2, 1};
     const auto result = inspect_shutdown_urma(two.control, true, memory, [] {
@@ -282,7 +292,6 @@ TEST(HbgUrmaShutdownParallel, PartitionedDrainRepairsDisjointRowsAndMergesEarlie
 
     img.control.urma = {offsetof(ParallelImage, binding), 1, 0};
     img.control.image_bytes = sizeof(img);
-    img.control.async_run_epoch = 99;
     img.binding = {address(&ws), sizeof(ws), address(owners.data()), 0, kRowsPerPeer, kRanks, 1};
     ws.info.rows_per_peer = kRowsPerPeer;
     ws.info.rank_count = kRanks;
