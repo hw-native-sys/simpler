@@ -420,6 +420,8 @@ public:
     // performs its thread attachment before device work.
     int validate_current_context() const;
     int init_kernel_context(int device_id);
+    // Reserve optional generations only after the runtime has its required storage.
+    int prepare_spare_submission_storage();
     int prepare_kernel_callable(int32_t callable_id);
 
     /** Allocate / free / copy on the per-Worker `MemoryAllocator` + CANN runtime. */
@@ -1046,9 +1048,7 @@ public:
     void release_heap_lease(uint32_t pipeline_slot);
     /** Hand the context heap block back to the workspace ledger. */
     void on_heap_released(void *raw);
-    int initialize_runtime_arena(
-        uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
-    );
+    int initialize_runtime_arena(uint32_t arena_bank, const void *args, size_t size);
 
     /**
      * Create a thread bound to this device. The default uses rtSetDevice on
@@ -3330,7 +3330,6 @@ protected:
     std::vector<std::shared_ptr<PreparedSubmissionStorage>> retired_submission_storage_;
     // Unused generations have no model owner and may be consumed by any slot.
     std::vector<std::shared_ptr<PreparedSubmissionStorage>> spare_submission_storage_;
-    int prepare_spare_submission_storage(void *control_stream);
     static std::shared_ptr<PreparedSubmissionStorage> make_submission_storage();
     int release_submission_storage(PreparedSubmissionStorage &storage, bool abandon);
 

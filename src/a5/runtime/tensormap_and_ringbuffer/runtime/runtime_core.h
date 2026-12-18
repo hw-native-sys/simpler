@@ -123,37 +123,25 @@ struct ArenaOffsets {
     size_t off_runtime{0};
     size_t off_mailbox{0};
 
-    // Total writable arena capacity, including the bootstrap record.
+    // Total writable arena capacity.
     size_t arena_size{0};
 };
 
-// The host calculates every offset before publishing the bootstrap record.
+// The worker's fixed ring capacities determine every offset.
 struct RuntimeArenaLayout {
     ArenaSizingKey sizing;
     ArenaOffsets offsets;
 };
 
-// A new allocation starts with ready = 0. The recipe survives interrupted
-// executions outside the mutable instance. Only the device updates ready.
-struct alignas(CHIP_ALIGN_SIZE) RuntimeArenaBootstrap {
+// RTS delivers this packet once when the allocation is bound to its instance.
+struct RuntimeInstanceArgs {
+    uint64_t arena;
+    uint64_t sm;
+    uint64_t heap;
     RuntimeArenaLayout layout;
-    uint64_t gm_heap_addr;
-    alignas(CHIP_ALIGN_SIZE) uint32_t ready{0};
-
-    bool begin() {
-        const bool was_ready = ready == 1;
-        ready = 0;
-        return was_ready;
-    }
-    void complete(bool success) { ready = success ? 1 : 0; }
 };
-static_assert(std::is_trivially_copyable_v<RuntimeArenaBootstrap> && std::is_standard_layout_v<RuntimeArenaBootstrap>);
-
-inline RuntimeArenaBootstrap *runtime_arena_bootstrap(void *base, size_t runtime_offset) {
-    return reinterpret_cast<RuntimeArenaBootstrap *>(
-        static_cast<char *>(base) + runtime_offset - sizeof(RuntimeArenaBootstrap)
-    );
-}
+static_assert(std::is_trivially_copyable_v<RuntimeInstanceArgs> && std::is_standard_layout_v<RuntimeInstanceArgs>);
+static_assert(alignof(RuntimeInstanceArgs) == 8);
 
 /**
  * Runtime context
@@ -205,15 +193,14 @@ RuntimeArenaLayout runtime_reserve_layout(
     const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]
 );
 
-// Construct all instance state in place before its first use or after an
-// interrupted execution. The instance expires with its arena.
+// The instance is constructed once and expires with its arena.
+int runtime_create_instance(const RuntimeInstanceArgs &args);
 RuntimeContext *runtime_init_instance(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
+    DeviceArenaView arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 );
 
 // With exclusive access, check the selected backing and restart this invocation.
 bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base);
-RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm);
 
 // Device-local ops and core counts are supplied by each execution.
 void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count);

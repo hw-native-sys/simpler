@@ -334,10 +334,10 @@ platform register helpers ([A2/A3][a3-regs], [A5][a5-regs]).
 Both TMR platforms advertise `joined_native_launch_supported_impl()`. The
 host can prepare a successor while its predecessor is live. Program and
 Kernel share the [TMR arena lifecycle](design/run-completion-fence.md#tmr-arena-lifetime).
-The platform installs the layout and heap address once per backing. This
-bootstrap starts with a clear readiness flag. The AICPU constructs the
-instance in place on first use or after interruption and resets execution
-state on every entry. Rebinding a live arena leaves its contents untouched.
+Worker initialization constructs the resident instance. A new independent
+recording receives its own instance when needed. The platform passes the
+layout and addresses in a single RTS control command per new allocation.
+Each invocation resets execution state at the recorded addresses.
 
 On both A2/A3 and A5, a joined successor waits on the predecessor's
 whole-operator boundary on the successor's AICPU stream (the caller stream

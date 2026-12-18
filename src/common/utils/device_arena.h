@@ -229,6 +229,21 @@ private:
     size_t free_count_{0};
 };
 
+// A committed arena's base is sufficient for a consumer with precomputed offsets.
+// The owner keeps the allocation and reservation table alive independently.
+class DeviceArenaView {
+public:
+    explicit DeviceArenaView(void *base) noexcept :
+        base_(static_cast<char *>(base)) {}
+    DeviceArenaView(DeviceArena &arena) noexcept :
+        DeviceArenaView(arena.region_ptr(0)) {}
+
+    void *region_ptr(size_t offset) const noexcept { return base_ + offset; }
+
+private:
+    char *base_;
+};
+
 inline size_t DeviceArena::reserve(size_t size, size_t align) noexcept {
     assert(!committed_ && "DeviceArena::reserve() called after commit()");
     assert(region_count_ < kMaxRegions && "DeviceArena: exceeded kMaxRegions");

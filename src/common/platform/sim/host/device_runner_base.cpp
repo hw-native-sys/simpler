@@ -284,24 +284,22 @@ int SimDeviceRunnerBase::setup_static_arena(
         if (!fixed_heap) heap_bank.cached_gm_heap_size = 0;
         sm_bank.cached_gm_sm_size = 0;
         image_bank.cached_runtime_arena_size = 0;
-        image_bank.bootstrap_installed = false;
+        image_bank.instance_created = false;
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (arena_changed) image_bank.bootstrap_installed = false;
+    if (arena_changed) image_bank.instance_created = false;
     return 0;
 }
 
-int SimDeviceRunnerBase::initialize_runtime_arena(
-    uint32_t /*pipeline_slot*/, uint32_t bank, void *target, const void *bootstrap, size_t size
-) {
-    if (bank >= arena_banks_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+extern "C" int runtime_create_sim_instance(const void *, size_t) __attribute__((weak));
+
+int SimDeviceRunnerBase::initialize_runtime_arena(uint32_t bank, const void *args, size_t size) {
+    if (bank >= arena_banks_.size() || !runtime_create_sim_instance) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     auto &image = arena_bank(bank);
-    if (!image.runtime_pool.contains(target, size) || !bootstrap) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (!image.bootstrap_installed) {
-        std::memcpy(target, bootstrap, size);
-        image.bootstrap_installed = true;
-    }
-    return 0;
+    if (image.instance_created) return 0;
+    const int rc = runtime_create_sim_instance(args, size);
+    if (rc == 0) image.instance_created = true;
+    return rc;
 }
 
 void *SimDeviceRunnerBase::acquire_pooled_gm_heap(uint32_t arena_bank) {

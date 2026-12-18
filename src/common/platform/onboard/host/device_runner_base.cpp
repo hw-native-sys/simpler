@@ -1867,45 +1867,27 @@ void *DeviceRunnerBase::acquire_pooled_runtime_arena(uint32_t arena_bank) {
     return arena.base();
 }
 
-int DeviceRunnerBase::initialize_runtime_arena(
-    uint32_t slot, uint32_t bank, void *target, const void *bootstrap, size_t size
-) {
-    if (bank >= arena_banks_.size() || slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    auto &image = *arena_bank(bank).runtime_pool;
-    if (!image.arena.contains(target, size) || !bootstrap) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    // The worker fixes the layout. Preparation never touches a resident
-    // instance, even if its predecessor has not finished using it.
-    const auto owner = workspace_prepare_state().owner;
-    if (image.bootstrap_owner) {
-        image.bootstrap_owner = owner;
-        return 0;
-    }
-    if (execution_mode_latch().is_kernel()) {
-        // The registration stream stays outside caller recording. Finish the
-        // small, pinned upload before allowing a launch or recycling its source.
-        auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
-        auto &args = submission_storage_[slot]->args;
-        if (!stream || args.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (const int rc = reserve_upload_source(args, size); rc != 0) return rc;
-        std::memcpy(args.runtime_upload_source, bootstrap, size);
-        const int rc = initialize_private_storage(
-            stream, target, args.runtime_upload_source, size, timeout_config_.stream_sync_timeout_ms,
-            args.private_initialization_pending
-        );
-        if (rc != 0) {
-            // The workspace owns the destination. A failed enqueue may still
-            // have submitted DMA. Prove it idle before prepare can roll back.
-            if (args.private_initialization_pending) {
-                const int drain_rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
-                if (drain_rc != 0) mark_device_unusable(drain_rc);
-                else args.private_initialization_pending = false;
-            }
-            return rc;
+int DeviceRunnerBase::initialize_runtime_arena(uint32_t bank, const void *args, size_t size) {
+    if (bank >= arena_banks_.size() || !args || !size) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &region = *arena_bank(bank).runtime_pool;
+    if (!region.arena.is_committed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    // A retained recording can take over idle storage. Reuse never writes
+    // through an address that an earlier invocation may still be using.
+    if (!region.instance_owner) {
+        // Use the worker control stream even if a caller stream is recording.
+        const auto stream = execution_mode_latch().is_kernel() ?
+                                kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu) :
+                                stream_aicpu_;
+        const int rc =
+            launch_aicpu_payload(stream, const_cast<void *>(args), size, host::KernelNames::InitInstanceName, 1);
+        if (rc != 0) return rc;
+        const int sync_rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
+        if (sync_rc != 0) {
+            mark_device_unusable(sync_rc);
+            return sync_rc;
         }
-    } else if (const int rc = copy_to_device(target, bootstrap, size); rc != 0) {
-        return rc;
     }
-    image.bootstrap_owner = owner;
+    region.instance_owner = workspace_prepare_state().owner;
     return 0;
 }
 
@@ -2045,7 +2027,7 @@ int DeviceRunnerBase::setup_static_arena(
         // Independent model recordings must retain their own three regions.
         const auto &instance = arena_bank(banks.image).runtime_pool;
         const bool ordered_instance = workspace_prepare_state().owner == WorkspaceRun::RetirementOwner::Worker &&
-                                      instance->bootstrap_owner == WorkspaceRun::RetirementOwner::Worker &&
+                                      instance->instance_owner == WorkspaceRun::RetirementOwner::Worker &&
                                       runtime_arena_size == instance->cached_size &&
                                       gm_heap_size == arena_bank(banks.heap).gm_heap->cached_size &&
                                       gm_sm_size == arena_bank(banks.sm).gm_sm->cached_size;
@@ -2140,7 +2122,7 @@ int DeviceRunnerBase::setup_static_arena(
     BankArenaSetupOutcome outcome = attempt.outcome;
     regions_committed = outcome.rc == 0;
     // A new arena, SM or heap binding requires a fresh device construction.
-    if (outcome.transaction.changed_regions != 0) image_bank.runtime_pool->bootstrap_owner.reset();
+    if (outcome.transaction.changed_regions != 0) image_bank.runtime_pool->instance_owner.reset();
     if (outcome.rc == 0 && workspace_.enabled()) {
         // Publication transferred ownership to the regions. A later reference
         // failure must not roll those current blocks back into obsolete storage.
@@ -2539,10 +2521,11 @@ int DeviceRunnerBase::init_kernel_context(int device_id) {
         rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, submission_storage_[slot]->args, 0);
         if (rc != 0) return rc;
     }
-    return prepare_spare_submission_storage(control_stream);
+    return 0;
 }
 
-int DeviceRunnerBase::prepare_spare_submission_storage(void *control_stream) {
+int DeviceRunnerBase::prepare_spare_submission_storage() {
+    auto control_stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
     // Two spare generations cover the first two replacements across all slots.
     // Further retained models use the ordinary on-demand allocation path.
     constexpr size_t spare_count = 2;
@@ -4134,7 +4117,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         bank->gm_heap->cached_size = 0;
         bank->gm_sm->cached_size = 0;
         bank->runtime_pool->cached_size = 0;
-        bank->runtime_pool->bootstrap_owner.reset();
+        bank->runtime_pool->instance_owner.reset();
     }
     if (abandon_device_resources) {
         LOG_WARN("Fatal teardown: host-side ownership cleared without further device calls");

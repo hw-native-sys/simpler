@@ -216,6 +216,7 @@ namespace KernelNames {
 constexpr const char *RunName = "simpler_aicpu_exec_abi2";  // multi-threaded exec
 constexpr const char *InitName = "simpler_aicpu_init";      // per-device one-shot invariants
 constexpr const char *FinalizeName = "simpler_aicpu_finalize";
+constexpr const char *InitInstanceName = "simpler_aicpu_init_instance";
 constexpr const char *RegisterCallableName = "simpler_aicpu_register_callable";
 }  // namespace KernelNames
 

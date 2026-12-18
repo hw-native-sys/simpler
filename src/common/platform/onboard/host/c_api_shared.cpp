@@ -136,6 +136,8 @@ extern "C" {
  * Runtime Implementation Functions (defined in each runtime's runtime_maker.cpp)
  * =========================================================================== */
 int register_callable_impl(const ChipCallable *callable, const HostApi *api, CallableArtifacts *out);
+// Runtimes with a persistent instance construct it once the worker owns its storage.
+int runtime_initialize_worker(const HostApi *, const RuntimeEnv *) __attribute__((weak));
 /**
  * Perform the device write a run's bind prepared.
  *
@@ -601,13 +603,10 @@ static void *acquire_pooled_runtime_arena_wrapper(void *runner_ctx, uint32_t are
     }
 }
 
-static int initialize_runtime_arena_wrapper(
-    void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
-) {
+static int initialize_runtime_arena_wrapper(void *runner_ctx, uint32_t arena_bank, const void *args, size_t size) {
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->initialize_runtime_arena(pipeline_slot, arena_bank, target, bootstrap, size);
+        return static_cast<DeviceRunnerBase *>(runner_ctx)->initialize_runtime_arena(arena_bank, args, size);
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1151,6 +1150,10 @@ int simpler_init(
     // ~DeviceRunner.
     try {
         rc = runner->ensure_device_initialized();
+        if (rc == 0 && runtime_initialize_worker) {
+            const HostApi api(runner, 0, 0, &g_host_api_ops);
+            rc = runtime_initialize_worker(&api, &env);
+        }
     } catch (...) {
         runner->mark_teardown_unresolved();
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1440,7 +1443,6 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
         {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
         {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
         {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::ArenaWire, "chip.run.runner_run.device_wall.arena_wire"},
         {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
         {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
         {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
@@ -3885,6 +3887,12 @@ int simpler_kernel_mode_init(
             runner->set_dispatcher_binary(std::move(dispatcher_vec));
         }
         rc = runner->init_kernel_context(device_id);
+        if (rc == 0) runner->initialize_kernel_capacity(env, contract);
+        if (rc == 0 && runtime_initialize_worker) {
+            const HostApi api(runner, 0, 0, &g_host_api_ops);
+            rc = runtime_initialize_worker(&api, &env);
+        }
+        if (rc == 0) rc = runner->prepare_spare_submission_storage();
     } catch (...) {
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -3892,7 +3900,6 @@ int simpler_kernel_mode_init(
         runner->kernel_execution_state().poison(rc);
         return rc;
     }
-    runner->initialize_kernel_capacity(env, contract);
     return 0;
 }
 

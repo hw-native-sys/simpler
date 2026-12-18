@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// The first execution constructs the instance in the arena that owns it.
+// The instance belongs to its backing allocation.
 // Execution reset preserves the instance's internal links.
 
 #include <stdlib.h>
@@ -50,7 +50,7 @@ size_t ready_queue_reserve_layout(DeviceArena &arena, uint64_t capacity) {
 }
 
 bool ready_queue_init_data_from_layout(
-    ChipReadyQueue *queue, DeviceArena &arena, size_t slots_off, uint64_t capacity, bool track_mix_resources
+    ChipReadyQueue *queue, DeviceArenaView arena, size_t slots_off, uint64_t capacity, bool track_mix_resources
 ) {
     // Address the slots region for data writes without storing the pointer in
     // queue->slots — that field is set by ready_queue_wire_arena_pointers.
@@ -71,7 +71,7 @@ bool ready_queue_init_data_from_layout(
     return true;
 }
 
-void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArena &arena, size_t slots_off) {
+void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArenaView arena, size_t slots_off) {
     queue->slots = static_cast<ChipReadyQueueSlot *>(arena.region_ptr(slots_off));
 }
 
@@ -153,7 +153,7 @@ SchedulerState::reserve_layout(DeviceArena &arena, const int32_t dep_pool_capaci
     return layout;
 }
 
-bool SchedulerState::init_data_from_layout(const SchedulerLayout &layout, DeviceArena &arena, void *sm_dev_base) {
+bool SchedulerState::init_data_from_layout(const SchedulerLayout &layout, DeviceArenaView arena, void *sm_dev_base) {
     SchedulerState *sched = this;
     sched->sm_header = reinterpret_cast<SharedMemoryHeader *>(sm_dev_base);
     sched->advance_pending_mask.store(0, std::memory_order_relaxed);
@@ -250,7 +250,7 @@ void SchedulerState::reset_for_reuse() {
     sched->async_wait_list.reset_for_reuse();
 }
 
-void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena) {
+void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceArenaView arena) {
     SchedulerState *sched = this;
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         ready_queue_wire_arena_pointers(&sched->ready_queues[i], arena, layout.off_ready_queue_slots[i]);
@@ -349,7 +349,7 @@ OrchestratorLayout OrchestratorState::reserve_layout(
 }
 
 bool OrchestratorState::init_data_from_layout(
-    const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
+    const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
     uint64_t task_window_size
 ) {
     uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
@@ -362,7 +362,7 @@ bool OrchestratorState::init_data_from_layout(
 }
 
 bool OrchestratorState::init_data_from_layout(
-    const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap,
+    const OrchestratorLayout &layout, DeviceArenaView arena, void *sm_dev_base, void *gm_heap,
     const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]
 ) {
     auto *orch = this;
@@ -469,7 +469,7 @@ void OrchestratorState::reset_for_reuse(const OrchestratorLayout &layout) {
 }
 
 void OrchestratorState::wire_arena_pointers(
-    const OrchestratorLayout &layout, DeviceArena &arena, SchedulerState *scheduler_arg
+    const OrchestratorLayout &layout, DeviceArenaView arena, SchedulerState *scheduler_arg
 ) {
     auto *orch = this;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
@@ -541,9 +541,7 @@ RuntimeArenaLayout runtime_reserve_layout(
     }
     layout.offsets.orch = OrchestratorState::reserve_layout(arena, task_window_sizes_i32, dep_pool_capacities);
     layout.offsets.sched = SchedulerState::reserve_layout(arena, dep_pool_capacities);
-    [[maybe_unused]] const size_t bootstrap_offset = arena.reserve(sizeof(RuntimeArenaBootstrap), CHIP_ALIGN_SIZE);
     layout.offsets.off_runtime = arena.reserve(sizeof(RuntimeContext), CHIP_ALIGN_SIZE);
-    assert(bootstrap_offset + sizeof(RuntimeArenaBootstrap) == layout.offsets.off_runtime);
     layout.offsets.off_mailbox = arena.reserve(sizeof(AICoreCompletionMailbox), alignof(AICoreCompletionMailbox));
 
     layout.offsets.arena_size = arena.total_size();
@@ -574,7 +572,7 @@ static void enable_publication_batching_if_safe(RuntimeContext *rt) {
 }
 
 RuntimeContext *runtime_init_instance(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
+    DeviceArenaView arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 ) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
     const auto &heap_sizes = layout.sizing.heap_sizes;
@@ -615,10 +613,23 @@ RuntimeContext *runtime_init_instance(
     return rt;
 }
 
-RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
-    return runtime_init_instance(
-        arena, bootstrap.layout, MODE_EXECUTE, sm, reinterpret_cast<void *>(bootstrap.gm_heap_addr)
+int runtime_create_instance(const RuntimeInstanceArgs &args) {
+    const auto &offsets = args.layout.offsets;
+    if (args.arena == 0 || args.sm == 0 || args.heap == 0 || args.arena % DeviceArena::kDefaultBaseAlign != 0 ||
+        args.sm % alignof(SharedMemoryHeader) != 0 || offsets.off_runtime % CHIP_ALIGN_SIZE != 0 ||
+        offsets.off_runtime < sizeof(SharedMemoryHandle) || offsets.off_runtime > offsets.arena_size ||
+        sizeof(RuntimeContext) > offsets.arena_size - offsets.off_runtime) {
+        return -1;
+    }
+    auto *sm = reinterpret_cast<void *>(args.sm);
+    auto *rt = runtime_init_instance(
+        DeviceArenaView(reinterpret_cast<void *>(args.arena)), args.layout, MODE_EXECUTE, sm,
+        reinterpret_cast<void *>(args.heap)
     );
+    if (rt == nullptr) return -1;
+    const auto &sizing = args.layout.sizing;
+    const auto bytes = SharedMemoryHandle::calculate_size_per_ring(sizing.task_window_sizes);
+    return rt->sm_handle->init_per_ring(sm, bytes, sizing.task_window_sizes, sizing.heap_sizes) ? 0 : -1;
 }
 
 bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base) {

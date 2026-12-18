@@ -590,19 +590,30 @@ static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const Worker
     LOG_INFO("TIMING: gm_heap_acquire = %" PRId64 "ms", t_heap_end - t_heap_start);
     LOG_INFO("TIMING: shared_mem_acquire = %" PRId64 "ms", t_sm_end - t_sm_start);
 
-    // Only a new backing needs the recipe. The device constructs the
-    // instance in place on first entry and owns the ready flag thereafter.
-    const RuntimeArenaBootstrap bootstrap{layout.runtime, reinterpret_cast<uint64_t>(gm_heap), 0};
-    const auto offset = layout.runtime.offsets.off_runtime;
-    auto *target = runtime_arena_bootstrap(runtime_arena_dev, offset);
-    if (const int rc = api->initialize_runtime_arena(target, &bootstrap, sizeof(bootstrap)); rc != 0) {
-        return rc;
-    }
+    const RuntimeInstanceArgs args{
+        reinterpret_cast<uint64_t>(runtime_arena_dev), reinterpret_cast<uint64_t>(gm_sm),
+        reinterpret_cast<uint64_t>(gm_heap), layout.runtime
+    };
+    if (const int rc = api->initialize_runtime_arena(&args, sizeof(args)); rc != 0) return rc;
 
-    runtime->set_gm_sm_ptr(gm_sm);
-    runtime->set_prebuilt_arena(runtime_arena_dev, offset);
-    runtime->scope_stats_capacity_.values = scope_stats_capacities(layout.runtime);
+    if (runtime) {
+        runtime->set_gm_sm_ptr(gm_sm);
+        runtime->set_prebuilt_arena(runtime_arena_dev, layout.runtime.offsets.off_runtime);
+        runtime->scope_stats_capacity_.values = scope_stats_capacities(layout.runtime);
+    }
     return 0;
+}
+
+extern "C" int runtime_initialize_worker(const HostApi *api, const RuntimeEnv *env) {
+    WorkerArenaLayout layout;
+    if (!resolve_worker_arena_layout(env, &layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return bind_runtime_arena(nullptr, api, layout);
+}
+
+// The simulator shares the runtime implementation with the device.
+extern "C" int runtime_create_sim_instance(const void *args, size_t bytes) {
+    if (!args || bytes != sizeof(RuntimeInstanceArgs)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return runtime_create_instance(*static_cast<const RuntimeInstanceArgs *>(args));
 }
 
 /**
@@ -690,7 +701,7 @@ extern "C" int bind_callable_to_runtime_impl(
     return 0;
 }
 
-// The arena bootstrap is initialized during bind, independently of launch.
+// Instance construction completes before any execution can be submitted.
 extern "C" int publish_run_image_impl(Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**
@@ -865,10 +876,10 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
 // Extra AICPU entry symbols this runtime exports beyond the base
 // {simpler_aicpu_exec, simpler_aicpu_init}. TMARB resolves orchestration on the
-// device, so it exports simpler_aicpu_register_callable; the common AICPU loader
+// device and constructs its own instances. The common AICPU loader
 // queries this so it carries no runtime-specific symbol knowledge.
 extern "C" const char *const *runtime_extra_aicpu_symbols(size_t *count) {
-    static const char *const kExtra[] = {"simpler_aicpu_register_callable"};
+    static const char *const kExtra[] = {"simpler_aicpu_init_instance", "simpler_aicpu_register_callable"};
     if (count != nullptr) {
         *count = sizeof(kExtra) / sizeof(kExtra[0]);
     }

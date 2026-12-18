@@ -336,9 +336,7 @@ public:
     void *acquire_pooled_gm_heap(uint32_t arena_bank);
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
-    int initialize_runtime_arena(
-        uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
-    );
+    int initialize_runtime_arena(uint32_t arena_bank, const void *args, size_t size);
 
     /**
      * Spawn a device-simulation thread bound to this runner's device.
@@ -1077,7 +1075,7 @@ protected:
         size_t cached_gm_heap_size{0};
         size_t cached_gm_sm_size{0};
         size_t cached_runtime_arena_size{0};
-        bool bootstrap_installed{false};
+        bool instance_created{false};
     };
     RunResourceSlots<std::unique_ptr<ArenaBank>> arena_banks_;
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }

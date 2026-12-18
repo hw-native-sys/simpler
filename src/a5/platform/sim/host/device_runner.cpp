@@ -1065,7 +1065,7 @@ int DeviceRunner::finalize() {
         bank->cached_gm_heap_size = 0;
         bank->cached_gm_sm_size = 0;
         bank->cached_runtime_arena_size = 0;
-        bank->bootstrap_installed = false;
+        bank->instance_created = false;
     }
 
     if (dma_workspace_handle_ != nullptr) {

@@ -77,6 +77,9 @@ struct Control {
     std::pair<void *, size_t> reuse_once{};
     int selected_free_rc{0};
     size_t selected_free_attempts{0};
+    std::vector<void *> instance_init_streams;
+    std::vector<void *> instance_sync_streams;
+    int instance_init_rc{0};
     int loader_start_rc{-1};
     std::function<void()> ctrl_query_hook;
     int ctrl_query_rc{0};

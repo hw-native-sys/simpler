@@ -62,13 +62,13 @@ The destroy callback itself only records the notification. When a live run still
 slot backing, prepare initializes the replacement worker reports once on a
 private stream. Replay preserves the worker reports written by the device.
 
-For TMR on A2/A3 and A5, prepare installs a small bootstrap on each new
-arena backing. It copies from pinned memory on the private registration
-stream and waits for that stream before returning. The upload stays outside
-the caller's recording even when prepare runs during capture. The launch
-packet retains the descriptor and arguments. On replay the AICPU constructs
-or resets the [resident instance](run-completion-fence.md#tmr-arena-lifetime)
-at the recorded address. Replay requires no arena image copy.
+For TMR on A2/A3 and A5, the worker creates its first instance at
+initialization. If a retained recording requires independent storage, the
+platform constructs that instance on its private control stream before
+binding the recorded operation. The RTS command carries the layout and
+addresses and stays outside the caller's recording. Every replay resets
+the [resident instance](run-completion-fence.md#tmr-arena-lifetime) at
+the recorded address. There is no arena upload.
 
 For eligible A5 HBG images, the preparing thread enqueues one immutable
 metadata snapshot from pinned memory on the private registration stream.

@@ -86,7 +86,7 @@ ChipTensorMap::reserve_layout_default(DeviceArena &arena, const int32_t new_task
     return reserve_layout(arena, CHIP_TENSORMAP_NUM_BUCKETS, CHIP_TENSORMAP_POOL_SIZE, new_task_window_sizes);
 }
 
-bool ChipTensorMap::init_data_from_layout(const ChipTensorMapLayout &layout, DeviceArena &arena) {
+bool ChipTensorMap::init_data_from_layout(const ChipTensorMapLayout &layout, DeviceArenaView arena) {
     num_buckets = layout.num_buckets;
     pool_size = layout.pool_size;
 
@@ -159,7 +159,7 @@ void ChipTensorMap::reset_for_reuse(const ChipTensorMapLayout &layout) {
     }
 }
 
-void ChipTensorMap::wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArena &arena) {
+void ChipTensorMap::wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArenaView arena) {
     buckets = static_cast<ChipTensorMapEntry **>(arena.region_ptr(layout.off_buckets));
     bucket_epochs = static_cast<uint32_t *>(arena.region_ptr(layout.off_bucket_epochs));
     entry_pool = static_cast<ChipTensorMapEntry *>(arena.region_ptr(layout.off_entry_pool));

@@ -20,7 +20,6 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <limits>
-#include <new>
 #include <vector>
 #include "runtime_core.h"
 #include "runtime_status.h"
@@ -283,7 +282,7 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     }
 }
 
-TEST(RuntimeArenaLayout, ColdStartAndInterruptedReplayRestoreReclaimPublication) {
+TEST(RuntimeArenaLayout, ReplaysPreserveReclaimPublicationAfterAbort) {
     uint64_t ws[CHIP_MAX_RING_DEPTH] = {16, 32, 64, 128};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {10 * 1024, 20 * 1024, 30 * 1024, 40 * 1024};
     int32_t dep_caps[CHIP_MAX_RING_DEPTH] = {4, 8, 16, 32};
@@ -298,20 +297,25 @@ TEST(RuntimeArenaLayout, ColdStartAndInterruptedReplayRestoreReclaimPublication)
     void *sm = sm_arena.commit();
     ASSERT_NE(sm, nullptr);
     std::vector<char> gm(100 * 1024, 0x5a);
-    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
-    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(gm.data())};
+    const RuntimeInstanceArgs args{
+        reinterpret_cast<uint64_t>(arena.base()), reinterpret_cast<uint64_t>(sm), reinterpret_cast<uint64_t>(gm.data()),
+        layout
+    };
+    ASSERT_EQ(runtime_create_instance(args), 0);
+    auto *rt = static_cast<RuntimeContext *>(arena.region_ptr(layout.offsets.off_runtime));
+    auto &queue = rt->scheduler.ready_queues[static_cast<int>(ResourceShape::MIX)];
+    ChipTaskSlotState slot{};
+    slot.active_mask = LaneMask::all();
 
     for (int round = 0; round < 3; ++round) {
-        const bool ready = bootstrap->begin();
-        ASSERT_EQ(ready, round == 1);
-        auto *rt = ready ? static_cast<RuntimeContext *>(arena.region_ptr(layout.offsets.off_runtime)) :
-                           runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
-        ASSERT_NE(rt, nullptr);
         ASSERT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
         ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
         auto *request = &rt->scheduler.publication_request_mask;
         auto *ack = &rt->scheduler.publication_ack_mask;
-        EXPECT_EQ(rt->scheduler.ready_queues[0].slots[0].sequence.load(), 0);
+        EXPECT_EQ(queue.size(), 0u);
+        EXPECT_TRUE(queue.reserved_mix_lanes().is_empty());
+        ASSERT_TRUE(queue.push(&slot));
+        ASSERT_TRUE(queue.reserved_mix_lanes().is_full());
         EXPECT_EQ(rt->gm_heap, gm.data());
         EXPECT_EQ(gm.front(), 0x5a);
         EXPECT_EQ(request->load(), 0u);
@@ -326,14 +330,7 @@ TEST(RuntimeArenaLayout, ColdStartAndInterruptedReplayRestoreReclaimPublication)
         }
         request->store(1);
         ack->store(2);
-        if (round == 1) {
-            // No successful terminal snapshot. Next use must distrust mutable state.
-            rt->scheduler.ready_queues[0].slots[0].sequence.store(19);
-            rt->prebuilt_layout = {};
-            rt->gm_heap = nullptr;
-        } else {
-            bootstrap->complete(true);
-        }
+        if (round != 1) EXPECT_EQ(queue.pop(), &slot);
     }
 }
 
