@@ -758,6 +758,7 @@ inline bool optimize_sampled_phase(
     };
     constexpr Variant variants[] = {
         {"submission", {}},
+        {"submission_lof", {.block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST}},
         {"wait_aware", ranked_calendar_options()},
         {"backfill", ranked_calendar_options(20000, true)},
         {"vector_2", ranked_calendar_options(20000, true, 2)},

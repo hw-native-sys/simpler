@@ -1156,12 +1156,51 @@ void add_partial_barriers(
         // Once a side branch moves, all remaining readers may be MIX.
         // AIV0 can still relay its Vector generation to the local Cube
         // when it proves all prior work for the whole group.
+        // A Cube or non-sync MIX consumer can take a Vector barrier relay
+        // whenever `t` is its only remaining unproven fanin (all other fanins
+        // were already eliminated via inline completion, local cluster lease,
+        // wait chains, transitive coverage, or an earlier hardware barrier).
+        const auto only_unproven_fanin_for_vector_relay = [&](uint32_t id) -> bool {
+            const auto &reader = phase.tasks[id];
+            // A relay token occupies the wait/join encoding slot, so any remaining
+            // active control fanin (excluded from `ordinary`) would leave a wait behind.
+            for (int32_t prior : phase.fanins[id]) {
+                const auto &src = phase.tasks[static_cast<size_t>(prior)];
+                if (src.active_mask == 0 && !src.inline_completed) return false;
+            }
+            // Preserve local_join when a MIX consumer relies on AIC-leader join
+            // for a non-MIX local cluster lease edge.
+            if (reader.is_mix && reader.has_cluster_lease() &&
+                (reader.lease_space_mask & SIMPLER_CLUSTER_LEASE_LOCAL_DEP) != 0) {
+                if (reader.lease_producer < 0 || static_cast<size_t>(reader.lease_producer) >= tasks) return false;
+                const auto &lp = phase.tasks[static_cast<size_t>(reader.lease_producer)];
+                if ((lp.active_mask & reader.active_mask) != reader.active_mask) return false;
+            }
+            bool sees_source = false;
+            for (int32_t prior : ordinary[id]) {
+                if (prior == static_cast<int32_t>(t)) {
+                    sees_source = true;
+                    continue;
+                }
+                if (table.barrier_inputs.empty()) return false;
+                const auto &known = table.barrier_inputs[id];
+                if (std::find(known.begin(), known.end(), prior) == known.end()) return false;
+                // Preserve local_join if a MIX consumer only proved `prior` through a
+                // non-MIX bridged barrier predecessor rather than an all-role cut.
+                if (reader.is_mix && !table.barrier_predecessors.empty() && table.barrier_predecessors[id] == prior &&
+                    calendar_barrier_kind(phase.tasks[static_cast<size_t>(prior)], clusters) !=
+                        CalendarBarrierKind::Mix &&
+                    !table.has_entry(id) && (table.handoffs.empty() || table.handoffs[id] == CalendarBarrierKind::None))
+                    return false;
+            }
+            return sees_source;
+        };
         const bool vector =
             source.active_mask == 2 && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                 const auto &reader = phase.tasks[id];
                 return reader.active_mask == 2 ||
                        ((reader.active_mask == 1 || (reader.active_mask == 7 && !reader.sync_start)) &&
-                        phase.fanins[id].size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
+                        only_unproven_fanin_for_vector_relay(id) && !blocks[id].empty() && covers_local_work(t, id));
             });
         // Every Vector can arrive at the end of a full single wave,
         // including Vectors with an independent next call. They must
@@ -1188,7 +1227,7 @@ void add_partial_barriers(
             // can also rendezvous at its own exit. Its Cube users can
             // consume that generation locally while Vectors move on.
             if (target.active_mask == 1 && can_pair(t) && can_pair(reader) && phase.fanins[t].size() == 1 &&
-                phase.fanins[reader].size() == 1) {
+                only_unproven_fanin_for_vector_relay(reader)) {
                 const auto prior = ordinary[t].front();
                 if (phase.tasks[prior].active_mask != 2 || !table.exit_barriers[prior]) return false;
                 for (const auto &[w, i] : blocks[t]) {
@@ -1359,8 +1398,8 @@ void add_partial_barriers(
         // sender must publish before it starts the following call.
         const auto follow_vector = [&](uint32_t sink) {
             const auto &task = phase.tasks[sink];
-            if (kind != CalendarBarrierKind::Vector || phase.fanins[sink].size() != 1 ||
-                phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() || !covers_local_work(t, sink))
+            if (kind != CalendarBarrierKind::Vector || !only_unproven_fanin_for_vector_relay(sink) ||
+                blocks[sink].empty() || !covers_local_work(t, sink))
                 return false;
             for (const auto &[worker, row] : blocks[sink]) {
                 if (task.is_mix) table.rows[row].local_join = CALENDAR_NO_JOIN;

@@ -1380,82 +1380,265 @@ inline bool build_static_calendar(
             return picked_places.size() == width;
         };
 
+        const auto wave_occupancy = [&](uint32_t tid, uint32_t width) {
+            const auto &task_shape = shape.tasks[tid];
+            uint64_t occupancy = 0;
+            for (uint32_t i = 0; i < width; ++i) {
+                auto block = next_block[tid] + i;
+                if (!tasks[tid].fixed_cluster && !block_order.empty() && !block_order[tid].empty())
+                    block = block_order[tid][block].second;
+                const auto first = task_shape.first_row + block * task_shape.role_count;
+                for (uint32_t role = 0; role < task_shape.role_count; ++role)
+                    occupancy = std::max(occupancy, row_cost(costs, first + role).occupancy_cycles);
+            }
+            return occupancy;
+        };
+
+        std::vector<Placement> preferred;
+        const auto prefer_shorter_clusters = [&](uint32_t tid, uint32_t width) {
+            const auto &task = tasks[tid];
+            if (!costs.empty() || task.fixed_cluster || task.has_cluster_lease() || task.active_mask != 2 ||
+                width <= 1 || width > cluster_count || task.sync_start || task.has_predicate || task.may_defer)
+                return false;
+            uint32_t parents = 0;
+            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+                const auto p = task.fanin_ids[edge];
+                if (tasks[p].active_mask == 7 && task_complete[p] == data_ready[tid] &&
+                    tasks[p].block_num >= task.block_num)
+                    ++parents;
+            }
+            if (parents != 1) return false;
+            preferred.clear();
+            uint64_t cutoff = 0;
+            uint32_t seen_admissible = 0;
+            const auto &avail = choices.choices_for(task.active_mask);
+            for (auto it = avail.begin(); it != avail.end(); ++it) {
+                const uint32_t aiv = 2U * it->cluster + (it->mask == 4U ? 1U : 0U);
+                if (active_ub[aiv] != -1) continue;
+                if (seen_admissible < width) {
+                    cutoff = it->free_at;
+                    ++seen_admissible;
+                    preferred.push_back(*it);
+                } else if (it->free_at <= cutoff) {
+                    preferred.push_back(*it);
+                } else {
+                    break;
+                }
+            }
+            if (preferred.size() <= width) return false;
+            uint32_t earlier = 0;
+            for (const auto &p : preferred)
+                earlier += p.free_at < cutoff;
+            const auto load = [&](const Placement &p) {
+                const auto v0 = worker_index(cluster_count, p.cluster, 1);
+                const auto &lane = state.workers[v0 + (p.mask == 4)];
+                if (lane.empty() || tasks[percounter_order_task_id(lane.back().row.entry)].active_mask != 7)
+                    return std::numeric_limits<size_t>::max();
+                return state.workers[v0].size() + state.workers[v0 + 1].size();
+            };
+            std::stable_sort(preferred.begin() + earlier, preferred.end(), [&](const Placement &a, const Placement &b) {
+                return load(a) < load(b);
+            });
+            return true;
+        };
+
         std::vector<Placement> trial_places;
         std::vector<Placement> best_places;
-        struct Admitted {
-            size_t idx;
+        struct Candidate {
+            uint32_t mask;
             uint32_t width;
+            uint64_t res_ready;
             uint64_t earliest;
             ReadyTask task;
+            bool grouped;
         };
-        std::vector<Admitted> admitted;
+        struct UnpinnedGroup {
+            bool admitted{false};
+            uint32_t available_width{0};
+            uint64_t res_ready{0};
+            std::vector<ReadyTask> members;
+        };
+        std::map<std::pair<uint32_t, uint32_t>, UnpinnedGroup> groups;
+        std::vector<Candidate> candidates;
+        std::vector<std::pair<uint32_t, uint32_t>> changed;
+
         while (!ready_list.empty()) {
-            admitted.clear();
+            groups.clear();
+            candidates.clear();
             uint64_t earliest_any = UINT64_MAX;
-            for (size_t i = 0; i < ready_list.size(); ++i) {
-                const uint32_t id = ready_list[i].id;
-                uint32_t width = task_wave_width(id);
-                uint64_t res_ready = 0;
-                if (!try_admit(id, width, trial_places, res_ready)) {
-                    const auto &t = tasks[id];
-                    const bool can_shrink = !t.fixed_cluster && !t.has_cluster_lease() && !t.sync_start;
-                    if (!can_shrink || trial_places.empty()) continue;
-                    width = static_cast<uint32_t>(trial_places.size());
-                }
-                const uint64_t earliest = std::max(ready_list[i].data_ready, res_ready);
-                earliest_any = std::min(earliest_any, earliest);
-                admitted.push_back({i, width, earliest, ready_list[i]});
-            }
-            if (admitted.empty()) return false;
-            size_t pick_pos = SIZE_MAX;
-            for (size_t a = 0; a < admitted.size(); ++a) {
-                if (admitted[a].earliest - earliest_any > options.priority_window_cycles) continue;
-                if (pick_pos == SIZE_MAX || LowerPriority{}(admitted[pick_pos].task, admitted[a].task)) {
-                    pick_pos = a;
-                }
-            }
-            const auto chosen = admitted[pick_pos];
-            uint64_t res_ready = 0;
-            if (!try_admit(chosen.task.id, chosen.width, best_places, res_ready)) return false;
-            const uint32_t id = chosen.task.id;
-            const auto &task = tasks[id];
-            const bool reorder = !task.fixed_cluster && !block_order.empty() && !block_order[id].empty();
-            for (uint32_t i = 0; i < chosen.width; ++i) {
-                const auto &placement = best_places[i];
-                const uint32_t index = next_block[id]++;
-                const uint32_t block = task.fixed_cluster ? index : (reorder ? block_order[id][index].second : index);
-                const uint64_t complete = append_block(
-                    &state, cluster_count, task, shape.tasks[id], id, block, placement, chosen.earliest, costs
-                );
-                task_complete[id] = std::max(task_complete[id], complete);
-                choices.update_cluster(placement.cluster, placement.mask);
-                if (task.has_cluster_lease()) {
-                    const uint32_t pid = static_cast<uint32_t>(task.lease_producer);
-                    if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0 && rem_l1[pid][placement.cluster] > 0) {
-                        --rem_l1[pid][placement.cluster];
-                        if (rem_l1[pid][placement.cluster] == 0) active_l1[placement.cluster] = -1;
+            // Partition ready tasks: unpinned/non-leased tasks share (mask, width) classes
+            // with exact ready_through windowing matching the unpinned scheduler; pinned or
+            // leased tasks are evaluated individually on their exact target clusters/leases.
+            for (const auto &rt : ready_list) {
+                const uint32_t id = rt.id;
+                const uint32_t width = task_wave_width(id);
+                const uint32_t mask = shape.tasks[id].role_mask;
+                if (tasks[id].fixed_cluster || tasks[id].has_cluster_lease()) {
+                    uint64_t res_ready = 0;
+                    if (!try_admit(id, width, trial_places, res_ready)) continue;
+                    const uint64_t earliest = std::max(rt.data_ready, res_ready);
+                    earliest_any = std::min(earliest_any, earliest);
+                    candidates.push_back({mask, width, res_ready, earliest, rt, false});
+                } else {
+                    auto [it, inserted] = groups.try_emplace({mask, width});
+                    if (inserted) {
+                        uint64_t res_ready = 0;
+                        it->second.admitted = try_admit(id, width, trial_places, res_ready);
+                        it->second.available_width = static_cast<uint32_t>(trial_places.size());
+                        it->second.res_ready = res_ready;
                     }
-                    if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0) {
-                        for (uint32_t sub = 0; sub < 2U; ++sub) {
-                            if ((placement.mask & (2U << sub)) == 0) continue;
-                            const uint32_t aiv = 2U * placement.cluster + sub;
-                            if (rem_ub[pid][aiv] > 0) {
-                                --rem_ub[pid][aiv];
-                                if (rem_ub[pid][aiv] == 0) active_ub[aiv] = -1;
-                            }
+                    if (it->second.admitted) {
+                        it->second.members.push_back(rt);
+                    } else if (!tasks[id].sync_start && it->second.available_width > 0) {
+                        const uint32_t shrunk = it->second.available_width;
+                        const uint64_t shrunk_ready = it->second.res_ready;
+                        auto [sit, sinserted] = groups.try_emplace({mask, shrunk});
+                        if (sinserted) {
+                            sit->second.admitted = true;
+                            sit->second.available_width = shrunk;
+                            sit->second.res_ready = shrunk_ready;
+                        }
+                        if (sit->second.admitted) sit->second.members.push_back(rt);
+                    }
+                }
+            }
+            for (const auto &[key, grp] : groups) {
+                if (!grp.admitted || grp.members.empty()) continue;
+                const uint64_t ready_through =
+                    grp.res_ready + std::min(options.priority_window_cycles, UINT64_MAX - grp.res_ready);
+                bool has_avail = false;
+                ReadyTask winner{};
+                for (const auto &rt : grp.members) {
+                    if (rt.data_ready <= ready_through) {
+                        if (!has_avail || LowerPriority{}(winner, rt)) {
+                            winner = rt;
+                            has_avail = true;
                         }
                     }
                 }
-                if (rem_l1[id][placement.cluster] > 0) active_l1[placement.cluster] = static_cast<int32_t>(id);
-                for (uint32_t sub = 0; sub < 2U; ++sub) {
-                    if ((placement.mask & (2U << sub)) == 0) continue;
-                    const uint32_t aiv = 2U * placement.cluster + sub;
-                    if (rem_ub[id][aiv] > 0) active_ub[aiv] = static_cast<int32_t>(id);
+                if (!has_avail) {
+                    winner = grp.members.front();
+                    for (size_t m = 1; m < grp.members.size(); ++m) {
+                        if (LaterData{}(winner, grp.members[m])) winner = grp.members[m];
+                    }
+                }
+                const uint64_t earliest = std::max(winner.data_ready, grp.res_ready);
+                earliest_any = std::min(earliest_any, earliest);
+                candidates.push_back({key.first, key.second, grp.res_ready, earliest, winner, true});
+            }
+            if (candidates.empty()) return false;
+
+            size_t pick_pos = SIZE_MAX;
+            for (size_t a = 0; a < candidates.size(); ++a) {
+                if (candidates[a].earliest - earliest_any > options.priority_window_cycles) continue;
+                if (pick_pos == SIZE_MAX || LowerPriority{}(candidates[pick_pos].task, candidates[a].task)) {
+                    pick_pos = a;
                 }
             }
-            if (next_block[id] == static_cast<uint32_t>(task.block_num)) {
-                ready_list.erase(ready_list.begin() + static_cast<ptrdiff_t>(chosen.idx));
-                release_succ(id);
+            Candidate chosen = candidates[pick_pos];
+
+            const ReadyTask reserved = chosen.task;
+            const uint64_t reserved_start = chosen.earliest;
+            ReadyTask selected = reserved;
+            uint64_t start = reserved_start;
+            bool backfilled = false;
+
+            if (options.fill_wait_gaps && chosen.grouped && start > chosen.res_ready) {
+                const auto grp_it = groups.find({chosen.mask, chosen.width});
+                if (grp_it != groups.end()) {
+                    const uint64_t ready_through =
+                        chosen.res_ready + std::min(options.priority_window_cycles, UINT64_MAX - chosen.res_ready);
+                    std::vector<ReadyTask> avail_members;
+                    avail_members.reserve(grp_it->second.members.size());
+                    for (const auto &rt : grp_it->second.members) {
+                        if (rt.id != reserved.id && rt.data_ready <= ready_through) avail_members.push_back(rt);
+                    }
+                    std::sort(avail_members.begin(), avail_members.end(), [](const ReadyTask &a, const ReadyTask &b) {
+                        return LowerPriority{}(b, a);
+                    });
+                    const size_t limit = std::min<size_t>(4, avail_members.size());
+                    for (size_t k = 0; k < limit; ++k) {
+                        const auto &other = avail_members[k];
+                        const uint64_t other_start = std::max(chosen.res_ready, other.data_ready);
+                        if (other_start < start && wave_occupancy(other.id, chosen.width) <= start - other_start) {
+                            selected = other;
+                            start = other_start;
+                            backfilled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            uint64_t res_ready = 0;
+            if (!try_admit(reserved.id, chosen.width, best_places, res_ready)) return false;
+            changed.resize(chosen.width);
+
+            const auto place_task = [&](uint32_t tid, uint64_t tick, bool use_ranked) {
+                const auto &task = tasks[tid];
+                const bool reorder = !task.fixed_cluster && !block_order.empty() && !block_order[tid].empty();
+                const bool fixed_mix = !task.fixed_cluster && options.stable_mix_blocks && task.is_mix &&
+                                       task.sync_start && !task.has_predicate && !task.may_defer &&
+                                       task.active_mask == 7 && task.block_num == static_cast<int32_t>(cluster_count);
+                const bool ranked = use_ranked && prefer_shorter_clusters(tid, chosen.width);
+                for (uint32_t i = 0; i < chosen.width; ++i) {
+                    const auto &placement = ranked ? preferred[i] : best_places[i];
+                    const uint32_t index = next_block[tid]++;
+                    const uint32_t block = task.fixed_cluster ? index :
+                                           fixed_mix          ? placement.cluster :
+                                                                (reorder ? block_order[tid][index].second : index);
+                    const uint64_t complete =
+                        append_block(&state, cluster_count, task, shape.tasks[tid], tid, block, placement, tick, costs);
+                    task_complete[tid] = std::max(task_complete[tid], complete);
+                    changed[i] = {placement.cluster, placement.mask};
+                    if (task.has_cluster_lease()) {
+                        const uint32_t pid = static_cast<uint32_t>(task.lease_producer);
+                        if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0 &&
+                            rem_l1[pid][placement.cluster] > 0) {
+                            --rem_l1[pid][placement.cluster];
+                            if (rem_l1[pid][placement.cluster] == 0) active_l1[placement.cluster] = -1;
+                        }
+                        if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0) {
+                            for (uint32_t sub = 0; sub < 2U; ++sub) {
+                                if ((placement.mask & (2U << sub)) == 0) continue;
+                                const uint32_t aiv = 2U * placement.cluster + sub;
+                                if (rem_ub[pid][aiv] > 0) {
+                                    --rem_ub[pid][aiv];
+                                    if (rem_ub[pid][aiv] == 0) active_ub[aiv] = -1;
+                                }
+                            }
+                        }
+                    }
+                    if (rem_l1[tid][placement.cluster] > 0) active_l1[placement.cluster] = static_cast<int32_t>(tid);
+                    for (uint32_t sub = 0; sub < 2U; ++sub) {
+                        if ((placement.mask & (2U << sub)) == 0) continue;
+                        const uint32_t aiv = 2U * placement.cluster + sub;
+                        if (rem_ub[tid][aiv] > 0) active_ub[aiv] = static_cast<int32_t>(tid);
+                    }
+                }
+                return next_block[tid] == static_cast<uint32_t>(task.block_num);
+            };
+
+            const bool selected_done = place_task(selected.id, start, !backfilled);
+            const bool reserved_done = backfilled ? place_task(reserved.id, reserved_start, false) : selected_done;
+            for (uint32_t i = 0; i < chosen.width; ++i)
+                choices.update_cluster(changed[i].first, changed[i].second);
+
+            const auto erase_ready = [&](uint32_t tid) {
+                for (size_t i = 0; i < ready_list.size(); ++i) {
+                    if (ready_list[i].id == tid) {
+                        ready_list.erase(ready_list.begin() + static_cast<ptrdiff_t>(i));
+                        return;
+                    }
+                }
+            };
+            if (backfilled && selected_done) {
+                erase_ready(selected.id);
+                release_succ(selected.id);
+            }
+            if (reserved_done) {
+                erase_ready(reserved.id);
+                release_succ(reserved.id);
             }
         }
         for (uint32_t c = 0; c < cluster_count; ++c) {
