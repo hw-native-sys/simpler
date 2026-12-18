@@ -20,6 +20,14 @@ from .strace_timing import _PIPELINE_IDENTITY_FIELDS, node_span_leaf
 NATIVE_FIELDS = (*_PIPELINE_IDENTITY_FIELDS, "host_invocation")
 
 
+def parent_task_key(pid, attrs):
+    """Match records emitted by the same parent worker for one task dispatch."""
+    fields = ("run_id", "dispatch_id", "worker_id", "task_slot", "group_index")
+    if not all(type(attrs.get(field)) is int for field in fields):
+        return None
+    return (pid, *(attrs[field] for field in fields))
+
+
 def _native_key(event):
     if _name(event).startswith("ext.") or node_span_leaf(_name(event)) is not None:
         return None
@@ -35,7 +43,7 @@ def _reference(event):
     )
 
 
-def add_host_flows(source) -> dict[str, Any]:
+def add_host_flows(source, *, parent_invocations=None) -> dict[str, Any]:
     """Attach explicit cross-thread handoffs and separately named control-order links."""
     trace = copy.deepcopy(source)
     trace["traceEvents"] = [
@@ -74,7 +82,7 @@ def add_host_flows(source) -> dict[str, Any]:
 
     _thread_links(bars, link)
     _submit_links(bars, link)
-    _native_links(bars, link)
+    _native_links(bars, link, parent_invocations)
     _step_links(bars, link)
     ordered_bars, links, ambiguous, omitted = _flow_order(bars, links)
     flows = _flow_events(bars, links)
@@ -238,11 +246,14 @@ def _submit_links(bars, link):
         link(submit, event, "submit to dispatch", "latest submission in the same process, level, run and task slot")
 
 
-def _native_links(bars, link):
+def _native_links(bars, link, parent_invocations):
     native = defaultdict(list)
-    parent_runs = defaultdict(list)
+    parent_tasks = defaultdict(list)
     for event in bars:
-        parent_runs[event["pid"], event["args"].get("run_id")].append(event)
+        if _name(event) in {"node.activate", "node.complete"}:
+            task = parent_task_key(event["pid"], event["args"])
+            if task is not None:
+                parent_tasks[task].append(event)
         key = _native_key(event)
         if key is not None:
             native[key].append(event)
@@ -276,46 +287,29 @@ def _native_links(bars, link):
         )
         dispatch_key = tuple(args[field] for field in DISPATCH_FIELDS)
         candidates = dispatches.get(dispatch_key, [])
-        if len(candidates) == 1 and len(native_dispatches[dispatch_key]) == 1:
+        invocation = args["os_pid"], args["host_invocation"]
+        if (
+            len(candidates) == 1
+            and len(native_dispatches[dispatch_key]) == 1
+            and (parent_invocations is None or invocation in parent_invocations)
+        ):
             dispatch = candidates[0]
-            parent_events = parent_runs[dispatch["pid"], args["run_id"]]
-            activate = unique(
-                [
-                    e
-                    for e in parent_events
-                    if all(
-                        e["args"].get(field) == dispatch["args"].get(field)
-                        for field in ("dispatch_id", "task_slot", "group_index", "worker_id")
-                    )
-                ],
-                "node.activate",
+            task = parent_task_key(dispatch["pid"], dispatch["args"])
+            parent_events = parent_tasks.get(task, ())
+            activate = unique(parent_events, "node.activate")
+            link(dispatch, activate, "dispatch to activation", "full parent dispatch identity")
+            link(
+                activate,
+                bind,
+                "activation to native prepare",
+                "unique parent dispatch matched to full native identity",
             )
-            if (
-                activate is not None
-                and all(activate["args"].get(field) == args[field] for field in ("run_id", "dispatch_id"))
-                and all(
-                    activate["args"].get(field) == dispatch["args"].get(field)
-                    for field in ("task_slot", "group_index", "worker_id")
-                )
-            ):
-                link(dispatch, activate, "dispatch to activation", "full parent dispatch identity")
-                link(
-                    activate,
-                    bind,
-                    "activation to native prepare",
-                    "unique parent dispatch matched to full native identity",
-                )
-            complete = unique(
-                [e for e in parent_events if e["args"].get("dispatch_id") == args["dispatch_id"]],
-                "node.complete",
+            link(
+                chip,
+                unique(parent_events, "node.complete"),
+                "chip to completion observation",
+                "unique completion for the same parent worker, run, dispatch, task slot and group index",
             )
-            if complete is not None:
-                link(
-                    chip,
-                    complete,
-                    "chip to completion observation",
-                    "matched parent dispatch; observation follows device wall",
-                )
         handoff = unique(events, "record_handoff")
         recorder = [e for e in events if e["args"].get("phase") in {"record_sub_task", "build_graph_image"}]
         if handoff is not None and recorder and len({e["tid"] for e in recorder}) == 1:

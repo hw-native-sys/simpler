@@ -25,12 +25,9 @@ def captured_spans():
 
     for run, dispatch, start, graph, cycle in [(7, 70, 2000000, 1000000, 10000), (8, 80, 5000000, 3000000, 13000)]:
         identity = f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 ctx=0x42"
-        parent = (
-            f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 "
-            f"task_slot={run} worker_id=0 group_index=0"
-        )
+        parent = f"run_id={run} dispatch_id={dispatch} task_slot={run} worker_id=0 group_index=0"
         add(100, 101, run, "node.graph_build", graph, 100000, f"run_id={run}")
-        add(100, 102, run, "node.dispatch", graph + 100000, 1000, parent)
+        add(100, 102, run, "node.dispatch", graph + 100000, 1000, f"{parent} slot_id={run - 7} generation=1")
         add(100, 102, run, "node.activate", start - 10000, 1000, parent)
         add(100, 102, run, "node.complete", start + 2600000, 10000, parent)
         add(200, 200, run, "chip.run", start, 2550000, identity)
@@ -322,8 +319,7 @@ def test_group_submit_links_each_dispatch_without_child_logs(level):
     assert all(e["pid"] == 42 for e in links)
 
 
-@pytest.mark.parametrize("other_dispatch", [70, 71])
-def test_grouped_run_preserves_both_dispatches_and_links_only_unique_chip_identities(other_dispatch):
+def grouped_run(other_dispatch):
     first = [s for s in captured_spans() if s.inv == 7]
     second = copy.deepcopy([s for s in first if s.name != "node.graph_build"])
     for span in second:
@@ -334,7 +330,12 @@ def test_grouped_run_preserves_both_dispatches_and_links_only_unique_chip_identi
             "dispatch_id=70", f"dispatch_id={other_dispatch}"
         )
         span.attrs = span.attrs.replace("worker_id=0 group_index=0", "worker_id=1 group_index=1")
-    trace = build_host_trace(first + second, run_ids=[7])
+    return first + second
+
+
+@pytest.mark.parametrize("other_dispatch", [70, 71])
+def test_grouped_run_preserves_both_dispatches_and_links_only_unique_chip_identities(other_dispatch):
+    trace = build_host_trace(grouped_run(other_dispatch), run_ids=[7])
     bars = {e["id"]: e["args"] for e in trace["traceEvents"] if e["ph"] == "X"}
     assert sum(a.get("source_event_name") == "node.dispatch" for a in bars.values()) == 2
     if other_dispatch == 70:
@@ -363,3 +364,99 @@ def test_image_staging_is_a_single_phase_of_publish_image_when_both_sources_are_
     assert [e["name"] for e in stages] == ["run7 Image Stage"]
     assert stages[0]["args"]["cpu_ns"] == 3960
     assert trace["metadata"]["host_phase_records"]["skipped_duplicate_segments"] == 1
+
+
+def completion_edges(trace):
+    return [e for e in trace["metadata"]["host_flows"]["edges"] if e["relation"] == "chip to completion observation"]
+
+
+@pytest.mark.parametrize("extra", ["subtask", "prepare_retry"])
+def test_run_selection_keeps_one_parent_with_unequal_dispatch_and_invocation_counts(extra):
+    spans = grouped_run(70)
+    if extra == "subtask":
+        subtask = copy.copy(next(s for s in spans if s.name == "node.dispatch"))
+        subtask.ts += 200000
+        subtask.attrs = subtask.attrs.replace("worker_id=0", "worker_id=2").replace("task_slot=7", "task_slot=8")
+        spans.append(subtask)
+    else:
+        for s in list(spans):
+            if s.pid == 200 and s.name in {"chip.run", "chip.run.bind"}:
+                attempt = copy.copy(s)
+                attempt.inv = 42
+                attempt.ts -= 400000
+                attempt.dur = min(s.dur, 200000)
+                spans.append(attempt)
+
+    trace = build_host_trace(reversed(spans), run_ids=[7])
+    bars = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    assert {e["pid"] for e in bars} == {100, 200, 300}
+    names = [e["args"]["source_event_name"] for e in bars]
+    assert names.count("node.dispatch") == (3 if extra == "subtask" else 2)
+    assert names.count("chip.run.bind") == (3 if extra == "prepare_retry" else 2)
+    assert not trace["metadata"]["host_async"]["runs"]
+    assert not completion_edges(trace)
+
+
+@pytest.mark.parametrize("field", ["worker_id=0", "group_index=0", "task_slot=7"])
+@pytest.mark.parametrize("replacement", ["different", "absent"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_incomplete_capture_never_borrows_another_dispatch_completion(field, replacement, filtered):
+    spans = [s for s in captured_spans() if s.inv == 7]
+    complete = next(s for s in spans if s.name == "node.complete")
+    complete.attrs = complete.attrs.replace(field, field[:-1] + "9" if replacement == "different" else "")
+    trace = build_host_trace(spans, run_ids=[7] if filtered else ())
+    assert not trace["metadata"]["host_async"]["runs"]
+    assert not completion_edges(trace)
+
+
+def test_missing_worker_on_both_sides_is_not_a_match():
+    spans = [s for s in captured_spans() if s.inv == 7]
+    for span in spans:
+        span.attrs = span.attrs.replace("worker_id=0", "")
+    trace = build_host_trace(spans, run_ids=[7])
+    assert not trace["metadata"]["host_async"]["runs"]
+    assert not completion_edges(trace)
+    relations = {e["relation"] for e in trace["metadata"]["host_flows"]["edges"]}
+    assert "activation to native prepare" not in relations
+
+
+def test_exact_worker_completion_survives_an_unrelated_completion_with_the_same_number():
+    spans = [s for s in captured_spans() if s.inv == 7]
+    complete = next(s for s in spans if s.name == "node.complete")
+    other = copy.copy(complete)
+    other.attrs = other.attrs.replace("worker_id=0", "worker_id=1")
+    other.ts += 50000
+    trace = build_host_trace([other, *spans], run_ids=[7])
+    assert [r["end_ns"] for r in trace["metadata"]["host_async"]["runs"]] == [complete.ts]
+    bars = {e["id"]: e["args"] for e in trace["traceEvents"] if e["ph"] == "X"}
+    assert [bars[e["target"]]["worker_id"] for e in completion_edges(trace)] == [0]
+
+
+def test_native_pid_filter_cannot_make_a_shared_dispatch_unique():
+    spans = [s for s in grouped_run(70) if "worker_id=1" not in s.attrs]
+    trace = build_host_trace(spans, run_ids=[7], native_pid=200)
+    assert not trace["metadata"]["host_async"]["runs"]
+    assert not completion_edges(trace)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_multi_device_selection_rejects_ambiguous_or_missing_parent_evidence(missing):
+    spans = grouped_run(71)
+    dispatch = next(s for s in spans if s.name == "node.dispatch" and "worker_id=1" in s.attrs)
+    if missing:
+        spans.remove(dispatch)
+    else:
+        duplicate = copy.copy(dispatch)
+        duplicate.pid = 1010
+        spans.append(duplicate)
+    with pytest.raises(ValueError, match="no unique parent"):
+        build_host_trace(spans, run_ids=[7])
+
+
+def test_duplicate_completion_is_not_a_unique_observation():
+    spans = [s for s in captured_spans() if s.inv == 7]
+    other = copy.copy(next(s for s in spans if s.name == "node.complete"))
+    other.ts += 50000
+    trace = build_host_trace([*spans, other], run_ids=[7])
+    assert not trace["metadata"]["host_async"]["runs"]
+    assert not completion_edges(trace)

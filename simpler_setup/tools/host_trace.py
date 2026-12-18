@@ -16,7 +16,7 @@ from typing import Any
 
 from .host_correlation import correlate_host_steps
 from .host_execution import chip_execution_events
-from .host_flows import DISPATCH_FIELDS, add_host_flows
+from .host_flows import DISPATCH_FIELDS, add_host_flows, parent_task_key
 from .host_views import organize_host_trace
 from .strace_timing import (
     _PIPELINE_IDENTITY_FIELDS,
@@ -51,52 +51,58 @@ def _select_invocations(spans, run_ids, native_pid):
         raise ValueError("selected native run ID is missing from the logs")
     if native_pid is not None and not selected:
         raise ValueError("selected native process is missing from the logs")
-    parent_dispatches, parent_context = _parent_dispatches(spans, roots, selected)
-    if run_ids and native_pid is None and len({pid for pid, _ in selected}) > 1:
-        if len(parent_context) != len(selected) or len({s.pid for s in parent_context}) != 1:
-            raise ValueError("run ID selection has no unique parent process; specify --native-pid")
-    return selected, parent_dispatches, parent_context
+    require_one_parent = bool(run_ids) and native_pid is None and len({pid for pid, _ in selected}) > 1
+    pairs, context = _parent_dispatches(spans, roots, selected, require_one_parent)
+    return selected, pairs, context
 
 
-def _parent_dispatches(spans, all_roots, selected):
-    counts = Counter(tuple(r[field] for field in DISPATCH_FIELDS) for r in all_roots.values())
+def _parent_dispatches(spans, roots, selected, require_one_parent):
+    identities = {key: tuple(r[field] for field in DISPATCH_FIELDS) for key, r in roots.items()}
+    selected_ids = {identities[key] for key in selected}
     dispatches = defaultdict(list)
     for span in spans:
-        attrs = _parsed_attrs(span)
-        if span.name == "node.dispatch" and all(type(attrs.get(k)) is int for k in DISPATCH_FIELDS):
-            dispatches[tuple(attrs[k] for k in DISPATCH_FIELDS)].append(span)
-    # A worker-local dispatch ID can be identical on several cards. Select the
-    # parent group together, but attach a lifetime only for an unambiguous pair.
-    selected_keys = defaultdict(list)
-    for key, identity in selected.items():
-        selected_keys[tuple(identity[k] for k in DISPATCH_FIELDS)].append(key)
-    parents, context = {}, []
-    for identity, keys in selected_keys.items():
-        candidates = dispatches[identity]
-        if counts[identity] != len(keys) or len(candidates) != len(keys):
+        if span.name != "node.dispatch" or span.is_device:
             continue
-        if len(keys) == 1:
-            parents[keys[0]] = candidates[0]
-        else:
-            workers = {_parsed_attrs(span).get("worker_id") for span in candidates}
-            if None in workers or len(workers) != len(keys) or len({s.pid for s in candidates}) != 1:
-                continue
-        context.extend(candidates)
-    return parents, context
+        attrs = _parsed_attrs(span)
+        identity = tuple(attrs.get(field) for field in DISPATCH_FIELDS)
+        if identity in selected_ids:
+            dispatches[identity].append(span)
+
+    # A SubTask can add a dispatch and a Prepare retry can add a chip.run.
+    # Only the parent PID must be unique for selection.
+    context = []
+    for candidates in dispatches.values():
+        if len({s.pid for s in candidates}) == 1:
+            context.extend(candidates)
+    if require_one_parent:
+        pids = {s.pid for candidates in dispatches.values() for s in candidates}
+        if dispatches.keys() != selected_ids or len(pids) != 1:
+            raise ValueError("run ID selection has no unique parent process; specify --native-pid")
+
+    # Count all invocations before PID filtering so a shared identity stays ambiguous.
+    counts = Counter(identities.values())
+    pairs = {}
+    for key in selected:
+        identity = identities[key]
+        candidates = dispatches.get(identity, ())
+        if counts[identity] == 1 and len(candidates) == 1:
+            pairs[key] = candidates[0]
+    return pairs, context
 
 
 def _observed_runs(spans, selected, parents):
     completions, launches = defaultdict(list), defaultdict(list)
     for span in spans:
-        attrs = _parsed_attrs(span)
-        if span.name == "node.complete":
-            completions[span.pid, attrs.get("run_id"), attrs.get("dispatch_id")].append(span)
+        if span.name == "node.complete" and not span.is_device:
+            task = parent_task_key(span.pid, _parsed_attrs(span))
+            if task is not None:
+                completions[task].append(span)
         elif span.name == "chip.run.runner_run.aicpu_launch" and not span.is_device and span.dur == 0:
             launches[span.pid, span.inv].append(span)
     runs = []
     for key, dispatch in parents.items():
         identity = selected[key]
-        finished = completions[dispatch.pid, identity["run_id"], identity["dispatch_id"]]
+        finished = completions.get(parent_task_key(dispatch.pid, _parsed_attrs(dispatch)), ())
         if len(finished) != 1 or len(launches[key]) != 1:
             continue
         completion, launch = finished[0], launches[key][0]
@@ -265,7 +271,7 @@ def build_host_trace(
         and (not filtered or (s.pid, s.inv) in selected)
         and not ((s.pid, s.inv) in timed and s.name in _TIMING)
     ]
-    return add_host_flows(trace)
+    return add_host_flows(trace, parent_invocations=parent_dispatches.keys())
 
 
 def _json_lines(paths):
