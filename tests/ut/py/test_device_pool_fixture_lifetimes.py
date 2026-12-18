@@ -224,6 +224,15 @@ def _pooled_fixture(lifetime, platform="a2a3", runtime="host_build_graph"):
     return values, _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
 
 
+def test_sdma_marker_uses_the_same_pooled_worker(worker_transport):
+    with ExitStack() as lifetime:
+        values, first = _pooled_fixture(lifetime)
+        values["request"].node.cls.pytestmark = [pytest.mark.sdma.mark]
+        assert _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime) is first
+        values["_l2_worker_pool"].retire(("host_build_graph", 4))
+        assert not worker_transport.owners
+
+
 def test_graph_prestage_collects_only_physical_handshakes():
     scene = "tests/st/a2a3/host_build_graph/graph_execution/test_graph_prestage_handshake.py"
     result = subprocess.run(
@@ -299,7 +308,7 @@ def test_unleased_scene_keeps_first_generation_one_without_an_overlapping_owner(
         # A later pooled method is free to acquire the device again.
         successor = _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
         assert successor is not pooled
-        values["_l2_worker_pool"].retire(("host_build_graph", 4, False))
+        values["_l2_worker_pool"].retire(("host_build_graph", 4))
 
 
 @pytest.mark.parametrize("entry", ["class_fixture", "scene_method", "pooled_runtime_switch"])

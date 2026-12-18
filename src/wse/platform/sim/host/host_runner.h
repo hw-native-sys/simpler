@@ -309,10 +309,6 @@ public:
         aicore_kernel_binary_ = std::move(aicore_kernel_binary);
     }
 
-    /**
-     * Record whether this Worker asked for an async-DMA workspace.
-     */
-    void set_dma_workspace_request(bool enable_sdma) { sdma_requested_ = enable_sdma; }
     int ensure_dma_workspace_provisioned();
     int device_id() const { return device_id_; }
 
@@ -457,7 +453,6 @@ protected:
     std::vector<uint8_t> aicpu_so_binary_;
     std::vector<uint8_t> aicore_kernel_binary_;
 
-    bool sdma_requested_{false};
     void *dma_workspace_handle_{nullptr};
     uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
 

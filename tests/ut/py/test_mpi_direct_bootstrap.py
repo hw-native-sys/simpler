@@ -28,11 +28,19 @@ def topology():
     return MpiDirectTopology.from_dict(
         {
             "controller_host": "127.0.0.1",
-            "executor_ranks": [
-                {"rank": 1, "worker_id": 0, "host": "127.0.0.1", "platform": "a2a3sim", "enable_sdma": True}
-            ],
+            "executor_ranks": [{"rank": 1, "worker_id": 0, "host": "127.0.0.1", "platform": "a2a3sim"}],
         }
     )
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_executor_rejects_removed_sdma_option(value):
+    from simpler.mpi_direct_topology import MpiDirectExecutorSpec
+
+    with pytest.raises(ValueError, match="enable_sdma"):
+        MpiDirectExecutorSpec.from_dict(
+            {"rank": 1, "worker_id": 0, "host": "127.0.0.1", "platform": "a2a3", "enable_sdma": value}
+        )
 
 
 def test_bootstrap_stream_transfers_bytes_larger_than_gate():
@@ -119,7 +127,6 @@ def test_executor_bootstrap_stages_before_init(monkeypatch):
     state = runtime._prepare_executor(worker, topology().executors[0], {}, 123)
     assert state[2] == "state"
     assert events == ["artifacts", "registry", "hook", ("init", {"runtime_env": None, "_startup_deadline": 123})]
-    assert topology().executors[0].enable_sdma is True
 
 
 @pytest.mark.parametrize("drained", [False, True])

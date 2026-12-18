@@ -222,7 +222,6 @@ def build_l4_mpi_topology(
         "platform",
         "runtime",
         "global_device_ranks",
-        "enable_sdma",
         "collect_across_runs",
         "num_sub_workers",
     }
@@ -372,7 +371,6 @@ class MpiDirectExecutorSpec:
     num_sub_workers: int
     comm_profile: str
     global_device_ranks: tuple[int, ...]
-    enable_sdma: bool = False
     level: int = 3
     parent_rank: int = 0
     collect_across_runs: bool = False
@@ -381,6 +379,8 @@ class MpiDirectExecutorSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
+        if "enable_sdma" in data:
+            raise ValueError("executor no longer accepts enable_sdma")
         for field in ("device_ips", "subworker_ips", "subworker_ids"):
             if field in data:
                 raise ValueError(
@@ -391,7 +391,6 @@ class MpiDirectExecutorSpec:
         spec = cls(
             runtime_env=RuntimeEnvFields.from_env(runtime_env) if runtime_env is not None else None,
             collect_across_runs=data.get("collect_across_runs", False),
-            enable_sdma=data.get("enable_sdma", False),
             level=int(data.get("level", 3)),
             parent_rank=int(data.get("parent_rank", 0)),
             rank=int(data["rank"]),
@@ -405,8 +404,6 @@ class MpiDirectExecutorSpec:
             comm_profile=str(data.get("comm_profile", "sim")),
             global_device_ranks=tuple(int(item) for item in data.get("global_device_ranks", ())),
         )
-        if type(spec.enable_sdma) is not bool:
-            raise ValueError("executor enable_sdma must be a boolean")
         if type(spec.collect_across_runs) is not bool:
             raise ValueError("executor collect_across_runs must be a boolean")
         if spec.rank <= 0:

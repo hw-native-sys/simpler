@@ -21,6 +21,7 @@
 
 #include "device_runner.h"
 #include "runtime_c_api.h"
+#include "platform_comm/comm.h"
 
 extern "C" {
 
@@ -63,6 +64,13 @@ int destroy_comm_stream_ctx(DeviceContextHandle ctx, void *stream) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+void bind_worker_comm_ctx(DeviceContextHandle ctx, void *comm) {
+    if (ctx && comm)
+        comm_bind_sdma_workspace(
+            static_cast<CommHandle>(comm), static_cast<DeviceRunner *>(ctx)->dma_workspace_owner()
+        );
 }
 
 }  // extern "C"

@@ -47,7 +47,6 @@ def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
                 num_sub_workers=0,
                 comm_profile="a3-fabric-v1",
                 global_device_ranks=(rank,),
-                enable_sdma=True,
             )
             cleanup.callback(child.close)
             children.append((child, child.register(chip)))
@@ -76,6 +75,7 @@ def _forward_peer_fetch(chip, rank):
             direction = TensorArgType.INPUT if index == 0 else TensorArgType.OUTPUT_EXISTING
             chip_args.add_tensor(args.tensor(index), direction)
         chip_args.add_scalar(context.device_ctx)
+        chip_args.add_scalar(0)  # L4 uses GlobalContext alone for SDMA.
         orch.submit_next_level(chip, chip_args, cfg, worker=0)
 
     return forward

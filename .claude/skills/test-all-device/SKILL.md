@@ -40,18 +40,17 @@ Detection / isolation procedures referenced below live in
      --device <range-or-$TASK_DEVICE> --pto-session-timeout <timeout> -v
    ```
 
-   Then the quarantined pass, after it — never at the same time, since the
-   point of the split is that no fault-injection case meets a device that has
-   already provisioned SDMA:
+   On a2a3, run the SDMA demos and fault injection in separate allocations
+   after the sweep. Do not overlap these passes on the same devices.
+   [Precompile the fault and prefetch kernels](../testing/SKILL.md) before
+   reserving the device.
 
    ```bash
-   pytest examples tests/st -m sdma --platform <platform> \
+   pytest examples tests/st -m "sdma and not sdma_fault" --exclude-level 4 --platform a2a3 \
      --device <2 devs or $TASK_DEVICE> --pto-session-timeout <timeout> -v
+   pytest examples tests/st -m sdma_fault --platform a2a3 \
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
    ```
-
-   Dropping either pass changes what you tested: a single flat sweep is not
-   what CI runs and reports failures CI never sees
-   ([`../testing/SKILL.md`](../testing/SKILL.md), issue #1425).
 
    Parallelism is auto-driven by `--device`: on hardware, one in-flight
    subprocess per device (`--max-parallel auto` = `len(--device)`); see

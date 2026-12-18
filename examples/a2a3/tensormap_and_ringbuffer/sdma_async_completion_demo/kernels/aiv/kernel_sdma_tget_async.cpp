@@ -45,7 +45,14 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     int rank = static_cast<int>(comm_ctx->rankId);
     int nranks = static_cast<int>(comm_ctx->rankNum);
     __gm__ uint8_t *sdma_workspace = get_dma_workspace(args, DMA_WORKSPACE_SDMA);
-    if (nranks != 2 || sdma_workspace == nullptr) {
+    // Local SDMA domains must publish the same workspace as GlobalContext.
+    // L4 and mixed-rank tests use only GlobalContext and expect an empty slot.
+    const bool expect_domain_workspace = args[3] != 0;
+    const uint64_t domain_addr = comm_workspace<CommWorkspaceKind::SDMA>(*comm_ctx).addr;
+    const uint64_t domain_size = comm_workspace<CommWorkspaceKind::SDMA>(*comm_ctx).size;
+    const uint64_t expected_addr = expect_domain_workspace ? reinterpret_cast<uint64_t>(sdma_workspace) : 0;
+    if (nranks != 2 || sdma_workspace == nullptr || domain_addr != expected_addr ||
+        (domain_size != 0) != expect_domain_workspace) {
         pipe_barrier(PIPE_ALL);
         return;
     }

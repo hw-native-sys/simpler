@@ -125,20 +125,10 @@ public:
     /// simulator hooks from its RTLD_GLOBAL symbol scope.
     /// Both owned and borrowed contexts copy `runtime_env` once. A null
     /// pointer selects runtime defaults. Backing is admitted on demand.
-    /// `enable_sdma` opts this Worker into the async-DMA (SDMA) workspace, so
-    /// kernels can use get_dma_workspace. Off by default; a Worker that does not
-    /// opt in creates no SDMA streams and its kernels read a zero address for
-    /// that engine. It names one engine rather than a set because SDMA is the
-    /// only one a caller can decline — every other supported engine is
-    /// provisioned unconditionally, and SDMA is conditional only because its
-    /// workspace is inseparable from 48 CP-process STARS streams whose
-    /// post-fault release CANN does not bound. Provisioning rides simpler_init,
-    /// so a platform/runtime without SDMA support fails init (this throws) and
-    /// no Worker reaches a run with a zero address it expected to be live.
+    /// Owned contexts provision the platform's Worker-global DMA workspaces at init.
     /// `sdma_warmup_path`, when non-empty, is the vector-only ELF that walks the
     /// SDMA control path once per channel once that workspace is live, moving
-    /// the cold-start cost off the first TPREFETCH_ASYNC. Read only when
-    /// `enable_sdma` is set; an empty path (or an arch that builds no such ELF)
+    /// the cold-start cost off the first TPREFETCH_ASYNC. An empty path (or an arch that builds no such ELF)
     /// only costs that first-call latency.
     ///
     /// A nonzero slot_directory_size lets a managed onboard runtime report
@@ -163,7 +153,7 @@ public:
     void init(
         const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
         const std::string &dispatcher_path, int device_id, const RuntimeEnv *runtime_env = nullptr,
-        bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
+        const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
         uint32_t slot_directory_size = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
         bool disable_pgo = false, uint32_t required_a5_calendar_host_contract = 0
@@ -707,7 +697,7 @@ private:
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
-    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
+    using BindWorkerCommFn = void (*)(DeviceContextHandle, void *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
     using CommGetWindowSizeFn = int (*)(void *, size_t *);
@@ -907,7 +897,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
-    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
+    BindWorkerCommFn bind_worker_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -1250,7 +1240,6 @@ private:
     // that drives this worker's control commands and its run lane.
     bool exported_device_regions_live_ = false;
     bool comm_reclamation_unconfirmed_ = false;
-    bool worker_sdma_enabled_ = false;
     // A backend retained communication references; device reset is not a cleanup proof.
     bool comm_cleanup_unconfirmed_ = false;
     std::atomic<bool> ccu_cleanup_unconfirmed_{false};

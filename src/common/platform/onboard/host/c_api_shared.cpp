@@ -1029,7 +1029,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
@@ -1083,7 +1083,7 @@ int simpler_init(
         static_cast<DeviceRunnerBase *>(c)->clear_staged_workspace();
     };
     // CANN dlog must be levelled BEFORE the device context is opened
-    // (rtSetDevice inside attach_current_thread): CANN snapshots the
+    // (inside attach_current_thread): CANN snapshots the
     // device-side log session's level at context-open time, so a later
     // dlog_setlevel is a no-op for the device side. HostLogger is already bound
     // to the process-owned state by ChipWorker before this call. Skipped when
@@ -1126,14 +1126,13 @@ int simpler_init(
             std::vector<uint8_t> dispatcher_vec(dispatcher_binary, dispatcher_binary + dispatcher_size);
             runner->set_dispatcher_binary(std::move(dispatcher_vec));
         }
-        // Recorded before the bring-up below, which provisions the workspace and
-        // publishes its addresses in the same one-shot simpler_aicpu_init launch.
+        // Run the warmup after simpler_aicpu_init publishes the SDMA address.
         const uint8_t *warmup_bytes = static_cast<const uint8_t *>(sdma_warmup_binary);
         std::vector<uint8_t> warmup_vec;
         if (warmup_bytes != NULL && sdma_warmup_size > 0) {
             warmup_vec.assign(warmup_bytes, warmup_bytes + sdma_warmup_size);
         }
-        runner->set_dma_workspace_request(enable_sdma != 0, std::move(warmup_vec));
+        runner->set_sdma_warmup_binary(std::move(warmup_vec));
     } catch (...) {
         runner->mark_teardown_unresolved();
         return PTO_RUNTIME_ERR_INTERNAL;

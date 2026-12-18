@@ -1368,7 +1368,6 @@ def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec
     worker = Worker(
         level=spec.level,
         collect_across_runs=spec.collect_across_runs,
-        enable_sdma=spec.enable_sdma,
         platform=spec.platform,
         runtime=spec.runtime,
         comm_profile=spec.comm_profile,

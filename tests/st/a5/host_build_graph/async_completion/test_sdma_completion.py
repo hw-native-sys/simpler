@@ -17,7 +17,7 @@ pytestmark = [
     pytest.mark.platforms(["a5"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(2),
-    pytest.mark.sdma(worker_workspace=False),
+    pytest.mark.sdma,
 ]
 
 

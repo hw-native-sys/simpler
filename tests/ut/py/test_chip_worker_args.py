@@ -191,7 +191,6 @@ def test_calendar_pgo_c_api_rejects_late_changes():
         pointer,
         size,
         pointer,
-        ctypes.c_int,
         pointer,
         ctypes.c_uint64,
     ]
@@ -202,7 +201,7 @@ def test_calendar_pgo_c_api_rejects_late_changes():
     assert ctx
     try:
         assert runtime.simpler_disable_calendar_pgo_ctx(ctx) == 0
-        assert runtime.simpler_init(ctx, 0, None, 0, None, 0, None, 0, None, 0, None, 0) == 0
+        assert runtime.simpler_init(ctx, 0, None, 0, None, 0, None, 0, None, None, 0) == 0
         try:
             assert runtime.simpler_disable_calendar_pgo_ctx(ctx) == -1003  # PTO_RUNTIME_ERR_INVALID_STATE
         finally:

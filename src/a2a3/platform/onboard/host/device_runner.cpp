@@ -691,21 +691,6 @@ int DeviceRunner::create_run_stream(void **out) {
         return rc;
     }
 
-    // CANN 9.0.0 + driver 26.0.rc1 needs the host to observe an SDMA-generation
-    // AICore fault before the device reaches DEV_RUNNING_DOWN; otherwise reset
-    // walks the 48 CP-process streams and blocks in a 300-second remote event.
-    // Keep this workaround strictly on Workers that actually provisioned SDMA.
-    // Ordinary a2a3 and every a5 stream retain their normal error/diagnostic
-    // contract (for example 507046 rather than the early 507015).
-    if (dma_workspace_handle_ != nullptr) {
-        aclError acl_rc = aclrtSetStreamFailureMode(stream, ACL_STOP_ON_FAILURE);
-        if (acl_rc != ACL_SUCCESS) {
-            LOG_ERROR("aclrtSetStreamFailureMode (SDMA run stream) failed: %d", static_cast<int>(acl_rc));
-            (void)rtStreamDestroy(stream);
-            return static_cast<int>(acl_rc);
-        }
-    }
-
     *out = stream;
     return 0;
 }
@@ -1358,6 +1343,7 @@ int DeviceRunner::force_reset_device() {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
+        LOG_WARN("force_reset_device: calling aclrtResetDeviceForce(%d)", device_id_);
         aclError rc = aclrtResetDeviceForce(device_id_);
         teardown_recorder_.note_reset_api(TEARDOWN_RESET_API_ACL_RESET_DEVICE_FORCE, static_cast<int>(rc));
         if (rc != ACL_SUCCESS) {
@@ -1491,14 +1477,11 @@ int DeviceRunner::finalize_impl() {
         begin_fatal_close();
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
-        // A Worker that provisioned SDMA holds 48 CP-process streams, which is
-        // what makes both the handoff delay and the single reset attempt below
-        // necessary. Read before abandon_common_after_device_failure() clears
-        // the handle.
+
         const bool sdma_provisioned = dma_workspace_handle_ != nullptr;
 
         // CANN exposes no retirement fence for its CP-process SDMA streams.
-        // On the package named above, repeated hardware A/B runs established
+        // On CANN 9.0.0 with driver 26.0.rc1, hardware runs established
         // this handoff delay as a containment workaround, not a portable
         // runtime guarantee. Do not delay ordinary (non-SDMA) failures.
         if (sdma_provisioned) {

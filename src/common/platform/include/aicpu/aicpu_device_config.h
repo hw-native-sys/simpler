@@ -13,9 +13,7 @@
  *
  * Home for per-device knobs that simpler_aicpu_init latches at worker init
  * (from InitArgs) into resident-SO globals surviving every subsequent per-task
- * launch. Async-DMA slots may be republished after first-use provisioning; the
- * runtime otherwise consumes these read-only. They do NOT ride the per-run
- * KernelArgs or arena layout.
+ * launch. The scheduler reads these settings from the resident SO.
  *
  * Kept separate from platform_regs (which is strictly per-core register
  * addressing) so neither file accretes the other's concern.

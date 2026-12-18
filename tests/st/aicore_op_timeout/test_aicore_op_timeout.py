@@ -7,71 +7,85 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Negative ST for the AICore op-execution timeout chain (regression for PR #718).
+"""Hardware-only coverage of AICore fault reporting and bounded cleanup.
 
-Hardware-only: dispatches an AIC kernel that spins forever. This test pins
-the CI-tight timeout chain (AICPU scheduler 2 s, requested STARS op watchdog
-3 s, host stream sync 6 s) so the hang surfaces in single-digit seconds rather
-than deadlocking. Sim variants are excluded
-because the simulator has no STARS watchdog — a ``while(true)`` kernel
-would wedge the sim.
+The AIC kernel either spins until the STARS watchdog fires or raises a trap.
+Run each case in an isolated process. Simulators have no STARS watchdog and
+would wedge on the spin kernel.
 """
 
+import logging
 import os
+import re
 import time
+from pathlib import Path
 
 import pytest
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+import torch
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
-from simpler_setup.elf_parser import extract_text_section
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.log_config import configure_logging
-from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup import TaskArgsBuilder, TensorArg
+from simpler_setup.scene_test import _build_l2_ref_args, compile_chip_callable_spec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PREFETCH_INPUTS = Path(__file__).resolve().parents[3] / "build" / "aicore_op_timeout" / "prefetch.pt"
 RUNTIME = "tensormap_and_ringbuffer"
 ORCH_SRC = os.path.join(HERE, "kernels/orchestration/aicore_op_timeout_orch.cpp")
-AIC_SRC = os.path.join(HERE, "kernels/aic/kernel_hang.cpp")
-FUNC_AIC_HANG = 0
 
 
-def _build_chip_callable(platform: str) -> ChipCallable:
-    kc = KernelCompiler(platform=platform)
-    pto_isa_root = ensure_pto_isa_root()
-    inc_dirs = kc.get_orchestration_include_dirs(RUNTIME)
-
-    orch_bytes = kc.compile_orchestration(runtime_name=RUNTIME, source_path=ORCH_SRC)
-    aic_bytes = kc.compile_incore(AIC_SRC, core_type="aic", pto_isa_root=pto_isa_root, extra_include_dirs=inc_dirs)
-    # Onboard expects the .text section of the AIC ELF; sim consumes the full ELF.
-    if not platform.endswith("sim"):
-        aic_bytes = extract_text_section(aic_bytes)
-
-    aic_core = CoreCallable.build(signature=[], binary=aic_bytes)
-    return ChipCallable.build(
-        signature=[],
-        func_name="aicpu_orchestration_entry",
-        binary=orch_bytes,
-        children=[(FUNC_AIC_HANG, aic_core)],
+def _fault_kernel(platform, fault, *, cache_only):
+    source = os.path.join(HERE, f"kernels/aic/kernel_{fault}.cpp")
+    spec = {
+        "orchestration": {"source": ORCH_SRC, "function_name": "aicpu_orchestration_entry", "signature": []},
+        "incores": [{"func_id": 0, "source": source, "core_type": "aic", "signature": []}],
+    }
+    return compile_chip_callable_spec(
+        spec, platform, RUNTIME, ("aicore_op_timeout", fault, platform, RUNTIME), cache_only=cache_only
     )
 
 
-def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, *, enable_sdma: bool):
-    configure_logging("error")
-    monkeypatch.setenv("SIMPLER_SCHEDULER_TIMEOUT_MS", "2000")
-    monkeypatch.setenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", "3000000")
-    monkeypatch.setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", "6000")
+def _prefetch(platform, *, cache_only):
+    from examples.a2a3.tensormap_and_ringbuffer.prefetch_async_demo.test_prefetch_async_demo import (  # noqa: PLC0415
+        TestPrefetchAsyncDemo,
+    )
 
-    chip_callable = _build_chip_callable(st_platform)
+    return TestPrefetchAsyncDemo.compile_chip_callable(platform, cache_only=cache_only)
+
+
+def _prepare_fault_kernels(platform):
+    _fault_kernel(platform, "hang", cache_only=False)
+    if platform == "a2a3":
+        _fault_kernel(platform, "trap", cache_only=False)
+        _prefetch(platform, cache_only=False)
+        PREFETCH_INPUTS.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            (torch.arange(128, dtype=torch.float32), torch.full((128,), -1.0, dtype=torch.float32)), PREFETCH_INPUTS
+        )
+
+
+def _check_prefetch(worker, handle):
+    # The kernel skips the copy on a null workspace and waits for SDMA before copying.
+    src, out = torch.load(PREFETCH_INPUTS, weights_only=True)
+    tensors = TaskArgsBuilder(TensorArg("src", src), TensorArg("out", out))
+    args, _ = _build_l2_ref_args(tensors, [D.IN, D.OUT], worker)
+    worker.run(handle, args, CallConfig())
+    assert torch.equal(tensors.src, tensors.out)
+
+
+def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_prefetch):
+    chip_callable = _fault_kernel(st_platform, fault, cache_only=True)
+    prefetch = _prefetch(st_platform, cache_only=True) if run_prefetch else None
     worker = Worker(
         level=2,
         platform=st_platform,
         runtime=RUNTIME,
         device_id=int(st_device_ids[0]),
-        enable_sdma=enable_sdma,
     )
     try:
         handle = worker.register(chip_callable)
+        prefetch_handle = worker.register(prefetch) if run_prefetch else None
         worker.init()
     except BaseException as init_error:
         try:
@@ -80,8 +94,9 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
             raise init_error from close_error
         raise
 
-    close_elapsed = None
     try:
+        if run_prefetch:
+            _check_prefetch(worker, prefetch_handle)
         config = CallConfig()
         # Keep device-backed DFX buffers alive through the injected failure.
         # Fatal cleanup must stop the host threads and forget those mappings
@@ -90,32 +105,10 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
         config.output_prefix = str(tmp_path)
 
         t0 = time.monotonic()
-        # Acceptable error codes for the STARS-killed AICore op. Device status
-        # takes precedence when finalization can read it; otherwise the host
-        # falls back to whichever stream-sync error surfaced first:
-        #   -100   = scheduler timeout — the device classified the stalled
-        #            AIC task before finalization read the shared header.
-        #   507046 = ACL_ERROR_RT_STREAM_SYNC_TIMEOUT — AICore stream's 6 s
-        #            sync budget fires before AICPU sync notices.
-        #   507018 = ACL_ERROR_RT_AICPU_EXCEPTION — AICPU stream sync surfaces
-        #            the AICore failure as an AICPU exception when the
-        #            orchestration kernel detects the dead AIC task first.
-        #   507000 = ACL_ERROR_RT_INTERNAL_ERROR — same detection on a5,
-        #            mapped through a different code path.
-        # The generic codes are valid on both a2a3 and a5: the timing race is
-        # between AICPU and AICore stream sync on host, not arch-specific. The
-        # regression we care about is that the timeout chain reaps the hang in
-        # single-digit seconds and surfaces either the device classification or
-        # a valid host fallback rather than deadlocking.
-        error_codes = r"(-100|507(046|018|000))"
-        if enable_sdma:
-            # CANN 9.0.0/driver 26.0.rc1 containment deliberately stops the
-            # SDMA run stream early so reset precedes DEV_RUNNING_DOWN.
-            error_codes = r"(-100|507(046|018|015|000))"
-        native_run_error = rf"finalize_native_run failed with code {error_codes}\b"
-        if enable_sdma:
-            # An event wait can report the fault before native finalization.
-            native_run_error = rf"(?:{native_run_error}|wait_native_run_completion failed with code 507015\b)"
+        # The scheduler can classify a stalled task (-100). If the shared
+        # status is unreadable, finalization reports an ACL stream timeout
+        # (507046), AICPU exception (507018) or runtime error (507000).
+        native_run_error = r"finalize_native_run failed with code (-100|507(046|018|000))\b"
         with pytest.raises(RuntimeError, match=native_run_error):
             worker.run(handle, None, config)
         elapsed = time.monotonic() - t0
@@ -129,33 +122,22 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
         worker.close()
         close_elapsed = time.monotonic() - close_t0
 
-    # The SDMA case is issue #1425: one reset attempt only, because a failed
-    # reset there already blocks on the driver event a retry would multiply.
-    # The ordinary case budgets the full kFatalResetAttempts=3, since each
-    # attempt drains before resetting and can recover what the previous one
-    # could not. One attempt costs the stream-sync budget (6 s here) plus the
-    # driver reset (~11 s on the a5 CI package) plus a small probe, so the
-    # ceiling has to hold three of those — otherwise a retry that works
-    # correctly, just slowly, is reported as an unbounded teardown.
-    # Every limit stays far below the 150/300 s driver-event stalls this
-    # regression exists to catch.
-    close_limit = 30 if enable_sdma else (60 if st_platform == "a5" else 45)
+    # Allow the slower A5 reset path, while catching the 150/300 s stalls of #1425.
+    close_limit = 60 if st_platform == "a5" else 30
     assert close_elapsed < close_limit, (
-        f"Worker.close() took {close_elapsed:.1f}s with enable_sdma={enable_sdma}; fatal teardown did not stay bounded"
+        f"Worker.close() took {close_elapsed:.1f}s after {fault} with run_prefetch={run_prefetch}"
     )
 
 
 @pytest.mark.manual(["a5"])
-@pytest.mark.platforms(["a2a3", "a5"])
+@pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
-# Sits above the in-test close ceiling (60 s on a5) plus worker setup and the
-# 10 s run budget, so the assertions report first; this mark is only the
-# backstop for a genuine hang.
 @pytest.mark.timeout(180)
-@pytest.mark.manual(["a2a3"])
-def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids, monkeypatch, tmp_path):
-    _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, enable_sdma=False)
+@pytest.mark.precompile(prepare=_prepare_fault_kernels)
+@pytest.mark.usefixtures("st_fault_timeouts")
+def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids, tmp_path):
+    _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault="hang", run_prefetch=False)
 
 
 @pytest.mark.sdma
@@ -164,6 +146,26 @@ def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids,
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.timeout(90)
-def test_sdma_worker_aicore_fault_teardown_is_bounded(st_platform, st_device_ids, monkeypatch, tmp_path):
-    """Real SDMA provisioning must not turn one AICore fault into a five-minute close."""
-    _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, enable_sdma=True)
+@pytest.mark.precompile(prepare=_prepare_fault_kernels)
+@pytest.mark.usefixtures("st_fault_timeouts")
+@pytest.mark.parametrize("run_prefetch", [False, True], ids=["workspace-only", "after-prefetch"])
+@pytest.mark.parametrize("fault", ["hang", "trap"], ids=["timeout", "exception"])
+def test_sdma_worker_aicore_fault_teardown_is_bounded(
+    st_platform, st_device_ids, tmp_path, fault, run_prefetch, capfd, caplog, drain_host_log
+):
+    """Bound cleanup for an idle SDMA workspace and after a completed transfer."""
+    with caplog.at_level(logging.WARNING, logger="simpler"):
+        _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault=fault, run_prefetch=run_prefetch)
+    # The final run error can describe the scheduler or AICPU, even for an AICore fault.
+    log = drain_host_log(capfd)
+    expected = {"hang": 507014, "trap": 507015}[fault]
+    notice = rf"device fault reported: device_id={st_device_ids[0]} .*?error_code={expected}\b"
+    drain = rf"bounded device drain failed: {expected}\b"
+    assert re.search(notice, log) or re.search(drain, log), log
+
+    # This runtime does not publish teardown reports. Count calls separately
+    # from successful probes so a failed first reset cannot go unnoticed.
+    reset = f"aclrtResetDeviceForce({st_device_ids[0]})"
+    assert log.count(f"force_reset_device: calling {reset}") == 1, log
+    assert f"{reset} established a usable device generation (probe confirmed)" in log, log
+    assert "DeviceRunner finalized after fatal device failure" in log, log

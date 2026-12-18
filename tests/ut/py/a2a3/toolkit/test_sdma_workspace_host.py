@@ -97,6 +97,7 @@ def sdma_workspace_binary(tmp_path_factory):
         "zero_size",
         "allocation_failure",
         "success",
+        "confirmed_reset",
         "before_bind_free_failure",
         "release_free_failure",
     ],

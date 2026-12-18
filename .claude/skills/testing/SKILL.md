@@ -38,13 +38,15 @@ and will report failures that CI never sees:
 | ------ | ----- | ----------- |
 | `@pytest.mark.manual` / `CASES[*]["manual"]` | Standalone pytest tests / individual scene-test cases; optionally scoped to a platform list | Per-PR main sweep: excluded by default on the selected platforms; dedicated DFX steps: included; `daily.yml`: full sweep with `--manual include` |
 | `@pytest.mark.sdma` | a2a3: SDMA demos; a5: `sdma_async_completion_demo` | a2a3: dedicated SDMA-demo task; a5: included in the non-network1 sweep |
-| `@pytest.mark.sdma_fault` | a2a3 `aicore_op_timeout` fault-injection case | a2a3: separate one-device task |
+| `@pytest.mark.sdma_fault` | a2a3 `aicore_op_timeout` fault-injection cases | a2a3: separate one-device task |
 
-The a2a3 SDMA demos provision 48 device-only STARS streams, which makes an
-AICore fault take ~306 s to tear down instead of ~0.3 s — so they must not
-share a task with the `aicore_op_timeout` fault-injection test
-([investigations/2026-07-a2a3-sdma-fault-teardown.md](../../../docs/investigations/2026-07-a2a3-sdma-fault-teardown.md),
-issue #1425).
+Every owned a2a3 program Worker prepares a local SDMA workspace. Keep
+`sdma_fault` cases separate from SDMA demos and the ordinary sweep because
+AICore fault injection can poison the device and force a reset. Precompile
+the fault and prefetch kernels before requesting the device as shown in
+[testing.md](../../../docs/testing.md). The fault tests run from the cache.
+See the [historical teardown investigation](../../../docs/investigations/2026-07-a2a3-sdma-fault-teardown.md)
+for the failures behind issue #1425.
 
 When an onboard test fails, **run it alone before calling it a regression**.
 Alone-passes plus sweep-fails is an isolation requirement, not a defect: check

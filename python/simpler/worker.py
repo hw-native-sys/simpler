@@ -4893,7 +4893,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     platform: str = "",
     runtime: str = "",
     runtime_env=None,
-    enable_sdma: bool = False,
     chip_rank: int | None = None,
     chip_count: int = 0,
     collect_across_runs: bool = False,
@@ -4928,7 +4927,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             bins,
             log_level=log_level,
             runtime_env=runtime_env,
-            enable_sdma=enable_sdma,
             collect_across_runs=collect_across_runs,
             automatic_admission=automatic_admission,
             disable_pgo=disable_pgo,
@@ -6624,6 +6622,8 @@ def _reject_unsupported_worker_options(config: dict) -> None:
                 f"Worker.{removed} was removed. Omit it to use resource-based admission. "
                 "For serial execution, wait for each run before submitting the next."
             )
+    if "enable_sdma" in config:
+        raise TypeError("Worker no longer accepts enable_sdma")
     if "calendar_phase_selection" in config:
         raise TypeError("Worker does not support calendar_phase_selection")
 
@@ -6672,6 +6672,9 @@ class Worker:
     At L3 and L4, choose ``num_sub_workers`` for an automatic pool or
     ``subworker_ids`` for explicit, parent-local IDs. Pair the latter with
     ``subworker_ips`` for Direct MPI placement. At L4 this requires ``deployment``.
+
+    Owned A2/A3 and A5 program Workers initialize one SDMA workspace per
+    device. Domains request peer access separately via ``workspace_engines=("sdma",)``.
 
     ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for
@@ -10739,8 +10742,6 @@ class Worker:
                 raise ValueError("borrowed_context_generation requires a direct L2 Worker")
             if self._config["platform"].endswith("sim"):
                 raise ValueError("borrowed initialization requires an onboard platform")
-            if self._config.get("enable_sdma", False):
-                raise ValueError("borrowed initialization does not support SDMA")
             init_options["borrowed_context_generation"] = _nonzero_uint64(
                 borrowed_context_generation, "borrowed_context_generation"
             )
@@ -10968,13 +10969,11 @@ class Worker:
             if 0 <= device_id < (1 << 31):
                 global _a5_l2_initialized  # noqa: PLW0603 -- CANN state persists across Worker lifetimes
                 _a5_l2_initialized = True
-        # SDMA workspace provisioning is opt-in at initialization.
         _initialize_chip_runtime(
             self._chip_worker,
             device_id,
             binaries,
             runtime_env=self._runtime_env,
-            enable_sdma=bool(self._config.get("enable_sdma", False)),
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
             automatic_admission=platform in ("a2a3", "a5"),
@@ -11348,7 +11347,6 @@ class Worker:
                             platform=str(self._config["platform"]),
                             runtime=str(self._config["runtime"]),
                             runtime_env=self._runtime_env,
-                            enable_sdma=bool(self._config.get("enable_sdma", False)),
                             device_group=device_group,
                             chip_rank=idx,
                             chip_count=len(device_ids),
@@ -12337,8 +12335,6 @@ class Worker:
                     raise ValueError("A2/A3 Host-source domains require tensormap_and_ringbuffer")
                 if config.workspace_engines not in ((), ("sdma",)):
                     raise ValueError("Host-source domains on a2a3 support only the SDMA workspace")
-                if config.workspace_engines and not self._config.get("enable_sdma", False):
-                    raise ValueError("A2/A3 Host-domain SDMA requires Worker(enable_sdma=True)")
                 return config
             if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
                 raise ValueError("A5 Host-source domains require tensormap_and_ringbuffer or host_build_graph")
@@ -12351,10 +12347,10 @@ class Worker:
             if "urma" in config.workspace_engines and platform != "a5":
                 raise ValueError("URMA workspace requires A5 onboard")
             if platform != "a5":
-                if platform != "a2a3" or config.workspace_engines != ("rdma",):
-                    raise ValueError("A2/A3 DEVICE domains support only the RDMA workspace; SDMA uses enable_sdma")
+                if platform != "a2a3" or config.workspace_engines not in (("sdma",), ("rdma",)):
+                    raise ValueError("Device workspaces require onboard A5 or A2/A3 with SDMA or RDMA")
                 if runtime != "tensormap_and_ringbuffer":
-                    raise ValueError("A3 RDMA domains require tensormap_and_ringbuffer")
+                    raise ValueError("A2/A3 SDMA and RDMA domains require tensormap_and_ringbuffer")
             if "rdma" in config.workspace_engines:
                 rdma = config.rdma_config()
                 if rdma.roce_ips and len(rdma.roce_ips) != len(config.members):
