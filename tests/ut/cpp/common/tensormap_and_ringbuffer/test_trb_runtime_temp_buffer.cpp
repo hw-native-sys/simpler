@@ -914,6 +914,7 @@ TEST_F(TrbRuntimeTempBufferTest, GrowAllocationFailureFailsBindWithoutLeak) {
     ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
     EXPECT_EQ(bind_runtime(runtime, api_, args, signature, 2), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.retained_addr, nullptr);
     EXPECT_EQ(fake_.retained_size, 0u);
     EXPECT_TRUE(fake_.live_mallocs.empty());
@@ -1249,7 +1250,11 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsStridedDeviceViewWithOffsetWithoutTensor
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, sig, 1), 0);
     EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_EQ(fake_.device_malloc_count, 0);
+    ASSERT_EQ(stage_inputs(runtime), 0);
+    EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(finish_run(runtime, 0), 0);
+    EXPECT_EQ(fake_.copy_from_count, 0);
     EXPECT_EQ(storage, std::vector<uint8_t>(6, 0x37));
 }
 
