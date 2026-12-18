@@ -63,14 +63,14 @@ def _available_host_bytes() -> int:
     return available
 
 
-def mpi_staging_limit(ranks: int, pending_bytes: int, *, executor: bool = False) -> int:
+def mpi_staging_limit(ranks: int, pending_bytes: int, *, executor: bool = False, host_routes: int | None = None) -> int:
     """Bound per-route staging by Host storage and the aggregate MPI receipt budget."""
     available = _available_host_bytes()
     if executor:
         shm = os.statvfs("/dev/shm")
         available = min(available, shm.f_bavail * shm.f_frsize)
     # One maximum frame per slot. Each successor also needs an outstanding receipt.
-    slots = available // (ranks * MAX_FRAME_BYTES)
+    slots = available // ((host_routes or ranks) * MAX_FRAME_BYTES)
     receipts = pending_bytes // (ranks * (FRAME_HEADER_BYTES + 1))
     # The active task needs no staging slot. Keep serial dispatch available on small hosts.
     return max(1, min(slots, receipts + 1))

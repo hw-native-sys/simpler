@@ -435,8 +435,8 @@ class _L3SchedulerProgress:
 
 def _supports_l2_staging(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec) -> bool:
     return (
-        topology.controller_level == 3
-        and spec.level == 2
+        spec.level == 2
+        and (topology.executor_for_rank(spec.parent_rank).level if spec.parent_rank else topology.controller_level) == 3
         and spec.platform in ("a2a3", "a2a3sim")
         and supports_direct_mpi(spec.platform, spec.runtime)
     )
@@ -448,7 +448,15 @@ def _make_hub(topology: MpiDirectTopology, rank: int, session_id: int):
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
     children = topology.children_of(rank)
     chips = sum(_supports_l2_staging(topology, spec) for spec in children)
-    limit = mpi_staging_limit(chips, topology.max_pending_frame_bytes) if chips else 0
+    # Co-located L3s share Host memory, but not their hubs' receipt queues.
+    limit = 0
+    if chips:
+        local_routes = sum(
+            _supports_l2_staging(topology, child)
+            and topology.deployment_host(child.parent_rank) == topology.deployment_host(rank)
+            for child in topology.executors
+        )
+        limit = mpi_staging_limit(chips, topology.max_pending_frame_bytes, host_routes=local_routes)
     for spec in children:
         if limit and _supports_l2_staging(topology, spec):
             hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile, limit)

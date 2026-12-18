@@ -599,6 +599,7 @@ public:
     virtual bool activate_progress(RunId run_id);
     virtual bool authorize_preparation(RunId run_id);
     virtual bool authorize_held_enqueue(RunId run_id);
+    virtual bool activate_dispatch(RunId run_id, uint64_t) { return activate_progress(run_id); }
     virtual void request_progress_stop() noexcept;
     virtual void request_observation(RunId) {}
     virtual void request_peer_cancel(RunId) {}
@@ -958,7 +959,7 @@ public:
      * whether this call is the one that requested it.
      */
     bool authorize_staged_launch(RunId run_id);
-    void progress();
+    bool progress();
 
     // The active lane and staged-successor lane are intentionally distinct.
     // A staged successor must not make a second task from the active run
@@ -975,6 +976,7 @@ public:
      */
     bool can_dispatch() const;
     bool can_stage() const;
+    bool can_stage_in_run(const TaskSlotState &next, uint32_t depth) const;
     bool busy() const { return inflight_.load(std::memory_order_acquire) != 0; }
     void set_on_ended(std::function<void(WorkerCompletion)> callback) { on_ended_ = std::move(callback); }
     // A non-allocating, non-throwing query of persistent run demand. Called
@@ -1101,6 +1103,7 @@ private:
         // The endpoint owns the sticky intent, including publication delayed
         // until staging. Promotion preserves this fact with the dispatch.
         bool activation_handed_off{false};
+        TaskSlot task_slot{INVALID_SLOT};
         RunId run_id{INVALID_RUN_ID};
         uint64_t dispatch_id{0};
         // The child may validate a frame without preparing native work.
@@ -1126,17 +1129,17 @@ private:
     // Linearizes stop with endpoint publication and prepared activation.
     std::mutex admission_mu_;
     mutable std::mutex lane_mu_;
-    // Index 0 is the active lane; the rest are staged lanes, one per run this
-    // endpoint may hold beyond the active one. A staged lane is found by the
-    // identity it carries rather than by position — the endpoint picks a mailbox
-    // frame from the run's own pipeline lease, so which staged lane a run
-    // occupies says nothing about where its frame is.
-    // Sized at `start` to the endpoint's capacity, which is the count of runs
-    // its child may hold at once.
+    // Index 0 is active. Each remaining lane holds one staged dispatch.
+    // A nested MPI Run can own several lanes. Dispatch IDs determine order
+    // even when a younger task reuses a lower lane index.
     std::vector<LaneState> lanes_;
     // Scratch for `progress`'s activation pass, sized beside `lanes_` so that
     // path allocates nothing. The progress thread is its only reader and writer.
-    std::vector<RunId> activation_scratch_;
+    struct Activation {
+        RunId run_id{INVALID_RUN_ID};
+        uint64_t dispatch_id{0};
+    };
+    std::vector<Activation> activation_scratch_;
     std::unordered_set<uint64_t> accepted_dispatch_ids_;
     std::unordered_map<uint64_t, std::string> accept_errors_;
 
@@ -1152,12 +1155,16 @@ private:
         const size_t usable = inflight_cap > 1 ? static_cast<size_t>(inflight_cap) : 1;
         return (usable < lanes_.size() ? usable : lanes_.size()) - 1;
     }
-    /** The staged lane holding `run_id`, or `lanes_.size()` when none does. */
+    // A freed low-numbered lane may already hold a younger task from the same Run.
     size_t staged_lane_of_locked(RunId run_id) const {
+        size_t oldest = lanes_.size();
         for (size_t index = kFirstStagedLane; index < kFirstStagedLane + staged_lane_count(); ++index) {
-            if (lanes_[index].occupied && lanes_[index].run_id == run_id) return index;
+            const auto &candidate = lanes_[index];
+            if (candidate.occupied && candidate.run_id == run_id &&
+                (oldest == lanes_.size() || candidate.dispatch_id < lanes_[oldest].dispatch_id))
+                oldest = index;
         }
-        return lanes_.size();
+        return oldest;
     }
     /** The staged lane holding `dispatch_id`, or `lanes_.size()` when none does. */
     size_t staged_lane_for_dispatch_locked(uint64_t dispatch_id) const {
@@ -1228,7 +1235,7 @@ public:
     );
     void stop_workers();
     void stop();
-    void progress();
+    bool progress();
     void request_observation(RunId run_id);
     void request_peer_cancel(RunId run_id);
 

@@ -146,7 +146,7 @@ compatible feature sets.
 has not completed prestart reports a non-ready state and must not receive TASK
 frames.
 
-For standalone A3 Direct MPI L2 routes, bit 3 of the HELLO feature flags
+For A3 Direct MPI L2 routes under a standalone or nested L3, bit 3 of the HELLO feature flags
 advertises task staging. Bits 32–63 carry the unsigned resource grant,
 including the running task. The controller caps it by its own per-route
 budget. A grant of one permits serial execution. A negotiated positive
@@ -411,6 +411,18 @@ Rules:
 
 ## Direct MPI L2 staging
 
+An A3 L3 rank with an upstream MPI parent handles one parent request at
+a time. Once graph submission closes, independent ready tasks within that
+Run can share a device queue. Each route promotes its oldest dispatch token
+after its predecessor completes. Early launch requires both the predecessor's
+launch receipt and the head's native preparation receipt. The L4 request
+completes after all of its child tasks and writebacks drain.
+
+Groups, domain bindings, chunked transfers and overlapping writable Host
+views keep their ordinary dispatch order. The per-route window accounts for
+the subtree grant and current device capacity. Each L3 budgets Host memory
+across colocated controllers and tracks receipts on its own hub.
+
 The controller sends staging frames on the command request tag. Their
 header sequence is the dispatch token, except for `TASK_ACTIVATE`, which
 uses the next ordered command sequence. Tokens belong to a single route.
@@ -436,6 +448,12 @@ can report promotion. A cancelled head may have one promotion in flight
 for an already posted command. The hub preserves the order between
 staging receipts and promotions on the reply tag. A promotion before
 validation or after cancellation confirmation fails the route.
+When cancelling an active L2 task and its staged successors in the same
+Run, the controller queues `PEER_CANCEL` before any `TASK_CANCEL` on that
+route. It retries on exhausted send credit while polling existing receipts.
+This lets the active task retire even when a launched successor waits on
+its device event. A late successful completion confirms retirement without
+publishing cancelled Host writebacks.
 After posting a cancellation the controller waits
 for its receipt before staging another successor, while continuing to poll
 the active task. Unknown, duplicate and out-of-order tokens fail

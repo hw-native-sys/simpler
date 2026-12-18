@@ -216,6 +216,7 @@ public:
 
     /** What future admissions may currently take. */
     uint32_t admissible_depth() const;
+    uint32_t nested_depth(RunId id) const;
 
     /**
      * Record what one endpoint reports it can hold.
