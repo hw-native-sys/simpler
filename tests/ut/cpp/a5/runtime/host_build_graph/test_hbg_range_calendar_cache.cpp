@@ -1304,7 +1304,7 @@ TEST_F(RangeCalendarCacheTest, PlanLruEvictionPurgesReferencingRangeImagesAndTem
         plan_a_weak = plan_a;
         {
             const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_plans.try_emplace(key_a, SampledCalendar{plan_a, {}});
+            shared_cache->graph_plans.try_emplace(key_a, GraphCalendarEntry{plan_a, {}});
         }
         auto a_inputs = inputs;
         a_inputs[1].plan = plan_a;
@@ -1782,7 +1782,7 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsPhaseTemplateWriteback
         uint64_t selected_eviction_gen = 0;
         {
             const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_plans.try_emplace(key_p, SampledCalendar{plan_p, {}});
+            shared_cache->graph_plans.try_emplace(key_p, GraphCalendarEntry{plan_p, {}});
             const auto *found = shared_cache->graph_plans.find_and_touch(key_p);
             ASSERT_NE(found, nullptr);
             selected_eviction_gen = shared_cache->plan_eviction_generation;

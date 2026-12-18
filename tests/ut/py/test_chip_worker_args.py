@@ -92,19 +92,17 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
         with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
             l2.prepare_submission(default_handle, caller_stream=1)
 
-        # Callable-level disable_pgo=True or non-default calendar_pgo_mode bypasses outer requirement.
         state_no_pgo = l2._resolve_handle(no_pgo_handle, expected_namespace="LOCAL_CHIP")
-        l2._validate_outer_calendar_hash_for_chip_submit(state_no_pgo, CallConfig())
-
         state_default = l2._resolve_handle(default_handle, expected_namespace="LOCAL_CHIP")
-        for mode in ("graph_only", "disabled"):
+        for mode in ("default", "graph_only", "disabled"):
             cfg = CallConfig()
             cfg.calendar_pgo_mode = mode
-            l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
-        for bucket in (0, 7, (1 << 64) - 1):
-            cfg = CallConfig()
-            cfg.outer_calendar_hash = bucket
-            l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
+            with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+                l2.submit(default_handle, config=cfg)
+            l2._validate_outer_calendar_hash_for_chip_submit(state_no_pgo, cfg)
+            for bucket in (0, 7, (1 << 64) - 1):
+                cfg.outer_calendar_hash = bucket
+                l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
     finally:
         l2._lifecycle = _Lifecycle.NEW
         l2._chip_worker = None

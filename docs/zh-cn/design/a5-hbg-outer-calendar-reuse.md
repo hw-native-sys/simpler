@@ -72,7 +72,7 @@ L3 调用方在每次向下提交芯片任务前决定桶号并透传到对应�
 远端协议、编解码和布局测试同步更新。
 
 **漏传校验规则**：当提交目标为 **A5（含 `a5sim`）`host_build_graph` 的 `ChipCallable`**，
-且 Worker 与该 Callable 均未禁用 PGO、`calendar_pgo_mode == default` 时，必须显式设置 `outer_calendar_hash`；
+且 Worker 与该 Callable 均未设置 `disable_pgo=True` 时，三种模式都必须显式设置 `outer_calendar_hash`。
 漏传在绑定目标 Callable 的提交入口直接报错拒绝（不在无目标上下文的 `CallConfig::validate()` 中拦截 A2/A3、WSE、TMR 或 L3 Python 编排入口）。
 `SceneTestCase` 优先使用用例配置中的 `outer_calendar_hash`。未指定时，有名称的用例使用名称的 UTF-8 字节生成 8 字节 BLAKE2b 摘要，按小端解释为桶号。无名称时使用 `0`。
 同一用例内若多次调用的任务拓扑不同，提交方仍需按拓扑分别设置桶号。
@@ -97,13 +97,21 @@ A5 与 WSE 的手写 Orch、PyPTO 生成器、示例、测试与基准脚本一�
 
 ### 2.3 与 PGO 开关的关系
 
+同一张卡上，同一个注册的 Callable 在三种模式下共用顶层和子 Graph 的缓存。
+六种组合都先查缓存，命中就复用。只有未命中时，`calendar_pgo_mode` 才决定该层是否训练。
+
 | 模式 | 顶层 | 子 Graph |
 | ---- | ---- | -------- |
-| 默认（`default`） | 要求显式 `outer_calendar_hash`，按顶层桶号查找和训练 | 每个 Graph 在自己的作用域中按 `calendar_hash` 查找和训练 |
-| `graph_only` | 按静态路径排布，不要求设置 `outer_calendar_hash` | 按子 Graph 桶号查找和训练 |
-| `disabled` 或 Worker、Callable `disable_pgo=True` | 不查表、不训练，不要求设置 `outer_calendar_hash` | 不查表、不训练 |
+| `default` | 先查缓存，未命中则训练并写入 | 先查缓存，未命中则训练并写入 |
+| `graph_only` | 先查缓存，未命中则写入静态计划 | 先查缓存，未命中则训练并写入 |
+| `disabled` | 先查缓存，未命中则写入静态计划 | 先查缓存，未命中则写入静态计划 |
 
-A5/WSE Graph 的必填 `GraphSubmitOptions` 是 C++ 编译期接口约束，不随运行时模式变化。禁用 PGO 或处于 `graph_only` 时提供桶号不会打开被关闭的作用域缓存。
+例如，第一次用 `disabled` 提交时，两层都未命中，绑定时就会把两份静态计划写入缓存。
+第二次用相同的桶号和 Graph Config 提交，只要条目仍在缓存中，即使切换到 `default`，
+两层也都直接复用，不再采样或训练。需要训练某一层时，可以为该层选一个新桶。
+
+Worker 或 Callable 注册时设置 `disable_pgo=True` 会同时跳过两层缓存和训练，此时无需设置 `outer_calendar_hash`。
+A5 和 WSE 的 Graph 提交始终要求显式传入 `GraphSubmitOptions`。
 
 ### 2.4 多卡独立排布
 
@@ -116,9 +124,8 @@ A5 和 a5sim 的 HBG Worker 在每张卡上独立生成、训练和复用日历�
 1. **执行 Host 编排。** 生成当轮普通任务、Graph Task 及参数，按现有要求完成 Graph 录制、依赖处理和内存规划。
 2. **独立查表。** 顶层直接查 `callable.outer_calendars[outer_calendar_hash]`，
    每次 Graph 提交查 `callable.graphs[graph_hash].calendars[calendar_hash]`。
-   这里的方括号表示查找，未命中时按原有 PGO 流程生成初始排布。
-3. **命中后处理。** 非 DFX 直接使用已选计划。DFX 先按第 4 节校验。未命中的作用域独立采样和训练，
-   其余作用域继续使用已选计划。训练中的临时计划沿用现有 `REUSE` 语义，单独统计。
+3. **选择计划。** 命中时直接复用，开启 DFX 时先按第 4 节校验。未命中的作用域按第 2.3 节独立训练或写入静态计划。
+   训练中的临时计划沿用现有 `REUSE` 语义，单独统计。
 4. **组合执行表。** 取本轮顶层计划和每次子 Graph 调用的计划，按调用位置组装。
    同一子计划可以出现多次，每次调用保留自己的任务映射和实参。
 5. **绑定并执行。** 本轮独立处理任务镜像、Kernel 入口、参数和副本地址、谓词、Heap 和 Counter 租约。
@@ -134,7 +141,7 @@ A5 和 a5sim 的 HBG Worker 在每张卡上独立生成、训练和复用日历�
 #### 顶层训练规则
 
 - 纯 Graph 编排在首次未命中时直接发布顶层阶段骨架，无需设备采样。
-- 编排含有普通任务时，每张卡在首次未命中时采集本地普通阶段的耗时。后台回读完成后，调度器在保持 Graph Task 顺序的前提下搜索普通任务的跨阶段位置，优化各普通阶段的 `CalendarPlan`，再一次性发布完整顶层计划。后续顶层命中时，即使某个子 Graph 换桶，也无需重新搜索。
+- 编排含有普通任务时，`graph_only` 和 `disabled` 直接缓存初始排布。`default` 在顶层未命中时采集本地普通阶段的耗时。后台回读完成后，调度器在保持 Graph Task 顺序的前提下搜索普通任务的跨阶段位置，优化各普通阶段的 `CalendarPlan`，再一次性发布完整顶层计划。后续顶层命中时，即使某个子 Graph 换桶，也无需重新搜索。
 
 ### 3.2 日历命中和完整镜像复用分开判断
 
@@ -157,8 +164,8 @@ Host 在选择已发布计划的锁内记录 `plan_eviction_generation`。若锁
 ## 4. Task 结构仅用于 DFX 校验
 
 环境变量 **`SIMPLER_HBG_CALENDAR_DFX_ENABLE`**（默认未设置或 `0` 表示非 DFX，`1` 表示开启 DFX 校验），
-用于核对启用缓存的作用域。顶层校验仅在顶层 PGO 启用时执行。`graph_only` 只校验子 Graph。
-关闭 PGO 后，DFX 仍核对同一 Graph Config 的图体结构。校验失败时停止绑定，保留原计划和桶号。
+用于核对启用缓存的作用域。三种模式都校验顶层和子 Graph。
+Worker 或 Callable 禁用缓存后，DFX 仍核对同一 Graph Config 的图体结构。校验失败时停止绑定，保留原计划和桶号。
 诊断开关默认关闭，避免在正常绑定时逐字段遍历结构。
 
 | 操作 | 非 DFX（默认，`SIMPLER_HBG_CALENDAR_DFX_ENABLE=0`） | DFX（`SIMPLER_HBG_CALENDAR_DFX_ENABLE=1`） |

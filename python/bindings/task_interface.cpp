@@ -4106,7 +4106,8 @@ NB_MODULE(_task_interface, m) {
                 CallConfig::validate_calendar_pgo_mode(mode);
                 c.calendar_pgo_mode = mode;
             },
-            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
+            "A5 HBG training on calendar cache misses: 0/'default' trains both scopes, "
+            "1/'graph_only' trains Graphs, 2/'disabled' caches static plans. All modes reuse cached plans."
         )
         .def_prop_rw(
             "outer_calendar_hash",
