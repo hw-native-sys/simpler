@@ -78,7 +78,8 @@ using BFVec = VecTileM32<BF, 1, 32>;
 using BFMem = global_tensor<BF, RowMajor<1, 32>>;
 
 static void merge_sparse_attn(
-    float *local_stat, float *partial_o, float *gathered_o, BF *output, sparse_attn_op::ThreadGroups *groups
+    float *local_stat, const float *corrections, float *partial_o, float *gathered_o, BF *output,
+    sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
     const auto &lane = groups[pe].lane;
@@ -100,6 +101,7 @@ static void merge_sparse_attn(
                 Mem src(gathered_o + (rank * 4 + pe) * 512 + k);
                 Vec part;
                 TLOAD(part, src);
+                TMULS(total, total, corrections[rank * 32 + first + pe]);
                 TADD(total, total, part);
             }
             TDIV(total, total, denominator);
@@ -124,5 +126,5 @@ static void execute(
         groups
     );
     groups[get_pe_id()].block.sync();
-    merge_sparse_attn(local_stat, partial_o, gathered_o, output, groups);
+    merge_sparse_attn(local_stat, all_stats, partial_o, gathered_o, output, groups);
 }

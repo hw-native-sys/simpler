@@ -30,4 +30,7 @@ The following device final-state view is for `fixed_batch`. Shapes include the c
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../common/sparse_attn/fetch.py)
 
-C1 reuse uses the same Cube QK dot product in K16 panels, accumulating each panel in FP32. After the FP32 block numerators are gathered and summed, the root divides by the FP32 denominator once before casting the FA output to BF16.
+C1 reuse follows the [common attention kernel](../sparse_attn/tensor-shapes.md).
+Window QK uses Cube multiplication. Compressed QK rounds the sum of each
+K16 panel once to FP32. The root rescales the running numerator in rank
+order, divides by the FP32 denominator and casts the FA output to BF16.

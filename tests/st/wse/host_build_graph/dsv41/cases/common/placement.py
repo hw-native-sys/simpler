@@ -18,6 +18,8 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
+from ...common.peer_binding import ENDPOINT_BYTES
+
 
 def remapped_rows(count):
     return tuple(tuple((29 - 7 * block + child) % 30 for block in range(count)) for child in range(4))
@@ -46,7 +48,7 @@ def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
         address = deployment.addresses[rank]
         assert address == window + offset
         for payload in deployment.binding.payloads:
-            base, _, size, device, physical = struct.unpack_from("<QQQII", payload, 32 * rank)
+            base, _, size, device, physical, _, _ = struct.unpack_from("<QQQIIII", payload, ENDPOINT_BYTES * rank)
             assert (base, device, physical) == (address.base, deployment.device_ids[child], core)
             assert 0 < size <= window.nbytes - offset
     assert slots == list(map(len, rows))
