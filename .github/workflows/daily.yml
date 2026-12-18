@@ -32,28 +32,29 @@ jobs:
       include_cann_examples: true
 
   st-sim-a2a3:
-    strategy:
+    strategy: &sim_strategy
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - runs_on: '["self-hosted","cpu"]'
+            setup_variant: self-cpu
+          - runs_on: '["macos-latest"]'
+            setup_variant: github
     uses: ./.github/workflows/_st-sim-a2a3.yml
     with:
-      runs_on: ${{ toJSON(matrix.os) }}
-      setup_variant: github
+      runs_on: ${{ matrix.runs_on }}
+      setup_variant: ${{ matrix.setup_variant }}
       include_dfx_smokes: true
       manual_mode: include
       session_timeout_seconds: 1800
       job_timeout_minutes: 60
 
   st-sim-a5:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    strategy: *sim_strategy
     uses: ./.github/workflows/_st-sim-a5.yml
     with:
-      runs_on: ${{ toJSON(matrix.os) }}
-      setup_variant: github
+      runs_on: ${{ matrix.runs_on }}
+      setup_variant: ${{ matrix.setup_variant }}
       include_dfx_smokes: true
       manual_mode: include
       scheduler_timeout_ms: "60000"
@@ -61,14 +62,11 @@ jobs:
       job_timeout_minutes: 60
 
   st-sim-wse:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    strategy: *sim_strategy
     uses: ./.github/workflows/_st-sim-wse.yml
     with:
-      runs_on: ${{ toJSON(matrix.os) }}
-      setup_variant: github
+      runs_on: ${{ matrix.runs_on }}
+      setup_variant: ${{ matrix.setup_variant }}
       include_dfx_smokes: true
       manual_mode: include
       scheduler_timeout_ms: "60000"
