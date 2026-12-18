@@ -47,6 +47,7 @@ void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarIm
     EXPECT_EQ(expected.barrier_only_completion, actual.barrier_only_completion);
     EXPECT_EQ(expected.barrier_kinds_offset, actual.barrier_kinds_offset);
     EXPECT_EQ(expected.barrier_count, actual.barrier_count);
+    EXPECT_EQ(expected.exclusive_urma_task_count, actual.exclusive_urma_task_count);
     EXPECT_EQ(expected.sync_widths, actual.sync_widths);
     EXPECT_EQ(expected.fanin_slot_count, actual.fanin_slot_count);
     EXPECT_EQ(expected.uses_cluster_input_share, actual.uses_cluster_input_share);
@@ -179,6 +180,41 @@ protected:
         return matches.empty() ? nullptr : matches.front();
     }
 };
+
+TEST_F(RangeCalendarCacheTest, RepeatedGraphSinksDrainAtEachPhaseExit) {
+    BodyTaskShape sink{2, false, false, 1, 1};
+    sink.may_defer = true;
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(
+        build_graph_template(&sink, 1, offsets, nullptr, 0, clusters * PLATFORM_CORES_PER_BLOCKDIM, &bodies[0]).status,
+        TemplateStatus::OK
+    );
+    rebuild_phases();
+    for (size_t i = 0; i < phases.size(); ++i) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[i].tasks, clusters, {}, plan.get()));
+        inputs[i] = {&phases[i], plan, false};
+    }
+    for (int i = 0; i < 2; ++i) {
+        RangeCalendarImage image;
+        ASSERT_NO_FATAL_FAILURE(check_build(image));
+        EXPECT_EQ(image.exclusive_urma_task_count, 2U);
+        unsigned sinks = 0;
+        for (const auto &extra : image.extras) {
+            if (!extra.graph_body) continue;
+            ++sinks;
+            EXPECT_EQ(
+                image.load<CalendarExecutionExtra>(extra.offset).may_defer,
+                CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW
+            );
+            EXPECT_FALSE(image.barrier_only_completion[extra.global_task]);
+            EXPECT_TRUE(std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+                return wait.kind == RangeCalendarImage::WaitKind::COMPLETION && wait.index == extra.global_task;
+            }));
+        }
+        EXPECT_EQ(sinks, 2U);
+    }
+}
 
 struct BindTables {
     PercounterControl control{};

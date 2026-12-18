@@ -552,7 +552,7 @@ struct CalendarCache {
     }
 
     // Caller holds mutex.
-    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry entry) {
+    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry &&entry) {
         return graph_plans
             .try_emplace_with_evict(
                 key,

@@ -1022,7 +1022,10 @@ inline int publish_calendar_state(
             auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
             for (size_t i = 0; i < urma_domains.size(); ++i)
                 bindings[i] = urma_domains[i].binding;
-            control->urma = {bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size()), 0};
+            control->urma = {
+                bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size()),
+                calendar.exclusive_urma_task_count ? URMA_RUN_BINDING_EXCLUSIVE_ROWS : 0U
+            };
             control->urma_report_address = api->urma.report_address();
             runtime->add_pending_metadata(
                 static_cast<std::byte *>(device_state) + bindings_offset, bindings, bindings_end - bindings_offset,
@@ -1091,8 +1094,8 @@ inline int publish_calendar_state(
             }
         }
         LOG_TIMING(
-            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u", calendar.barrier_count,
-            calendar_header.has_deferred_tasks
+            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u exclusive_urma_tasks=%u", calendar.barrier_count,
+            calendar_header.has_deferred_tasks, calendar.exclusive_urma_task_count
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)

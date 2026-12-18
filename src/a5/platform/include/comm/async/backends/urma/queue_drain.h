@@ -81,10 +81,14 @@ namespace shutdown_detail {
 struct RowOwner {
     uint64_t value;
     uint64_t verified_targets;
+    uint64_t exclusive_targets;
+    uint64_t exclusive_span;
 };
 
 static_assert(std::is_trivially_copyable_v<RowOwner> && std::is_standard_layout_v<RowOwner>);
-static_assert(sizeof(RowOwner) == sizeof(uint64_t) * 2);
+static_assert(sizeof(RowOwner) == sizeof(uint64_t) * 4);
+static_assert(offsetof(RowOwner, exclusive_targets) == offsetof(UrmaRowOwner, exclusive_targets));
+static_assert(offsetof(RowOwner, exclusive_span) == offsetof(UrmaRowOwner, exclusive_span));
 static_assert(offsetof(RowOwner, value) == offsetof(UrmaRowOwner, value));
 static_assert(offsetof(RowOwner, verified_targets) == offsetof(UrmaRowOwner, verified_targets));
 
@@ -107,11 +111,11 @@ inline bool valid_cq_writeback(const DrainSq &sq, const DrainCq &cq) {
 
 template <typename Memory>
 bool publish_tails(
-    const Memory &memory, const DrainSq &sq, const DrainCq &cq, uint64_t owner, uint32_t bb, uint32_t cqe
+    const Memory &memory, const DrainSq &sq, const DrainCq &cq, uint64_t release_address, uint32_t bb, uint32_t cqe
 ) {
     // A software CQ doorbell publishes an absolute consumer index.
     return memory.write(cq.doorbell, cqe & kDoorbellMask) && memory.write(sq.tail, bb) && memory.write(cq.tail, cqe) &&
-           memory.write(owner, uint64_t{0});
+           memory.write(release_address, uint64_t{0});
 }
 
 template <typename Memory, typename Expired>
@@ -156,7 +160,8 @@ UrmaQueueState inspect_prefix(
 // Read-only validation for domain destruction uses the same layout and counters.
 template <bool Repair, typename Memory, typename Expired>
 UrmaQueueState scan_stopped_queues(
-    const Memory &memory, const UrmaRunBinding &binding, uint32_t &row, Expired expired, UrmaDrainReport &report
+    const Memory &memory, const UrmaRunBinding &binding, uint32_t &row, Expired expired, UrmaDrainReport &report,
+    bool exclusive_rows = false
 ) {
     using namespace shutdown_detail;
     using State = UrmaQueueState;
@@ -214,9 +219,50 @@ UrmaQueueState scan_stopped_queues(
         const uint32_t open_bb = report.sq_head - report.sq_tail;
         const uint32_t open_cqes = sq.submitted_cqes - report.cq_tail;
         if constexpr (!Repair) {
-            if (open_bb != 0 || open_cqes != 0 || owner.value != 0)
+            if (open_bb != 0 || open_cqes != 0 || owner.value != 0 || owner.exclusive_span != 0)
                 return finish(State::PENDING, Reason::QUEUE_COUNTERS);
         } else {
+            if (owner.exclusive_span != 0) {
+                const auto target_bb = static_cast<uint32_t>(owner.exclusive_targets);
+                const auto target_cqe = static_cast<uint32_t>(owner.exclusive_targets >> 32);
+                const uint32_t remaining_bb = target_bb - report.sq_tail;
+                const uint32_t remaining_cqes = target_cqe - report.cq_tail;
+                const uint32_t later_bb = report.sq_head - target_bb;
+                const uint32_t later_cqes = sq.submitted_cqes - target_cqe;
+                if (!exclusive_rows || owner.value != 0 || !valid_cq_writeback(sq, cq) ||
+                    owner.exclusive_span > sq.depth || (remaining_bb != 0 && remaining_bb != owner.exclusive_span) ||
+                    remaining_cqes > 1 || later_cqes >= cq.depth)
+                    return finish(State::FAILED, Reason::OWNER);
+                if (later_bb > sq.depth || open_bb > sq.depth ||
+                    (later_cqes == 0 ? later_bb != 0 : later_cqes > later_bb))
+                    return finish(State::FAILED, Reason::QUEUE_COUNTERS);
+                // The armed CQE must still occupy its slot and end exactly at the saved BB.
+                // A producer can append work without consuming the queue.
+                auto armed = sq;
+                armed.submitted_cqes = target_cqe;
+                auto prefix = report;
+                prefix.sq_tail = target_bb - static_cast<uint32_t>(owner.exclusive_span);
+                prefix.cq_tail = target_cqe - 1;
+                auto checked = inspect_prefix(memory, armed, cq, target_bb, expired, prefix);
+                if (checked == State::PENDING && prefix.reason == Reason::CQE_PENDING &&
+                    (!remaining_bb || !remaining_cqes))
+                    return finish(State::FAILED, Reason::QUEUE_COUNTERS);
+                if (checked == State::READY && later_cqes != 0) {
+                    prefix.sq_tail = target_bb;
+                    prefix.cq_tail = target_cqe;
+                    checked = inspect_prefix(memory, sq, cq, report.sq_head, expired, prefix);
+                }
+                if (checked != State::READY) {
+                    report.cqe_error = prefix.cqe_error;
+                    return finish(checked, prefix.reason);
+                }
+                if (!publish_tails(
+                        memory, sq, cq, owner_address + offsetof(UrmaRowOwner, exclusive_span), report.sq_head,
+                        sq.submitted_cqes
+                    ))
+                    return finish(State::FAILED, Reason::PUBLISH);
+                continue;
+            }
             if (owner.value == UrmaRowOwner::publishing) {
                 const auto target_bb = static_cast<uint32_t>(owner.verified_targets);
                 const auto target_cqe = static_cast<uint32_t>(owner.verified_targets >> 32);

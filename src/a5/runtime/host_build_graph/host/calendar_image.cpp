@@ -478,8 +478,14 @@ bool assemble_range_calendar(
                     ++i;
                 }
             }
+            uint32_t defer = task_input.may_defer ? CALENDAR_MAY_DEFER : 0;
+            if (!tmpl.exclusive_urma_rows.empty() && tmpl.exclusive_urma_rows[task]) {
+                defer |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+                if (tmpl.reused_urma_rows[task]) defer |= CALENDAR_REUSED_URMA_ROW;
+                ++image.exclusive_urma_task_count;
+            }
             const CalendarExecutionExtra extra{
-                global, timed ? slot : TASK_TIMING_SLOT_NONE, 0, barrier_wait, barrier_count, task_input.may_defer
+                global, timed ? slot : TASK_TIMING_SLOT_NONE, 0, barrier_wait, barrier_count, defer
             };
             const uint32_t extra_offset =
                 emit_execution_extra(image, extra, graph == nullptr || task_input.has_predicate);
