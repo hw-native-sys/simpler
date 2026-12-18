@@ -693,6 +693,58 @@ def test_retained_domain_release_after_run(domain_worker, release_api, monkeypat
     assert release_calls == [domain]
 
 
+@pytest.mark.parametrize("writing", [False, True], ids=["read", "write"])
+def test_success_held_domain_copy_is_rejected_before_use(domain_worker, writing):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    orch = worker._orch
+    assert orch is not None
+    orch.copy_to_domain(domain, 0, b"original", buffer="payload")
+
+    def fail_completion(error):
+        assert error is None
+        raise RuntimeError("outer completion failed")
+
+    def copy(current, _args, _cfg):
+        if writing:
+            current.copy_to_global_domain(domain, 0, b"modified", buffer="payload")
+        else:
+            current.copy_from_global_domain(domain, 0, 8, buffer="payload")
+
+    predecessor = worker.submit(lambda *_: None, completion_callback=fail_completion)
+    try:
+        with pytest.raises(RuntimeError, match="success-held callback"):
+            worker.submit(copy, success_predecessor=predecessor)
+    finally:
+        with pytest.raises(RuntimeError, match="outer completion failed"):
+            predecessor.result()
+
+    assert not domain.released
+    assert orch.copy_from_domain(domain, 0, 8, buffer="payload") == b"original"
+
+
+def test_global_domain_copy_cannot_block_behind_an_unresolved_successor():
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    with _domain_worker(4) as (worker, members):
+        domain = _retained(worker, members)
+        first = worker.submit(lambda *_: None)
+        held = worker.submit(lambda *_: None, success_predecessor=first)
+
+        def write(orch, _args, _cfg):
+            orch.copy_to_domain(domain, 0, b"data", buffer="payload")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            submitted = executor.submit(worker.submit, write)
+            try:
+                with pytest.raises(RuntimeError, match="earlier success predecessor"):
+                    submitted.result(timeout=10)
+            finally:
+                first.result()
+        worker.run(write)
+        held.result()
+
+
 def test_retained_domain_serial_access_and_run_registration(domain_worker):
     worker, members = domain_worker
     saved = []

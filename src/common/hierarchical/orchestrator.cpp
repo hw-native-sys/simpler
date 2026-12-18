@@ -1234,7 +1234,21 @@ void Orchestrator::await_run_admission(RunId run_id) {
         if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         if (active_run_id_ == run_id) return true;
         auto it = runs_.find(run_id);
-        return it == runs_.end() || is_terminal(it->second->phase.load(std::memory_order_acquire));
+        if (it == runs_.end() || is_terminal(it->second->phase.load(std::memory_order_acquire))) return true;
+        // The callback holds the submission lock. Authorizing an earlier
+        // held run can require its caller to finish a predecessor outside it.
+        for (RunId id : run_fifo_) {
+            if (id >= run_id) break;
+            auto earlier = runs_.find(id);
+            if (earlier != runs_.end() && earlier->second->activation_held &&
+                !is_terminal(earlier->second->phase.load(std::memory_order_acquire))) {
+                throw std::logic_error(
+                    "direct device control requires waiting for the earlier success predecessor "
+                    "before submitting this run"
+                );
+            }
+        }
+        return false;
     });
 }
 

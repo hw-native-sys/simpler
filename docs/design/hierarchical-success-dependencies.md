@@ -68,8 +68,15 @@ against the allocation record before revoking ownership. Invalid arguments can
 be corrected and retried; an ambiguous backend reclamation failure cannot.
 
 A held graph callback cannot issue synchronous device allocation or copy
-controls: those controls require activation and would wait on their own held
-run. Prepare those resources before submitting a dependent graph.
+controls. Prepare those resources before submitting a dependent graph.
+This includes L4 global-domain reads and writes. An admitted L4 callback
+can interleave domain copies with child submissions in the same run.
+
+If B still needs A's success decision and C follows B in the FIFO, a
+synchronous device control in C also raises `RuntimeError`. The submitting
+thread may have to finish A's completion callback before B can activate.
+Observe A's result before submitting C if C needs direct control.
+C can still build and submit tasks without synchronous device control.
 
 `Worker.wait_any(handles)` requests native result observation and waits for any
 selected parent to become terminal. Its returned handle still needs `result()`

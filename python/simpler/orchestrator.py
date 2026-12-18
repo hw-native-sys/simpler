@@ -278,7 +278,7 @@ def _admit_task_submission(worker: Any = None) -> None:
 
 
 @contextlib.contextmanager
-def direct_control(worker: Any, native_orch: Any, api: str):
+def direct_control(worker: Any, native_orch: Any, api: str, *, allow_after_submit: bool = False):
     """Order one command that reaches a child outside any TaskSlot.
 
     `malloc`, `copy_*`, domain and region creation, and every `remote_*`
@@ -295,7 +295,7 @@ def direct_control(worker: Any, native_orch: Any, api: str):
     _check_domain_initializer_context(worker, api)
     frame = _callback_frame_for(worker)
     if frame is not None:
-        if frame.has_submitted_task:
+        if frame.has_submitted_task and not allow_after_submit:
             raise RuntimeError(
                 f"{api}: direct device control cannot follow a task submission in the same run — the task "
                 "travels the ready queue and this travels the mailbox, so their order is not defined and two "
@@ -941,13 +941,13 @@ class Orchestrator:
     def _copy_domain(self, handle, rank, data, buffer, offset, *, writing):
         if self._worker is None:
             raise RuntimeError("domain copy requires an Orchestrator bound to a Worker")
-        # L4 callbacks can interleave global-domain staging and L3 submissions.
-        # L3 copies go straight to L2 and need the same ordering as other direct controls.
+        # L4 can interleave domain copies and child submissions within its
+        # own run. The copy still needs admission before it can use the domain.
         with (
             self._worker._operation_lease("domain copy", allow_continuation=True),
-            contextlib.nullcontext()
-            if self._worker.level >= 4 and _callback_frame_for(self._worker) is not None
-            else self._control_admission("domain copy"),
+            direct_control(
+                self._worker, self._o, "Orchestrator.domain copy", allow_after_submit=self._worker.level >= 4
+            ),
         ):
             return self._copy_domain_locked(handle, rank, data, buffer, offset, writing=writing)
 
