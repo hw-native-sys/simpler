@@ -70,8 +70,8 @@ if (index < 0 || index >= vocab_size) {
 }
 ```
 
-The codes are `INVALID_OUTPUT` (105), `INDEX_OUT_OF_RANGE` (106), and
-`NON_FINITE_VALUE` (107). Call the API through the current
+The codes are `INVALID_OUTPUT` (200301), `INDEX_OUT_OF_RANGE` (200302), and
+`NON_FINITE_VALUE` (200303). Call the API through the current
 `get_async_ctx(args)` result, then return from `kernel_entry` immediately.
 The boolean result says whether this call published the error; false means an
 error was already present or the context or code was invalid. Do not continue
@@ -132,13 +132,13 @@ A timeout or invalid request leaves drain incomplete and preserves the primary
 failure. This is error-path bookkeeping, not a new Host recovery protocol:
 existing failed-run isolation remains in force, and no worker reuse is enabled.
 The retirement diagnostic distinguishes core failure from async drain failure.
-SDMA tracking errors 101/102 also enter this cleanup path. Valid registered
+SDMA tracking errors 200501/200502 also enter this cleanup path. Valid registered
 records are drained even when their slab carries either error. Invalid records
 and pending requests remain owned. Because a submission or registration failure
 can omit a request identity, draining the known records alone does not certify
-complete retirement: cleanup reports registration failure 103 and `complete=0`.
+complete retirement: cleanup reports registration failure 200503 and `complete=0`.
 Cleanup checks both orchestration and scheduler error channels, even when an
-earlier orchestration error outranks scheduler error 101/102. The selected
+earlier orchestration error outranks scheduler error 200501/200502. The selected
 primary error remains unchanged, including the final nonzero AICPU return and
 caller-stream or captured-model failure; no Host-only success path is used.
 On hardware, an SDMA-provisioned Worker can surface RTS 507018 and refuse
@@ -163,7 +163,7 @@ The parent checks each mailbox entry's identity before publishing the request.
 The native wait sets the cancellation flag in the active invocation's private
 result storage. AICPU polls it even while scheduling makes progress. After a
 cancellation attempt the runner discards the storage at last use.
-The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
+The peer reports runtime error 400101 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
 an earlier local error already owns the primary result. This is a runtime
 status, not an additional value accepted by `report_kernel_error`.
 

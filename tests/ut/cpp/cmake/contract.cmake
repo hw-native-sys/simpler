@@ -43,7 +43,11 @@ endfunction()
 # `tier` is aicpu for targets that link AICPU-side sources (they need the sim
 # AICPU shims), host otherwise.
 function(simpler_ut_common_includes arch tier out_var)
-    set(_dirs "")
+    if(arch STREQUAL "a2a3")
+        set(_dirs "${SIMPLER_SRC}/common/runtime_status/classified")
+    else()
+        set(_dirs "${SIMPLER_SRC}/common/runtime_status/short")
+    endif()
     if(arch)
         list(APPEND _dirs "${SIMPLER_SRC}/${arch}/platform/include")
     endif()

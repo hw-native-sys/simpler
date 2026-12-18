@@ -23,7 +23,7 @@ from typing import Optional, Union
 from simpler import env_manager
 
 from .compile_paths import compiler_visible_path
-from .environment import PROJECT_ROOT
+from .environment import PROJECT_ROOT, runtime_error_include_dir
 from .pto_isa import ensure_pto_isa_root, read_pto_isa_pin
 from .toolchain import (
     Aarch64GxxToolchain,
@@ -271,6 +271,7 @@ class KernelCompiler:
             List of include directory paths (e.g., for device_runner.h, core_type.h)
         """
         return [
+            str(runtime_error_include_dir(self.project_root, self.platform)),
             str(self.platform_dir / "include"),  # For arch-specific headers
             # Shared platform headers (core_type.h, scope_stats.h, etc.) extracted
             # from per-arch copies into src/common/platform/include. Both arches
@@ -334,6 +335,7 @@ class KernelCompiler:
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
+            str(runtime_error_include_dir(self.project_root, self.platform)),
             str(Path(__file__).resolve().parent / "incore"),
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),

@@ -90,11 +90,8 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
         config.output_prefix = str(tmp_path)
 
         t0 = time.monotonic()
-        # Acceptable error codes for the STARS-killed AICore op. Device status
-        # takes precedence when finalization can read it; otherwise the host
-        # falls back to whichever stream-sync error surfaced first:
-        #   -100   = scheduler timeout — the device classified the stalled
-        #            AIC task before finalization read the shared header.
+        # A stream-sync error can reach the caller even when the Host
+        # reads the scheduler timeout from this execution's result.
         #   507046 = ACL_ERROR_RT_STREAM_SYNC_TIMEOUT — AICore stream's 6 s
         #            sync budget fires before AICPU sync notices.
         #   507018 = ACL_ERROR_RT_AICPU_EXCEPTION — AICPU stream sync surfaces
@@ -107,11 +104,12 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
         # regression we care about is that the timeout chain reaps the hang in
         # single-digit seconds and surfaces either the device classification or
         # a valid host fallback rather than deadlocking.
-        error_codes = r"(-100|507(046|018|000))"
+        scheduler_timeout = -200201 if st_platform == "a2a3" else -100
+        error_codes = rf"({scheduler_timeout}|507(046|018|000))"
         if enable_sdma:
             # CANN 9.0.0/driver 26.0.rc1 containment deliberately stops the
             # SDMA run stream early so reset precedes DEV_RUNNING_DOWN.
-            error_codes = r"(-100|507(046|018|015|000))"
+            error_codes = rf"({scheduler_timeout}|507(046|018|015|000))"
         native_run_error = rf"finalize_native_run failed with code {error_codes}\b"
         if enable_sdma:
             # An event wait can report the fault before native finalization.

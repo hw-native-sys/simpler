@@ -29,6 +29,7 @@ def sdma_submission_binary(tmp_path_factory):
     includes = [
         ROOT / "src/a2a3/runtime/tensormap_and_ringbuffer/runtime",
         ROOT / "src/a2a3/runtime/tensormap_and_ringbuffer/common",
+        ROOT / "src/common/runtime_status/classified",
         ROOT / "src/a2a3/platform/include",
         ROOT / "src/common/platform/include",
         ROOT / "src/common/task_interface",

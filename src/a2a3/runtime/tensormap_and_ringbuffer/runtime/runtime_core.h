@@ -200,6 +200,9 @@ RuntimeContext *runtime_init_instance(
     DeviceArenaView arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 );
 
+// Only a fully reset instance can supply the current invocation's error header.
+int runtime_reset_instance(void *base, size_t offset, void *sm_base, RuntimeContext *&active);
+
 // With exclusive access, check the selected backing and restart this invocation.
 bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base);
 

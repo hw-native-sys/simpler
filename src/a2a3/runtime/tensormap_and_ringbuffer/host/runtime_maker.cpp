@@ -75,16 +75,9 @@
 #include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
-// This file returns both kinds of negative status — a latched device code
-// negated, and PTO_RUNTIME_ERR_* for a host-side failure — so a caller can
-// attribute one to a mechanism only while the two bands stay disjoint. The
-// second conjunct is the structural half and holds for any latched code; the
-// first is a spot check on the highest one this runtime defines, so a new
-// four-digit latched code needs the ceiling raised here as well.
 static_assert(
-    SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED <= PTO_RUNTIME_LATCHED_CODE_MAX &&
-        PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
-    "host-side C API codes must stay below the negation of every latched device code"
+    SIMPLER_ERROR_SCHEDULER_TIMEOUT == 200201 && SIMPLER_NATIVE_RUN_CANCELLED > -100000,
+    "A2/A3 requires the classified runtime catalogue and a separate Host status range"
 );
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
@@ -594,7 +587,10 @@ static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const Worker
         reinterpret_cast<uint64_t>(runtime_arena_dev), reinterpret_cast<uint64_t>(gm_sm),
         reinterpret_cast<uint64_t>(gm_heap), layout.runtime
     };
-    if (const int rc = api->initialize_runtime_arena(&args, sizeof(args)); rc != 0) return rc;
+    if (const int rc = api->initialize_runtime_arena(&args, sizeof(args)); rc != 0) {
+        LOG_ERROR("TMR instance creation failed with rc=%d", rc);
+        return rc;
+    }
 
     if (runtime) {
         runtime->set_gm_sm_ptr(gm_sm);
@@ -781,24 +777,15 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     SharedMemoryHeader host_header;
     memset(&host_header, 0, sizeof(host_header));
 
-    // This run's own published record, and only that. It is device state, so it
-    // is readable only for a run that reached a stream: a run that failed before
-    // launch published nothing and its shared memory belongs to whoever ran
-    // there last.
-    //
-    // The shared memory header is not read. It is one instance across runs, so a
-    // launched successor resets and refills it as soon as this run's boundary
-    // releases it — and that boundary is the same fence that lets this host call
-    // proceed, so there is no window here in which the header is still this
-    // run's. Both platforms serving this runtime — onboard and sim — hand each
-    // pipeline slot its own epoch-stamped result region instead, and the device
-    // side publishes into it before its kernel returns, hence before that
-    // fence. A run that published none keeps the execution error its caller
-    // already holds, which is a status without the device-side detail rather
-    // than a success.
+    // A successor can already own the shared header. A failed instance reset publishes
+    // a thread return without a header payload in this execution's private result.
     if (execution_rc != 0 && launched != 0) {
         runtime_status = read_published_run_status(api, &host_header);
-        if (runtime_status == 0) {
+        if (runtime_status == 0 && api->observed_run_status() == -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED) {
+            constexpr auto code = SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED;
+            LOG_ERROR("TMR runtime_status=%d %s - %s", -code, error_name(code), error_desc(code));
+            LOG_ERROR("error hint: %s", error_hint(code));
+        } else if (runtime_status == 0) {
             LOG_WARN(
                 "this run published no terminal record; its execution status stands and the device-side detail is "
                 "in the device log"
@@ -811,10 +798,11 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
         LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status);
         if (host_header.kernel_failure.code == orch_error_code || host_header.kernel_failure.code == sched_error_code)
             log_kernel_validation(host_header.kernel_failure);
-        // A scheduler no-progress timeout (code 100) carries a device-classified
+        // A scheduler no-progress timeout carries a device-classified
         // sub-reason + locators so the failure line is self-diagnosing without a
         // device-log dive. The full stall snapshot stays in the device log / plog.
-        if (sched_error_code == SIMPLER_ERROR_SCHEDULER_TIMEOUT) {
+        if (sched_error_code == SIMPLER_ERROR_SCHEDULER_TIMEOUT ||
+            sched_error_code == SIMPLER_SHORT_SCHEDULER_TIMEOUT) {
             int32_t detail = host_header.sched_stall_detail.load(std::memory_order_acquire);
             LOG_ERROR(
                 "scheduler timeout sub_class=%s (detail=%d) completed=%d/%d running=%d ready=%d waiting=%d "

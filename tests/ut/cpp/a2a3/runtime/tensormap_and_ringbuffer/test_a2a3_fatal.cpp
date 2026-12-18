@@ -234,6 +234,15 @@ TEST(A2A3Fatal, ExplicitFatalRoutesThroughOps) {
     EXPECT_EQ(runtime.submit_calls, 0);
 }
 
+TEST(A2A3Fatal, ExplicitApplicationCodeIsPassedVerbatim) {
+    FakeRuntime runtime{};
+    runtime.ops = &kFakeOps;
+    RuntimeBindingGuard bind(reinterpret_cast<RuntimeContext *>(&runtime));
+    rt_report_fatal(9, "application supplied its own code");
+    EXPECT_TRUE(runtime.fatal);
+    EXPECT_EQ(runtime.last_fatal_code, 9);
+}
+
 TEST(A2A3Fatal, ScopeGuardForwardsModeUntilLexicalScopeExit) {
     FakeRuntime runtime{};
     runtime.ops = &kFakeOps;

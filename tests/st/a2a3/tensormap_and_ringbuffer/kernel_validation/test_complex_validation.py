@@ -43,14 +43,14 @@ pytestmark = [
             mode,
             marks=[
                 pytest.mark.platforms(["a2a3"] if mode == 4 else ["a2a3sim"] if code == 108 else ["a2a3", "a2a3sim"]),
-                *([pytest.mark.manual(["a2a3"])] if code != 106 or name not in ("deferred", "sdma") else []),
+                *([pytest.mark.manual(["a2a3"])] if code != 200302 or name not in ("deferred", "sdma") else []),
             ],
             id=f"{code}-{name}",
         )
-        for code in (0, 101, 102, 106, 108, 110, 111, 112)
+        for code in (0, 200501, 200502, 200302, 108, 110, 111, 112)
         for mode, name in enumerate(("spmd", "mix", "gated", "deferred", "sdma"))
         if code != 108 or mode != 4
-        if code not in (101, 102, 110, 111, 112) or mode == 4
+        if code not in (200501, 200502, 110, 111, 112) or mode == 4
     ],
 )
 def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeypatch, mode, code):
@@ -136,16 +136,16 @@ def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeyp
                 # different error after A. Neither may satisfy SDMA acceptance.
                 reason = "submission/injection witnesses" if code == 111 else "primary code"
                 with pytest.raises(AssertionError, match=reason):
-                    assert_sdma_failure(log, 3, 101)
+                    assert_sdma_failure(log, 3, 200501)
             expected_records, expected_primary = {
-                110: (4, 101),  # Failed event retains a second SDMA record.
-                111: (0, 102),  # No completion capacity for the first submit.
-                112: (3, 105),  # First submit succeeds, then the kernel reports INVALID_OUTPUT.
+                110: (4, 200501),  # Failed event retains a second SDMA record.
+                111: (0, 200502),  # No completion capacity for the first submit.
+                112: (3, 200301),  # First submit succeeds, then the kernel reports INVALID_OUTPUT.
             }.get(code, (3, code))
             assert_sdma_failure(log, expected_records, expected_primary)
             print("SDMA retirement witness", log)
         else:
-            assert "runtime_status=-106" in out + err, out + err
+            assert "runtime_status=-200302" in out + err, out + err
         if st_platform.endswith("sim"):
             assert "complete=1" in out + err, out + err
             assert_consumer_not_entered(out + err)

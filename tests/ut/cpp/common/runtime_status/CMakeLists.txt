@@ -9,14 +9,4 @@
 #
 # Tests for src/common/runtime_status/.
 #
-# The A2/A3 TMR header also exposes the optional kernel-validation codes.
-macro(runtime_status_case src)
-    simpler_ut_plain_case(${src}
-        INCLUDES
-            ${SIMPLER_SRC}/common
-            ${SIMPLER_SRC}/common/platform/include
-            ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/common
-        LABEL no_hardware ${ARGN})
-endmacro()
-
-simpler_ut_glob_cases(runtime_status_case)
+simpler_ut_runtime_case(tmr test_error_code_names.cpp NO_OBJS)
