@@ -96,7 +96,7 @@ static int release_upload_source(void *&source) {
     return rc;
 }
 
-static int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional = false) {
+int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional) {
     if (int rc = release_upload_source(slot.pending_upload_release); rc != 0) return rc;
     if (slot.runtime_upload_bytes >= upload_bytes) return 0;
     // Keep the prerequisites available if optional snapshot growth fails.

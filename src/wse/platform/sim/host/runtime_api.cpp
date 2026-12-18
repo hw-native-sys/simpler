@@ -370,17 +370,6 @@ static void *acquire_pooled_runtime_arena_wrapper(void *runner_ctx, uint32_t are
     return guarded_runner_call<&WseHostRunner::acquire_pooled_runtime_arena>(runner_ctx, nullptr, arena_bank);
 }
 
-// HBG materializes each run; the TMR prebuilt-image cache is not used by WSE.
-static bool lookup_prebuilt_runtime_arena_cache_wrapper(
-    void *, uint32_t, uint64_t, const void *, size_t, void **, void **, void **, size_t *, const void **, size_t *
-) {
-    return false;
-}
-
-static void mark_prebuilt_runtime_arena_cached_wrapper(
-    void *, uint32_t, uint64_t, const void *, size_t, void *, void *, void *, size_t, const void *, size_t
-) {}
-
 // One immutable function table is shared by all runners. Each HostApi value
 // binds it to a specific runner and immutable per-run slot/bank selection.
 
@@ -451,8 +440,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_pooled_gm_heap = acquire_pooled_gm_heap_wrapper,
     .acquire_pooled_gm_sm = acquire_pooled_gm_sm_wrapper,
     .acquire_pooled_runtime_arena = acquire_pooled_runtime_arena_wrapper,
-    .lookup_prebuilt_runtime_arena_cache = lookup_prebuilt_runtime_arena_cache_wrapper,
-    .mark_prebuilt_runtime_arena_cached = mark_prebuilt_runtime_arena_cached_wrapper,
+    .initialize_runtime_arena = nullptr,
     .upload_chip_callable_buffer = upload_chip_callable_buffer_wrapper,
     .get_chip_swimlane_level = nullptr,
     .get_pmu_enabled = get_pmu_enabled,

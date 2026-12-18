@@ -238,7 +238,7 @@ int SimDeviceRunnerBase::setup_static_arena(
     }
     ArenaBank &sm_bank = this->arena_bank(banks.sm);
     ArenaBank &image_bank = this->arena_bank(banks.image);
-    // Three independent device_malloc'd buffers: GM heap, shared memory, prebuilt
+    // Three independent device_malloc'd buffers: GM heap, shared memory, and
     // runtime arena. Split out from a single large allocation because the
     // combined size can exceed the device allocator's largest contiguous
     // block. Each arena commits exactly one region, so its base() is the
@@ -284,69 +284,24 @@ int SimDeviceRunnerBase::setup_static_arena(
         if (!fixed_heap) heap_bank.cached_gm_heap_size = 0;
         sm_bank.cached_gm_sm_size = 0;
         image_bank.cached_runtime_arena_size = 0;
-        prebuilt_runtime_arena_cache_valid_ = false;
-        prebuilt_runtime_arena_cache_key_.clear();
-        prebuilt_runtime_arena_cache_gm_heap_base_ = nullptr;
-        prebuilt_runtime_arena_cache_sm_base_ = nullptr;
-        prebuilt_runtime_arena_cache_runtime_arena_base_ = nullptr;
-        prebuilt_runtime_arena_cache_image_.clear();
+        image_bank.bootstrap_installed = false;
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (arena_changed) {
-        prebuilt_runtime_arena_cache_valid_ = false;
-        prebuilt_runtime_arena_cache_key_.clear();
-        prebuilt_runtime_arena_cache_gm_heap_base_ = nullptr;
-        prebuilt_runtime_arena_cache_sm_base_ = nullptr;
-        prebuilt_runtime_arena_cache_runtime_arena_base_ = nullptr;
-        prebuilt_runtime_arena_cache_image_.clear();
-    }
+    if (arena_changed) image_bank.bootstrap_installed = false;
     return 0;
 }
 
-bool SimDeviceRunnerBase::lookup_prebuilt_runtime_arena_cache(
-    uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-    void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-) const {
-    // The cache holds one entry and its bases point into bank 0, so any other
-    // bank must rebuild rather than be handed a region it does not own.
-    if (arena_bank != 0) return false;
-    if (!prebuilt_runtime_arena_cache_valid_ || prebuilt_runtime_arena_cache_hash_ != hash ||
-        prebuilt_runtime_arena_cache_key_.size() != key_size || key_data == nullptr || gm_heap_base == nullptr ||
-        sm_base == nullptr || runtime_arena_base == nullptr || runtime_off == nullptr || image_data == nullptr ||
-        image_size == nullptr) {
-        return false;
-    }
-    if (std::memcmp(prebuilt_runtime_arena_cache_key_.data(), key_data, key_size) != 0) {
-        return false;
-    }
-    *gm_heap_base = prebuilt_runtime_arena_cache_gm_heap_base_;
-    *sm_base = prebuilt_runtime_arena_cache_sm_base_;
-    *runtime_arena_base = prebuilt_runtime_arena_cache_runtime_arena_base_;
-    *runtime_off = prebuilt_runtime_arena_cache_runtime_off_;
-    *image_data = prebuilt_runtime_arena_cache_image_.data();
-    *image_size = prebuilt_runtime_arena_cache_image_.size();
-    return true;
-}
-
-void SimDeviceRunnerBase::mark_prebuilt_runtime_arena_cached(
-    uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-    void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
+int SimDeviceRunnerBase::initialize_runtime_arena(
+    uint32_t /*pipeline_slot*/, uint32_t bank, void *target, const void *bootstrap, size_t size
 ) {
-    // Single-entry cache owned by bank 0; see lookup_prebuilt_runtime_arena_cache.
-    if (arena_bank != 0) return;
-    prebuilt_runtime_arena_cache_valid_ = false;
-    prebuilt_runtime_arena_cache_hash_ = hash;
-    prebuilt_runtime_arena_cache_key_.assign(
-        static_cast<const uint8_t *>(key_data), static_cast<const uint8_t *>(key_data) + key_size
-    );
-    prebuilt_runtime_arena_cache_gm_heap_base_ = gm_heap_base;
-    prebuilt_runtime_arena_cache_sm_base_ = sm_base;
-    prebuilt_runtime_arena_cache_runtime_arena_base_ = runtime_arena_base;
-    prebuilt_runtime_arena_cache_runtime_off_ = runtime_off;
-    prebuilt_runtime_arena_cache_image_.assign(
-        static_cast<const uint8_t *>(image_data), static_cast<const uint8_t *>(image_data) + image_size
-    );
-    prebuilt_runtime_arena_cache_valid_ = true;
+    if (bank >= arena_banks_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &image = arena_bank(bank);
+    if (!image.runtime_pool.contains(target, size) || !bootstrap) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!image.bootstrap_installed) {
+        std::memcpy(target, bootstrap, size);
+        image.bootstrap_installed = true;
+    }
+    return 0;
 }
 
 void *SimDeviceRunnerBase::acquire_pooled_gm_heap(uint32_t arena_bank) {

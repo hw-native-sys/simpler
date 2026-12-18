@@ -57,7 +57,7 @@ enum class AicpuPhase : uint32_t {
     // OrchWindow opens): the per-run prep the scheduler threads spin-wait on. New
     // entries appended (not reordered) so existing slot indices stay stable.
     ConfigValidate,  // config_func() + arg-count validate
-    ArenaWire,       // select the TMR instance and recover an interrupted A2/A3 arena
+    ArenaWire,       // select the resident TMR instance or build it on first use and after interruption
     SmReset,         // SM/ring reset + finalize + bind, up to releasing the schedulers
     Count,
 };

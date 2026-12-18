@@ -748,8 +748,9 @@ DeviceRunnerBase::PrepareWorkspaceScope::PrepareWorkspaceScope(
 DeviceRunnerBase::PrepareWorkspaceScope::~PrepareWorkspaceScope() { workspace_selector.restore(previous_); }
 
 void DeviceRunnerBase::PrepareWorkspaceScope::set_run(
-    uint32_t pipeline_slot, const WorkspaceManager::Run &run
+    uint32_t pipeline_slot, const WorkspaceManager::Run &run, WorkspaceRun::RetirementOwner owner
 ) noexcept {
+    state_.owner = owner;
     state_.run = run;
     state_.pipeline_slot = pipeline_slot;
     state_.region = WorkspaceManager::staging_region(pipeline_slot);
@@ -866,12 +867,6 @@ public:
             announce_ctx
         };
         return kRegionCount;
-    }
-
-    bool owns_prebuilt_cache(uint32_t slot) const override { return slot == 0; }
-
-    PrebuiltRuntimeArenaCache *prebuilt_cache(uint32_t /*slot*/) override {
-        return &runner_->prebuilt_runtime_arena_cache_;
     }
 
     void withdraw_run_resource_proof(uint32_t slot) override { runner_->clear_run_resource_proof(slot); }
@@ -1446,45 +1441,6 @@ int DeviceRunnerBase::stage_launch_metadata(
 ) {
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     auto &slot = submission_storage_[pipeline_slot]->args;
-    if (slot.arena_initialization_enabled && count == 1 && regions != nullptr && !regions[0].execution_image &&
-        regions[0].device_target != nullptr && regions[0].host_source != nullptr && regions[0].bytes != 0) {
-        std::lock_guard<std::mutex> lock(native_run_mu_);
-        const auto &image = regions[0];
-        const bool cached =
-            prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes);
-        const bool ordered_tmr_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
-                                       std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
-                                       execution_mode_latch().is_latched() && !execution_mode_latch().is_kernel();
-        const bool deferred_kernel_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
-                                           std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
-                                           execution_mode_latch().is_kernel() && active_native_run_count_ == 1 &&
-                                           active_native_runs_[0].identity.pipeline_slot != pipeline_slot;
-        if (cached && prebuilt_runtime_arena_cache_.initialized() &&
-            (active_native_run_count_ == 0 || ordered_tmr_reuse || deferred_kernel_reuse)) {
-            // Ordered A3 TMR entry checks the device arena's recovery state after
-            // the predecessor boundary, so it needs no exclusive Host refresh.
-            // Kernel reuse is provisional until launch validates its ordered
-            // claim and the cache's exact identity and generation.
-            if (active_native_run_count_ == 0 || deferred_kernel_reuse)
-                slot.reused_arena_image = {image, prebuilt_runtime_arena_cache_.generation()};
-            return slot.staged_launch_metadata.prepare(nullptr, 0);
-        }
-        if (active_native_run_count_ == 0) {
-            invalidate_arena_initialization();
-            const int rc =
-                rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
-            if (rc == 0) {
-                // This proof records a completed initialization, independent of user-kernel execution.
-                if (cached) prebuilt_runtime_arena_cache_.mark_initialized();
-                else initialized_arena_image_ = image;
-                return slot.staged_launch_metadata.prepare(nullptr, 0);
-            }
-            if (rc != ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT) return rc;
-        }
-    }
-    // An ordered publication may be partial or may never execute. It does not
-    // establish a new synchronous-initialization proof.
-    invalidate_arena_initialization();
     std::shared_ptr<const RuntimeImageStorage> image_owner;
     if (regions != nullptr && pipeline_slot < run_image_stagings_.size()) {
         const auto &staging = run_image_stagings_[pipeline_slot];
@@ -1498,47 +1454,6 @@ int DeviceRunnerBase::stage_launch_metadata(
         }
     }
     return slot.staged_launch_metadata.prepare(regions, count, true, owner, std::move(image_owner));
-}
-
-void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
-    auto &args = submission_storage_[slot]->args;
-    args.arena_initialization_enabled = enabled;
-    args.reused_arena_image = {};
-    if (!enabled) invalidate_arena_initialization();
-    // Only a successful synchronous copy in this bind may certify its store.
-    initialized_arena_image_ = {};
-}
-
-int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
-    const auto &reuse = submission_storage_[slot]->args.reused_arena_image;
-    const auto &image = reuse.region;
-    if (image.device_target == nullptr) return 0;
-
-    // Ordinary prepare owns its reservation through launch. The cache's
-    // identity must still name that image, while a late result observer may
-    // have revoked initialization after physical retirement of a predecessor.
-    std::lock_guard<std::mutex> lock(native_run_mu_);
-    const bool sole_current = active_native_run_count_ == 1 && active_native_runs_[0].identity.pipeline_slot == slot;
-    // A second claim requires the newest predecessor's exact owner and
-    // NativeRunIdentity in try_acquire_native_run().
-    const bool ordered_kernel_pair = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
-                                     std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
-                                     execution_mode_latch().is_kernel() && active_native_run_count_ == 2 &&
-                                     active_native_runs_[1].identity.pipeline_slot == slot &&
-                                     active_native_runs_[0].identity.pipeline_slot != slot;
-    if ((!sole_current && !ordered_kernel_pair) || reuse.generation != prebuilt_runtime_arena_cache_.generation() ||
-        !prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes))
-        return PTO_RUNTIME_ERR_INVALID_STATE;
-    if (prebuilt_runtime_arena_cache_.initialized()) return 0;
-    // Refresh requires exclusive ownership after the predecessor retires.
-    if (ordered_kernel_pair) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
-
-    const int rc = rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
-    if (rc != 0) return rc;
-    if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
-    prebuilt_runtime_arena_cache_.mark_initialized();
-    return 0;
 }
 
 int DeviceRunnerBase::publish_graph_section(
@@ -1800,32 +1715,46 @@ void *DeviceRunnerBase::acquire_pooled_runtime_arena(uint32_t arena_bank) {
     return arena.base();
 }
 
-bool DeviceRunnerBase::lookup_prebuilt_runtime_arena_cache(
-    uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-    void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-) const {
-    // The cache holds one entry and its bases point into bank 0, so any other
-    // bank must rebuild rather than be handed a region it does not own.
-    if (arena_bank != 0) return false;
-    return prebuilt_runtime_arena_cache_.lookup(
-        hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off, image_data, image_size
-    );
-}
-
-void DeviceRunnerBase::mark_prebuilt_runtime_arena_cached(
-    uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-    void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
+int DeviceRunnerBase::initialize_runtime_arena(
+    uint32_t slot, uint32_t bank, void *target, const void *bootstrap, size_t size
 ) {
-    // Single-entry cache owned by bank 0; see lookup_prebuilt_runtime_arena_cache.
-    if (arena_bank != 0) return;
-    prebuilt_runtime_arena_cache_.store(
-        hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off, image_data, image_size
-    );
-    if (initialized_arena_image_.device_target == runtime_arena_base &&
-        initialized_arena_image_.host_source == image_data && initialized_arena_image_.bytes == image_size) {
-        prebuilt_runtime_arena_cache_.mark_initialized();
+    if (bank >= arena_banks_.size() || slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &image = *arena_bank(bank).runtime_pool;
+    if (!image.arena.contains(target, size) || !bootstrap) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    // The worker fixes the layout. Preparation never touches a resident
+    // instance, even if its predecessor has not finished using it.
+    const auto owner = workspace_prepare_state().owner;
+    if (image.bootstrap_owner) {
+        image.bootstrap_owner = owner;
+        return 0;
     }
-    initialized_arena_image_ = {};
+    if (execution_mode_latch().is_kernel()) {
+        // The registration stream stays outside caller recording. Finish the
+        // small, pinned upload before allowing a launch or recycling its source.
+        auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
+        auto &args = submission_storage_[slot]->args;
+        if (!stream || args.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (const int rc = reserve_upload_source(args, size); rc != 0) return rc;
+        std::memcpy(args.runtime_upload_source, bootstrap, size);
+        const int rc = initialize_private_storage(
+            stream, target, args.runtime_upload_source, size, timeout_config_.stream_sync_timeout_ms,
+            args.private_initialization_pending
+        );
+        if (rc != 0) {
+            // The workspace owns the destination. A failed enqueue may still
+            // have submitted DMA. Prove it idle before prepare can roll back.
+            if (args.private_initialization_pending) {
+                const int drain_rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
+                if (drain_rc != 0) mark_device_unusable(drain_rc);
+                else args.private_initialization_pending = false;
+            }
+            return rc;
+        }
+    } else if (const int rc = copy_to_device(target, bootstrap, size); rc != 0) {
+        return rc;
+    }
+    image.bootstrap_owner = owner;
+    return 0;
 }
 
 int DeviceRunnerBase::setup_static_arena(
@@ -1927,7 +1856,7 @@ int DeviceRunnerBase::setup_static_arena(
         release_heap_lease(pipeline_slot);
     }
     // Three independent device_malloc'd buffers: GM heap, shared memory,
-    // prebuilt runtime arena. Split out from a single large allocation because
+    // runtime arena. Split out from a single large allocation because
     // the combined size can exceed the device allocator's largest contiguous
     // block. Each arena commits exactly one region, so its base() is the
     // pooled pointer the caller wants.
@@ -1959,9 +1888,18 @@ int DeviceRunnerBase::setup_static_arena(
     });
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        // A worker orders complete uses of the fixed instance. Its predecessor
+        // may still hold the regions, but binding a successor writes none of them.
+        // Independent model recordings must retain their own three regions.
+        const auto &instance = arena_bank(banks.image).runtime_pool;
+        const bool ordered_instance = workspace_prepare_state().owner == WorkspaceRun::RetirementOwner::Worker &&
+                                      instance->bootstrap_owner == WorkspaceRun::RetirementOwner::Worker &&
+                                      runtime_arena_size == instance->cached_size &&
+                                      gm_heap_size == arena_bank(banks.heap).gm_heap->cached_size &&
+                                      gm_sm_size == arena_bank(banks.sm).gm_sm->cached_size;
         for (size_t i = 0; i < 3; ++i) {
             auto &region = arena_bank(bank_for_region(banks, i)).region(i);
-            if (region.use_count() <= 1) continue;
+            if (ordered_instance || region.use_count() <= 1) continue;
             // Bind only builds the next launch's host image. A retained run
             // can reuse the same write target until a larger layout is needed.
             if (i == 2 && shared_runtime_arena && runtime_arena_size != 0 && runtime_arena_size <= region->cached_size)
@@ -1977,7 +1915,6 @@ int DeviceRunnerBase::setup_static_arena(
             retired_prepared_regions_.push_back(std::move(retired));
             previous_regions.emplace_back(&region, region);
             region = std::move(next);
-            prebuilt_runtime_arena_cache_.invalidate();
         }
     }
     ArenaBank &heap_bank = arena_bank(banks.heap);
@@ -2034,19 +1971,14 @@ int DeviceRunnerBase::setup_static_arena(
     // before that sequence trims, because a block this transaction abandoned is
     // not recoverable while the claim still holds it.
     struct ArenaAttempt {
-        DeviceRunnerBase *runner;
         ArenaRegionRequest *requests;
         std::size_t count;
-        RegionBanks banks;
         BankArenaSetupOutcome outcome{};
-    } attempt{this, requests, kRegionCount, banks};
+    } attempt{requests, kRegionCount};
     const auto stage_bank = [](void *ctx) {
         auto *a = static_cast<ArenaAttempt *>(ctx);
         if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
-        a->outcome = run_bank_arena_setup(
-            a->requests, a->count, /*owns_prebuilt_cache=*/a->banks.image == 0,
-            &a->runner->prebuilt_runtime_arena_cache_, DeviceArena::kDefaultBaseAlign
-        );
+        a->outcome = run_bank_arena_setup(a->requests, a->count);
         if (a->outcome.rc == 0) return GrowthAttempt::Served;
         return classify_growth_refusal(workspace_prepare_state().last_refusal);
     };
@@ -2055,6 +1987,8 @@ int DeviceRunnerBase::setup_static_arena(
     );
     BankArenaSetupOutcome outcome = attempt.outcome;
     regions_committed = outcome.rc == 0;
+    // A new arena, SM or heap binding requires a fresh device construction.
+    if (outcome.transaction.changed_regions != 0) image_bank.runtime_pool->bootstrap_owner.reset();
     if (outcome.rc == 0 && workspace_.enabled()) {
         // Publication transferred ownership to the regions. A later reference
         // failure must not roll those current blocks back into obsolete storage.
@@ -3836,7 +3770,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     aicpu_dlopen_total_ = 0;
 
     // Release the three per-Worker pooled arenas (GM heap, shared memory, optional
-    // trb prebuilt runtime arena — each its own device_malloc). Must precede
+    // trb runtime arena — each its own device_malloc). Must precede
     // mem_alloc_.finalize() so the arenas free through the still-live
     // allocator, not after it.
     for (auto &bank : arena_banks_) {
@@ -3850,7 +3784,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             bank->runtime_pool->arena.release();
         }
     }
-    prebuilt_runtime_arena_cache_.invalidate();
     if (heap_pool_) {
         if (abandon_device_resources) {
             heap_pool_->abandon();
@@ -4029,6 +3962,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         bank->gm_heap->cached_size = 0;
         bank->gm_sm->cached_size = 0;
         bank->runtime_pool->cached_size = 0;
+        bank->runtime_pool->bootstrap_owner.reset();
     }
     if (abandon_device_resources) {
         LOG_WARN("Fatal teardown: host-side ownership cleared without further device calls");
@@ -4730,8 +4664,6 @@ int DeviceRunnerBase::prepare_caller_resources(PreparedExecution &prepared) {
     if (!caller_diagnostics_supported(prepared)) return PTO_RUNTIME_ERR_UNSUPPORTED;
     int rc = prepare_submission_resources(prepared);
     if (rc != 0) return rc;
-    // Another independent prepare may bind the same TMR arena before this run submits.
-    prebuilt_runtime_arena_cache_.invalidate();
     // The caller can start recording after prepare. Finish the private copy
     // before returning the handle, without binding or inspecting a caller stream.
     if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {

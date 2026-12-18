@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// Instance construction writes the local image and encodes its final addresses.
+// The first execution constructs the instance in the arena that owns it.
 // Execution reset preserves the instance's internal links.
 
 #include <stdlib.h>
@@ -115,11 +115,7 @@ bool SchedulerState::RingSchedState::init_data_from_layout(void *sm_dev_base, in
     dep_pool_snapshot_top.store(1, std::memory_order_relaxed);
 #endif
 
-    // Per-slot SM-side initialization (bind_ring + reset_for_reuse +
-    // fanin_count/active_mask zero) lives in SharedMemoryHandle::
-    // init_header_per_ring so the AICPU performs it during SM reset; host
-    // prebuilt-arena init skips SM access here.
-
+    // prepare_task initializes each slot before publication.
     return true;
 }
 
@@ -286,10 +282,6 @@ void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceAr
         );
     }
     ready_queue_wire_arena_pointers(&sched->early_sync_start_queue, arena, layout.off_early_sync_start_queue_slots);
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        sched->ring_sched_states[r].dep_pool.base =
-            static_cast<DepListEntry *>(arena.region_ptr(layout.off_dep_pool_entries[r]));
-    }
 }
 
 void SchedulerState::destroy() {
@@ -569,8 +561,7 @@ RuntimeArenaLayout runtime_reserve_layout(
 }
 
 RuntimeContext *runtime_init_instance(
-    DeviceArena &arena, DeviceArena &target, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base,
-    void *gm_heap_dev_base
+    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 ) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
     const auto &heap_sizes = layout.sizing.heap_sizes;
@@ -601,19 +592,16 @@ RuntimeContext *runtime_init_instance(
     static_assert(std::is_trivially_destructible_v<AICoreCompletionMailbox>);
     ::new (arena.region_ptr(layout.offsets.off_mailbox)) AICoreCompletionMailbox{};
 
-    rt->sm_handle = static_cast<SharedMemoryHandle *>(target.region_ptr(layout.offsets.off_sm_handle));
-    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(target.region_ptr(layout.offsets.off_mailbox));
-    auto *scheduler = static_cast<SchedulerState *>(
-        target.region_ptr(layout.offsets.off_runtime + offsetof(RuntimeContext, scheduler))
-    );
-    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, target, scheduler);
-    rt->scheduler.wire_arena_pointers(layout.offsets.sched, target);
+    rt->sm_handle = sm_wrap;
+    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(arena.region_ptr(layout.offsets.off_mailbox));
+    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, arena, &rt->scheduler);
+    rt->scheduler.wire_arena_pointers(layout.offsets.sched, arena);
     return rt;
 }
 
 RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
     return runtime_init_instance(
-        arena, arena, bootstrap.layout, MODE_EXECUTE, sm, reinterpret_cast<void *>(bootstrap.gm_heap_addr)
+        arena, bootstrap.layout, MODE_EXECUTE, sm, reinterpret_cast<void *>(bootstrap.gm_heap_addr)
     );
 }
 

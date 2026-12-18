@@ -92,9 +92,6 @@ struct TrimmableRunResourceSet {
      */
     ArenaRegionRequest *arena{nullptr};
     std::size_t arena_count{0};
-    /** Whether this set's bank owns the prebuilt runtime-image entry. */
-    bool owns_prebuilt_cache{false};
-    PrebuiltRuntimeArenaCache *prebuilt_cache{nullptr};
 };
 
 /** What one trim detached, and from where. */
@@ -176,8 +173,7 @@ inline RunResourceTrimOutcome trim_idle_run_resource_sets(
             // nothing, and the free that follows is a no-op for a block the
             // ledger owns. Nothing is staged, so there is no attempt to fail
             // and no state to roll back.
-            const BankArenaSetupOutcome arena_outcome =
-                run_bank_arena_setup(set.arena, set.arena_count, set.owns_prebuilt_cache, set.prebuilt_cache);
+            const BankArenaSetupOutcome arena_outcome = run_bank_arena_setup(set.arena, set.arena_count);
             if (arena_outcome.rc == 0 && arena_outcome.transaction.changed_regions != 0) trimmed_any = true;
         }
         if (!trimmed_any) continue;

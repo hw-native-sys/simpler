@@ -20,6 +20,7 @@ these obligations end.
 | Caller context, stream and external tensors | Caller-owned; valid through all recorded and in-flight uses. |
 | Callable code and registration | Simpler retains the actual callable lease; referenced code cannot be unregistered. Unrelated callables remain independent. |
 | Runtime descriptor and initial HBG execution image | Onboard Program and Kernel identify both sections by offset and length in the RTS launch packet. RTS retains the packet for replay. For eligible A5 caller-owned runs, the packet carries the image header and the submission generation owns the body on device, including for eager execution. |
+| TMR runtime arena, heap and shared memory | Each prepared run retains its addresses. The platform installs a [bootstrap](run-completion-fence.md#tmr-arena-lifetime) once per backing. AICPU constructs or resets the instance at each device entry. |
 | HBG writable execution arena | Simpler shares the current allocation across ordered runs. Each prepared run retains the allocation named by its launch packet. On A2/A3 the entry restores the runtime and shared headers, binds immutable task records in RTS storage, and initializes writable task slots. A5 restores the mutable task prefix before scheduling. |
 | A5 Calendar | Ordered prerequisite copies populate the Calendar tables in scheduler state. AICPU assembles the executable lanes there. The run retains this storage through lane retirement and PMU collection. |
 | Copy sources | Submission storage retains pinned sources and any private device snapshot for the lifetime of recorded copies and in-flight DMA. A retained model forces a new generation before another bind can write these buffers. |
@@ -84,8 +85,8 @@ caller-owned persistent tensors, immutable images or retained diagnostic evidenc
 
 ## Framework-owned runs
 
-A framework model ticket holds the submitted run directly. Prepare snapshots
-the execution image. The run owns the backing that the submission references
+A framework model ticket holds the submitted run directly. The run retains
+the backing referenced by the recorded descriptor and arguments
 while its pipeline slot can accept another run. A model destroy notification
 allows the framework to finalize each run after its last use. The same
 notification can serve multiple nodes in one model.

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,9 @@ public:
             arena(alloc, free_fn, ctx) {}
         DeviceArena arena;
         size_t cached_size{0};
+        // A worker can order more invocations against the same instance.
+        // A caller can retain and replay its instance independently.
+        std::optional<WorkspaceRun::RetirementOwner> bootstrap_owner;
     };
 
     struct ArenaBank {

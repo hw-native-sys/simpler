@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 #include "runtime_core.h"
 #include "runtime_status.h"
@@ -261,7 +262,7 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     std::memset(sm, 0, static_cast<size_t>(sm_size));
 
     std::vector<char> gm(static_cast<size_t>(total_heap));
-    RuntimeContext *rt = runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
     ASSERT_NE(rt, nullptr);
 
     EXPECT_EQ(rt->gm_heap_size, total_heap);
@@ -282,35 +283,37 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     }
 }
 
-TEST(RuntimeArenaLayout, PublishedReclaimPointersStayBoundAcrossExecutionResets) {
+TEST(RuntimeArenaLayout, ColdStartAndInterruptedReplayRestoreReclaimPublication) {
     uint64_t ws[CHIP_MAX_RING_DEPTH] = {16, 32, 64, 128};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {10 * 1024, 20 * 1024, 30 * 1024, 40 * 1024};
     int32_t dep_caps[CHIP_MAX_RING_DEPTH] = {4, 8, 16, 32};
     const uint64_t sm_size = SharedMemoryHandle::calculate_size_per_ring(ws);
 
-    DeviceArena source_arena;
-    RuntimeArenaLayout layout = runtime_reserve_layout(source_arena, ws, heaps, dep_caps);
-    ASSERT_NE(source_arena.commit(DeviceArena::kDefaultBaseAlign), nullptr);
-
+    DeviceArena arena;
+    const RuntimeArenaLayout layout = runtime_reserve_layout(arena, ws, heaps, dep_caps);
+    ASSERT_NE(arena.commit(), nullptr);
+    std::memset(arena.base(), 0xa5, arena.total_size());
     DeviceArena sm_arena;
     sm_arena.reserve(sm_size, CHIP_ALIGN_SIZE);
     void *sm = sm_arena.commit();
     ASSERT_NE(sm, nullptr);
-    std::vector<char> gm(100 * 1024);
-    DeviceArena relocated_arena;
-    RuntimeArenaLayout relocated_layout = runtime_reserve_layout(relocated_arena, ws, heaps, dep_caps);
-    ASSERT_EQ(relocated_layout.offsets.off_runtime, layout.offsets.off_runtime);
-    ASSERT_EQ(relocated_arena.total_size(), source_arena.total_size());
-    ASSERT_NE(relocated_arena.commit(DeviceArena::kDefaultBaseAlign), nullptr);
-    ASSERT_NE(runtime_init_instance(source_arena, relocated_arena, layout, MODE_EXECUTE, sm, gm.data()), nullptr);
-    std::memcpy(relocated_arena.base(), source_arena.base(), source_arena.total_size());
-    source_arena.release();
+    std::vector<char> gm(100 * 1024, 0x5a);
+    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
+    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(gm.data())};
 
-    auto *rt = static_cast<RuntimeContext *>(relocated_arena.region_ptr(layout.offsets.off_runtime));
-    ASSERT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
-    auto *request = &rt->scheduler.publication_request_mask;
-    auto *ack = &rt->scheduler.publication_ack_mask;
     for (int round = 0; round < 3; ++round) {
+        const bool ready = bootstrap->begin();
+        ASSERT_EQ(ready, round == 1);
+        auto *rt = ready ? static_cast<RuntimeContext *>(arena.region_ptr(layout.offsets.off_runtime)) :
+                           runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
+        ASSERT_NE(rt, nullptr);
+        ASSERT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
+        ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+        auto *request = &rt->scheduler.publication_request_mask;
+        auto *ack = &rt->scheduler.publication_ack_mask;
+        EXPECT_EQ(rt->scheduler.ready_queues[0].slots[0].sequence.load(), 0);
+        EXPECT_EQ(rt->gm_heap, gm.data());
+        EXPECT_EQ(gm.front(), 0x5a);
         EXPECT_EQ(request->load(), 0u);
         EXPECT_EQ(ack->load(), 0u);
         for (uint8_t r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
@@ -323,7 +326,14 @@ TEST(RuntimeArenaLayout, PublishedReclaimPointersStayBoundAcrossExecutionResets)
         }
         request->store(1);
         ack->store(2);
-        ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+        if (round == 1) {
+            // No successful terminal snapshot. Next use must distrust mutable state.
+            rt->scheduler.ready_queues[0].slots[0].sequence.store(19);
+            rt->prebuilt_layout = {};
+            rt->gm_heap = nullptr;
+        } else {
+            bootstrap->complete(true);
+        }
     }
 }
 
@@ -338,7 +348,7 @@ TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
 
     char sm = 0;
     char gm = 0;
-    EXPECT_EQ(runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
+    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
 
     OrchestratorState orch{};
     EXPECT_FALSE(orch.init_data_from_layout(layout.offsets.orch, runtime_arena, &sm, &gm, heaps, ws));

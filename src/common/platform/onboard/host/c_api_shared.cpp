@@ -602,34 +602,16 @@ static void *acquire_pooled_runtime_arena_wrapper(void *runner_ctx, uint32_t are
     }
 }
 
-static bool lookup_prebuilt_runtime_arena_cache_wrapper(
-    void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base,
-    void **sm_base, void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
+static int initialize_runtime_arena_wrapper(
+    void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
 ) {
-    if (runner_ctx == nullptr) return false;
+    if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->lookup_prebuilt_runtime_arena_cache(
-                arena_bank, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-                image_data, image_size
-            );
+            ->initialize_runtime_arena(pipeline_slot, arena_bank, target, bootstrap, size);
     } catch (...) {
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
-}
-
-static void mark_prebuilt_runtime_arena_cached_wrapper(
-    void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base,
-    void *sm_base, void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
-) {
-    if (runner_ctx == nullptr) return;
-    try {
-        static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->mark_prebuilt_runtime_arena_cached(
-                arena_bank, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-                image_data, image_size
-            );
-    } catch (...) {}
 }
 
 // One immutable function table is shared by all runners. Each HostApi value
@@ -724,8 +706,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_pooled_gm_heap = acquire_pooled_gm_heap_wrapper,
     .acquire_pooled_gm_sm = acquire_pooled_gm_sm_wrapper,
     .acquire_pooled_runtime_arena = acquire_pooled_runtime_arena_wrapper,
-    .lookup_prebuilt_runtime_arena_cache = lookup_prebuilt_runtime_arena_cache_wrapper,
-    .mark_prebuilt_runtime_arena_cached = mark_prebuilt_runtime_arena_cached_wrapper,
+    .initialize_runtime_arena = initialize_runtime_arena_wrapper,
     .upload_chip_callable_buffer = upload_chip_callable_buffer_wrapper,
     .get_chip_swimlane_level = get_chip_swimlane_level,
     .get_pmu_enabled = get_pmu_enabled,
@@ -2052,11 +2033,10 @@ static int prepare_native_run(
         // Take over the parked graph before attach or bind can fail.
         const bool retain_fixed_plan = !independent_preparation && supports_concurrent_native_prepare_ctx(ctx) ==
                                                                        PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
-        state->workspace = runner->adopt_run_plan_attempt(
-            state->descriptor.pipeline_slot, retain_fixed_plan,
-            independent_preparation ? WorkspaceRun::RetirementOwner::Caller : WorkspaceRun::RetirementOwner::Worker
-        );
-        workspace_scope->set_run(state->descriptor.pipeline_slot, state->workspace);
+        const auto owner =
+            independent_preparation ? WorkspaceRun::RetirementOwner::Caller : WorkspaceRun::RetirementOwner::Worker;
+        state->workspace = runner->adopt_run_plan_attempt(state->descriptor.pipeline_slot, retain_fixed_plan, owner);
+        workspace_scope->set_run(state->descriptor.pipeline_slot, state->workspace, owner);
         const bool overlaps_active_run = allow_prepared_successor && runner->native_run_active();
         state->trace_inv = trace_inv;
         state->trace_start_ns = trace_start_ns;
@@ -2180,11 +2160,6 @@ static int prepare_native_run(
         else if (rc == COMM_DOMAIN_URMA_CONFIG_INVALID) rc = PTO_RUNTIME_ERR_INTERNAL;
         if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
 
-        runner->configure_arena_initialization(
-            state->descriptor.pipeline_slot, runner->execution_mode_latch().is_latched() &&
-                                                 !DfxRunConfig::from(state->config).diagnostics_any() &&
-                                                 state->banks.image == 0
-        );
         {
             STRACE("chip.run.bind");
             rc = runner->bind_callable_to_runtime(
@@ -2563,19 +2538,6 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     LaunchProgress progress = LaunchProgress::NotStarted;
     try {
         rc = state->runner->enter_run_thread();
-        // Independent caller submissions retain their own prepared backing;
-        // their cache entry may already have been replaced by another node.
-        if (rc == 0 && !state->caller_prepared) {
-            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
-            // A matching image lost readiness while its predecessor still owns it.
-            // Decline only this join, before handing the prepared run to launch.
-            if (join != nullptr && kernel_mode && rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
-                state->prepared_execution->join = {};
-                state->runner->release_native_run(state);
-                state->runner_claimed = false;
-                return rc;
-            }
-        }
         if (rc == 0) {
             state->launch_not_started_proven = false;
             DeviceRunnerBase::LaunchOutcome launch =
@@ -2634,7 +2596,6 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         return rc;
     }
     if (rc != 0) {
-        state->runner->invalidate_arena_initialization();
         state->completion_rc = rc;
         if (state->active_execution != nullptr) {
             state->phase.store(NativeRunPhase::Running, std::memory_order_release);
@@ -2707,7 +2668,6 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
         return 0;
     }
     urma.verification = UrmaDrainState::FAILED;
-    state.runner->invalidate_arena_initialization();
     static constexpr const char *reasons[] = {
         "none",       "invalid-binding",    "invalid-workspace", "invalid-queue-metadata",
         "queue-read", "invalid-owner",      "invalid-queue",     "cqe-not-ready",
@@ -2977,7 +2937,6 @@ static int wait_native_run_result(DeviceContextHandle ctx, RuntimeHandle runtime
     } else if (state->completion_rc == 0) {
         state->completion_rc = drain.combined();
     }
-    if (state->completion_rc != 0) state->runner->invalidate_arena_initialization();
     state->result_observed = true;
     return finish_native_run_wait(*state, drain.physical_complete);
 }
@@ -3082,7 +3041,6 @@ int simpler_probe_run_retention(
             // drain, so it is what decides.
             successor->physical_complete = successor_drain.physical_complete;
             successor->completion_rc = report->successor_drain_rc;
-            if (successor->completion_rc != 0) successor->runner->invalidate_arena_initialization();
             successor->phase.store(NativeRunPhase::Complete, std::memory_order_release);
             emit_native_run_runner_wall(successor);
         }
@@ -3200,7 +3158,6 @@ static int finalize_native_run(
         note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     }
     state->completion_rc = execution_rc;
-    if ((launched || caller_submitted) && execution_rc != 0) state->runner->invalidate_arena_initialization();
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.

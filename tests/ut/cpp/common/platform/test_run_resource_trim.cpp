@@ -158,8 +158,6 @@ public:
     bool plan_live(uint32_t slot) const override { return admission.plan(slot).phase != Phase::None; }
     void *staging_backing(uint32_t slot) const override { return staging_[slot]; }
     void release_staging_backing(uint32_t slot) override { staging_[slot] = nullptr; }
-    bool owns_prebuilt_cache(uint32_t /*slot*/) const override { return false; }
-    PrebuiltRuntimeArenaCache *prebuilt_cache(uint32_t /*slot*/) override { return nullptr; }
     void withdraw_run_resource_proof(uint32_t slot) override { admission.clear_proven(slot); }
     int reclaim_obsolete() override { return ledger.reclaim_obsolete(); }
 
@@ -256,7 +254,7 @@ public:
             [](void *ctx) {
                 auto *a = static_cast<ArenaAttempt *>(ctx);
                 a->owner->last_refusal_ = WorkspaceManager::AcquireRefusal::None;
-                a->outcome = run_bank_arena_setup(a->requests, kRegionCount, false, nullptr, a->owner->base_align_);
+                a->outcome = run_bank_arena_setup(a->requests, kRegionCount, a->owner->base_align_);
                 if (a->outcome.rc == 0) return GrowthAttempt::Served;
                 return classify_growth_refusal(a->owner->last_refusal_);
             },
@@ -289,8 +287,7 @@ public:
     int commit_context_arena(std::size_t bank, const std::size_t (&sizes)[kRegionCount]) {
         plan_run_ = nullptr;
         std::array<ArenaRegionRequest, kRegionCount> requests = bank_requests(bank, sizes);
-        const BankArenaSetupOutcome outcome =
-            run_bank_arena_setup(requests.data(), kRegionCount, false, nullptr, base_align_);
+        const BankArenaSetupOutcome outcome = run_bank_arena_setup(requests.data(), kRegionCount, base_align_);
         if (outcome.rc != 0) return outcome.rc;
         for (std::size_t i = 0; i < kRegionCount; ++i) {
             if (!requests[i].arena->is_committed()) continue;

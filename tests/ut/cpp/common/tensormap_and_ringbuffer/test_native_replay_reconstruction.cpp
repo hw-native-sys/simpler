@@ -13,12 +13,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "runtime_core.h"
 #include "shared_memory.h"
 
-TEST(NativeReplayReconstruction, ResidentAndRepublishedImagesResetOnlyExecutionState) {
+TEST(NativeReplayReconstruction, ResidentAndRebuiltInstancesResetOnlyExecutionState) {
     uint64_t windows[CHIP_MAX_RING_DEPTH];
     uint64_t heaps[CHIP_MAX_RING_DEPTH];
     int32_t dependencies[CHIP_MAX_RING_DEPTH];
@@ -28,23 +29,26 @@ TEST(NativeReplayReconstruction, ResidentAndRepublishedImagesResetOnlyExecutionS
         dependencies[ring] = 4;
     }
     DeviceArena arena;
-    DeviceArena image;
-    const auto layout = runtime_reserve_layout(image, windows, heaps, dependencies);
-    ASSERT_NE(image.commit(), nullptr);
-    arena.reserve(image.total_size(), DeviceArena::kDefaultBaseAlign);
+    const auto layout = runtime_reserve_layout(arena, windows, heaps, dependencies);
     ASSERT_NE(arena.commit(), nullptr);
+    std::memset(arena.base(), 0xa5, arena.total_size());
     DeviceArena shared;
     const auto shared_bytes = SharedMemoryHandle::calculate_size_per_ring(windows);
     const auto offset = shared.reserve(shared_bytes, CHIP_ALIGN_SIZE);
     ASSERT_NE(shared.commit(), nullptr);
     void *const shared_base = shared.region_ptr(offset);
     std::vector<uint8_t> user_heap(CHIP_MAX_RING_DEPTH * 4096, 0x5a);
-    ASSERT_NE(runtime_init_instance(image, arena, layout, MODE_EXECUTE, shared_base, user_heap.data()), nullptr);
-    auto *runtime = static_cast<RuntimeContext *>(arena.region_ptr(layout.offsets.off_runtime));
-
+    auto *bootstrap = ::new (runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime))
+        RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(user_heap.data()), 0};
+    RuntimeContext *runtime = nullptr;
     for (int round = 0; round < 4; ++round) {
-        // Two executions per publication, followed by a replay at the same address.
-        if (round % 2 == 0) std::memcpy(arena.base(), image.base(), image.total_size());
+        const bool reuse = bootstrap->begin();
+        ASSERT_EQ(reuse, round == 1 || round == 3);
+        if (!reuse) {
+            runtime = runtime_rebuild_prebuilt_arena(arena, *bootstrap, shared_base);
+            ASSERT_NE(runtime, nullptr);
+        }
+        ASSERT_EQ(runtime, arena.region_ptr(layout.offsets.off_runtime));
         ASSERT_EQ(runtime->sm_handle, arena.region_ptr(layout.offsets.off_sm_handle));
         ASSERT_EQ(runtime->aicore_mailbox, arena.region_ptr(layout.offsets.off_mailbox));
         ASSERT_EQ(runtime->orchestrator.scheduler, &runtime->scheduler);
@@ -56,14 +60,14 @@ TEST(NativeReplayReconstruction, ResidentAndRepublishedImagesResetOnlyExecutionS
         );
         if (round == 1) {
             // Reject a different backing before modifying any execution state.
-            EXPECT_FALSE(runtime_reset_for_reuse(runtime, image.base()));
-            runtime->gm_heap = image.base();
+            EXPECT_FALSE(runtime_reset_for_reuse(runtime, arena.base()));
+            runtime->gm_heap = arena.base();
             EXPECT_FALSE(runtime_reset_for_reuse(runtime, shared_base));
             runtime->gm_heap = user_heap.data();
             EXPECT_EQ(runtime->sm_handle->header->orch_error_code.load(), 9);
             EXPECT_EQ(runtime->total_cycles, 99u);
         }
-        const uint64_t ticket = round % 2 == 0 ? 0 : 17;
+        const uint64_t ticket = reuse ? 17 : 0;
         ASSERT_TRUE(runtime_reset_for_reuse(runtime, shared_base));
         EXPECT_EQ(runtime->aicore_mailbox->head.load(), ticket);
         EXPECT_EQ(runtime->aicore_mailbox->tail.load(), ticket);
@@ -90,5 +94,8 @@ TEST(NativeReplayReconstruction, ResidentAndRepublishedImagesResetOnlyExecutionS
             runtime->scheduler.ring_sched_states[ring].last_task_alive = 7;
             runtime->scheduler.ring_sched_states[ring].advance_lock.store(1);
         }
+        // An interrupted invocation leaves ready clear. The next entry
+        // reconstructs the same allocation from the original bootstrap.
+        if (round != 1) bootstrap->complete(true);
     }
 }

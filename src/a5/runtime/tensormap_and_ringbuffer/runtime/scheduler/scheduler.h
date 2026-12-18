@@ -1418,21 +1418,12 @@ struct SchedulerState {
     static SchedulerLayout reserve_layout(DeviceArena &arena, int32_t dep_pool_capacity = CHIP_DEP_LIST_POOL_SIZE);
     static SchedulerLayout reserve_layout(DeviceArena &arena, const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]);
 
-    // Phase 3a: write everything *except* arena-internal pointer fields.
-    // `sm_dev_base` is the device address of the SM (only stored, never
-    // dereferenced here). Safe to call on a host arena that holds the
-    // prebuilt image buffer. (The orchestrator counterpart takes
-    // task_window_size for ring task_descriptors address arithmetic; the
-    // scheduler only needs the SM header / ring header base addresses,
-    // both window-size-independent.)
+    // Record the SM header addresses before the first SM reset.
     bool init_data_from_layout(const SchedulerLayout &layout, DeviceArena &arena, void *sm_dev_base);
     void reset_for_reuse();
 
-    // Bind queues and dependency pools to the target instance during construction.
-    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena, SchedulerState *target);
-    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena) {
-        wire_arena_pointers(layout, arena, this);
-    }
+    // Bind each queue to its slot array in this arena.
+    void wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena);
 
     // Forget per-region pointers; arena owns the backing memory.
     void destroy();

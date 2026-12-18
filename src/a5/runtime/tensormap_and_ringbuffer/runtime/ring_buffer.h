@@ -123,9 +123,7 @@ public:
     /**
      * Initialize the allocator with task ring and heap ring resources.
      *
-     * All pointer arguments are device addresses (live in SM / GM heap); this
-     * function only stores them, no dereferences, so it is safe to invoke
-     * from host code that constructs a prebuilt arena image.
+     * Store SM and heap addresses without reading the uninitialized SM counters.
      *
      * Production callers leave `initial_local_task_id` at 0: the SM ring
      * flow-control counters that current_index_ptr / last_alive_ptr point at

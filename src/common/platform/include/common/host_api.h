@@ -203,7 +203,7 @@ struct HostApiOps {
         size_t image_reference_count
     );
     // Commit the three pooled regions (GM heap, runtime shared memory, and
-    // prebuilt runtime arena) into the bank each one selects, as independent
+    // runtime arena) into the bank each one selects, as independent
     // device allocations. `runtime_arena_size == 0` skips the third region.
     // Idempotent on identical sizes; returns 0 on success, -1 on allocation
     // failure.
@@ -212,7 +212,7 @@ struct HostApiOps {
         size_t runtime_arena_size
     );
     // Return the per-Worker pooled pointer for the GM heap / runtime shared
-    // memory / prebuilt runtime arena. setup_static_arena must have already
+    // memory / runtime arena. setup_static_arena must have already
     // committed the relevant region; the returned pointer is owned by the
     // DeviceRunner and freed in `DeviceRunner::finalize()` — do NOT pass it
     // to device_free or record it as an owned tensor lease.
@@ -223,18 +223,10 @@ struct HostApiOps {
     void *(*acquire_pooled_gm_heap)(void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank);
     void *(*acquire_pooled_gm_sm)(void *runner_ctx, uint32_t arena_bank);
     void *(*acquire_pooled_runtime_arena)(void *runner_ctx, uint32_t arena_bank);
-    // Prebuilt runtime-arena image cache (trb): look up a previously built
-    // image by content hash, returning its pooled device bases + image bytes on
-    // a hit; and record a freshly built image so a later run with the same key
-    // can skip the rebuild. Populated on the trb path; unused by hbg.
-    bool (*lookup_prebuilt_runtime_arena_cache)(
-        void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size,
-        void **gm_heap_base, void **sm_base, void **runtime_arena_base, size_t *runtime_off, const void **image_data,
-        size_t *image_size
-    );
-    void (*mark_prebuilt_runtime_arena_cached)(
-        void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base,
-        void *sm_base, void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
+    // Copy the construction recipe once per runtime backing. The device owns
+    // the mutable state, including the recovery flag, after this returns.
+    int (*initialize_runtime_arena)(
+        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
     );
     // Single-shot upload of the entire ChipCallable buffer. `callable` is a
     // `const ChipCallable *` (declared void* to avoid pulling task_interface
@@ -530,23 +522,8 @@ public:
     }
     void *acquire_pooled_gm_sm() const { return ops_->acquire_pooled_gm_sm(runner_ctx_, banks_.sm); }
     void *acquire_pooled_runtime_arena() const { return ops_->acquire_pooled_runtime_arena(runner_ctx_, banks_.image); }
-    bool lookup_prebuilt_runtime_arena_cache(
-        uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-        void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-    ) const {
-        return ops_->lookup_prebuilt_runtime_arena_cache(
-            runner_ctx_, banks_.image, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-            image_data, image_size
-        );
-    }
-    void mark_prebuilt_runtime_arena_cached(
-        uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-        void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
-    ) const {
-        ops_->mark_prebuilt_runtime_arena_cached(
-            runner_ctx_, banks_.image, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-            image_data, image_size
-        );
+    int initialize_runtime_arena(void *target, const void *bootstrap, size_t size) const {
+        return ops_->initialize_runtime_arena(runner_ctx_, pipeline_slot_, banks_.image, target, bootstrap, size);
     }
     uint64_t upload_chip_callable_buffer(const void *callable) const {
         return ops_->upload_chip_callable_buffer(runner_ctx_, callable);

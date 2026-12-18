@@ -88,22 +88,16 @@ Check the required span for each graph. Across D live slots, sharing one
 heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
 of equal capacity.
 
-TMR declares its heap, shared memory and
-runtime image as scratch and delivers per-run task arguments. The runtime
-allocates or reuses the storage for each admitted run at prepare time.
-Prepared runs retain only their selected, committed regions. Heap, shared
-memory and runtime image have independent owners even when their bank number
-is the same; retaining one does not force replacement of the others.
-
-The host builds each TMR instance image for the selected arena, shared memory
-and heap addresses. Publishing that image, including replay at the same
-address, installs its internal pointers. Each invocation resets queue cursors,
-epochs, locks and completion state, then binds device operations and core
-counts. Retirement releases the invocation bindings. On A2/A3, an interrupted
-invocation leaves the instance unready and the next device user reconstructs
-it from the independent bootstrap recipe. The storage owner releases the
-backing once the last execution and graph references retire. The arena objects
-require no device-side destructor.
+TMR declares its GM heap, shared-memory rings and runtime arena as scratch.
+It delivers each run's task arguments separately. The host computes the
+layout from the worker's ring capacities and installs a small bootstrap in
+each new arena. The bootstrap holds the layout, heap address and initial
+readiness flag. The AICPU builds the instance directly in device memory
+on first use. A successful invocation leaves its internal pointers ready
+for reuse. Every invocation resets execution state and binds the current
+operations and core counts. If teardown was interrupted, the next device
+entry reconstructs the instance from the same bootstrap. See
+[TMR arena lifetime](design/run-completion-fence.md#tmr-arena-lifetime).
 
 Resource class and delivery carrier are separate. Kernel-mode Runtime control
 descriptors travel in RTS-owned AICPU launch arguments, with packet-relative offsets
@@ -129,11 +123,11 @@ know those buffers exist.
 
 A run is not only a device segment. It has:
 
-1. a host head: resolve arguments, acquire resources, build or stage the
-   runtime image, and publish the launch state;
-2. a device segment: the AICPU/AICore work submitted on the stream pair;
-3. a host tail: observe completion, validate results, copy back outputs, drain
-   DFX, release the runtime image and return the resource lease.
+1. The host resolves arguments, acquires resources and prepares the
+   runtime-specific launch state.
+2. The AICPU and AICore execute on their respective streams.
+3. The host observes completion, validates results, copies back outputs,
+   drains DFX and returns the resource lease.
 
 The host owns state across these phases. An execution slot may return to
 the pool before its caller receives the result. The retained handle keeps
@@ -157,14 +151,12 @@ run's whole-execution event on the device. If a required stream, borrow,
 diagnostic record or other resource is unavailable, the lane keeps FIFO
 order until progress is safe.
 
-On A2/A3 TMR, a Kernel successor may retain an already initialized arena image
-while one predecessor is active. Preparation records the exact image identity
-and cache generation; it does not upload into the predecessor's live arena.
-Launch must acquire an ordered claim naming the predecessor's owner and full
-run identity. It rechecks the image and generation before submission. A revoked
-initialization proof refuses a joined launch; only an exclusively owned arena
-can be refreshed. A replaced image is refused even after the predecessor retires.
-This does not enable arena reuse on A5 or HBG, or concurrent device execution.
+For TMR on both architectures, a successor can bind to the same scratch
+while the predecessor is active. Preparation leaves the existing bootstrap
+and device state intact. The predecessor's whole-operator boundary orders
+the successor's device entry before it can reset or reconstruct the instance.
+Caller-owned models retain their selected backing through the last recorded
+and in-flight use.
 
 On A2/A3, Kernel joined-launch readiness follows its context-owned hidden
 streams, not the Program stream pool. Stream readiness alone grants no storage ownership:
@@ -173,7 +165,7 @@ through completion and error cleanup. Framework adapters own any framework
 storage references and release callbacks; retaining a Python tensor wrapper is
 not a substitute for registering its storage with the native owner table.
 Captured submissions keep their caller-ordered publication and retained-model
-lifetime contract; the eager reuse check does not relax it.
+lifetime contract.
 
 The op-execute watchdog is not a reason to avoid queueing. It counts execution
 time, not time spent waiting behind another operation: on a2a3, three two-second

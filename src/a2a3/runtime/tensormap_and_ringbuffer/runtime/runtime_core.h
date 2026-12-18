@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "utils/device_arena.h"
 #include "runtime_types.h"
 #include "submit_types.h"
@@ -101,11 +103,7 @@ struct RuntimeOps {
     void (*scope_set_site)(const char *file, int line);
 };
 
-/**
- * Sizing half of the runtime-arena layout: the capacities that *define* the
- * layout (the input to runtime_reserve_layout). Stable per (callable_id, ring
- * config); re-read at AICPU boot to reconstruct ring/heap/dep-pool capacities.
- */
+// Per-ring capacities for this instance.
 struct ArenaSizingKey {
     uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]{};
     uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]{};
@@ -125,30 +123,23 @@ struct ArenaOffsets {
     size_t off_runtime{0};
     size_t off_mailbox{0};
 
-    // Total arena byte size post-commit. Used by host to size the prebuilt
-    // image buffer and as the rtMemcpy length.
+    // Total writable arena capacity, including the bootstrap record.
     size_t arena_size{0};
 };
 
-/**
- * Layout descriptor for the prebuilt runtime arena. Two named halves with
- * distinct lifetimes/semantics: `sizing` is the layout-defining input
- * (capacities + scheduler timeout), `offsets` is the computed sub-region
- * offsets + arena size. Produced once on the host by runtime_reserve_layout();
- * consumed by runtime_init_instance and per-execution reset.
- */
+// The host calculates every offset before publishing the bootstrap record.
 struct RuntimeArenaLayout {
     ArenaSizingKey sizing;
     ArenaOffsets offsets;
     PreparedRunLayout prepared;
 };
 
-// The recovery recipe is immutable across invocations, outside RuntimeContext
-// and all mutable pool ranges. Only the ready cache line is device-written.
+// A new allocation starts with ready = 0. The recipe survives interrupted
+// executions outside the mutable instance. Only the device updates ready.
 struct alignas(CHIP_ALIGN_SIZE) RuntimeArenaBootstrap {
     RuntimeArenaLayout layout;
     uint64_t gm_heap_addr;
-    alignas(CHIP_ALIGN_SIZE) uint32_t ready;
+    alignas(CHIP_ALIGN_SIZE) uint32_t ready{0};
 
     bool begin() {
         const bool was_ready = ready == 1;
@@ -215,12 +206,10 @@ RuntimeArenaLayout runtime_reserve_layout(
     const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]
 );
 
-// Construct in local storage with all links pointing into the final target.
-// Both arenas refer to the same memory for in-place recovery. The instance
-// owns no external allocations and expires with its last backing owner.
+// Construct all instance state in place before its first use or after an
+// interrupted execution. The instance expires with its arena.
 RuntimeContext *runtime_init_instance(
-    DeviceArena &arena, DeviceArena &target, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base,
-    void *gm_heap_dev_base
+    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 );
 
 // With exclusive access, check the selected backing and restart this invocation.

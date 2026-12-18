@@ -94,13 +94,6 @@ struct SlotPersistentArgs {
 
     // Bind hands owned metadata values to prepare; launch consumes them once.
     RuntimeLaunchMetadata staged_launch_metadata;
-    bool arena_initialization_enabled{false};
-    // Non-owning cache identity when an idle bind reused the initialized arena.
-    struct ReusedArenaImage {
-        HostMetadataRegion region{};
-        uint64_t generation{0};
-    } reused_arena_image{};
-
     RuntimeSharedState *shared_state{nullptr};
     uint64_t shared_state_generation{0};
     // Initialization precedes use and never overwrites a live core report.
@@ -345,10 +338,13 @@ private:
  * that outlives the DMA reader. Success means the descriptor is ordered before
  * the fork event and both kernels; it does not mean the DMA has completed.
  * Any attempted copy marks the transaction sink before entering RTS, so a
- * failure cannot acquire a no-submission receipt. A cache hit queues no copy.
+ * failure cannot acquire a no-submission receipt.
  * An already-published run is an idempotent no-op.
  */
 int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink);
+
+// Reserve the pinned source for an initialization or launch upload.
+int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional = false);
 
 /**
  * Reserve shared worker state and initialize its reports once.

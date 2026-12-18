@@ -262,7 +262,7 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
 
     std::memset(runtime_arena.base(), 0xA5, runtime_arena.total_size());
     std::vector<char> gm(static_cast<size_t>(total_heap));
-    RuntimeContext *rt = runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
     ASSERT_NE(rt, nullptr);
 
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0);
@@ -283,7 +283,7 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     rt->aicore_mailbox->head.store(7);
     rt->aicore_mailbox->tail.store(7);
     rt->aicore_mailbox->entries[0].seq.store(7);
-    rt = runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
     ASSERT_EQ(rt, original);
     EXPECT_EQ(rt->total_cycles, 0);
     EXPECT_EQ(rt->gm_heap_size, total_heap);
@@ -303,7 +303,7 @@ TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
 
     char sm = 0;
     char gm = 0;
-    EXPECT_EQ(runtime_init_instance(runtime_arena, runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
+    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
 
     OrchestratorState orch{};
     EXPECT_FALSE(orch.init_data_from_layout(layout.offsets.orch, runtime_arena, &sm, &gm, heaps, ws));

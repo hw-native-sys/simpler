@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #endif
 
+#include "aicpu/cache_maintenance.h"
 #include "aicpu/device_time.h"
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
@@ -165,8 +166,8 @@ struct AicpuExecutor {
     std::atomic<int32_t> normal_path_claims_{0};
     RunTerminalPublisher terminal_publisher_;
 
-    // Non-owning view used only to reconstruct an interrupted instance in place.
-    DeviceArena recovery_arena_;
+    // Non-owning view for first use and recovery. Keep the region table off the AICPU stack.
+    DeviceArena instance_arena_;
 
     // Entry-arg ChipTaskArgs built (via create_from_entry_storage) from get_orch_args()
     // before scheduler init; consumed by the (*p_func)(orch_args_cached_) below.
@@ -694,14 +695,15 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             sm_ptr = runtime->get_gm_sm_ptr();
         }
 
-        // Each published image already contains the target instance's internal addresses.
+        // The host publishes the recipe once. First use and interrupted runs share the same construction path.
         {
             AicpuPhaseScope select_instance(AicpuPhase::ArenaWire);
             void *prebuilt_arena = runtime->get_prebuilt_arena_base();
             size_t off_runtime = runtime->get_prebuilt_runtime_offset();
-            if (prebuilt_arena == nullptr ||
-                reinterpret_cast<uintptr_t>(prebuilt_arena) % DeviceArena::kDefaultBaseAlign != 0) {
-                LOG_ERROR("Thread %d: invalid prebuilt arena base", thread_idx);
+            if (prebuilt_arena == nullptr || sm_ptr == nullptr ||
+                reinterpret_cast<uintptr_t>(prebuilt_arena) % DeviceArena::kDefaultBaseAlign != 0 ||
+                off_runtime < sizeof(RuntimeArenaBootstrap) || off_runtime % CHIP_ALIGN_SIZE != 0) {
+                LOG_ERROR("Thread %d: invalid runtime arena descriptor", thread_idx);
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
@@ -715,11 +717,11 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             if (ready) {
                 rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(prebuilt_arena) + off_runtime);
             } else {
-                recovery_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
-                rt = runtime_rebuild_prebuilt_arena(recovery_arena_, *bootstrap, sm_ptr);
+                instance_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
+                rt = runtime_rebuild_prebuilt_arena(instance_arena_, *bootstrap, sm_ptr);
             }
             if (rt == nullptr) {
-                LOG_ERROR("Thread %d: prebuilt arena recovery failed", thread_idx);
+                LOG_ERROR("Thread %d: runtime instance construction failed", thread_idx);
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
