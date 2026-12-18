@@ -767,6 +767,27 @@ TEST(EarlyLaunchAdmission, SuccessHeldCallbackRejectsDirectControlWithoutWaiting
     h.orch.resolve_held_run(second, true);
 }
 
+TEST(EarlyLaunchAdmission, DirectControlChecksHoldsOnlyThroughTheCallingRun) {
+    EarlyLaunchHarness h(3);
+    const auto first = h.build_closed_run(101);
+    const auto held = h.orch.begin_run(true);
+    h.orch.close_run_submission(held);
+    const auto last = h.orch.begin_run();
+    EXPECT_NO_THROW(h.orch.await_run_admission(first.id));
+    auto waiting = std::async(std::launch::async, [&] {
+        h.orch.await_run_admission(last);
+    });
+    // Always let the FIFO drain, even if admission blocked on the held run.
+    const auto status = waiting.wait_for(std::chrono::seconds(5));
+    h.accept(first);
+    h.complete(first);
+    h.orch.resolve_held_run(held, true);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_THROW(waiting.get(), std::logic_error);
+    EXPECT_NO_THROW(h.orch.await_run_admission(last));
+    h.orch.close_run_submission(last);
+}
+
 TEST(EarlyLaunchAdmission, IdleSuccessHeldHeadHasPreparablePrefixWithoutActivation) {
     EarlyLaunchHarness h(3);
     std::vector<RunId> ids;
