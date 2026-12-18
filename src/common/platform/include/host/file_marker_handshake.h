@@ -355,10 +355,11 @@ inline Result retire_allocation(
         if (!result.ok()) return result;
     }
     // Every release-barrier reader has departed; no rank reads consumed markers after publishing its own.
-    constexpr std::array<const char *, 12> phases{"fabric_announce", "fabric_ready",     "ipc_announce",
+    constexpr std::array<const char *, 13> phases{"fabric_announce", "fabric_ready",     "ipc_announce",
                                                   "ipc_p2p_ready",   "p2p_ready",        "host_ready",
                                                   "host_failed",     "host_window",      "host_mapped",
-                                                  "release",         "release_consumed", "rdma_failed"};
+                                                  "release",         "release_consumed", "rdma_failed",
+                                                  "device_failed"};
     Result result;
     for (const auto *phase : phases) {
         for (int peer = 0; peer < nranks; ++peer) {

@@ -520,7 +520,7 @@ symmetric window is realized:
 
 | Aspect | Sim | HCCL (onboard) |
 | ------ | --- | -------------- |
-| Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA and RDMA use peer MRs |
+| Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA Device windows use 2 MiB VMM huge pages; A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
 | Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR and A5) resources. |
@@ -1037,8 +1037,24 @@ The workspace coverage is split by platform and execution layer:
 | Simulation | Communication windows and zero backend descriptors | Existing domain/window tests; explicit nonempty engine selections are rejected |
 
 A5 URMA requires a dedicated domain. Its Device window exposes only the local
-HBM base in `windowsIn[rankId]`. Every peer slot is zero. URMA kernels add the
-local tensor's byte offset to the peer MR base from the URMA workspace.
+HBM base in `windowsIn[rankId]`. Every peer slot is zero. Onboard A5 URMA
+Device-source windows allocate VMM storage with `ACL_HBM_MEM_HUGE` and reserve
+VA with `HUGE_PAGE_TYPE`, require a 2 MiB allocation granularity with
+overflow-checked alignment, and verify
+`aclrtPointerGetAttributes(localBuf, &attrs).pageSize == 2 MiB` after mapping
+and before `aclrtMemset` and announcement. Granularity or page-size failures do
+not fall back to normal pages; any already-acquired `localBuf` and `own_handle`
+remain owned by the allocation record until the parent aborts all ranks through
+`comm_abort_domain_windows`. `requested_window_size` and `CommBufferSpec`
+logical bounds keep the caller's requested size, while `mapping_size`,
+`ctx.winSize`, `aclrtMemset`, `req.symmetricBytes`, and `actual_window_size`
+use the 2 MiB-aligned size. Peer-mapped domains (which also reject zero
+granularity and align-up overflow without changing their normal-page policy),
+`comm_alloc_windows`, RDMA low-segment allocations, Host-source windows, and
+`init_urma_workspace` (`ACL_MEM_MALLOC_HUGE_FIRST`) keep their normal-page or
+existing allocation policies. URMA
+kernels add the local tensor's byte offset to the peer MR base from the URMA
+workspace.
 Cross-rank MTE and SDMA transfers require mapped peer windows in a separate
 domain. Domain allocation rejects any combination of URMA and another engine.
 When migrating a mixed SDMA/URMA kernel, order the transfers so that cross-card
@@ -1222,7 +1238,15 @@ ceases reading that allocation's handshake files. Subset domain rank zero waits
 for all ACKs and deletes the exact allocation/token's announce, readiness,
 release and ACK paths. A failed allocation stops admission until the parent
 joins the initializers and confirms the local abort; requests rejected by every
-rank before acquiring resources permit an immediate retry. Abort does not enter a
+rank before acquiring resources permit an immediate retry with a fresh
+`allocation_id`. For multi-rank A5
+Device-domain allocations, prepare failures (including URMA huge-page
+validation and AIV-count preflight failures) publish an
+`allocation_id + run_token`-scoped `device_failed` marker polled by
+`domain_read_announce`, the peer-access status poll, and the `p2p_ready`
+barrier so peers abort without waiting for the 30s/60s/120s timeout, without
+setting `h->cleanup_failed`, and without affecting a subsequent
+`allocation_id`. Abort does not enter a
 marker collective. Confirmation clears only that allocation's pending failure;
 bootstrap and release failures remain latched across unrelated aborts.
 Failed release or retirement keeps admission stopped. On A5, a marker unlink

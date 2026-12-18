@@ -117,6 +117,7 @@ def build_host_resource_binary(build, *, ccu_backend=False):
             *backend_libraries,
             "-ldl",
             "-lrt",
+            "-pthread",
             "-o",
             str(binary),
         ],
@@ -254,6 +255,41 @@ def test_init_rollback_free_failure_retains_owner(host_resource_binary, engine, 
 @pytest.mark.parametrize("scenario", ["init_rdma_dbcos_fail", "init_urma_alloc_fail"])
 def test_init_partial_failure_retains_owner(host_resource_binary, scenario):
     subprocess.run([str(host_resource_binary), scenario], check=True, timeout=20)
+
+
+@pytest.mark.requires_toolkit
+@pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "urma_hugepage_512k",
+        "urma_hugepage_1m",
+        "urma_hugepage_2m",
+        "urma_hugepage_2m_plus_1",
+        "urma_non_urma_unchanged",
+        "urma_hp_gran_zero",
+        "urma_hp_gran_4k",
+        "urma_hp_gran_1m",
+        "urma_hp_gran_error",
+        "urma_hp_align_overflow",
+        "non_urma_gran_zero",
+        "urma_hp_malloc_physical_fail",
+        "urma_hp_reserve_fail",
+        "urma_hp_map_fail",
+        "urma_hp_attr_error",
+        "urma_hp_attr_4k",
+        "urma_hp_attr_4m",
+        "urma_hp_attr_zero",
+        "device_fast_fail_announce",
+        "device_fast_fail_barrier",
+        "device_fast_fail_peer_status",
+        "device_fast_fail_preflight",
+        "device_fast_fail_token_isolation",
+    ],
+)
+def test_urma_device_domain_hugepage_and_fast_fail(host_resource_binary, scenario):
+    timeout = 5 if scenario.startswith("device_fast_fail_") else 20
+    subprocess.run([str(host_resource_binary), scenario], check=True, timeout=timeout)
 
 
 @pytest.fixture(scope="module")

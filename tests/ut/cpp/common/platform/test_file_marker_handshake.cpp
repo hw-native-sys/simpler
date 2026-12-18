@@ -301,7 +301,7 @@ TEST(FileMarkerHandshakeTest, RepeatedAllocationsRetireExactlyTheirFiles) {
         for (int rank = 0; rank < 2; ++rank) {
             for (const auto *phase :
                  {"fabric_announce", "fabric_ready", "host_ready", "host_failed", "host_window", "host_mapped",
-                  "release", "rdma_0", "rdma_1", "rdma_2", "rdma_failed"}) {
+                  "release", "rdma_0", "rdma_1", "rdma_2", "rdma_failed", "device_failed"}) {
                 ASSERT_TRUE(
                     file_marker_handshake::publish_marker(
                         file_marker_handshake::marker_path(root, 17, prefix + phase, rank)
