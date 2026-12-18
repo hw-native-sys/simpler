@@ -130,16 +130,19 @@ bool build_range_calendar(
 );
 
 // Selected plans are immutable once published. Phase and Graph storage is borrowed only for this call.
+// Full-image range_images admission requires a non-zero published outer_plan_uid; passing 0 skips
+// full-image admission while still reusing and retaining per-phase templates by plan_uid.
 bool build_cached_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
+    uint64_t outer_plan_uid = 0
 );
 
 // Zero-copy variant shared by both ordinary and Graph submissions:
-// - When cache != nullptr, !inputs.empty(), and every phase is cacheable and non-sampling, returns
+// - With a cache and a published outer_plan_uid, non-empty inputs with only cacheable, non-sampling phases return
 //   the immutable image in *out_cached (leaving *out_owned untouched) on both cache hits and
 //   cacheable first-build misses.
-// - On bypassed builds (cache == nullptr, inputs.empty(), or any !cacheable / sampling phase),
+// - On bypassed builds (no cache or outer plan, empty inputs, or any non-cacheable or sampling phase),
 //   populates *out_owned and clears *out_cached.
 // - If expected_plan_eviction_generation is provided (or snapshotted before lock-free assembly)
 //   and cache->plan_eviction_generation advances before writeback, the built image is still
@@ -148,7 +151,7 @@ bool build_cached_range_calendar(
 bool build_cached_range_calendar_shared(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
+    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid,
     const uint64_t *expected_plan_eviction_generation = nullptr
 );
 

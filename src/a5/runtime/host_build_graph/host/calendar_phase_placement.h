@@ -12,12 +12,17 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
-#include "calendar_phase_group.h"
+#include "calendar_cache.h"
 
 namespace simpler::percounter::calendar_phase_detail {
+
+inline constexpr uint64_t INVALID_PHASE_SCORE = UINT64_MAX / 4;
 
 inline void apply_ordinary_placement(
     const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions, std::vector<CalendarPhase> &phases
@@ -298,132 +303,156 @@ PhaseMoveStats refine_single_phase_moves(
     return result;
 }
 
-// Graphs retain their order. Move ordinary tasks only within their dependency
-// windows, and rescore the available lanes after changing phase membership.
-inline void use_sampled_ordinary_placement(
-    CalendarCache &cache, uint64_t signature, const std::vector<TaskInput> &outer, const GraphPlanInput &graph,
-    uint32_t clusters, std::vector<CalendarPhase> &phases, const CalendarPhaseGroup *group = nullptr
-) {
-    const std::unique_lock<std::mutex> lock(cache.mutex);
-    const auto *cached = cache.ordinary_phase_placements.find_and_touch(signature);
-    const auto use_independent = [&] {
-        if (cached == nullptr) return false;
-        apply_ordinary_placement(outer, *cached, phases);
-        return true;
-    };
-    if (group == nullptr && use_independent()) return;
+struct OrdinaryPhaseLayout {
     std::vector<uint32_t> slots;
-    std::vector<uint32_t> positions(outer.size(), UINT32_MAX);
-    std::vector<uint32_t> dependency_phases(outer.size(), 0);
+    std::vector<uint32_t> positions;
+    std::vector<uint32_t> dependency_phases;
+};
+
+inline OrdinaryPhaseLayout describe_initial_ordinary_phases(
+    const std::vector<TaskInput> &outer, const GraphPlanInput &graph, const std::vector<CalendarPhase> &phases
+) {
+    OrdinaryPhaseLayout layout;
+    layout.positions.assign(outer.size(), UINT32_MAX);
+    layout.dependency_phases.resize(outer.size());
     for (uint32_t p = 0; p < phases.size(); ++p) {
         const auto &phase = phases[p];
         if (phase.invocation >= 0) {
-            dependency_phases[graph.invocations[phase.invocation].shell_task_id] = p;
+            if (graph.invocations != nullptr && static_cast<size_t>(phase.invocation) < graph.invocation_count) {
+                layout.dependency_phases[graph.invocations[phase.invocation].shell_task_id] = p;
+            }
             continue;
         }
-        slots.push_back(p);
+        layout.slots.push_back(p);
         for (uint32_t id : phase.task_ids) {
-            dependency_phases[id] = p;
-            positions[id] = p;
+            layout.dependency_phases[id] = p;
+            layout.positions[id] = p;
         }
     }
-    if (slots.size() < 2) {
-        if (group == nullptr) {
-            cache.ordinary_phase_placements.try_emplace(signature);
-            return;
+    return layout;
+}
+
+// The search scores ordinary tasks only. Graph bodies stay with the live bind until a move is accepted.
+inline std::vector<CalendarPhase> proposed_ordinary_phases(
+    const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions,
+    const std::vector<CalendarPhase> &phases
+) {
+    std::vector<CalendarPhase> proposed(phases.size());
+    for (size_t p = 0; p < phases.size(); ++p) {
+        proposed[p].invocation = phases[p].invocation;
+        proposed[p].phase_exit_sync = phases[p].phase_exit_sync;
+        proposed[p].allow_cross_group_handoffs = phases[p].allow_cross_group_handoffs;
+    }
+    apply_ordinary_placement(outer, positions, proposed);
+    return proposed;
+}
+
+inline bool slice_ordinary_task_costs(
+    const std::vector<TaskInput> &outer, const std::vector<CalendarPhase> &phases, const std::vector<uint32_t> &slots,
+    const std::vector<std::vector<CalendarRowCost>> &costs_by_slot,
+    std::vector<std::vector<CalendarRowCost>> *task_costs_out
+) {
+    if (costs_by_slot.size() != slots.size()) return false;
+    task_costs_out->assign(outer.size(), {});
+    for (size_t s = 0; s < slots.size(); ++s) {
+        const auto &phase = phases[slots[s]];
+        const auto &costs = costs_by_slot[s];
+        size_t offset = 0;
+        for (uint32_t id : phase.task_ids) {
+            if (outer[id].inline_completed) continue;
+            const size_t count = static_cast<size_t>(outer[id].block_num) * outer[id].subtask_count;
+            if (count > costs.size() - offset) return false;
+            (*task_costs_out)[id].assign(costs.begin() + offset, costs.begin() + offset + count);
+            offset += count;
         }
-        const auto *collective = cache.collective_phase_placements.find_and_touch({signature, group->group_id});
-        const bool selected = collective != nullptr;
-        const uint64_t membership =
-            selected ? membership_fingerprint(collective->empty() ? positions : *collective) : 0;
-        const auto status = exchange_phase_status(
-            *group, phase_group_shape(outer, positions, dependency_phases, slots), outer.size(), slots.size(), false,
-            selected, membership
+        if (offset != costs.size()) return false;
+    }
+    return true;
+}
+
+inline void log_phase_placement_moves(
+    const PhaseMoveStats &greedy, const PhaseMoveStats &paired, const PhaseMoveStats &refinement
+) {
+    LOG_TIMING(
+        "A5 calendar: phase placement moved=%u rescores=%u estimated_cycles=%" PRIu64, greedy.moves, greedy.rescores,
+        greedy.savings
+    );
+    if (paired.pair_checks != 0) {
+        LOG_TIMING(
+            "A5 calendar: paired phase moves=%u rescores=%u pair_checks=%u estimated_cycles=%" PRIu64, paired.moves,
+            paired.rescores, paired.pair_checks, paired.savings
         );
-        if (!status.compatible) {
-            if (use_independent()) return;
-            cache.ordinary_phase_placements.try_emplace(signature);
-        } else if (status.selected) {
-            apply_ordinary_placement(outer, *collective, phases);
-        }
-        return;
     }
-    const auto initial = positions;
-    const auto initial_dependencies = dependency_phases;
-    std::vector<std::vector<CalendarRowCost>> task_costs(outer.size());
-    std::vector<const SampledCalendar *> samples(phases.size());
-    // Cross-phase ordinary placement requires simultaneous cost samples for every
-    // ordinary phase in the bind. When a bind exceeds the OUTER plan partition
-    // capacity, skip cross-phase re-placement cleanly without thrashing OUTER LRU
-    // entries while still participating in any multi-rank status exchange below.
-    const bool fits_outer_cache = slots.size() <= cache.plans.max_entries(CalendarKeyKind::OUTER);
-    bool ready = slots.size() >= 2 && fits_outer_cache;
-    if (ready) {
-        for (auto p : slots) {
-            const auto &phase = phases[p];
-            const auto *entry = cache.plans.find_and_touch(make_ordinary_phase_key(signature, phase));
-            if (entry == nullptr || entry->costs.empty()) {
-                ready = false;
+    if (refinement.rescores != 0) {
+        LOG_TIMING(
+            "A5 calendar: single phase refinement moved=%u rescores=%u estimated_cycles=%" PRIu64, refinement.moves,
+            refinement.rescores, refinement.savings
+        );
+    }
+}
+
+struct OrdinaryPlacementResult {
+    std::vector<std::shared_ptr<const CalendarPlan>> plans;
+    uint64_t cycles{0};
+};
+
+inline bool build_trained_ordinary_plans_for_placed_phases(
+    const std::vector<CalendarPhase> &initial_phases, const std::vector<uint32_t> &initial_slots,
+    const std::vector<std::shared_ptr<const CalendarPlan>> &initial_plans,
+    const std::vector<CalendarPhase> &placed_phases, uint32_t clusters,
+    const std::vector<std::vector<CalendarRowCost>> &task_costs, uint64_t log_key_id,
+    std::chrono::steady_clock::time_point training_start, OrdinaryPlacementResult &result
+) {
+    result = {};
+    for (const auto &phase : placed_phases) {
+        if (phase.invocation >= 0) continue;
+        std::shared_ptr<const CalendarPlan> plan;
+        for (size_t s = 0; s < initial_slots.size(); ++s) {
+            const auto &orig = initial_phases[initial_slots[s]];
+            if (orig.task_ids == phase.task_ids && orig.phase_exit_sync == phase.phase_exit_sync &&
+                orig.allow_cross_group_handoffs == phase.allow_cross_group_handoffs) {
+                plan = initial_plans[s];
                 break;
             }
-            samples[p] = entry;
-            const auto &costs = entry->costs;
-            size_t offset = 0;
-            for (uint32_t id : phase.task_ids) {
-                const size_t count = static_cast<size_t>(outer[id].block_num) * outer[id].subtask_count;
-                if (count > costs.size() - offset) {
-                    ready = false;
-                    break;
-                }
-                task_costs[id].assign(costs.begin() + offset, costs.begin() + offset + count);
-                offset += count;
-            }
-            if (offset != costs.size()) ready = false;
-            if (!ready) break;
         }
-    }
-    if (group != nullptr) {
-        const auto *collective = cache.collective_phase_placements.find_and_touch({signature, group->group_id});
-        const bool selected = collective != nullptr;
-        const uint64_t membership = selected ? membership_fingerprint(collective->empty() ? initial : *collective) : 0;
-        const auto status = exchange_phase_status(
-            *group, phase_group_shape(outer, initial, dependency_phases, slots), outer.size(), slots.size(), ready,
-            selected, membership
-        );
-        if (!status.compatible) {
-            group = nullptr;
-            if (use_independent()) return;
-        } else if (status.selected) {
-            apply_ordinary_placement(outer, *collective, phases);
-            return;
-        } else if (!status.ready) {
-            return;  // All ranks keep their original phases until every rank has measurements.
+        std::vector<CalendarRowCost> combined;
+        for (uint32_t id : phase.task_ids) {
+            const auto &costs = task_costs[id];
+            combined.insert(combined.end(), costs.begin(), costs.end());
         }
-    }
-    constexpr auto invalid_score = INVALID_PHASE_SCORE;
-    std::vector<uint64_t> scores(phases.size(), 0);
-    if (ready) {
-        for (auto slot : slots) {
-            scores[slot] =
-                score_ordinary_phase(phases[slot], clusters, samples[slot]->costs, samples[slot]->plan.get());
-            if (scores[slot] >= invalid_score) ready = false;
+        if (!plan) {
+            auto baseline = std::make_shared<CalendarPlan>();
+            if (!build_static_calendar(phase.tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true}))
+                return false;
+            PhaseOptimizationResult opt;
+            if (!optimize_sampled_phase(
+                    phase, clusters, baseline, combined, nullptr, false, log_key_id, training_start, &opt
+                ))
+                return false;
+            result.cycles += opt.selected_cycles;
+            plan = std::move(opt.selected);
+        } else {
+            uint64_t cycles = 0;
+            if (!evaluate_calendar_protocol(phase, clusters, *plan, combined, calendar_event_costs, &cycles, true))
+                return false;
+            result.cycles += cycles;
         }
+        result.plans.push_back(std::move(plan));
     }
-    if (group != nullptr) {
-        const auto status = exchange_phase_status(
-            *group, phase_group_shape(outer, initial, dependency_phases, slots), outer.size(), slots.size(), ready,
-            false, 0
-        );
-        if (!status.compatible) {
-            group = nullptr;
-            if (use_independent()) return;
-        } else if (!status.ready) {
-            return;
-        }
-    }
-    if (!ready) return;
+    return true;
+}
+
+inline void search_ordinary_placement(
+    const std::vector<TaskInput> &outer, const std::vector<CalendarPhase> &phases, uint32_t clusters,
+    const std::vector<std::vector<CalendarRowCost>> &task_costs, std::vector<uint64_t> scores,
+    OrdinaryPhaseLayout &layout
+) {
+    const auto &slots = layout.slots;
+    auto &positions = layout.positions;
+    auto &dependency_phases = layout.dependency_phases;
     std::vector<int32_t> local_ids(outer.size(), -1);
     const auto rescore = [&](uint32_t slot) {
+        if (task_costs.empty()) return INVALID_PHASE_SCORE;
         std::vector<uint32_t> ids;
         std::vector<CalendarRowCost> costs;
         for (uint32_t id = 0; id < positions.size(); ++id) {
@@ -446,42 +475,159 @@ inline void use_sampled_ordinary_placement(
         for (int32_t edge = 0; edge < task.fanin_count; ++edge)
             consumers[task.fanin_ids[edge]].push_back(id);
     }
-
     const auto paired =
         refine_paired_phase_moves(outer, slots, consumers, positions, dependency_phases, scores, rescore);
-
-    const auto before_refinement = group != nullptr ? positions : std::vector<uint32_t>{};
     const auto refinement =
         refine_single_phase_moves(outer, slots, consumers, positions, dependency_phases, scores, rescore);
-    if (group != nullptr) {
-        select_group_membership(
-            *group, outer, initial, initial_dependencies, slots, before_refinement, positions, rescore
-        );
-        if (positions == initial) positions.clear();
-        const auto &entry =
-            cache.collective_phase_placements.insert_or_assign({signature, group->group_id}, std::move(positions));
-        apply_ordinary_placement(outer, entry, phases);
-    } else {
-        if (greedy.moves == 0 && paired.moves == 0 && refinement.moves == 0) positions.clear();
-        const auto &entry = cache.ordinary_phase_placements.insert_or_assign(signature, std::move(positions));
-        apply_ordinary_placement(outer, entry, phases);
+    log_phase_placement_moves(greedy, paired, refinement);
+    if (!greedy.moves && !paired.moves && !refinement.moves) positions.clear();
+}
+
+inline void compute_single_rank_ordinary_placement(
+    const std::vector<TaskInput> &outer, const std::vector<CalendarPhase> &initial_phases, const GraphPlanInput &graph,
+    uint32_t clusters, const std::vector<std::vector<CalendarRowCost>> &costs_by_slot,
+    const std::vector<std::shared_ptr<const CalendarPlan>> &initial_plans,
+    std::vector<std::vector<CalendarRowCost>> *task_costs_out, std::vector<uint32_t> *positions_out
+) {
+    positions_out->clear();
+    auto layout = describe_initial_ordinary_phases(outer, graph, initial_phases);
+    const auto &slots = layout.slots;
+    if (slots.size() < 2 || !slice_ordinary_task_costs(outer, initial_phases, slots, costs_by_slot, task_costs_out))
+        return;
+
+    std::vector<uint64_t> scores(initial_phases.size(), 0);
+    for (size_t s = 0; s < slots.size(); ++s) {
+        const auto slot = slots[s];
+        const CalendarPlan *trained = s < initial_plans.size() ? initial_plans[s].get() : nullptr;
+        scores[slot] = score_ordinary_phase(initial_phases[slot], clusters, costs_by_slot[s], trained);
+        if (scores[slot] >= INVALID_PHASE_SCORE) return;
     }
-    LOG_TIMING(
-        "A5 calendar: phase placement moved=%u rescores=%u estimated_cycles=%" PRIu64, greedy.moves, greedy.rescores,
-        greedy.savings
+
+    search_ordinary_placement(outer, initial_phases, clusters, *task_costs_out, std::move(scores), layout);
+    *positions_out = std::move(layout.positions);
+}
+
+}  // namespace simpler::percounter::calendar_phase_detail
+
+namespace simpler::percounter {
+
+inline void OuterCalendarTraining::finish(
+    const HostApi &api, const std::vector<const void *> &device_timings, void (*after_score_hook)(void *),
+    void *after_score_ctx
+) {
+    const size_t slot_count = baselines.size();
+    if (slot_count == 0 || device_timings.size() != slot_count || ordinary_phase_indices.size() != slot_count) return;
+
+    std::vector<std::vector<CalendarTiming>> records_by_slot(slot_count);
+    std::vector<std::vector<CalendarRowCost>> costs_by_slot(slot_count);
+    size_t total_deferred_rows = 0;
+    for (size_t s = 0; s < slot_count; ++s) {
+        const auto &phase = initial_phases[ordinary_phase_indices[s]];
+        size_t slot_deferred = 0;
+        if (!read_sampled_phase_costs(
+                api, device_timings[s], phase, *baselines[s], cluster_count, &records_by_slot[s], &costs_by_slot[s],
+                &slot_deferred
+            )) {
+            return;
+        }
+        total_deferred_rows += slot_deferred;
+    }
+
+    auto outer_plan = std::make_shared<OuterCalendarPlan>();
+    const auto training_start = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<const CalendarPlan>> initial_plans(slot_count);
+    uint64_t total_base_cycles = 0;
+    uint64_t total_selected_cycles = 0;
+    unsigned any_changed = 0;
+    const char *primary_variant = "cold";
+    for (size_t s = 0; s < slot_count; ++s) {
+        const auto &phase = initial_phases[ordinary_phase_indices[s]];
+        PhaseOptimizationResult opt;
+        if (!optimize_sampled_phase(
+                phase, cluster_count, baselines[s], costs_by_slot[s], &records_by_slot[s],
+                whole_calendar && slot_count == 1, outer_hash, training_start, &opt
+            )) {
+            return;
+        }
+        total_base_cycles += opt.baseline_cycles;
+        total_selected_cycles += opt.selected_cycles;
+        if (opt.changed != 0) {
+            any_changed = 1;
+            primary_variant = opt.selected_variant;
+        } else if (s == 0) {
+            primary_variant = opt.selected_variant;
+        }
+        initial_plans[s] = std::move(opt.selected);
+    }
+
+    const GraphPlanInput graph_input{
+        nullptr, 0, invocations.empty() ? nullptr : invocations.data(), invocations.size()
+    };
+    std::vector<uint32_t> single_rank_positions;
+    std::vector<CalendarPhase> placed_phases;
+    std::vector<std::shared_ptr<const CalendarPlan>> placed_plans = initial_plans;
+    if (slot_count >= 2) {
+        std::vector<std::vector<CalendarRowCost>> task_costs;
+        calendar_phase_detail::compute_single_rank_ordinary_placement(
+            outer_tasks, initial_phases, graph_input, cluster_count, costs_by_slot, initial_plans, &task_costs,
+            &single_rank_positions
+        );
+        if (!single_rank_positions.empty()) {
+            placed_phases =
+                calendar_phase_detail::proposed_ordinary_phases(outer_tasks, single_rank_positions, initial_phases);
+            calendar_phase_detail::OrdinaryPlacementResult candidate;
+            if (calendar_phase_detail::build_trained_ordinary_plans_for_placed_phases(
+                    initial_phases, ordinary_phase_indices, initial_plans, placed_phases, cluster_count, task_costs,
+                    outer_hash, training_start, candidate
+                )) {
+                placed_plans = std::move(candidate.plans);
+                total_selected_cycles = candidate.cycles;
+                any_changed = 1;
+                primary_variant = "phase_placed";
+            } else {
+                single_rank_positions.clear();
+            }
+        }
+    }
+
+    outer_plan->initial_phase_count = static_cast<uint32_t>(initial_phases.size());
+    const auto &final_phases = single_rank_positions.empty() ? initial_phases : placed_phases;
+    outer_plan->placed_phase_count = static_cast<uint32_t>(final_phases.size());
+    outer_plan->graph_slots = extract_outer_graph_slots(final_phases, graph_input);
+    outer_plan->positions = std::move(single_rank_positions);
+    outer_plan->ordinary_plans = std::move(placed_plans);
+
+    const auto training_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - training_start).count()
     );
-    if (paired.pair_checks != 0) {
-        LOG_TIMING(
-            "A5 calendar: paired phase moves=%u rescores=%u pair_checks=%u estimated_cycles=%" PRIu64, paired.moves,
-            paired.rescores, paired.pair_checks, paired.savings
-        );
+    if (after_score_hook != nullptr) after_score_hook(after_score_ctx);
+
+    const auto id = outer_calendar_plan_id(*outer_plan);
+    const auto rows = outer_calendar_ordinary_rows(*outer_plan);
+    const auto plan_retained = [&](const std::shared_ptr<const CalendarPlan> &seed) {
+        const auto &plans = outer_plan->ordinary_plans;
+        return seed && std::find(plans.begin(), plans.end(), seed) != plans.end();
+    };
+
+    const std::scoped_lock lock(cache->mutex);
+    const bool inserted = cache->publish_outer(outer_hash, {outer_plan, std::move(reference_structure)});
+    published_baselines.assign(baselines.size(), false);
+    for (size_t s = 0; s < baselines.size(); ++s) {
+        if (inserted && plan_retained(baselines[s])) {
+            published_baselines[s] = true;
+        } else if (baselines[s] != nullptr) {
+            cache->erase_cached_for_plan(baselines[s].get());
+        }
     }
-    if (refinement.rescores != 0) {
-        LOG_TIMING(
-            "A5 calendar: single phase refinement moved=%u rescores=%u estimated_cycles=%" PRIu64, refinement.moves,
-            refinement.rescores, refinement.savings
+    if (inserted) {
+        LOG_INFO(
+            "A5 calendar: STORE plan=%016" PRIx64 " rows=%u changed=%u pid=%d base_cycles=%" PRIu64
+            " selected_cycles=%" PRIu64 " deferred_rows=%zu variant=%s training_us=%" PRIu64
+            " kind=outer key=%016" PRIx64,
+            id, rows, any_changed, getpid(), total_base_cycles, total_selected_cycles, total_deferred_rows,
+            primary_variant, training_us, outer_hash
         );
     }
 }
 
-}  // namespace simpler::percounter::calendar_phase_detail
+}  // namespace simpler::percounter

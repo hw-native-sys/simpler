@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// v9 uses FD and staged Host views with capacities fixed at worker initialization.
-static constexpr uint32_t PROTOCOL_VERSION = 9;
+// SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
+static constexpr uint32_t PROTOCOL_VERSION = 10;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;

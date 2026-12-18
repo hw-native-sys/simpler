@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,7 +41,13 @@ struct CalendarRowCost {
     uint64_t output_latency() const { return occupancy_cycles + defer_tail_cycles; }
 };
 
+inline uint64_t next_calendar_plan_uid() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct CalendarPlan {
+    uint64_t plan_uid{next_calendar_plan_uid()};
     std::vector<uint32_t> indices;
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
@@ -48,6 +55,29 @@ struct CalendarPlan {
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
     std::shared_ptr<const range_calendar_detail::PreparedOrdinaryCalendar> prepared;
+
+    CalendarPlan() = default;
+    CalendarPlan(const CalendarPlan &other) :
+        plan_uid(next_calendar_plan_uid()),
+        indices(other.indices),
+        rows(other.rows),
+        joins(other.joins),
+        logical_row_by_packed(other.logical_row_by_packed),
+        waits(other.waits),
+        prepared(other.prepared) {}
+    CalendarPlan &operator=(const CalendarPlan &other) {
+        if (this == &other) return *this;
+        plan_uid = next_calendar_plan_uid();
+        indices = other.indices;
+        rows = other.rows;
+        joins = other.joins;
+        logical_row_by_packed = other.logical_row_by_packed;
+        waits = other.waits;
+        prepared = other.prepared;
+        return *this;
+    }
+    CalendarPlan(CalendarPlan &&) noexcept = default;
+    CalendarPlan &operator=(CalendarPlan &&) noexcept = default;
 };
 
 inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t clusters) {

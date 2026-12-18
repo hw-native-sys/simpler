@@ -101,10 +101,14 @@ def wrap_orchestration(source: str, mode: str) -> str:
         f"    rt_submit_aiv_task({match['kernel']}, params);\n"
         '}\n}  // namespace\n\nextern "C" {'
     )
-    # Scalar values and tensor views can vary across requests. The bucket only
-    # aliases submissions that have the same storage width and launch size.
-    geometry = f"(static_cast<uint64_t>({match['storage']}) << 32) | static_cast<uint64_t>({match['workers']})"
-    options = "" if mode == "exact" else ", simpler::hbg::GraphSubmitOptions{.calendar_hash = " + geometry + "}"
+    # Scalar values and tensor views can vary across requests. The bucket mode
+    # aliases submissions that share storage width and launch size, whereas exact
+    # mode separates each request row count into its own explicit calendar_hash.
+    geometry = f"((static_cast<uint64_t>({match['storage']}) << 32) | static_cast<uint64_t>({match['workers']}))"
+    calendar_hash = (
+        f"({geometry} ^ (static_cast<uint64_t>({match['rows']}) * 1099511628211ULL))" if mode == "exact" else geometry
+    )
+    options = f", simpler::hbg::GraphSubmitOptions{{{calendar_hash}}}"
     config = f"MarkovSelectConfig{{{match['workers']}}}"
     statements = (
         "GraphTaskArgs markov_select;",
@@ -192,6 +196,7 @@ def gate_runtime_scope(runtime):
         return
 
     from device_start_gate import file_stamp, validate_runtime_gate
+    from golden import runner
     from simpler.comm_generation import CommGeneration
 
     manifest = validate_runtime_gate(runtime, "host_build_graph")
@@ -226,11 +231,18 @@ def gate_runtime_scope(runtime):
             dispatcher_path=runtime.parent / "dispatcher/libsimpler_aicpu_dispatcher.so",
         )
 
+    def use_prepared_gate(host, _directory, *, device_gate):
+        # A second Golden shim would intercept prepare before this wrapper sees it.
+        if not device_gate or Path(host).resolve() != variant / "libhost_runtime.so":
+            raise ValueError("Golden selected a different device-start gate")
+        return host
+
     with ExitStack() as stack:
         generation = CommGeneration()
         stack.callback(generation.close)
         stack.enter_context(patch.dict(os.environ, {"DSPARK_GATE_ROOTINFO": generation.rootinfo_path}))
         stack.enter_context(patch.object(RuntimeBuilder, "get_binaries", gated_binaries))
+        stack.enter_context(patch.object(runner, "_build_rank_start_adapter", use_prepared_gate, create=True))
         yield identity
 
 
@@ -392,6 +404,8 @@ def read_arm_trace(stream, kind):
     for line in stream:
         fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
         name = fields.get("name")
+        if name in {"chip.run.bind.calendar.exchange", "chip.run.bind.calendar.election"}:
+            raise ValueError("unexpected cross-rank calendar placement in independent replay")
         if "[DEVICE_START_GATE]" in line or "[CALENDAR_START_GATE]" in line:
             gates = trace.calendar_gates if "[CALENDAR_START_GATE]" in line else trace.gates
             epoch, device, peer = (int(fields[key]) for key in ("epoch", "device", "peer_epoch"))
@@ -483,7 +497,7 @@ def parse_arm(output, *, require_start_gate=False):
     requests = request_order(observed_order[0])
     if observed_order != [requests[i % len(requests)] for i in range(total)]:
         raise ValueError(f"{output} did not restore the expected active-request sequence")
-    kind = "graph_args" if meta["calendar_mode"] == "exact" else "graph_bucket"
+    kind = "graph_bucket"
     with (output / "benchmark.strace.log").open(encoding="utf-8") as stream:
         trace = read_arm_trace(stream, kind)
     if kind not in trace.calendar_kinds and "unified_graph" in trace.calendar_kinds:
@@ -510,7 +524,7 @@ def parse_arm(output, *, require_start_gate=False):
         (trace.gates, require_start_gate and not trace.calendar_gates, "device start"),
         (
             trace.calendar_gates,
-            bool(trace.calendar_gates) or (require_start_gate and not trace.gates),
+            status["runtime_identity"]["gate_sha256"] is not None or (require_start_gate and not trace.gates),
             "calendar start",
         ),
     ):
@@ -519,13 +533,11 @@ def parse_arm(output, *, require_start_gate=False):
             or any(set(row) != devices or {event[0] for event in row.values()} != {0, 1} for row in gates.values())
         ):
             raise ValueError(f"{output} is missing matching {label} gate peer epochs")
-    plans = len(requests) if kind == "graph_args" else 1
+    plans = len(requests) if meta["calendar_mode"] == "exact" else 1
     steady_keys = {}
     for pid, events in trace.cache_events.items():
         keys = trace.lookup_keys[pid]
-        # The initial exact binding can have a cold key distinct from the
-        # same active-request count on later dispatches.
-        recurring = keys[1:] if kind == "graph_args" else keys
+        recurring = keys
         trained = len(set(keys))
         expected = Counter(MISS=trained, STORE=trained, HIT=total - trained)
         if (
@@ -586,7 +598,12 @@ def compare(args):
         arm: parse_arm(path, require_start_gate=args.require_start_gate)
         for arm, path in (("exact", args.exact), ("bucket", args.bucket))
     }
-    for key in ("verified_start_gate_epochs_per_rank", "devices", "runtime_identity", "active_requests_order"):
+    for key in (
+        "verified_start_gate_epochs_per_rank",
+        "devices",
+        "runtime_identity",
+        "active_requests_order",
+    ):
         if records["exact"][key] != records["bucket"][key]:
             raise ValueError(f"EP2 arms differ in {key}")
     exact_outputs = torch.load(args.exact / "decode-outputs.pt", map_location="cpu", weights_only=True)

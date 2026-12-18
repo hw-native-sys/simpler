@@ -34,6 +34,8 @@ struct CalendarPhase {
     // Every phase in a calendar containing a Graph ends at a rendezvous,
     // including ordinary work on either side of the invocation.
     bool phase_exit_sync{false};
+    // Count dispatch rows while binding the current tasks, before selecting a cached plan.
+    size_t execution_rows{0};
     std::vector<uint32_t> task_ids;
     std::vector<TaskInput> tasks;
     // Each TaskInput points into its row. Moving the phase transfers ownership
@@ -44,10 +46,13 @@ struct CalendarPhase {
 namespace calendar_phase_detail {
 
 inline void bind_fanins(CalendarPhase &phase) {
+    phase.execution_rows = 0;
     for (size_t id = 0; id < phase.tasks.size(); ++id) {
         const auto &row = phase.fanins[id];
-        phase.tasks[id].fanin_count = static_cast<int32_t>(row.size());
-        phase.tasks[id].fanin_ids = row.empty() ? nullptr : row.data();
+        auto &task = phase.tasks[id];
+        task.fanin_count = static_cast<int32_t>(row.size());
+        task.fanin_ids = row.empty() ? nullptr : row.data();
+        if (!task.inline_completed) phase.execution_rows += static_cast<size_t>(task.block_num) * task.subtask_count;
     }
 }
 
@@ -137,6 +142,8 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         std::vector<std::vector<int32_t>> folded_fanins;
         std::vector<int64_t> folded;
         if (!percounter_fold_dependency_tasks(phase.tasks, folded_fanins, folded)) return false;
+        // Each folded dependency-only task previously contributed one AIV completion row.
+        phase.execution_rows -= folded.size();
         if (!folded.empty()) phase.fanins.swap(folded_fanins);
     }
     return true;

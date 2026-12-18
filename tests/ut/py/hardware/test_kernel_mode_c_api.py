@@ -298,6 +298,9 @@ class CallConfig(ctypes.Structure):
         ("enable_scope_stats", ctypes.c_int32),
         ("core_swimlane_ring_size_mib", ctypes.c_int32),
         ("calendar_pgo_mode", ctypes.c_int32),
+        ("has_outer_calendar_hash", ctypes.c_int32),
+        ("outer_calendar_hash_reserved_", ctypes.c_int32),
+        ("outer_calendar_hash", ctypes.c_uint64),
         ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
     ]
 
@@ -1889,6 +1892,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
     faults.arm_acl_guard()
     env = RuntimeEnv()
     config = CallConfig()
+    config.has_outer_calendar_hash = 1
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     ctx = lib.create_device_context()
     assert ctx

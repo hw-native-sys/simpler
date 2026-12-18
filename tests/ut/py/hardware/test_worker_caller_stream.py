@@ -67,6 +67,7 @@ def _hold_caller(lib, stream, context):
 def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
+        CallConfig,
         DataType,
         ExecutionContextRefused,
         TaskArgs,
@@ -160,16 +161,18 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
                 assert contexts is not None
                 runs[0].wait()
                 gate.enter_context(_hold_caller(lib, stream, contexts.owner))
+            run_cfg = CallConfig()
+            run_cfg.outer_calendar_hash = 0
             if storage and invocation == 2:
                 assert stream.value is not None
-                run = owner.prepare_submission(handle, args, caller_stream=stream.value)
+                run = owner.prepare_submission(handle, args, config=run_cfg, caller_stream=stream.value)
                 try:
                     storage.submit(run)
                 except BaseException:
                     run.cancel()
                     raise
             else:
-                run = owner.submit(handle, args, caller_stream=stream.value)
+                run = owner.submit(handle, args, config=run_cfg, caller_stream=stream.value)
             runs.append(run)
             if storage and invocation == 2:
                 gate.close()
@@ -187,7 +190,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
                 for operation in (
                     runs[-1].wait,
                     runs[-1].result,
-                    lambda: owner.submit(handle, caller_stream=streams[0].value),
+                    lambda: owner.submit(handle, config=run_cfg, caller_stream=streams[0].value),
                     owner.close,
                 ):
                     with pytest.raises(ExecutionContextRefused):
@@ -249,7 +252,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
 
 def _run_owned(arch, runtime, device, image):
     """Hold the caller-stream predecessor while a direct successor reads its result."""
-    from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
+    from simpler.task_interface import CallConfig, DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     lib = _load(arch, "onboard", runtime)
@@ -284,11 +287,13 @@ def _run_owned(arch, runtime, device, image):
                 calls.append(args)
 
             # Establish a reusable slot. Poison its output to make a stale read visible.
-            worker.submit(handle, calls[0]).wait()
+            run_cfg = CallConfig()
+            run_cfg.outer_calendar_hash = 0
+            worker.submit(handle, calls[0], config=run_cfg).wait()
             worker.copy_to(buffers[2], vector(*([-31.0] * count)))
             with _hold_caller(lib, stream, context):
-                runs.append(worker.submit(handle, calls[0], caller_stream=stream.value))
-                runs.append(worker.submit(handle, calls[1]))
+                runs.append(worker.submit(handle, calls[0], config=run_cfg, caller_stream=stream.value))
+                runs.append(worker.submit(handle, calls[1], config=run_cfg))
             for run in runs:
                 run.wait()
                 assert run.done

@@ -184,7 +184,6 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     task_queue = _task_queue()  # Resolve before importing the backend that caches the option.
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the actual framework backend
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     helpers = _helpers()
@@ -196,7 +195,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     try:
         callable = worker.register(helpers._compile(runtime, platform))
         worker.init(borrowed_context_generation=1)
-        config = CallConfig()
+        config = helpers._default_call_config()
         config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0
         config.enable_scope_stats = config.enable_dep_gen = False
         with torch.npu.stream(stream):

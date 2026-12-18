@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 inline constexpr int RUNTIME_ENV_RING_COUNT = 4;
 inline constexpr int RUNTIME_ENV_FIELD_GROUPS = 3;  // ring_task_window, ring_heap, ring_dep_pool
@@ -112,9 +113,12 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_dump_args = 0;
     int32_t enable_pmu = 0;  // 0 = disabled; >0 = enabled, value selects event type
     int32_t enable_dep_gen = 0;
-    int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
-    int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
-    int32_t calendar_pgo_mode = 0;            // 0 = default, 1 = graph_only, 2 = disabled
+    int32_t enable_scope_stats = 0;             // writes <output_prefix>/scope_stats/scope_stats.jsonl
+    int32_t core_swimlane_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
+    int32_t calendar_pgo_mode = 0;              // 0 = default, 1 = graph_only, 2 = disabled
+    int32_t has_outer_calendar_hash = 0;        // 0 = unset, 1 = explicit outer_calendar_hash provided
+    int32_t outer_calendar_hash_reserved_ = 0;  // Local mailbox alignment word, required to be zero.
+    uint64_t outer_calendar_hash = 0;  // Top-level A5 HBG calendar bucket key when has_outer_calendar_hash == 1
     char output_prefix[1024] = {};
 
     bool diagnostics_any() const noexcept {
@@ -123,6 +127,17 @@ struct alignas(uint64_t) CallConfig {
     }
 
     bool output_prefix_set() const noexcept { return output_prefix[0] != '\0'; }
+    bool outer_calendar_hash_set() const noexcept { return has_outer_calendar_hash != 0; }
+
+    void set_outer_calendar_hash(uint64_t value) noexcept {
+        has_outer_calendar_hash = 1;
+        outer_calendar_hash = value;
+    }
+
+    void clear_outer_calendar_hash() noexcept {
+        has_outer_calendar_hash = 0;
+        outer_calendar_hash = 0;
+    }
 
     // The L0 sampler's byte-length register is uint32_t.
     static constexpr int32_t kMaxCoreSwimlaneRingSizeMiB = UINT32_MAX >> 20;
@@ -146,6 +161,19 @@ struct alignas(uint64_t) CallConfig {
         }
     }
 
+    const char *outer_calendar_hash_error() const noexcept {
+        if (outer_calendar_hash_reserved_ != 0) return "CallConfig.outer_calendar_hash_reserved_ must be 0";
+        if (has_outer_calendar_hash != 0 && has_outer_calendar_hash != 1)
+            return "CallConfig.has_outer_calendar_hash must be 0 or 1";
+        if (!has_outer_calendar_hash && outer_calendar_hash != 0)
+            return "CallConfig.outer_calendar_hash must be 0 when unset";
+        return nullptr;
+    }
+
+    bool missing_default_calendar_hash() const noexcept {
+        return calendar_pgo_mode == kCalendarPgoDefault && !outer_calendar_hash_set();
+    }
+
     // Throws if a diagnostic flag is enabled but `output_prefix` is empty.
     // Called at every submit/run entry point so the failure surfaces as close
     // to the user's call site as possible (no IPC round-trip).
@@ -159,10 +187,15 @@ struct alignas(uint64_t) CallConfig {
         }
         validate_core_swimlane_ring_size_mib(core_swimlane_ring_size_mib);
         validate_calendar_pgo_mode(calendar_pgo_mode);
+        if (const auto *error = outer_calendar_hash_error()) throw std::invalid_argument(error);
     }
 };
 #pragma pack(pop)
+static_assert(std::is_trivially_copyable_v<CallConfig> && std::is_standard_layout_v<CallConfig>);
 static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv layout drift");
-static_assert(sizeof(CallConfig) == 8 * sizeof(int32_t) + 1024, "CallConfig wire layout drift");
+static_assert(sizeof(CallConfig) == 10 * sizeof(int32_t) + sizeof(uint64_t) + 1024, "CallConfig wire layout drift");
 static_assert(alignof(RuntimeEnv) == alignof(uint64_t) && alignof(CallConfig) == alignof(uint64_t));
-static_assert(offsetof(CallConfig, output_prefix) == 8 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, has_outer_calendar_hash) == 8 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, outer_calendar_hash_reserved_) == 9 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, outer_calendar_hash) == 10 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, output_prefix) == 10 * sizeof(int32_t) + sizeof(uint64_t));

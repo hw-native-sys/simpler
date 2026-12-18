@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 9
+  version = 10
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
     TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -73,11 +73,12 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v9 encodes the following `CallConfigWire` fields in order.
-Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
+SLR3 v10 encodes the following `CallConfigWire` fields in order.
+Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
-`2 = disabled`). A ring size of zero leaves the size unspecified; positive
-sizes are expressed in MiB.
+`2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
+in `{0, 1}` plus `outer_calendar_hash`, which must be `0` when unset). A ring size
+of zero leaves the size unspecified; positive sizes are expressed in MiB.
 
 ```text
 enable_chip_swimlane: int32
@@ -88,18 +89,22 @@ enable_dep_gen: int32
 enable_scope_stats: int32
 core_swimlane_ring_size_mib: int32
 calendar_pgo_mode: int32
+has_outer_calendar_hash: int32
+outer_calendar_hash: uint64
 output_prefix: string(max=1024)
 ```
 
-The remote codec in `src/common/hierarchical/remote_wire.*` writes the eight
-integers followed by a length-prefixed `output_prefix`. Workers receive capacity
-settings at initialization.
+The remote codec in `src/common/hierarchical/remote_wire.*` writes the nine
+`int32` fields and `outer_calendar_hash` (`uint64`) followed by a
+length-prefixed `output_prefix`. Workers receive capacity settings at initialization.
 
-The local fork/shm mailbox copies all 1,056 bytes of `CallConfig` directly
-(`8i1024s` in Python).
-The same eight integers occupy bytes 0–31. `enable_core_swimlane` starts at
-offset 4, `core_swimlane_ring_size_mib` at 24 and `calendar_pgo_mode` at 28.
-The 1,024-byte `output_prefix` starts at offset 32. The [local run-state entry](../worker-manager.md#34-frame-layout)
+The local fork/shm mailbox (task protocol v11) copies all 1,072 bytes of
+`CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
+a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
+40. Writers must zero all four reserved bytes. C++ admission and the Python
+mailbox reader reject nonzero values. SLR3 v10 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
+24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
+1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
@@ -134,7 +139,8 @@ ready_state
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
 confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-and compatible protocol and feature sets.
+protocol version 10 in both the frame header and the HELLO payload, and
+compatible feature sets.
 
 `READY` is a scheduling barrier. A session that can answer liveness probes but
 has not completed prestart reports a non-ready state and must not receive TASK

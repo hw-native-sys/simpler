@@ -488,6 +488,8 @@ HelloPayload decode_hello(const uint8_t *data, size_t size) {
 }
 
 std::vector<uint8_t> encode_call_config(const CallConfig &config) {
+    if (const auto *error = config.outer_calendar_hash_error())
+        throw std::runtime_error(std::string("remote_wire: ") + error);
     std::vector<uint8_t> out;
     put_i32(out, config.enable_chip_swimlane);
     put_i32(out, config.enable_core_swimlane);
@@ -497,6 +499,8 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     put_i32(out, config.enable_scope_stats);
     put_i32(out, config.core_swimlane_ring_size_mib);
     put_i32(out, config.calendar_pgo_mode);
+    put_i32(out, config.has_outer_calendar_hash);
+    put_u64(out, config.outer_calendar_hash);
     put_string(out, call_config_prefix(config), MAX_STRING_BYTES, "CallConfig.output_prefix");
     return out;
 }
@@ -511,6 +515,10 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     config.enable_scope_stats = get_i32(data, size, offset);
     config.core_swimlane_ring_size_mib = get_i32(data, size, offset);
     config.calendar_pgo_mode = get_i32(data, size, offset);
+    config.has_outer_calendar_hash = get_i32(data, size, offset);
+    config.outer_calendar_hash = get_u64(data, size, offset);
+    if (const auto *error = config.outer_calendar_hash_error())
+        throw std::runtime_error(std::string("remote_wire: ") + error);
     std::string prefix = get_string(data, size, offset, MAX_STRING_BYTES, "CallConfig.output_prefix");
     ensure(prefix.size() < sizeof(config.output_prefix), "remote_wire: CallConfig.output_prefix is too long");
     std::memset(config.output_prefix, 0, sizeof(config.output_prefix));

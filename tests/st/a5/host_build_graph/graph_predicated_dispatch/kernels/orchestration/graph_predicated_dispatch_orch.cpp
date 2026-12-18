@@ -169,7 +169,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         layer_args.add_inout(orch_args.tensor(GRAPH_INVOCATIONS + i).ref());
         layer_args.add_input(orch_args.tensor(2 * GRAPH_INVOCATIONS + i).ref());
         layer_args.add_scalar(orch_args.scalar(i));
-        rt_submit_graph(&layer, layer_args, LayerConfig{0});
+        rt_submit_graph(&layer, layer_args, LayerConfig{0}, simpler::hbg::GraphSubmitOptions{0});
     }
 }
 

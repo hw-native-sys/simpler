@@ -264,6 +264,7 @@ class CounterRunner:
             level=3, platform=platform, runtime=runtime, device_ids=[int(devices[0])], num_sub_workers=0
         )
         self.iteration = 0
+        self._calendar_buckets = {}
         self.closed = False
         self.domain = None
         self.callable_handle = self.worker.register(self.compiled)
@@ -323,6 +324,17 @@ class CounterRunner:
         self.capture = self.directory / f"run_{self.iteration}"
         self.capture.mkdir()
         config = CallConfig()
+        topology = (
+            case.scenario,
+            case.waiters,
+            case.blocks,
+            case.mask,
+            case.sync_start,
+            case.instances,
+            case.skip,
+            case.capacity_delta,
+        )
+        config.outer_calendar_hash = self._calendar_buckets.setdefault(topology, len(self._calendar_buckets))
         config.enable_chip_swimlane = self.profiling_level
         config.output_prefix = str(self.capture)
 
@@ -460,6 +472,7 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
     capture = directory / "sdma"
     capture.mkdir(parents=True)
     config = CallConfig()
+    config.outer_calendar_hash = 0
     config.enable_chip_swimlane = 4
     config.output_prefix = str(capture)
 
@@ -492,6 +505,7 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
             args.add_scalar(domain[rank].device_ctx)
             args.add_scalar(elements)
             rank_config = CallConfig()
+            rank_config.outer_calendar_hash = 0
             rank_config.enable_chip_swimlane = 4
             rank_config.output_prefix = str(capture / f"rank_{rank}")
             Path(rank_config.output_prefix).mkdir()

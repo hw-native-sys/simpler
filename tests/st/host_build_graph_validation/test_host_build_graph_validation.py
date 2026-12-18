@@ -16,6 +16,7 @@ import pytest
 import torch
 from simpler.task_interface import (
     ArgDirection,
+    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -117,9 +118,11 @@ def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, 
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT)
         args.add_scalar(CASES[case_name])
+        config = CallConfig()
+        config.outer_calendar_hash = CASES[case_name]
 
         with pytest.raises(RuntimeError, match=r"(run_runtime|run) failed with code -5\b"):
-            worker.run(handle, args)
+            worker.run(handle, args, config)
 
         log = drain_host_log(capfd)
         assert "orch_error_code=5" in log, log

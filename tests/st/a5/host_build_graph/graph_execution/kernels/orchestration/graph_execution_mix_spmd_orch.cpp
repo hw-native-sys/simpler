@@ -44,7 +44,7 @@ void mix_spmd_layer(const GraphTaskArgs &args, const CohortConfig &config) {
 }
 
 void submit_layer(const GraphTaskArgs &args, const CohortConfig &config) {
-    rt_submit_graph(&mix_spmd_layer, args, config);
+    rt_submit_graph(&mix_spmd_layer, args, config, simpler::hbg::GraphSubmitOptions{0});
 }
 
 }  // namespace

@@ -83,12 +83,12 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     GraphTaskArgs g0;
     g0.add_input(args.tensor(0).ref());
     g0.add_output(args.tensor(1).ref());
-    rt_submit_graph(&body, g0, Config{0});
+    rt_submit_graph(&body, g0, Config{0}, simpler::hbg::GraphSubmitOptions{0});
 
     GraphTaskArgs g1;
     g1.add_input(args.tensor(0).ref());
     g1.add_output(args.tensor(2).ref());
-    rt_submit_graph(&body, g1, Config{1});
+    rt_submit_graph(&body, g1, Config{1}, simpler::hbg::GraphSubmitOptions{0});
 
     rt_graph_commit();
 }

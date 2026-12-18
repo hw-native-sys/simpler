@@ -81,7 +81,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         GraphTaskArgs graph;
         graph.add_inout(state);
         graph.add_scalar(base, token);
-        const auto result = rt_submit_graph(&body, graph, Topology{nodes, kind});
+        const auto result = rt_submit_graph(&body, graph, Topology{nodes, kind}, simpler::hbg::GraphSubmitOptions{0});
         const TaskId shell = result.task_id;
         const int64_t begin = kind >= 2 ? (kind == 3 ? 0 : nodes) : 1;
         const int64_t count = kind >= 2 ? 1 : nodes;

@@ -985,6 +985,38 @@ TEST(RemoteEndpoint, RetainedHostStageKeepsReservationAndDiscardsOutput) {
     ring.shutdown();
 }
 
+TEST(RemoteEndpoint, ConcurrentEndpointsKeepIndependentCalendarBuckets) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    const std::array<uint64_t, 2> buckets{0, UINT64_MAX};
+    std::array<std::unique_ptr<RemoteL3Endpoint>, 2> endpoints;
+    std::array<FakeRemoteTransport *, 2> transports{};
+    CallConfig config;
+    for (size_t i = 0; i < endpoints.size(); ++i) {
+        auto transport = std::make_unique<FakeRemoteTransport>();
+        transports[i] = transport.get();
+        endpoints[i] = std::make_unique<RemoteL3Endpoint>(i, 99, "fake", std::move(transport));
+        WorkerDispatch dispatch;
+        dispatch.task_slot = make_slot(ring, scalar_args());
+        dispatch.dispatch_id = i + 1;
+        config.set_outer_calendar_hash(buckets[i]);
+        ring.slot_state(dispatch.task_slot)->config = config;
+        endpoints[i]->submit_progress(&ring, dispatch);
+    }
+    config.clear_outer_calendar_hash();
+    for (size_t i : {1, 0}) {
+        const auto frame = remote_l3::decode_frame(transports[i]->last_frame);
+        const auto payload = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
+        EXPECT_TRUE(payload.config.outer_calendar_hash_set());
+        EXPECT_EQ(payload.config.outer_calendar_hash, buckets[i]);
+        WorkerEndpointProgress progress;
+        ASSERT_TRUE(endpoints[i]->poll_progress(progress));
+        EXPECT_EQ(progress.dispatch.dispatch_id, i + 1);
+        EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+    }
+    ring.shutdown();
+}
+
 class MpiHostStaging : public testing::TestWithParam<WorkerEndpointKind> {};
 
 TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {

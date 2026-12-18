@@ -34,7 +34,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     GraphTaskArgs graph;
     graph.add_input(args.tensor(0).ref(), args.tensor(1).ref());
     graph.add_output(args.tensor(2).ref());
-    const auto result = rt_submit_graph(kernel_and_barrier, graph);
+    const auto result = rt_submit_graph(kernel_and_barrier, graph, simpler::hbg::GraphSubmitOptions{0});
     if (!result.has_error) wait_for(result.task_id);
     // This independent chain has no executing Block on either side.
     CoreTaskArgs standalone;

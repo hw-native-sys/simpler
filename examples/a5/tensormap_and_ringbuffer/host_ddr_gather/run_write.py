@@ -61,7 +61,9 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
                 host[:] = expected.tobytes()
             expected[128:384] = 2.0
             expected[512:768] += 1.0
-            pending = worker.submit(handle, args, CallConfig())
+            config = CallConfig()
+            config.outer_calendar_hash = 0
+            pending = worker.submit(handle, args, config)
             try:
                 worker.release_buffer(buffer)
             except RuntimeError:

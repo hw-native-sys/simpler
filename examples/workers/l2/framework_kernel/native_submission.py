@@ -30,7 +30,7 @@ def _helpers():
     return load("native_submit_helpers", Path(__file__).with_name("main.py"))
 
 
-def _check_refusals(worker, bridge, callable, stream, args, tensors, tickets, queue):
+def _check_refusals(worker, bridge, callable, stream, args, tensors, tickets, queue, config):
     """Check duplicate refusal, then that a failed native submission fails its framework operator."""
     try:
         bridge.submit_native(tickets[0].native_handle)
@@ -43,9 +43,13 @@ def _check_refusals(worker, bridge, callable, stream, args, tensors, tickets, qu
     # queue enabled, torch_npu discards all later queued work and raises at the
     # next framework call, so no framework call precedes the expected error.
     raw_stream = stream.npu_stream
-    cancelled = worker.prepare_submission(callable, args, caller_stream=raw_stream, keepalive=(stream, *tensors))
+    cancelled = worker.prepare_submission(
+        callable, args, config, caller_stream=raw_stream, keepalive=(stream, *tensors)
+    )
     tickets.append(cancelled)
-    successor = worker.prepare_submission(callable, args, caller_stream=raw_stream, keepalive=(stream, *tensors))
+    successor = worker.prepare_submission(
+        callable, args, config, caller_stream=raw_stream, keepalive=(stream, *tensors)
+    )
     tickets.append(successor)
     assert cancelled.cancel()
     assert cancelled.safe_to_release
@@ -88,6 +92,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     from simpler.worker import Worker  # noqa: PLC0415
 
     helpers = _helpers()
+    config = helpers._default_call_config()
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
@@ -115,6 +120,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
                 ticket = worker.prepare_submission(
                     callable,
                     frame["args"],
+                    config,
                     caller_stream=raw_stream,
                     keepalive=(stream, *frame["tensors"], *frame["buffers"]),
                 )
@@ -139,7 +145,9 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
                     frame["result"].cpu(), torch.full(helpers.SHAPE, frame["expected"], dtype=torch.float32)
                 )
 
-            _check_refusals(worker, bridge, callable, stream, frames[0]["args"], frames[0]["tensors"], tickets, queue)
+            _check_refusals(
+                worker, bridge, callable, stream, frames[0]["args"], frames[0]["tensors"], tickets, queue, config
+            )
         worker.close()
         if queue != "1":
             assert stream.query()

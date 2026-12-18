@@ -386,9 +386,7 @@ worker.init()
 
 The setting also applies to the chip children of an L3 Worker. The Worker
 builds static calendars for each invocation and bypasses Calendar PGO cache
-lookups, training samples, and plan publication. The Callable still retains
-Graph Config values and their recorded task structures for validation across
-binds. That state can grow when requests introduce new Graph Configs.
+lookups, training samples, and plan publication.
 
 L2 and L3 workers can also disable PGO for individual chip callables at
 registration. Leave Worker-level PGO enabled to use PGO for Decode and static
@@ -406,27 +404,32 @@ mixed_worker.init()
 The choice is fixed for each registration and contributes to its callable
 identity. Registrations of the same callable share its device image across PGO
 settings. Worker-level `disable_pgo=True` disables PGO for every registration.
-Both settings preserve Graph Config structure validation. A runtime without
-per-callable support rejects the opt-out during native registration.
+A runtime without per-callable support rejects the opt-out during native
+registration.
 
-When Worker-level and per-callable PGO are enabled, `CallConfig.calendar_pgo_mode` controls
-per-dispatch Calendar caching and PGO:
+When Worker-level and per-callable PGO are enabled, `CallConfig.calendar_pgo_mode`
+controls per-dispatch Calendar caching and PGO:
 
-- `0` / `"default"`: cache and PGO-train both Graph phases and ordinary phases.
-- `1` / `"graph_only"`: keep Graph phase caching (`graph_bucket` / `graph_args`)
-  and PGO training active, while ordinary phases skip `outer_signatures`, phase
-  placement, plan cache access, device sampling, and background PGO training.
-  Once all Graph phases hit, PGO-sampling-triggered diagnostic overhead is
-  eliminated even when outer ordinary tasks or arguments change every
-  invocation; independent diagnostics (such as PMU, task timing, profiling, or
-  args dump) and lane eligibility still determine whether AICore executes
-  `PlainCalls`.
+- `0` / `"default"`: cache and PGO-train both the top-level outer scope
+  (`CallConfig.outer_calendar_hash`) and sub-Graph scopes
+  (`GraphSubmitOptions{calendar_hash}`). Submitting to an A5 `host_build_graph`
+  `ChipCallable` in this mode requires `CallConfig.outer_calendar_hash` to be
+  explicitly set (`0..2**64 - 1`); omitting it (`None` / unset) raises at
+  submission before device execution.
+- `1` / `"graph_only"`: keep sub-Graph caching (`kind=graph_bucket`) and PGO
+  training active while ordinary outer phases build static calendars per bind
+  without consulting `outer_calendars`, device sampling, or background PGO
+  training (`CallConfig.outer_calendar_hash` is optional). Once all Graph phases
+  hit, PGO-sampling-triggered diagnostic overhead is eliminated even when outer
+  ordinary tasks change every invocation; independent diagnostics (such as PMU,
+  task timing, profiling, or args dump) and lane eligibility still determine
+  whether AICore executes `PlainCalls`.
 - `2` / `"disabled"`: build static calendars without cache lookup, sampling, or
-  PGO training for all phases. Graph Config structure validation remains active.
+  PGO training for all phases (`CallConfig.outer_calendar_hash` is optional).
 
-The first run of a shape executes a calendar generated from the submitted DAG
-and execution shapes. Sampled rows record kernel start, output barrier
-completion, defer registration and defer settlement. These samples distinguish
+The first run of a cold bucket executes a calendar generated from the submitted
+DAG and execution shapes. Sampled rows record kernel start, output barrier
+completion, defer registration, and defer settlement. These samples distinguish
 physical lane occupancy from logical completion.
 
 The Host scores the sampled placement and up to nine candidate calendars. The
@@ -434,110 +437,102 @@ candidates cover submission order, wait-aware priority, backfill, and vector
 placement variants. Backfill can fill an idle interval with ready work of the
 same resource class while preserving the selected task's estimated start and
 placements. The evaluator replays lane and wait events, including periodic
-DONE probes, fused producer counts, completion and lane retirement. It uses
+DONE probes, fused producer counts, completion, and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
-of each cooperative cohort. The worker caches the placement with the smallest
-estimated end time. For an ordinary single-phase submission it also keeps the
-emitted execution rows and wait plan on `CalendarPlan::prepared`. The cache key
-includes the task timing slots.
+of each cooperative cohort.
 
-On top of the selected `CalendarPlan`s, `CalendarCache` adds two bounded Host
-caches:
+`CalendarCache` separates plan ownership into two independent scopes per
+registered Callable, each assigning monotonic `plan_uid` identities to published
+plans:
 
-- **Phase templates** (`CachedPhaseTemplate` / `CachedRangeCalendar::PhaseTemplate`,
-  used on Graph submissions), keyed by `(CalendarPlan identity, clusters, phase
-  execution shape)`, cache the emitted execution rows, local joins, barrier
-  schedule, and wait plan for a phase alongside a non-owning `owner_plan`
-  (`std::weak_ptr<const CalendarPlan>`). Two phases sharing the same
-  `CalendarPlan` but differing in execution shape (for example handoff
-  eligibility or per-phase task timing slots) receive distinct templates in both
-  cached and uncached assembly. Hardware entry barriers, cross-group handoffs,
-  and partial barriers remain scoped per phase, matching AICore's per-row
-  `CALENDAR_EXEC_BARRIER_RECEIVE` execution while run-wide
-  `cfg.task_timing_slots != nullptr` continues to govern run-level execution
-  mode selection such as `PlainCalls`.
+1. **Top-level outer scope (`outer_calendars[outer_calendar_hash]`)**: owns
+   `OuterCalendarPlan`, capturing the outer phase skeleton (initial and placed
+   phase counts, fixed Graph invocation `(phase_index, shell_task_id)` slots,
+   and cross-phase ordinary task membership `positions`) together with trained
+   `CalendarPlan`s for every surviving ordinary phase. Pure-Graph outer
+   orchestrations publish their phase skeleton directly on first miss without
+   device sampling. Orchestrations with ordinary tasks sample all ordinary
+   phases on first miss and run cross-phase ordinary placement plus intra-phase
+   candidate optimization together in `OuterCalendarTraining::finish()`.
+2. **Sub-Graph scope (`graph_plans[{config_id, calendar_hash}]`)**: every A5
+   `rt_submit_graph` call requires an explicit `GraphSubmitOptions{calendar_hash}`
+   (`uint64_t`), combined with the collision-free Callable `config_id`
+   (`graph_id`, `Config::hash()`, type, and `Config::operator==`). Switching a
+   sub-Graph's `calendar_hash` or `Config` leaves the outer plan warm, and
+   switching `outer_calendar_hash` leaves sub-Graph plans warm.
+
+Each chip plans, trains and caches its own calendar, including when an L3
+worker submits a group. Each chip may move ordinary tasks across phases
+within its own dependency windows. A device start gate synchronizes execution
+without exchanging calendar plans or training data between chips.
+
+On top of the selected plans, `CalendarCache` maintains two `plan_uid`-driven
+assembly caches without re-traversing task or Graph templates on warm binds:
+
+- **Phase templates** (`CachedPhaseTemplate` / `CachedRangeCalendar::PhaseTemplate`),
+  keyed in O(1) by `(plan_uid, clusters, allow_cross_group_handoffs,
+  phase_exit_sync, is_graph)` alongside a non-owning `owner_plan`
+  (`std::weak_ptr<const CalendarPlan>`), cache the emitted execution rows, local
+  joins, barrier schedule, and wait plan in a bounded 256-entry MRU pool
+  (`CalendarCache::phase_templates`). Graph-free runs use the ordinary
+  plan's prepared prefix on assembly and skip this pool.
 - **Unbound range images** (`RangeCalendarImage`), bounded to 8 most-recently-
-  used entries per Callable and shared across both ordinary and Graph
-  submissions, cache the complete unbound image whenever the submission is
-  non-empty (`!inputs.empty()`) and every participating phase uses a cacheable,
-  non-sampling published `CalendarPlan` (`input.cacheable && !input.sample`).
-  Empty submissions bypass `range_images` so they cannot evict warm images.
-  The image key covers the exact inputs to image assembly (selected plans, phase
-  shapes and physical task IDs, Graph templates and invocations, sampling flags,
-  and PMU metadata). `build_cached_range_calendar_shared` returns the immutable
-  image through `*out_cached` on both hits and cacheable first-build misses,
-  while bypassed builds populate `*out_owned`.
+  used entries per Callable, key complete unbound images in O(number of phases) by
+  `(clusters, allow_cross_group_handoffs, pmu_enabled, outer_plan_uid,
+  [phase_plan_uid...])` whenever a published `outer_plan_uid` is active and
+  every phase uses a cacheable, non-sampling plan (`input.cacheable &&
+  !input.sample`). The same rules apply with or without Graphs. Empty
+  submissions bypass the image cache. A change to the PMU setting selects
+  another image while keeping compatible trained plans.
 
-Reusable phase templates are also kept in a separate bounded MRU pool
-(`CalendarCache::phase_templates`, 256 `std::shared_ptr<const CachedPhaseTemplate>`
-entries per Callable), decoupled from full-image admission. Miss snapshots under
-`cache->mutex` copy only `shared_ptr` handles rather than deep-copying template
-keys. Because each `CachedPhaseTemplate` holds a `std::weak_ptr<const CalendarPlan>`
-`owner_plan`, pooled templates never keep rolled-back or replaced plans alive;
-`CalendarTraining` explicitly purges aborted or replaced baseline plans from
-`phase_templates` and `range_images`, `CalendarPlanCache` LRU / outer-signature
-evictions purge referencing entries from both caches so evicted plans are not
-retained by stale full images, and retention/lookup prunes expired entries so
-dead training plans cannot occupy pool slots. When a PGO update replaces one phase's
-`CalendarPlan`, the full image misses while unchanged phases reuse their
-prepared templates. When any phase is sampling (`input.sample == true`), borrows an in-flight
-training plan (`REUSE`, marked `input.cacheable = false`), or uses a one-shot
-ephemeral plan (for example `CalendarFeedbackMode::Disabled` with no published
-plan, or an uncached ordinary phase under `CalendarPgoMode::GraphOnly`),
-full-image admission is skipped so non-reusable images (including failed
-background sample allocations and retries) cannot occupy or evict warm
-`range_images` entries. Concurrent `REUSE` binds of an in-flight training plan
-may still read already-cached live templates from `phase_templates` for their
-own assembly, but never write back into `phase_templates` or admit into
-`range_images`—preventing both before-cleanup pinning and after-cleanup
-resurrection of rolled-back or replaced training plans. Cacheable phase
-templates built during a sampling bind remain in `phase_templates` while the
-owning training plan is live or after it is published. `CalendarCache` also
-tracks a monotonic `plan_eviction_generation` incremented on every plan purge
-so lock-free range-image assembly skips cache writeback if any plan was evicted
-between selection and publication, still returning the built image for the
-current run without resurrecting evicted plans. On production binds, the Host
-copies the immutable image bytes once into the per-run host upload buffer and
-rebinds all per-run state directly into that buffer (`bind_range_calendar_to_buffer`)
-without cloning the cached image or patch vectors: SoC SRAM counter leases,
-completion and wait notifications, ordinary task kernel entries, argument
-addresses, argument replicas, predicates, and device buffers.
+`OuterCalendarTraining` and `GraphCalendarTraining` purge rolled-back or
+replaced plans by `plan_uid`. Evicting an outer or Graph plan also removes
+dependent images and templates. The Host snapshots `plan_eviction_generation`
+under the plan lookup lock. If a purge advances the generation during
+assembly, the current bind can use the result but cannot write it back to
+either cache. Borrowed in-flight plans can read live templates but cannot
+populate either cache.
 
-For a declared multi-rank calendar group, a calendar containing unconditional
-synchronous cohorts collects three valid samples on the same initial
-placement. For each such cohort, the cost model uses the whole observation
-with the shortest maximum completion latency, breaking ties by total latency.
-Other rows retain their first measurement. The Host evaluates candidates on
-the combined cost model and requires each accepted candidate to be no worse
-than the initial placement on every complete original observation. This
-reduces the effect of variable peer waits without inventing block-level
-measurements or assuming knowledge of the inter-rank communication edges.
-The rule applies to both ordinary and Graph calendars.
+On a full-image hit or cacheable first build, `build_cached_range_calendar_shared`
+returns an immutable image. For samples and other bypasses it fills the
+run's private image. The Host copies the bytes once into the upload buffer
+and patches argument replica addresses there. `bind_range_calendar_to_buffer`
+binds the current notification leases, waits and dispatch addresses directly
+in that buffer. The cached bytes and patch tables remain unchanged.
 
-A repeated Graph in the same submission samples its last matching invocation.
+A repeated Graph bucket in the same submission samples its last matching
+invocation.
 
-A Graph submission can supply `GraphSubmitOptions::calendar_hash` to share an
-online PGO plan across argument values. The Worker scopes each bucket to a
-registered Callable and a Graph ID. Each distinct scheduling structure and
-core topology in the bucket trains its own plan. A later bind can reuse a
-published plan and binds its current arguments and counter addresses. Without
-the option, Graphs use the exact argument-derived key. The caller controls
-which arguments share a bucket and should compare warm timings for its
-representative members.
+When building each phase, the Host counts one execution row per block and
+participating role, excluding inline-completed tasks. Before reusing a plan
+or image, it checks the plan rows and wait tables against the current
+phase's execution row count and task count. A full image hit also requires
+the current total task count to match the cached completion table before
+copying or patching the image. These checks run with DFX off. Equal counts
+can still hide changes to individual tasks, dependencies or kernels.
 
-Within a registered Callable, a Graph ID and equal Config must record the same
-body structure in each bind. Put construction choices such as a shape-derived
-block count or a phase anchor in Config equality. Bind reports the first
-structural difference from the earlier body before Calendar lookup or training.
-The check applies to both explicit buckets and the exact argument path.
+Setting `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` (default `0` / unset) enables
+outer structure verification when outer PGO is active, plus sub-Graph
+verification for each enabled Graph bucket. Graph Config body invariance
+is checked even in `graph_only` mode and when PGO is disabled.
+A pending training entry retains its immutable reference until publication
+or rollback. A rejected bind leaves the pending entry intact.
+Cold binds with DFX record exact reference structures (covering
+cluster count, task counts, Graph phase slot positions, active kernel IDs,
+block/subtask counts, sync/predicate/defer/anchor flags, task timing slots,
+sub-Graph argument prefetch layout words, and pre/post-fold dependency edges),
+and warm hits report the first mismatching task and field and fail bind without
+corrupting the cached plan. Buckets for the same Config share an immutable
+reference. Each bucket records independently whether DFX was enabled when it
+was created. Hitting an entry created while
+`SIMPLER_HBG_CALENDAR_DFX_ENABLE=0` after enabling DFX fails bind with an
+explicit missing-reference diagnostic. When `SIMPLER_HBG_CALENDAR_DFX_ENABLE` is
+unset or `0`, zero reference structures are built or compared.
 
-Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`
-as `kind=graph_bucket`, `kind=graph_args` or `kind=outer`. The `key` field
-identifies the lookup key in logs. A successful `STORE` records one trained
-plan, and `REUSE` denotes an in-flight initial plan.
-`COHORT_SAMPLE` reports progress toward the three valid observations, and
-`COHORT_SCORE` records the selected and initial placements' predictions on
-each original observation.
+Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT`, and `STORE` as
+`kind=outer` or `kind=graph_bucket`. The `key` field identifies the lookup key
+in logs. A successful `STORE` records one trained plan, and `REUSE` denotes an
+in-flight initial plan.
 
 Chip Swimlane is a separate diagnostic stream. It can display actual kernel runs
 and scheduler events for all invocations, including the rows for which online

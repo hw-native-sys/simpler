@@ -90,7 +90,9 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
         args.add_tensor(buffer.tensor(shapes=(slots,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(block_num)
         args.add_scalar(1 if sync_start else 0)
-        worker.run(handle, args, CallConfig())
+        cfg = CallConfig()
+        cfg.outer_calendar_hash = (block_num << 1) ^ int(bool(sync_start))
+        worker.run(handle, args, cfg)
         worker.copy_from(host_out, buffer)
         return host_out
     finally:

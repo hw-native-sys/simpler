@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "orchestration_api.h"
+#include "capture_graph.h"
 
 namespace {
 
@@ -97,7 +97,7 @@ extern "C" void hbg_capture_orchestration(const ChipTaskArgs &args) {
     GraphTaskArgs boundary;
     boundary.add_input(input);
     boundary.add_output(output);
-    rt_submit_graph(&nested_chain, boundary);
+    submit_capture_graph(&nested_chain, boundary);
 }
 
 extern "C" void hbg_inout_orchestration(const ChipTaskArgs &args) {
@@ -120,5 +120,5 @@ extern "C" void hbg_shared_heap_orchestration(const ChipTaskArgs &args) {
     // Captured models each require 64 KiB of scratch. The eager request needs
     // 256 KiB, which exceeds the fixed shared capacity of 128 KiB.
     const uint32_t scratch_elements = increment == 17 ? 65536 : 16384;
-    rt_submit_graph(&shared_heap_chain, boundary, SharedHeapConfig{scratch_elements});
+    submit_capture_graph(&shared_heap_chain, boundary, SharedHeapConfig{scratch_elements});
 }

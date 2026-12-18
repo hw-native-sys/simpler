@@ -22,27 +22,21 @@
 
 namespace simpler::hbg {
 
-struct GraphSubmitOptions {
-    // Explicit PGO bucket within the Worker-local Callable and Graph.
-    std::optional<uint64_t> calendar_hash;
-};
-
 enum class GraphIdSource : uint64_t { Function, Explicit };
 
 // The bucket belongs to this invocation. config_id is stable for this registered
 // orchestration library and names the exact Graph and Config identity.
 struct GraphCalendarHint {
     uint64_t graph_id;
-    std::optional<uint64_t> calendar_hash;
+    uint64_t calendar_hash;
     // The registry assigns size()+1 per retained Config object. Its index and
     // the provenance tag share one word across the orchestration library boundary.
     uint64_t config_id : 63;
     GraphIdSource id_source : 1;
 
-    GraphCalendarHint(
-        uint64_t graph, std::optional<uint64_t> hash, uint64_t config = 0,
-        GraphIdSource source = GraphIdSource::Explicit
-    ) :
+    constexpr GraphCalendarHint(
+        uint64_t graph, uint64_t hash, uint64_t config = 0, GraphIdSource source = GraphIdSource::Explicit
+    ) noexcept :
         graph_id(graph),
         calendar_hash(hash),
         config_id(config),

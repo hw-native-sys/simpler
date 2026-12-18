@@ -608,10 +608,30 @@ AICPU thread count from the device topology and workload.
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
+| `calendar_pgo_mode` | `0` | A5 HBG Calendar PGO scope: `0` (`"default"`, outer + sub-Graph), `1` (`"graph_only"`, sub-Graph only), `2` (`"disabled"`) |
+| `outer_calendar_hash` | `None` | Top-level outer Calendar bucket (`0..2**64 - 1`, or `None` to clear). **Required on A5 `host_build_graph` `ChipCallable` submissions whenever outer Calendar PGO is enabled** (`disable_pgo=False` on Worker and Callable, and `calendar_pgo_mode == 0`) |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
 on without `output_prefix`.
+Target-bound A5 `host_build_graph` submissions additionally reject
+`outer_calendar_hash is None` whenever outer Calendar PGO is active.
+Set the value on each chip submission, including those made by an L3 orchestrator.
+A bucket may reuse the same task order, dependency edges, launch widths,
+Graph positions and synchronization constraints across changing addresses and
+scalar values. For example, if an orchestration emits one task per active row,
+set `config.outer_calendar_hash = active_rows` before each submission when all
+other scheduling decisions are fixed. Use separate buckets for incompatible
+layouts. Set `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` before the first call to
+diagnose a structure mismatch. Outer validation runs only with outer PGO
+enabled. Graph Config checks remain active under DFX even when PGO is
+disabled. Enable DFX before collecting the first training sample. A bucket
+with samples or a plan created without DFX lacks the reference required to
+validate a subsequent call.
+
+For A5 HBG, each device plans and trains independently even when an L3
+Worker uses `submit_next_level_group`. A device start gate synchronizes
+execution and leaves each device's calendar independent.
 
 ## `simpler.trace`
 

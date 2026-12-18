@@ -45,7 +45,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         graph.add_input(args.tensor(0).ref());
         graph.add_output(args.tensor(i + 1).ref());
         graph.add_scalar(static_cast<float>(i + 1), static_cast<float>(10 * (i + 1)));
-        rt_submit_graph(&body, graph, Config{i % 2});
+        rt_submit_graph(&body, graph, Config{i % 2}, simpler::hbg::GraphSubmitOptions{0});
         // Complete publication so the repeated A and B submissions exercise cache hits.
         rt_graph_commit();
     }

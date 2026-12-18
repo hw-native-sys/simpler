@@ -286,6 +286,7 @@ struct Attempt {
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;
         descriptor.arena_bank = arena_bank(slot);
+        config.set_outer_calendar_hash(0);
         ChipTensor tensor;
         uint32_t shape[] = {static_cast<uint32_t>(bytes.size())};
         tensor.init_external(bytes.data(), bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);

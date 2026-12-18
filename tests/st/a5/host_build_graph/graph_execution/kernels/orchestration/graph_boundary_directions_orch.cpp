@@ -59,8 +59,8 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         GraphTaskArgs graph;
         graph.add_input(source, weight, bias);
         graph.add_output(writes_output ? output : scratch);
-        if (cube_first) rt_submit_graph(&run_pair<true>, graph);
-        else rt_submit_graph(&run_pair<false>, graph);
+        if (cube_first) rt_submit_graph(&run_pair<true>, graph, simpler::hbg::GraphSubmitOptions{0});
+        else rt_submit_graph(&run_pair<false>, graph, simpler::hbg::GraphSubmitOptions{0});
     }
 }
 

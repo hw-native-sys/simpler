@@ -28,8 +28,8 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# Version 9 adds FD and staged Host views to the startup-capacity protocol.
-PROTOCOL_VERSION = 9
+# SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
+PROTOCOL_VERSION = 10
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
@@ -499,6 +499,8 @@ def send_frame(sock: socket.socket, header: FrameHeader, payload: bytes = b"") -
 
 
 def encode_hello(payload: HelloPayload) -> bytes:
+    if payload.protocol_version != PROTOCOL_VERSION:
+        raise ValueError("remote_wire: HELLO protocol version mismatch")
     out = bytearray()
     out.extend(struct.pack("<QiI", int(payload.session_id), int(payload.worker_id), int(payload.protocol_version)))
     _put_string(out, payload.comm_profile, MAX_STRING_BYTES, "HELLO.comm_profile")
@@ -516,6 +518,14 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg.enable_scope_stats = bool(reader.i32())
     cfg.core_swimlane_ring_size_mib = reader.i32()
     cfg.calendar_pgo_mode = reader.i32()
+    has_outer_calendar_hash = reader.i32()
+    outer_calendar_hash = reader.u64()
+    if has_outer_calendar_hash not in (0, 1):
+        raise ValueError("remote_wire: CallConfig.has_outer_calendar_hash must be 0 or 1")
+    if has_outer_calendar_hash == 0 and outer_calendar_hash != 0:
+        raise ValueError("remote_wire: CallConfig.outer_calendar_hash must be 0 when unset")
+    if has_outer_calendar_hash == 1:
+        cfg.outer_calendar_hash = outer_calendar_hash
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
     return cfg

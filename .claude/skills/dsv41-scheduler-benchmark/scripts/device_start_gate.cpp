@@ -24,7 +24,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <thread>
 #include <vector>
 #include <memory>
@@ -67,7 +66,6 @@ struct Api {
     decltype(&comm_alloc_windows) alloc;
     decltype(&simpler_prepare_run) prepare;
     decltype(&simpler_prepare_run_with_calendar_start_gate) prepare_calendar{};
-    decltype(&simpler_prepare_run_with_calendar_selection) prepare_selection{};
     decltype(&simpler_launch_run_on_stream) launch;
 
     Api() {
@@ -79,13 +77,11 @@ struct Api {
         alloc = required<decltype(alloc)>(module, "comm_alloc_windows");
         prepare = required<decltype(prepare)>(module, "simpler_prepare_run");
         launch = required<decltype(launch)>(module, "simpler_launch_run_on_stream");
-        if (dlsym(module, "runtime_calendar_phase_selection_supported_impl") != nullptr) {
-            prepare_selection =
-                required<decltype(prepare_selection)>(module, "simpler_prepare_run_with_calendar_selection");
-        }
         if (dlsym(module, "set_run_calendar_start_gate_impl") != nullptr) {
             prepare_calendar =
                 required<decltype(prepare_calendar)>(module, "simpler_prepare_run_with_calendar_start_gate");
+        } else if (path.parent_path().filename() == "host_build_graph") {
+            throw std::runtime_error("HBG requires a native calendar start gate");
         }
     }
 };
@@ -114,8 +110,6 @@ struct Gate {
     uint64_t verified_epoch{};
     int rank{-1};
     uint32_t ranks{0};
-    uint64_t group_id{0};
-    uint64_t exchange_sequence{0};
     int device{-1};
     bool failed{};
 };
@@ -149,47 +143,6 @@ void rendezvous(const Gate &state, const std::string &phase) {
     }
 }
 
-// The fixture's communicator already has a private root-info generation.
-// The runtime's scoring callback is transport-neutral; this adapter exchanges
-// equal-sized host messages in that private generation, not physical card IDs.
-int phase_allgather(void *opaque, const void *local, size_t bytes, void *peers, size_t peer_bytes) {
-    auto &state = *static_cast<Gate *>(opaque);
-    try {
-        if (bytes == 0 || state.ranks == 0 || bytes > SIZE_MAX / state.ranks || peer_bytes != bytes * state.ranks)
-            return -1;
-        const auto phase = "phase-selection-" + std::to_string(state.exchange_sequence++);
-        const auto path = marker_path(state, phase, state.rank);
-        const auto tmp = path.string() + ".tmp";
-        if (fs::exists(path)) throw std::runtime_error("stale phase-selection message");
-        {
-            std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
-            output.write(static_cast<const char *>(local), static_cast<std::streamsize>(bytes));
-            output.close();
-            if (!output) throw std::runtime_error("publish phase-selection message");
-        }
-        fs::rename(tmp, path);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        for (uint32_t rank = 0; rank < state.ranks; ++rank) {
-            const auto peer = marker_path(state, phase, static_cast<int>(rank));
-            while (!fs::exists(peer)) {
-                if (fs::exists(marker_path(state, "failed", static_cast<int>(rank))) ||
-                    std::chrono::steady_clock::now() >= deadline)
-                    throw std::runtime_error("phase-selection exchange timed out");
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-            if (fs::file_size(peer) != bytes) throw std::runtime_error("phase-selection message shape mismatch");
-            std::ifstream input(peer, std::ios::binary);
-            input.read(static_cast<char *>(peers) + rank * bytes, static_cast<std::streamsize>(bytes));
-            if (!input) throw std::runtime_error("read phase-selection message");
-        }
-        return 0;
-    } catch (const std::exception &error) {
-        std::fprintf(stderr, "[calendar-phase-exchange] %s\n", error.what());
-        state.failed = true;
-        return -1;
-    }
-}
-
 void report_failure(const char *operation, const char *reason) noexcept {
     std::fprintf(stderr, "[device-start-gate] %s failed: %s; sample invalid\n", operation, reason);
     if (!gate) return;
@@ -220,14 +173,20 @@ void verify_gate(const Gate &state, size_t offset, const char *label) {
     );
     if (result[0] != state.epoch || result[1] != state.epoch || result[2] == 0 || result[3] < result[2])
         throw std::runtime_error("device-start gate did not confirm this epoch's peer arrival");
-    std::fprintf(
-        stderr,
+    // A three-digit epoch pushes this record past the stdio buffer on A5.
+    // Emit it in one write so concurrent ranks cannot split a timestamp.
+    char record[256];
+    const int length = std::snprintf(
+        record, sizeof(record),
         "[%s] rank=%d device=%d epoch=%llu peer_epoch=%llu gate_begin_cycles=%llu "
         "gate_end_cycles=%llu\n",
         label, state.rank, state.device, static_cast<unsigned long long>(result[0]),
         static_cast<unsigned long long>(result[1]), static_cast<unsigned long long>(result[2]),
         static_cast<unsigned long long>(result[3])
     );
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(record) ||
+        write(STDERR_FILENO, record, static_cast<size_t>(length)) != length)
+        throw std::runtime_error("cannot emit device-start gate evidence");
 }
 
 void verify_previous_gate(Gate &state) {
@@ -263,11 +222,6 @@ comm_init(int rank, int nranks, void *stream, const char *rootinfo_path) {
         if (gate_root == nullptr || *gate_root == '\0' || std::string(rootinfo_path) == gate_root)
             throw std::runtime_error("device-start gate requires a separate communication generation");
         gate->marker_prefix = std::string(gate_root) + ".gate-";
-        gate->group_id = UINT64_C(14695981039346656037);
-        for (const unsigned char c : gate->marker_prefix) {
-            gate->group_id = (gate->group_id ^ c) * UINT64_C(1099511628211);
-        }
-        if (gate->group_id == 0) gate->group_id = 1;
         gate->communicator = api().init(rank, nranks, stream, gate_root);
         if (gate->communicator == nullptr) throw std::runtime_error("gate comm_init returned null");
         check(aclrtSetCurrentContext(gate->context), "restore gate context");
@@ -338,21 +292,12 @@ extern "C" __attribute__((visibility("default"))) int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 ) {
-    if (api().prepare_calendar == nullptr || descriptor == nullptr)
-        return api().prepare(ctx, runtime, callable_id, args, config, descriptor);
+    if (api().prepare_calendar == nullptr) return api().prepare(ctx, runtime, callable_id, args, config, descriptor);
+    if (!descriptor) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     std::unique_lock<std::mutex> lock(gate_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !gate || gate->failed || gate->epoch >= INT_MAX) return PTO_RUNTIME_ERR_INVALID_STATE;
     const uint64_t local = gate->local_base + kCalendarGateOffset;
     const CalendarStartGate start{local, local + CALENDAR_START_GATE_CONFIG_OFFSET, gate->epoch + 1};
-    const char *selection = std::getenv("DSPARK_PHASE_SELECTION");
-    const bool coordinate = selection == nullptr || std::string(selection) == "group";
-    if (!coordinate && std::string(selection) != "independent") return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (coordinate && api().prepare_selection != nullptr) {
-        const CalendarPhaseGroup group{
-            gate->group_id, static_cast<uint32_t>(gate->rank), gate->ranks, gate.get(), phase_allgather
-        };
-        return api().prepare_selection(ctx, runtime, callable_id, args, config, descriptor, &group, &start);
-    }
     return api().prepare_calendar(ctx, runtime, callable_id, args, config, descriptor, &start);
 }
 

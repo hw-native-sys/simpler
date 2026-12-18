@@ -136,6 +136,7 @@ def test_full_width_aiv_cohort_uses_every_aiv_once(
         output_prefix = tmp_path / "aiv_full_width"
         output_prefix.mkdir(parents=True, exist_ok=True)
         config = CallConfig()
+        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = 3
         config.output_prefix = str(output_prefix)
         worker.run(handle, args, config)

@@ -107,6 +107,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     from simpler.worker import Worker  # noqa: PLC0415
 
     reference = _reference()
+    config = reference._default_call_config()
     bridge = reference._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
@@ -158,7 +159,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
                     if runtime == "tensormap_and_ringbuffer" and index == 0:
                         invalid, _ = _arguments((refusal_arg, frame["tensors"][1]), _VALUES[index])
                         try:
-                            worker.submit(handles[False], invalid, caller_stream=raw_stream)
+                            worker.submit(handles[False], invalid, config, caller_stream=raw_stream)
                         except RunPreparationRefused:
                             refusals.append("HOST/NONE unsupported")
                         else:
@@ -167,7 +168,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
                     args, wrappers = _arguments(
                         frame["tensors"], _VALUES[index], host_control=control_arg if host_control else None
                     )
-                    runs.append(worker.submit(handles[host_control], args, caller_stream=raw_stream))
+                    runs.append(worker.submit(handles[host_control], args, config, caller_stream=raw_stream))
                     args.clear()
                     for wrapper in wrappers:
                         wrapper.value = 0

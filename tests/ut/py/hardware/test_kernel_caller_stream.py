@@ -126,6 +126,7 @@ def _run(arch, runtime, device, faults_path=None):
         aicpu, aicore, dispatcher = _binaries(arch, runtime)
         env = RuntimeEnv()
         config = CallConfig()
+        config.has_outer_calendar_hash = 1
         assert (
             lib.simpler_kernel_mode_init(
                 ctx,

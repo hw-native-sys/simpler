@@ -53,7 +53,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     if (args.scalar<int32_t>(0) != 0) {
         GraphTaskArgs graph;
         graph.add_inout(out);
-        rt_submit_graph(&graph_body, graph, Cohort{blocks});
+        rt_submit_graph(&graph_body, graph, Cohort{blocks}, simpler::hbg::GraphSubmitOptions{0});
     } else {
         submit_waves(out, blocks);
     }

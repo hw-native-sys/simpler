@@ -1373,6 +1373,7 @@ public:
     std::shared_ptr<void>
     acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
     void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
+    bool is_calendar_pgo_disabled(int32_t callable_id) const;
 
     /**
      * True iff `callable_id` has registered state staged via
@@ -2998,7 +2999,7 @@ protected:
     // finalize_device. It makes an auto-ID scan and its claim atomic against
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
-    std::mutex callable_registration_mu_;
+    mutable std::mutex callable_registration_mu_;
     bool calendar_pgo_disabled_{false};
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the

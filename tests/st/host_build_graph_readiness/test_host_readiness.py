@@ -28,6 +28,12 @@ _SIZE = 128 * 128
 _RUNTIME = "host_build_graph"
 
 
+def _config(mode):
+    config = CallConfig()
+    config.outer_calendar_hash = mode
+    return config
+
+
 def _build_callable(platform):
     arch = "a5" if platform.startswith("a5") else "a2a3"
     kernel = _HERE.parent / arch / _RUNTIME / "vector_example/kernels/aiv/kernel_add_scalar.cpp"
@@ -111,7 +117,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
             output.zero_()
             produced = 2.0 + offset
             producer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, 0, offset), CallConfig()
+                handle, _args(worker, source, control_arg, output, host_control, 0, offset), _config(0)
             )
             producer.wait(30.0)
             if storage == "host":
@@ -128,7 +134,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
             host_control.copy_(control)
             mode = 2 if write_control else 1
             consumer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, mode), CallConfig()
+                handle, _args(worker, source, control_arg, output, host_control, mode), _config(mode)
             )
             consumer.result(30.0)
             expected = torch.full_like(output, 2 * produced + 3 if write_control else 2 + produced)
@@ -176,9 +182,9 @@ def test_chipworker_consumes_host_taskargs(st_platform, st_device_ids):
             return args
 
         for offset in (5.0, 11.0, -4.0):
-            worker.run(handle, arguments(0, offset))
+            worker.run(handle, arguments(0, offset), _config(0))
             ctypes.memmove(buffers[3].base, buffers[1].base, buffers[1].nbytes)
-            worker.run(handle, arguments(2))
+            worker.run(handle, arguments(2), _config(2))
             for buffer, value in zip(buffers, values, strict=True):
                 ctypes.memmove(value.data_ptr(), buffer.base, buffer.nbytes)
                 assert value[0].item() == value[-1].item() == -999.0

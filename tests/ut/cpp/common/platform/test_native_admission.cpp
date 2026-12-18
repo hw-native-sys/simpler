@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +21,7 @@
 #include <new>
 #include <limits>
 #include <array>
-#include <chrono>
+#include <mutex>
 #include <future>
 #include <fstream>
 #include <iterator>
@@ -1292,6 +1293,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 ChipStorageTaskArgs args;
                 args.add_tensor(tensor);
                 CallConfig config{};
+                config.set_outer_calendar_hash(0u);
                 auto actual_state = [&]() {
                     require(worker.native_runs_.size() == 1, 2);
                     return static_cast<NativeRunContext<DeviceRunnerBase> *>(
@@ -1440,6 +1442,7 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
             std::array<void *, 2> device_outputs{};
             CallConfig config{};
+            config.set_outer_calendar_hash(0u);
             auto submit = [&](std::vector<uint8_t> &host, uint32_t slot, uint64_t run_id, uint8_t result) {
                 ChipTensor tensor;
                 const uint32_t shape[] = {static_cast<uint32_t>(host.size())};
@@ -2587,6 +2590,7 @@ static void check_retirement_pending_program_lane(bool blocking) {
     {
         ChipRunLane lane(worker);
         CallConfig config{};
+        config.set_outer_calendar_hash(0u);
         std::array<std::vector<uint8_t>, 3> host{
             std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71)
         };
@@ -3254,6 +3258,57 @@ TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusa
     valid.config.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
     EXPECT_EQ(simpler_run(&runner, valid.storage, 1, &valid.args, &valid.config, &valid.descriptor), 0);
     EXPECT_TRUE(valid.empty());
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(runner.workspace_live_consumers(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, OuterCalendarHashOmissionEnforcedOnlyWhenA5HbgOuterPgoIsEnabled) {
+    Runner runner;
+    const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
+    const bool a5_hbg =
+        (platform == "a5" || platform == "a5sim") && std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+
+    Attempt omitted(runner, 0, 10);
+    omitted.config.clear_outer_calendar_hash();
+    if (a5_hbg) {
+        EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(omitted.empty());
+        EXPECT_EQ(
+            simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+        EXPECT_TRUE(omitted.empty());
+
+        Attempt graph_only(runner, 0, 11);
+        graph_only.config.clear_outer_calendar_hash();
+        graph_only.config.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
+        EXPECT_EQ(
+            simpler_run(&runner, graph_only.storage, 1, &graph_only.args, &graph_only.config, &graph_only.descriptor), 0
+        );
+
+        Attempt explicit_zero(runner, 0, 12);
+        explicit_zero.config.set_outer_calendar_hash(0u);
+        EXPECT_EQ(
+            simpler_run(
+                &runner, explicit_zero.storage, 1, &explicit_zero.args, &explicit_zero.config, &explicit_zero.descriptor
+            ),
+            0
+        );
+
+        Runner pgo_off_runner;
+        pgo_off_runner.disable_calendar_pgo();
+        Attempt worker_disabled(pgo_off_runner, 0, 13);
+        worker_disabled.config.clear_outer_calendar_hash();
+        EXPECT_EQ(
+            simpler_run(
+                &pgo_off_runner, worker_disabled.storage, 1, &worker_disabled.args, &worker_disabled.config,
+                &worker_disabled.descriptor
+            ),
+            0
+        );
+    } else {
+        EXPECT_EQ(simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor), 0);
+    }
     EXPECT_EQ(runner.reservations(), 0u);
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
@@ -8395,6 +8450,7 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallConfig config{};
+        config.set_outer_calendar_hash(0u);
 
         const size_t upload_begin = control().uploads.size();
         const ChipWorkerNativeRun run =

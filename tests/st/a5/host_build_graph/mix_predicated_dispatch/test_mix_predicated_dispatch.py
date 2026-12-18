@@ -38,6 +38,7 @@ import pytest
 import torch
 from simpler.task_interface import (
     ArgDirection,
+    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -161,8 +162,10 @@ def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask
         args.add_scalar(mask)
         args.add_scalar(blocks)
 
+        config = CallConfig()
+        config.outer_calendar_hash = 0
         with pytest.raises(RuntimeError, match=r"prepare_native_run failed with code -1000\b"):
-            worker.run(handle, args)
+            worker.run(handle, args, config)
 
         log = drain_host_log(capfd)
         assert re.search(

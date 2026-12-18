@@ -2064,7 +2064,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
                     params_t34.set_dependencies(params_t34_deps, params_t34_deps_count);
                     rt_submit_aiv_task(35, params_t34);
                 };
-                rt_submit_graph(+layer_graph, graph_args);
+                rt_submit_graph(+layer_graph, graph_args, simpler::hbg::GraphSubmitOptions{0});
                 simpler::hbg::Tensor cur__ssa_v8 = next_hidden;
                 simpler::hbg::Tensor normed__ssa_v6 = next_normed;
                 cur__rv_v7 = cur__ssa_v8;

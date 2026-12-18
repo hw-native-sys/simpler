@@ -81,7 +81,14 @@ def run(runtime: str, device: int, bridge_path: Path, *, platform="a2a3"):
 
                 def submit(frame=frame):
                     caller_stream = frame["raw_stream"]
-                    runs.append(frame["worker"].submit(frame["callable"], frame["args"], caller_stream=caller_stream))
+                    runs.append(
+                        frame["worker"].submit(
+                            frame["callable"],
+                            frame["args"],
+                            reference._default_call_config(),
+                            caller_stream=caller_stream,
+                        )
+                    )
                     submissions.append(
                         {"call": frame["index"], "caller": frame["caller_role"], "raw_stream": caller_stream}
                     )

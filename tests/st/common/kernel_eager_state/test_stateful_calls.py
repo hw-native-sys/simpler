@@ -134,6 +134,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             assert report["budget_enforced"] == bool(workspace_budget)
             assert report["coverage_is_partial"] == 1
         config = CallConfig()
+        config.outer_calendar_hash = 0
         if lib is not None:
             assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
             assert lib.aclrtMalloc(ctypes.byref(allocation), nbytes, 0) == 0
@@ -158,12 +159,14 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             rejected.add_tensor(view, TensorArgType.INOUT)
             rejected.add_scalar(1)
             rejected.add_scalar(777)
+            rejected_config = CallConfig()
+            rejected_config.outer_calendar_hash = 1
             if refusal_phase == "launch":
                 faults.arm_launch_publication_failure()
             else:
                 faults.set_publication_result(publication, -4321)
             with pytest.raises(RunPreparationRefused, match="-4321"):
-                owner.submit(handle, rejected, config=config, caller_stream=stream.value)
+                owner.submit(handle, rejected, config=rejected_config, caller_stream=stream.value)
             if refusal_phase == "launch":
                 assert faults.launch_publication_failure_hits() == 1
             assert faults.publication_call_count() == 1
@@ -187,6 +190,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
         if workspace_budget == 1024:
             steps = [(1, 11, 11)]
         for active, value, expected in steps:
+            config.outer_calendar_hash = active
             args = TaskArgs()
             args.add_tensor(view, TensorArgType.INOUT)
             if control is not None:

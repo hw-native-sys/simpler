@@ -70,6 +70,7 @@ def run_case(worker, handle, state, deferred, output):
     args.add_tensor(state.tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INOUT)
     args.add_scalar(int(deferred))
     config = CallConfig()
+    config.outer_calendar_hash = int(deferred)
     config.enable_chip_swimlane = 2
     config.output_prefix = str(output)
     worker.run(handle, args, config)

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -99,6 +100,17 @@ uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTem
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
     return (kind == CalendarBarrierKind::CubeToMix && lane != 0) ||
            (kind == CalendarBarrierKind::VectorToMix && lane == 0);
+}
+
+// Process-wide counters incremented on every barrier / paced-wait template plan pass.
+inline std::atomic<uint64_t> &barrier_planning_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t> &paced_wait_planning_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
 }
 
 // When requested, report all full event-graph checks during cut planning for this phase.

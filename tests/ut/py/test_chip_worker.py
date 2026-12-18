@@ -153,6 +153,11 @@ class TestRuntimeEnv:
         assert snapshot.ring_heap == [1024, 2048, 3072, 4096]
         assert snapshot.ring_dep_pool == [128] * 4
 
+    @pytest.mark.parametrize("mode", ["group", "independent"])
+    def test_worker_rejects_calendar_placement_option(self, mode):
+        with pytest.raises(TypeError, match="calendar_phase_selection"):
+            Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], calendar_phase_selection=mode)
+
     def test_worker_rejects_invalid_capacity_before_startup(self):
         worker = Worker(level=2)
         try:
@@ -3595,16 +3600,22 @@ class TestChipWorkerBorrowedInit:
     def test_borrowed_init_uses_shared_binding_and_can_close(self, kernel_symbol_runtime):
         runtime = kernel_symbol_runtime(borrowed=True)
         observer = ctypes.CDLL(str(runtime))
+        # Earlier cases can still hold the same module-scoped DSO open.
+        inits, closes, destroys = observer.test_borrowed_inits(), observer.test_closes(), observer.test_destroys()
         worker = _ChipWorker()
         worker.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
-        assert worker.initialized
-        assert worker._execution_environment is not None
-        assert worker._run_slot_grant == 1
-        assert observer.test_borrowed_inits() == 1
-        worker.finalize()
+        try:
+            assert worker.initialized
+            assert worker._execution_environment is not None
+            assert worker._run_slot_grant == 1
+            assert observer.test_borrowed_inits() == inits + 1
+            assert observer.test_closes() == closes
+            assert observer.test_destroys() == destroys
+        finally:
+            worker.finalize()
         assert not worker.initialized
-        assert observer.test_closes() == 1
-        assert observer.test_destroys() == 1
+        assert observer.test_closes() == closes + 1
+        assert observer.test_destroys() == destroys + 1
         assert worker._execution_environment is None
 
     def test_wrong_context_close_does_not_consume_the_binding(self, kernel_symbol_runtime):
@@ -4070,6 +4081,17 @@ class TestChipWorkerPython:
 
 
 class TestMailboxConfigRoundtrip:
+    @pytest.mark.parametrize("word", [-1, 1])
+    def test_mailbox_reserved_calendar_word(self, word):
+        from simpler.worker import _CFG_FMT, _OFF_CONFIG, _read_config_from_mailbox  # noqa: PLC0415
+
+        buf = bytearray(_OFF_CONFIG + _CFG_FMT.size)
+        struct.pack_into("=iiQ", buf, _OFF_CONFIG + 32, 1, 0, 0)
+        assert _read_config_from_mailbox(memoryview(buf)).outer_calendar_hash == 0
+        struct.pack_into("=i", buf, _OFF_CONFIG + 36, word)
+        with pytest.raises(ValueError, match="outer_calendar_hash_reserved_ must be 0"):
+            _read_config_from_mailbox(memoryview(buf))
+
     @pytest.mark.parametrize("enable_l0", [False, True])
     def test_config_roundtrip(self, enable_l0):
         # Guards the worker mailbox ABI: pack a CallConfig with _CFG_FMT, then
@@ -4088,6 +4110,7 @@ class TestMailboxConfigRoundtrip:
         cfg.enable_core_swimlane = enable_l0
         cfg.core_swimlane_ring_size_mib = 128 if enable_l0 else 0
         cfg.calendar_pgo_mode = "graph_only"
+        cfg.outer_calendar_hash = 0xFFFFFFFFFFFFFFFF
         cfg.enable_dump_args = 2
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
@@ -4106,18 +4129,23 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
             cfg.calendar_pgo_mode,
+            int(cfg.outer_calendar_hash is not None),
+            0,
+            cfg.outer_calendar_hash or 0,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1056
+        assert _CFG_FMT.size == 1072
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 24) == (cfg.core_swimlane_ring_size_mib,)
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.calendar_pgo_mode,)
-        assert buf[_OFF_CONFIG + 32 : _OFF_CONFIG + 41] == b"/tmp/out\0"
+        assert struct.unpack_from("=iiQ", buf, _OFF_CONFIG + 32) == (1, 0, 0xFFFFFFFFFFFFFFFF)
+        assert buf[_OFF_CONFIG + 48 : _OFF_CONFIG + 57] == b"/tmp/out\0"
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_l0
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
         assert decoded.calendar_pgo_mode == 1
+        assert decoded.outer_calendar_hash == 0xFFFFFFFFFFFFFFFF
         assert decoded.enable_dump_args == 2
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
@@ -4173,6 +4201,9 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
                 cfg.calendar_pgo_mode,
+                int(cfg.outer_calendar_hash is not None),
+                0,
+                cfg.outer_calendar_hash or 0,
                 cfg.output_prefix.encode(),
             )
             return _read_config_from_mailbox(memoryview(buf), chip_rank=1, capture_index=0)

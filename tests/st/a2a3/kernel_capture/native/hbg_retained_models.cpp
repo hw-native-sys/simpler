@@ -136,6 +136,7 @@ int main(int argc, char **argv) {
             make_tensor_external(buffers[tensor], shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
         );
         args.add_scalar(increment);
+        config.set_outer_calendar_hash(static_cast<uint32_t>(increment));
         NativeRunDescriptor descriptor{};
         descriptor.generation = descriptor.dispatch_id = ++identity;
         require(descriptor.pipeline_slot == 0, "same-pipeline-slot");

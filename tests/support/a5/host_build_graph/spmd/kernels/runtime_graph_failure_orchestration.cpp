@@ -53,6 +53,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     graph.add_scalar(args.scalar<int64_t>(2), args.scalar<int64_t>(3));
     rt_submit_graph(
         &body, graph,
-        Shape{static_cast<int16_t>(args.scalar<int64_t>(0)), static_cast<uint32_t>(args.scalar<int64_t>(1))}
+        Shape{static_cast<int16_t>(args.scalar<int64_t>(0)), static_cast<uint32_t>(args.scalar<int64_t>(1))},
+        simpler::hbg::GraphSubmitOptions{0}
     );
 }

@@ -95,7 +95,9 @@ void layer(const GraphTaskArgs &args, const LayerConfig &config) {
     }
 }
 
-void submit_layer(const GraphTaskArgs &args, int variant) { rt_submit_graph(&layer, args, LayerConfig{variant}); }
+void submit_layer(const GraphTaskArgs &args, int variant) {
+    rt_submit_graph(&layer, args, LayerConfig{variant}, simpler::hbg::GraphSubmitOptions{0});
+}
 
 }  // namespace
 

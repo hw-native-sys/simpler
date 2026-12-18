@@ -91,7 +91,10 @@ Key fields:
   for its CANN attention extern.
 - `CASES[].config` is optional. The runtime selects the AICPU thread count.
 - The framework owns the `config` namespace. Its keys are
-  `runtime_env`, `device_count`, and `num_sub_workers`;
+  `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and
+  `outer_calendar_hash`. The default outer bucket uses a stable 64-bit digest of
+  the case name, or zero for unnamed cases. Select distinct buckets for
+  incompatible task layouts submitted to the same A5 HBG callable.
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
   Pytest and the standalone runner group cases by the capacity their runtime
   consumes. The harness passes it to `Worker.init(runtime_env=...)`. TMR uses

@@ -12,20 +12,28 @@ import struct
 import pytest
 from simpler.remote_l3_protocol import (
     MAX_ERROR_BYTES,
+    PROTOCOL_VERSION,
     REMOTE_BUFFER_ACCESS_READ,
     CallableKind,
     ControlName,
     ExportBufferResult,
+    FrameHeader,
+    FrameType,
+    HelloPayload,
     ImportBufferResult,
+    ReadyState,
     RemoteAddressSpace,
     RemoteRegistryTarget,
     decode_export_buffer_result,
+    decode_frame,
     decode_register_callable_command,
     decode_remote_task_args,
     decode_task_payload,
     encode_completion,
     encode_control_reply,
     encode_export_buffer_result,
+    encode_frame,
+    encode_hello,
     encode_import_buffer_result,
     encode_register_callable_command,
 )
@@ -36,9 +44,25 @@ def _oversized_multibyte_error_message():
     return multi_byte * (MAX_ERROR_BYTES // len(multi_byte.encode("utf-8")) + 1)
 
 
+def test_hello_rejects_earlier_protocol_versions():
+    header = FrameHeader(FrameType.HELLO, 7, 2, 0)
+    hello = HelloPayload(7, 2, PROTOCOL_VERSION, "", 0, ReadyState.READY)
+    frame = encode_frame(header, encode_hello(hello))
+    assert struct.unpack_from("<I", frame, 4) == (10,)
+    assert struct.unpack_from("<I", decode_frame(frame).payload, 12) == (10,)
+
+    for version in (7, 8, 9):
+        old_frame = bytearray(frame)
+        struct.pack_into("<I", old_frame, 4, version)
+        with pytest.raises(ValueError, match="unsupported frame version"):
+            decode_frame(bytes(old_frame))
+        with pytest.raises(ValueError, match="HELLO protocol version mismatch"):
+            encode_hello(HelloPayload(7, 2, version, "", 0, ReadyState.READY))
+
+
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
-    config = struct.pack("<8i", 3, 1, 0, 0, 0, 1, 128, 1) + struct.pack("<I", len(prefix)) + prefix
+    config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, (1 << 64) - 1) + struct.pack("<I", len(prefix)) + prefix
     args = struct.pack("<IIII", 0, 0, 0, 0)
     wire = (b"\xab" * 32) + config + args
 
@@ -48,7 +72,20 @@ def test_task_payload_decode_preserves_scope_stats_config():
     assert payload.config.enable_scope_stats is True
     assert payload.config.core_swimlane_ring_size_mib == 128
     assert payload.config.calendar_pgo_mode == 1
+    assert payload.config.outer_calendar_hash == (1 << 64) - 1
     assert payload.config.output_prefix == prefix.decode()
+
+    unset_config = struct.pack("<9iQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + struct.pack("<I", 0)
+    unset_payload = decode_task_payload((b"\xcd" * 32) + unset_config + args)
+    assert unset_payload.config.outer_calendar_hash is None
+
+    bad_flag = struct.pack("<9iQ", 0, 0, 0, 0, 0, 0, 0, 0, 2, 0) + struct.pack("<I", 0)
+    with pytest.raises(ValueError, match="has_outer_calendar_hash"):
+        decode_task_payload((b"\xcd" * 32) + bad_flag + args)
+
+    bad_unset_value = struct.pack("<9iQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 7) + struct.pack("<I", 0)
+    with pytest.raises(ValueError, match="outer_calendar_hash"):
+        decode_task_payload((b"\xcd" * 32) + bad_unset_value + args)
 
 
 @pytest.mark.parametrize("fault", [None, "owner", "rank", "index", "placeholder"])

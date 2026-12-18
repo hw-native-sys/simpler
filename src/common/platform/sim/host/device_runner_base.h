@@ -526,6 +526,7 @@ public:
     std::shared_ptr<void>
     acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
     void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
+    bool is_calendar_pgo_disabled(int32_t callable_id) const;
     bool has_callable(int32_t callable_id) const;
 
     /**
@@ -1173,7 +1174,7 @@ protected:
     // finalize_device. It makes an auto-ID scan and its claim atomic against
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
-    std::mutex callable_registration_mu_;
+    mutable std::mutex callable_registration_mu_;
     bool calendar_pgo_disabled_{false};
     std::unordered_set<int32_t> aicpu_seen_callable_ids_;
     size_t aicpu_dlopen_total_{0};

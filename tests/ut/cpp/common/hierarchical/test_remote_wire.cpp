@@ -82,6 +82,33 @@ TEST(RemoteWire, FrameRoundTripValidatesHeader) {
     EXPECT_THROW((void)remote_l3::decode_frame(encoded), std::runtime_error);
 }
 
+TEST(RemoteWire, HelloRejectsEarlierFrameAndPayloadVersions) {
+    remote_l3::HelloPayload hello;
+    hello.session_id = 7;
+    hello.worker_id = 2;
+    hello.ready_state = remote_l3::ReadyState::READY;
+    const auto payload = remote_l3::encode_hello(hello);
+    remote_l3::FrameHeader header;
+    header.frame_type = remote_l3::FrameType::HELLO;
+    header.session_id = hello.session_id;
+    header.worker_id = hello.worker_id;
+    const auto frame = remote_l3::encode_frame(header, payload);
+    const auto decoded = remote_l3::decode_frame(frame);
+    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 10u);
+
+    // Both version fields are little-endian u32, after the magic and the HELLO identity respectively.
+    for (uint8_t version : {7, 8, 9}) {
+        SCOPED_TRACE(version);
+        auto old_frame = frame;
+        old_frame.at(4) = version;
+        EXPECT_THROW((void)remote_l3::decode_frame(old_frame), std::runtime_error);
+
+        auto old_hello = decoded.payload;
+        old_hello.at(12) = version;
+        EXPECT_THROW((void)remote_l3::decode_hello(old_hello.data(), old_hello.size()), std::runtime_error);
+    }
+}
+
 TEST(RemoteWire, FrameRejectsBadVersionFlagsAndUnknownType) {
     remote_l3::FrameHeader header;
     header.frame_type = remote_l3::FrameType::HEALTH;
@@ -187,12 +214,13 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     payload.config.enable_core_swimlane = 1;
     payload.config.core_swimlane_ring_size_mib = 128;
     payload.config.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
+    payload.config.set_outer_calendar_hash(UINT64_MAX);
     const char *prefix = "/tmp/remote-scope";
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
 
     const auto config = remote_l3::encode_call_config(payload.config);
-    ASSERT_EQ(config.size(), 8 * sizeof(int32_t) + sizeof(uint32_t) + std::strlen(prefix));
+    ASSERT_EQ(config.size(), 9 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(uint32_t) + std::strlen(prefix));
     EXPECT_EQ(config[0], 2);
     EXPECT_EQ(config[sizeof(int32_t)], 1);
 
@@ -204,7 +232,30 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     EXPECT_EQ(decoded.config.enable_core_swimlane, 1);
     EXPECT_EQ(decoded.config.core_swimlane_ring_size_mib, 128);
     EXPECT_EQ(decoded.config.calendar_pgo_mode, CallConfig::kCalendarPgoGraphOnly);
+    EXPECT_TRUE(decoded.config.outer_calendar_hash_set());
+    EXPECT_EQ(decoded.config.outer_calendar_hash, UINT64_MAX);
     EXPECT_STREQ(decoded.config.output_prefix, prefix);
+
+    CallConfig unset{};
+    auto unset_bytes = remote_l3::encode_call_config(unset);
+    size_t offset = 0;
+    auto unset_decoded = remote_l3::decode_call_config(unset_bytes.data(), unset_bytes.size(), offset);
+    EXPECT_EQ(offset, unset_bytes.size());
+    EXPECT_FALSE(unset_decoded.outer_calendar_hash_set());
+    EXPECT_EQ(unset_decoded.outer_calendar_hash, 0u);
+
+    CallConfig zero{};
+    zero.set_outer_calendar_hash(0u);
+    auto zero_bytes = remote_l3::encode_call_config(zero);
+    offset = 0;
+    auto zero_decoded = remote_l3::decode_call_config(zero_bytes.data(), zero_bytes.size(), offset);
+    EXPECT_EQ(offset, zero_bytes.size());
+    EXPECT_TRUE(zero_decoded.outer_calendar_hash_set());
+    EXPECT_EQ(zero_decoded.outer_calendar_hash, 0u);
+
+    CallConfig malformed{};
+    malformed.outer_calendar_hash = 9u;
+    EXPECT_THROW((void)remote_l3::encode_call_config(malformed), std::runtime_error);
 }
 
 TEST(RemoteWire, TruncatedControlPayloadIsRejected) {

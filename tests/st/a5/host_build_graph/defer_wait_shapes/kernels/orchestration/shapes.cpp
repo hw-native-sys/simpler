@@ -101,7 +101,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         if (graph) {
             GraphTaskArgs task;
             task.add_output(view);
-            (void)rt_submit_graph(&graph_shape, task, config);
+            (void)rt_submit_graph(&graph_shape, task, config, simpler::hbg::GraphSubmitOptions{0});
         } else {
             submit_shape(view, config);
         }

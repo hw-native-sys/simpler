@@ -108,7 +108,9 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
                 orch.submit_next_level(callable_handle, args, config, worker=rank)
             domain.release()
 
-        handle = worker.submit(orchestrate, config=CallConfig())
+        chip_config = CallConfig()
+        chip_config.outer_calendar_hash = 0
+        handle = worker.submit(orchestrate, config=chip_config)
         assert not handle.done, "the accepted run must still be outstanding at close"
         worker.close()
         closed = True
