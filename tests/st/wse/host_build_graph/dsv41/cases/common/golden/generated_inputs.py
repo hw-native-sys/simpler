@@ -100,6 +100,15 @@ def _paged(rng, directory, ratio, history):
 
 
 def _generate(directory, name):
+    if name == "window-20-duplicate":
+        initial = np.fromfile(generated("window-20") / "initial.bin", "u1").reshape(256, 544)
+        _binary(
+            directory,
+            initial=np.roll(initial, 1, axis=0),
+            slots=np.array([17, 21, 0, 255, 15, 2, 8, 17], dtype="<u4"),
+        )
+        return
+
     # Named streams keep an operator's inputs independent of case launch order.
     seed = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "little")
     rng = np.random.default_rng(seed)

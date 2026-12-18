@@ -75,11 +75,16 @@ def window_qkv(qr, hidden, wqb, wqb_scale, wkv, wkv_scale, cos, sin):
     )
 
 
-def update_window(kv, gamma, cos, sin, initial, slots, *, norm_eps=1e-20):
+def window_records(kv, gamma, cos, sin, *, norm_eps=1e-20):
+    """Encode one record per token before duplicate slots can overwrite earlier tokens."""
     v = bf16(kv)
     v = bf16(v / np.sqrt((v * v).mean(axis=1, keepdims=True) + np.float32(norm_eps)) * gamma)
     codes, scale = mx_quantize(rotate(v, cos, sin))
-    records = np.concatenate((codes, (scale.astype("<u2") << 7).view("u1")), axis=1)
+    return np.concatenate((codes, (scale.astype("<u2") << 7).view("u1")), axis=1)
+
+
+def update_window(kv, gamma, cos, sin, initial, slots, *, norm_eps=1e-20):
+    records = window_records(kv, gamma, cos, sin, norm_eps=norm_eps)
     result = initial.copy()
     result[slots] = records
     return result
