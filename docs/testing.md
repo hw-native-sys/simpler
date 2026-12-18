@@ -65,7 +65,7 @@ ctest --test-dir tests/ut/cpp/build -L '^no_hardware$' --output-on-failure
 # C++ unit tests, a2a3 hardware (only hw + a2a3-specific tests)
 ctest --test-dir tests/ut/cpp/build -L "^requires_hardware_a2a3$" --output-on-failure
 
-# Scene tests (pytest, @scene_test classes)
+# Scene tests (pytest classes and functions)
 pytest examples tests/st --platform a2a3sim       # A2/A3 simulation
 pytest examples tests/st --platform a5sim         # A5 simulation
 pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4          # hardware
@@ -85,7 +85,8 @@ python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4
 
-# A5 runs the non-network1 corpus, including SDMA tests, on both host architectures
+# Prepare A5 kernels and inputs before reserving devices for the sweep.
+python -m simpler_setup.tools.scene_test_compile examples tests/st --platform a5 --exclude-level 4 --require-pto-isa
 pytest examples tests/st --platform a5 --exclude-level 4 --device 0-7
 
 # Single scene test (standalone)

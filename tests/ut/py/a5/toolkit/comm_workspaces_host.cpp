@@ -23,6 +23,29 @@
 #include "comm_workspace_managers.h"
 #include "comm_hccl.cpp"  // NOLINT(bugprone-suspicious-include): exercise backend owners with fake ACL
 
+namespace {
+uint8_t cmo_storage;
+int cmo_error = 0;
+int32_t cmo_timeout_ms = 0;
+}  // namespace
+
+// Exercise the real composite owner without an ACL device or a STARS query.
+SdmaCmoWorkspaceManager::~SdmaCmoWorkspaceManager() = default;
+int SdmaCmoWorkspaceManager::init(int32_t timeout_ms) noexcept {
+    cmo_timeout_ms = timeout_ms;
+    if (cmo_error) {
+        reclamation_unconfirmed_ = cmo_error == 507018;
+        return cmo_error;
+    }
+    workspace_ = &cmo_storage;
+    return 0;
+}
+bool SdmaCmoWorkspaceManager::finalize() {
+    if (reclamation_unconfirmed_) return false;
+    workspace_ = nullptr;
+    return true;
+}
+
 namespace simpler::ccu {
 bool fail_window_token = false;
 #ifndef SIMPLER_TEST_CCU_BACKEND
@@ -523,7 +546,10 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
         assert(imported_handles.size() == held_imports && peer_mappings.size() == held_peers);
     }
     assert(comm_release_domain_windows(h, held_id, 2, 0) == 0);
-    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
+    assert(
+        mappings.size() == 1 &&
+        mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr - kA5SdmaPrefixBytes)) == 1
+    );
     assert(physical_handles == 0 && imported_handles.empty() && peer_mappings.empty());
     h->nranks = old_nranks;
 }
@@ -531,8 +557,9 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
 static void *provision_worker_sdma(CommHandle h) {
     void *owner = nullptr;
     uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
-    assert(dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) == 0);
+    assert(dma_workspace_provision(kSdmaWorkspaceBit, addresses, DMA_WORKSPACE_KIND_COUNT, &owner, 6000) == 0);
     assert(owner && addresses[DMA_WORKSPACE_SDMA]);
+    assert(*reinterpret_cast<uint64_t *>(addresses[DMA_WORKSPACE_SDMA] - kA5SdmaPrefixBytes) == 0);
     comm_bind_sdma_workspace(h, owner);
     assert(h->sdma_workspace.addr == addresses[DMA_WORKSPACE_SDMA]);
     assert(h->sdma_workspace.size == pto::comm::sdma::kSdmaWorkspaceBytes);
@@ -559,6 +586,7 @@ static void test_cleanup_failure(const std::string &scenario) {
     void *sdma_owner = engine == 0 ? provision_worker_sdma(h) : nullptr;
     assert(comm_alloc_domain_windows(h, 1, ranks, 1, 0, 4096, 1U << engine, &ctx, &base, &size) == 0);
     void *workspace = reinterpret_cast<void *>(reinterpret_cast<CommContext *>(ctx)->workspaces[engine].addr);
+    if (engine == 0) workspace = static_cast<uint8_t *>(workspace) - kA5SdmaPrefixBytes;
     assert(workspace != nullptr && mappings.count(workspace) == 1);
     if (scenario == "sdma_destroy") {
         assert(comm_release_domain_windows(h, 1, 1, 0) == 0);
@@ -611,20 +639,23 @@ static void test_init_rollback_failure(const std::string &scenario) {
     const int engine = scenario.find("sdma") != std::string::npos ? 0 :
                        scenario.find("urma") != std::string::npos ? 1 :
                                                                     2;
-    if (scenario.find("throw") != std::string::npos) throw_engine = engine;
+    if (scenario == "init_sdma_cmo_query") cmo_error = 507018;
+    else if (scenario.find("throw") != std::string::npos) throw_engine = engine;
     else fail_engine = engine;
     if (engine == 0) {
         uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
         void *owner = nullptr;
-        assert(
-            dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) ==
-            COMM_RECLAMATION_UNCONFIRMED
-        );
+        const auto mask = sdma_workspace_mask(cmo_error != 0);
+        const int rc = dma_workspace_provision(mask, addresses, DMA_WORKSPACE_KIND_COUNT, &owner, 6000);
+        assert(rc == (cmo_error ? cmo_error : COMM_RECLAMATION_UNCONFIRMED));
         assert(!addresses[DMA_WORKSPACE_SDMA] && owner && live[0] == 1);
         comm_bind_sdma_workspace(h, owner);
         assert(!h->sdma_workspace.addr && !h->sdma_workspace.size);
         assert(dma_workspace_release(owner) == COMM_RECLAMATION_UNCONFIRMED);
-        assert(comm_destroy(h) == 0 && mappings.count(last_workspace[0]) == 1 && live[0] == 1);
+        assert(
+            comm_destroy(h) == 0 &&
+            mappings.count(static_cast<uint8_t *>(last_workspace[0]) - kA5SdmaPrefixBytes) == 1 && live[0] == 1
+        );
         std::filesystem::remove_all(folder);
         return;
     }
@@ -1497,7 +1528,7 @@ static void test_urma_hugepage(const std::string &scenario) {
 
     if (scenario == "urma_non_urma_unchanged") {
         void *sdma_owner = provision_worker_sdma(h.get());
-        void *sdma_addr = reinterpret_cast<void *>(h->sdma_workspace.addr);
+        void *sdma_base = reinterpret_cast<void *>(h->sdma_workspace.addr - kA5SdmaPrefixBytes);
         for (uint32_t mask :
              {0u, comm_workspace_bit(CommWorkspaceKind::SDMA), comm_workspace_bit(CommWorkspaceKind::CCU)}) {
             reset_vmm_tracking();
@@ -1509,7 +1540,7 @@ static void test_urma_hugepage(const std::string &scenario) {
             assert(reserve_page_types == std::vector<uint64_t>({NORMAL_PAGE_TYPE}));
             assert(pointer_attr_calls == 0 && export_calls == 1);
             assert(comm_release_domain_windows(h.get(), id, 1, 0) == 0);
-            assert(mappings.size() == 1 && mappings.count(sdma_addr) == 1 && physical_handles == 0);
+            assert(mappings.size() == 1 && mappings.count(sdma_base) == 1 && physical_handles == 0);
         }
         reset_vmm_tracking();
         assert(
@@ -1522,7 +1553,7 @@ static void test_urma_hugepage(const std::string &scenario) {
             pointer_attr_calls == 0
         );
         assert(comm_release_domain_windows(h.get(), 20, 1, 0) == 0);
-        assert(mappings.size() == 1 && mappings.count(sdma_addr) == 1 && physical_handles == 0);
+        assert(mappings.size() == 1 && mappings.count(sdma_base) == 1 && physical_handles == 0);
         reset_vmm_tracking();
         const std::string host_name = "simpler_hp_host_" + std::to_string(getpid());
         assert(
@@ -1535,11 +1566,11 @@ static void test_urma_hugepage(const std::string &scenario) {
         );
         assert(comm_release_domain_windows(h.get(), 21, 1, 0) == 0);
         assert(
-            mappings.size() == 1 && mappings.count(sdma_addr) == 1 && registered_hosts.empty() && physical_handles == 0
+            mappings.size() == 1 && mappings.count(sdma_base) == 1 && registered_hosts.empty() && physical_handles == 0
         );
         h->nranks = 1;
         assert(comm_destroy(h.release()) == 0);
-        assert(mappings.size() == 1 && mappings.count(sdma_addr) == 1 && physical_handles == 0);
+        assert(mappings.size() == 1 && mappings.count(sdma_base) == 1 && physical_handles == 0);
         assert(dma_workspace_release(sdma_owner) == 0);
         assert(mappings.empty() && physical_handles == 0);
         std::filesystem::remove_all(folder);
@@ -2026,7 +2057,25 @@ int main(int argc, char **argv) {
         release(second);
     }
     assert(allocate(1, first, first_ctx) == COMM_DOMAIN_WORKSPACE_UNSUPPORTED);
-    void *sdma_owner = provision_worker_sdma(h);
+    uint64_t slots[DMA_WORKSPACE_KIND_COUNT]{};
+    void *sdma_owner = nullptr;
+    const auto mask = dma_workspace_supported_mask();
+    assert(mask == (kSdmaWorkspaceBit | kSdmaCmoBit));
+    assert(dma_workspace_provision(kSdmaCmoBit, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner, 6000) != 0);
+    assert(dma_workspace_provision(mask, slots, 0, &sdma_owner, 6000) != 0);
+    cmo_error = -1;
+    assert(dma_workspace_provision(mask, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner, 6000) != 0);
+    assert(!sdma_owner && !slots[DMA_WORKSPACE_SDMA]);
+    assert(live[0] == 0 && mappings.empty());
+    assert(cmo_timeout_ms == 6000);
+    cmo_error = 0;
+    assert(dma_workspace_provision(mask, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner, 75000) == 0);
+    assert(cmo_timeout_ms == 75000);
+    const uint64_t cmo_address = *reinterpret_cast<uint64_t *>(slots[DMA_WORKSPACE_SDMA] - kA5SdmaPrefixBytes);
+    assert(cmo_address == reinterpret_cast<uint64_t>(&cmo_storage));
+    comm_bind_sdma_workspace(h, sdma_owner);
+    assert(h->sdma_workspace.addr == slots[DMA_WORKSPACE_SDMA]);
+    assert(h->sdma_workspace.addr != cmo_address);
     const int sdma_starts = started[0];
     {
         uint64_t second = 0, second_ctx = 0;
@@ -2085,7 +2134,10 @@ int main(int argc, char **argv) {
     release(first);
     assert(allocate(7, first, first_ctx) != 0);
     assert(allocate(16, first, first_ctx) != 0);
-    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
+    assert(
+        mappings.size() == 1 &&
+        mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr - kA5SdmaPrefixBytes)) == 1
+    );
     assert(physical_handles == 0);
     test_peer_import_rollback(h, next_id);
     // Finalization must also reclaim domains whose caller skipped explicit release.
@@ -2132,9 +2184,7 @@ int main(int argc, char **argv) {
     zero_size_engine = 0;
     uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
     void *failed_owner = nullptr;
-    assert(
-        dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner) != 0
-    );
+    assert(dma_workspace_provision(kSdmaWorkspaceBit, addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner, 6000) != 0);
     assert(!failed_owner && !addresses[DMA_WORKSPACE_SDMA] && started[0] == sdma_starts);
     zero_size_engine = -1;
     // Every local and imported window relies on MapMem's owner grant; an

@@ -554,7 +554,7 @@ Both sanitizer jobs gate (no `continue-on-error`). Not a PR gate; see
 For self-hosted jobs with multiple NPUs, pass a `--device` range (and
 optionally pytest's `-x` for fail-fast) to get the full dispatcher
 benefit — device bin-packing for L3, xdist fanout for L2, and a shared
-`ChipWorker` per `(runtime, device)`:
+`ChipWorker` for matching runtime, device and [startup settings](testing/parallel-execution.md#parallel-test-execution-and-resource-reuse).
 
 ```bash
 # Prepare SDMA demos and fault inputs before reserving devices.
@@ -568,7 +568,9 @@ pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_as
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5 -x
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4 -x
 
-# A5 runners include SDMA; the RDMA demo requires a qualified RoCE environment
+# Prepare A5 kernels and inputs before allocation. The RDMA demo requires RoCE.
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --require-pto-isa
 pytest examples tests/st --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --device 0-7 -x
 ```
 

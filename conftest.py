@@ -1002,7 +1002,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
 
     Two job kinds share one phase:
 
-      - ``l3``:         one per L3 scene item, split by capacity.
+      - ``l3``:         one per L3 scene item, split by startup settings.
         ``device_count`` is the max across the class's platform-matching
         cases selected by ``manual_mode``.
       - ``standalone``: one per non-class pytest function that declares its
@@ -1018,7 +1018,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
     """
     jobs: list[_ResourceJob] = []
 
-    # Each parameterized L3 capacity group has its own nodeid.
+    # Each L3 group of ring capacities and CMO requests has its own nodeid.
     l3_by_nodeid: dict[str, _ResourceJob] = {}
     for item in items:
         if any(m.name == "skip" for m in item.iter_markers()):
@@ -1523,7 +1523,7 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
     # An active pytest-xdist plugin spreads L2 classes across devices. Each
     # worker slices --device 0-7 down to one id in pytest_configure (above),
     # and the session pool reuses a ChipWorker while the runtime, device,
-    # and capacity match.
+    # ring capacities and CMO request match.
     xdist_active, xdist_options, xdist_workers = _l2_xdist_options(cfg, max_parallel)
     if max_parallel > 1 and not cfg.pluginmanager.hasplugin("xdist") and not cfg.pluginmanager.is_blocked("xdist"):
         print(
@@ -1814,7 +1814,7 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
 # L2 worker-pool generation rotation and self-healing
 #
 # The L2 pool reuses a ChipWorker while the runtime, device,
-# and capacity match. A single device-runtime error (an AICore
+# ring capacities and CMO request match. A single device-runtime error (an AICore
 # op-timeout reaped by STARS, or a kernel-launch failure) poisons the shared
 # ACL/device context: every later test on that worker then fails at
 # ``halResMap`` (rc=62) / ``rtMalloc`` (507899) — one failure cascades into the
@@ -2185,7 +2185,7 @@ def _register_l2_poison_skip(node):
     (``@pytest.mark.skip``, platform-required, ``requires SceneTestCase``,
     ``No cases matched``) never reach this sink and so are never retried. The
     record is a class selector (``ClassName::``) so the dispatcher reselects
-    every capacity group for that class.
+    every group of startup settings for that class.
 
     The sink is a per-runtime JSONL file shared across the xdist-worker → L2
     subprocess → dispatcher process boundaries; ``O_APPEND`` makes concurrent
@@ -2274,7 +2274,7 @@ def _l2_poisoned():
 
 
 def pytest_generate_tests(metafunc):
-    """Use one invocation per selected capacity when a scene mixes Worker sizes."""
+    """Separate invocations by the ring capacities and CMO request used at Worker startup."""
     cls = metafunc.cls
     fixture = next((name for name in ("_isolated_l2_worker", "st_worker") if name in metafunc.fixturenames), None)
     if fixture is None or cls is None or not hasattr(cls, "_st_runtime"):
@@ -2318,7 +2318,7 @@ def _isolated_l2_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_
 def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):  # noqa: PLR0912
     """Per-test Worker.
 
-    L2: session-scoped, reused for matching runtime, device and capacity.
+    L2: session-scoped, reused for matching runtime, device, ring capacities and CMO request.
     L3: per-test (registers sub-callables at init, can't be reused).
     """
     cls = request.node.cls
@@ -2345,7 +2345,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
                 f"507899 cascade (a fresh worker process recovers)."
             )
 
-        # L2 share: reuse a Worker with matching runtime and capacity in the
+        # L2 share: reuse a Worker with matching runtime and startup settings in the
         # current process. Under xdist, each worker process is sliced to a
         # single device so there's at most one matching entry. On first call
         # we allocate a device from the pool and immediately release it back —

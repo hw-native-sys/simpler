@@ -101,10 +101,15 @@ Key fields:
   `outer_calendar_hash`. The default outer bucket uses a stable 64-bit digest of
   the case name, or zero for unnamed cases. Select distinct buckets for
   incompatible task layouts submitted to the same A5 HBG callable.
-  `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
-  Pytest and the standalone runner group cases by the capacity their runtime
-  consumes. The harness passes it to `Worker.init(runtime_env=...)`. TMR uses
-  all four rings and accepts a scalar broadcast or four values per field.
+  The harness passes `runtime_env` to `Worker.init(runtime_env=...)`.
+  Pytest and the standalone runner group cases by the ring capacities their
+  runtime consumes and the `sdma_cmo` request. For an owned A5 Program Worker,
+  set this boolean to `True` to request [local CCE prefetch](../comm-domain.md#a5-local-l2-prefetch).
+  Those cases use a separate Worker even when their ring capacities match.
+  Omitting the field is equivalent to `False`.
+  The ring fields are `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
+  TMR uses all four rings and accepts a scalar broadcast or four values
+  per ring field.
   On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
   `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
   capacity, use the required byte count in the bind diagnostic to size the

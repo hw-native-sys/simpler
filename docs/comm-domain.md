@@ -630,10 +630,11 @@ so the resulting hang shows up only under a loaded box.
 ### SDMA workspace and peer access
 
 On A2/A3 and A5, each L2 Worker that owns its onboard program context
-initializes one local SDMA workspace per device. Initialization allocates the
+initializes one shareable ISA SDMA workspace per device. Initialization allocates the
 device memory and binds the PTO-ISA manager and its streams. It needs no
 communication domain, peer addresses or inter-device connection. Borrowed
-contexts do not provision this workspace.
+contexts do not provision this workspace. A5 Workers can also request
+[private CMO queues](#a5-local-l2-prefetch) for local CCE prefetch.
 
 A5 binds the device with `aclrtSetDevice` before the Worker issues the
 ACLNN STARS query. A later communicator reuses that ACL context. Normal
@@ -690,6 +691,71 @@ during warmup fails Worker initialization. Both simulators use inert scratch
 for address injection and treat prefetch as a no-op. The [A5 HBG](../examples/a5/host_build_graph/prefetch_async_demo/)
 and [A5 TMR](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
 examples check that kernels receive a nonzero address.
+
+### A5 local L2 prefetch
+
+On A5 HBG and TMR, an owned Program Worker can use one dedicated CCE
+queue per physical AIV, including lanes above 47. No communication
+domain is required.
+
+```python
+from simpler import RuntimeEnv
+
+worker.init(runtime_env=RuntimeEnv(sdma_cmo=True))
+```
+
+Include `comm/tprefetch_async.h` on A5. For an independent prefetch of
+a flat, contiguous 1D `pto::GlobalTensor`, keep the Worker workspace and
+the PTO context. Change `pto::TPREFETCH_ASYNC` to `simpler::TPREFETCH_ASYNC`.
+
+```cpp
+auto *ws = get_dma_workspace(args, DMA_WORKSPACE_SDMA);
+pto::PrefetchAsyncContext ctx(ws);
+auto event = simpler::TPREFETCH_ASYNC(src, ctx);
+if (!event.valid()) return;
+// Overlap independent work with the transfer.
+if (!event.Wait(ctx.session)) return;
+```
+
+The return type is `simpler::PrefetchEvent`. In generated C++, replace
+an explicit `pto::comm::AsyncEvent` declaration with `auto` or
+`simpler::PrefetchEvent` as well. The optional third argument controls
+marker recording. Pass no wait events to this overload.
+
+CMO and ISA use separate queues. `event.Wait(ctx.session)` waits only
+for the CMO marker. It does not submit or wait for earlier `TGET_ASYNC` or
+`TPUT_ASYNC` operations in a shared ISA session. Wait for the ISA event
+before consuming the transfer result, including before prefetching `src`
+if the transfer fills it. Keep the native call when relying on shared-session
+ordering.
+
+Only the A5 Worker's SDMA address has the private prefix that locates
+the CMO queues. Its pointer stays fixed for the Worker's lifetime.
+Every participating AIV invalidates its scalar data cache at HBG launch
+or TMR dispatch, independently of the warmup grid.
+Do not pass an independently allocated PTO workspace.
+Without the startup request, the Simpler call returns an invalid event.
+The native PTO instruction and communication domains still use the ISA
+view. A2/A3 continues to use PTO directly. A2/A3, WSE and borrowed
+contexts reject the CMO startup request.
+
+The returned event tracks a marker on the issuing AIV. Wait on that
+AIV before returning or reusing the source. A batch may omit individual
+markers with a third argument of `false` and must end with a recorded
+request and wait. A rejected submission leaves earlier requests outstanding.
+Each descriptor covers up to 64 MiB. A request with its marker must fit
+below half the queue depth. Cube calls fail. The simulator uses an inert
+event ID of 1 and does not verify submission history or move data.
+
+Initialization warms both views in one launch. A 64-AIV device warms
+48 channels by default and 112 when enabled. The private CMO query uses the
+[Worker synchronization timeout](troubleshooting/local-timeout-defaults.md).
+Rebuild the bindings, runtimes and user kernels together.
+The [example](../examples/a5/host_build_graph/prefetch_cmo_cce_demo/)
+checks both runtimes, repeated launches, full launch width and wraparound.
+Run `python -m simpler_setup.tools.scene_test_compile examples/a5/host_build_graph/prefetch_cmo_cce_demo --platform a5`
+before allocating a device. Select the same manual mode for compilation
+and execution. Small transfers can cost more to submit than they save.
 
 ### A3 IN_DIE RDMA domains
 

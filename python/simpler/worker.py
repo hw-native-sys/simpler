@@ -6495,8 +6495,10 @@ class Worker:
     ``subworker_ids`` for explicit, parent-local IDs. Pair the latter with
     ``subworker_ips`` for Direct MPI placement. At L4 this requires ``deployment``.
 
-    Owned A2/A3 and A5 program Workers initialize one SDMA workspace per
+    Owned A2/A3 and A5 program Workers initialize one ISA SDMA workspace per
     device. Domains request peer access separately via ``workspace_engines=("sdma",)``.
+    On A5, ``init(runtime_env=RuntimeEnv(sdma_cmo=True))`` also provisions private
+    queues for local CCE prefetch.
 
     ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for
@@ -10006,10 +10008,11 @@ class Worker:
         trigger startup.
 
         Args:
-            runtime_env: Runtime capacities copied at startup for this worker
-                and its chip descendants. Storage is allocated on demand. For
-                an independently launched MPI job, set capacities in the
-                device-owning executor ranks before launch.
+            runtime_env: Ring capacities and the A5 CMO request are fixed at
+                startup for this worker and its chip descendants. Owned A5 Program
+                workers allocate requested CMO queues during initialization.
+                For independent MPI launches, match all supplied settings in
+                each device-owning executor rank before launch.
             borrowed_context_generation: Direct onboard L2 only. Nonzero caller-managed
                 generation for the current RTS context. The caller keeps that context alive;
                 close releases runtime resources without resetting the caller's device.

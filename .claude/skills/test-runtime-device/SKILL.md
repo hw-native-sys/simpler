@@ -23,8 +23,8 @@ Detection / isolation procedures referenced below live in
    `-m "not sdma and not sdma_fault"`, a later step runs
    `-m "sdma and not sdma_fault"`, and a one-device step runs `-m sdma_fault`.
    `st-onboard-a5` uses `--exclude-level 4` and
-   does not exclude `sdma`. On a2a3, [prepare the SDMA scenes](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
-   with `--runtime $ARGUMENTS` before requesting devices. Only
+   does not exclude `sdma`. [Prepare the A5 sweep or A2/A3 SDMA scenes](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
+   with `--runtime $ARGUMENTS` before requesting devices. Only A2/A3
    `tensormap_and_ringbuffer` also needs the `sdma_fault` preparation and run.
 7. **Run through `task-submit`** (§E). On a5, the underlying command excludes
    only level-4 tests, so SDMA remains in the sweep:

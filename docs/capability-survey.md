@@ -215,11 +215,12 @@ values yield `SIMPLER_ERROR_ASYNC_COMPLETION_INVALID`.
 | ROCE, CCU | enum only | enum only | **Name only** |
 
 **SDMA workspace lifetime.** An onboard program Worker that owns its device
-context prepares one SDMA workspace at initialization. Kernels can prefetch
+context prepares one ISA SDMA workspace at initialization. Kernels can prefetch
 through `get_dma_workspace(args, DMA_WORKSPACE_SDMA)`. For cross-card transfers on A2/A3 or A5,
 request `workspace_engines=("sdma",)` when allocating a
 [supported domain](comm-domain.md#sdma-workspace-and-peer-access).
-The domain publishes the local workspace in `CommContext`.
+The domain publishes the ISA workspace in `CommContext`. A5 can also request
+[private CCE prefetch queues](comm-domain.md#a5-local-l2-prefetch) at Worker initialization.
 
 **Historical a5 URMA reachability (`e6a61f15`).** At the survey snapshot,
 URMA was real code that could not execute. The scheduler walks `UrmaCqCtx`

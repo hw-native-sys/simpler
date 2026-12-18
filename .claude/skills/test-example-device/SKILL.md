@@ -17,11 +17,13 @@ Detection / isolation procedures referenced below live in
    gate on real silicon, then read the detected arch into `PLATFORM`.
 4. **Select a single idle device** (§C) — or let `task-submit` pick via
    `--device auto --device-num 1`.
-5. **Run through `task-submit`** (§E, `--device-num 1`). The underlying
-   command:
+5. [Prepare kernels and inputs](../../../docs/testing/cli.md#lock-free-kernel-warm-up)
+   before allocation. Use the selected test file for both commands.
 
    ```bash
-   python $ARGUMENTS/test_<name>.py -p <platform> -d $TASK_DEVICE
+   python -m simpler_setup.tools.scene_test_compile "$ARGUMENTS/test_<name>.py" --platform "$PLATFORM" --require-pto-isa
    ```
 
-6. Report pass/fail status with any error output.
+6. **Run through `task-submit`** (§E, `--device-num 1`) using
+   `pytest "$ARGUMENTS/test_<name>.py" --platform "$PLATFORM" --device "$TASK_DEVICE"`.
+7. Report pass/fail status with any error output.

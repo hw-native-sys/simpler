@@ -6813,6 +6813,93 @@ size_t uploads_to(const void *target) {
 }
 }  // namespace
 
+#if defined(SIMPLER_TEST_LINKER_WRAP) && defined(CONTEXT_ARCH_A5)
+static int cmo_query_error = 0;
+static uintptr_t abandoned_cmo_owner = 0;
+extern "C" int __real_dma_workspace_provision(uint32_t, uint64_t *, int, void **, int32_t);
+extern "C" int __wrap_dma_workspace_provision(uint32_t mask, uint64_t *slots, int count, void **owner, int32_t ms) {
+    const int rc = __real_dma_workspace_provision(mask, slots, count, owner, ms);
+    if (rc != 0 || !(mask & kSdmaCmoBit) || !cmo_query_error) return rc;
+    std::fill_n(slots, count, 0);
+    return cmo_query_error;
+}
+
+extern "C" void __real_dma_workspace_abandon_after_reset(void *);
+extern "C" void __wrap_dma_workspace_abandon_after_reset(void *owner) {
+    if (cmo_query_error) abandoned_cmo_owner = reinterpret_cast<uintptr_t>(owner);
+    __real_dma_workspace_abandon_after_reset(owner);
+}
+
+TEST_F(NativeAdmissionTest, CmoQueryDeviceFaultReachesFatalClose) {
+    struct InitRunner : GateRecoveryRunner {
+        using GateRecoveryRunner::dma_workspace_handle_;
+        InitRunner() {
+            device_id_ = -1;
+            worker_layout_.reset();
+            reset_succeeds = true;
+        }
+    };
+    auto restore = RAIIScopeGuard([] {
+        cmo_query_error = 0;
+        abandoned_cmo_owner = 0;
+    });
+    control().loader_start_rc = 0;
+    auto env = test_runtime_env();
+    env.sdma_cmo = 1;
+    const uint8_t binary = 1;
+    for (int rc : {static_cast<int>(COMM_RECLAMATION_UNCONFIRMED), 507018}) {
+        InitRunner runner;
+        cmo_query_error = rc;
+        abandoned_cmo_owner = 0;
+        ASSERT_EQ(
+            simpler_init(
+                &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
+                aicore_executor.size(), &binary, 1, &env, nullptr, 0
+            ),
+            rc
+        );
+        EXPECT_EQ(runner.quarantine_rc, rc == 507018 ? rc : 0);
+        const auto owner = reinterpret_cast<uintptr_t>(runner.dma_workspace_handle_);
+        ASSERT_NE(owner, 0U);
+        EXPECT_EQ(runner.dma_workspace_owner(), nullptr);
+        EXPECT_EQ(abandoned_cmo_owner, 0U);
+        EXPECT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(runner.terminal_reset_confirmed(), rc == 507018);
+        EXPECT_EQ(abandoned_cmo_owner, rc == 507018 ? owner : 0U);
+        EXPECT_EQ(runner.dma_workspace_handle_, nullptr);
+    }
+}
+#endif
+
+TEST_F(NativeAdmissionTest, KernelValidatesCapacitiesBeforeRejectingCmo) {
+    ColdKernelRunner runner;
+    auto env = test_runtime_env();
+    auto initialize = [&] {
+        return simpler_kernel_mode_init(
+            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
+            nullptr, 0, &env, 1
+        );
+    };
+
+    env.sdma_cmo = 2;
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    env.sdma_cmo = 1;
+    env.ring_task_window[0] = 3;
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    // Each window passes structural validation, but their layout exceeds both HBG and TMR limits.
+    env.ring_task_window[0] = env.ring_task_window[1] = uint64_t{1} << 30;
+    ASSERT_NO_THROW(env.validate());
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+
+    env = test_runtime_env();
+    env.sdma_cmo = 1;
+    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(runner.layout(), nullptr);
+    EXPECT_EQ(runner.device_id(), -1);
+    EXPECT_EQ(runner.kernel_execution_state().phase(), KernelContextPhase::New);
+    EXPECT_EQ(control().stream_create_calls, 0u);
+}
+
 TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitRetry) {
     ColdKernelRunner runner;
     control().loader_start_rc = 0;

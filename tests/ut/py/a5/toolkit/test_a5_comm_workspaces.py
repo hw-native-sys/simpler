@@ -255,7 +255,7 @@ def test_init_rollback_free_failure_retains_owner(host_resource_binary, engine, 
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
-@pytest.mark.parametrize("scenario", ["init_rdma_dbcos_fail", "init_urma_alloc_fail"])
+@pytest.mark.parametrize("scenario", ["init_rdma_dbcos_fail", "init_urma_alloc_fail", "init_sdma_cmo_query"])
 def test_init_partial_failure_retains_owner(host_resource_binary, scenario):
     subprocess.run([str(host_resource_binary), scenario], check=True, timeout=20)
 

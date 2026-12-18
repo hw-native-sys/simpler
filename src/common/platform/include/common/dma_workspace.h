@@ -18,14 +18,8 @@
  * core's GlobalContext. A5 HBG publishes the slots in PercounterControl before
  * START. An unprovisioned engine reads back 0.
  *
- * simpler-owned and deliberately independent of pto-isa's comm::DmaEngine —
- * the kernel maps this kind to the pto-isa engine tag at the call boundary.
- * Shared by host (provisioning + InitArgs) and device (scheduler + kernels),
- * so it carries no dependencies beyond the enum itself.
- *
- * Owned program Workers provision the engines returned by dma_workspace_supported_mask()
- * at initialization. A2/A3 and A5 expose SDMA to both runtimes. Their simulators
- * supply inert scratch for address injection without creating SDMA streams.
+ * Owned Program Workers provide an ISA workspace on A2/A3 and A5.
+ * Communication domains borrow only the ISA workspace.
  */
 
 #pragma once
@@ -34,3 +28,9 @@ enum DmaWorkspaceKind {
     DMA_WORKSPACE_SDMA = 0,  // PTO-ISA async-SDMA: TPREFETCH_ASYNC / TGET_ASYNC / TPUT_ASYNC
     DMA_WORKSPACE_KIND_COUNT = 1,
 };
+
+#ifdef __cplusplus
+// The first word of this Worker-owned prefix is the private CMO address (zero when disabled).
+// The ISA view starts at its usual device alignment and excludes the prefix.
+inline constexpr unsigned kA5SdmaPrefixBytes = 512;
+#endif

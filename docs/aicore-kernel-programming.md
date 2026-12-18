@@ -221,7 +221,13 @@ URMA and RDMA workspaces belong to their communication domains. Read them
 from the corresponding `CommContext` with `comm_workspace<CommWorkspaceKind::URMA>(*ctx)`
 or `comm_workspace<CommWorkspaceKind::RDMA>(*ctx)`.
 
-Every event submitted through the workspace must be waited
+On A5, [full-width CCE prefetch](comm-domain.md#a5-local-l2-prefetch)
+uses `simpler::TPREFETCH_ASYNC(src, ctx)` with the same Worker SDMA
+address and PTO context. Wait explicitly on the issuing AIV. The CMO
+wait covers only its private queue. Wait separately for dependent ISA
+transfers. Only ISA events support deferred completion.
+
+Every event submitted through the ISA workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
 mechanism.
 An invalid kind or unprovisioned slot returns `nullptr` and must not be used to
@@ -319,43 +325,27 @@ See [hardware/cache-coherency.md](hardware/cache-coherency.md) for the full
 
 ---
 
-## 3. Do **not** use the CCE topology intrinsics
+## 3. Use logical IDs for task partitioning
 
-The CCE / AscendC headers ship a parallel set of topology intrinsics:
+Use the runtime accessors in §2 to split a task across blocks and lanes.
+The no-argument CCE intrinsics describe the hardware launch. The scheduler
+can dispatch different logical tasks to the same physical core.
 
-```cpp
-// from kernel_operator.h / tikcfw — DO NOT use in this runtime
-get_subblockid();
-get_block_idx();
-get_block_num();
-```
+In [#900](https://github.com/hw-native-sys/simpler/issues/900), both MIX
+lanes read zero from `get_subblockid()`. They computed the same heads and
+left half of the output unwritten. Use `get_sub_block_id(args)` for the
+logical lane, even when the hardware ID appears to match.
 
-These read **AICore hardware registers** that the
-`tensormap_and_ringbuffer` runtime does not program. They were
-designed for the native CANN dispatch model, where the OS-level
-scheduler sets the registers per launch. simpler's runtime keeps the
-same data in software (the `LocalContext` / `GlobalContext`
-structures in §1) and does **not** poke the registers.
-
-The consequence is silent miscompute, not an error. Specifically:
-
-- `get_subblockid()` returns whatever stale value the sub-block
-  register holds. In simpler's MIX dispatch that is **0 for both
-  AIV0 and AIV1 of every cluster**, so a kernel that partitions
-  heads on `sub_block_id` parity has AIV1 redo AIV0's work and never
-  writes AIV1's share of the output. This is the partial-zero
-  failure mode in issue #900 / PR #899 `spmd_paged_attention_highperf`:
-  the ported AIV kernel compiled clean, ran without error, and
-  produced 16 correct heads + 16 zero heads out of 32. Resolved by
-  switching the three intrinsics to the `(args)` accessors above.
-- `get_block_idx()` / `get_block_num()` are not redirected either —
-  they reflect physical block topology, not simpler's logical
-  partitioning.
+Physical resources have a different owner. On A5 the [local CCE prefetch
+implementation](comm-domain.md#a5-local-l2-prefetch) uses
+`get_block_idx() * get_subblockdim() + get_subblockid()` to select the
+issuing AIV's private queue. Its full-width test compares the task width
+with the hardware launch width, `get_block_num() * get_subblockdim()`.
+The input and output offsets still use `get_block_idx(args)`.
 
 ### Porting checklist
 
-When moving a kernel into this runtime from
-ascend-transformer-boost / AscendC / any other native-CANN code path:
+When porting logical task partitioning from a native CANN kernel:
 
 ```text
 get_subblockid()        →  get_sub_block_id(args)
@@ -364,11 +354,7 @@ get_block_num()         →  get_block_num(args)
 ```
 
 Plumb `args` (or just `block_idx`, `block_num`, `sub_block_id` as
-plain `uint32_t` arguments) down through whichever templates,
-class methods, or static helpers the kernel uses internally. Do not
-leave a single CCE-intrinsic call in the AICore code path; otherwise
-the silent-miscompute mode will resurface the next time someone
-refactors the call graph.
+plain `uint32_t` arguments) down to the helpers that assign work.
 
 PR #899's resolution
 ([commit `0964b4`](https://github.com/hw-native-sys/simpler/pull/899/commits))
