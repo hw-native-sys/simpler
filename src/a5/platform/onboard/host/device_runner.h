@@ -29,6 +29,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -58,6 +59,7 @@
 #include "aicpu_loader/host/load_aicpu_op.h"
 #include "runtime.h"
 #include "aicpu_topology_probe.h"
+#include "aicpu_launch_state_cache.h"
 #include "host/l0_retained_runs.h"
 
 // KernelArgsHelper is defined in
@@ -394,18 +396,20 @@ private:
 
     int query_aicpu_device_occupancy(simpler::a5::AicpuDeviceOccupancy &out, rtStream_t control_stream);
     int query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream_t control_stream);
+    int acquire_aicpu_launch_state(
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out, rtStream_t control_stream
+    );
+    std::mutex aicpu_topology_probe_mutex_;
     void *aicpu_topology_query_result_{nullptr};
     bool aicpu_topology_query_pending_{false};
     rtStream_t aicpu_topology_query_stream_{nullptr};
     void clear_aicpu_topology_cache();
-    // Device-side occupancy and the merged Host topology are immutable during
-    // one DeviceRunner attach/reset lifetime. Cache successful probes only;
-    // allowed CPU selection still runs per call because the requested active
-    // count may change. Recovery, reset, and finalize clear both values.
-    bool aicpu_device_occupancy_cached_{false};
-    simpler::a5::AicpuDeviceOccupancy aicpu_device_occupancy_{};
-    bool aicpu_topology_cached_{false};
-    simpler::a5::AicpuTopology aicpu_topology_{};
+    // Device-side occupancy, merged Host topology, and the derived AICPU launch
+    // plan are immutable during one DeviceRunner attach/reset lifetime.
+    // Synchronized via immutable shared_ptr snapshots + generation guard so
+    // concurrent Program recovery cannot free cached vectors while another slot
+    // reads them in prepare_execution(). Recovery, reset, and finalize clear it.
+    simpler::a5::AicpuLaunchStateCache aicpu_launch_state_cache_;
 
     int init_pmu(int num_cores, int num_threads, int device_id, KernelArgsHelper &kernel_args);
     int init_scope_stats(int num_threads, int device_id, KernelArgsHelper &kernel_args);

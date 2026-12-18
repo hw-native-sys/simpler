@@ -3245,7 +3245,8 @@ protected:
     };
     RunResourceSlots<RetainedGraphStaging> graph_staging_;
     struct SchedulerBindRegion {
-        AlignedImageStorage host;
+        // Shared so staged metadata can borrow a generation without copying; acquire detaches when shared.
+        std::shared_ptr<AlignedImageStorage> host;
         // Holds the chosen generation across bind until the prepared run takes it.
         std::shared_ptr<RetainedSchedulerStorage> device;
     };
@@ -3313,6 +3314,7 @@ protected:
     mutable std::mutex prepared_storage_mutex_;
     std::vector<PreparedRunResources::RetiredRegion> retired_prepared_regions_;
     std::vector<std::shared_ptr<RetainedSchedulerStorage>> retired_prepared_schedulers_;
+    std::vector<std::shared_ptr<AlignedImageStorage>> retired_pinned_host_storage_;
     // Unsettled uses retain their backing even if the execution owner disappears.
     std::vector<std::shared_ptr<PreparedRunUse>> prepared_uses_;
     // External owners can still hold the backing after the last proof arrives.
@@ -3320,6 +3322,7 @@ protected:
     bool has_live_prepared_owners_locked() const;
     void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
     void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
+    int reclaim_pinned_host_storage_locked(bool include_active_slots);
     int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 

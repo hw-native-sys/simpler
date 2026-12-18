@@ -13,8 +13,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <atomic>
 #include <future>
+#include <thread>
+#if __has_include("aicpu_launch_state_cache.h")
+#define SIMPLER_TEST_HAS_A5_AICPU_CACHE 1
+#include "aicpu_launch_state_cache.h"
+#endif
 #include "aicpu/hbg_execution_image.h"
+#include "aicpu/runtime_launch_view.h"
 #include "host/platform_compile_info.h"
 #include "fixture.h"
 #include "kernel_platform_ops.h"
@@ -87,6 +94,60 @@ TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
     ASSERT_EQ(runner.stage_launch_metadata(0, nullptr, 0), 0);
     EXPECT_FALSE(metadata.has_execution_image());
     EXPECT_EQ(runner.stage_launch_metadata(0, nullptr, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST_F(NativeAdmissionTest, ZeroReferenceAlignedImageStagesInPlaceAndDetachesWhenRetained) {
+    struct InPlaceUploadRunner : public Runner {
+        int prepare_upload(Runtime &runtime, KernelArgsHelper &helper, uint32_t slot = 0) {
+            return helper.prepare_runtime_args(runtime, mem_alloc_, slot_persistent_args(slot));
+        }
+    };
+    InPlaceUploadRunner runner;
+    alignas(128) unsigned char target[128]{};
+    void *owned = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &owned, 0), 0);
+    ASSERT_NE(owned, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(owned) % 128U, 0U);
+    std::memset(owned, 0x6b, 128);
+
+    HostMetadataRegion region{target, owned, 128, true};
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    auto &metadata = runner.result_storage().args.staged_launch_metadata;
+    EXPECT_EQ(metadata.execution_image().host_source, owned);
+    auto owner = metadata.execution_image_owner();
+    ASSERT_NE(owner, nullptr);
+
+    RuntimeImagePacketLayout layout{};
+    ASSERT_TRUE(RuntimeImagePacketLayout::make(RUNTIME_LAUNCH_DESCRIPTOR_BYTES, 0, 128, 0, layout));
+    EXPECT_NE(layout.data_offset % 128U, 0U);
+    EXPECT_TRUE(owner->holds_packet(layout, owned, 128));
+
+    void *next = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &next, 0), 0);
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(next) % 128U, 0U);
+    EXPECT_NE(next, owned);
+    std::memset(next, 0x2c, 128);
+    const auto *snapshot = static_cast<const unsigned char *>(metadata.execution_image().host_source);
+    for (size_t i = 0; i < 128; ++i)
+        EXPECT_EQ(snapshot[i], 0x6b);
+
+    auto runtime = std::make_unique<Runtime>();
+    KernelArgsHelper helper;
+    ASSERT_EQ(runner.prepare_upload(*runtime, helper, 0), 0);
+    int caller = 0;
+    LaunchProgressSink sink;
+    ASSERT_EQ(publish_for_launch(helper, &caller, sink), 0);
+    EXPECT_EQ(helper.launch_payload(), static_cast<const void *>(owner->packet_base));
+    EXPECT_EQ(helper.launch_payload_bytes(), layout.packet_bytes);
+
+    RuntimeLaunchView view;
+    ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(helper.launch_payload())), nullptr);
+    ASSERT_NE(view.execution_image(), nullptr);
+    const auto *image_bytes = static_cast<const unsigned char *>(view.execution_image()) + sizeof(HbgExecutionImage);
+    for (size_t i = 0; i < 128; ++i)
+        EXPECT_EQ(image_bytes[i], 0x6b);
+    helper.release_run_view();
 }
 
 TEST_F(NativeAdmissionTest, RetainedImageIsCopiedAfterSlotAcquiresAnotherPacket) {
@@ -2032,6 +2093,613 @@ TEST_F(NativeAdmissionTest, FailedHbgPublicationPreservesTheUnprovenBindingRelea
             std::fflush(stdout);
             std::fflush(stderr);
             std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
+}
+#endif
+
+namespace {
+class PinnedSchedulerRunner : public Runner {
+public:
+    int prepare_upload(Runtime &runtime, KernelArgsHelper &helper, uint32_t slot = 0) {
+        return helper.prepare_runtime_args(runtime, mem_alloc_, slot_persistent_args(slot));
+    }
+    int reclaim_prepared() { return reclaim_prepared_storage(); }
+    std::shared_ptr<AlignedImageStorage> slot_exec_host(uint32_t slot) const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return scheduler_state_storage_[slot].execution.host;
+    }
+    size_t retired_pinned_count() const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return retired_pinned_host_storage_.size();
+    }
+    size_t retired_pinned_capacity() const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return retired_pinned_host_storage_.capacity();
+    }
+    void shrink_retired_pinned() {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        retired_pinned_host_storage_.shrink_to_fit();
+    }
+};
+}  // namespace
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostLifecycleDirectDmaDetachAndGrantGuard) {
+    PinnedSchedulerRunner runner;
+    void *dev0 = nullptr;
+    void *host0 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0);
+    ASSERT_NE(dev0, nullptr);
+    ASSERT_NE(host0, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(host0) % 128U, 0U);
+    EXPECT_EQ(control().live_host_allocations, 1U);
+    ASSERT_NE(runner.slot_exec_host(0), nullptr);
+    EXPECT_TRUE(runner.slot_exec_host(0)->is_pinned());
+
+    // Replacing the run-resource grant must be refused while pinned scheduler storage is live.
+    EXPECT_FALSE(runner.set_run_resource_grant(8));
+
+    std::memset(host0, 0x5c, 256);
+    HostMetadataRegion region{dev0, host0, 256, false};
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_EQ(runner.slot_exec_host(0).use_count(), 3);  // slot + staged_launch_metadata + temporary return value
+
+    // Acquiring again while staged metadata retains host0 must detach to a new pinned generation.
+    void *dev1 = nullptr;
+    void *host1 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev1, &host1, SchedulerStorageKind::Execution), 0);
+    EXPECT_NE(host1, host0);
+    EXPECT_EQ(control().live_host_allocations, 2U);
+    EXPECT_EQ(runner.retired_pinned_count(), 1U);
+    std::memset(host1, 0xa1, 256);
+
+    auto runtime = std::make_unique<Runtime>();
+    KernelArgsHelper helper;
+    ASSERT_EQ(runner.prepare_upload(*runtime, helper, 0), 0);
+    EXPECT_EQ(runner.result_storage(0).args.runtime_upload_bytes, 0U);
+
+    int caller = 0;
+    LaunchProgressSink sink;
+    control().defer_async_copies = true;
+    ASSERT_EQ(publish_for_launch(helper, &caller, sink), 0);
+    ASSERT_EQ(control().deferred_copies.size(), 1U);
+    EXPECT_EQ(control().deferred_copies[0].destination, dev0);
+    EXPECT_EQ(control().deferred_copies[0].source, host0);
+    EXPECT_EQ(control().deferred_copies[0].bytes, 256U);
+    for (size_t i = 0; i < 256; ++i)
+        EXPECT_EQ(static_cast<const unsigned char *>(control().deferred_copies[0].source)[i], 0x5c);
+
+    // Releasing the run view allows the retired pinned generation to be reclaimed cleanly.
+    helper.release_run_view();
+    ASSERT_EQ(runner.reclaim_prepared(), 0);
+    EXPECT_EQ(runner.retired_pinned_count(), 0U);
+    EXPECT_EQ(control().live_host_allocations, 1U);
+
+    ASSERT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().live_host_allocations, 0U);
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostAllocationFailureFallbackAndInvalidArgsPreservePinned) {
+    PinnedSchedulerRunner runner;
+    auto reset_faults = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+    });
+
+    // rtMallocHost failure on initial acquire falls back cleanly to regular host memory.
+    control().host_alloc_rc = -4401;
+    void *dev0 = nullptr;
+    void *host0 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0);
+    ASSERT_NE(host0, nullptr);
+    ASSERT_NE(runner.slot_exec_host(0), nullptr);
+    EXPECT_FALSE(runner.slot_exec_host(0)->is_pinned());
+    EXPECT_EQ(control().live_host_allocations, 0U);
+
+    // Acquire a healthy pinned buffer on slot 1.
+    control().host_alloc_rc = 0;
+    void *dev1 = nullptr;
+    void *host1 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(1, 256, 128, &dev1, &host1, SchedulerStorageKind::Execution), 0);
+    ASSERT_NE(runner.slot_exec_host(1), nullptr);
+    ASSERT_TRUE(runner.slot_exec_host(1)->is_pinned());
+    void *healthy_pinned_raw = runner.slot_exec_host(1)->pinned_storage;
+    EXPECT_EQ(control().live_host_allocations, 1U);
+
+    // Invalid arguments must fail upfront without evicting or retiring healthy pinned storage.
+    void *bad_dev = nullptr;
+    void *bad_host = nullptr;
+    EXPECT_EQ(
+        runner.acquire_scheduler_state_storage(1, 0, 128, &bad_dev, &bad_host, SchedulerStorageKind::Execution),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    EXPECT_EQ(
+        runner.acquire_scheduler_state_storage(1, 256, 3, &bad_dev, &bad_host, SchedulerStorageKind::Execution),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    EXPECT_EQ(
+        runner.acquire_scheduler_state_storage(
+            1, std::numeric_limits<size_t>::max(), 64, &bad_dev, &bad_host, SchedulerStorageKind::Execution
+        ),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    ASSERT_TRUE(runner.slot_exec_host(1)->is_pinned());
+    EXPECT_EQ(runner.slot_exec_host(1)->pinned_storage, healthy_pinned_raw);
+    EXPECT_EQ(runner.retired_pinned_count(), 0U);
+    EXPECT_EQ(control().live_host_allocations, 1U);
+
+    // Growth failure under rtMallocHost fault retires the smaller pinned buffer and falls back to regular host memory.
+    control().host_alloc_rc = -4402;
+    void *dev1_grown = nullptr;
+    void *host1_grown = nullptr;
+    ASSERT_EQ(
+        runner.acquire_scheduler_state_storage(
+            1, 1024, 128, &dev1_grown, &host1_grown, SchedulerStorageKind::Execution
+        ),
+        0
+    );
+    ASSERT_NE(host1_grown, nullptr);
+    ASSERT_NE(runner.slot_exec_host(1), nullptr);
+    EXPECT_FALSE(runner.slot_exec_host(1)->is_pinned());
+    EXPECT_EQ(runner.retired_pinned_count(), 1U);
+    EXPECT_EQ(control().live_host_allocations, 1U);
+
+    // Reclaim frees the retired pinned generation cleanly.
+    control().host_alloc_rc = 0;
+    ASSERT_EQ(runner.reclaim_prepared(), 0);
+    EXPECT_EQ(runner.retired_pinned_count(), 0U);
+    EXPECT_EQ(control().live_host_allocations, 0U);
+    ASSERT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostFreeFailureRetainsForRetryAcrossFinalize) {
+    PinnedSchedulerRunner runner;
+    auto reset_faults = RAIIScopeGuard([] {
+        control().selected_host_free = nullptr;
+        control().selected_host_free_rc = 0;
+    });
+
+    // Create both a retired pinned buffer and a live active-slot pinned buffer.
+    void *dev0 = nullptr;
+    void *host0 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0);
+    void *retired_raw = runner.slot_exec_host(0)->pinned_storage;
+    HostMetadataRegion region{dev0, host0, 256, false};
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+
+    void *dev1 = nullptr;
+    void *host1 = nullptr;
+    ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev1, &host1, SchedulerStorageKind::Execution), 0);
+    void *active_raw = runner.slot_exec_host(0)->pinned_storage;
+    ASSERT_NE(retired_raw, active_raw);
+    ASSERT_EQ(runner.stage_launch_metadata(0, nullptr, 0), 0);
+    EXPECT_EQ(control().live_host_allocations, 2U);
+    EXPECT_EQ(runner.retired_pinned_count(), 1U);
+
+    // Inject rtFreeHost failure on the retired pinned buffer: retained across reclaim and finalize retry.
+    control().selected_host_free = retired_raw;
+    control().selected_host_free_rc = -4403;
+    EXPECT_EQ(runner.reclaim_prepared(), -4403);
+    EXPECT_EQ(runner.retired_pinned_count(), 1U);
+    EXPECT_EQ(control().live_host_allocations, 2U);
+    EXPECT_EQ(runner.finalize(), -4403);
+    EXPECT_EQ(control().live_host_allocations, 2U);
+
+    // Unblock retired_raw but fail active_raw: retired_raw frees, active_raw stays retained for retry.
+    control().selected_host_free = active_raw;
+    control().selected_host_free_rc = -4404;
+    EXPECT_EQ(runner.finalize(), -4404);
+    EXPECT_EQ(runner.retired_pinned_count(), 0U);
+    EXPECT_EQ(control().live_host_allocations, 1U);
+
+    // Unblock active_raw: final retry succeeds and leaves zero live pinned allocations.
+    control().selected_host_free = nullptr;
+    control().selected_host_free_rc = 0;
+    ASSERT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().live_host_allocations, 0U);
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostUnpublishedFinalizeZeroAllocAndExternalRefGuard) {
+    // Part 1: Never-rotated pinned buffer borrowed by unpublished staged_launch_metadata
+    // finalizes cleanly with ZERO heap allocations (no growth of retired_pinned_host_storage_).
+    {
+        PinnedSchedulerRunner runner;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev, &host, SchedulerStorageKind::Execution), 0);
+        ASSERT_EQ(runner.retired_pinned_count(), 0U);
+        ASSERT_GE(runner.retired_pinned_capacity(), 2U);
+        runner.shrink_retired_pinned();
+        ASSERT_EQ(runner.retired_pinned_capacity(), 0U);
+        ASSERT_EQ(control().live_host_allocations, 1U);
+
+        HostMetadataRegion region{dev, host, 256, false};
+        ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+
+        refuse_next_host_allocation = true;
+        const int fin_rc = runner.finalize();
+        const bool zero_heap_allocs = std::exchange(refuse_next_host_allocation, false);
+        EXPECT_EQ(fin_rc, 0);
+        EXPECT_TRUE(zero_heap_allocs);
+        EXPECT_EQ(runner.retired_pinned_capacity(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // Part 2: An external reference keeping a pinned owner alive causes healthy finalize()
+    // to return PTO_RUNTIME_ERR_INVALID_STATE rather than leaking past device reset.
+    {
+        PinnedSchedulerRunner runner;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(runner.acquire_scheduler_state_storage(0, 256, 128, &dev, &host, SchedulerStorageKind::Execution), 0);
+        auto external_ref = runner.slot_exec_host(0);
+        ASSERT_NE(external_ref, nullptr);
+        ASSERT_TRUE(external_ref->is_pinned());
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        external_ref.reset();
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerHostAllocAndFreeDoubleFaultRetainsForFinalizeRetry) {
+    auto reset_faults = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_rc = 0;
+    });
+
+    // Part 1: Initial acquire hits rtMallocHost failure returning non-null + rtFreeHost failure.
+    // Must not fall back to regular host memory; retains candidate for reclaim/finalize retry.
+    {
+        PinnedSchedulerRunner runner;
+        control().host_alloc_rc = -4405;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_rc = -4406;
+
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), -4406
+        );
+        EXPECT_EQ(dev0, nullptr);
+        EXPECT_EQ(host0, nullptr);
+        EXPECT_EQ(runner.slot_exec_host(0), nullptr);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        EXPECT_EQ(runner.reclaim_prepared(), -4406);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        EXPECT_EQ(runner.finalize(), -4406);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_free_rc = 0;
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // Part 2: Growth over an existing healthy pinned slot hits alloc + free double fault.
+    // Must keep the healthy slot untouched and retain the failed candidate for finalize retry.
+    {
+        PinnedSchedulerRunner runner;
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0
+        );
+        ASSERT_NE(runner.slot_exec_host(0), nullptr);
+        ASSERT_TRUE(runner.slot_exec_host(0)->is_pinned());
+        void *healthy_raw = runner.slot_exec_host(0)->pinned_storage;
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_alloc_rc = -4407;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_rc = -4408;
+
+        void *dev1 = nullptr;
+        void *host1 = nullptr;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(0, 1024, 128, &dev1, &host1, SchedulerStorageKind::Execution), -4408
+        );
+        EXPECT_EQ(dev1, nullptr);
+        EXPECT_EQ(host1, nullptr);
+        ASSERT_NE(runner.slot_exec_host(0), nullptr);
+        ASSERT_TRUE(runner.slot_exec_host(0)->is_pinned());
+        EXPECT_EQ(runner.slot_exec_host(0)->pinned_storage, healthy_raw);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        EXPECT_EQ(runner.finalize(), -4408);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+
+        control().host_free_rc = 0;
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+}
+
+TEST_F(NativeAdmissionTest, PinnedUpgradeRollbackPreservesUnpinnedHostOnSampleDeviceFailure) {
+    const auto cleanup_guard = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_rc = 0;
+        control().fail_allocation = 0;
+    });
+
+    // Sub-case 1: Sample device failure frees the newly upgraded pinned buffer and restores unpinned host_base.
+    // Sub-case 2: Sample device failure + rtFreeHost failure retains the pinned buffer for finalize retry while
+    //             still restoring the original unpinned host_base without use-after-free.
+    for (const int rollback_free_rc : {0, -4411}) {
+        PinnedSchedulerRunner runner;
+        // Call 1: rtMallocHost transiently fails cleanly -> falls back to unpinned host memory.
+        control().host_alloc_rc = -4410;
+        void *dev0 = nullptr;
+        void *host0 = nullptr;
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(0, 256, 128, &dev0, &host0, SchedulerStorageKind::Execution), 0
+        );
+        ASSERT_NE(dev0, nullptr);
+        ASSERT_NE(host0, nullptr);
+        auto unpinned_before = runner.slot_exec_host(0);
+        ASSERT_NE(unpinned_before, nullptr);
+        ASSERT_FALSE(unpinned_before->is_pinned());
+        ASSERT_TRUE(unpinned_before->holds_region(host0, 256));
+        std::memset(host0, 0x5A, 256);
+        const auto *unpinned_raw = unpinned_before.get();
+        unpinned_before.reset();  // Drop test ref so use_count() == 1 just like state.h.
+
+        // Call 2: Optional calendar sample storage sees rtMallocHost succeed, but device allocation fails.
+        control().host_alloc_rc = 0;
+        control().host_free_rc = rollback_free_rc;
+        control().fail_allocation = control().allocations + 1;
+        void *sample_dev = nullptr;
+        void *sample_host = nullptr;
+        std::shared_ptr<void> sample_owner;
+        EXPECT_EQ(
+            runner.acquire_scheduler_state_storage(
+                0, 256, 128, &sample_dev, &sample_host, SchedulerStorageKind::Execution, &sample_owner
+            ),
+            -1
+        );
+        EXPECT_EQ(sample_dev, nullptr);
+        EXPECT_EQ(sample_host, nullptr);
+        EXPECT_EQ(sample_owner, nullptr);
+
+        // Original unpinned slot buffer and host0 payload must remain intact and live.
+        auto restored = runner.slot_exec_host(0);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored.get(), unpinned_raw);
+        EXPECT_FALSE(restored->is_pinned());
+        EXPECT_TRUE(restored->holds_region(host0, 256));
+        const auto *bytes = static_cast<const unsigned char *>(host0);
+        for (size_t i = 0; i < 256; ++i)
+            EXPECT_EQ(bytes[i], 0x5AU);
+        restored.reset();
+
+        if (rollback_free_rc == 0) {
+            EXPECT_EQ(runner.retired_pinned_count(), 0U);
+            EXPECT_EQ(control().live_host_allocations, 0U);
+            ASSERT_EQ(runner.finalize(), 0);
+        } else {
+            EXPECT_EQ(runner.retired_pinned_count(), 1U);
+            EXPECT_EQ(control().live_host_allocations, 1U);
+            EXPECT_EQ(runner.finalize(), rollback_free_rc);
+            control().host_free_rc = 0;
+            ASSERT_EQ(runner.finalize(), 0);
+            EXPECT_EQ(runner.retired_pinned_count(), 0U);
+            EXPECT_EQ(control().live_host_allocations, 0U);
+        }
+        control().fail_allocation = 0;
+    }
+}
+
+#if defined(SIMPLER_TEST_HAS_A5_AICPU_CACHE)
+TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRecoveryAndRejectsSubsequentWork) {
+    ASSERT_EXIT(
+        {
+            struct A5TwoSlotLaunchPlanCacheRunner final : public Runner {
+                std::atomic<bool> device_unusable{false};
+                std::atomic<int> probe_calls{0};
+                std::atomic<int> plan_builds{0};
+                std::atomic<int> inject_slot0_drain_error{0};
+                std::atomic<bool> hold_slot1_after_acquire{false};
+                simpler::a5::AicpuLaunchStateCache cache;
+                simpler::a5::AicpuTopology test_topology{};
+
+                std::promise<void> slot1_acquired;
+                std::promise<void> release_slot1;
+                std::future<void> slot1_ready = slot1_acquired.get_future();
+                std::future<void> allow_slot1 = release_slot1.get_future();
+
+                std::vector<int32_t> slot1_observed_allowed_cpus;
+                std::string slot1_observed_soc_name;
+                int32_t slot1_observed_active_count{0};
+                int32_t slot1_observed_launch_count{0};
+                size_t slot1_observed_sched_cpu_count{0};
+
+                A5TwoSlotLaunchPlanCacheRunner() {
+                    test_topology.soc_name = "Ascend950PR_two_slot";
+                    test_topology.source = simpler::a5::AicpuTopologySource::kDriver;
+                    test_topology.scenario_type = simpler::a5::AicpuScenarioType::kFg;
+                    for (int32_t cpu = 0; cpu < 8; ++cpu) {
+                        test_topology.os_schedulable_cpus.push_back(
+                            simpler::a5::AicpuLogicalCpu{cpu, cpu, 0, cpu / 2, cpu / 4}
+                        );
+                    }
+                    test_topology.device_occupancy.occupy = 0xffU;
+                    test_topology.device_occupancy.occupy_valid = true;
+                }
+
+                bool can_accept_run() const override { return !device_unusable.load(std::memory_order_acquire); }
+                bool ready_to_join_launch() const override { return can_accept_run(); }
+
+                void mark_device_unusable(int rc) override {
+                    device_unusable.store(true, std::memory_order_release);
+                    quarantine_rc = rc;
+                    ++quarantine_calls;
+                }
+
+                void recover_device_or_mark_unusable(int rc) override {
+                    mark_device_unusable(rc);
+                    recovery_rc = rc;
+                    ++recovery_calls;
+                    cache.clear();
+                }
+
+                int prepare_execution(
+                    Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+                    std::unique_ptr<PreparedExecution> *out
+                ) override {
+                    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+                    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> launch_state;
+                    const int plan_rc = cache.acquire_launch_state(
+                        launch_state,
+                        [this](simpler::a5::AicpuTopology &topology) -> int {
+                            probe_calls.fetch_add(1, std::memory_order_relaxed);
+                            topology = test_topology;
+                            return 0;
+                        },
+                        [this](const simpler::a5::AicpuTopology &topology, simpler::a5::AicpuLaunchPlan &plan) -> int {
+                            plan_builds.fetch_add(1, std::memory_order_relaxed);
+                            std::string err;
+                            return simpler::a5::build_aicpu_launch_plan(topology, plan, err) ? 0 :
+                                                                                               PTO_RUNTIME_ERR_INTERNAL;
+                        },
+                        [this]() {
+                            return device_unusable.load(std::memory_order_acquire);
+                        }
+                    );
+                    if (plan_rc != 0 || launch_state == nullptr) {
+                        return plan_rc != 0 ? plan_rc : PTO_RUNTIME_ERR_INTERNAL;
+                    }
+
+                    if (slot == 1 && hold_slot1_after_acquire.exchange(false, std::memory_order_acq_rel)) {
+                        slot1_acquired.set_value();
+                        allow_slot1.wait();
+                    }
+
+                    const auto &topology = launch_state->topology;
+                    const auto &launch_plan = launch_state->plan;
+                    const auto &allowed = launch_plan.allowed_cpus;
+                    const size_t cap = runtime.aicpu_allowed_cpus_capacity();
+                    if (allowed.size() > cap) return PTO_RUNTIME_ERR_INTERNAL;
+                    int32_t *allowed_cpus = runtime.get_aicpu_allowed_cpus();
+                    for (size_t i = 0; i < allowed.size(); ++i)
+                        allowed_cpus[i] = allowed[i];
+                    runtime.set_aicpu_allowed_cpu_count(static_cast<int32_t>(allowed.size()));
+                    runtime.set_aicpu_launch_count(launch_plan.launch_count);
+                    runtime.set_aicpu_thread_num(launch_plan.effective_active_count);
+                    if (slot == 1) {
+                        slot1_observed_allowed_cpus = allowed;
+                        slot1_observed_soc_name = topology.soc_name;
+                        slot1_observed_active_count = launch_plan.effective_active_count;
+                        slot1_observed_launch_count = launch_plan.launch_count;
+                        slot1_observed_sched_cpu_count = topology.os_schedulable_cpus.size();
+                    }
+                    return Runner::prepare_execution(runtime, config, slot, identity, out);
+                }
+
+                DrainOutcome drain_execution(ActiveExecution &active) override {
+                    const int injected = inject_slot0_drain_error.load(std::memory_order_acquire);
+                    if (injected != 0 && active.prepared != nullptr && active.prepared->pipeline_slot == 0) {
+                        ++drain_calls;
+                        recover_device_or_mark_unusable(injected);
+                        return DrainOutcome::device_error(injected);
+                    }
+                    return Runner::drain_execution(active);
+                }
+            };
+
+            auto run_case = []() {
+                A5TwoSlotLaunchPlanCacheRunner runner;
+                simpler::a5::AicpuLaunchPlan expected_plan;
+                std::string expected_err;
+                ASSERT_TRUE(simpler::a5::build_aicpu_launch_plan(runner.test_topology, expected_plan, expected_err));
+                ASSERT_FALSE(expected_plan.allowed_cpus.empty());
+
+                // Slot 0 warms the cached AICPU launch state and launches onto the device.
+                Attempt slot0(runner, 0, 5001);
+                slot0.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot0.args.tensor(0).transfer = TensorTransfer::NONE;
+                ASSERT_EQ(slot0.prepare(), 0);
+                ASSERT_EQ(simpler_launch_run(&runner, slot0.storage), 0);
+                EXPECT_TRUE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.cache.generation(), 0u);
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+
+                // Thread B prepares slot 1 and blocks deterministically right after
+                // acquiring the immutable snapshot, before reading allowed_cpus/topology.
+                Attempt slot1(runner, 1, 5002);
+                slot1.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot1.args.tensor(0).transfer = TensorTransfer::NONE;
+                runner.hold_slot1_after_acquire.store(true, std::memory_order_release);
+
+                int slot1_prepare_rc = -1;
+                std::thread slot1_thread([&]() {
+                    slot1_prepare_rc = slot1.prepare();
+                });
+                runner.slot1_ready.wait();
+
+                // Thread A injects slot 0's drain failure -> Program recovery poisons
+                // the runner and clears the shared cache while thread B is still parked.
+                runner.inject_slot0_drain_error.store(-507018, std::memory_order_release);
+                EXPECT_EQ(simpler_wait_run(&runner, slot0.storage), -507018);
+                EXPECT_FALSE(runner.can_accept_run());
+                EXPECT_FALSE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.cache.generation(), 1u);
+
+                // Release thread B: its retained immutable snapshot must remain valid
+                // and uncorrupted throughout its read of allowed_cpus and topology.
+                runner.release_slot1.set_value();
+                slot1_thread.join();
+
+                EXPECT_EQ(slot1_prepare_rc, 0);
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+                EXPECT_EQ(runner.slot1_observed_allowed_cpus, expected_plan.allowed_cpus);
+                EXPECT_EQ(runner.slot1_observed_soc_name, runner.test_topology.soc_name);
+                EXPECT_EQ(runner.slot1_observed_active_count, expected_plan.effective_active_count);
+                EXPECT_EQ(runner.slot1_observed_launch_count, expected_plan.launch_count);
+                EXPECT_EQ(runner.slot1_observed_sched_cpu_count, runner.test_topology.os_schedulable_cpus.size());
+
+                // Slot 1 cannot launch on the poisoned runner.
+                if (slot1_prepare_rc == 0) {
+                    EXPECT_EQ(simpler_launch_run(&runner, slot1.storage), PTO_RUNTIME_ERR_INTERNAL);
+                }
+
+                // Subsequent work on the poisoned runner is rejected and never repopulates the cache.
+                Attempt slot_after(runner, 0, 5003);
+                slot_after.args.tensor(0).address_space = AddressSpace::DEVICE;
+                slot_after.args.tensor(0).transfer = TensorTransfer::NONE;
+                EXPECT_EQ(slot_after.prepare(), PTO_RUNTIME_ERR_INTERNAL);
+                EXPECT_TRUE(slot_after.empty());
+                EXPECT_FALSE(runner.cache.has_cached_launch_state());
+                EXPECT_EQ(runner.probe_calls.load(), 1);
+                EXPECT_EQ(runner.plan_builds.load(), 1);
+
+                EXPECT_EQ(simpler_finalize_run(&runner, slot0.storage), -507018);
+                EXPECT_EQ(simpler_finalize_run(&runner, slot1.storage), 0);
+                // Exit before ~Runner() runs ordinary finalize_common() on the
+                // intentionally quarantined device allocations from slot 0's failed drain.
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+            };
+
+            run_case();
         },
         ::testing::ExitedWithCode(0), ""
     );

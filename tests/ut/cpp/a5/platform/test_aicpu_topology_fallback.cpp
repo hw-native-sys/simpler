@@ -12,12 +12,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "aicpu_launch_state_cache.h"
 #include "aicpu_topology_probe.h"
 #include "common/platform_config.h"
+#include "runtime_status/error_codes.h"
 
 extern "C" {
 void unified_log_error(const char *, const char *, ...) {}
@@ -605,6 +611,292 @@ TEST(A5AicpuTopologySelection, KnownScenarioRejectsUnsupportedActiveCount) {
     EXPECT_TRUE(allowed.empty());
     EXPECT_FALSE(compute_scenario_allowed_cpus(topology, 6, allowed));
     EXPECT_TRUE(allowed.empty());
+}
+
+AicpuTopology make_fg_test_topology() {
+    AicpuTopology topology;
+    topology.soc_name = "Ascend950PR_test";
+    topology.source = AicpuTopologySource::kDriver;
+    topology.scenario_type = AicpuScenarioType::kFg;
+    topology.os_schedulable_cpus = primaries(make_physical_range(0, 7));
+    uint64_t occupy = 0;
+    for (const auto &cpu : topology.os_schedulable_cpus) {
+        occupy |= (1ULL << cpu.cpu_id);
+    }
+    set_device_occupy(topology, occupy);
+    return topology;
+}
+
+TEST(A5AicpuLaunchStateCache, RetainedSnapshotSurvivesConcurrentRecoveryClear) {
+    simpler::a5::AicpuLaunchStateCache cache;
+    std::atomic<bool> unusable{false};
+    std::atomic<int> probe_calls{0};
+    std::atomic<int> plan_calls{0};
+
+    const AicpuTopology expected_topology = make_fg_test_topology();
+    AicpuLaunchPlan expected_plan;
+    std::string expected_error;
+    ASSERT_TRUE(build_aicpu_launch_plan(expected_topology, expected_plan, expected_error));
+    ASSERT_FALSE(expected_plan.allowed_cpus.empty());
+
+    auto probe_fn = [&](AicpuTopology &out) -> int {
+        probe_calls.fetch_add(1, std::memory_order_relaxed);
+        out = expected_topology;
+        return 0;
+    };
+    auto build_fn = [&](const AicpuTopology &topo, AicpuLaunchPlan &out) -> int {
+        plan_calls.fetch_add(1, std::memory_order_relaxed);
+        std::string err;
+        return build_aicpu_launch_plan(topo, out, err) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    };
+    auto is_unusable = [&]() {
+        return unusable.load(std::memory_order_acquire);
+    };
+
+    // Warm the cache on slot 0.
+    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> warm_snapshot;
+    ASSERT_EQ(cache.acquire_launch_state(warm_snapshot, probe_fn, build_fn, is_unusable), 0);
+    ASSERT_NE(warm_snapshot, nullptr);
+    EXPECT_EQ(probe_calls.load(), 1);
+    EXPECT_EQ(plan_calls.load(), 1);
+    EXPECT_TRUE(cache.has_cached_launch_state());
+    EXPECT_EQ(cache.generation(), 0u);
+    warm_snapshot.reset();
+
+    // Slot 1 acquires the immutable snapshot, then parks on a deterministic barrier
+    // before reading allowed_cpus and topology.
+    std::promise<void> reader_acquired;
+    std::promise<void> release_reader;
+    auto reader_ready = reader_acquired.get_future();
+    auto allow_reader = release_reader.get_future();
+
+    int reader_rc = -1;
+    std::vector<int32_t> observed_allowed_cpus;
+    std::string observed_soc_name;
+    int32_t observed_active_count = 0;
+    int32_t observed_launch_count = 0;
+
+    std::thread reader([&]() {
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> snapshot;
+        reader_rc = cache.acquire_launch_state(snapshot, probe_fn, build_fn, is_unusable);
+        reader_acquired.set_value();
+        allow_reader.wait();
+        if (reader_rc == 0 && snapshot != nullptr) {
+            observed_allowed_cpus = snapshot->plan.allowed_cpus;
+            observed_soc_name = snapshot->topology.soc_name;
+            observed_active_count = snapshot->plan.effective_active_count;
+            observed_launch_count = snapshot->plan.launch_count;
+        }
+    });
+
+    reader_ready.wait();
+    // Slot 0 fails drain and runs recovery: poison runner and clear cache while slot 1 is parked.
+    unusable.store(true, std::memory_order_release);
+    cache.clear();
+    EXPECT_FALSE(cache.has_cached_launch_state());
+    EXPECT_FALSE(cache.has_cached_topology());
+    EXPECT_FALSE(cache.has_cached_occupancy());
+    EXPECT_EQ(cache.generation(), 1u);
+
+    // Subsequent work on the poisoned runner is rejected immediately without probing.
+    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> rejected;
+    EXPECT_EQ(cache.acquire_launch_state(rejected, probe_fn, build_fn, is_unusable), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(rejected, nullptr);
+
+    release_reader.set_value();
+    reader.join();
+
+    EXPECT_EQ(reader_rc, 0);
+    EXPECT_EQ(probe_calls.load(), 1);
+    EXPECT_EQ(plan_calls.load(), 1);
+    EXPECT_EQ(observed_allowed_cpus, expected_plan.allowed_cpus);
+    EXPECT_EQ(observed_soc_name, expected_topology.soc_name);
+    EXPECT_EQ(observed_active_count, expected_plan.effective_active_count);
+    EXPECT_EQ(observed_launch_count, expected_plan.launch_count);
+}
+
+TEST(A5AicpuLaunchStateCache, ColdProbeVsClearGenerationGuardPreventsStaleRepopulation) {
+    const AicpuTopology expected_topology = make_fg_test_topology();
+
+    // Case 1: clear() advances generation while a cold launch-state probe is in flight
+    // without poisoning the runner. The in-flight caller keeps its local snapshot,
+    // and the stale probe must NOT repopulate the cache.
+    {
+        simpler::a5::AicpuLaunchStateCache cache;
+        std::atomic<bool> unusable{false};
+        std::atomic<int> probe_calls{0};
+        std::promise<void> probe_started;
+        std::promise<void> release_probe;
+        auto probe_ready = probe_started.get_future();
+        auto allow_probe = release_probe.get_future();
+
+        int rc = -1;
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> snapshot;
+        std::thread prober([&]() {
+            rc = cache.acquire_launch_state(
+                snapshot,
+                [&](AicpuTopology &out) -> int {
+                    if (probe_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+                        probe_started.set_value();
+                        allow_probe.wait();
+                    }
+                    out = expected_topology;
+                    return 0;
+                },
+                [](const AicpuTopology &topo, AicpuLaunchPlan &plan) -> int {
+                    std::string err;
+                    return build_aicpu_launch_plan(topo, plan, err) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+                },
+                [&]() {
+                    return unusable.load(std::memory_order_acquire);
+                }
+            );
+        });
+
+        probe_ready.wait();
+        cache.clear();
+        EXPECT_EQ(cache.generation(), 1u);
+        release_probe.set_value();
+        prober.join();
+
+        EXPECT_EQ(rc, 0);
+        ASSERT_NE(snapshot, nullptr);
+        EXPECT_FALSE(snapshot->plan.allowed_cpus.empty());
+        EXPECT_FALSE(cache.has_cached_launch_state());
+        EXPECT_FALSE(cache.has_cached_topology());
+        EXPECT_FALSE(cache.has_cached_occupancy());
+
+        // Next call at generation 1 re-probes and populates the cache cleanly.
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> fresh;
+        EXPECT_EQ(
+            cache.acquire_launch_state(
+                fresh,
+                [&](AicpuTopology &out) -> int {
+                    probe_calls.fetch_add(1, std::memory_order_relaxed);
+                    out = expected_topology;
+                    return 0;
+                },
+                [](const AicpuTopology &topo, AicpuLaunchPlan &plan) -> int {
+                    std::string err;
+                    return build_aicpu_launch_plan(topo, plan, err) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+                },
+                [&]() {
+                    return unusable.load(std::memory_order_acquire);
+                }
+            ),
+            0
+        );
+        EXPECT_EQ(probe_calls.load(), 2);
+        EXPECT_TRUE(cache.has_cached_launch_state());
+        ASSERT_NE(fresh, nullptr);
+    }
+
+    // Case 2: recovery clears AND poisons the runner while a cold probe is in flight.
+    // The stale probe must fail with PTO_RUNTIME_ERR_INTERNAL and leave the cache empty.
+    {
+        simpler::a5::AicpuLaunchStateCache cache;
+        std::atomic<bool> unusable{false};
+        std::promise<void> probe_started;
+        std::promise<void> release_probe;
+        auto probe_ready = probe_started.get_future();
+        auto allow_probe = release_probe.get_future();
+
+        int rc = 0;
+        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> snapshot;
+        std::thread prober([&]() {
+            rc = cache.acquire_launch_state(
+                snapshot,
+                [&](AicpuTopology &out) -> int {
+                    probe_started.set_value();
+                    allow_probe.wait();
+                    out = expected_topology;
+                    return 0;
+                },
+                [](const AicpuTopology &topo, AicpuLaunchPlan &plan) -> int {
+                    std::string err;
+                    return build_aicpu_launch_plan(topo, plan, err) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+                },
+                [&]() {
+                    return unusable.load(std::memory_order_acquire);
+                }
+            );
+        });
+
+        probe_ready.wait();
+        unusable.store(true, std::memory_order_release);
+        cache.clear();
+        release_probe.set_value();
+        prober.join();
+
+        EXPECT_EQ(rc, PTO_RUNTIME_ERR_INTERNAL);
+        EXPECT_EQ(snapshot, nullptr);
+        EXPECT_FALSE(cache.has_cached_launch_state());
+    }
+
+    // Case 3: occupancy and topology cold probes also obey the generation guard.
+    {
+        simpler::a5::AicpuLaunchStateCache cache;
+        std::promise<void> occ_started;
+        std::promise<void> release_occ;
+        auto occ_ready = occ_started.get_future();
+        auto allow_occ = release_occ.get_future();
+
+        simpler::a5::AicpuDeviceOccupancy occ{};
+        int occ_rc = -1;
+        std::thread occ_thread([&]() {
+            occ_rc = cache.acquire_occupancy(
+                occ,
+                [&](simpler::a5::AicpuDeviceOccupancy &out) -> int {
+                    occ_started.set_value();
+                    allow_occ.wait();
+                    out.occupy = 0xfeU;
+                    out.occupy_valid = true;
+                    return 0;
+                },
+                []() {
+                    return false;
+                }
+            );
+        });
+        occ_ready.wait();
+        cache.clear();
+        release_occ.set_value();
+        occ_thread.join();
+
+        EXPECT_EQ(occ_rc, 0);
+        EXPECT_EQ(occ.occupy, 0xfeU);
+        EXPECT_FALSE(cache.has_cached_occupancy());
+
+        std::promise<void> topo_started;
+        std::promise<void> release_topo;
+        auto topo_ready = topo_started.get_future();
+        auto allow_topo = release_topo.get_future();
+
+        AicpuTopology topo{};
+        int topo_rc = -1;
+        std::thread topo_thread([&]() {
+            topo_rc = cache.acquire_topology(
+                topo,
+                [&](AicpuTopology &out) -> int {
+                    topo_started.set_value();
+                    allow_topo.wait();
+                    out = expected_topology;
+                    return 0;
+                },
+                []() {
+                    return false;
+                }
+            );
+        });
+        topo_ready.wait();
+        cache.clear();
+        release_topo.set_value();
+        topo_thread.join();
+
+        EXPECT_EQ(topo_rc, 0);
+        EXPECT_EQ(topo.soc_name, expected_topology.soc_name);
+        EXPECT_FALSE(cache.has_cached_topology());
+    }
 }
 
 }  // namespace

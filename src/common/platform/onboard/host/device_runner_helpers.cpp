@@ -155,7 +155,8 @@ int KernelArgsHelper::prepare_runtime_args(
     release_run_view();
     allocator_ = &allocator;
 
-    const int reserve_rc = reserve_slot_runtime_args(host_runtime, allocator, slot, slot.staged_launch_metadata.size());
+    const int reserve_rc =
+        reserve_slot_runtime_args(host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size());
     if (reserve_rc != 0) return reserve_rc;
     const size_t publish_bytes = runtime_device_copy_size(host_runtime);
     runtime_image_.prepare(host_runtime, publish_bytes);
@@ -399,7 +400,8 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
             [stream, &sink](void *target, const void *metadata, size_t length) {
                 sink.mark_submitted();
                 return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
-            }
+            },
+            &published_pinned_owners_
         );
     }
     runtime_image_.clear();

@@ -172,6 +172,7 @@ struct KernelArgsHelper {
         runtime_launch_image_(std::move(other.runtime_launch_image_)),
         execution_image_package_(std::move(other.execution_image_package_)),
         execution_image_owner_(std::move(other.execution_image_owner_)),
+        published_pinned_owners_(std::move(other.published_pinned_owners_)),
         launch_payload_(nullptr),
         launch_payload_bytes_(std::exchange(other.launch_payload_bytes_, 0)) {
         launch_payload_ = std::exchange(other.launch_payload_, nullptr);
@@ -265,6 +266,7 @@ struct KernelArgsHelper {
         snapshot_source_ = nullptr;
         std::vector<std::byte>().swap(execution_image_package_);
         execution_image_owner_.reset();
+        published_pinned_owners_.clear();
         runtime_args_state_ = RuntimeArgsState::Empty;
         args.runtime_args = nullptr;
         args.runtime_descriptor_bytes = 0;
@@ -326,6 +328,7 @@ private:
     // The retained submission slot is also used by models after that run ends.
     std::vector<std::byte> execution_image_package_;
     std::shared_ptr<const RuntimeImageStorage> execution_image_owner_;
+    std::vector<std::shared_ptr<const AlignedImageStorage>> published_pinned_owners_;
 
     void *launch_payload_{nullptr};
     size_t launch_payload_bytes_{0};

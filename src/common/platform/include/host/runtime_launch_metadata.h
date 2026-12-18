@@ -20,8 +20,10 @@
 #include "host/runtime_image_storage.h"
 #include "runtime_c_api.h"
 
-// One invocation's metadata values. DMA sources belong to the slot; publication
-// copies into that pinned storage before any asynchronous reader is queued.
+// One invocation's metadata values. Ordinary DMA sources belong to the slot's
+// upload buffer and are copied there on publication before any asynchronous
+// reader is queued; platform-owned pinned prerequisite generations may instead
+// be DMA'd directly without copying and are kept alive via `retained_pinned`.
 class RuntimeLaunchMetadata {
 public:
     RuntimeLaunchMetadata() = default;
@@ -45,7 +47,9 @@ public:
 
     int prepare(
         const HostMetadataRegion *regions, size_t count, bool deliver_execution_image = false,
-        std::vector<HbgImageReference> *owner = nullptr, std::shared_ptr<const RuntimeImageStorage> image_owner = {}
+        std::vector<HbgImageReference> *owner = nullptr, std::shared_ptr<const RuntimeImageStorage> image_owner = {},
+        const std::shared_ptr<const AlignedImageStorage> *prerequisite_owners = nullptr,
+        size_t prerequisite_owner_count = 0
     ) {
         if (count != 0 && regions == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         size_t total = 0;
@@ -94,7 +98,23 @@ public:
                 region.image_source = source;
                 region.image_bytes = regions[i].bytes;
             } else {
-                region.bytes.assign(source, source + regions[i].bytes);
+                std::shared_ptr<const AlignedImageStorage> borrowed_owner;
+                if (!(deliver_execution_image && regions[i].execution_image) && prerequisite_owners != nullptr) {
+                    for (size_t k = 0; k < prerequisite_owner_count; ++k) {
+                        if (prerequisite_owners[k] && prerequisite_owners[k]->holds_region(source, regions[i].bytes)) {
+                            borrowed_owner = prerequisite_owners[k];
+                            break;
+                        }
+                    }
+                }
+                if (borrowed_owner) {
+                    // The slot detaches its host generation before a later bind can overwrite it.
+                    region.storage_owner = std::move(borrowed_owner);
+                    region.image_source = source;
+                    region.image_bytes = regions[i].bytes;
+                } else {
+                    region.bytes.assign(source, source + regions[i].bytes);
+                }
             }
             if (deliver_execution_image && regions[i].execution_image) {
                 region.mutable_prefix_bytes =
@@ -124,6 +144,13 @@ public:
     }
 
     size_t size() const { return bytes_; }
+    size_t non_pinned_size() const {
+        size_t total = 0;
+        for (const auto &region : regions_) {
+            if (!region.is_pinned()) total += region.size();
+        }
+        return total;
+    }
     bool has_execution_image() const { return execution_image_.size() != 0; }
     HostMetadataRegion execution_image() const {
         return {
@@ -187,21 +214,47 @@ public:
     }
 
     template <typename Copy>
-    int publish(void *pinned, size_t capacity, Copy &&copy) {
-        if (bytes_ > capacity || (bytes_ != 0 && pinned == nullptr)) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int publish(
+        void *pinned, size_t capacity, Copy &&copy,
+        std::vector<std::shared_ptr<const AlignedImageStorage>> *retained_pinned = nullptr
+    ) {
+        const bool direct_pinned = retained_pinned != nullptr;
+        const size_t staging_bytes = direct_pinned ? non_pinned_size() : bytes_;
+        if (staging_bytes > capacity || (staging_bytes != 0 && pinned == nullptr)) return PTO_RUNTIME_ERR_INVALID_STATE;
         auto captured = std::move(regions_);
         clear();
+
         auto *source = static_cast<std::byte *>(pinned);
         size_t offset = 0;
+        if (direct_pinned) {
+            for (const auto &region : captured) {
+                if (!region.is_pinned()) continue;
+                bool seen = false;
+                for (const auto &existing : *retained_pinned) {
+                    if (existing.get() == region.storage_owner.get()) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) retained_pinned->push_back(region.storage_owner);
+            }
+        }
         for (const auto &region : captured) {
-            std::memcpy(source + offset, region.bytes.data(), region.bytes.size());
-            offset += region.bytes.size();
+            if (direct_pinned && region.is_pinned()) continue;
+            std::memcpy(source + offset, region.data(), region.size());
+            offset += region.size();
         }
         offset = 0;
         for (const auto &region : captured) {
-            const int rc = copy(region.target, source + offset, region.bytes.size());
+            const void *src_ptr = nullptr;
+            if (direct_pinned && region.is_pinned()) {
+                src_ptr = region.data();
+            } else {
+                src_ptr = source + offset;
+                offset += region.size();
+            }
+            const int rc = copy(region.target, src_ptr, region.size());
             if (rc != 0) return rc;
-            offset += region.bytes.size();
         }
         return 0;
     }
@@ -218,11 +271,13 @@ private:
         uint64_t mutable_prefix_bytes{0};
         std::vector<HbgImageReference> references{};
         std::shared_ptr<const RuntimeImageStorage> image_owner{};
+        std::shared_ptr<const AlignedImageStorage> storage_owner{};
         const std::byte *image_source{nullptr};
         size_t image_bytes{0};
 
-        const std::byte *data() const { return image_owner ? image_source : bytes.data(); }
-        size_t size() const { return image_owner ? image_bytes : bytes.size(); }
+        const std::byte *data() const { return (image_owner || storage_owner) ? image_source : bytes.data(); }
+        size_t size() const { return (image_owner || storage_owner) ? image_bytes : bytes.size(); }
+        bool is_pinned() const { return storage_owner && storage_owner->is_pinned(); }
     };
     std::vector<Region> regions_;
     Region execution_image_{};

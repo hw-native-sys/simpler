@@ -159,14 +159,53 @@ public:
 
     // A candidate is published only after allocation succeeds; same-capacity
     // acquires also detach when an older prepared execution holds the bytes.
-    static int acquire_image(std::shared_ptr<ImageStorage> &cache, size_t bytes, size_t alignment, void **out) {
+    template <typename Storage = ImageStorage>
+    static int acquire_image(std::shared_ptr<Storage> &cache, size_t bytes, size_t alignment, void **out) {
         if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         *out = nullptr;
         if (cache && cache.use_count() == 1) return cache->acquire(bytes, alignment, out);
-        auto next = std::make_shared<ImageStorage>();
+        auto next = std::make_shared<Storage>();
         const int rc = next->acquire(bytes, alignment, out);
         if (rc == 0) cache = std::move(next);
         return rc;
+    }
+
+    template <typename AllocPinned, typename FreePinned>
+    static int acquire_pinned_image(
+        std::shared_ptr<AlignedImageStorage> &cache, std::vector<std::shared_ptr<AlignedImageStorage>> &retired,
+        size_t bytes, size_t alignment, AllocPinned alloc_pinned, FreePinned free_pinned, void **out,
+        bool *cleanup_failed = nullptr
+    ) {
+        if (cleanup_failed != nullptr) *cleanup_failed = false;
+        if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        *out = nullptr;
+        if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        const size_t needed = bytes + alignment - 1;
+        if (cache && cache.use_count() == 1 && cache->is_pinned() && cache->pinned_capacity >= needed) {
+            return cache->view_pinned(bytes, alignment, out);
+        }
+        // Pre-reserve before alloc_pinned so neither retiring the previous pinned
+        // cache nor retaining a failed-cleanup candidate can allocate or throw on
+        // the post-allocation error path.
+        if (retired.size() > retired.max_size() - 2) return PTO_RUNTIME_ERR_INTERNAL;
+        retired.reserve(retired.size() + 2);
+        auto next = std::make_shared<AlignedImageStorage>();
+        const int rc = next->acquire_pinned(bytes, alignment, alloc_pinned, free_pinned, out);
+        if (rc != 0) {
+            if (next->is_pinned()) {
+                retired.push_back(std::move(next));
+                if (cleanup_failed != nullptr) *cleanup_failed = true;
+            }
+            return rc;
+        }
+        if (cache && cache->is_pinned()) {
+            if (cache.use_count() != 1 || cache->release_pinned(free_pinned) != 0) {
+                retired.push_back(cache);
+            }
+        }
+        cache = std::move(next);
+        return 0;
     }
 
     template <typename Allocate, typename Free>
