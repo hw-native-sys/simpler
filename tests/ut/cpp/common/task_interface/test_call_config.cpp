@@ -65,12 +65,13 @@ TEST(CallConfig, CalendarPgoModeAcceptsDefinedValuesOnly) {
     EXPECT_EQ(cfg.calendar_pgo_mode, CallConfig::kCalendarPgoDefault);
     EXPECT_FALSE(cfg.diagnostics_any());
     for (int32_t mode :
-         {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
+         {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled,
+          CallConfig::kCalendarPgoFrozen}) {
         cfg.calendar_pgo_mode = mode;
         EXPECT_FALSE(cfg.diagnostics_any());
         EXPECT_NO_THROW(cfg.validate());
     }
-    for (int32_t mode : {-1, 3}) {
+    for (int32_t mode : {-1, 4}) {
         cfg.calendar_pgo_mode = mode;
         EXPECT_THROW(cfg.validate(), std::invalid_argument);
     }

@@ -709,18 +709,22 @@ AICPU thread count from the device topology and workload.
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
-| `calendar_pgo_mode` | `0` | A5 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
-| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5 and a5sim `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
+| `calendar_pgo_mode` | `0` | A5 HBG calendar mode: `0` (`"default"`) trains both scopes on misses, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) caches static plans, `3` (`"frozen"`) replays a warmed single-phase outer plan fail-closed under `enable_dump_args == 0` and `enable_chip_swimlane <= 1` |
+| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all modes on A5 and a5sim `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
 on without `output_prefix`.
 
-All three modes check the same outer and sub-Graph caches. On a miss in a
+All non-frozen modes check the same outer and sub-Graph caches. On a miss in a
 scope with training disabled, the runtime caches the static plan immediately.
 For example, switching from `"disabled"` to `"default"` with the same buckets
-reuses those plans without training while they remain cached. Worker or
-Callable `disable_pgo=True` bypasses both caches.
+reuses those plans without training while they remain cached. Mode `3`
+(`"frozen"`) requires A5 HBG Calendar PGO to be enabled and fails closed unless
+the bucket already has a published single-phase ordinary plan in
+`outer_calendars` (with `enable_dump_args == 0` and
+`enable_chip_swimlane <= 1`). Worker or Callable `disable_pgo=True` bypasses
+both caches (and rejects `"frozen"`).
 
 Set `outer_calendar_hash` on each chip submission, including those made by
 an L3 orchestrator, whenever caching is enabled.

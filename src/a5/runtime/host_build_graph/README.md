@@ -426,21 +426,36 @@ settings. Worker-level `disable_pgo=True` disables PGO for every registration.
 A runtime without per-callable support rejects the opt-out during native
 registration.
 
-With caching enabled, all three `CallConfig.calendar_pgo_mode` settings look up
-the same outer and sub-Graph plans. A hit reuses the published plan. An
+With caching enabled, `CallConfig.calendar_pgo_mode` controls cache lookup and
+miss behavior across the outer and sub-Graph scopes. In `"default"`,
+`"graph_only"`, and `"disabled"`, a hit reuses the published plan and an
 in-flight training run lends its initial plan without starting another sample.
-The mode determines what happens on a miss in each scope.
+In `"frozen"`, the runtime replays only a previously published single-phase
+ordinary outer plan without sampling or cache mutation and fails closed on any
+miss, in-flight training bucket, or unmet constraint.
 
 | Mode | Outer miss | Sub-Graph miss |
 | ---- | ---------- | -------------- |
 | `0` / `"default"` | Train and cache | Train and cache |
 | `1` / `"graph_only"` | Cache the static plan | Train and cache |
 | `2` / `"disabled"` | Cache the static plan | Cache the static plan |
+| `3` / `"frozen"` | Fail closed (`PTO_RUNTIME_ERR_INVALID_ARGUMENT`) | Unsupported (fails closed) |
 
 Set `CallConfig.outer_calendar_hash` explicitly for every A5 or a5sim HBG
-`ChipCallable` submission in all three modes. Zero is a valid bucket. Only
+`ChipCallable` submission in all modes. Zero is a valid bucket. Only
 Worker or registration-level `disable_pgo=True` bypasses the cache and lifts
-the outer hash requirement.
+the outer hash requirement (and rejects `"frozen"`).
+
+Mode `3` / `"frozen"` replays a warmed single-phase ordinary outer plan from
+`outer_calendars[outer_calendar_hash]` without timing sampling, LRU updates, or
+range-image cache mutation, logging `FROZEN_HIT` (with its stored `variant`).
+It is intended for diagnostic capture under `enable_dump_args == 0` and
+`enable_chip_swimlane <= 1` (with or without `enable_pmu`), and fails closed
+with `PTO_RUNTIME_ERR_INVALID_ARGUMENT` if the runtime lacks Calendar PGO
+support, PGO is disabled, `outer_calendar_hash` is unset,
+`enable_dump_args != 0`, `enable_chip_swimlane > 1`, the submission is not a
+single ordinary phase, or the bucket has not been published to
+`outer_calendars` yet.
 
 A scope with training disabled publishes its static plan during binding.
 For example, run a callable with `"disabled"` and then `"default"` with the

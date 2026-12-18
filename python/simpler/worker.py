@@ -17903,16 +17903,23 @@ class Worker:
         return run, cancel.request
 
     def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
-        if cfg.outer_calendar_hash is not None or self._disable_pgo:
+        mode = cfg.calendar_pgo_mode
+        if mode != 3 and (cfg.outer_calendar_hash is not None or self._disable_pgo):
             return
         if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
             getattr(state, "target", None), ChipCallable
         ):
             return
-        if state.target.calendar_pgo_disabled():
-            return
         platform, runtime = _chip_descriptor_context(self)
-        if platform in ("a5", "a5sim") and runtime == "host_build_graph":
+        is_a5_hbg = platform in ("a5", "a5sim") and runtime == "host_build_graph"
+        pgo_disabled = self._disable_pgo or state.target.calendar_pgo_disabled()
+        if mode == 3 and (not is_a5_hbg or pgo_disabled):
+            raise ValueError(
+                "CallConfig.calendar_pgo_mode='frozen' requires A5 host_build_graph Calendar PGO to be enabled"
+            )
+        if not is_a5_hbg or pgo_disabled:
+            return
+        if cfg.outer_calendar_hash is None:
             raise ValueError(
                 "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is enabled"
             )

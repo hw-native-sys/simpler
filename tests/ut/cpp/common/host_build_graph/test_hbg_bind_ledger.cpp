@@ -5710,6 +5710,383 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
     }
 }
 
+TEST_F(HbgCalendarStorageTest, FrozenModeReplaysWarmedPlanUnderLevel1SwimlaneAndPmuAndFailsClosed) {
+    using namespace simpler::percounter;
+    auto &log = HostLogger::get_instance();
+    const auto prev_level = static_cast<simpler::log::LogLevel>(log.level());
+    RAIIScopeGuard restore_level([&] {
+        log.set_level(prev_level);
+    });
+    log.set_level(simpler::log::LogLevel::INFO);
+
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    constexpr uint64_t outer_hash = 0x4101ULL;
+    const std::vector<uint64_t> durations{40000, 1000, 20000};
+    eps_ = {sync_mix_training_orch_entry, capture_orch_bind};
+
+    auto make_args = [](bool in_graph) {
+        ChipStorageTaskArgs args;
+        args.add_scalar(static_cast<uint64_t>(in_graph ? 1 : 0));
+        args.add_scalar(0ULL);
+        args.add_scalar(0x4201ULL);
+        return args;
+    };
+
+    // 1. Fail closed before warmup: cold bucket must reject without populating cache.
+    {
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        runtime.dev.chip_swimlane_level = 1;
+        runtime.dev.dump_args_level = 0;
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, outer_hash
+        );
+        auto args = make_args(false);
+        EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+        ASSERT_NE(cache, nullptr);
+        EXPECT_TRUE(cache->outer_calendars.empty());
+        EXPECT_TRUE(cache->outer_training.empty());
+    }
+
+    // 2. Warmup bind under Level-1 Swimlane + PMU; verify in-flight training still fails closed
+    //    for Frozen mode before publication, then publish guarded variant=submission.
+    {
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        runtime.dev.chip_swimlane_level = 1;
+        runtime.dev.dump_args_level = 0;
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Default, outer_hash
+        );
+        auto args = make_args(false);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->calendar_sample_armed, 1u);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+
+        // In-flight training must not satisfy Frozen mode.
+        {
+            Runtime probe_rt;
+            init_runtime(probe_rt, 2);
+            auto probe_cleanup = cleanup_runtime(probe_rt);
+            install_callable_tables(probe_rt, 2);
+            probe_rt.dev.chip_swimlane_level = 1;
+            probe_rt.dev.dump_args_level = 0;
+            HostApi frozen_api(
+                &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+                CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, outer_hash
+            );
+            const auto saved_api = api_;
+            api_ = frozen_api;
+            auto frozen_args = make_args(false);
+            EXPECT_EQ(bind(probe_rt, frozen_args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            api_ = saved_api;
+        }
+
+        auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+        ASSERT_NE(cache, nullptr);
+        ASSERT_EQ(cache->outer_training.count(outer_hash), 1u);
+        auto baseline = cache->outer_training.at(outer_hash).ordinary_seeds.at(0).lock();
+        ASSERT_NE(baseline, nullptr);
+
+        const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
+        auto *dev_control = reinterpret_cast<PercounterControl *>(base);
+        auto *dev_image = reinterpret_cast<uint8_t *>(base + control->calendar_offset);
+        CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        ASSERT_NE(header.sample_index_offset, 0u);
+        const auto *ranges = reinterpret_cast<const CalendarRange *>(dev_image + header.range_offset);
+        const auto *indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t w = 0; w < header.range_count; ++w) {
+            if (indexes[w] == 0) continue;
+            auto *timings = reinterpret_cast<CalendarTiming *>(dev_image + indexes[w]);
+            uint64_t cursor = 1000;
+            for (uint32_t r = 0; r < ranges[w].row_count; ++r) {
+                const uint32_t packed = baseline->indices[w] + r;
+                const auto task_id = static_cast<size_t>(percounter_order_task_id(baseline->rows[packed].entry));
+                ASSERT_LT(task_id, durations.size());
+                timings[r] = {};
+                timings[r].start = cursor;
+                timings[r].end = cursor + durations[task_id];
+                cursor = timings[r].end + 50;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+
+        ASSERT_EQ(cache->outer_calendars.count(outer_hash), 1u);
+        const auto *stored = cache->outer_calendars.find(outer_hash);
+        ASSERT_NE(stored, nullptr);
+        ASSERT_NE(stored->plan, nullptr);
+        EXPECT_STREQ(stored->plan->variant, "submission");
+        EXPECT_TRUE(cache->range_images.empty());
+    }
+
+    // 3. Frozen replay under Level-1 Swimlane (both with and without PMU) hits without sampling
+    //    or cache mutation, and logs FROZEN_HIT with the stored plan ID and variant.
+    auto warmed_cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+    ASSERT_NE(warmed_cache, nullptr);
+    const auto *warmed_entry = warmed_cache->outer_calendars.find(outer_hash);
+    ASSERT_NE(warmed_entry, nullptr);
+    ASSERT_NE(warmed_entry->plan, nullptr);
+    char expected_plan_tag[40]{};
+    std::snprintf(
+        expected_plan_tag, sizeof(expected_plan_tag), "plan=%016" PRIx64, outer_calendar_plan_id(*warmed_entry->plan)
+    );
+    for (const bool pmu : {true, false}) {
+        SCOPED_TRACE(pmu ? "swimlane1_pmu" : "swimlane1_no_pmu");
+        ASSERT_TRUE(log.flush());
+        ScopedStderrCapture stderr_capture;
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        runtime.dev.chip_swimlane_level = 1;
+        runtime.dev.dump_args_level = 0;
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, pmu}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, outer_hash
+        );
+        auto args = make_args(false);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->calendar_sample_armed, 0u);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        const uint8_t *image = calendar_image_bytes(runtime, control);
+        ASSERT_NE(image, nullptr);
+        CalendarRangeHeader header{};
+        std::memcpy(&header, image, sizeof(header));
+        EXPECT_EQ(header.sample_index_offset, 0u);
+        EXPECT_TRUE(warmed_cache->range_images.empty());
+        EXPECT_TRUE(warmed_cache->outer_training.empty());
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_TRUE(log.flush());
+        const auto frozen_log = stderr_capture.stop();
+        EXPECT_NE(frozen_log.find("A5 calendar: FROZEN_HIT "), std::string::npos) << frozen_log;
+        EXPECT_NE(frozen_log.find(expected_plan_tag), std::string::npos) << frozen_log;
+        EXPECT_NE(frozen_log.find("kind=outer"), std::string::npos) << frozen_log;
+        EXPECT_NE(frozen_log.find("variant=submission"), std::string::npos) << frozen_log;
+    }
+
+    // 4. Fail closed on swimlane > 1, dump_args != 0, missing outer hash, disabled PGO, and Graph phase.
+    auto expect_frozen_reject = [&](uint32_t swimlane, uint32_t dump_args, std::optional<uint64_t> hash,
+                                    bool pgo_disabled, bool in_graph) {
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        runtime.dev.chip_swimlane_level = swimlane;
+        runtime.dev.dump_args_level = dump_args;
+        HostApiOps local_ops = ops;
+        if (pgo_disabled) {
+            local_ops.acquire_callable_host_state = [](void *, int32_t, CallableHostStateKind,
+                                                       HostCallableStateFactory) -> std::shared_ptr<void> {
+                return nullptr;
+            };
+        }
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &local_ops, HostApi::DiagnosticConfig{swimlane, true}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, hash
+        );
+        auto args = make_args(in_graph);
+        EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    };
+    expect_frozen_reject(2, 0, outer_hash, false, false);
+    expect_frozen_reject(1, static_cast<uint32_t>(DumpArgsLevel::FULL), outer_hash, false, false);
+    expect_frozen_reject(1, 0, std::nullopt, false, false);
+    expect_frozen_reject(1, 0, outer_hash, true, false);
+    expect_frozen_reject(1, 0, outer_hash, false, true);
+}
+
+TEST_F(HbgCalendarStorageTest, FrozenModeRejectsInFlightBucketBeforeDfxCheckAndPreservesWarmedDfxErrors) {
+    using namespace simpler::percounter;
+    static constexpr const char *kDfx = "SIMPLER_HBG_CALENDAR_DFX_ENABLE";
+    std::optional<std::string> saved_dfx;
+    if (const char *value = std::getenv(kDfx)) saved_dfx = value;
+    RAIIScopeGuard restore_dfx([&] {
+        if (saved_dfx) setenv(kDfx, saved_dfx->c_str(), 1);
+        else unsetenv(kDfx);
+    });
+    auto &log = HostLogger::get_instance();
+    const auto prev_level = static_cast<simpler::log::LogLevel>(log.level());
+    RAIIScopeGuard restore_level([&] {
+        log.set_level(prev_level);
+    });
+    log.set_level(simpler::log::LogLevel::INFO);
+
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    eps_ = {sync_mix_training_orch_entry, capture_orch_bind};
+    const std::vector<uint64_t> durations{40000, 1000, 20000};
+
+    auto make_args = [](bool reject_case) {
+        ChipStorageTaskArgs args;
+        args.add_scalar(0ULL);
+        args.add_scalar(static_cast<uint64_t>(reject_case ? 1 : 0));
+        args.add_scalar(0x4202ULL);
+        return args;
+    };
+
+    auto complete_training = [&](Runtime &runtime, const PercounterControl *control, uint64_t bucket,
+                                 const std::function<void(const HostApi &)> &fb) {
+        auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+        ASSERT_NE(cache, nullptr);
+        ASSERT_EQ(cache->outer_training.count(bucket), 1u);
+        auto baseline = cache->outer_training.at(bucket).ordinary_seeds.at(0).lock();
+        ASSERT_NE(baseline, nullptr);
+        ASSERT_NE(control, nullptr);
+        const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
+        auto *dev_control = reinterpret_cast<PercounterControl *>(base);
+        auto *dev_image = reinterpret_cast<uint8_t *>(base + control->calendar_offset);
+        CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        ASSERT_NE(header.sample_index_offset, 0u);
+        const auto *ranges = reinterpret_cast<const CalendarRange *>(dev_image + header.range_offset);
+        const auto *indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t w = 0; w < header.range_count; ++w) {
+            if (indexes[w] == 0) continue;
+            auto *timings = reinterpret_cast<CalendarTiming *>(dev_image + indexes[w]);
+            uint64_t cursor = 1000;
+            for (uint32_t r = 0; r < ranges[w].row_count; ++r) {
+                const uint32_t packed = baseline->indices[w] + r;
+                const auto task_id = static_cast<size_t>(percounter_order_task_id(baseline->rows[packed].entry));
+                ASSERT_LT(task_id, durations.size());
+                timings[r] = {};
+                timings[r].start = cursor;
+                timings[r].end = cursor + durations[task_id];
+                cursor = timings[r].end + 50;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        fb(api_);
+    };
+
+    // 1. Start Default training with DFX disabled, then enable DFX before publication.
+    //    Frozen must reject the in-flight-only bucket with INVALID_ARGUMENT before checking DFX.
+    constexpr uint64_t non_dfx_hash = 0x4102ULL;
+    unsetenv(kDfx);
+    {
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Default, non_dfx_hash
+        );
+        auto args = make_args(false);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+
+        setenv(kDfx, "1", 1);
+        {
+            Runtime frozen_rt;
+            init_runtime(frozen_rt, 2);
+            auto frozen_cleanup = cleanup_runtime(frozen_rt);
+            install_callable_tables(frozen_rt, 2);
+            frozen_rt.dev.chip_swimlane_level = 1;
+            const auto saved_api = api_;
+            api_ = HostApi(
+                &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+                CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, non_dfx_hash
+            );
+            auto frozen_args = make_args(false);
+            EXPECT_EQ(bind(frozen_rt, frozen_args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            api_ = saved_api;
+        }
+
+        auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+        ASSERT_NE(cache, nullptr);
+        EXPECT_EQ(cache->outer_training.count(non_dfx_hash), 1u);
+        EXPECT_EQ(cache->outer_calendars.count(non_dfx_hash), 0u);
+
+        // Publish the non-DFX trained entry, then verify Frozen preserves the DFX INTERNAL error.
+        ASSERT_NO_FATAL_FAILURE(complete_training(runtime, control, non_dfx_hash, feedback));
+        ASSERT_EQ(cache->outer_calendars.count(non_dfx_hash), 1u);
+        EXPECT_FALSE(cache->outer_calendars.at(non_dfx_hash).reference_structure);
+    }
+
+    {
+        ASSERT_TRUE(log.flush());
+        ScopedStderrCapture stderr_capture;
+        Runtime frozen_rt;
+        init_runtime(frozen_rt, 2);
+        auto frozen_cleanup = cleanup_runtime(frozen_rt);
+        install_callable_tables(frozen_rt, 2);
+        frozen_rt.dev.chip_swimlane_level = 1;
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, non_dfx_hash
+        );
+        auto frozen_args = make_args(false);
+        EXPECT_EQ(bind(frozen_rt, frozen_args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
+        ASSERT_TRUE(log.flush());
+        const auto err_log = stderr_capture.stop();
+        EXPECT_NE(err_log.find("without DFX reference structure"), std::string::npos) << err_log;
+    }
+
+    // 2. Warm a bucket with DFX enabled: Frozen succeeds on matching structure and returns
+    //    INTERNAL on structural mismatch.
+    constexpr uint64_t dfx_hash = 0x4103ULL;
+    setenv(kDfx, "1", 1);
+    {
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Default, dfx_hash
+        );
+        auto args = make_args(false);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_NO_FATAL_FAILURE(complete_training(runtime, control, dfx_hash, feedback));
+    }
+
+    {
+        Runtime frozen_rt;
+        init_runtime(frozen_rt, 2);
+        auto frozen_cleanup = cleanup_runtime(frozen_rt);
+        install_callable_tables(frozen_rt, 2);
+        frozen_rt.dev.chip_swimlane_level = 1;
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{1, true}, nullptr,
+            CalendarFeedbackMode::Synchronous, CalendarPgoMode::Frozen, dfx_hash
+        );
+        auto matching_args = make_args(false);
+        ASSERT_EQ(bind(frozen_rt, matching_args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&frozen_rt, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&frozen_rt, &api_), 0);
+
+        auto mismatched_args = make_args(true);
+        EXPECT_EQ(bind(frozen_rt, mismatched_args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
+    }
+}
+
 #endif
 
 TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurrentRegistration) {

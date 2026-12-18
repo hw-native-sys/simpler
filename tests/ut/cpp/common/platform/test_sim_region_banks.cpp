@@ -141,7 +141,7 @@ TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable
     NativeRunDescriptor descriptor{};
     descriptor.pipeline_slot = 0;
     descriptor.arena_bank = 0;
-    for (int32_t invalid : {-1, 3, 99}) {
+    for (int32_t invalid : {-1, 4, 99}) {
         CallConfig bad{};
         bad.calendar_pgo_mode = invalid;
         EXPECT_EQ(
@@ -153,6 +153,19 @@ TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable
             PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
     }
+    // Frozen mode fails closed when the linked runtime lacks Calendar PGO support.
+    CallConfig frozen{};
+    frozen.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::Frozen);
+    frozen.set_outer_calendar_hash(42u);
+    EXPECT_EQ(
+        simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &frozen, &descriptor),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    EXPECT_EQ(
+        simpler_run(&runner, storage.handle(), kCallableId, nullptr, &frozen, &descriptor),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+
     CallConfig valid{};
     valid.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
     valid.set_outer_calendar_hash(42u);

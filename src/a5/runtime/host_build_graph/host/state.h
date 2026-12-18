@@ -382,16 +382,19 @@ inline int publish_calendar_state(
     {
         STRACE("chip.run.bind.calendar.plan");
         const auto pgo_mode = api->calendar_pgo_mode();
-        // All modes share published plans and in-flight seeds. Worker and
-        // Callable opt-outs return no cache. The mode only governs misses.
+        const bool frozen_plan = pgo_mode == CalendarPgoMode::Frozen;
+        // All non-frozen modes share published plans and in-flight seeds. Worker and
+        // Callable opt-outs return no cache. The mode only governs misses; Frozen
+        // replays only a published single-phase ordinary plan and fails closed otherwise.
         cache = std::static_pointer_cast<CalendarCache>(
             api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
         const bool train_outer = pgo_mode == CalendarPgoMode::Default;
-        const bool train_graph = pgo_mode != CalendarPgoMode::Disabled;
+        const bool train_graph = pgo_mode == CalendarPgoMode::Default || pgo_mode == CalendarPgoMode::GraphOnly;
         const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
-        const bool can_publish_outer = !train_outer || feedback_enabled;
-        if (cache) {
+        const bool can_publish_outer = !frozen_plan && (!train_outer || feedback_enabled);
+        const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0 && phases[0].invocation < 0;
+        if (cache || frozen_plan) {
             outer_hash_opt = api->outer_calendar_hash();
             if (!outer_hash_opt.has_value()) {
                 LOG_ERROR(
@@ -400,24 +403,63 @@ inline int publish_calendar_state(
                 return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
             }
         }
+        if (frozen_plan && (cache == nullptr || runtime->dev.dump_args_level != 0 ||
+                            runtime->dev.chip_swimlane_level > 1 || !whole_calendar)) {
+            LOG_ERROR(
+                "A5 calendar: frozen dispatch requires enabled PGO, a single ordinary phase, dump_args=0, and "
+                "chip_swimlane<=1"
+            );
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+
+        // Capture the generation under the first plan lookup lock. A later eviction
+        // must not let this bind put a stale plan back into either image cache.
+        std::optional<uint64_t> selected_generation;
+        std::shared_ptr<const OuterCalendarPlan> frozen_hit_plan;
+        CalendarDfxReference frozen_dfx_reference;
+        if (frozen_plan) {
+            const uint64_t outer_hash = *outer_hash_opt;
+            const std::scoped_lock lock(cache->mutex);
+            const auto *found = cache->outer_calendars.find(outer_hash);
+            if (found == nullptr || found->plan == nullptr) {
+                LOG_ERROR(
+                    "A5 calendar: frozen dispatch missed warmed outer plan cache (key=%016" PRIx64 ")", outer_hash
+                );
+                return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            }
+            frozen_hit_plan = found->plan;
+            selected_generation = cache->plan_eviction_generation;
+            if (dfx_enabled) frozen_dfx_reference = found->reference_structure;
+        }
 
         CalendarDfxReference pending_outer_dfx_reference;
         GraphReferences graph_references;
         const auto validate_outer = [&] {
             const uint64_t outer_hash = *outer_hash_opt;
-            const std::scoped_lock lock(cache->mutex);
-            const auto *reference = cache->outer_reference(outer_hash);
-            if (!reference && (!can_publish_outer || phases.empty())) return true;
-            if (reference && !*reference) {
+            const auto log_missing_reference = [&] {
                 LOG_ERROR(
                     "A5 HBG calendar DFX: scope=outer outer_calendar_hash=%016" PRIx64
                     " found calendar state without DFX reference structure (created with "
                     "SIMPLER_HBG_CALENDAR_DFX_ENABLE=0)",
                     outer_hash
                 );
-                return false;
+            };
+            if (frozen_plan) {
+                if (!frozen_dfx_reference) {
+                    log_missing_reference();
+                    return false;
+                }
+                pending_outer_dfx_reference = frozen_dfx_reference;
+            } else {
+                const std::scoped_lock lock(cache->mutex);
+                const auto *reference = cache->outer_reference(outer_hash);
+                if (!reference && (!can_publish_outer || phases.empty())) return true;
+                if (reference && !*reference) {
+                    log_missing_reference();
+                    return false;
+                }
+                if (reference) pending_outer_dfx_reference = *reference;
             }
-            if (reference) pending_outer_dfx_reference = *reference;
             if (const auto diff = check_outer_structure(
                     pending_outer_dfx_reference, cluster_count, phases, graph_plan, inputs, inline_completed,
                     task_metadata, edges, edge_begin
@@ -450,9 +492,6 @@ inline int publish_calendar_state(
         bool outer_ready_from_cache = false;
         bool outer_pure_graph_cold = false;
         uint64_t outer_plan_uid = 0;
-        // Capture the generation under the first plan lookup lock. A later eviction
-        // must not let this bind put a stale plan back into either image cache.
-        std::optional<uint64_t> selected_generation;
         // Static plans have no completion callback. Publish the immutable seed
         // under the lookup lock, including during standalone prepare.
         const auto publish_static_outer = [&](const std::shared_ptr<OuterCalendarPlan> &plan) {
@@ -509,8 +548,8 @@ inline int publish_calendar_state(
                     }
                 }
             } else {
-                std::shared_ptr<const OuterCalendarPlan> hit_plan;
-                {
+                std::shared_ptr<const OuterCalendarPlan> hit_plan = frozen_hit_plan;
+                if (hit_plan == nullptr) {
                     const std::scoped_lock lock(cache->mutex);
                     if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
                         found != nullptr && found->plan != nullptr) {
@@ -557,8 +596,8 @@ inline int publish_calendar_state(
                     outer_plan_uid = hit_plan->plan_uid;
                     if (log_cache_events) {
                         outer_event = CalendarEvent{
-                            "HIT", outer_calendar_plan_id(*hit_plan), outer_calendar_ordinary_rows(*hit_plan),
-                            outer_hash, hit_plan->variant
+                            frozen_plan ? "FROZEN_HIT" : "HIT", outer_calendar_plan_id(*hit_plan),
+                            outer_calendar_ordinary_rows(*hit_plan), outer_hash, hit_plan->variant
                         };
                     }
                 }
@@ -601,7 +640,9 @@ inline int publish_calendar_state(
                     return PTO_RUNTIME_ERR_INTERNAL;
                 }
                 for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
-                    range_inputs[ordinary_phase_positions[s]].plan = outer_selected_plans[s];
+                    auto &entry = range_inputs[ordinary_phase_positions[s]];
+                    entry.plan = outer_selected_plans[s];
+                    if (frozen_plan) entry.cacheable = false;
                 }
             } else {
                 const uint64_t outer_hash = *outer_hash_opt;
@@ -623,7 +664,6 @@ inline int publish_calendar_state(
                     }
                 } else {
                     STRACE("chip.run.bind.calendar.outer_seed");
-                    const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
                     std::vector<std::shared_ptr<const CalendarPlan>> seeds;
                     seeds.reserve(ordinary_phase_positions.size());
                     uint64_t seed_id = 0;

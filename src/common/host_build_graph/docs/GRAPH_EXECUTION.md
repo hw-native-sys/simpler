@@ -159,16 +159,21 @@ rt_submit_graph(&layer, args, simpler::hbg::GraphSubmitOptions{bucket});
 rt_submit_graph(&layer, args, config, simpler::hbg::GraphSubmitOptions{bucket});
 ```
 
-On A5 `host_build_graph`, all three `CallConfig::calendar_pgo_mode` settings
-look up the same two Calendar scopes per registered Callable. On a miss,
-`"default"` trains both scopes, `"graph_only"` trains only sub-Graphs, and
-`"disabled"` trains neither. Each untrained scope caches its static plan
-immediately. Switching modes reuses cached plans without retraining.
+On A5 `host_build_graph`, `CallConfig::calendar_pgo_mode` controls lookup and
+miss behavior across the same two Calendar scopes per registered Callable. On a
+miss, `"default"` trains both scopes, `"graph_only"` trains only sub-Graphs,
+and `"disabled"` trains neither; each untrained scope caches its static plan
+immediately, and switching among those three modes reuses cached plans without
+retraining. Mode `3` (`"frozen"`) replays a previously published single-phase
+ordinary outer plan without sampling or cache mutation under
+`enable_dump_args == 0` and `enable_chip_swimlane <= 1`, and fails closed
+otherwise.
 
 1. **Top-level outer scope (`CallConfig::outer_calendar_hash`)** is required
    unless the Worker or Callable sets `disable_pgo=True` to bypass both
-   caches. It keys the outer phase skeleton (including fixed Graph invocation
-   slots and cross-phase ordinary placement) and ordinary-phase `CalendarPlan`s.
+   caches (which also rejects `"frozen"`). It keys the outer phase skeleton
+   (including fixed Graph invocation slots and cross-phase ordinary placement)
+   and ordinary-phase `CalendarPlan`s.
 2. **Sub-Graph scope (`(config_id, GraphSubmitOptions::calendar_hash)`)**:
    keyed by the collision-free `Config` identity (`graph_id`, `Config::hash()`,
    type, and `Config::operator==`) plus `calendar_hash`, with no
