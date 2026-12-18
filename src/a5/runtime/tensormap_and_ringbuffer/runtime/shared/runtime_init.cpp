@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// Instance construction writes the local image and encodes its final addresses.
+// The first execution constructs the instance in the arena that owns it.
 // Execution reset preserves the instance's internal links.
 
 #include <stdlib.h>
@@ -17,7 +17,6 @@
 #include <limits>
 #include <new>
 #include <type_traits>
-#include <utility>
 
 #include "orchestrator.h"
 #include "runtime_core.h"
@@ -98,11 +97,7 @@ bool SchedulerState::RingSchedState::init_data_from_layout(void *sm_dev_base, in
     dep_pool_snapshot_top.store(1, std::memory_order_relaxed);
 #endif
 
-    // Per-slot SM-side initialization (bind_ring + reset_for_reuse +
-    // fanin_count/active_mask zero) lives in SharedMemoryHandle::
-    // init_header_per_ring so the AICPU performs it during SM reset; host
-    // prebuilt-arena init skips SM access here.
-
+    // prepare_task initializes each slot before publication.
     return true;
 }
 
@@ -255,18 +250,7 @@ void SchedulerState::reset_for_reuse() {
     sched->async_wait_list.reset_for_reuse();
 }
 
-// The target may be an unpublished device address. Only the local image
-// contains a constructed SchedulerState while the host is packing it.
-static auto publication_masks(SchedulerState *target) {
-    const auto base = reinterpret_cast<uintptr_t>(target);
-    using Mask = std::atomic<uint32_t>;
-    return std::pair{
-        reinterpret_cast<Mask *>(base + offsetof(SchedulerState, publication_request_mask)),
-        reinterpret_cast<Mask *>(base + offsetof(SchedulerState, publication_ack_mask))
-    };
-}
-
-void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena, SchedulerState *target) {
+void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceArena &arena) {
     SchedulerState *sched = this;
     for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
         ready_queue_wire_arena_pointers(&sched->ready_queues[i], arena, layout.off_ready_queue_slots[i]);
@@ -281,12 +265,6 @@ void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceAr
         );
     }
     ready_queue_wire_arena_pointers(&sched->early_sync_start_queue, arena, layout.off_early_sync_start_queue_slots);
-    const auto [request, ack] = publication_masks(target);
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        auto &dep_pool = sched->ring_sched_states[r].dep_pool;
-        dep_pool.base = static_cast<DepListEntry *>(arena.region_ptr(layout.off_dep_pool_entries[r]));
-        dep_pool.set_reclaim_publication_request(request, ack, static_cast<uint8_t>(r));
-    }
 }
 
 void SchedulerState::destroy() {
@@ -520,7 +498,8 @@ void OrchestratorState::destroy() {
 void OrchestratorState::set_scheduler(SchedulerState *scheduler_arg) {
     scheduler = scheduler_arg;
     if (scheduler == nullptr) return;
-    const auto [request, ack] = publication_masks(scheduler);
+    auto *request = &scheduler->publication_request_mask;
+    auto *ack = &scheduler->publication_ack_mask;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         rings[r].task_allocator.set_reclaim_publication_request(request, ack);
         rings[r].fanin_pool.set_reclaim_publication_request(request, ack, static_cast<uint8_t>(r));
@@ -562,17 +541,19 @@ RuntimeArenaLayout runtime_reserve_layout(
     }
     layout.offsets.orch = OrchestratorState::reserve_layout(arena, task_window_sizes_i32, dep_pool_capacities);
     layout.offsets.sched = SchedulerState::reserve_layout(arena, dep_pool_capacities);
+    [[maybe_unused]] const size_t bootstrap_offset = arena.reserve(sizeof(RuntimeArenaBootstrap), CHIP_ALIGN_SIZE);
     layout.offsets.off_runtime = arena.reserve(sizeof(RuntimeContext), CHIP_ALIGN_SIZE);
+    assert(bootstrap_offset + sizeof(RuntimeArenaBootstrap) == layout.offsets.off_runtime);
     layout.offsets.off_mailbox = arena.reserve(sizeof(AICoreCompletionMailbox), alignof(AICoreCompletionMailbox));
 
     layout.offsets.arena_size = arena.total_size();
     return layout;
 }
 
-static bool reclaim_publication_wiring_is_complete(const RuntimeContext *rt, SchedulerState *target) {
-    if (rt == nullptr || rt->orchestrator.scheduler != target) return false;
-
-    const auto [request_mask, ack_mask] = publication_masks(target);
+static bool reclaim_publication_wiring_is_complete(const RuntimeContext *rt) {
+    if (rt->orchestrator.scheduler != &rt->scheduler) return false;
+    const auto *request_mask = &rt->scheduler.publication_request_mask;
+    const auto *ack_mask = &rt->scheduler.publication_ack_mask;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         uint8_t ring_id = static_cast<uint8_t>(r);
         if (!rt->orchestrator.rings[r].task_allocator.reclaim_publication_is_wired_to(
@@ -588,13 +569,12 @@ static bool reclaim_publication_wiring_is_complete(const RuntimeContext *rt, Sch
     return true;
 }
 
-static void enable_publication_batching_if_safe(RuntimeContext *rt, SchedulerState *target) {
-    rt->scheduler.set_publication_batching_enabled(reclaim_publication_wiring_is_complete(rt, target));
+static void enable_publication_batching_if_safe(RuntimeContext *rt) {
+    rt->scheduler.set_publication_batching_enabled(reclaim_publication_wiring_is_complete(rt));
 }
 
 RuntimeContext *runtime_init_instance(
-    DeviceArena &arena, DeviceArena &target, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base,
-    void *gm_heap_dev_base
+    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
 ) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
     const auto &heap_sizes = layout.sizing.heap_sizes;
@@ -623,18 +603,22 @@ RuntimeContext *runtime_init_instance(
         return nullptr;
     }
 
+    static_assert(std::is_trivially_destructible_v<AICoreCompletionMailbox>);
     ::new (arena.region_ptr(layout.offsets.off_mailbox)) AICoreCompletionMailbox{};
 
     rt->prebuilt_layout = layout;
-    rt->sm_handle = static_cast<SharedMemoryHandle *>(target.region_ptr(layout.offsets.off_sm_handle));
-    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(target.region_ptr(layout.offsets.off_mailbox));
-    auto *scheduler = static_cast<SchedulerState *>(
-        target.region_ptr(layout.offsets.off_runtime + offsetof(RuntimeContext, scheduler))
-    );
-    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, target, scheduler);
-    rt->scheduler.wire_arena_pointers(layout.offsets.sched, target, scheduler);
-    enable_publication_batching_if_safe(rt, scheduler);
+    rt->sm_handle = sm_wrap;
+    rt->aicore_mailbox = static_cast<AICoreCompletionMailbox *>(arena.region_ptr(layout.offsets.off_mailbox));
+    rt->orchestrator.wire_arena_pointers(layout.offsets.orch, arena, &rt->scheduler);
+    rt->scheduler.wire_arena_pointers(layout.offsets.sched, arena);
+    enable_publication_batching_if_safe(rt);
     return rt;
+}
+
+RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
+    return runtime_init_instance(
+        arena, bootstrap.layout, MODE_EXECUTE, sm, reinterpret_cast<void *>(bootstrap.gm_heap_addr)
+    );
 }
 
 bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base) {

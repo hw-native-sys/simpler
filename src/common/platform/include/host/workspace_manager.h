@@ -47,7 +47,7 @@ private:
 /**
  * One budget and one ownership ledger for the workspace regions of a device
  * runtime context: HOST argument staging and the pooled arena regions (GM heap,
- * GM shared memory, prebuilt runtime arena).
+ * GM shared memory, runtime arena).
  *
  * A context may enable ownership tracking with or without a finite budget.
  *

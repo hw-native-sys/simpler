@@ -331,47 +331,13 @@ platform register helpers ([A2/A3][a3-regs], [A5][a5-regs]).
 
 ### Joined native launch and error ownership
 
-Both TMR platforms advertise `joined_native_launch_supported_impl()`: a
-compatible successor can be submitted while its predecessor is live, but
-whole-operator device execution stays serial. Ordering waits for the
-predecessor's AICore end before the successor may reset the shared arena. Live
-preparation requires a prebuilt-arena cache hit; rebuilding or resizing that arena
-is refused while a predecessor owns it. In ProgramMode or KernelMode without
-diagnostics on bank zero, a preparation with no active native run initializes the arena synchronously
-and records initialization on the cache entry. Matching initialized entries omit
-metadata staging, without requiring a completed user run. Cache invalidation or
-replacement clears that proof. Observed execution errors and ineligible or ordered
-publications revoke readiness. A lane-managed run that omitted a cached arena upload
-with no active native run, or an A2/A3 Kernel successor that retained the image
-with one predecessor in another slot, revalidates that image after acquiring its
-execution claim and before submission.
-The prepared run records the cache entry generation along with the image addresses
-and size. Replacement or invalidation advances the generation, including replacement
-that keeps the same addresses and size. Revoking readiness preserves the generation.
-If an earlier result observer revoked readiness, a joined Kernel successor releases
-its claim and stays prepared. After the predecessor retires, an ordinary launch
-synchronously initializes the same image under its exclusive claim. An invalid identity or failed copy,
-including capture refusal during the refresh, refuses launch before any user work is
-submitted. The caller must finalize and prepare again. Capture refusal during prepare
-preserves ordinary publication. A fresh synchronous initialization does not depend
-on an earlier run's image. Independent caller-owned models retain their prepared
-backing contract.
-
-The claim keeps other executions out of the synchronous refresh. Result observers
-clear readiness atomically without taking the claim lock or reading mutable cache
-state. Launch revalidation handles revocations visible at its readiness check.
-An error first observed after that check falls outside this guarantee, even if
-the successor has yet to submit device work.
-
-An A3 TMR Program preparation can also reuse an initialized arena while its
-predecessor is still active. It uses the device-side recovery recipe at entry
-after the predecessor boundary and does not require an exclusive host refresh.
-Preparations that cannot use either reuse path or initialize synchronously
-snapshot the complete host image. Launch publishes that image on its AICPU stream
-after the predecessor's whole-operator boundary and before the run descriptor.
-An enqueued image is not evidence that a captured graph has executed. The default
-image is approximately 24.7 MB per run; the run retains a host snapshot and pinned
-upload storage through its existing resource lifetime.
+Both TMR platforms advertise `joined_native_launch_supported_impl()`. The
+host can prepare a successor while its predecessor is live. Program and
+Kernel share the [TMR arena lifecycle](design/run-completion-fence.md#tmr-arena-lifetime).
+The platform installs the layout and heap address once per backing. This
+bootstrap starts with a clear readiness flag. The AICPU constructs the
+instance in place on first use or after interruption and resets execution
+state on every entry. Rebinding a live arena leaves its contents untouched.
 
 On both A2/A3 and A5, a joined successor waits on the predecessor's
 whole-operator boundary on the successor's AICPU stream (the caller stream

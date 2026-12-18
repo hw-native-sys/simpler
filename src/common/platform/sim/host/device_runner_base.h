@@ -336,13 +336,8 @@ public:
     void *acquire_pooled_gm_heap(uint32_t arena_bank);
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
-    bool lookup_prebuilt_runtime_arena_cache(
-        uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-        void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-    ) const;
-    void mark_prebuilt_runtime_arena_cached(
-        uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-        void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
+    int initialize_runtime_arena(
+        uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
     );
 
     /**
@@ -1051,7 +1046,7 @@ protected:
     RunResourceSlots<RetainedSmMirror> run_image_stagings_;
 
     // Each arena bank backs the three pooled regions (GM heap / shared
-    // shared memory / trb prebuilt runtime arena) for one pipeline slot. They
+    // shared memory / runtime arena) for one pipeline slot. They
     // are separate allocations because the combined size can exceed the device
     // allocator's largest contiguous block. Released explicitly in finalize()
     // before mem_alloc_.finalize().
@@ -1081,6 +1076,7 @@ protected:
         size_t cached_gm_heap_size{0};
         size_t cached_gm_sm_size{0};
         size_t cached_runtime_arena_size{0};
+        bool bootstrap_installed{false};
     };
     RunResourceSlots<std::unique_ptr<ArenaBank>> arena_banks_;
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
@@ -1106,14 +1102,6 @@ protected:
     RunResourceStaging build_run_resources(size_t granted);
     /** Adopt a built grant by swapping every container. Never throws. */
     void commit_run_resources(size_t granted, RunResourceStaging &&staged) noexcept;
-    bool prebuilt_runtime_arena_cache_valid_{false};
-    uint64_t prebuilt_runtime_arena_cache_hash_{0};
-    std::vector<uint8_t> prebuilt_runtime_arena_cache_key_;
-    void *prebuilt_runtime_arena_cache_gm_heap_base_{nullptr};
-    void *prebuilt_runtime_arena_cache_sm_base_{nullptr};
-    void *prebuilt_runtime_arena_cache_runtime_arena_base_{nullptr};
-    size_t prebuilt_runtime_arena_cache_runtime_off_{0};
-    std::vector<uint8_t> prebuilt_runtime_arena_cache_image_;
 
     // Simulation state — written by enqueue/init and read by the AICPU /
     // AICore execute functions via the platform-regs setter functions.

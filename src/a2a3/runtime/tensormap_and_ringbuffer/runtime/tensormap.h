@@ -442,13 +442,7 @@ struct ChipTensorMap {
     static ChipTensorMapLayout
     reserve_layout_default(DeviceArena &arena, const int32_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 
-    /**
-     * Phase 3a: write everything *except* arena-internal pointer fields
-     * (buckets, entry_pool, free_entry_list, task_entry_heads[r]).
-     * Uses arena.region_ptr to address the arena regions for data writes,
-     * but does not store those addresses in struct fields. Safe to call on
-     * a host arena that holds the prebuilt image.
-     */
+    // Initialize map storage before binding its arena pointers.
     bool init_data_from_layout(const ChipTensorMapLayout &layout, DeviceArena &arena);
     void reset_for_reuse(const ChipTensorMapLayout &layout);
 

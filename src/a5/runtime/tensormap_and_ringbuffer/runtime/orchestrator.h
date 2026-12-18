@@ -161,10 +161,7 @@ struct OrchestratorState {
         const int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH]
     );
 
-    // Phase 3a: write everything *except* arena-internal pointer fields.
-    // sm_dev_base is the SM device address (only stored, never dereferenced);
-    // task_window_size feeds the per-ring SM address arithmetic. Safe to call
-    // on a host arena that holds the prebuilt image.
+    // Bind SM addresses and ring capacities for the lifetime of this instance.
     bool init_data_from_layout(
         const OrchestratorLayout &layout, DeviceArena &arena, void *sm_dev_base, void *gm_heap, uint64_t heap_size,
         uint64_t task_window_size
@@ -175,7 +172,7 @@ struct OrchestratorState {
     );
     void reset_for_reuse(const OrchestratorLayout &layout);
 
-    // Encode the final instance's addresses in the image under construction.
+    // Bind the scheduler and the arena-owned maps and pools.
     void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArena &arena, SchedulerState *scheduler);
 
     // Forget pointers; arena owns the backing buffers.

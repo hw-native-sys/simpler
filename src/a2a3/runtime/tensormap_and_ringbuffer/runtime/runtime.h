@@ -224,8 +224,8 @@ inline constexpr size_t RUNTIME_LAUNCH_DESCRIPTOR_BYTES = offsetof(DeviceRuntime
  */
 class Runtime {
 public:
-    // The device-copied half. MUST stay the first member: device_runner_helpers
-    // copies sizeof(DeviceRuntimeLaunchDesc) bytes from offset 0.
+    // The launch descriptor starts at offset zero. The packet contains
+    // the control prefix and the entry arguments for this run.
     DeviceRuntimeLaunchDesc dev;
     RuntimeSharedState host_shared_state_;
 
@@ -289,7 +289,7 @@ public:
     uint32_t get_entry_tensor_count() const;
     uint32_t get_entry_scalar_count() const;
 
-    // The initial image encodes all internal pointers for this base.
+    // AICPU finds the bootstrap immediately before the context at runtime_off.
     void set_prebuilt_arena(void *arena_base, size_t runtime_off);
     void *get_prebuilt_arena_base() const;
     size_t get_prebuilt_runtime_offset() const;
@@ -395,7 +395,7 @@ public:
     size_t core_type_rule_count() const { return core_type_rule_.size(); }
 };
 
-// `dev` must be the first member so the narrowed H2D copy starts at offset 0.
+// The platform reads the launch descriptor from the start of Runtime.
 // Runtime is not standard-layout (std::vector member + mixed access), so guard
 // the offsetof against -Winvalid-offsetof; the offset itself is well-defined
 // for a first member.

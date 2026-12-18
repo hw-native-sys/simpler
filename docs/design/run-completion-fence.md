@@ -301,11 +301,12 @@ callers cannot consume output merely because launch returned an error.
 The entry validates the current borrowed RTS context. Caller-owned Kernel
 preparation checks read-only HOST controls before orchestration. The original
 run holds live resources until the last use on any execution stream. Program
-capture is refused before changing caller or claim state. The common eager launch
-publishes its Runtime descriptor asynchronously on the actual AICPU stream;
-its entry fork orders the AICore reader behind that copy. The slot retains a
-pinned immutable source through run retirement. A copy attempt marks Partial
-before entering RTS, so enqueue failure cannot acquire a no-submission receipt.
+capture is refused before changing caller or claim state. RTS carries the Runtime
+descriptor in the AICPU launch packet. When the launch includes prerequisite
+copies, the entry fork also orders the AICore reader after those copies. The
+slot retains any pinned publication source through run retirement. A copy
+attempt marks Partial before entering RTS, so enqueue failure cannot acquire
+a no-submission receipt.
 The two kernel boundaries consume an ordinary publication fork; unproven partial
 work requires bounded private-stream discharge or quarantine. Bulk HBG arena
 publication and DFX writes retain their own synchronization. The compatibility
@@ -890,35 +891,36 @@ instant the submission is accepted, and the transaction grades a later failure
 Simulation records no events: its submit callbacks take the sink and ignore it,
 and its grading is unchanged.
 
-## A2/A3 Program TMR arena reuse
+## TMR arena lifetime
 
-The shared runtime arena has one immutable bootstrap recipe (layout and GM heap
-address) and a separate device-owned readiness cache line. The first host
-initialization publishes both the arena and that recipe. An exact cache hit can
-omit the full arena upload even while a predecessor owns an ordered execution
-claim. Its successor's WholeOperator dependency, followed by the entry fork,
-still excludes all previous device users of the arena.
+A2/A3 and A5 use the same lifecycle for Program and Kernel. Worker ring
+capacities determine the layout. Each binding names three device allocations,
+the GM heap, the shared-memory rings and the runtime arena. The arena holds
+the orchestrator, scheduler, pools and completion mailbox. The run retains
+the addresses it uses through the last execution or model reference.
 
-At AICPU entry, the orchestrator clears and publishes readiness before changing
-mutable state. If the prior invocation did not leave a ready arena, it rebuilds
-the instance, including its internal pointers, from the independent recipe on
-the device. Both paths reset the shared-memory rings and execution state.
-Reconstruction preserves the recipe and user heap. The completion gate publishes
-readiness only after successful retirement and unbinding. A failed or interrupted
-invocation therefore cannot authorize a later fast reset merely by completing its
-physical fence. Host errors continue to revoke cached initialization for future
-preparations; an already submitted successor checks device readiness at entry.
-Device-wide fault quarantine and SDK result observation remain independent of
-this initialization proof. The A5 host publication policy is unchanged.
+Two facts have different owners and lifetimes.
 
-## A2/A3 Kernel TMR arena reuse
+- **The platform has installed the bootstrap.** For new storage the host
+  writes `RuntimeArenaBootstrap` immediately before `RuntimeContext`.
+  It supplies the layout, the GM heap address and a clear readiness flag.
+  The run descriptor supplies the shared-memory address, arena base and
+  runtime offset. Reusing the same backing requires no host write. Replacing
+  storage requires a fresh bootstrap, even at the same numerical address.
+  Cancelling before launch leaves the recipe valid for the next device user.
+- **The AICPU has a reusable instance.** After the predecessor's
+  whole-operator boundary, the orchestrator reads and clears readiness before
+  mutating the instance. A clear flag on entry triggers construction in place
+  from the recipe, including all internal pointers. This covers first use and
+  recovery after interruption. A set flag lets the device reuse the wiring.
+  Every invocation resets the shared-memory headers and per-run state,
+  discards abandoned mailbox entries and binds the current execution.
+  Successful retirement and unbinding publish readiness for the next user.
 
-Preparation may retain an initialized image while one predecessor owns another
-slot. Launch checks the predecessor owner and identity, then revalidates the
-image and generation. If only readiness was revoked, the joined attempt returns
-`PTO_RUNTIME_ERR_UNSUPPORTED` without submitting work or refreshing a live arena.
-The same prepared run can refresh under an exclusive claim after retirement.
-A replaced image or generation remains an error, not a retryable refusal.
+The physical execution fence excludes prior device users. It cannot establish
+successful teardown. An interrupted invocation can therefore require a rebuild
+even after the fence completes. Device health and outstanding storage references
+still govern whether another execution is allowed.
 
 ## Borrowed TMR eager invocation ownership
 
@@ -928,7 +930,7 @@ Runtime descriptor, DEVICE Tensor descriptors and scalar values. The callable oc
 by the runner's registry and recorded independently by AICPU registration.
 ID reuse gets a new generation.
 
-The Host packet is a snapshot of the prepared Runtime image. It survives until
+The Host packet contains the run descriptor and arguments. It survives until
 RTS copies the launch package. AICPU checks framing, registered counts and
 generation, payload bounds and Tensor geometry before materializing argument
 storage owned by the executor. Orchestration borrows that storage through the

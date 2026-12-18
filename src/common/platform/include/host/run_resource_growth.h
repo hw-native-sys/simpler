@@ -64,12 +64,6 @@ public:
      */
     virtual std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) = 0;
 
-    /** Whether this set's bank owns the prebuilt runtime-image entry. */
-    virtual bool owns_prebuilt_cache(uint32_t slot) const = 0;
-
-    /** The prebuilt runtime-image entry, or null when this set owns none. */
-    virtual PrebuiltRuntimeArenaCache *prebuilt_cache(uint32_t slot) = 0;
-
     /** Withdraw the proof that a run's resources can be held in this set. */
     virtual void withdraw_run_resource_proof(uint32_t slot) = 0;
 

@@ -494,9 +494,6 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
-    void configure_arena_initialization(uint32_t slot, bool enabled);
-    int revalidate_reused_arena(uint32_t slot);
-    void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -877,6 +874,7 @@ public:
     static WorkspaceManager::RegionKey workspace_plan_region() noexcept;
 
     struct WorkspacePrepareState {
+        WorkspaceRun::RetirementOwner owner{WorkspaceRun::RetirementOwner::Worker};
         WorkspaceManager::Run run;
         uint32_t pipeline_slot{0};
         WorkspaceManager::RegionKey region{};
@@ -893,7 +891,10 @@ public:
         explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, const WorkspaceManager::Run &run = {});
         ~PrepareWorkspaceScope();
         // Assign after native-run admission, before callbacks acquire workspace.
-        void set_run(uint32_t pipeline_slot, const WorkspaceManager::Run &run) noexcept;
+        void set_run(
+            uint32_t pipeline_slot, const WorkspaceManager::Run &run,
+            WorkspaceRun::RetirementOwner owner = WorkspaceRun::RetirementOwner::Worker
+        ) noexcept;
         PrepareWorkspaceScope(const PrepareWorkspaceScope &) = delete;
         PrepareWorkspaceScope &operator=(const PrepareWorkspaceScope &) = delete;
 
@@ -1043,13 +1044,8 @@ public:
     void release_heap_lease(uint32_t pipeline_slot);
     /** Hand the context heap block back to the workspace ledger. */
     void on_heap_released(void *raw);
-    bool lookup_prebuilt_runtime_arena_cache(
-        uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
-        void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
-    ) const;
-    void mark_prebuilt_runtime_arena_cached(
-        uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
-        void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
+    int initialize_runtime_arena(
+        uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
     );
 
     /**
@@ -3422,13 +3418,6 @@ public:
     }
 
 protected:
-    // The one prebuilt runtime-arena image entry, describing bank 0's region
-    // bases. `setup_static_arena` settles it alongside the bank's regions, so a
-    // publication that moved a base leaves it invalid and a transaction that
-    // changed nothing leaves it answerable.
-    PrebuiltRuntimeArenaCache prebuilt_runtime_arena_cache_;
-    HostMetadataRegion initialized_arena_image_{};
-
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's
     // `finalize()`. A2A3 reserves these for bootstrap/control operations and

@@ -1079,13 +1079,8 @@ int DeviceRunner::finalize() {
         bank->cached_gm_heap_size = 0;
         bank->cached_gm_sm_size = 0;
         bank->cached_runtime_arena_size = 0;
+        bank->bootstrap_installed = false;
     }
-    prebuilt_runtime_arena_cache_valid_ = false;
-    prebuilt_runtime_arena_cache_key_.clear();
-    prebuilt_runtime_arena_cache_gm_heap_base_ = nullptr;
-    prebuilt_runtime_arena_cache_sm_base_ = nullptr;
-    prebuilt_runtime_arena_cache_runtime_arena_base_ = nullptr;
-    prebuilt_runtime_arena_cache_image_.clear();
 
     // Free the 8-byte device_wall buffer (allocated lazily in prepare_execution()) before
     // mem_alloc_.finalize().

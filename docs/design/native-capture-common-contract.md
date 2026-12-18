@@ -43,9 +43,9 @@ prepare time; changing those values afterwards does not change an existing
 model. Device arguments retain the existing Kernel address/transfer contract.
 No implicit Kernel input/output copies or private Host-write staging are added.
 
-Preparation constructs the runtime image and required backing and provisions
-Simpler-owned binary registration and completion/caller-order events. The caller
-must already supply a valid borrowed execution environment. Resource allocation
+Preparation acquires the runtime's backing and provisions Simpler-owned
+binary registration and completion/caller-order events. The caller must
+already supply a valid borrowed execution environment. Resource allocation
 is separate from starting user tasks.
 
 ## Recording and replay
@@ -61,6 +61,14 @@ checked cleanup finalizes the original run and releases its tensor owners.
 The destroy callback itself only records the notification. When a live run still owns the previous
 slot backing, prepare initializes the replacement worker reports once on a
 private stream. Replay preserves the worker reports written by the device.
+
+For TMR on A2/A3 and A5, prepare installs a small bootstrap on each new
+arena backing. It copies from pinned memory on the private registration
+stream and waits for that stream before returning. The upload stays outside
+the caller's recording even when prepare runs during capture. The launch
+packet retains the descriptor and arguments. On replay the AICPU constructs
+or resets the [resident instance](run-completion-fence.md#tmr-arena-lifetime)
+at the recorded address. Replay requires no arena image copy.
 
 For eligible A5 HBG images, the preparing thread enqueues one immutable
 metadata snapshot from pinned memory on the private registration stream.

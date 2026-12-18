@@ -47,7 +47,6 @@
 #include <cstring>
 #include <limits>
 #include <string>
-#include <vector>
 
 #include "../common/runtime_status.h"
 #include "../runtime/runtime_core.h"
@@ -88,15 +87,8 @@ static_assert(
 );
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
-    // Each run supplies its task arguments. The worker owns the three scratch
-    // regions and caches a host image built for their fixed layout.
-    //
-    // One shared scratch serves any number of runs because the AICPU stream is a
-    // FIFO and that order is transitive: a run ordered behind the run ahead of
-    // it is ordered behind everything that run was ordered behind. So
-    // `pipeline_depth` declares no limit either — what bounds concurrency here
-    // is the per-run task-args region, and a context gets one of those per set
-    // it was granted.
+    // Runs deliver separate arguments. AICPU stream ordering lets them
+    // share the worker's heap, shared memory and runtime arena.
     static const PipelineContract contract = {
         PTO_PIPELINE_CONTRACT_ABI_VERSION,
         6,
@@ -133,10 +125,6 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
  * on that event before the entry fork, even when the runs use different
  * caller streams. Host submissions may overlap, but the device uses the
  * pooled regions one operator at a time.
- *
- * While a predecessor holds the bank, the platform requires a cache hit
- * through prepared_run_config_compatible_impl. A hit stages the immutable
- * host image and leaves device publication to the ordered launch.
  */
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
@@ -316,112 +304,37 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     return 0;
 }
 
-// Worker capacities after applying the compiled defaults.
-struct ArenaSizingConfig {
-    uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
-    uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
-    int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH];
-};
+extern "C" int
+prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const uint64_t *, const uint64_t *) {
+    // The worker fixes ring capacities. Binding a successor leaves an
+    // initialized arena untouched until its ordered device entry.
+    return api != nullptr;
+}
 
-// Both worker modes derive the same storage requirements without allocating.
-struct ArenaStaticSizes {
+struct WorkerArenaLayout {
     uint64_t total_heap;
     uint64_t sm_size;
-    uint64_t runtime_image_size;
+    RuntimeArenaLayout runtime;
 };
 
-// Device pointers to the per-Worker static pools that DeviceRunner keeps alive
-// across runs (freed in DeviceRunner::finalize(), never in tensor_leases_).
-struct StaticArenaPtrs {
-    void *gm_heap;
-    void *gm_sm;
-    void *runtime_arena_dev;
-};
-
-struct PrebuiltRuntimeArenaCacheProbe {
-    uint64_t hash{0};
-    std::vector<uint8_t> serialized_key{};
-};
-
-static void hash_mix_u64(uint64_t *hash, uint64_t value) {
-    constexpr uint64_t kFnvPrime = 1099511628211ULL;
-    for (int i = 0; i < 8; i++) {
-        *hash ^= (value >> (i * 8)) & 0xff;
-        *hash *= kFnvPrime;
-    }
-}
-
-static void append_cache_key_u64(std::vector<uint8_t> *out, uint64_t value) {
-    for (int i = 0; i < 8; i++) {
-        out->push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xff));
-    }
-}
-
-static PrebuiltRuntimeArenaCacheProbe make_prebuilt_runtime_arena_cache_probe(const ArenaSizingConfig &sizing) {
-    PrebuiltRuntimeArenaCacheProbe probe;
-    uint64_t hash = 1469598103934665603ULL;
-    probe.serialized_key.reserve(CHIP_MAX_RING_DEPTH * 3 * sizeof(uint64_t));
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        hash_mix_u64(&hash, sizing.task_window_sizes[r]);
-        append_cache_key_u64(&probe.serialized_key, sizing.task_window_sizes[r]);
-        hash_mix_u64(&hash, sizing.heap_sizes[r]);
-        append_cache_key_u64(&probe.serialized_key, sizing.heap_sizes[r]);
-        hash_mix_u64(&hash, static_cast<uint32_t>(sizing.dep_pool_capacities[r]));
-        append_cache_key_u64(&probe.serialized_key, static_cast<uint32_t>(sizing.dep_pool_capacities[r]));
-    }
-    probe.hash = hash;
-    return probe;
-}
-
-static bool resolve_arena_sizing(
-    const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool, ArenaSizingConfig *out
-);
-
-extern "C" int prepared_run_config_compatible_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
+static bool resolve_arena_layout(
+    const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool, WorkerArenaLayout *out
 ) {
-    if (api == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-
-    ArenaSizingConfig sizing;
-    if (!resolve_arena_sizing(ring_task_window, ring_heap, ring_dep_pool, &sizing)) return PTO_RUNTIME_ERR_INTERNAL;
-
-    PrebuiltRuntimeArenaCacheProbe probe = make_prebuilt_runtime_arena_cache_probe(sizing);
-    void *gm_heap = nullptr;
-    void *gm_sm = nullptr;
-    void *runtime_arena = nullptr;
-    size_t runtime_offset = 0;
-    const void *image = nullptr;
-    size_t image_size = 0;
-    return api->lookup_prebuilt_runtime_arena_cache(
-               probe.hash, probe.serialized_key.data(), probe.serialized_key.size(), &gm_heap, &gm_sm, &runtime_arena,
-               &runtime_offset, &image, &image_size
-           ) ?
-               1 :
-               0;
-}
-
-// The cache key describes the worker's fixed layout.
-static bool resolve_arena_sizing(
-    const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool, ArenaSizingConfig *out
-) {
+    ArenaSizingKey sizing;
     if (!resolve_ring_config(
-            ring_task_window, ring_heap, ring_dep_pool, out->task_window_sizes, out->heap_sizes,
-            out->dep_pool_capacities
+            ring_task_window, ring_heap, ring_dep_pool, sizing.task_window_sizes, sizing.heap_sizes,
+            sizing.dep_pool_capacities
         )) {
         return false;
     }
-    const std::string task_window_log = format_ring_array(out->task_window_sizes);
-    const std::string heap_log = format_ring_array(out->heap_sizes);
-    const std::string dep_pool_log = format_ring_array(out->dep_pool_capacities);
+    const std::string task_window_log = format_ring_array(sizing.task_window_sizes);
+    const std::string heap_log = format_ring_array(sizing.heap_sizes);
+    const std::string dep_pool_log = format_ring_array(sizing.dep_pool_capacities);
     LOG_INFO(
         "Ring buffer sizes: task_window=%s heap=%s dep_pool=%s", task_window_log.c_str(), heap_log.c_str(),
         dep_pool_log.c_str()
     );
 
-    return true;
-}
-
-static bool derive_arena_static_sizes(const ArenaSizingConfig &sizing, ArenaStaticSizes *out) {
     out->total_heap = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         if (sizing.heap_sizes[r] > std::numeric_limits<uint64_t>::max() - out->total_heap) {
@@ -453,35 +366,32 @@ static bool derive_arena_static_sizes(const ArenaSizingConfig &sizing, ArenaStat
         return false;
     }
 
-    DeviceArena sizing_arena;  // discarded; only its computed arena_size is read
-    const RuntimeArenaLayout layout =
+    DeviceArena sizing_arena;
+    out->runtime =
         runtime_reserve_layout(sizing_arena, sizing.task_window_sizes, sizing.heap_sizes, sizing.dep_pool_capacities);
-    if (layout.offsets.arena_size > max_usable) {
-        LOG_ERROR("Runtime image size leaves no room for base alignment");
+    if (out->runtime.offsets.arena_size > max_usable) {
+        LOG_ERROR("Runtime arena size leaves no room for base alignment");
         return false;
     }
-    out->runtime_image_size = layout.offsets.arena_size;
     return true;
 }
 
-static bool resolve_worker_arena_sizes(const RuntimeEnv *runtime_env, ArenaStaticSizes *sizes) {
-    if (runtime_env == nullptr) return false;
-    ArenaSizingConfig sizing;
-    return resolve_arena_sizing(
-               runtime_env->ring_task_window, runtime_env->ring_heap, runtime_env->ring_dep_pool, &sizing
-           ) &&
-           derive_arena_static_sizes(sizing, sizes);
+static bool resolve_worker_arena_layout(const RuntimeEnv *runtime_env, WorkerArenaLayout *layout) {
+    return runtime_env != nullptr &&
+           resolve_arena_layout(
+               runtime_env->ring_task_window, runtime_env->ring_heap, runtime_env->ring_dep_pool, layout
+           );
 }
 
 extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
-    ArenaStaticSizes sizes;
-    return resolve_worker_arena_sizes(runtime_env, &sizes) ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    WorkerArenaLayout layout;
+    return resolve_worker_arena_layout(runtime_env, &layout) ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 }
 
 extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    ArenaStaticSizes sizes;
-    if (!resolve_worker_arena_sizes(runtime_env, &sizes)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    WorkerArenaLayout layout;
+    if (!resolve_worker_arena_layout(runtime_env, &layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 
     // TASK_ARGS covers this runtime's current per-run host argument storage and
     // nothing else. A full device publication needs more than this — banked
@@ -495,9 +405,9 @@ extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env
         get_pipeline_contract()->pipeline_depth,
         {
             {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, sizeof(ChipStorageTaskArgs)},
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, sizes.total_heap},
-            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, sizes.sm_size},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, sizes.runtime_image_size},
+            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, layout.total_heap},
+            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, layout.sm_size},
+            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, layout.runtime.offsets.arena_size},
             {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
             {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
         }
@@ -595,9 +505,6 @@ static bool copy_in_device_args(
     return true;
 }
 
-// per-run: latch the env-driven orchestrator/scheduler hand-off flags onto the
-// runtime. Behavior-only env reads (no new gates); kept here so the args and
-// image steps stay free of unrelated state.
 static void apply_orch_sched_env_flags(Runtime *runtime) {
     const char *serial_env = std::getenv("SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE");
     runtime->dev.serial_orch_sched =
@@ -605,68 +512,6 @@ static void apply_orch_sched_env_flags(Runtime *runtime) {
     LOG_INFO(
         "Serial orchestrator-to-scheduler start gate: %s", runtime->dev.serial_orch_sched ? "enabled" : "disabled"
     );
-}
-
-// Acquire the worker's scratch regions on demand. DeviceRunner retains them
-// across runs and releases them at finalization.
-static int ensure_static_arenas(const HostApi *api, const ArenaStaticSizes &sizes, StaticArenaPtrs *out) {
-    int64_t t_setup_start = _now_ms();
-    if (const int rc = api->setup_static_arena(sizes.total_heap, sizes.sm_size, sizes.runtime_image_size); rc != 0) {
-        return rc;
-    }
-    int64_t t_setup_end = _now_ms();
-
-    int64_t t_heap_start = _now_ms();
-    out->gm_heap = api->acquire_pooled_gm_heap();
-    int64_t t_heap_end = _now_ms();
-    if (out->gm_heap == nullptr) {
-        LOG_ERROR("Failed to acquire pooled GM heap");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    int64_t t_sm_start = _now_ms();
-    out->gm_sm = api->acquire_pooled_gm_sm();
-    int64_t t_sm_end = _now_ms();
-    if (out->gm_sm == nullptr) {
-        LOG_ERROR("Failed to acquire pooled shared memory");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    out->runtime_arena_dev = api->acquire_pooled_runtime_arena();
-    if (out->runtime_arena_dev == nullptr) {
-        LOG_ERROR("Failed to acquire pooled runtime arena");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    LOG_INFO("TIMING: static_arena_setup = %" PRId64 "ms", t_setup_end - t_setup_start);
-    LOG_INFO("TIMING: gm_heap_acquire = %" PRId64 "ms", t_heap_end - t_heap_start);
-    LOG_INFO("TIMING: shared_mem_acquire = %" PRId64 "ms", t_sm_end - t_sm_start);
-    return 0;
-}
-
-// Build the complete image for this allocation, including replayable internal links.
-static bool build_runtime_image(
-    const ArenaSizingConfig &sizing, const ArenaStaticSizes &sizes, const StaticArenaPtrs &ptrs,
-    DeviceArena *host_arena, RuntimeArenaLayout *out_layout
-) {
-    RuntimeArenaLayout layout =
-        runtime_reserve_layout(*host_arena, sizing.task_window_sizes, sizing.heap_sizes, sizing.dep_pool_capacities);
-    if (host_arena->commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
-        LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
-        return false;
-    }
-
-    // This address view only computes byte offsets. Device access requires
-    // the aligned allocation checked at entry.
-    DeviceArena target;
-    target.attach(ptrs.runtime_arena_dev, alignof(std::byte));
-    if (!runtime_init_instance(*host_arena, target, layout, MODE_EXECUTE, ptrs.gm_sm, ptrs.gm_heap)) {
-        LOG_ERROR("runtime_init_instance failed");
-        return false;
-    }
-
-    *out_layout = layout;
-    return true;
 }
 
 static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const RuntimeArenaLayout &layout) {
@@ -681,94 +526,53 @@ static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const R
     return caps;
 }
 
-// The platform owns initialization and backing-lifetime proofs. It may reuse
-// an initialized image or retain a snapshot for ordered publication.
-static int stage_runtime_image(const HostApi *api, void *target, const void *source, size_t bytes) {
-    const HostMetadataRegion region{target, source, bytes};
-    const int rc = api->stage_launch_metadata(&region, 1);
-    return rc > 0 ? PTO_RUNTIME_ERR_INTERNAL : rc;
-}
-
-static int bind_cached_runtime_image(
-    Runtime *runtime, const HostApi *api, const PrebuiltRuntimeArenaCacheProbe &probe,
-    const ChipStorageTaskArgs &device_args
-) {
-    void *gm_heap = nullptr;
-    void *sm_ptr = nullptr;
-    void *runtime_arena_dev = nullptr;
-    size_t runtime_off = 0;
-    const void *cached_image = nullptr;
-    size_t cached_image_size = 0;
-    bool cache_hit = api->lookup_prebuilt_runtime_arena_cache(
-        probe.hash, probe.serialized_key.data(), probe.serialized_key.size(), &gm_heap, &sm_ptr, &runtime_arena_dev,
-        &runtime_off, &cached_image, &cached_image_size
-    );
-    if (!cache_hit) {
-        return 1;
+static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const WorkerArenaLayout &layout) {
+    STRACE("chip.run.bind.prebuilt");
+    int64_t t_setup_start = _now_ms();
+    if (const int rc = api->setup_static_arena(layout.total_heap, layout.sm_size, layout.runtime.offsets.arena_size);
+        rc != 0) {
+        return rc;
     }
+    int64_t t_setup_end = _now_ms();
 
-    // The cache retains the host image copied into this arena. Its layout is
-    // immutable even while a predecessor executes against the device image.
-    if (cached_image == nullptr || runtime_off > cached_image_size ||
-        sizeof(RuntimeContext) > cached_image_size - runtime_off) {
-        LOG_ERROR("Cached runtime arena has no complete host layout");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    RuntimeArenaLayout layout;
-    std::memcpy(
-        &layout, static_cast<const char *>(cached_image) + runtime_off + offsetof(RuntimeContext, prebuilt_layout),
-        sizeof(layout)
-    );
-    if (layout.offsets.arena_size != cached_image_size) {
-        LOG_ERROR("Cached runtime image size differs from its layout");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    const int stage_rc = stage_runtime_image(api, runtime_arena_dev, cached_image, cached_image_size);
-    if (stage_rc != 0) return stage_rc;
-    runtime->scope_stats_capacity_.values = scope_stats_capacities(layout);
-    runtime->set_orch_args(device_args);
-    runtime->set_gm_sm_ptr(sm_ptr);
-    runtime->set_prebuilt_arena(runtime_arena_dev, runtime_off);
-    return 0;
-}
-
-static void store_prebuilt_runtime_image(
-    const HostApi *api, const PrebuiltRuntimeArenaCacheProbe &probe, const StaticArenaPtrs &ptrs,
-    const RuntimeArenaLayout &layout, const DeviceArena &host_arena
-) {
-    api->mark_prebuilt_runtime_arena_cached(
-        probe.hash, probe.serialized_key.data(), probe.serialized_key.size(), ptrs.gm_heap, ptrs.gm_sm,
-        ptrs.runtime_arena_dev, layout.offsets.off_runtime, host_arena.base(), layout.offsets.arena_size
-    );
-}
-
-// Stage the image for this launch before caching it. Cache callbacks are
-// best-effort, so the bind uses the fresh addresses and layout directly.
-static int build_and_cache_prebuilt_arena(
-    const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs &ptrs, RuntimeArenaLayout &layout
-) {
-    ArenaStaticSizes sizes;
-    if (!derive_arena_static_sizes(sizing, &sizes)) {
+    int64_t t_heap_start = _now_ms();
+    void *const gm_heap = api->acquire_pooled_gm_heap();
+    int64_t t_heap_end = _now_ms();
+    if (gm_heap == nullptr) {
+        LOG_ERROR("Failed to acquire pooled GM heap");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (const int rc = ensure_static_arenas(api, sizes, &ptrs); rc != 0) {
+    int64_t t_sm_start = _now_ms();
+    void *const gm_sm = api->acquire_pooled_gm_sm();
+    int64_t t_sm_end = _now_ms();
+    if (gm_sm == nullptr) {
+        LOG_ERROR("Failed to acquire pooled shared memory");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    void *const runtime_arena_dev = api->acquire_pooled_runtime_arena();
+    if (runtime_arena_dev == nullptr) {
+        LOG_ERROR("Failed to acquire pooled runtime arena");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    LOG_INFO("TIMING: static_arena_setup = %" PRId64 "ms", t_setup_end - t_setup_start);
+    LOG_INFO("TIMING: gm_heap_acquire = %" PRId64 "ms", t_heap_end - t_heap_start);
+    LOG_INFO("TIMING: shared_mem_acquire = %" PRId64 "ms", t_sm_end - t_sm_start);
+
+    // Only a new backing needs the recipe. The device constructs the
+    // instance in place on first entry and owns the ready flag thereafter.
+    const RuntimeArenaBootstrap bootstrap{layout.runtime, reinterpret_cast<uint64_t>(gm_heap), 0};
+    const auto offset = layout.runtime.offsets.off_runtime;
+    auto *target = runtime_arena_bootstrap(runtime_arena_dev, offset);
+    if (const int rc = api->initialize_runtime_arena(target, &bootstrap, sizeof(bootstrap)); rc != 0) {
         return rc;
     }
 
-    DeviceArena host_arena;
-    if (!build_runtime_image(sizing, sizes, ptrs, &host_arena, &layout)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    const int rc = stage_runtime_image(api, ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size);
-    if (rc != 0) {
-        LOG_ERROR("Prebuilt runtime arena publication failed (rc=%d)", rc);
-        return rc;
-    }
-
-    PrebuiltRuntimeArenaCacheProbe probe = make_prebuilt_runtime_arena_cache_probe(sizing);
-    store_prebuilt_runtime_image(api, probe, ptrs, layout, host_arena);
+    runtime->set_gm_sm_ptr(gm_sm);
+    runtime->set_prebuilt_arena(runtime_arena_dev, offset);
+    runtime->scope_stats_capacity_.values = scope_stats_capacities(layout.runtime);
     return 0;
 }
 
@@ -779,23 +583,6 @@ static int build_and_cache_prebuilt_arena(
  */
 extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
-/**
- * Per-run binding: build device-side argument storage (tensor copy-out, GM
- * heap, shared memory) and publish it to the runtime. Assumes the
- * callable-side state (kernel binaries, orch SO bytes, func/config names)
- * is already populated by register_callable_impl.
- *
- * Splitting this from register_callable_impl matches the per-callable_id
- * design: register/run invokes this every call, while the prep
- * half runs only once per callable_id.
- *
- * Bind each run's arguments and stage the worker's runtime image. A cache
- * miss also acquires the scratch regions and builds their initial image.
- *
- * @param runtime    Pointer to pre-constructed Runtime
- * @param orch_args  Separated tensor/scalar arguments for this run
- * @return 0 on success, -1 on failure
- */
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
@@ -831,8 +618,8 @@ extern "C" int bind_callable_to_runtime_impl(
 
     int64_t t_total_start = _now_ms();
 
-    ArenaSizingConfig sizing;
-    if (!resolve_arena_sizing(ring_task_window, ring_heap, ring_dep_pool, &sizing)) {
+    WorkerArenaLayout layout;
+    if (!resolve_arena_layout(ring_task_window, ring_heap, ring_dep_pool, &layout)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
@@ -860,26 +647,8 @@ extern "C" int bind_callable_to_runtime_impl(
     apply_orch_sched_env_flags(runtime);
 
     int64_t t_prebuilt_start = _now_ms();
-    {
-        STRACE("chip.run.bind.prebuilt");
-        PrebuiltRuntimeArenaCacheProbe cache_probe = make_prebuilt_runtime_arena_cache_probe(sizing);
-        int cache_rc = bind_cached_runtime_image(runtime, api, cache_probe, device_args);
-        if (cache_rc < 0) {
-            return cache_rc;
-        }
-        if (cache_rc != 0) {
-            // The cache entry remains usable even if this launch is cancelled.
-            StaticArenaPtrs ptrs;
-            RuntimeArenaLayout layout;
-            if (const int rc = build_and_cache_prebuilt_arena(api, sizing, ptrs, layout); rc != 0) {
-                return rc;
-            }
-            runtime->set_orch_args(device_args);
-            runtime->set_gm_sm_ptr(ptrs.gm_sm);
-            runtime->set_prebuilt_arena(ptrs.runtime_arena_dev, layout.offsets.off_runtime);
-            runtime->scope_stats_capacity_.values = scope_stats_capacities(layout);
-        }
-    }
+    if (const int rc = bind_runtime_arena(runtime, api, layout); rc != 0) return rc;
+    runtime->set_orch_args(device_args);
     int64_t t_prebuilt_end = _now_ms();
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -892,12 +661,7 @@ extern "C" int bind_callable_to_runtime_impl(
     return 0;
 }
 
-/**
- * Publish the device write a run's bind prepared. Nothing to do for this runtime.
- *
- * Bind calls stage_launch_metadata while the host image is valid. The
- * platform reuses initialized storage or publishes the staged copy in order.
- */
+// The arena bootstrap is initialized during bind, independently of launch.
 extern "C" int publish_run_image_impl(Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

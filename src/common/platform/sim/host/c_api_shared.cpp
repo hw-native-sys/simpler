@@ -450,34 +450,16 @@ static void *acquire_pooled_runtime_arena_wrapper(void *runner_ctx, uint32_t are
     }
 }
 
-static bool lookup_prebuilt_runtime_arena_cache_wrapper(
-    void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base,
-    void **sm_base, void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
+static int initialize_runtime_arena_wrapper(
+    void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, void *target, const void *bootstrap, size_t size
 ) {
-    if (runner_ctx == nullptr) return false;
+    if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         return static_cast<SimDeviceRunnerBase *>(runner_ctx)
-            ->lookup_prebuilt_runtime_arena_cache(
-                arena_bank, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-                image_data, image_size
-            );
+            ->initialize_runtime_arena(pipeline_slot, arena_bank, target, bootstrap, size);
     } catch (...) {
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
-}
-
-static void mark_prebuilt_runtime_arena_cached_wrapper(
-    void *runner_ctx, uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base,
-    void *sm_base, void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
-) {
-    if (runner_ctx == nullptr) return;
-    try {
-        static_cast<SimDeviceRunnerBase *>(runner_ctx)
-            ->mark_prebuilt_runtime_arena_cached(
-                arena_bank, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
-                image_data, image_size
-            );
-    } catch (...) {}
 }
 
 // One immutable function table is shared by all runners. Each HostApi value
@@ -575,8 +557,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_pooled_gm_heap = acquire_pooled_gm_heap_wrapper,
     .acquire_pooled_gm_sm = acquire_pooled_gm_sm_wrapper,
     .acquire_pooled_runtime_arena = acquire_pooled_runtime_arena_wrapper,
-    .lookup_prebuilt_runtime_arena_cache = lookup_prebuilt_runtime_arena_cache_wrapper,
-    .mark_prebuilt_runtime_arena_cached = mark_prebuilt_runtime_arena_cached_wrapper,
+    .initialize_runtime_arena = initialize_runtime_arena_wrapper,
     .upload_chip_callable_buffer = upload_chip_callable_buffer_wrapper,
     .get_chip_swimlane_level = get_chip_swimlane_level,
     .get_pmu_enabled = get_pmu_enabled,

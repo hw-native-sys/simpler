@@ -42,7 +42,6 @@
 #include "common/runtime_shared_state.h"
 #include "common/launch_entry_args.h"
 
-inline constexpr bool PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE = true;
 inline constexpr bool PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT = false;
 
 // Forward declarations

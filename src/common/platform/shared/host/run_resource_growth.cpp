@@ -96,8 +96,6 @@ std::size_t RunResourceGrowth::trim_idle_sets(uint32_t requesting_slot) {
         if (region_count == 0) continue;
         row.arena = requests[slot].data();
         row.arena_count = region_count;
-        row.owns_prebuilt_cache = endpoint_.owns_prebuilt_cache(id);
-        row.prebuilt_cache = endpoint_.prebuilt_cache(id);
     }
 
     RunResourceEndpoint &endpoint = endpoint_;

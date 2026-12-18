@@ -436,132 +436,10 @@ TEST(ArenaReplacementTransaction, StagingRefusesASizeItCannotAlign) {
     expect_bank_unchanged(bank, before);
 }
 
-// ---------------------------------------------------------------------------
-// The seam setup_static_arena itself runs: the transaction over a bank's three
-// regions plus the disposition of the prebuilt-image entry, and the rc the
-// caller propagates. `DeviceRunnerBase` cannot be constructed here — its
-// translation unit leaves ~190 symbols undefined, including the CANN rt/acl
-// driver entries, MemoryAllocator, and the collector subsystems — so these
-// drive the same `run_bank_arena_setup` the runner calls, against the same
-// `PrebuiltRuntimeArenaCache` type it holds as a member.
-// ---------------------------------------------------------------------------
-
-constexpr uint64_t kCacheHash = 0xA5A5'1234'0000'0001ULL;
-const unsigned char kCacheKey[] = {'r', 'i', 'n', 'g'};
-const unsigned char kCacheImage[] = {1, 2, 3, 4, 5, 6, 7, 8};
-
-struct CacheProbe {
-    void *gm_heap_base = nullptr;
-    void *sm_base = nullptr;
-    void *runtime_arena_base = nullptr;
-    size_t runtime_off = 0;
-    const void *image_data = nullptr;
-    size_t image_size = 0;
-
-    bool lookup(const PrebuiltRuntimeArenaCache &cache) {
-        return cache.lookup(
-            kCacheHash, kCacheKey, sizeof(kCacheKey), &gm_heap_base, &sm_base, &runtime_arena_base, &runtime_off,
-            &image_data, &image_size
-        );
-    }
-};
-
-void store_entry_for(BankFixture &bank, PrebuiltRuntimeArenaCache &cache) {
-    cache.store(
-        kCacheHash, kCacheKey, sizeof(kCacheKey), bank.gm_heap.base(), bank.gm_sm.base(), bank.runtime_pool.base(),
-        /*runtime_off=*/64, kCacheImage, sizeof(kCacheImage)
-    );
-    ASSERT_TRUE(cache.is_valid());
-}
-
-BankArenaSetupOutcome setup_bank(
-    BankFixture &bank, size_t heap, size_t sm, size_t runtime, uint32_t bank_id, PrebuiltRuntimeArenaCache *cache
-) {
+BankArenaSetupOutcome setup_bank(BankFixture &bank, size_t heap, size_t sm, size_t runtime) {
     ArenaRegionRequest reqs[3];
     (void)bank.requests(heap, sm, runtime, reqs);
-    return run_bank_arena_setup(reqs, 3, /*owns_prebuilt_cache=*/bank_id == 0, cache, DeviceArena::kDefaultBaseAlign);
-}
-
-TEST(ArenaBankSetupSeam, FailedGrowthReturnsErrorAndLeavesTheCachedImageAnswerable) {
-    // The two halves the caller depends on: the rc it propagates is an error
-    // rather than a success at the old capacity, and the entry describing this
-    // bank's bases is still answerable because no base moved.
-    BankFixture bank;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-    const BankSnapshot before = BankSnapshot::of(bank);
-
-    bank.backend.fail_alloc_at = bank.backend.allocs + 3;
-    const BankArenaSetupOutcome outcome = setup_bank(bank, kHeap * 2, kSm * 2, kRuntime * 2, /*bank_id=*/0, &cache);
-
-    EXPECT_NE(outcome.rc, 0) << "a failed growth must not report success";
-    EXPECT_FALSE(outcome.transaction.published);
-    EXPECT_FALSE(outcome.cache_invalidated);
-    expect_bank_unchanged(bank, before);
-
-    EXPECT_TRUE(cache.is_valid());
-    CacheProbe probe;
-    ASSERT_TRUE(probe.lookup(cache)) << "the entry stopped answering after a failure that moved no base";
-    EXPECT_EQ(probe.gm_heap_base, before.bases[0]);
-    EXPECT_EQ(probe.sm_base, before.bases[1]);
-    EXPECT_EQ(probe.runtime_arena_base, before.bases[2]);
-    EXPECT_EQ(probe.runtime_off, 64u);
-    EXPECT_EQ(probe.image_size, sizeof(kCacheImage));
-    EXPECT_EQ(std::memcmp(probe.image_data, kCacheImage, sizeof(kCacheImage)), 0);
-}
-
-TEST(ArenaBankSetupSeam, PublishedGrowthSucceedsAndRetiresTheCachedImage) {
-    BankFixture bank;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-
-    const BankArenaSetupOutcome outcome = setup_bank(bank, kHeap * 2, kSm, kRuntime, /*bank_id=*/0, &cache);
-
-    EXPECT_EQ(outcome.rc, 0);
-    EXPECT_TRUE(outcome.transaction.published);
-    EXPECT_EQ(outcome.transaction.changed_regions, 1u);
-    EXPECT_TRUE(outcome.cache_invalidated);
-    EXPECT_FALSE(cache.is_valid()) << "a moved base left the entry advertising an address it no longer owns";
-    CacheProbe probe;
-    EXPECT_FALSE(probe.lookup(cache));
-}
-
-TEST(ArenaBankSetupSeam, WarmReuseSucceedsAndKeepsTheCachedImage) {
-    BankFixture bank;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-    const int allocs_before = bank.backend.allocs;
-
-    const BankArenaSetupOutcome outcome = setup_bank(bank, kHeap, kSm, kRuntime, /*bank_id=*/0, &cache);
-
-    EXPECT_EQ(outcome.rc, 0);
-    EXPECT_EQ(outcome.transaction.changed_regions, 0u);
-    EXPECT_FALSE(outcome.cache_invalidated);
-    EXPECT_EQ(bank.backend.allocs, allocs_before);
-    CacheProbe probe;
-    EXPECT_TRUE(probe.lookup(cache)) << "a repeat of a covered layout must keep skipping the rebuild";
-}
-
-TEST(ArenaBankSetupSeam, ANonZeroBankDoesNotRetireBankZerosCachedImage) {
-    // The entry describes bank 0's bases, so another bank's publication has no
-    // business retiring it.
-    BankFixture bank_zero;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank_zero));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank_zero, cache));
-
-    BankFixture bank_one;
-    const BankArenaSetupOutcome outcome = setup_bank(bank_one, kHeap, kSm, kRuntime, /*bank_id=*/1, &cache);
-
-    EXPECT_EQ(outcome.rc, 0);
-    EXPECT_EQ(outcome.transaction.changed_regions, 3u);
-    EXPECT_FALSE(outcome.cache_invalidated);
-    EXPECT_TRUE(cache.is_valid());
-    CacheProbe probe;
-    EXPECT_TRUE(probe.lookup(cache));
+    return run_bank_arena_setup(reqs, 3);
 }
 
 TEST(ArenaBankSetupSeam, HbgShapedGrowthFailureKeepsTheUncommittedSharedMemory) {
@@ -569,7 +447,7 @@ TEST(ArenaBankSetupSeam, HbgShapedGrowthFailureKeepsTheUncommittedSharedMemory) 
     // device_arena_bytes) — the zero is the middle region, and the runtime
     // arena carries bytes and is a region hbg goes on to acquire.
     BankFixture bank;
-    const BankArenaSetupOutcome first = setup_bank(bank, kHeap, /*sm=*/0, kRuntime, /*bank_id=*/0, nullptr);
+    const BankArenaSetupOutcome first = setup_bank(bank, kHeap, /*sm=*/0, kRuntime);
     ASSERT_EQ(first.rc, 0);
     ASSERT_TRUE(bank.gm_heap.is_committed());
     ASSERT_FALSE(bank.gm_sm.is_committed()) << "hbg leaves shared memory uncommitted";
@@ -579,7 +457,7 @@ TEST(ArenaBankSetupSeam, HbgShapedGrowthFailureKeepsTheUncommittedSharedMemory) 
 
     // A later bind whose graph needs more heap, with the heap allocation refused.
     bank.backend.fail_alloc_at = bank.backend.allocs + 1;
-    const BankArenaSetupOutcome grow = setup_bank(bank, kHeap * 4, /*sm=*/0, kRuntime, /*bank_id=*/0, nullptr);
+    const BankArenaSetupOutcome grow = setup_bank(bank, kHeap * 4, /*sm=*/0, kRuntime);
 
     EXPECT_NE(grow.rc, 0);
     expect_bank_unchanged(bank, before);
@@ -588,7 +466,7 @@ TEST(ArenaBankSetupSeam, HbgShapedGrowthFailureKeepsTheUncommittedSharedMemory) 
     // And the heap this bind could still run on is the one it already had.
     bank.backend.fail_alloc_at = 0;
     const int allocs_before = bank.backend.allocs;
-    const BankArenaSetupOutcome retry = setup_bank(bank, kHeap, /*sm=*/0, kRuntime, /*bank_id=*/0, nullptr);
+    const BankArenaSetupOutcome retry = setup_bank(bank, kHeap, /*sm=*/0, kRuntime);
     EXPECT_EQ(retry.rc, 0);
     EXPECT_EQ(retry.transaction.changed_regions, 0u);
     EXPECT_EQ(bank.backend.allocs, allocs_before);
@@ -596,21 +474,14 @@ TEST(ArenaBankSetupSeam, HbgShapedGrowthFailureKeepsTheUncommittedSharedMemory) 
 }
 
 TEST(ArenaBankSetupSeam, TrbShapedGrowthPublishesAllThreeRegions) {
-    // trb's actual request shape: all three regions carry bytes, and they are
-    // the bank the prebuilt entry describes.
     BankFixture bank;
-    PrebuiltRuntimeArenaCache cache;
-    const BankArenaSetupOutcome first = setup_bank(bank, kHeap, kSm, kRuntime, /*bank_id=*/0, &cache);
+    const BankArenaSetupOutcome first = setup_bank(bank, kHeap, kSm, kRuntime);
 
     EXPECT_EQ(first.rc, 0);
     EXPECT_EQ(first.transaction.changed_regions, 3u);
     EXPECT_TRUE(bank.gm_heap.is_committed());
     EXPECT_TRUE(bank.gm_sm.is_committed());
     EXPECT_TRUE(bank.runtime_pool.is_committed());
-    // The bases moved, so the owning bank runs the entry's invalidation; there
-    // was nothing stored for it to retire, and it stays unanswerable.
-    EXPECT_TRUE(first.cache_invalidated);
-    EXPECT_FALSE(cache.is_valid());
 }
 
 TEST(ArenaReplacementTransaction, RefusedFreesAreReclaimedByTheBackendAfterItsArenas) {
@@ -689,36 +560,3 @@ TEST(ArenaReplacementTransaction, ClaimEndingBoundariesAreReportedToTheAllocatio
 }
 
 }  // namespace
-
-TEST(ArenaBankSetupSeam, InitializationSurvivesWarmReuseButNotBackingGrowth) {
-    BankFixture bank;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-    EXPECT_FALSE(cache.initialized());
-    cache.mark_initialized();
-    EXPECT_TRUE(cache.initialized());
-    EXPECT_EQ(setup_bank(bank, kHeap, kSm, kRuntime, 0, &cache).rc, 0);
-    EXPECT_TRUE(cache.initialized());
-    EXPECT_EQ(setup_bank(bank, kHeap * 2, kSm, kRuntime, 0, &cache).rc, 0);
-    EXPECT_FALSE(cache.initialized());
-}
-
-TEST(ArenaBankSetupSeam, ReplacingTemplateRequiresInitializationAndExactSourceIdentity) {
-    BankFixture bank;
-    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
-    PrebuiltRuntimeArenaCache cache;
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-    CacheProbe probe;
-    ASSERT_TRUE(probe.lookup(cache));
-    EXPECT_TRUE(cache.owns_image(probe.runtime_arena_base, probe.image_data, probe.image_size));
-    EXPECT_FALSE(cache.owns_image(probe.runtime_arena_base, kCacheImage, probe.image_size));
-    cache.mark_initialized();
-    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
-    EXPECT_FALSE(cache.initialized());
-    cache.mark_initialized();
-    cache.invalidate();
-    EXPECT_FALSE(cache.initialized());
-    cache.mark_initialized();
-    EXPECT_FALSE(cache.initialized());
-}

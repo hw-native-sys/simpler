@@ -76,7 +76,7 @@ protected:
         sm = sm_arena.region_ptr(off);
         heap.resize(layout.prepared.heap_bytes);
         ASSERT_NE(arena.commit(), nullptr);
-        rt = runtime_init_instance(arena, arena, layout, MODE_SIMULATE, sm, heap.data());
+        rt = runtime_init_instance(arena, layout, MODE_SIMULATE, sm, heap.data());
         ASSERT_NE(rt, nullptr);
         ASSERT_TRUE(rt->sm_handle->init_per_ring(sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes));
     }
@@ -235,6 +235,26 @@ TEST_F(PreparedRuntime, ResidentInstanceRestartsAllocatorAtSameAddresses) {
     }
 }
 }  // namespace
+
+TEST_F(PreparedRuntime, ColdStartNeedsOnlyBootstrapInUninitializedStorage) {
+    std::memset(arena.base(), 0xa5, arena.total_size());
+    layout.prepared = {};
+    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
+    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(heap.data())};
+    ASSERT_FALSE(bootstrap->begin());
+    rt = runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
+    ASSERT_NE(rt, nullptr);
+    ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    EXPECT_EQ(rt->scheduler.ready_queues[0].slots[1].sequence.load(), 1);
+    EXPECT_EQ(rt->aicore_mailbox->head.load(), 0u);
+    EXPECT_EQ(
+        rt->prebuilt_layout.prepared.sm_bytes, SharedMemoryHandle::calculate_size_per_ring(key.task_window_sizes)
+    );
+    EXPECT_EQ(rt->gm_heap, heap.data());
+    EXPECT_EQ(rt->orchestrator.scheduler, &rt->scheduler);
+    bootstrap->complete(true);
+    EXPECT_TRUE(bootstrap->begin());
+}
 
 TEST_F(PreparedRuntime, InterruptedArenaRebuildUsesIndependentRecipeAndPreservesUserHeap) {
     auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
