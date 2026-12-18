@@ -144,10 +144,12 @@ def updated_cache(y, ratio, start, table, pool, history, index_projection=None, 
     return dict(pool=pool, split_k=k, split_s=s, combined_k=both)
 
 
-def evaluate(inputs):
+def evaluate(inputs, *, cache=None, selected=None):
     cfg = inputs.options
     layer = cfg["layer"]
     family, _, _ = layer_sources(layer)
+    if (cache is None) != (selected is None) or (cache is not None and family != "c2_full"):
+        raise ValueError("explicit C2 cache and selected positions must be supplied together for L2")
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
     x, mix, qa, qr = front(cfg, inputs.front)
     q, kv, cs, sn = window_projection(cfg, qr, mix["norm"], bf16_angles=True)
@@ -169,7 +171,10 @@ def evaluate(inputs):
         visible = inputs.attention["visible"]
         table = inputs.attention["table"]
         sink = inputs.attention["sink"]
-        if family in ("c2_full", "c1_full"):
+        if cache is not None:
+            outputs.update(cache)
+            pool, ids = cache["pool"], selected
+        elif family in ("c2_full", "c1_full"):
             updated = source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
             outputs.update(updated)
             pool = updated["pool"]

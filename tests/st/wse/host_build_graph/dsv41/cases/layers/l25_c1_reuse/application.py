@@ -13,23 +13,25 @@ from ....common.deployment import EXPERT_UP, FA_GROUPS, balanced_expert_placemen
 from ....layers.l25_c1_reuse.program import build
 from ....layers.l25_c1_reuse.program import deploy as deploy_component
 from ...common.layer_outputs import assemble, validate_c1_layout
+from .. import context
+from ..context_selection import cpu_inputs
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("l25_c1_reuse",)
+cases = ("l25_c1_reuse", "l25_c1_reuse_128k", "l25_c1_reuse_standalone", "l25_c1_reuse_standalone_128k")
 final_checks = {golden.PRECISION_CHECK: golden.check_precision}
 __all__ = ["build", "deploy", "example", "cases", "final_checks"]
 
 
 def deploy(worker, inputs, *, reference_dir, **kwargs):
-    reference = golden.save_device_reference(inputs, reference_dir)
+    reference = golden.save_device_reference(cpu_inputs(inputs), reference_dir)
     binding = deploy_component(worker, inputs, observe_dispatch=True, **kwargs)
     binding.layer_contract["final_references"] = {"window": reference}
     return binding
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
+    inputs = context.make_inputs(25, case)
     for output in run(inputs).values():
         compare(output, final_check=golden.PRECISION_CHECK)
 

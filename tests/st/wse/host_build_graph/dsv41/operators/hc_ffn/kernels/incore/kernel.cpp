@@ -114,24 +114,24 @@ static void hc_pre_tile(
 template <unsigned KTile, unsigned KTotal, unsigned InputStride>
 static void cube_mixes_pair(const BF *z_all, const float *packed_weights, float *stats_out) {
     static_assert(KTotal % KTile == 0);
-    constexpr auto opt = fixp::Options<FixpAttr::keep_acc()>{};
-    CubeTileM32<BF, 2, KTile> a;
-    CubeTileN8<float, KTile, 32> b;
-    CubeAccumulatorM32<float, 2, 32> acc;
-    global_tensor<BF, RowMajor<2, InputStride>> x0(const_cast<BF *>(z_all));
-    global_tensor<float, RowMajor<KTile, 32>> w0(const_cast<float *>(packed_weights));
-    TLOAD(a, x0);
-    TLOAD(b, w0);
-    TMATMUL(acc, a, b, opt.raw_acc());
-    for (unsigned k = KTile; k < KTotal; k += KTile) {
-        global_tensor<BF, RowMajor<2, InputStride>> ak(const_cast<BF *>(z_all + k));
-        global_tensor<float, RowMajor<KTile, 32>> bk(const_cast<float *>(packed_weights + k * 32));
-        TLOAD(a, ak);
-        TLOAD(b, bk);
-        CubeAccumulatorM32<float, 2, 32> next;
-        TMATMUL_ACC(next, acc, a, b, opt.raw_acc().acc_hint());
-        acc = next;
+    static_assert(KTotal == 4 * KTile);
+    // Each stream contributes a K64 dot. Avoid carrying the rounded accumulator
+    // of a preceding stream through all the terms in the next one.
+    using Acc = CubeAccumulatorM32<float, 2, 32>;
+    Acc panel[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        CubeTileM32<BF, 2, KTile> a;
+        CubeTileN8<float, KTile, 32> b;
+        global_tensor<BF, RowMajor<2, InputStride>> x(const_cast<BF *>(z_all + i * KTile));
+        global_tensor<float, RowMajor<KTile, 32>> w(const_cast<float *>(packed_weights + i * KTile * 32));
+        TLOAD(a, x);
+        TLOAD(b, w);
+        TMATMUL(panel[i], a, b);
     }
+    Acc first, second, acc;
+    TADD(first, panel[0], panel[1]);
+    TADD(second, panel[2], panel[3]);
+    TADD(acc, first, second);
     global_tensor<float, RowMajor<2, 32>> dst(stats_out);
     TSTORE(dst, acc);
 }
@@ -168,13 +168,18 @@ static float vec4c_max(Vec4c &v, float *scratch) {
     return m;
 }
 
-static void sigmoid4(Vec4c &dst, Vec4c &z, float num, Vec4c &one) {
-    Vec4c neg, e, den, numv;
-    TMULS(neg, z, -1.f);
+static void sigmoid4(Vec4c &dst, Vec4c &z, double num) {
+    // Post-mix scales large expert outputs. Avoid rounding 1 + exp(-z)
+    // before the division near a BF16 activation midpoint.
+    using Wide = TileRow<double, 4>;
+    Wide value, neg, e, den, numerator, result;
+    TCVT(value, z);
+    TMULS(neg, value, -1.0);
     TEXP(e, neg);
-    TADD(den, e, one);
-    TMULS(numv, one, num);
-    TDIV(dst, numv, den);
+    TADDS(den, e, 1.0);
+    TEXPANDS(numerator, num);
+    TDIV(result, numerator, den);
+    TCVT(dst, result);
 }
 
 static void sink_softmax_row(Vec4c &r, float *scratch) {
@@ -226,34 +231,33 @@ static void sinkhorn_rows(Vec4c &r0, Vec4c &r1, Vec4c &r2, Vec4c &r3, float *scr
 static void finalize_coefficients(
     const float *v, float sum_sq_z, const float *scales, const float *bias, float *scratch, float *out24
 ) {
-    const float inv = 1.f / tile_sqrt(sum_sq_z * (1.f / (kStreamCount * kHiddenSize)) + kRmsEpsilon, scratch);
+    Vec4c rms;
+    TEXPANDS(rms, tile_sqrt(sum_sq_z / (kStreamCount * kHiddenSize) + kRmsEpsilon, scratch));
     float *vp = const_cast<float *>(v);
     float *bp = const_cast<float *>(bias);
 
     {
         G4c vx(vp + 0), bx(bp + 0), ox(out24 + 0);
-        Vec4c vb, bb, z1, z, one, sig, sig_eps;
-        TEXPANDS(one, 1.f);
+        Vec4c vb, bb, z1, z, sig, sig_eps;
         TLOAD(vb, vx);
         TLOAD(bb, bx);
-        TMULS(z1, vb, inv);
+        TDIV(z1, vb, rms);
         TMULS(z, z1, scales[0]);
         TADD(z, z, bb);
-        sigmoid4(sig, z, 1.f, one);
+        sigmoid4(sig, z, 1.0);
         TADDS(sig_eps, sig, kSinkhornEpsilon);
         TSTORE(ox, sig_eps);
     }
 
     {
         G4c vx(vp + 4), bx(bp + 4), ox(out24 + 4);
-        Vec4c vb, bb, z1, z, one, sig;
-        TEXPANDS(one, 1.f);
+        Vec4c vb, bb, z1, z, sig;
         TLOAD(vb, vx);
         TLOAD(bb, bx);
-        TMULS(z1, vb, inv);
+        TDIV(z1, vb, rms);
         TMULS(z, z1, scales[1]);
         TADD(z, z, bb);
-        sigmoid4(sig, z, 2.f, one);
+        sigmoid4(sig, z, 2.0);
         TSTORE(ox, sig);
     }
 
@@ -264,22 +268,22 @@ static void finalize_coefficients(
         Vec4c t1, t2;
 
         TLOAD(t1, m0);
-        TMULS(t2, t1, inv);
+        TDIV(t2, t1, rms);
         TMULS(t1, t2, scales[2]);
         TLOAD(t2, b0);
         TADD(r0, t1, t2);
         TLOAD(t1, m1);
-        TMULS(t2, t1, inv);
+        TDIV(t2, t1, rms);
         TMULS(t1, t2, scales[2]);
         TLOAD(t2, b1);
         TADD(r1, t1, t2);
         TLOAD(t1, m2);
-        TMULS(t2, t1, inv);
+        TDIV(t2, t1, rms);
         TMULS(t1, t2, scales[2]);
         TLOAD(t2, b2);
         TADD(r2, t1, t2);
         TLOAD(t1, m3);
-        TMULS(t2, t1, inv);
+        TDIV(t2, t1, rms);
         TMULS(t1, t2, scales[2]);
         TLOAD(t2, b3);
         TADD(r3, t1, t2);
@@ -366,7 +370,7 @@ static void reduce_ffn_stats(
     using namespace mhc_ref;
     if (core_rank >= kOwnerCount) return;
     allreduce::Fp32View<2, kStatSlots, kStatSlots> view2{statistics + 2 * kStatSlots * pe_index};
-    allreduce::sum_inplace<2, kStatSlots, kStatSlots, kOwnerCount>(lane_group, view2, phase);
+    allreduce::sum_inplace<2, kStatSlots, kStatSlots, kOwnerCount, double>(lane_group, view2, phase);
 }
 
 static void normalize_ffn_owner(

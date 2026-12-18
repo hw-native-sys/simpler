@@ -13,10 +13,10 @@ import numpy as np
 
 from ....common.deployment import LI_GROUPS
 from ....layers.l20_c1_full.program import build, deploy
-from . import golden
+from .. import context
 
 INTERFACE_VERSION = 2
-cases = ("l20_c1_full",)
+cases = ("l20_c1_full", "l20_c1_full_128k")
 __all__ = ["build", "deploy", "example", "cases", "final_checks"]
 
 
@@ -45,8 +45,8 @@ def compare_candidate_pool(actual, headers, compare):
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    inputs = context.make_inputs(20, case)
+    expected = context.reference(inputs)
     actual = run(inputs)
     compare_candidate_pool(actual["cand_pool"], expected["candidate_blocks"], compare)
     for name, value in expected.items():
@@ -55,4 +55,4 @@ def example(case, run, compare):
         compare(actual[name], final_check="layer_precision")
 
 
-final_checks = {"layer_precision": golden.check_precision}
+final_checks = {"layer_precision": context.check_c1_precision}

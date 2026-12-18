@@ -10,20 +10,20 @@
 """Original full layer comparison and native public build/deploy entry."""
 
 from ....layers.l24_c1_reindex.program import build, deploy
-from . import golden
+from .. import context
 
 INTERFACE_VERSION = 2
-cases = ("l24_c1_reindex",)
+cases = ("l24_c1_reindex", "l24_c1_reindex_128k", "l24_c1_reindex_standalone", "l24_c1_reindex_standalone_128k")
 __all__ = ["build", "deploy", "example", "cases", "final_checks"]
 
 
 HANDOFF_EXACT = ("selected_positions",)
-final_checks = {"layer_precision": golden.check_precision}
+final_checks = {"layer_precision": context.check_c1_precision}
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    inputs = context.make_inputs(24, case)
+    expected = context.reference(inputs)
     actual = run(inputs)
     for name, value in expected.items():
         if name in HANDOFF_EXACT:

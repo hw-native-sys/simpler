@@ -33,6 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
+from .. import context
 from . import application, golden
 
 
@@ -85,8 +86,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         num_sub_workers=0,
     )
     try:
-        inputs = golden.make_inputs(case)
-        expected = golden.reference(inputs)
+        inputs = context.make_inputs(3, case)
+        expected = context.reference(inputs)
         program = application.program
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
@@ -127,6 +128,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         failures = {name: value for name, value in checks.items() if not value["passed"]}
         evidence = dict(
             case=case,
+            layer=inputs.options["layer"],
             checks=checks,
             topology=topology,
             output_names=sorted(actual),
@@ -140,7 +142,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             raise AssertionError(json.dumps(failures, indent=2))
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
-        export_layer(
+        manifest = export_layer(
             binding,
             export_root,
             layer=inputs.options["layer"],
@@ -152,6 +154,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             target=target_fingerprint(checkout),
             provenance=inputs.incoming.get("provenance", ()),
         )
+        evidence["native_run_id"] = manifest["run_id"]
+        (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return evidence
     finally:
         worker.close()

@@ -24,6 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import FIELDS
 
 from ...engram.runner import verify_handoff
+from .. import context
 from . import golden
 
 
@@ -66,8 +67,8 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         num_sub_workers=0,
     )
     try:
-        inputs = golden.make_inputs(case)
-        expected = golden.reference(inputs)
+        inputs = context.make_inputs(0, case)
+        expected = context.reference(inputs)
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
         config = CallConfig()
@@ -92,10 +93,10 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
             slots = [(e.child, e.core) for e in stage.arenas] if name in ("gate", "ffn") else stage.placement
             for child, row in enumerate(rows):
                 assert tuple(core for c, core in slots if c == child) == row
-        functional = {}
         for name in ("gate", "ffn"):
             roots = [stages[name].arenas[r] for r in (0, 30, 60, 90)]
             assert len({e.device_id for e in roots}) == 4
+        functional = dict(attention_sources=True, gate_ffn_devices=True)
         if "engram_y" in expected:
             functional["engram"] = verify_handoff(worker, binding, inputs)
         evidence = dict(

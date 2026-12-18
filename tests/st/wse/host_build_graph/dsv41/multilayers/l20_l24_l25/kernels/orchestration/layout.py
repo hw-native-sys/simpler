@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Caller-owned private stage reservations for the original short-history case.
+"""Caller-owned private stage reservations for the 1K resident case.
 
 These extents describe each public component arena, including its metadata.
 Dependency-private fields retain their original relative offsets. Every stage
@@ -21,6 +21,9 @@ CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
 STACK_BYTES = 0x10000
 ALIGNMENT = 512
+
+CONTEXT = 1024
+PAGES = CONTEXT // 128
 
 STAGE_BYTES = {
     20: {
@@ -39,13 +42,13 @@ STAGE_BYTES = {
         "retrieve": 1024**2,
         "cand_pool": 8196,
         "attention": 1024**2,
-        "split_k": 8192,
-        "split_s": 512,
-        "combined_k": 8704,
-        "split_pages": 4,
-        "combined_pages": 4,
-        "main_pages": 8,
-        "compressed_pages": 8,
+        "split_k": CONTEXT * 64,
+        "split_s": CONTEXT * 4,
+        "combined_k": CONTEXT // 8 * 544,
+        "split_pages": PAGES * 4,
+        "combined_pages": PAGES * 4,
+        "main_pages": PAGES * 4,
+        "compressed_pages": PAGES * 4,
     },
     24: {
         "front": 6291456,

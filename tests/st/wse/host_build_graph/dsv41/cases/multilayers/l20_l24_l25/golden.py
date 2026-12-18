@@ -159,11 +159,14 @@ def decode_window(rows):
     return codes * scales[:, :, None]
 
 
-def check_precision(case, tensors):  # noqa: PLR0912 -- retain the original whole-chain precision categories.
+def check_precision(case, tensors):
+    inputs = make_inputs(case)
+    return compare_precision(tensors, inputs, reference(inputs))
+
+
+def compare_precision(tensors, inputs, independent):  # noqa: PLR0912 -- whole-chain precision categories.
     """Check downstream tensors against the independently propagated CPU state."""
     actual = {name: np.stack([shards[b] for b in sorted(shards)]) for name, shards in tensors.items()}
-    inputs = make_inputs(case)
-    independent = reference(inputs)
     activation_limits = {20: 0.008, 24: 0.01, 25: 0.03}
     # Quantized windows and expert inputs amplify rounding across layer boundaries.
     window_limits = {24: 0.01, 25: 0.055}
