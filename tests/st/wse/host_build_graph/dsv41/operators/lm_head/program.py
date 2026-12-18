@@ -18,6 +18,8 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head.kernels.orchestration.deploy import prepare  # noqa: E402
 
+from ...common.deployment import CORE_LIST_WORDS
+
 
 class Compiler(KernelCompiler):
     def _sim_incore_compile_flags(self, core_type):
@@ -73,7 +75,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def SIGNATURE(count):
-    return [d for _ in range(count) for d in (D.IN, D.INOUT, D.IN, D.IN)] + [D.SCALAR] * 5
+    return [d for _ in range(count) for d in (D.IN, D.INOUT, D.IN, D.IN)] + [D.SCALAR] * (2 + CORE_LIST_WORDS)
 
 
 def CHILDREN(cores):

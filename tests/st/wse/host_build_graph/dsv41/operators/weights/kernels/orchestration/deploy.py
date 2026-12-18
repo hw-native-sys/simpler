@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import CallConfig, DataType, TaskHandle
 
 from .....common import host_binding, peer_binding, tensor_transfer
-from .....common.deployment import require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.operator_tasks import Pipeline
 from . import layout as L
@@ -31,11 +31,11 @@ def _upload(worker, address, payload):
         worker.release_buffer(buffer)
 
 
-def _native(worker, images, members, devices, global_offset, arena_offset, *, input_offset, live=()):
+def _native(worker, images, members, devices, global_offset, arena_offset, *, input_offset, core_rows, live=()):
     memories = require_die(worker, devices)
     if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
         raise ValueError("requires eighty distinct source logical owners")
-    placement = [(owner % 4, owner // 4) for owner in members]
+    placement = list(place_blocks(((owner % 4, owner // 4) for owner in members), core_rows))
     ranks = [[r for r, p in enumerate(placement) if p[0] == child] for child in range(4)]
     if any(len(r) != 20 for r in ranks):
         raise ValueError("source placement requires twenty participants per Device")
@@ -125,11 +125,15 @@ class Deployment:
         self.deferred_input = source.get("producer_stage") is not None
         regions, spans = transfers(source, members, memories, count)
         receivers = []
+        occupied = set(self.placement)
+        free = iter((child, core) for core in range(30) for child in range(4) if (child, core) not in occupied)
         for owner in range(count):
-            child, core = owner % 4, owner // 4
             if owner in members:
-                address = self.addresses[members.index(owner)] + L.XP
+                rank = members.index(owner)
+                child, core = self.placement[rank]
+                address = self.addresses[rank] + L.XP
             else:
+                child, core = next(free)
                 address = memories[child].get_base_addr(coreid=core)
             dst = tensor_transfer.Endpoint(address, 1024, child, core, self.device_ids[child])
             receivers.append((owner, dst, dst, spans[owner]))
@@ -182,6 +186,7 @@ def prepare(  # noqa: PLR0912
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
+    placement=None,
     global_offset=8 * 1024 * 1024,
     arena_offset=16 * 1024 * 1024,
     build_dir=None,
@@ -221,6 +226,7 @@ def prepare(  # noqa: PLR0912
             raise ValueError("bound X requires projection_pipeline")
         source = validate_source(worker, inputs["input_source"])
         live = [(f"norm[{rank}]", shard["endpoint"]) for rank, shard in enumerate(source["shards"])]
+    core_rows = placement
     memories, placement, ranks, addresses, transport, binding = _native(
         worker,
         images,
@@ -229,6 +235,7 @@ def prepare(  # noqa: PLR0912
         global_offset,
         arena_offset,
         live=live,
+        core_rows=core_rows,
         input_offset=start,
     )
     result = Deployment(

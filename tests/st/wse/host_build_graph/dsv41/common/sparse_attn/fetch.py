@@ -27,7 +27,7 @@ from ...operators.sparse_attn.kernels.orchestration.deploy import (
 from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
 from ...operators.sparse_attn.program import build_program as build_attention
 from .. import host_binding
-from ..deployment import pack_core_list, require_die
+from ..deployment import CORE_LIST_WORDS, pack_core_list, require_die
 from ..exchange import native as exchange
 from ..index_scan_inputs import SELECTION, bind_id_rows, query_groups
 from ..peer_binding import Region
@@ -67,7 +67,7 @@ def build_program(work_dir, *, pto_isa_root=None, gather=False):
         ),
     )
     fetch = ChipCallable.build(
-        signature=([D.IN] * 2 + [D.INOUT] * 2 + [D.IN] * 2) * 20 + [D.SCALAR] * 4,
+        signature=([D.IN] * 2 + [D.INOUT] * 2 + [D.IN] * 2) * 20 + [D.SCALAR] * (2 + CORE_LIST_WORDS),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration(
@@ -102,8 +102,8 @@ class Deployment:
         return self.attention.outputs
 
     @property
-    def output_addresses(self):
-        return self.attention.output_addresses
+    def output_endpoints(self):
+        return self.attention.output_endpoints
 
     def launch(self, orch, handles, config, *, dependencies=()):
         if self.selection is not None:

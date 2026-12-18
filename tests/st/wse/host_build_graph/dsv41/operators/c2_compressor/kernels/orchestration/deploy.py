@@ -16,7 +16,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.c1_cache import cache_slots
-from .....common.deployment import require_die
+from .....common.deployment import pack_core_list, place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16, resident_dependencies
 from . import layout as L
@@ -92,11 +92,11 @@ def _preflight_resident(worker, batches, memories, placement, devices, arena_off
     host_binding.validate(memories, devices, live=live, writes=writes)
 
 
-def _native(worker, images, members, devices, global_offset, arena_offset, *, batches, arena_offsets):
+def _native(worker, images, members, devices, global_offset, arena_offset, *, core_rows, batches, arena_offsets):
     memories = require_die(worker, devices)
     if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
         raise ValueError("requires eighty distinct source logical owners")
-    placement = [(owner % 4, owner // 4) for owner in members]
+    placement = list(place_blocks(((owner % 4, owner // 4) for owner in members), core_rows))
     ranks = [[r for r, p in enumerate(placement) if p[0] == child] for child in range(4)]
     if any(len(r) != 20 for r in ranks):
         raise ValueError("source placement requires twenty participants per Device")
@@ -152,7 +152,7 @@ class Deployment:
             args.add_tensor(self.auxiliary[child], TensorArgType.INOUT)
             for value in (child, phase, *options):
                 args.add_scalar(int(value))
-            for value in _packed([self.placement[r][1] for r in ranks], 5, 12, 2) + _packed(ranks, 7, 9, 3):
+            for value in pack_core_list(self.placement[r][1] for r in ranks) + _packed(ranks, 7, 9, 3):
                 args.add_scalar(value)
             for dep in dependencies:
                 args.add_dep(dep)
@@ -290,6 +290,7 @@ def prepare(
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
+    placement=None,
     members=None,
     global_offset=8 * 1024 * 1024,
     arena_offset=16 * 1024 * 1024,
@@ -324,6 +325,7 @@ def prepare(
         images[0][L.CARRY] = np.asarray(inputs["state"], "<f4").reshape(2, 512).tobytes()
     if "main_cache" in inputs:
         _bind_main_writeback(images, inputs, batch_bindings, members)
+    core_rows = placement
     memories, placement, ranks, addresses, transport, binding = _native(
         worker,
         images,
@@ -332,6 +334,7 @@ def prepare(
         global_offset,
         arena_offset,
         batches=batch_bindings,
+        core_rows=core_rows,
         arena_offsets=(arena_offset,),
     )
     result = Deployment(

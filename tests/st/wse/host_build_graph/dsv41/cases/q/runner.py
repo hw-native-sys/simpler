@@ -50,6 +50,7 @@ def run_case(
     pto_isa_root=None,
     source_mode=None,
     device_ids=(0, 1, 2, 3),
+    remap=False,
 ):
     if source_mode not in (None, "qr_source"):
         raise ValueError("unknown whole Q source binding mode")
@@ -88,7 +89,15 @@ def run_case(
                     (0, 128 * lane) for lane in range(10)
                 ]
                 inputs = dict(inputs, qr_source=source, kernel_id=7, gather_kernel_id=9)
-            binding = program.prepare(worker, inputs, memories=memories, device_ids=device_ids)
+            placement = None
+            if remap:
+                placement = tuple(
+                    tuple((29 - 7 * block + child) % 30 for block in range(cores // 4)) for child in range(4)
+                )
+            binding = program.prepare(worker, inputs, memories=memories, device_ids=device_ids, placement=placement)
+            if remap:
+                for child in range(4):
+                    assert tuple(core for c, core, _ in binding.placement if c == child) == placement[child]
             handles = binding.register(worker, compiled)
             config = CallConfig()
             config.enable_chip_swimlane = chip_level

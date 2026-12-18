@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .....common.deployment import require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange import native
 from .....common.host_binding import encode_bf16, validate
 from .....common.tensor_transfer import Endpoint
@@ -73,7 +73,7 @@ def frame_bytes():
     return _layout()[2] + 7 * 8 + 64 + 32
 
 
-def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote):
+def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote, placement):
     # The source combines into the first 80 hidden owners. Expert roots use
     # another permutation, so a Down shard can be live on a different rank.
     live = []
@@ -86,8 +86,7 @@ def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, rem
         live.extend(("remote", ep) for ep in remote)
     span = frame_bytes()
     frames = []
-    for rank in range(HIDDEN_OWNERS):
-        core, child = divmod(rank, 4)
+    for child, core in place_blocks(((rank % 4, rank // 4) for rank in range(HIDDEN_OWNERS)), placement):
         address = memories[child].get_base_addr(coreid=core) + sram_offset
         frames.append(Endpoint(address, span, child, core, device_ids[child]))
     validate(memories, device_ids, live=live, writes=[(f"combine[{i}]", ep) for i, ep in enumerate(frames)])
@@ -114,7 +113,9 @@ def _sources(outputs, routes, mixed, remote):
     return sources, indices
 
 
-def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):
+def prepare(
+    worker, experts, routes, mixed, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3), placement=None
+):
     memories = require_die(worker, device_ids)
     outputs = [experts[f"slot{slot}_result"] for slot in range(SLOTS)]
     if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, HIDDEN_OWNERS * WIDTH):
@@ -123,7 +124,7 @@ def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offse
     sources, indices = _sources(outputs, routes, mixed, remote)
     arenas, metadata, receivers = [], [], []
     result = {"x": [], "pre_mix": []}
-    frames = _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote)
+    frames = _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote, placement)
     for block, frame in enumerate(frames):
         arena = frame.slice(0, total)
         fields = {name: arena.slice(offsets[name], size) for name, size in sizes.items()}

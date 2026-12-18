@@ -67,3 +67,29 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         for difference in (1e-16, np.inf, np.nan):
             changed = np.full_like(zeros, difference)
             assert not measure_owner(changed, zeros, atol=atol, rtol=rtol, max_nrms=0.008)["passed"]
+
+
+def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
+    placements = {
+        layer: {
+            "wo_projection": tuple(tuple((layer + child + 7 * b) % 30 for b in range(20)) for child in range(4)),
+            "ffn": tuple(tuple((layer + child - b) % 30 for b in range(30)) for child in range(4)),
+        }
+        for layer in (20, 24, 25)
+    }
+    chain, *_ = run_with_worker(
+        wse_layer_worker,
+        "l20_l24_l25",
+        Path(os.environ["DSV41_MULTI_WORK"]) / "remapped",
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        stage_placements=placements,
+    )
+    for layer, rows in placements.items():
+        stages = chain.layers[layer].stages
+        for child in range(4):
+            assert (
+                tuple(core for c, core in stages["wo_projection"].placement if c == child)
+                == rows["wo_projection"][child]
+            )
+            assert tuple(a.core for a in stages["ffn"].arenas if a.child == child) == rows["ffn"][child]

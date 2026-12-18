@@ -16,6 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
     make_q_inputs as make_inputs,
@@ -44,10 +45,10 @@ def placement_of(owner, cores):
     return owner % RETICLES, owner // RETICLES
 
 
-def owner_at(child, core, cores):
+def owner_at(child, block, cores):
     if cores == CORES:
-        return child * ROWS * COLUMNS + core
-    return RETICLES * core + child
+        return child * ROWS * COLUMNS + block
+    return RETICLES * block + child
 
 
 def validate_residents(cores, scope_owners, roles):
@@ -162,7 +163,7 @@ class Binding:
     arguments: tuple
     fields: dict
     gathers: tuple
-    counts: tuple
+    cores: tuple
     placement: tuple
     next_global_offset: int
     inputs: dict
@@ -186,8 +187,8 @@ class Binding:
                 plan.chips[child].add(
                     kernel,
                     [
-                        (core, (args.tensor(2 * core), args.tensor(2 * core + 1)), (stage,))
-                        for core in range(self.counts[child])
+                        (core, (args.tensor(2 * block), args.tensor(2 * block + 1)), (stage,))
+                        for block, core in enumerate(self.cores[child])
                     ],
                     writes=(0,),
                 )
@@ -205,17 +206,24 @@ class Binding:
         return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
 
 
-def _placement(inputs, memories):
+def _placement(inputs):
     cores = inputs.get("resident_cores", max(8, core_count(inputs)))
     owners = validate_residents(cores, inputs.get("scope_owners", range(cores)), resident_roles(inputs["plan"]))
     count = cores // 4
     logical_rank = {owner: rank for rank, owner in enumerate(owners)}
-    for memory in memories:
-        memory.get_base_addr(coreid=count - 1)
     return cores, count, owners, logical_rank
 
 
-def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x50000000, arena_offset=0x10000):  # noqa: PLR0912
+def prepare(  # noqa: PLR0912
+    worker,
+    inputs,
+    *,
+    memories=None,
+    device_ids=(0, 1, 2, 3),
+    global_offset=0x50000000,
+    arena_offset=0x10000,
+    placement=None,
+):
     if inputs["quant_mode"] not in (0, 1, 2):
         raise ValueError("unknown Q quantization profile")
     raw_source = inputs.get("qr_source")
@@ -231,7 +239,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         raw_source["ready_after_task"].wait()
     devices = tuple(device_ids)
     memories = tuple(memories or (worker.device_memory(worker_id=c) for c in range(4)))
-    cores, count, owners, logical_rank = _placement(inputs, memories)
+    cores, count, owners, logical_rank = _placement(inputs)
+    rows = core_lists(placement, count)
     qr_source = None
     if raw_source is not None:
         if inputs["plan"].qr_width != 1280 or inputs["mode"] != 1:
@@ -256,14 +265,15 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     fields = {}
     arenas = []
     metadata = []
-    placement = []
+    locations = []
     allocations = []
     uploads = []
     layout_bytes = 8 * len(NATIVE_FIELDS)
     for rank, initial in enumerate(states):
         owner = owners[rank]
-        child, core = placement_of(owner, cores)
-        placement.append((child, core, devices[child]))
+        child, block = placement_of(owner, cores)
+        core = rows[child][block]
+        locations.append((child, core, devices[child]))
         start = arena_offset
         for left, right in sorted(occupied.get((child, core), ())):
             if start + extent + layout_bytes <= left:
@@ -298,8 +308,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         by_child = []
         for child in range(4):
             args = TaskArgs()
-            for core in range(count):
-                rank = logical_rank[owner_at(child, core, cores)]
+            for block in range(count):
+                rank = logical_rank[owner_at(child, block, cores)]
                 args.add_tensor(arenas[rank][0], TensorArgType.INOUT)
                 args.add_tensor(metadata[rank], TensorArgType.INPUT)
             args.add_scalar(count)
@@ -391,8 +401,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         tuple(arguments),
         fields,
         tuple(gathers),
-        (count,) * 4,
-        tuple(placement),
+        rows,
+        tuple(locations),
         global_offset,
         inputs,
         qr_source,

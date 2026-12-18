@@ -17,6 +17,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import prepare
 
 __all__ = ["Program", "build", "prepare"]
@@ -30,7 +31,9 @@ class Program:
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[v for _ in range(20) for v in (D.INOUT, D.IN)] + [D.INOUT] + [D.SCALAR] * 5,
+                signature=[v for _ in range(20) for v in (D.INOUT, D.IN)]
+                + [D.INOUT]
+                + [D.SCALAR] * (2 + CORE_LIST_WORDS),
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,

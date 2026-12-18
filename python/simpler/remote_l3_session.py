@@ -32,11 +32,12 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
 
-from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _DeviceLeaseReplyPending
+from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
 
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from ._runtime_env import unpack_runtime_env
@@ -54,10 +55,10 @@ from .buffer import (
 )
 from .buffer_export import (
     _EXTERNAL_BORROW_TOKEN_BASE,
-    _MPI_ALLOC_REPLY,
     _MPI_LEASE_REQUEST,
     _REMOTE_EXPORT_RETIRE,
     BufferExport,
+    _pack_allocation,
 )
 from .callable_identity import (
     CallableHandle,
@@ -1162,6 +1163,14 @@ def _confirmed_run_failure(run: RunHandle, native: Any, error: BaseException) ->
     )
 
 
+class _StagePhase(Enum):
+    VALIDATED = auto()
+    QUEUED = auto()
+    PREPARED = auto()
+    LAUNCH_DEFERRED = auto()
+    ACTIVATED = auto()
+
+
 @dataclass
 class _PreparedTask:
     wire: TaskPayloadWire
@@ -1170,9 +1179,7 @@ class _PreparedTask:
     backings: list[Buffer]
     writebacks: list[Buffer]
     staged_run: tuple[RunHandle, Callable[[], None]] | None = None
-    early_activation: bool = False
-    waiting_for_head: bool = False
-    native_reported: bool = False
+    phase: _StagePhase = _StagePhase.VALIDATED
 
 
 def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
@@ -1190,7 +1197,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     forward_mapped_host: bool = False,
     task_scope: Callable[[TaskArgs], contextlib.AbstractContextManager[Any]] | None = None,
     poll_staging: bool = False,
-    launch_cancelled: Callable[[int], bool] | None = None,
+    defer_early_launch: Callable[[int], bool] | None = None,
 ) -> None:
     """Collect release errors separately when the caller supplies a cleanup ledger.
 
@@ -1393,7 +1400,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             return StageAck.VALIDATED
         if next(iter(staged)) != token:
             # Acknowledge ownership now so cancellation never waits for head promotion.
-            task.waiting_for_head = True
+            task.phase = _StagePhase.QUEUED
             return StageAck.QUEUED
         try:
             task.staged_run = inner_worker._submit_cancellable_l2(  # noqa: SLF001
@@ -1407,8 +1414,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             # submission failed without a rollback proof. Do not unmap it here.
             take_staged(token)
             raise
-        task.native_reported = require_staged_native(task).preparation_disposition.name == "NATIVE_PREPARED"
-        return StageAck.PREPARED if task.native_reported else StageAck.VALIDATED
+        if require_staged_native(task).preparation_disposition.name == "NATIVE_PREPARED":
+            task.phase = _StagePhase.PREPARED
+            return StageAck.PREPARED
+        return StageAck.VALIDATED
 
     def report_progress(sequence: int, current: Any) -> None:
         nonlocal launch_reported
@@ -1418,14 +1427,14 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if not staged:
             return
         token, task = next(iter(staged.items()))
-        if isinstance(task, _PreparedTask) and task.staged_run is not None and not task.native_reported:
+        if isinstance(task, _PreparedTask) and task.staged_run is not None and task.phase == _StagePhase.VALIDATED:
             if require_staged_native(task).preparation_disposition.name == "NATIVE_PREPARED":
                 send_frame(
                     conn,
                     FrameHeader(FrameType.TASK_PROGRESS, session_id, worker_id, sequence),
                     struct.pack("<Q", token),
                 )
-                task.native_reported = True
+                task.phase = _StagePhase.PREPARED
 
     def check_staging(frame: Frame) -> None:
         header = frame.header
@@ -1480,21 +1489,21 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             task = staged.get(token)
             if not isinstance(task, _PreparedTask) or next(iter(staged)) != token:
                 raise RuntimeError("MPI early launch does not name the first prepared task")
-            if not task.native_reported or task.early_activation:
+            if task.phase != _StagePhase.PREPARED:
                 raise RuntimeError("MPI early launch requires an unactivated native preparation")
             native = require_staged_native(task)
-            if launch_cancelled is not None and launch_cancelled(token):
-                # Leave CANCEL in order. Only its handler retires the token and acknowledges it.
+            if defer_early_launch is not None and defer_early_launch(token):
+                task.phase = _StagePhase.LAUNCH_DEFERRED
                 return
             native.activate()
             trace_task("early_activate", token, submitted=int(native.launched))
-            task.early_activation = True
+            task.phase = _StagePhase.ACTIVATED
             return
         if frame.header.frame_type == FrameType.TASK_PREPARE:
             task = staged.get(token)
-            if not isinstance(task, _PreparedTask) or not task.waiting_for_head or next(iter(staged)) != token:
+            if not isinstance(task, _PreparedTask) or task.phase != _StagePhase.QUEUED or next(iter(staged)) != token:
                 raise RuntimeError("MPI preparation requires a queued successor at the head")
-            task.waiting_for_head = False
+            task.phase = _StagePhase.VALIDATED
             trace_task("promoted", token)
         else:
             if token in staged or len(staged) >= staging_grant - 1:
@@ -1511,7 +1520,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 return
             staged[token] = task
         disposition = prepare_successor(task, token)
-        if not task.waiting_for_head:
+        if task.phase != _StagePhase.QUEUED:
             trace_task("prepare_returned", token, native=int(disposition == StageAck.PREPARED))
         reply_stage(token, disposition)
 
@@ -1707,7 +1716,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
                         if exportable and not isinstance(manifest.get("mpi_worker_path"), str):
                             raise ValueError("shared allocation requires a Direct MPI L2")
-                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=exportable)
+                        buf = inner_worker._malloc_device_buffer(
+                            0,
+                            nbytes,
+                            exportable=exportable,
+                            require_fabric=exportable and not manifest.get("local_mpi_chip"),
+                        )
                         buffer_id = next_buffer_id
                         next_buffer_id += 1
                         generation = 1
@@ -1716,13 +1730,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         )
                         if exportable:
                             allocation = inner_worker._vmm_buffers[buf.identity]
-                            result = _MPI_ALLOC_REPLY.pack(
-                                buffer_id,
-                                generation,
-                                allocation.shareable_handle,
-                                allocation.mapping_bytes,
-                                allocation.device_id,
-                            )
+                            result = _pack_allocation(buffer_id, generation, allocation, nbytes)
                         else:
                             result = struct.pack("<QQ", buffer_id, generation)
                         _control_result_reply(
@@ -2243,7 +2251,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     del drained_tokens[task_token]
                 else:
                     pending = staged[task_token]
-                    if isinstance(pending, _PreparedTask) and pending.waiting_for_head:
+                    if isinstance(pending, _PreparedTask) and pending.phase == _StagePhase.QUEUED:
                         raise _L2EndpointFailure("MPI activation before head promotion")
             elif staged:
                 raise _L2EndpointFailure("MPI task bypassed its staged predecessor")
@@ -2283,7 +2291,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 **({"staged_run": prepared.staged_run} if prepared.staged_run is not None else {}),
                                 **(
                                     {"activate": partial(activate_staged, prepared)}
-                                    if prepared.staged_run is not None and not prepared.early_activation
+                                    if prepared.staged_run is not None and prepared.phase != _StagePhase.ACTIVATED
                                     else {}
                                 ),
                             )
@@ -2306,9 +2314,14 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     terminate_endpoint = True
                     raise
                 except BaseException as exc:
-                    # The L2 has already rolled back a refused preparation. A task
-                    # error reply preserves command channels on this and sibling ranks.
-                    if terminate_endpoint and not task_returned and isinstance(exc, RunPreparationRefused):
+                    # run_l2_task promotes unconfirmed retirement to _L2EndpointFailure.
+                    # A rolled-back preparation or retired pre-launch cancellation
+                    # leaves the endpoint available for subsequent commands.
+                    if (
+                        terminate_endpoint
+                        and not task_returned
+                        and isinstance(exc, (RunPreparationRefused, _ChipRunCancelledBeforeLaunch))
+                    ):
                         terminate_endpoint = False
                     if terminate_endpoint:
                         # Retire successors before either close or domain cleanup:

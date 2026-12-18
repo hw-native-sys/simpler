@@ -8,12 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_map.h"
+#include "../../../../common/core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 5};
+    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 2 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
+    const dsv41::CoreList cores(a, 2);
     const unsigned count = a.scalar<unsigned>(0), child = a.scalar<unsigned>(1);
     if (count != 30) __builtin_trap();
     std::vector<CoreTaskArgs> blocks(count);
@@ -25,7 +26,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
             else blocks[i].add_input(a.tensor(4 * i + f).ref());
         }
         blocks[i].add_scalar(child + 4 * i, rt_wse_device_id());
-        launch.placement.emplace_back(dsv41::core_at(a, 2, i));
+        launch.placement.emplace_back(cores.core_at(i));
         launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;

@@ -255,7 +255,10 @@ public:
      * Direct device control bypasses the ready-queue FIFO, so a caller acting
      * on behalf of a run must wait here before touching a child. The run is
      * explicit: only the thread actually inside that run's graph callback may
-     * be ordered against it. INVALID_RUN_ID returns immediately.
+     * be ordered against it. A success hold on this run or an earlier FIFO
+     * entry rejects control with std::logic_error. Resolving the hold can
+     * require the submitting thread outside its graph callback.
+     * INVALID_RUN_ID returns immediately.
      */
     void await_run_admission(RunId run_id);
     RunId active_run_id() const;

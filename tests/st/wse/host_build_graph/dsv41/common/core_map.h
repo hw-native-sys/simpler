@@ -19,10 +19,11 @@ constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1
 
 // Inverse of host_binding.pack_cores. Only deployment and group membership
 // use physical IDs. Tensor order and numerical ranks stay logical.
+constexpr unsigned unpack_core(uint64_t word, unsigned block) {
+    return static_cast<unsigned>((word >> (CoreBits * (block % CoresPerWord))) & (CoreCapacity - 1));
+}
+
 inline unsigned core_at(const ChipTaskArgs &args, unsigned first_word, unsigned block) {
-    return unsigned(
-        (args.scalar<uint64_t>(first_word + block / CoresPerWord) >> (CoreBits * (block % CoresPerWord))) &
-        (CoreCapacity - 1)
-    );
+    return unpack_core(args.scalar<uint64_t>(first_word + block / CoresPerWord), block);
 }
 }  // namespace dsv41

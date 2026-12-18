@@ -1,6 +1,6 @@
 ---
 name: deployment-design
-description: Define a single-card WSE deployment problem and produce an offline model and hardware report from requirements, model specifications, or implementation evidence. Use compute-graph for the computation views.
+description: Define a single-card WSE deployment problem and produce an offline model and hardware report from requirements, model specifications, or implementation evidence. Use compute-graph for computation views and weight-placement for the residency chapter.
 ---
 
 # WSE deployment design
@@ -30,6 +30,7 @@ Attribute each value to user input, model definition, platform default, proposed
 1. Normalize the inputs and decide what is known for each component. With deployment artifacts, cross-check the selected plan against layout and execution records. For DSv4.1 see [evidence examples](references/wse-lite-examples.md).
 2. Read the sibling [compute-graph skill](../compute-graph/SKILL.md). Pass the model definition, visible history and masking rules, input and output boundaries, workload, numerical contract and evidence coverage. Embed its self-contained views under Model and hardware. Reuse its stable IDs. Keep the operator library and graph rules in that skill.
 3. Follow [hardware rules](references/wse-hardware.md) for a separate hardware view following the computation graph. Capacity limits never imply an attention mask or eviction policy.
-4. State which goals were checked, by what method and what remains unknown. If implementation data is absent, give reproducible static checks and a validation plan. Leave detailed memory placement and per-Core or per-PE execution for separate work.
+4. For a complete deployment design or a requested placement chapter, read the sibling [weight-placement skill](../weight-placement/SKILL.md). Pass the resolved topology and sharing domains, per-Core budgets, layer order, stable graph and tensor IDs, expert residency policy, formats and evidence boundaries. Embed its continuous walkthrough after Model and hardware. Keep shard rules, address accounting and bottleneck analysis in that skill.
+5. State which goals were checked, by what method and what remains unknown. If implementation data is absent, give reproducible static checks and a validation plan. Keep detailed per-Core or per-PE execution separate.
 
-For a graph-only request, the sibling skill can run independently without WSE information. For a partial edit, preserve the other views and test their entry and return paths.
+For a graph-only request, compute-graph can run independently without WSE information. For placement alone, use weight-placement directly. For a partial edit, preserve the other views and test their entry and return paths.

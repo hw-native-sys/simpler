@@ -53,9 +53,10 @@ python -m pytest tests/st/wse/host_build_graph/test_hardware_profile.py \
 DSv4.1 cases, including full-size Q `routes_default`, use this 30-Core model.
 Four Devices provide 120 resident owners. The default eight query rows follow
 the 8×15 LI groups: each query owns three adjacent columns, and stripe rank
-walks down a column before the next column. Owner `o` on the full die maps to
-Device and Core `divmod(o, 30)`. An 8-Core or 80-Core scope uses
-`(o % 4, o // 4)`. Leave `DSV41_PROFILE` unset so the fixture builds this
+walks down a column before the next column. For Q, owner `o` on the full die selects the
+child and local Block with `divmod(o, 30)`. An 8-Core or 80-Core scope uses
+`(o % 4, o // 4)`. The [DSv4.1 placement rows](../host_build_graph/dsv41/README.md)
+map each child’s local Blocks to physical Cores. Leave `DSV41_PROFILE` unset so the fixture builds this
 configuration. A supplied profile must match its hardware and binary hashes.
 
 ```bash

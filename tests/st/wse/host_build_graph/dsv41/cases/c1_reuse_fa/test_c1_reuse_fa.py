@@ -41,7 +41,7 @@ def read(worker, address, shape, dtype):
     host = worker.create_buffer(count)
     try:
         worker.copy_from(host, address)
-        return np.frombuffer(host.shm.buf, dtype=dtype).copy().reshape(shape)
+        return np.frombuffer(host.host_view(), dtype=dtype).copy().reshape(shape)
     finally:
         worker.release_buffer(host)
 
@@ -97,8 +97,8 @@ def test_c1_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
                     if "records" in fields:
                         upload(worker, fields["records"].address, b"\xa5" * fields["records"].nbytes)
                         upload(worker, fields["count"].address, b"\xff" * fields["count"].nbytes)
-                for address in deployment.output_addresses.values():
-                    upload(worker, address, nan_output)
+                for endpoint in deployment.output_endpoints:
+                    upload(worker, endpoint.address, nan_output)
                 config = CallConfig()
                 config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
@@ -119,9 +119,8 @@ def test_c1_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
                     np.testing.assert_array_equal(records[: len(ids)], inputs["pool"][slots])
                     assert np.all(records[len(ids) :] == 0xA5)
                 attention = {}
-                for i, group in enumerate(FA_GROUPS):
-                    token, half = divmod(i, 2)
-                    bits = read(worker, deployment.output_addresses[token, half], output_shape, "<u2")
+                for group, endpoint in zip(FA_GROUPS, deployment.output_endpoints, strict=True):
+                    bits = read(worker, endpoint.address, output_shape, "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
                 actual = np.stack([attention[group[0]] for group in FA_GROUPS])

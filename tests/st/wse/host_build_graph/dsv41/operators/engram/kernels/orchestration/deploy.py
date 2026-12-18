@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 
 from .....common import host_binding
-from .....common.deployment import CORES, require_die
+from .....common.deployment import CORES, pack_core_list, place_blocks, require_die
 from .....common.exchange.native import upload
 from .....common.peer_binding import prepare_peers
 from .....common.tensor_transfer import Endpoint
@@ -146,7 +146,8 @@ class Deployment:
             args.add_scalar(int(self.write_lookup))
             for r in ranks:
                 args.add_scalar(r)
-                args.add_scalar(self.arenas[r].core)
+            for word in pack_core_list(self.arenas[r].core for r in ranks):
+                args.add_scalar(word)
             for dependency in dependencies:
                 args.add_dep(dependency)
             arguments.append(args)
@@ -203,6 +204,7 @@ def deploy(
     *,
     owners=None,
     device_ids=(0, 1, 2, 3),
+    placement=None,
     arena_offset=0,
     global_offset=0,
     live=(),
@@ -212,7 +214,7 @@ def deploy(
     memories = require_die(worker, device_ids)
     if arena_offset < 0 or arena_offset % 64:
         raise ValueError("Engram arena must be 64-byte aligned")
-    placement = _placement(owners)
+    placement = place_blocks(_placement(owners), placement)
     arenas = tuple(
         Endpoint(memories[child].get_base_addr(coreid=core) + arena_offset, L.ARENA, child, core, device_ids[child])
         for child, core in placement

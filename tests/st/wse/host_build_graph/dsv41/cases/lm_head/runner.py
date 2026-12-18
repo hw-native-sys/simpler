@@ -18,6 +18,7 @@ from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head import program as operator_program
 
 from . import application
@@ -45,7 +46,16 @@ def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
 
 
 def run_case(
-    case, work, *, chip_level=0, profile=None, repetitions=2, pto_isa_root=None, program=None, device_ids=(0, 1, 2, 3)
+    case,
+    work,
+    *,
+    placement=None,
+    chip_level=0,
+    profile=None,
+    repetitions=2,
+    pto_isa_root=None,
+    program=None,
+    device_ids=(0, 1, 2, 3),
 ):
     program = operator_program if program is None else program
     _profile(profile)
@@ -71,15 +81,27 @@ def run_case(
         def run(inputs):
             nonlocal binding
             if binding is None:
-                binding = program.prepare(worker, inputs, device_ids=device_ids)
+                binding = program.prepare(worker, inputs, placement=placement, device_ids=device_ids)
+                if placement is not None:
+                    weights = {r: binding.fields[r, "w"] for r in range(120)}
+                    resident = dict(inputs, w=weights)
+                    with pytest.raises(ValueError, match="LM weight binding"):
+                        program.prepare(worker, resident, device_ids=device_ids)
+                    binding = program.prepare(worker, resident, placement=placement, device_ids=device_ids)
+                    assert all(binding.fields[r, "w"] is weights[r] for r in weights)
             worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config)).wait(timeout=3600)
             values = {1072: [], 1088: []}
             for rank, width in enumerate(binding.widths):
                 child, core, device = binding.placement[rank]
-                assert (child, core) == (rank % 4, rank // 4)
+                expected = rank // 4 if placement is None else placement[rank % 4][rank // 4]
+                assert (child, core) == (rank % 4, expected)
+                for name in ("source", "partial", "w"):
+                    check_endpoint(worker, binding.fields[rank, name], device_ids, child, core)
                 assert device == device_ids[child]
                 values[width].append(read(worker, binding.fields[rank, "partial"], "bf16", (8, width)))
             return {f"partial_{width}": np.stack(rows) for width, rows in values.items()}
 
         application.example(case, run, compare, repetitions=repetitions)
+        if placement is not None:
+            check_launches(config, handles[30], placement, [30] * repetitions)
         return dict(case=case, repetitions=repetitions, owners=120, participants_per_device=[30] * 4)

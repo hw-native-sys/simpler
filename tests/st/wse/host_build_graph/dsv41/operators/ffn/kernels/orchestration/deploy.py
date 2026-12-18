@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import EXPERT_UP, balanced_expert_placement, require_die
+from .....common.deployment import EXPERT_UP, balanced_expert_placement, pack_core_list, require_die
 from .....common.exchange import native
 from .....common.operator_tasks import Pipeline
 from .....common.peer_binding import Region
@@ -247,7 +247,9 @@ def _check_gate_overlap(resident, arena, keep):
                 raise ValueError("resident FFN input overlaps its requested private SRAM frame")
 
 
-def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None):  # noqa: PLR0912 -- source deployment order is retained.
+def prepare(  # noqa: PLR0912
+    worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None, placement=None
+):
     memories = require_die(worker, device_ids)
     cap = inputs.get("capacity")
     standalone = cap is None
@@ -258,7 +260,9 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         raise ValueError("resident combine requires Gate origins for all local tokens")
     seed = inputs["options"].get("seed", 41112)
     offsets, sizes, total = layout(cap)
-    placement = balanced_expert_placement(device_ids, remapped=inputs["options"].get("remapped", False))
+    placement = balanced_expert_placement(
+        device_ids, placement=placement, remapped=inputs["options"].get("remapped", False)
+    )
     arenas, metadata, records = [], [], []
     fields = {name: [] for name in offsets}
     for rank, (child, core, device) in enumerate(placement):
@@ -423,8 +427,8 @@ def _launch(  # noqa: PLR0913 -- the native launch has four concrete Tensor bind
         arguments = []
         for child, logicals in children.items():
             args = TaskArgs()
-            packed = [0, 0, 0]
-            for index, logical in enumerate(logicals):
+            packed = pack_core_list(binding.arenas[logical].core for logical in logicals)
+            for logical in logicals:
                 arena, metadata = binding.arenas[logical], binding.metadata[logical]
                 endpoints = (
                     (metadata.address + metadata.nbytes).tensor(shapes=(32,), dtype=DataType.UINT8)
@@ -437,7 +441,6 @@ def _launch(  # noqa: PLR0913 -- the native launch has four concrete Tensor bind
                     (endpoints, TensorArgType.INPUT),
                 ):
                     args.add_tensor(tensor, direction)
-                packed[index // 12] |= arena.core << (5 * (index % 12))
             # Gather/publish consume an immutable publication. The aggregate is
             # one shared input in this Chip task, not a repeated per-Core writer.
             first_metadata = binding.metadata[logicals[0]]

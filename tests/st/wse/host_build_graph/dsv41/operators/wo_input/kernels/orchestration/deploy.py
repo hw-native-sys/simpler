@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
@@ -106,6 +106,7 @@ def prepare(  # noqa: PLR0912
     inputs,
     *,
     device_ids=DEVICE_IDS,
+    placement=None,
     arena_offset=0,
     global_offset=0,
     build_dir=None,
@@ -113,9 +114,10 @@ def prepare(  # noqa: PLR0912
 ):  # noqa: PLR0912
     dependencies = list(resident_dependencies(inputs))
     memories = require_die(worker, device_ids)
-    placement = tuple(
+    defaults = tuple(
         ((r // 8) % 4, (r // 32) * 8 + r % 8) if r < 64 else ((r - 64) % 4, 16 + (r - 64) // 4) for r in range(120)
     )
+    placement = place_blocks(defaults, placement)
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
     edges = []
 
@@ -180,7 +182,7 @@ def prepare(  # noqa: PLR0912
         for token in range(8):
             for half in range(2):
                 root = (token // 2) * 30 + 3 * (token % 2) + half
-                rank = next(rank for rank, place in enumerate(placement) if place == (root // 30, root % 30))
+                rank = next(rank for rank, place in enumerate(defaults) if place == (root // 30, root % 30))
                 writes.append((f"attention_root[{root}]", endpoint(rank, L.ROOT, 32768)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
 
@@ -197,7 +199,7 @@ def prepare(  # noqa: PLR0912
         source_endpoints = []
         for index, root in enumerate(roots):
             # The root's field is distinct from every head destination arena.
-            rank = next(r for r, p in enumerate(placement) if p == (root // 30, root % 30))
+            rank = next(r for r, p in enumerate(defaults) if p == (root // 30, root % 30))
             put(rank, L.ROOT, _bf(data[index]), 32768)
             source_endpoints.append(endpoint(rank, L.ROOT, 32768))
     sources = [endpoint(0, L.HEADS, 8192)] * 120

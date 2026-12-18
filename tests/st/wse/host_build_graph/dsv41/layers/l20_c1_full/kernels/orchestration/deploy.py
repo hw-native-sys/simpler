@@ -40,16 +40,6 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
     return require_native_die(worker, device_ids)
 
 
-def _attention_endpoints(stage, device_ids):
-    return tuple(
-        tensor_transfer.Endpoint(
-            stage.output_addresses[token, half], 32768, token // 2, 3 * (token % 2) + half, device_ids[token // 2]
-        )
-        for token in range(8)
-        for half in range(2)
-    )
-
-
 def gen_cand_pool(binding, candidate_blocks, *, live):
     """Gather one complete candidate header onto each scan Core."""
     memories = require_die(binding.worker, binding.device_ids)
@@ -172,7 +162,7 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
     )
     binding.next_global_offset = attended.next_global_offset
     binding.stages["indexed_attention"] = attended
-    return selected, _attention_endpoints(attended, binding.device_ids)
+    return selected, attended.output_endpoints
 
 
 def deploy(  # noqa: PLR0913
@@ -184,6 +174,7 @@ def deploy(  # noqa: PLR0913
     device_ids=(0, 1, 2, 3),
     global_offset=160 * MIB,
     config=None,
+    stage_placements=None,
     pto_isa_root=None,
     stage_offsets=None,
     cache_offsets=None,
@@ -192,6 +183,7 @@ def deploy(  # noqa: PLR0913
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     binding = create_binding(
         worker,
+        stage_placements=stage_placements,
         built=built,
         build_dir=build_dir,
         device_ids=device_ids,

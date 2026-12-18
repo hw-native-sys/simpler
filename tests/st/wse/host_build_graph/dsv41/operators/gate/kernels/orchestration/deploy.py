@@ -145,7 +145,9 @@ class Binding:
         )
 
 
-def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None):  # noqa: PLR0912 -- source deployment order is retained.
+def prepare(  # noqa: PLR0912
+    worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None, placement=None
+):
     memories = require_die(worker, device_ids)
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
@@ -153,7 +155,7 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     cap = route_capacity(routes)
     ext_q, ext_s = inputs["external_mx"]
     offsets, sizes, total = layout(cap, len(ext_q))
-    placement = balanced_expert_placement(device_ids)
+    placement = balanced_expert_placement(device_ids, placement=placement)
     arenas, metadata = [], []
     fields = {name: [] for name in FIELDS}
     for rank, (child, core, device) in enumerate(placement):

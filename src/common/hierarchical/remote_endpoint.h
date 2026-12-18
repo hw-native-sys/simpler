@@ -376,6 +376,11 @@ private:
         std::vector<uint8_t> payload;
         std::vector<uint8_t> frame;
         std::vector<HostWriteback> host_writebacks;
+        // Only the validated head can still report preparation while its cancellation is in flight.
+        uint64_t cancelling_promotion{0};
+
+        // The command owns a sequence while its encoded frame waits for send credit.
+        bool posted() const { return sequence != 0 && frame.empty(); }
     } pending_task_;
     struct PendingLeaseReply {
         uint64_t sequence;

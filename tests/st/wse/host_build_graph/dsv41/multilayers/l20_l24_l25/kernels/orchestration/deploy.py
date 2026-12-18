@@ -16,10 +16,11 @@ from pathlib import Path
 from simpler.task_interface import CallConfig
 
 from .....common import host_binding
-from .....common.deployment import require_die
+from .....common.deployment import FA_GROUPS, require_die
 from .....common.exchange.native import upload
 from .....common.index_traffic import trace_handoff
 from .....common.tensor_transfer import Endpoint
+from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_placements
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
 from .....layers.l25_c1_reuse import program as l25_program
@@ -99,7 +100,7 @@ def _compressed_pages(binding, table, offset):
     for token in range(8):
         for half in range(2):
             for lane in range(5):
-                child, core = token // 2, 6 * lane + 3 * (token % 2) + half
+                child, core = divmod(FA_GROUPS[2 * token + half][lane], 30)
                 endpoint = Endpoint(
                     memories[child].get_base_addr(coreid=core) + offset,
                     len(payload),
@@ -130,6 +131,21 @@ def _compressed_pages(binding, table, offset):
     return endpoints
 
 
+def _layer_placements(stage_placements):
+    placements = {}
+    if stage_placements is None:
+        stage_placements = {}
+    if not isinstance(stage_placements, dict):
+        raise ValueError("stage_placements must be a dictionary keyed by layer number")
+    for layer, stages in stage_placements.items():
+        if type(layer) is not int or layer not in (20, 24, 25):
+            raise ValueError(f"unsupported layer placement: {layer}")
+        if not isinstance(stages, dict):
+            raise ValueError(f"layer {layer} requires a dictionary of stage placements")
+        placements[layer] = validate_stage_placements(stages)
+    return placements
+
+
 def deploy(
     worker,
     inputs,
@@ -140,9 +156,11 @@ def deploy(
     global_offset=160 * 1024 * 1024,
     config=None,
     pto_isa_root=None,
+    stage_placements=None,
 ):
     if tuple(sorted(inputs)) != (20, 24, 25):
         raise ValueError("the resident case requires original layers 20, 24 and 25")
+    placements = _layer_placements(stage_placements)
     values = {layer: dict(sample if isinstance(sample, dict) else vars(sample)) for layer, sample in inputs.items()}
     for layer, sample in values.items():
         if (
@@ -173,6 +191,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets[20],
+        stage_placements=placements.get(20),
         cache_offsets={
             name: stage_offsets[20][name]
             for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages")
@@ -216,6 +235,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets[24],
+        stage_placements=placements.get(24),
     )
     binding.layers[24] = l24
     selected = l24_program.resident_outputs(l24)
@@ -242,6 +262,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets[25],
+        stage_placements=placements.get(25),
     )
     binding.layers[25] = l25
     l25.completion.wait()

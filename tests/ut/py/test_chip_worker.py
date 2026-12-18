@@ -27,7 +27,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _task_interface import CallConfig, RuntimeEnv, _ChipWorker  # pyright: ignore[reportMissingImports]
+from _task_interface import (  # pyright: ignore[reportMissingImports]
+    CallConfig,
+    RuntimeEnv,
+    _ChipRunCancelledBeforeLaunch,
+    _ChipWorker,
+)
 from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
@@ -725,8 +730,11 @@ def kernel_symbol_runtime(tmp_path_factory):
                     }
                     int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *base, size_t logical,
                             size_t physical, CallerStorageReleaseFn release, void *value) {
-                        if (refusal || owner || logical != 64 || physical != 64 ||
-                            base != reinterpret_cast<void *>(0x8000)) return -79;
+                        const bool capsule = logical == 64 && physical == 64 &&
+                                             base == reinterpret_cast<void *>(0x8000);
+                        const bool vmm = logical == 4096 && physical == 2097152 &&
+                                         base == reinterpret_cast<void *>(0x100000);
+                        if (refusal || owner || !(capsule || vmm)) return -79;
                         address = base; drop = release; owner = value;
                         interrupt_once(1);
                         if (interrupt_at == 3) {
@@ -1026,8 +1034,9 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
             first.wait(timeout=5)
             cancel_second()
             native.activate()
-            with pytest.raises(RuntimeError, match="peer failed in the same run before launch"):
+            with pytest.raises(_ChipRunCancelledBeforeLaunch, match="peer failed in the same run before launch"):
                 second.wait(timeout=5)
+            assert not native._owner_recovery_required
             assert not native.launched and control.test_progress_get(1) == 1
             assert not worker._accepted_run_handles
             return
@@ -2538,7 +2547,7 @@ class TestPublicWorkerBorrowed:
         worker = Worker(
             level=2,
             device_id=0,
-            platform="a2a3",
+            platform=options.get("platform", "a2a3"),
             runtime="tensormap_and_ringbuffer",
             **workspace_options,
         )
@@ -2573,6 +2582,13 @@ class TestPublicWorkerBorrowed:
             return worker.register_device_storage(token, address=0x8000, nbytes=size)
 
         return register
+
+    @pytest.mark.parametrize("owner", [{"storage": True, "platform": "a5"}], indirect=True)
+    def test_a5_rejects_external_native_storage(self, owner, register_storage):
+        _, _, observer = owner
+        with pytest.raises(NotImplementedError, match="A2/A3"):
+            register_storage()
+        assert observer.test_references() == 0
 
     @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
     def test_native_storage_interrupted_adoption(self, owner, register_storage):
@@ -4301,6 +4317,157 @@ class TestMailboxConfigRoundtrip:
         }
 
 
+def _shareable_acl(tmp_path, fabric):
+    source = tmp_path / "acl.c"
+    source.write_text(
+        "#include <stdlib.h>\n"
+        "int aclInit(const char *s) { return 0; }\n"
+        "int aclrtGetDevice(int *d) { *d = 4; return 0; }\n"
+        "static void *context = (void *)1;\n"
+        "int aclrtGetCurrentContext(void **c) { *c = context; return 0; }\n"
+        "int aclrtSetCurrentContext(void *c) { context = c; return 0; }\n"
+        f"#define HAS_FABRIC {int(fabric)}\n"
+        """
+        #include <stdint.h>
+        #include <string.h>
+        static int attempts, ipc_exports, frees, failed;
+        int v2_attempts(void) { return attempts; }
+        int ipc_count(void) { return ipc_exports; }
+        int free_count(void) { return frees; }
+        static int fabric(void) { return HAS_FABRIC && !failed; }
+        int aclrtMemImportFromShareableHandleV2(void) { abort(); }
+        int aclrtGetDeviceInfo(int device, int attr, int64_t *pod) {
+            if (device != 4 || attr != 405) abort();
+            if (!HAS_FABRIC) return 207000;
+            *pod = 1;
+            return 0;
+        }
+        int aclrtMemGetAllocationGranularity(int *prop, int mode, size_t *result) {
+            if (prop[0] || prop[1] || prop[2] != (fabric() ? 4 : 5) || prop[3] != 4 || prop[4] != 1 || mode) abort();
+            *result = 2097152;
+            return 0;
+        }
+        int aclrtMallocPhysical(void **out, size_t bytes, int *prop, uint64_t flags) {
+            size_t expected;
+            aclrtMemGetAllocationGranularity(prop, 0, &expected);
+            if (bytes != expected || flags) abort();
+            *out = (void *)0x55;
+            return 0;
+        }
+        int aclrtReserveMemAddress(void **out, size_t bytes, size_t align, void *hint, uint64_t flags) {
+            if (bytes != 2097152 || flags != fabric()) abort();
+            *out = (void *)0x100000;
+            return 0;
+        }
+        int aclrtMapMem(void *base, size_t bytes, size_t off, void *handle, uint64_t flags) { return 0; }
+        int aclrtMemExportToShareableHandle(void *handle, int type, uint64_t flags, uint64_t *out) {
+            if (fabric() || flags != 1 || type) abort();
+            if (attempts && !frees) abort();
+            ++ipc_exports;
+            *out = 9;
+            return 0;
+        }
+        int aclrtMemExportToShareableHandleV2(void *handle, uint64_t flags, int type, void *out) {
+            if (!fabric() || flags != 1 || type != 2 || handle != (void *)0x55) abort();
+            ++attempts;
+            if (getenv("EXPORT_RC")) {
+                failed = 1;
+                return atoi(getenv("EXPORT_RC"));
+            }
+            memset(out, 42, 128);
+            return 0;
+        }
+        int aclrtUnmapMem(void *base) { return 0; }
+        int aclrtReleaseMemAddress(void *base) { return 0; }
+        int aclrtFreePhysical(void *handle) { ++frees; return 0; }
+        int aclrtSetDevice(void) { abort(); }
+        int aclrtMemcpy(void) { abort(); }
+        int aclrtMemSetAccess(void) { abort(); }
+        int aclrtMemImportFromShareableHandle(void) { abort(); }
+        """
+    )
+    library = tmp_path / "libascendcl.so"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    return library
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")
+@pytest.mark.parametrize("fabric", [False, True])
+def test_shareable_buffer_in_current_borrowed_context(tmp_path, kernel_symbol_runtime, fabric):
+    library = _shareable_acl(tmp_path, fabric)
+    runtime = kernel_symbol_runtime(borrowed=True, shared_storage=True)
+    program = r"""
+import ctypes, os, sys
+import _task_interface as native
+import pytest
+worker = native._ChipWorker()
+worker.init(sys.argv[1], os.devnull, os.devnull, "", device_id=4, borrowed_context_generation=77)
+runtime = ctypes.CDLL(sys.argv[1])
+runtime.test_validation(-88)
+with pytest.raises(native.ExecutionContextRefused):
+    worker._malloc_shareable(4096)
+runtime.test_validation(0)
+allocation = worker._malloc_shareable(4096)
+assert allocation.superpod_id == int(sys.argv[2])
+worker.free(allocation.device_addr)
+worker.finalize()
+assert ctypes.CDLL(os.environ["LD_PRELOAD"]).free_count() == 1
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(runtime), "1" if fabric else "-1"],
+        env=dict(os.environ, LD_PRELOAD=str(library)),
+        check=True,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")
+@pytest.mark.parametrize(
+    ("status", "rollback_error", "required", "ipc"),
+    [
+        (200001, False, False, True),
+        (200006, False, False, True),
+        (207000, False, False, True),
+        (207000, True, False, False),
+        (107002, False, False, False),
+        (207000, False, True, False),
+        (None, False, True, False),
+    ],
+)
+def test_fabric_fallback_requires_unsupported_and_complete_rollback(
+    tmp_path, kernel_symbol_runtime, status, rollback_error, required, ipc
+):
+    library = _shareable_acl(tmp_path, status is not None)
+    runtime = kernel_symbol_runtime(shared_storage=True)
+    program = r"""
+import ctypes, os, sys
+import _task_interface as native
+acl = ctypes.CDLL(os.environ["LD_PRELOAD"])
+baseline = set(native._region_vmm_test_live_handles())
+worker = native._ChipWorker()
+worker.init(sys.argv[1], os.devnull, os.devnull, "", device_id=4)
+rollback_error, required, ipc = map(int, sys.argv[2:])
+if rollback_error:
+    native._region_vmm_test_fail_stage("unmap", "before")
+try:
+    worker._malloc_shareable(4096, require_fabric=bool(required))
+except RuntimeError as error:
+    # The stub deliberately rejects adoption after an otherwise successful IPC fallback.
+    expected = "rollback retained" if rollback_error else ("adoption" if ipc else "107002")
+    assert ("Fabric required" if required else expected) in str(error), str(error)
+else:
+    raise AssertionError("stub must reject adoption")
+assert acl.v2_attempts() == int(os.environ["EXPORT_RC"] != "None") and acl.ipc_count() == ipc
+worker.finalize()
+assert acl.free_count() == acl.v2_attempts() + ipc
+assert set(native._region_vmm_test_live_handles()) == baseline
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(runtime), str(int(rollback_error)), str(int(required)), str(int(ipc))],
+        env=dict(os.environ, LD_PRELOAD=str(library), EXPORT_RC=str(status)),
+        check=True,
+    )
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")
 @pytest.mark.parametrize(
     ("acquire", "release"),
@@ -4314,41 +4481,15 @@ class TestMailboxConfigRoundtrip:
         ("adopt", "physical_free"),
     ],
 )
-def test_source_allocation_rollback_is_owned_until_close(tmp_path, kernel_symbol_runtime, acquire, release):
+@pytest.mark.parametrize("fabric", [False, True])
+def test_source_allocation_rollback_is_owned_until_close(tmp_path, kernel_symbol_runtime, acquire, release, fabric):
     """Run the real native allocation helper and Worker finalizer, with fake VMM driver calls."""
-    source = tmp_path / "acl.c"
-    source.write_text(
-        "#include <stdlib.h>\n"
-        "int aclInit(const char *s) { return 0; }\n"
-        "int aclrtGetDevice(int *d) { *d = 4; return 0; }\n"
-        "int aclrtGetCurrentContext(void **c) { *c = (void *)1; return 0; }\n"
-        "int aclrtSetCurrentContext(void *c) { return 0; }\n"
-        + "\n".join(
-            f"int {name}(void) {{ abort(); }}"
-            for name in (
-                "aclrtSetDevice",
-                "aclrtMemcpy",
-                "aclrtMemGetAllocationGranularity",
-                "aclrtMallocPhysical",
-                "aclrtReserveMemAddress",
-                "aclrtMapMem",
-                "aclrtMemSetAccess",
-                "aclrtMemExportToShareableHandle",
-                "aclrtMemImportFromShareableHandle",
-                "aclrtUnmapMem",
-                "aclrtReleaseMemAddress",
-                "aclrtFreePhysical",
-            )
-        )
-    )
-    library = tmp_path / "libascendcl.so"
-    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    library = _shareable_acl(tmp_path, fabric)
     runtime = kernel_symbol_runtime(shared_storage=True)
     program = r"""
-import os, sys
+import os, sys, ctypes
 import _task_interface as native
 runtime, acquire, release = sys.argv[1:]
-native._region_vmm_test_use_fake_driver()
 baseline = set(native._region_vmm_test_live_handles())
 worker = native._ChipWorker()
 worker.init(runtime, os.devnull, os.devnull, "", device_id=4)
@@ -4374,7 +4515,15 @@ try:
         else:
             raise AssertionError("failed close silently discarded pending storage")
         assert set(native._region_vmm_test_live_handles()) != baseline
-    # Recovery uses only public owner finalization, not a private ledger handle.
+    acl = ctypes.CDLL(os.environ["LD_PRELOAD"])
+    acl.aclrtSetCurrentContext(ctypes.c_void_p(2))
+    import pytest
+    with pytest.raises(RuntimeError, match="pending storage cleanup"):
+        worker.finalize()
+    ctx = ctypes.c_void_p()
+    acl.aclrtGetCurrentContext(ctypes.byref(ctx))
+    assert ctx.value == 2 and set(native._region_vmm_test_live_handles()) != baseline
+    acl.aclrtSetCurrentContext(ctypes.c_void_p(1))
     worker.finalize()
     assert set(native._region_vmm_test_live_handles()) == baseline
     operations = native._region_vmm_test_issued_ops()

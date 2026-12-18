@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """A node hook retires invocation state only after the real command loop drains."""
 
+import ctypes
 import socket
 import struct
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from _task_interface import _ChipRunCancelledBeforeLaunch
 from simpler import mpi_direct_runtime, remote_l3_session
 from simpler.callable_identity import CallableHandle
 from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, decode_frame, encode_frame
@@ -258,55 +260,139 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
     assert receipts == ([1, 3] if cancel else [2 if native_prepare else 1])
 
 
-@pytest.mark.parametrize("fault", ["cancel", "prepare", "unconfirmed", "promote"])
-def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
+def test_early_launch_preserves_control_order_and_rejects_wrong_activation(monkeypatch):
+    channel = mpi_direct_runtime._ExecutorFrameSocket(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
+    control = encode_frame(FrameHeader(FrameType.CONTROL, 1, 3, 2), b"control")
+    activation = encode_frame(FrameHeader(FrameType.TASK_ACTIVATE, 1, 3, 3), struct.pack("<Q", 10))
+    incoming = iter([control, activation])
+    monkeypatch.setattr(channel, "_poll_command", lambda: next(incoming))
+    assert channel.defer_early_launch(9)
+    assert channel._receive_message() == control
+    with pytest.raises(RuntimeError, match="invalid MPI activation"):
+        channel.defer_early_launch(9)
+
+
+def _l2_executor_setup(monkeypatch):
     digest = bytes.fromhex("ab" * 32)
     worker = Mock(
         level=2,
-        _global_node_domains={1: Mock()},
+        _global_node_domains={},
+        _mpi_native_contexts={},
         _buffer_exports={},
         _chip_worker=Mock(_run_slot_grant=3, _admissible_run_resource_sets=3),
     )
-    channel = mpi_direct_runtime._ExecutorFrameSocket(None, None, Mock(worker_id=3, parent_rank=0), 1, 1.0)
-    commands = iter(
-        [Frame(FrameHeader(FrameType.TASK, 1, 3, 1), b"front"), Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 2), b"")]
-    )
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _: next(commands))
+    worker._mpi_staging_grant = 3
+    spec = Mock(level=2, worker_id=3, rank=1, parent_rank=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    spec.to_dict.return_value = {"worker_id": 3}
+    spec.comm_profile = "sim"
+    topology = Mock(controller_level=3, heartbeat_interval_s=1, session_timeout_s=5)
+    topology.children_of.return_value = (spec,)
+    topology.device_members.return_value = ()
     monkeypatch.setattr(
         remote_l3_session,
         "decode_task_payload",
         lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
     )
-    monkeypatch.setattr(
-        remote_l3_session,
-        "_materialize_task_args",
-        lambda *_a, **_k: (
-            TaskArgs(),
-            [],
-        ),
-    )
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
+    return worker, spec, topology, digest
+
+
+def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
+    output = ctypes.create_string_buffer(b"successor")
+
+    def materialize(payload, *_args, host_writebacks, **_kwargs):
+        if handoff and payload == b"next":
+            host_writebacks.append(SimpleNamespace(base=ctypes.addressof(output), nbytes=len(output.value)))
+        return TaskArgs(), []
+
+    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
     replies = []
-    conn = Mock(sendall=lambda raw: replies.append(decode_frame(raw)))
     incoming = []
 
     def enqueue(kind, token, payload=b""):
         incoming.append(encode_frame(FrameHeader(kind, 1, 3, token), payload))
 
-    monkeypatch.setattr(channel, "_poll_command", lambda: incoming.pop(0) if incoming else None)
+    def send(_channel, raw):
+        frame = decode_frame(raw)
+        replies.append(frame)
+        if handoff and frame.header.frame_type == FrameType.COMPLETION and frame.header.sequence == 1:
+            enqueue(FrameType.TASK_LAUNCH, 9)
+            if fault == "duplicate_launch":
+                enqueue(FrameType.TASK_LAUNCH, 9)
+            enqueue(FrameType.TASK_ACTIVATE, 2, struct.pack("<Q", 9))
+            if cancelled:
+                enqueue(FrameType.PEER_CANCEL, 2)
+
+    def receive(_mpi, _world, _parent, tag=None):
+        if incoming:
+            return Mock(Get_tag=lambda: mpi_direct_runtime.COMMAND_REQUEST_TAG), incoming.pop(0)
+        if tag is None:
+            return Mock(Get_tag=lambda: mpi_direct_runtime.LIFECYCLE_TAG), encode_frame(
+                FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b""
+            )
+        return None
+
+    enqueue(FrameType.TASK, 1, b"front")
+    monkeypatch.setattr(mpi_direct_runtime, "_receive_frame", receive)
+    monkeypatch.setattr(mpi_direct_runtime._ExecutorFrameSocket, "sendall", send)
+    monkeypatch.setattr(mpi_direct_runtime._ExecutorFrameSocket, "_send", Mock())
+    return output, replies, incoming, enqueue
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "cancel",
+        "prepare",
+        "unconfirmed",
+        "promote",
+        "handoff",
+        "peer_cancel",
+        "peer_cancel_domain",
+        "peer_cancel_unconfirmed",
+        "peer_cancel_job_failure",
+        "duplicate_launch",
+    ],
+)
+def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
+    worker, spec, topology, digest = _l2_executor_setup(monkeypatch)
+    if fault == "peer_cancel_domain":
+        worker._global_node_domains = {1: Mock()}
+    cancelled = fault.startswith("peer_cancel")
+    handoff = cancelled or fault in ("handoff", "duplicate_launch")
+    output, replies, incoming, enqueue = _l2_command_stream(monkeypatch, fault, handoff, cancelled)
     front, successor, cancel = Mock(_run_id=1, _terminal=False), Mock(_run_id=2), Mock()
     chip = Mock(
         launched=False,
         preparation_disposition=SimpleNamespace(name="VALIDATED_ONLY" if fault == "promote" else "NATIVE_PREPARED"),
     )
+    peer_cancel = Mock()
+    failure = Mock() if fault == "peer_cancel_job_failure" else None
+    if failure is not None:
+        failure.requested.is_set.return_value = False
+    launches = []
+
+    def activate():
+        if failure is not None:
+            failure.requested.is_set.return_value = True
+        if not peer_cancel.called:
+            launches.append(9)
+
+    chip.activate.side_effect = activate
+    if cancelled:
+        error = _ChipRunCancelledBeforeLaunch("peer failed before launch")
+        chip._owner_recovery_required = fault == "peer_cancel_unconfirmed"
+        successor.configure_mock(_terminal=True, _finalization_abandoned=False, _finalization_error=error)
+        successor.wait.side_effect = error
     worker._chip_run_for.side_effect = lambda i: SimpleNamespace(launched=True) if i == 1 else chip
     worker._submit_cancellable_l2.side_effect = [
         (front, cancel),
-        RuntimeError("B submit failed") if fault in ("prepare", "unconfirmed") else (successor, Mock()),
+        RuntimeError("B submit failed") if fault in ("prepare", "unconfirmed") else (successor, peer_cancel),
     ]
 
     def wait(**_options):
         # Release the commands only at explicit polling boundaries.
+        assert front.wait.call_count <= 8
         assert all(r.header.frame_type != FrameType.COMPLETION for r in replies)
         if front.wait.call_count == 1:
             enqueue(FrameType.TASK_STAGE, 9, b"next")
@@ -316,6 +402,8 @@ def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
             if fault == "unconfirmed":
                 raise TimeoutError
             return
+        if handoff:
+            return
         if front.wait.call_count == 2:
             chip.preparation_disposition.name = "NATIVE_PREPARED"
             enqueue(FrameType.TASK_LAUNCH, 9)
@@ -324,32 +412,52 @@ def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
                 enqueue(FrameType.TASK_CANCEL, 9)
                 enqueue(FrameType.TASK_CANCEL, 10)
             raise TimeoutError
-        if incoming or channel._queued_staging:
+        if incoming or (fault == "cancel" and not chip.abandon.called):
             raise TimeoutError
 
     front.wait.side_effect = wait
 
     def execute():
-        remote_l3_session._run_command_loop(
-            conn,
-            {"session_id": 1, "worker_id": 3, "staging_grant": 3},
-            worker,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
-            run_task=channel.run_l2_task,
-            launch_cancelled=channel.launch_cancelled,
-            poll_staging=True,
+        handles = {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)}
+        return mpi_direct_runtime._run_executor(
+            None, None, topology, 1, spec, worker, startup_state=({}, handles, None), failure=failure
         )
 
+    if fault in ("peer_cancel_unconfirmed", "peer_cancel_job_failure"):
+        with pytest.raises(RuntimeError, match="retirement unconfirmed" if failure is None else "MPI job is closing"):
+            execute()
+        assert not launches
+        assert [r.header.sequence for r in replies if r.header.frame_type == FrameType.COMPLETION] == [1]
+        return
+    if fault == "duplicate_launch":
+        with pytest.raises(RuntimeError, match="unactivated native preparation"):
+            execute()
+        assert not launches
+        assert [r.header.sequence for r in replies if r.header.frame_type == FrameType.COMPLETION] == [1]
+        chip.abandon.assert_called_once_with()
+        successor.wait.assert_called_once_with()
+        return
     if fault in ("prepare", "unconfirmed"):
         with pytest.raises(RuntimeError, match="drain unconfirmed" if fault == "unconfirmed" else "B submit failed"):
             execute()
         assert front.wait.call_count == 2
+        front.wait.assert_called_with(timeout=5)
         assert not any(r.header.frame_type == FrameType.COMPLETION for r in replies)
         return
-    execute()
+    assert execute() == 0
     assert [r.payload for r in replies if r.header.frame_type == FrameType.TASK_PROGRESS] == (
         [b"", struct.pack("<Q", 9)] if fault == "promote" else [b""]
     )
+    if handoff:
+        assert launches == ([] if cancelled else [9])
+        completions = [r for r in replies if r.header.frame_type == FrameType.COMPLETION]
+        assert [r.header.sequence for r in completions] == [1, 2]
+        assert struct.unpack_from("<i", completions[1].payload, 8)[0] == int(cancelled)
+        worker._close_framework.assert_not_called()
+        assert completions[1].payload.endswith(output.value) == (fault == "handoff")
+        successor.wait.assert_called_once()
+        chip.abandon.assert_not_called()
+        return
     if fault == "cancel":
         chip.activate.assert_not_called()
         assert [

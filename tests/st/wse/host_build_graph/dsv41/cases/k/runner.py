@@ -137,6 +137,7 @@ def run_case(
     source_mode=None,
     k_postprocess="single_pe_sram",
     device_ids=(0, 1, 2, 3),
+    placement=None,
 ):
     _profile(profile)
     work = Path(work)
@@ -162,7 +163,9 @@ def run_case(
             cache = None
             if source_mode is not None:
                 inputs, producer, cache = _binding_mode(worker, inputs, source_mode, memories, device_ids=device_ids)
-            binding = program.prepare(worker, inputs, device_ids=device_ids)
+            binding = program.prepare(worker, inputs, device_ids=device_ids, placement=placement)
+            if placement is not None:
+                assert tuple(loc[1] for loc in binding.placement.values()) == placement[0]
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")

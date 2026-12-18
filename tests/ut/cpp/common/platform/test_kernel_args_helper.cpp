@@ -87,6 +87,33 @@ protected:
 };
 }  // namespace
 
+TEST_F(KernelArgsPublication, AdoptedStorageKeepsItsReleaseCallbackAndPhysicalAccountingUntilSuccess) {
+    int calls = 0;
+    auto release = [](void *state, void *) {
+        return ++*static_cast<int *>(state) == 1 ? 17 : 0;
+    };
+    void *ordinary = allocator.alloc(32);
+    ASSERT_NE(ordinary, nullptr);
+    auto *shared = std::malloc(4096);
+    ASSERT_NE(shared, nullptr);
+    ASSERT_TRUE(allocator.adopt(shared, 73, 4096, release, &calls));
+    EXPECT_EQ(allocator.committed_bytes(), 4128u);
+    auto keep = [](void *, size_t bytes, void *) {
+        EXPECT_EQ(bytes, 73u);
+        return MemoryAllocator::SweepAction::KeepIt;
+    };
+    EXPECT_NE(allocator.finalize_except(keep, nullptr, nullptr), 0);
+    EXPECT_EQ(calls, 0);
+    ASSERT_EQ(allocator.free(shared), 17);
+    EXPECT_EQ(allocator.committed_bytes(), 4128u);
+    EXPECT_EQ(rts.frees, 0);
+    EXPECT_EQ(allocator.finalize(), 0);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(rts.frees, 1);
+    EXPECT_EQ(allocator.committed_bytes(), 0u);
+    std::free(shared);
+}
+
 extern "C" rtError_t rtMalloc(void **ptr, uint64_t bytes, uint32_t, uint16_t) {
     if (rts.alloc_rc != 0) return rts.alloc_rc;
     *ptr = std::malloc(bytes);

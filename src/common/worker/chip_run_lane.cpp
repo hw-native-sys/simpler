@@ -640,7 +640,7 @@ struct ChipRunLaneState {
         if (run->peer_cancel_request == nullptr || __atomic_load_n(run->peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
             return false;
         try {
-            throw std::runtime_error("peer failed in the same run before launch");
+            throw ChipRunCancelledBeforeLaunch("peer failed in the same run before launch");
         } catch (...) {
             run->error = std::current_exception();
         }

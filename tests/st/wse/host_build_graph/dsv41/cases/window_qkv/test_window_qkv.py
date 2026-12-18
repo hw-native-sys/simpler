@@ -45,7 +45,7 @@ def reset_replay_buffers(worker, binding):
     host = worker.create_buffer(sum_bytes)
     try:
         # Every output and foreign publication must be recreated by the next launch.
-        host.shm.buf[:] = b"\xff" * sum_bytes
+        host.host_view()[:] = b"\xff" * sum_bytes
         for name in SHAPES:
             for endpoint in binding.output_endpoints[name].values():
                 worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
