@@ -119,9 +119,12 @@ bool assign_owned(Context &, Runtime *, int, long) {
 }  // namespace
 
 uint32_t platform_get_physical_cores_count() { return kCores; }
+#ifdef PTO_ASYNC_WAIT_H
+// Only TMR needs these stubs. HBG links the platform implementations.
 extern "C" const uint32_t *aicpu_peer_cancel_flag() { return nullptr; }
 extern "C" uint64_t get_platform_phase_base() { return 0; }
 void reg_store_release(volatile uint32_t *p, uint32_t value) { __atomic_store_n(p, value, __ATOMIC_RELEASE); }
+#endif
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t, RegId) { return AICORE_IDLE_VALUE; }
 volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
