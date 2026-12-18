@@ -2731,6 +2731,16 @@ def test_identify_spmd_task_ids_respects_authoritative_block_num_one():
     assert spmd_ids == {2}
 
 
+def test_calendar_workers_match_physical_cluster_lanes():
+    lanes = sc._calendar_worker_lanes(["aic"] * 54 + ["aiv"] * 54, "a6")
+    for cluster in range(54):
+        assert lanes[cluster] == (cluster, 0)
+        assert lanes[54 + cluster] == (cluster, 1)
+    legacy = sc._calendar_worker_lanes(["aic"] * 32 + ["aiv"] * 64, None)
+    assert legacy[94] == (31, 1)
+    assert legacy[95] == (31, 2)
+
+
 def test_calendar_l2_worker_labels_put_task_id_first():
     tasks = [_task_row(2, 1), _task_row(7, 0, "aic", func_id=1), _task_row(7, 2, func_id=2)]
     trace = _trace(

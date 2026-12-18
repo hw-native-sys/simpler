@@ -29,6 +29,17 @@ def _execution_targets(platform):
 class TestRuntimeBuilderDiscovery:
     """Test runtime discovery from src/runtime/ subdirectories."""
 
+    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
+    def test_a6_builds_only_its_own_calendar_runtime(self, _compiler):
+        from simpler_setup.platform_info import default_build_runtimes, to_platform  # noqa: PLC0415
+        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+        builder = RuntimeBuilder(platform="a6")
+        assert to_platform(builder._arch, builder._variant) == "a6"
+        assert builder.runtime_dir.parts[-3:] == ("src", "a6", "runtime")
+        assert builder.list_runtimes() == default_build_runtimes("a6") == ["host_build_graph"]
+        assert builder._requires_pto_isa_metadata_validation()
+
     def test_discovers_real_runtimes(self, default_test_platform):
         """RuntimeBuilder discovers host_build_graph from the real project tree."""
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415

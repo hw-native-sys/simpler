@@ -131,7 +131,9 @@ WAIVERS: dict[tuple[str, str], str] = {
 def applicable_axes(case: str) -> tuple[bool, bool]:
     """(arch axis open, runtime axis open) for a case, from its mirror directory."""
     parts = Path(case).parts
-    if parts[0] in ARCHES:
+    # A6 has host-only tests in its own tree, but no simulator for the
+    # cross-architecture matrix of shared cases.
+    if parts[0] in ARCHES or parts[0] == "a6":
         # The arch is fixed by the directory. Which runtimes the case is built
         # for is decided one level down, and "not platform" is not the same as
         # "one runtime": <arch>/runtime/ holds the cases covering the parts

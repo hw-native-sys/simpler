@@ -515,6 +515,7 @@ _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
 # The other reserved word in this gap is a sticky child-to-parent signal.
 # An A5 chip that used Core Swimlane must close its HAL channels serially.
 _OFF_A5_L0_USED = _OFF_SHUTDOWN - 8
+_CALENDAR_PGO_PLATFORMS = ("a5", "a5sim", "a6")
 _A5_L0_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
@@ -2175,10 +2176,10 @@ def _build_callable_registration(
         if (
             not isinstance(target, ChipCallable)
             or worker.level not in (2, 3)
-            or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
+            or worker._config.get("platform") not in _CALENDAR_PGO_PLATFORMS  # noqa: SLF001
             or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
         ):
-            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 host_build_graph L2 or L3 Worker")
+            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 or A6 host_build_graph L2 or L3 Worker")
         target = target._with_calendar_pgo_disabled()  # noqa: SLF001
     if isinstance(target, RemoteCallable):
         if workers is None or len(workers) == 0:
@@ -6673,11 +6674,11 @@ class Worker:
     ``subworker_ids`` for explicit, parent-local IDs. Pair the latter with
     ``subworker_ips`` for Direct MPI placement. At L4 this requires ``deployment``.
 
-    ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
+    ``disable_pgo=True`` disables online Calendar PGO for an A5 or A6 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for
     diagnosing cache growth and is discouraged in production releases.
 
-    Each local A5 HBG chip plans its own calendar, including group submissions.
+    Each local A5 or A6 HBG chip plans its own calendar, including group submissions.
     """
 
     supports_direct_mpi_subworkers = True
@@ -6697,10 +6698,10 @@ class Worker:
             raise TypeError("disable_pgo must be a bool")
         if disable_pgo and (
             level not in (2, 3)
-            or config.get("platform") not in ("a5", "a5sim")
+            or config.get("platform") not in _CALENDAR_PGO_PLATFORMS
             or config.get("runtime") != "host_build_graph"
         ):
-            raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
+            raise ValueError("disable_pgo=True requires an A5 or A6 host_build_graph Worker at level 2 or 3")
         _reject_unsupported_worker_options(config)
         self._disable_pgo = disable_pgo
         if (subworker_ids is not None or subworker_ips is not None) and level not in (3, 4):
@@ -9479,7 +9480,7 @@ class Worker:
         Submit APIs consume the returned handle and dispatch by its stable
         SHA-256 callable identity.
 
-        ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5
+        ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5 or A6
         host_build_graph L2 or L3 Worker. The option is part of the callable
         identity. Worker-level opt-out applies to every registration.
 
@@ -17696,7 +17697,7 @@ class Worker:
 
         ``args``  : TaskArgs (optional)
         ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
-        for A5 or a5sim host_build_graph chip calls with default Calendar PGO
+        for A5, a5sim or A6 host_build_graph chip calls with default Calendar PGO
         enabled on both Worker and Callable. Zero selects a valid bucket.
         Other submissions can omit config to use a default CallConfig.
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
@@ -17853,15 +17854,16 @@ class Worker:
         ):
             return
         platform, runtime = _chip_descriptor_context(self)
-        if platform not in ("a5", "a5sim") or runtime != "host_build_graph":
+        if platform not in _CALENDAR_PGO_PLATFORMS or runtime != "host_build_graph":
             return
         if self._disable_pgo or state.target.calendar_pgo_disabled():
             return
         if cfg.calendar_pgo_mode != 0:
             return
         if cfg.outer_calendar_hash is None:
+            arch = "A6" if platform == "a6" else "A5"
             raise ValueError(
-                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar PGO is enabled"
+                f"CallConfig.outer_calendar_hash must be set when {arch} host_build_graph outer Calendar PGO is enabled"
             )
 
     def _submit_locked(

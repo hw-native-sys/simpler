@@ -1,0 +1,153 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+/**
+ * @file intrinsic.h
+ * @brief SPMD execution context for AICore user kernels
+ *
+ * GlobalContext exposes the final physical AIV lane and resident
+ * run/execution addressing. LocalContext carries logical block geometry. Both contexts belong to the
+ * invocation Binding; their addresses remain stable for the kernel invocation.
+ *
+ * Both contexts are injected via two pointer slots appended at the tail
+ * of the kernel args[] array:
+ *
+ *   args layout:
+ *     [0 .. tensor_count-1]                 = tensor GM pointers
+ *     [tensor_count .. +scalar_count-1]     = scalar values
+ *     ...
+ *     [SPMD_LOCAL_CONTEXT_INDEX]            = (uint64_t)&LocalContext   (per-dispatch)
+ *     [SPMD_GLOBAL_CONTEXT_INDEX]           = (uint64_t)&GlobalContext  (per-core)
+ *
+ * The suffix positions are compile-time constants and do not depend on the
+ * runtime tensor_count or scalar_count.
+ *
+ * Include this header in AICore kernel source files to use the Get* accessors.
+ * Do NOT depend on the raw index constants; always use the accessor functions.
+ *
+ * On CCEC (real hardware), __gm__ and __aicore__ must be defined before
+ * including this header (e.g. via <pto/pto-inst.hpp> or manual #define).
+ * The #ifndef guards below provide fallbacks for non-kernel builds
+ * (AICPU, HOST) where these qualifiers are not needed.
+ *
+ * IMPORTANT — do NOT mix these with the CCE built-in topology intrinsics
+ * (`get_subblockid()`, `get_block_idx()`, `get_block_num()` declared in
+ * `kernel_operator.h` / tikcfw). Those intrinsics read AICore hardware
+ * registers that simpler's tensormap_and_ringbuffer runtime does NOT
+ * program. Specifically:
+ *
+ *   - Use get_sub_block_id(args) for the logical lane. A6 has one vector lane per cluster.
+ *
+ *   - `get_block_idx()` and `get_block_num()` are not redirected to
+ *     simpler's LocalContext either — use the `(args)` variants below
+ *     so the values reflect simpler's logical block_dim (which can
+ *     differ from `RUNTIME_CONFIG.block_dim`, the physical core count).
+ *
+ * If you are porting a kernel originally written for native CANN dispatch
+ * (AscendC, ascend-transformer-boost, etc.), every reference to those
+ * three CCE intrinsics needs to be rewritten against this header. See
+ * `docs/aicore-kernel-programming.md` for the full author contract,
+ * porting checklist, and the worked example from PR #899 / issue #900.
+ */
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
+#include "host_build_graph/completion_types.h"
+#include "host_build_graph/task_id.h"
+
+#ifndef __gm__
+#define __gm__
+#endif
+
+#ifndef __aicore__
+#define __aicore__
+#endif
+
+/** Number of extra pointer slots appended to the args[] tail (LocalContext + GlobalContext). */
+static constexpr int32_t EXT_PARAMS_COUNT = 2;
+
+/**
+ * Args[] suffix indices for context pointers.
+ * Derived from MAX_TENSOR_ARGS(32) + MAX_SCALAR_ARGS(16).
+ * Users should not depend on these values; use the Get* functions below.
+ */
+static constexpr int32_t SPMD_LOCAL_CONTEXT_INDEX = 48;
+static constexpr int32_t SPMD_GLOBAL_CONTEXT_INDEX = 49;
+static constexpr int32_t PAYLOAD_LOCAL_CONTEXT_INDEX = SPMD_LOCAL_CONTEXT_INDEX;
+static constexpr int32_t PAYLOAD_GLOBAL_CONTEXT_INDEX = SPMD_GLOBAL_CONTEXT_INDEX;
+
+/**
+ * Per-invocation global context. Host-prepared
+ * calls set sub_block_id from the logical AIV lane; the
+ * writer fields name this invocation's stable completion publication.
+ */
+struct GlobalContext {
+    // The only vector lane on A6 has logical sub-block ID zero.
+    int32_t sub_block_id;
+    uint32_t async_present;
+    uint64_t async_image_address;
+    uint64_t async_image_bytes;
+    uint64_t async_run_epoch;
+    uint64_t async_group_offset;
+    uint32_t async_group_index;
+    uint32_t async_output_capture_refused;
+};
+
+static_assert(sizeof(GlobalContext) == 48);
+static_assert(offsetof(GlobalContext, async_present) == 4 && offsetof(GlobalContext, async_group_index) == 40);
+static_assert(std::is_standard_layout_v<GlobalContext> && std::is_trivially_copyable_v<GlobalContext>);
+
+// Resident and percounter preparation assign the current logical block geometry.
+struct LocalContext {
+    int32_t block_idx;  // Logical block index within the task [0, block_num)
+    int32_t block_num;  // Original logical block count, including multi-wave execution.
+                        // NOT the same as RUNTIME_CONFIG.block_dim in kernel_config.py,
+                        // which controls how many physical cores the runtime launches.
+};
+static_assert(sizeof(LocalContext) == 8);
+
+/**
+ * Return the AIV lane index within the cluster.
+ * On A6 the only AIV in a MIX block has sub-block ID zero.
+ */
+static __aicore__ inline int32_t get_sub_block_id(__gm__ int64_t *args) {
+    __gm__ GlobalContext *ctx =
+        reinterpret_cast<__gm__ GlobalContext *>(static_cast<uint64_t>(args[SPMD_GLOBAL_CONTEXT_INDEX]));
+    return ctx->sub_block_id;
+}
+
+/**
+ * Return the logical block index assigned to the current worker.
+ * Range: [0, get_block_num(args)).
+ * Within the same task, different blocks receive different indices.
+ */
+static __aicore__ inline int32_t get_block_idx(__gm__ int64_t *args) {
+    __gm__ LocalContext *ctx =
+        reinterpret_cast<__gm__ LocalContext *>(static_cast<uint64_t>(args[SPMD_LOCAL_CONTEXT_INDEX]));
+    return ctx->block_idx;
+}
+
+/**
+ * Return how many logical blocks the current task requires.
+ * All blocks of the same task see the same value.
+ *
+ * Note: this is NOT the same as RUNTIME_CONFIG.block_dim in
+ * kernel_config.py, which controls how many physical cores are launched.
+ */
+static __aicore__ inline int32_t get_block_num(__gm__ int64_t *args) {
+    __gm__ LocalContext *ctx =
+        reinterpret_cast<__gm__ LocalContext *>(static_cast<uint64_t>(args[SPMD_LOCAL_CONTEXT_INDEX]));
+    return ctx->block_num;
+}

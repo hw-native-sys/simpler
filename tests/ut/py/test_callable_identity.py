@@ -319,12 +319,13 @@ def test_chip_descriptor_changes_when_callable_blob_changes():
     )
 
 
-def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
+@pytest.mark.parametrize("platform,runtime", [("a2a3sim", "tensormap_and_ringbuffer"), ("a6", "host_build_graph")])
+def test_remote_inner_chip_callable_payload_validates_descriptor_and_context(platform, runtime):
     chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
     digest, payload = _remote_chip_register_payload(
         chip,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
+        platform=platform,
+        runtime=runtime,
     )
     command = encode_register_callable_command(
         RemoteRegistryTarget.INNER_L3_WORKER,
@@ -336,7 +337,7 @@ def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
 
     got_digest, got_kind, got_registry, got_target = _prepare_register_callable(
         command,
-        {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
+        {"platform": platform, "runtime": runtime},
     )
 
     assert got_digest == digest

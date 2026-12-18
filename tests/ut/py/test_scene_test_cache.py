@@ -548,7 +548,7 @@ def test_compile_artifact_key_includes_checkout_path_seen_by_compiler(tmp_path):
     assert keys[0] != keys[1]
 
 
-@pytest.mark.parametrize("platform", ("a5", "a2a3", "a5sim", "a2a3sim"))
+@pytest.mark.parametrize("platform", ("a5", "a6", "a2a3", "a5sim", "a2a3sim"))
 def test_text_extraction_policy_invalidates_hardware_incore_and_enclosing_callable(monkeypatch, tmp_path, platform):
     from simpler_setup import elf_parser
 

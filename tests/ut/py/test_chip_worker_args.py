@@ -57,9 +57,18 @@ def test_worker_rejects_non_boolean_disable_pgo(disable_pgo):
         (3, "a5sim", "tensormap_and_ringbuffer"),
     ],
 )
-def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
-    with pytest.raises(ValueError, match="requires an A5 host_build_graph Worker at level 2 or 3"):
+def test_worker_rejects_disabling_pgo_outside_calendar_hbg(level, platform, runtime):
+    with pytest.raises(ValueError, match="requires an A5 or A6 host_build_graph Worker at level 2 or 3"):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
+
+
+def test_a6_calendar_accepts_static_replay_without_a_device():
+    worker = Worker(level=2, platform="a6", runtime="host_build_graph", disable_pgo=True)
+    try:
+        target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+        assert worker.register(target, disable_pgo=True).hashid
+    finally:
+        worker.close()
 
 
 def test_register_validates_callable_pgo_option():
@@ -68,17 +77,18 @@ def test_register_validates_callable_pgo_option():
     try:
         with pytest.raises(TypeError, match="disable_pgo must be a bool"):
             worker.register(target, disable_pgo=1)  # pyright: ignore[reportArgumentType] -- exercise runtime validation
-        with pytest.raises(ValueError, match="requires a ChipCallable on an A5 host_build_graph"):
+        with pytest.raises(ValueError, match="requires a ChipCallable on an A5 or A6 host_build_graph"):
             worker.register(target, disable_pgo=True)
         assert worker.register(target).hashid
     finally:
         worker.close()
 
 
-def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
+@pytest.mark.parametrize("platform", ["a5sim", "a6"])
+def test_hbg_submission_entry_requires_outer_calendar_hash(platform):
     target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
 
-    l2 = Worker(level=2, platform="a5sim", runtime="host_build_graph")
+    l2 = Worker(level=2, platform=platform, runtime="host_build_graph")
     try:
         l2._chip_worker = MagicMock()
         l2._lifecycle = _Lifecycle.READY
@@ -110,14 +120,14 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
         l2._chip_worker = None
         l2.close()
 
-    # Worker-level disable_pgo=True and non-A5/non-HBG targets do not require outer_calendar_hash.
-    for platform, runtime, disable_pgo in (
-        ("a5sim", "host_build_graph", True),
+    # Worker-level opt-out and runtimes without calendar PGO do not require an outer hash.
+    for other_platform, runtime, disable_pgo in (
+        (platform, "host_build_graph", True),
         ("a5sim", "tensormap_and_ringbuffer", False),
         ("a2a3sim", "host_build_graph", False),
         ("wsesim", "host_build_graph", False),
     ):
-        other = Worker(level=2, platform=platform, runtime=runtime, disable_pgo=disable_pgo)
+        other = Worker(level=2, platform=other_platform, runtime=runtime, disable_pgo=disable_pgo)
         try:
             handle = other.register(target)
             state = other._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
@@ -126,7 +136,7 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
             other.close()
 
     # L3 Orchestrator.submit_next_level and submit_next_level_group enforce the same rule on LOCAL_CHIP.
-    l3 = Worker(level=3, platform="a5sim", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
+    l3 = Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
     try:
         l3_handle = l3.register(target)
         l3_no_pgo = l3.register(target, disable_pgo=True)
