@@ -363,6 +363,7 @@ class RuntimeEnv(ctypes.Structure):
         ("ring_task_window", ctypes.c_uint64 * 4),
         ("ring_heap", ctypes.c_uint64 * 4),
         ("ring_dep_pool", ctypes.c_uint64 * 4),
+        ("sdma_cmo", ctypes.c_uint64),
     ]
 
 

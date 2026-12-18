@@ -21,8 +21,8 @@
  *        startup based on each core's cluster position; never changes.
  *        Only meaningful for AIV kernels in MIX tasks.
  *      - dma_workspace : optional per-engine device addresses copied from the
- *        resident runtime config when the scheduler starts. A declaring
- *        callable is provisioned before that scheduler run begins.
+ *        resident runtime config when the scheduler starts. An owned Program
+ *        Worker provisions the ISA workspace at initialization.
  *
  *   2. Local per-dispatch context (changes each dispatch):
  *      - block_idx : which logical block the current worker is executing
@@ -82,7 +82,9 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "aicore_completion_mailbox_types.h"
 #include "common/dma_workspace.h"
@@ -133,6 +135,9 @@ struct GlobalContext {
     // adding 0 leaves the load ordinary. Read via get_l2_cache_offset(args).
     uint64_t l2_cache_offset;
 };
+static_assert(std::is_trivially_copyable_v<GlobalContext> && std::is_standard_layout_v<GlobalContext>);
+static_assert(offsetof(GlobalContext, dma_workspace) == 8);
+static_assert(offsetof(GlobalContext, l2_cache_offset) == 32);
 
 struct AsyncCtx {
     volatile __gm__ uint32_t *completion_count;
@@ -190,14 +195,9 @@ static __aicore__ inline int32_t get_sub_block_id(__gm__ int64_t *args) {
 }
 
 /**
- * Return the device-global async-DMA workspace address for one engine kind
- * (see DmaWorkspaceKind), or nullptr when unavailable. Runtime-provided (like
- * get_block_idx): the host provisions each engine once per device and the
- * scheduler injects the addresses into every core's context, so kernels bind
- * the workspace to pto.tprefetch_async / SDMA / URMA sessions without threading
- * it as a user arg. A declaring callable is rejected before dispatch unless its
- * provider is supported and provisioning succeeds; nullptr is reserved for an
- * invalid kind or an unavailable slot and must not be used to submit DMA work.
+ * Return the Worker-owned workspace for an engine, or nullptr for an invalid
+ * or unavailable slot. On A2/A3, DMA_WORKSPACE_SDMA selects the ISA workspace.
+ * The scheduler copies the same addresses into every core's context.
  */
 static __aicore__ inline __gm__ uint8_t *get_dma_workspace(__gm__ int64_t *args, int kind) {
     if (kind < 0 || kind >= DMA_WORKSPACE_KIND_COUNT) return nullptr;

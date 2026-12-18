@@ -22,6 +22,23 @@
 #include "comm_workspace_managers.h"
 #include "comm_hccl.cpp"  // NOLINT(bugprone-suspicious-include): exercise backend owners with fake ACL
 
+namespace {
+uint8_t cmo_storage;
+bool fail_cmo = false;
+}  // namespace
+
+// Exercise the real composite owner without an ACL device or a STARS query.
+SdmaCmoWorkspaceManager::~SdmaCmoWorkspaceManager() = default;
+bool SdmaCmoWorkspaceManager::init() noexcept {
+    if (fail_cmo) return false;
+    workspace_ = &cmo_storage;
+    return true;
+}
+bool SdmaCmoWorkspaceManager::finalize() {
+    workspace_ = nullptr;
+    return true;
+}
+
 namespace simpler::ccu {
 bool fail_window_token = false;
 #ifndef SIMPLER_TEST_CCU_BACKEND
@@ -436,8 +453,9 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
 static void *provision_worker_sdma(CommHandle h) {
     void *owner = nullptr;
     uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
-    assert(dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) == 0);
+    assert(dma_workspace_provision(kSdmaWorkspaceBit, addresses, DMA_WORKSPACE_KIND_COUNT, &owner) == 0);
     assert(owner && addresses[DMA_WORKSPACE_SDMA]);
+    assert(!addresses[DMA_WORKSPACE_SDMA_CMO]);
     comm_bind_sdma_workspace(h, owner);
     assert(h->sdma_workspace.addr == addresses[DMA_WORKSPACE_SDMA]);
     assert(h->sdma_workspace.size == pto::comm::sdma::kSdmaWorkspaceBytes);
@@ -522,7 +540,7 @@ static void test_init_rollback_failure(const std::string &scenario) {
         uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
         void *owner = nullptr;
         assert(
-            dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) ==
+            dma_workspace_provision(kSdmaWorkspaceBit, addresses, DMA_WORKSPACE_KIND_COUNT, &owner) ==
             COMM_RECLAMATION_UNCONFIRMED
         );
         assert(!addresses[DMA_WORKSPACE_SDMA] && owner && live[0] == 1);
@@ -1361,7 +1379,22 @@ int main(int argc, char **argv) {
         release(second);
     }
     assert(allocate(1, first, first_ctx) == COMM_DOMAIN_WORKSPACE_UNSUPPORTED);
-    void *sdma_owner = provision_worker_sdma(h);
+    uint64_t slots[DMA_WORKSPACE_KIND_COUNT]{};
+    void *sdma_owner = nullptr;
+    const auto mask = dma_workspace_supported_mask();
+    assert(mask == (kSdmaWorkspaceBit | kSdmaCmoBit));
+    assert(dma_workspace_provision(kSdmaCmoBit, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner) != 0);
+    assert(dma_workspace_provision(mask, slots, DMA_WORKSPACE_SDMA_CMO, &sdma_owner) != 0);
+    fail_cmo = true;
+    assert(dma_workspace_provision(mask, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner) != 0);
+    assert(!sdma_owner && !slots[DMA_WORKSPACE_SDMA] && !slots[DMA_WORKSPACE_SDMA_CMO]);
+    assert(live[0] == 0 && mappings.empty());
+    fail_cmo = false;
+    assert(dma_workspace_provision(mask, slots, DMA_WORKSPACE_KIND_COUNT, &sdma_owner) == 0);
+    assert(slots[DMA_WORKSPACE_SDMA_CMO] == reinterpret_cast<uint64_t>(&cmo_storage));
+    comm_bind_sdma_workspace(h, sdma_owner);
+    assert(h->sdma_workspace.addr == slots[DMA_WORKSPACE_SDMA]);
+    assert(h->sdma_workspace.addr != slots[DMA_WORKSPACE_SDMA_CMO]);
     const int sdma_starts = started[0];
     {
         uint64_t second = 0, second_ctx = 0;
@@ -1467,9 +1500,7 @@ int main(int argc, char **argv) {
     zero_size_engine = 0;
     uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
     void *failed_owner = nullptr;
-    assert(
-        dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner) != 0
-    );
+    assert(dma_workspace_provision(kSdmaWorkspaceBit, addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner) != 0);
     assert(!failed_owner && !addresses[DMA_WORKSPACE_SDMA] && started[0] == sdma_starts);
     zero_size_engine = -1;
     // Every local and imported window relies on MapMem's owner grant; an

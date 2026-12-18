@@ -17,6 +17,7 @@ foreach(_engine sdma urma rdma)
 endforeach()
 simpler_ut_plain_case(test_a5_domain_release.cpp
     SOURCES ${SIMPLER_LOG_DIR}/unified_log_host.cpp
+            ${SIMPLER_SRC}/a5/platform/onboard/host/sdma_cmo_workspace.cpp
             ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_owner.cpp
             ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp
     OBJS hierarchical_objs

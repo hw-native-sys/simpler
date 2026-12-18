@@ -29,6 +29,11 @@
 #include <unistd.h>
 #include <vector>
 
+#include <acl/acl.h>
+
+#define private public
+#include "a5/platform/onboard/host/sdma_cmo_workspace.h"
+#undef private
 #include "a5/platform/onboard/host/comm_hccl.cpp"
 #include "comm_teardown_error.h"
 #include "host/caller_device_buffers.h"
@@ -78,10 +83,45 @@ extern "C" aclError aclrtUnmapMem(void *) { return injected(1); }
 extern "C" aclError aclrtReleaseMemAddress(void *) { return injected(2); }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle) { return injected(3); }
 extern "C" aclError aclrtFree(void *) { return injected(4); }
+extern "C" aclError aclrtDestroyStream(aclrtStream) { return injected(5); }
 extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     ++destroyed_comms;
     if (on_hccl_destroy) on_hccl_destroy(comm);
     return HCCL_SUCCESS;
+}
+
+TEST(A5DomainReleaseHelper, CmoConfirmedResetDiscardsOnlyHostState) {
+    int backing = 0;
+    int stream = 0;
+    auto *owner = new A5SdmaOwner;
+    owner->cmo.streams_.push_back(&stream);
+    owner->cmo.storage_ = &backing;
+    owner->cmo.reclamation_unconfirmed_ = true;
+    calls.clear();
+    dma_workspace_abandon_after_reset(owner);
+    EXPECT_TRUE(calls.empty());
+}
+
+TEST(A5DomainReleaseHelper, CmoFailureDoesNotRetryDeviceTeardown) {
+    for (int failure : {1, 2, 3}) {
+        auto *owner = new A5SdmaOwner;
+        int storage = 0;
+        int query = 0;
+        int stream = 0;
+        owner->cmo.storage_ = &storage;
+        owner->cmo.query_ = &query;
+        owner->cmo.streams_.push_back(&stream);
+        calls.clear();
+        fail_call = failure;
+        ASSERT_EQ(dma_workspace_release(owner), COMM_RECLAMATION_UNCONFIRMED);
+        EXPECT_EQ(owner->cmo.storage_, &storage);
+        EXPECT_EQ(calls.size(), static_cast<size_t>(failure));
+        fail_call = -1;
+        const int again = dma_workspace_release(owner);
+        EXPECT_EQ(again, COMM_RECLAMATION_UNCONFIRMED);
+        EXPECT_EQ(calls.size(), static_cast<size_t>(failure));
+        if (again != 0) delete owner;
+    }
 }
 
 TEST(A5DomainReleaseHelper, AllocationQueryIncludesMappedHostPeerDeviceAddress) {

@@ -254,10 +254,9 @@ inline void fill_arch_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_ar
 /**
  * InitArgs - per-device runtime configuration
  *
- * Uploaded at worker init via `simpler_aicpu_init`, before any
- * register_callable/exec launch. Republished when first-use provisioning adds
- * an async-DMA workspace. The values do not ride on per-run KernelArgs; the
- * resident AICPU SO keeps the latest configuration across task launches.
+ * At Worker initialization, the Host provisions the requested DMA workspace
+ * before `simpler_aicpu_init` publishes these settings to the resident AICPU.
+ * Workspace addresses stay fixed across callable registration and execution.
  * An L0 capture request uses l0_capture and leaves these device settings untouched.
  *
  * `regs` is intentionally NOT here. The host owns the per-core register table
@@ -275,6 +274,9 @@ struct InitArgs {
     // A nonzero core_count selects sampler configuration and leaves device init state unchanged.
     L0ConfigArgs l0_capture{};
 };
+static_assert(std::is_trivially_copyable_v<InitArgs> && std::is_standard_layout_v<InitArgs>);
+static_assert(offsetof(InitArgs, dma_workspace_addr) == 16);
+static_assert(offsetof(InitArgs, l0_capture) == 40);
 
 struct AicpuTopologyQueryResult {
     int32_t occupy_rc{-1};

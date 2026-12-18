@@ -32,11 +32,11 @@
  * we use host memory instead of device memory.
  */
 
-#ifndef PLATFORM_COMMON_KERNEL_ARGS_H_
-#define PLATFORM_COMMON_KERNEL_ARGS_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/dma_workspace.h"
 #include "common/runtime_shared_state.h"
@@ -284,6 +284,9 @@ struct InitArgs {
     // such alias, and `addr + 0` leaves the load ordinary and cached.
     uint64_t l2_cache_offset{0};
 };
+static_assert(std::is_trivially_copyable_v<InitArgs> && std::is_standard_layout_v<InitArgs>);
+static_assert(offsetof(InitArgs, dma_workspace_addr) == 16);
+static_assert(offsetof(InitArgs, l2_cache_offset) == 40);
 
 /**
  * RegisterCallableArgs - device orchestration SO registration payload
@@ -310,5 +313,3 @@ struct RegisterCallableArgs {
 #ifdef __cplusplus
 }
 #endif
-
-#endif  // PLATFORM_COMMON_KERNEL_ARGS_H_

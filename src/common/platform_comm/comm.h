@@ -33,6 +33,10 @@
 
 #ifdef __cplusplus
 #include <type_traits>
+
+inline constexpr uint32_t kSdmaWorkspaceBit = 1U << DMA_WORKSPACE_SDMA;
+inline constexpr uint32_t kSdmaCmoBit = 1U << DMA_WORKSPACE_SDMA_CMO;
+
 extern "C" {
 #endif
 
@@ -153,13 +157,10 @@ static_assert(offsetof(CommGlobalDomainDescriptor, handle) == 32, "CommGlobalDom
 uint32_t dma_workspace_supported_mask(void);
 
 /**
- * Number of SDMA channels the provisioned workspace describes, i.e. how many
- * channels the control-path warmup must walk. Exposed through the comm seam
- * because it comes from a PTO constant (kSdmaMaxChannelGroups, the count
- * SdmaWorkspaceManager::Init actually creates streams for) and src/common must
- * not include PTO headers.
+ * Number of channels to warm for a successfully provisioned SDMA owner.
+ * Its ISA channels come first, followed by any private A5 CMO queues.
  */
-uint32_t dma_workspace_channel_count(void);
+uint32_t dma_workspace_channel_count(const void *handle);
 
 /**
  * Provision the async-DMA workspaces named in required_mask for the current
@@ -168,7 +169,7 @@ uint32_t dma_workspace_channel_count(void);
  * engine. A requested workspace is mandatory: success guarantees a non-zero
  * address for every requested bit.
  *
- * Called once at owned Worker init for the engines returned by dma_workspace_supported_mask().
+ * Called once at owned Worker init. A request for A5 CMO includes the ISA slot.
  * Onboard, the host passes the addresses in InitArgs. Simulators call the resident
  * AICPU setter directly. SDMA domains borrow the address and size in CommContext.
  * The Worker releases the provider after its communications close.
@@ -176,7 +177,8 @@ uint32_t dma_workspace_channel_count(void);
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *
- * At most one bit may be set: each backend's opaque owner supports one provider.
+ * A single SDMA owner can publish two independent views. Only the ISA
+ * workspace is visible to communication domains.
  * A failed provision may return a non-null handle when reclamation cannot be
  * confirmed. Retain that handle, keep the device addresses unpublished, and
  * stop using this owner; a non-null handle alone does not imply successful Init.

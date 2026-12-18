@@ -679,7 +679,12 @@ capacity = RuntimeEnv(ring_task_window=[128, 64, 32, 16], ring_heap=8 << 20, rin
 worker.init(runtime_env=capacity)
 ```
 
-Each field takes a scalar broadcast to four rings or a sequence of four integers.
+On an owned A5 Program Worker, `RuntimeEnv(sdma_cmo=True)` requests
+[full-width CCE prefetch queues](../../comm-domain.md#a5-local-l2-prefetch).
+This boolean defaults to `False`. The ISA workspace remains available in
+either case. The option applies to device-owning chip descendants too.
+
+Each ring field takes a scalar broadcast to four rings or a sequence of four integers.
 Zero and omitted entries select runtime defaults. The worker validates every
 entry at initialization, including those a backend ignores. A nonzero task
 window must be a power of two from 4 through `INT32_MAX`. A nonzero heap must

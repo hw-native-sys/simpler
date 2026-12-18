@@ -67,6 +67,7 @@ inline int validate_kernel_init_args(
         !kernel_binary_span_is_consistent(dispatcher_binary, dispatcher_size)) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
+    if (runtime_env->sdma_cmo) return PTO_RUNTIME_ERR_UNSUPPORTED;
     return validate_worker_capacity(*runtime_env);
 }
 

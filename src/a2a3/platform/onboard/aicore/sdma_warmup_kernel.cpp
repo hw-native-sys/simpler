@@ -15,7 +15,8 @@
 #include "aicore/sdma_warmup.h"
 
 // CANN resolves this vector-only entry by its stub name and tiling key 0.
-extern "C" __global__ AICORE void
-sdma_warmup_kernel_0_mix_aiv(__gm__ uint8_t *workspace, __gm__ uint8_t *status, uint64_t channel_count) {
+extern "C" __global__ AICORE void sdma_warmup_kernel_0_mix_aiv(
+    __gm__ uint8_t *workspace, __gm__ uint8_t *status, uint64_t channel_count, __gm__ uint8_t *
+) {
     simpler::warm_sdma_channels(workspace, status, static_cast<uint32_t>(channel_count));
 }

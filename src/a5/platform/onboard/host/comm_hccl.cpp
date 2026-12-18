@@ -63,6 +63,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <new>
 #include <map>
 #include <set>
 #include <optional>
@@ -87,6 +88,7 @@
 #endif
 #include "pto/comm/async/rdma/rdma_workspace_manager.hpp"
 #include "platform_comm/sdma_workspace_onboard.h"
+#include "sdma_cmo_workspace.h"
 
 // Thin wrappers around the HCCL public APIs we use. Kept as a translation
 // layer in case we need to swap (e.g., InitConfig variant) later.
@@ -1004,21 +1006,74 @@ static std::string domain_barrier_tag(uint64_t allocation_id, const char *phase)
     return std::string("alloc_") + std::to_string(allocation_id) + "_" + phase;
 }
 
-extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
+namespace {
+// Domains borrow only the ISA view. The CCE producer has its own SQ cursors.
+struct A5SdmaOwner {
+    void *isa = nullptr;
+    SdmaCmoWorkspaceManager cmo;
 
-// The warmup walks the ISA channel groups only when the runner owns a workspace.
-extern "C" uint32_t dma_workspace_channel_count(void) { return pto::comm::sdma::kSdmaMaxChannelGroups; }
+    int release() {
+        if (!cmo.finalize()) return COMM_RECLAMATION_UNCONFIRMED;
+        return sdma_workspace_onboard::release(isa);
+    }
+};
+}  // namespace
 
-extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
-    return sdma_workspace_onboard::provision(required_mask, addr_out, count, handle_out);
+extern "C" uint32_t dma_workspace_supported_mask(void) { return kSdmaWorkspaceBit | kSdmaCmoBit; }
+
+extern "C" uint32_t dma_workspace_channel_count(const void *handle) {
+    const auto *owner = static_cast<const A5SdmaOwner *>(handle);
+    return pto::comm::sdma::kSdmaMaxChannelGroups + owner->cmo.channel_count();
 }
 
-extern "C" int dma_workspace_release(void *handle) { return sdma_workspace_onboard::release(handle); }
+extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
+    if (!addr_out || !handle_out || count < 0) return -1;
+    *handle_out = nullptr;
+    std::fill_n(addr_out, count, 0);
+    if (!required_mask) return 0;
+    const bool cmo = (required_mask & kSdmaCmoBit) != 0;
+    if ((required_mask & ~dma_workspace_supported_mask()) || !(required_mask & kSdmaWorkspaceBit) ||
+        count <= (cmo ? DMA_WORKSPACE_SDMA_CMO : DMA_WORKSPACE_SDMA))
+        return -1;
 
-extern "C" void dma_workspace_abandon_after_reset(void *handle) { sdma_workspace_onboard::abandon_after_reset(handle); }
+    std::unique_ptr<A5SdmaOwner> owner(new (std::nothrow) A5SdmaOwner);
+    if (!owner) return -1;
+    const int rc = sdma_workspace_onboard::provision(kSdmaWorkspaceBit, addr_out, count, &owner->isa);
+    if (rc != 0) {
+        if (owner->isa) *handle_out = owner.release();
+        return rc;
+    }
+    if (cmo && !owner->cmo.init()) {
+        LOG_ERROR("A5 CMO queue initialization failed");
+        addr_out[DMA_WORKSPACE_SDMA] = 0;
+        if (owner->release() != 0) {
+            *handle_out = owner.release();
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
+        return -1;
+    }
+    if (cmo) addr_out[DMA_WORKSPACE_SDMA_CMO] = owner->cmo.address();
+    *handle_out = owner.release();
+    return 0;
+}
 
-extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *owner) {
-    h->sdma_workspace = sdma_workspace_onboard::view(owner);
+extern "C" int dma_workspace_release(void *handle) {
+    auto *owner = static_cast<A5SdmaOwner *>(handle);
+    if (!owner) return 0;
+    if (owner->release() != 0) return COMM_RECLAMATION_UNCONFIRMED;
+    delete owner;
+    return 0;
+}
+
+extern "C" void dma_workspace_abandon_after_reset(void *handle) {
+    std::unique_ptr<A5SdmaOwner> owner(static_cast<A5SdmaOwner *>(handle));
+    if (owner) sdma_workspace_onboard::abandon_after_reset(owner->isa);
+}
+
+extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *handle) {
+    const auto *owner = static_cast<const A5SdmaOwner *>(handle);
+    h->sdma_workspace =
+        owner && !owner->cmo.reclamation_unconfirmed() ? sdma_workspace_onboard::view(owner->isa) : CommWorkspace{};
 }
 
 static uint32_t compiled_comm_workspaces() {

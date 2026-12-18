@@ -566,6 +566,7 @@ int simpler_init(
 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
+    if (env.sdma_cmo) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (const int status = validate_program_init_capacity(env); status != 0) return status;
 
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);

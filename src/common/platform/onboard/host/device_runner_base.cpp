@@ -40,6 +40,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <type_traits>
 #include <sstream>
 #include <string_view>
 
@@ -2533,11 +2534,11 @@ int DeviceRunnerBase::configure_aicore_op_timeout() {
     return 0;
 }
 
-int DeviceRunnerBase::ensure_device_initialized() {
+int DeviceRunnerBase::ensure_device_initialized(bool sdma_cmo) {
     if (execution_mode_latch().is_kernel()) {
         return validate_kernel_context_ready();
     }
-    return initialize_program_device();
+    return initialize_program_device(sdma_cmo);
 }
 
 int DeviceRunnerBase::validate_kernel_context_ready() {
@@ -2549,7 +2550,7 @@ int DeviceRunnerBase::validate_kernel_context_ready() {
     return enter_run_thread();
 }
 
-int DeviceRunnerBase::initialize_program_device() {
+int DeviceRunnerBase::initialize_program_device(bool sdma_cmo) {
     // Attach the current thread to the device (device_id_ was set in
     // attach_current_thread() during simpler_init) and create the persistent
     // AICPU/AICore streams. Streams live for the DeviceRunner's lifetime and
@@ -2609,7 +2610,7 @@ int DeviceRunnerBase::initialize_program_device() {
 
     // Before the AICPU init launch: that launch is what publishes the workspace
     // addresses, and it happens once.
-    rc = ensure_dma_workspace_provisioned();
+    rc = ensure_dma_workspace_provisioned(sdma_cmo);
     if (rc != 0) return rc;
 
     rc = ensure_aicpu_initialized(stream_aicpu_);
@@ -3459,23 +3460,14 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     return state;
 }
 
-int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
+int DeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
     if (dma_workspace_handle_ != nullptr) {
         return dma_workspace_failed_ ? COMM_RECLAMATION_UNCONFIRMED : 0;
     }
-    const uint32_t required_mask = dma_workspace_supported_mask();
-    if (required_mask == 0) {
-        return 0;
-    }
-    // Each backend's opaque owner supports one provider. Reject multiple engines
-    // until the provision/release interface can represent their separate owners.
-    if ((required_mask & (required_mask - 1)) != 0) {
-        LOG_ERROR(
-            "dma workspace: mask=0x%x names %d engines; one handle owns one provider", required_mask,
-            __builtin_popcount(required_mask)
-        );
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    }
+    const uint32_t supported = dma_workspace_supported_mask();
+    if (sdma_cmo && !(supported & kSdmaCmoBit)) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    const uint32_t required_mask = sdma_cmo ? supported : (supported & ~kSdmaCmoBit);
+    if (required_mask == 0) return 0;
 
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
         dma_workspace_addr_[kind] = 0;
@@ -3522,7 +3514,7 @@ int DeviceRunnerBase::launch_sdma_warmup_kernel(const void *binary, size_t size)
         LOG_WARN("sdma warmup: no warmup ELF supplied; the first TPREFETCH_ASYNC will pay the cold control path");
         return 0;
     }
-    const uint32_t channel_count = dma_workspace_channel_count();
+    const uint32_t channel_count = dma_workspace_channel_count(dma_workspace_handle_);
     const uint64_t workspace = dma_workspace_addr_[DMA_WORKSPACE_SDMA];
     if (channel_count == 0 || workspace == 0) {
         LOG_INFO("sdma warmup: no channels or no workspace address; skipping");
@@ -3566,8 +3558,13 @@ int DeviceRunnerBase::launch_sdma_warmup_kernel(const void *binary, size_t size)
         uint64_t workspace;
         uint64_t status;
         uint64_t channel_count;
+        uint64_t cmo_workspace;
     };
-    Args args = {workspace, reinterpret_cast<uint64_t>(status_dev), channel_count};
+    static_assert(std::is_trivially_copyable_v<Args> && std::is_standard_layout_v<Args>);
+    static_assert(sizeof(Args) == 32 && offsetof(Args, cmo_workspace) == 24);
+    Args args = {
+        workspace, reinterpret_cast<uint64_t>(status_dev), channel_count, dma_workspace_addr_[DMA_WORKSPACE_SDMA_CMO]
+    };
     rtArgsEx_t rt_args;
     std::memset(&rt_args, 0, sizeof(rt_args));
     rt_args.args = &args;

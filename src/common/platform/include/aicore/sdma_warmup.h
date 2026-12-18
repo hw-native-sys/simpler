@@ -17,13 +17,21 @@
 
 namespace simpler {
 
-// The vector-only entries include <pto/pto-inst.hpp> first. Each AIV visits
-// a disjoint set of channels, with one cache line per result.
-static inline AICORE void warm_sdma_channels(__gm__ uint8_t *workspace, __gm__ uint8_t *status, uint32_t count) {
+// Both vector-only entries include <pto/pto-inst.hpp> before this header.
+struct WarmIsaChannel {
+    AICORE bool operator()(__gm__ uint8_t *workspace, uint32_t channel) const {
+        // Sync ID 0 is local to this AIV. Each call drains the doorbell flag pair.
+        return pto::comm::sdma::detail::WarmupSdmaControlPathForAiv(workspace, channel, 0U);
+    }
+};
+
+// Each AIV visits a disjoint set of channels, with one cache line per result.
+template <typename WarmChannel = WarmIsaChannel>
+static inline AICORE void
+warm_sdma_channels(__gm__ uint8_t *workspace, __gm__ uint8_t *status, uint32_t count, WarmChannel warm_channel = {}) {
     const uint32_t stride = static_cast<uint32_t>(get_block_num());
     for (uint32_t channel = static_cast<uint32_t>(get_block_idx()); channel < count; channel += stride) {
-        // Sync ID 0 is local to this AIV. Each call drains the doorbell flag pair.
-        const bool warmed = pto::comm::sdma::detail::WarmupSdmaControlPathForAiv(workspace, channel, 0U);
+        const bool warmed = warm_channel(workspace, channel);
         auto *slot = reinterpret_cast<__gm__ uint32_t *>(status + channel * kSdmaWarmupStatusStrideBytes);
         *slot = warmed ? kSdmaWarmupStatusOk : kSdmaWarmupStatusFailed;
         pipe_barrier(PIPE_ALL);
