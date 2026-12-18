@@ -158,7 +158,7 @@ def check_layer(binding, layer, *, combine=False):
     attention = _members(devices, [core for core in range(30) if core % 3 != 2])
 
     def stage(name, members):
-        return _stage(Path(f"{binding.capture_prefix}-{name}"), members, terminal=name in ("ffn", "combine"))
+        return _stage(Path(f"{binding.capture_prefix}-{name}"), members, terminal=name in ("output_ffn", "combine"))
 
     if layer in (2, 14, 20, 24):
         projection = check_projection(
@@ -195,6 +195,6 @@ def check_layer(binding, layer, *, combine=False):
     if layer == 25:
         _sequence(Path(binding.capture_prefix + "-c1_reuse_fa"), devices, fetch_attention)
     if combine:
-        _ordered([stage("ffn", full), stage("combine", dense)])
+        _ordered([stage("output_ffn", full), stage("combine", dense)])
         for name in ("x", "pre_mix"):
             assert [(ep.child, ep.core) for ep in binding.outputs[name]] == [(r % 4, r // 4) for r in range(80)]

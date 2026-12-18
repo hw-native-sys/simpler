@@ -19,7 +19,6 @@ from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pa
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
-from tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.layout import ARENA_BYTES
 
 
 @dataclass
@@ -33,13 +32,12 @@ class Binding:
     outputs: dict
     frames: tuple
 
-    def register(self, worker, qa_programs, fixture_callable):
-        qa_handles = {count: worker.register(callable) for count, callable in qa_programs.items()}
-        return qa_handles, worker.register(fixture_callable)
+    def register(self, worker, qa_program, fixture_callable):
+        return worker.register(qa_program), worker.register(fixture_callable)
 
     def launch(self, orch, handles, config):
-        qa_handles, fixture_handle = handles
-        qr = self.qa.launch(orch, qa_handles, config)
+        qa_handle, fixture_handle = handles
+        qr = qa_norm.invoke(orch, qa_handle, self.qa, config)
         tasks = []
         for child, arenas in enumerate(self.fixture):
             task = TaskArgs()
@@ -48,13 +46,13 @@ class Binding:
             task.add_scalar(child)
             for word in pack_core_list(self.cores[child]):
                 task.add_scalar(word)
-            task.add_dep(*qr)
+            task.add_dep(qr)
             tasks.append(task)
         fixture = orch.submit_next_level_group(fixture_handle, tasks, config, workers=list(range(4)))
-        return dict(qr_dependencies=(*qr, fixture), weight_dependencies=(fixture,), k_dependencies=(fixture,))
+        return dict(qr_dependencies=(qr, fixture), weight_dependencies=(fixture,), k_dependencies=(fixture,))
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None):
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None, global_offset=0):
     devices = tuple(device_ids)
     memories = require_die(worker, devices)
     fixture_offset = offset + 0x10000
@@ -66,7 +64,6 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None
         child = owner % 4
         core = cores[child][owner // 4]
         base = memories[child].get_base_addr(coreid=core)
-        writes.append((f"qa[{owner}]", Endpoint(base + offset, ARENA_BYTES, child, core, devices[child])))
         norm_input[owner] = Endpoint(base + fixture_offset, 1024, child, core, devices[child])
         norm[owner] = Endpoint(base + fixture_offset + 1024, 1024, child, core, devices[child])
         writes.extend(((f"norm_input[{owner}]", norm_input[owner]), (f"norm_output[{owner}]", norm[owner])))
@@ -83,14 +80,22 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None
             uploads.extend(
                 ((latent_input.address, inputs["k_inputs"]["x"].tobytes()), (latent.address, bytes([0xA5]) * 8192))
             )
-    host_binding.validate(memories, devices, live=(), writes=writes)
-    qa = qa_norm.deploy(
+    qa = qa_norm.prepare(
         worker,
         dict(qa=np.full((8, 1280), 0x3F80, "<u2"), gamma=inputs["q_inputs"]["qr"][0]),
         device_ids=devices,
-        workspace_offset=offset,
+        global_offset=global_offset,
         cores=cores,
     )
+    live = []
+    for rank in range(80):
+        child = rank % 4
+        core = cores[child][rank // 4]
+        arena = host_binding.tensor_endpoint(
+            qa["windows"][child][core], memories[child], child=child, core=core, device_id=devices[child]
+        )
+        live.append((f"qa[{rank}]", arena))
+    host_binding.validate(memories, devices, live=live, writes=writes)
     for address, payload in uploads:
         upload(worker, address, payload)
     fixture = tuple(
@@ -129,7 +134,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0, placement=None
         ],
     )
     k_source = dict(owner=64, endpoint=latent, rows=8, cols=512, row_stride=1024, dtype="bf16", ready_after_task=1)
-    for name, endpoint in writes:
+    for name, endpoint in live + writes:
         frames.append(
             dict(
                 name=name,

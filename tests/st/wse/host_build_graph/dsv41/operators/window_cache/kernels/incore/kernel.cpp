@@ -14,6 +14,7 @@
 #include "../../../../common/linx_core_context.h"
 
 #include "cache_quant.h"
+#include "../../../../common/peer.h"
 #include "../../../../common/indices.h"
 
 namespace {
@@ -137,17 +138,28 @@ void prepare_cache_shard(
 
 }  // namespace dsv41
 extern "C" void kernel_entry(int64_t *args) {
-    const auto bytes = [](int64_t arg) {
-        const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
-        return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
+    auto tensor = [&](unsigned index) -> const Tensor & {
+        return *reinterpret_cast<const Tensor *>(args[index]);
+    };
+    auto bytes = [&](unsigned index) {
+        const auto &t = tensor(index);
+        return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
     };
     const unsigned rank = args[4], pe = get_pe_id();
     const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[5]));
+    auto *frame = bytes(3);
+    auto *kv = frame, *rotation = frame + 16384;
+    if (args[6] & 1) kv = bytes(0);
+    else peer::copy_tensor(tensor(0), kv, pe);
+    if (args[6] & 2) rotation = bytes(1);
+    else peer::copy_tensor(tensor(1), rotation, pe);
+    peer::copy_tensor(tensor(2), frame + 18432, pe);
+    pipe_sync();
     operator_linx::invoke(args, [&] {
         dsv41::prepare_cache_shard(
-            80 + rank, pe, reinterpret_cast<const float *>(bytes(args[0])),
-            reinterpret_cast<const float *>(bytes(args[1])), reinterpret_cast<const Bf16 *>(bytes(args[2])),
-            bytes(args[3]), rms_epsilon
+            80 + rank, pe, reinterpret_cast<const float *>(kv), reinterpret_cast<const float *>(rotation),
+            reinterpret_cast<const Bf16 *>(frame + 18432), frame + 18688, rms_epsilon
         );
     });
+    pipe_sync();
 }

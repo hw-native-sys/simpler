@@ -10,6 +10,7 @@
  */
 #include <pto/pto-inst.hpp>
 #include "sram_args.h"
+#include "../../../../common/peer.h"
 #include "tensor.h"
 #include "../../../../common/mx_quant.h"
 #include "../../../../common/linx_core_context.h"
@@ -98,21 +99,33 @@ void prepare_qr_shards(
 
 extern "C" void kernel_entry(int64_t *args) {
     const auto &qa_input = *reinterpret_cast<const Tensor *>(args[0]);
-    const auto &arena = *reinterpret_cast<const Tensor *>(args[1]);
+    const auto &weights = *reinterpret_cast<const Tensor *>(args[1]);
+    const auto &arena = *reinterpret_cast<const Tensor *>(args[2]);
     const unsigned core = get_core_id(args);
-    wse::SramView qa_view, local;
-    if (!wse::make_sram_view(args, qa_input, qa_view, core) || !wse::make_sram_view(args, arena, local, core))
-        __builtin_trap();
-    const unsigned rank = args[2], pe = get_pe_id(args);
-    const bool publish_bf16 = args[3] != 0;
+    wse::SramView local;
+    if (!wse::make_sram_view(args, arena, local, core)) __builtin_trap();
+    const unsigned rank = args[3], pe = get_pe_id(args);
+    const bool publish_bf16 = args[4] != 0, distributed = args[5] != 0;
     auto *base = reinterpret_cast<uint8_t *>(local.address);
+    auto *source = base;
+    if (distributed) {
+        wse::SramView qa_view;
+        if (!wse::make_sram_view(args, qa_input, qa_view, core)) __builtin_trap();
+        source = reinterpret_cast<uint8_t *>(qa_view.address);
+    } else {
+        peer::copy_tensor(qa_input, source, pe);
+    }
+    using namespace qa_norm_layout;
+    peer::copy_tensor(weights, base + qa_norm_layout::gamma, pe);
+    if (!publish_bf16) peer::zero_bytes(base + qr, qr_bytes, pe);
+    constexpr unsigned end = qr_scales + qr_scales_bytes;
+    peer::zero_bytes(base + end, ArenaBytes - end, pe);
+    pipe_sync();
     operator_linx::invoke(args, [&] {
-        using namespace qa_norm_layout;
         dsv41::prepare_qr_shards(
-            rank, pe, reinterpret_cast<__bf16 *>(qa_view.address), reinterpret_cast<__bf16 *>(base),
-            publish_bf16 ? reinterpret_cast<__bf16 *>(base + qr - qa_norm_layout::gamma) : nullptr,
-            reinterpret_cast<__fp8_e4m3 *>(base + qr_codes - qa_norm_layout::gamma),
-            reinterpret_cast<__fp8_e8m0 *>(base + qr_scales - qa_norm_layout::gamma)
+            rank, pe, reinterpret_cast<__bf16 *>(source), reinterpret_cast<__bf16 *>(base + qa_norm_layout::gamma),
+            publish_bf16 ? reinterpret_cast<__bf16 *>(base + qr) : nullptr,
+            reinterpret_cast<__fp8_e4m3 *>(base + qr_codes), reinterpret_cast<__fp8_e8m0 *>(base + qr_scales)
         );
     });
 }

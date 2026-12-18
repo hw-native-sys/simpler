@@ -36,12 +36,12 @@ def _read(worker, address, size):
         worker.release_buffer(host)
 
 
-def _outputs(deployment):
+def _outputs(worker, deployment):
     result = {}
-    for name, views in deployment.output_bindings().items():
+    for name, views in program.output_bindings(worker, deployment).items():
         values = []
-        for address, size in views:
-            raw = _read(deployment.worker, address, size)
+        for endpoint in views:
+            raw = _read(worker, endpoint.address, endpoint.nbytes)
             if name in ("codes", "scales"):
                 value = np.frombuffer(raw, "u1").reshape(8, -1)
             elif name == "ffn_coeff":
@@ -57,35 +57,68 @@ def _outputs(deployment):
     return result
 
 
-def _invalidate_previous_result(deployment):
+def _invalidate_previous_result(worker, deployment):
     """Poison each reused producer and final shard before resubmission."""
     partial = np.full((8, 5120), np.nan, dtype="<f4").tobytes()
     for rank in range(64):
-        upload(deployment.worker, deployment.addresses[rank] + layout.PARTIAL, partial)
-    for address, size in deployment.output_bindings()["attention_out"]:
-        upload(deployment.worker, address, b"\xff" * size)
+        upload(worker, deployment["windows"][rank % 4][rank // 4] + layout.PARTIAL, partial)
+    for endpoint in program.output_bindings(worker, deployment)["attention_out"]:
+        upload(worker, endpoint.address, b"\xff" * endpoint.nbytes)
 
 
-def _check_reduce_scatter(deployment, shards):
-    """Check the full FP32 producer order and the two 32-column slices of every owner."""
+def _check_reduce_scatter(worker, deployment, shards):
+    """Check actual native peer directories and the complete FP32 producer order."""
     assert np.isfinite(shards).all(), "WO output was not refreshed"
     assert shards.shape == (80, 8, 64)
-    binding = deployment.bindings[0]
-    assert binding.publications == (None,) * 64
     total = np.zeros((8, 5120), dtype="<f4")
-    # Check every consumer's actual peer table, including the direct SRAM bit.
+    tables = tuple(
+        _read(worker, row[core] + layout.ARENA, 64 * 40) for row in deployment["windows"] for core in range(20)
+    )
     for rank in range(64):
-        child, core = deployment.placement[rank]
-        source = deployment.addresses[rank] + layout.PARTIAL
-        for table in binding.payloads:
+        child, core = deployment["placement"][rank]
+        source = deployment["windows"][child][rank // 4] + layout.PARTIAL
+        for table in tables:
             entry = struct.unpack_from("<QQQIIII", table, rank * struct.calcsize("<QQQIIII"))
-            assert entry == (source.base, 0, total.nbytes, deployment.device_ids[child], core, 1, 0)
-        payload = _read(deployment.worker, source, total.nbytes)
+            assert entry == (source.base, 0, total.nbytes, deployment["device_ids"][child], core, 1, 0)
+        payload = _read(worker, source, total.nbytes)
         partial = np.frombuffer(payload, dtype="<f4").reshape(total.shape)
         assert np.isfinite(partial).all(), f"WO partial {rank} was not refreshed"
         total += partial
     expected = bf16(total).reshape(8, 80, 64).transpose(1, 0, 2)
     np.testing.assert_array_equal(shards, expected)
+
+
+def _save_fields(worker, deployment, inputs, path):
+    """Save complete copied operands and real source descriptors for numerical diagnosis."""
+    fields = {}
+    sizes = dict(codes=32768, scales=1024, wa=524288, sa=16384, wb=655360, sb=20480, partial=163840, out=1024)
+    offsets = dict(
+        codes=layout.CODES,
+        scales=layout.SCALES,
+        wa=layout.WA,
+        sa=layout.SA,
+        wb=layout.WB,
+        sb=layout.SB,
+        partial=layout.PARTIAL,
+        out=layout.OUT,
+    )
+    for name, size in sizes.items():
+        fields[f"device_{name}"] = np.frombuffer(_read(worker, deployment["windows"][0][0] + offsets[name], size), "u1")
+    fields["host_codes"] = np.asarray(inputs["codes"]).reshape(8, 8, 4096)[:, 0].copy().view("u1").reshape(-1)
+    fields["host_scales"] = np.asarray(inputs["scales"]).reshape(8, 8, 128)[:, 0].copy().view("u1").reshape(-1)
+    fields["host_wa"] = np.asarray(inputs["wa"])[0, :4].transpose(1, 0, 2).copy().reshape(-1)
+    fields["host_sa"] = np.asarray(inputs["sa"])[0, :, :128, :].transpose(1, 0, 2).copy().reshape(-1)
+    fields["host_wb"] = np.asarray(inputs["wb"])[:, :128, :].transpose(1, 0, 2).copy().reshape(-1)
+    fields["host_sb"] = np.asarray(inputs["sb"])[:2].transpose(1, 0, 2).copy().reshape(-1)
+    from ...common.fixed_global_regions import native_span  # noqa: PLC0415
+
+    fields["source_spans"] = np.asarray(
+        [native_span(deployment["inputs"][0][name]) for name in ("wa", "sa", "wb", "sb")], dtype="<u8"
+    )
+    fields["destination_spans"] = np.asarray(
+        [(deployment["windows"][0][0].base + offsets[name], size) for name, size in sizes.items()], dtype="<u8"
+    )
+    np.savez_compressed(path, **fields)
 
 
 def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
@@ -104,25 +137,33 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
+        deployment = None
+
         def run(inputs):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                build_dir=work / "communication-build",
-                pto_isa_root=None,
-                device_ids=device_ids,
-            )
+            nonlocal deployment
+            if deployment is None:
+                deployment = program.prepare(
+                    worker,
+                    inputs,
+                    device_ids=device_ids,
+                )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
             if repetition:
-                _invalidate_previous_result(deployment)
-            deployment.launch(entry, config=config).wait(timeout=600)
-            values = _outputs(deployment)
-            _check_reduce_scatter(deployment, values["attention_out"])
+                _invalidate_previous_result(worker, deployment)
+            run_handle, registrations = program.launch(worker, compiled, deployment, config=config, group_id=0)
+            try:
+                run_handle.wait(timeout=600)
+            finally:
+                for registration in reversed(registrations):
+                    worker.unregister(registration)
+            values = _outputs(worker, deployment)
+            if not np.any(values["attention_out"]):
+                _save_fields(worker, deployment, inputs, work / "wo-projection-fields.npz")
+            _check_reduce_scatter(worker, deployment, values["attention_out"])
             return values
 
         def compare(actual, expected=None, *, final_check=None):

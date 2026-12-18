@@ -9,7 +9,7 @@
 
 """Bounded native Tensor edges between resident producers and consumers.
 
-This backend helper has no source kernel-lib counterpart. It binds metadata;
+The binding carries metadata.
 PTO movement remains in tensor_transfer.cpp and peer.copy_bytes. Consumers
 read visible SRAM directly. Only remote domains need an explicit read grant
 on a source-owned GM page. Reuse waits for every consumer completion.

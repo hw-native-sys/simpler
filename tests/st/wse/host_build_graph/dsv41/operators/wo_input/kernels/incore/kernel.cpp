@@ -35,9 +35,7 @@ template <bool Rotate>
     TSTORE(destination, packed);
 }
 
-static void pack_wo_head(unsigned rank, unsigned pe, Bf16 *heads, float *rotation_base, uint8_t *packet_base) {
-    if (rank >= 64) return;
-    uint8_t *packet = packet_base + (rank % 8) * 4224;
+static void pack_wo_head(unsigned pe, Bf16 *heads, float *rotation_base, uint8_t *packet) {
     for (unsigned t = 2 * pe; t < 2 * (pe + 1); ++t) {
         const float *rotation = rotation_base + 64 * t;
         for (unsigned col = 0; col < kWidth; col += kChunk) {
@@ -49,43 +47,39 @@ static void pack_wo_head(unsigned rank, unsigned pe, Bf16 *heads, float *rotatio
         }
     }
 }
-static void collect_wo_heads(
-    unsigned rank, unsigned pe, uint8_t *packet_base, uint32_t *prefix, uint8_t *codes_base, uint8_t *scales_base,
-    const peer::Group &lane, const wse::BlockGroup &block
-) {
-    if (rank >= 64) return;
-    auto *packet = packet_base;
-    exchange::allgather_inplace(lane, pe, prefix, packet);
-    block.sync();
-    for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
-        for (unsigned h = 0; h < 8; ++h) {
-            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + 4224 * h + 512 * t, 512);
-            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + 4224 * h + 4096 + 16 * t, 16);
-        }
-}
-
 }  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = reinterpret_cast<uint8_t *>(reinterpret_cast<Tensor *>(args[0])->buffer.addr) +
-                  reinterpret_cast<Tensor *>(args[0])->start_offset;
-    const unsigned phase = args[3], rank = args[4], pe = get_pe_id();
+    auto bytes = [&](unsigned index) {
+        const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
+        return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
+    };
+    auto *arena = bytes(0);
+    const unsigned pe = get_pe_id();
+    auto group = wse::init_group(args, args[18]);
     auto block = wse::init_block_group(args);
-    if (phase == 27)
-        pack_wo_head(
-            rank, pe, reinterpret_cast<Bf16 *>(arena + layout::HEADS),
-            reinterpret_cast<float *>(arena + layout::ROTATION), arena + layout::PACKET
-        );
-    else {
-        const unsigned local_group = rank / 32;
-        auto barrier = wse::init_group(args, local_group * 4 + pe);
-        auto *tensor = reinterpret_cast<Tensor *>(args[1]);
-        auto *table = reinterpret_cast<const peer::Endpoint *>(
-            reinterpret_cast<const uint8_t *>(tensor->buffer.addr) + tensor->start_offset
-        );
-        auto lane = peer::mixed_group(arena + layout::PACKET, 33792, rank % 8, 8, table, args[5], &barrier);
-        collect_wo_heads(
-            rank, pe, arena + layout::PACKET, reinterpret_cast<uint32_t *>(arena + layout::PREFIX),
-            arena + layout::CODES, arena + layout::SCALES, lane, block
-        );
-    }
+    pipe_sync();
+    group.sync();
+    auto head = [&](unsigned token, uint64_t) {
+        return bytes(2 + token);
+    };
+    exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
+    pipe_sync();
+    block.sync();
+    pack_wo_head(
+        pe, reinterpret_cast<Bf16 *>(arena + layout::HEADS), reinterpret_cast<float *>(bytes(1)), arena + layout::PACKET
+    );
+    // All input reads are complete and all eight packets in each head group are ready.
+    pipe_sync();
+    group.sync();
+    auto codes = [&](unsigned source, uint64_t) {
+        return bytes(10 + source);
+    };
+    auto scales = [&](unsigned source, uint64_t) {
+        return bytes(10 + source) + 4096;
+    };
+    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{512}, codes, arena + layout::CODES);
+    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{16}, scales, arena + layout::SCALES);
+    pipe_sync();
+    group.sync();
 }

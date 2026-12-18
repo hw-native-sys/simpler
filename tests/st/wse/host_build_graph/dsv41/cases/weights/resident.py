@@ -145,8 +145,8 @@ def _generation(
     device_ids=(0, 1, 2, 3),
 ):
     operands = fixture(41080 + generation)
-    binding = hc_program.deploy(
-        worker, (operands, "fixed_batch"), workspace_offset=0, global_offset=64 * 1024 * 1024, device_ids=device_ids
+    binding = hc_program.prepare(
+        worker, (operands, "fixed_batch"), global_offset=64 * 1024 * 1024, device_ids=device_ids
     )
     endpoints = binding.output_endpoints["norm"]
     source = _source(worker, endpoints)

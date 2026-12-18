@@ -4,14 +4,11 @@ The source deployment uses 4 reticles × 30 Cores, with 4 PEs per Core. Each ent
 
 ## Task completion
 
-Kernel-lib `7ac79f42060231d9b320d50587ae83337497b235` uses
-`dsv41_task_barrier` (139) to join PE0 across the source scope after each
-Core has joined its producer PEs. In native HBG, all four Devices submit
-one grouped producer. Within a Run, each reader uses `TaskArgs.add_dep`
-on that group's completion. Across Runs, `RunHandle.wait()` finishes the
-producer and its cleanup before the consumer binds storage. Device-local
-Group IDs remain independent. Source 139 has no device payload or native
-child registration. Native Gate child 139 is unrelated.
+Within a Simpler Run, a consumer of another grouped dispatch uses
+`TaskArgs.add_dep` on its completion. Inside a native graph, use
+`set_dependencies` for local ordering and Group rendezvous for remote
+visibility and final consumption. Independent Runs must establish
+producer completion before consumers access the same storage.
 
 With synchronization recording enabled, [task_barrier.py](task_barrier.py)
 checks physical participants and paired kernel end and begin events across
@@ -56,27 +53,27 @@ for `gather_rows`. The next field begins at byte 320.
 
 ## Representative source layers and LM Head
 
-- [l0_swa](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l0_swa/tensor-shapes.md)
-- [l20_c1_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l20_c1_full/tensor-shapes.md)
-- [l24_c1_reindex](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l24_c1_reindex/tensor-shapes.md)
-- [l25_c1_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l25_c1_reuse/tensor-shapes.md)
-- [l2_c2_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l2_c2_full/tensor-shapes.md)
-- [l3_c2_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md)
-- [lm_head](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/lm_head/tensor-shapes.md)
+- [l0_swa](../layers/l0_swa/tensor-shapes.md)
+- [l20_c1_full](../layers/l20_c1_full/tensor-shapes.md)
+- [l24_c1_reindex](../layers/l24_c1_reindex/tensor-shapes.md)
+- [l25_c1_reuse](../layers/l25_c1_reuse/tensor-shapes.md)
+- [l2_c2_full](../layers/l2_c2_full/tensor-shapes.md)
+- [l3_c2_reuse](../layers/l3_c2_reuse/tensor-shapes.md)
+- [lm_head](../layers/lm_head/tensor-shapes.md)
 
 ## Additional source scenarios
 
 - [Indexer Q and Weights](../indexer_qw/tensor-shapes.md)
 - [Resident LI chain](../li_chain/tensor-shapes.md)
 
-- [c1_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_cache_writeback/tensor-shapes.md)
-- [c1_candidate_capacity](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_candidate_capacity/tensor-shapes.md)
-- [c1_reindex_history](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_reindex_history/tensor-shapes.md)
-- [c2_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cache_writeback/tensor-shapes.md)
-- [c2_compressor_two_batches](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_compressor_two_batches/tensor-shapes.md)
-- [c2_cross_page_top512](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cross_page_top512/tensor-shapes.md)
-- [expert_skew_empty](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/expert_skew_empty/tensor-shapes.md)
-- [wo_mx32_boundary](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/wo_mx32_boundary/tensor-shapes.md)
+- [c1_cache_writeback](../c1_cache_writeback/tensor-shapes.md)
+- [c1_candidate_capacity](../c1_candidate_capacity/tensor-shapes.md)
+- [c1_reindex_history](../layers/l24_c1_reindex/tensor-shapes.md)
+- [c2_cache_writeback](../c2_cache_writeback/tensor-shapes.md)
+- [c2_compressor_two_batches](../c2_compressor/tensor-shapes.md)
+- [c2_cross_page_top512](../c2_retrieval/tensor-shapes.md)
+- [expert_skew_empty](../ffn/tensor-shapes.md)
+- [wo_mx32_boundary](../wo_projection/tensor-shapes.md)
 
 ## Coordinates, encoding and runtime addresses
 
@@ -114,4 +111,4 @@ published GM interval. Wait for all readers before reusing their input.
 
 ## Single-entry expert fusion
 
-Six backbone layers use models/dsv41/operators/ffn with sole entry ffn_entry. Up directly reuses the public 24/24/24/36 member lists, matching Gate; routed experts have 96 columns per Core, and the shared expert has 64 columns per Core and spans reticles. Down has logical Cores 0–79 each compute three routed experts, with 64 columns per expert per Core; Cores 80–119 compute the shared expert, with 128 columns per Core. Gate/Up, activation and quantization remain Tile-resident; communication reuses platform interfaces. All four stage synchronizations cover 480 PEs. Input/output dtypes, shapes and root Cores remain unchanged; internal offsets match the new contract routed80-shared40-fp32-v5. See [FFN tensor contract](../ffn/tensor-shapes.md).
+The six backbone layers reuse the [FFN deployment](../../operators/ffn/kernels/orchestration/deploy.h). Up directly reuses the public 24/24/24/36 member lists, matching Gate; routed experts have 96 columns per Core, and the shared expert has 64 columns per Core and spans reticles. Down has logical Cores 0–79 each compute three routed experts, with 64 columns per expert per Core; Cores 80–119 compute the shared expert, with 128 columns per Core. Gate/Up, activation and quantization remain Tile-resident; communication reuses platform interfaces. All four stage synchronizations cover 480 PEs. Input/output dtypes, shapes and root Cores remain unchanged; internal offsets match the new contract routed80-shared40-fp32-v5. See [FFN tensor contract](../ffn/tensor-shapes.md).

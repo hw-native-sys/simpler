@@ -11,11 +11,8 @@
 #pragma once
 namespace layout {
 constexpr unsigned HEADS = 0;
-constexpr unsigned ROTATION = 8192;
-constexpr unsigned PACKET = 10240;
-constexpr unsigned PREFIX = 44032;
-constexpr unsigned CODES = 44096;
-constexpr unsigned SCALES = 76864;
-constexpr unsigned ROOT = 77888;
-constexpr unsigned ARENA = 110656;
+constexpr unsigned PACKET = 8192;
+constexpr unsigned CODES = 12416;
+constexpr unsigned SCALES = 45184;
+constexpr unsigned ARENA = 46208;
 }  // namespace layout

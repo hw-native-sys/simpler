@@ -23,5 +23,6 @@ inline constexpr uint64_t KV_SCALES = 699712;
 inline constexpr uint64_t WKV = 699776;
 inline constexpr uint64_t SKV = 765312;
 inline constexpr uint64_t KV_SUM = 767360;
+inline constexpr uint64_t KV_ROTATION = 783744;
 inline constexpr uint64_t ARENA_BYTES = 785792;
 }  // namespace layout

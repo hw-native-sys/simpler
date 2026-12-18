@@ -45,7 +45,7 @@ or hardware cycle accuracy.
 | Observation | `src/wse/platform/sim/host/barrier_trace.h`; `simpler_setup/tools/wse/{barrier_records.py,group_trace.py,capture_export.py}` | Dispatch-owned runtime/Block/Group records, sync-only integration and Device/Core/PE Perfetto evidence. |
 | Build/tests | WSE Host CMake; `tests/st/wse/host_build_graph/groups/` | Build the service and exercise native compiled orchestration and in-core kernels. |
 
-No generic Python task-submission interface, A3/A5 runtime, kernel-lib source or
+No generic Python task-submission interface, A3/A5 runtime or
 PTO instruction implementation is modified for this feature. WSE user kernels,
 Host runtime and PE runtime must be rebuilt together after their context ABI changes.
 

@@ -9,8 +9,7 @@
 
 """Native mixed SRAM/GM collective metadata; caller owns arenas and lifetimes.
 
-This backend binding has no source kernel-lib counterpart. Sources are ordered
-physical endpoints. Producer completion precedes collective consumption and all
+Sources are ordered physical endpoints. Producer completion precedes collective consumption and all
 consumer completions precede reuse, as explicit caller task dependencies.
 """
 

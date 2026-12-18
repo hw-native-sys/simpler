@@ -25,7 +25,7 @@ and applies them to both frame validation and execution.
 | Sparse Attention, SWA and FA reuse | Local token, then half, then lane. Each row has 20 entries. |
 | C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with Fetch and Attention. |
 | Weights, Compressor, HC FFN, Engram, WO Projection and LM Head | Logical ranks filtered by child, preserving rank order. |
-| WO Input | All 30 local gather participants, including the 16 head Blocks. |
+| WO Input | A 30-Core placement row. The first 16 Blocks read the attention roots and pack the local heads. |
 | Gate and FFN | Expert ranks filtered by Worker child. Each phase selects its active ranks. |
 
 Retrieval and sparse attention accept `inputs["scope_owners"]` in logical
@@ -65,10 +65,19 @@ attention layouts unchanged.
 ## Host and orchestration contract
 
 Use `common/deployment.py` to validate rows and pack them in Block order.
-Each row occupies three 64-bit scalars with twelve 5-bit entries per scalar,
+Each packed row occupies three 64-bit scalars with twelve 5-bit entries per scalar,
 least significant entry first. Unused bits are zero. The Chip signature and
 argument count include these scalars. `common/core_placement.h` decodes them
-for launch placement and Group membership.
+for launch placement and Group membership. HC FFN, Gate and FFN use routing
+tables indexed by logical rank. Each entry encodes the physical owner as
+`30 * child + core`. A consumer reads the producer's directory even when its
+own placement differs.
+
+In the basic L0 graph each cross-Device Group ID has one membership throughout
+the submission. WO Input, attention, HC QA, Gate reduction, full-die transfers,
+WO Projection, HC FFN and KV use IDs 0 through 7, respectively. Gate dispatch
+and FFN share the full-die Group for ready and consumed barriers. Their peer
+tables still select the logical subset for each transfer.
 
 Keep tensor order, peer table indices, reduction order and output ownership
 logical. Allocate each local buffer on the mapped Core and pass the resulting

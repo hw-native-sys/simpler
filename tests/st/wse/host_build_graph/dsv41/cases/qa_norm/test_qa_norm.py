@@ -16,8 +16,11 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import qa_projection
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.layout import FIELDS
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -48,6 +51,7 @@ def check_dispatches(output, device_ids):
         sram = json.loads(path.with_name("wse_sram.json").read_text())
         devices.append(sram["device_id"])
         assert [(task["task_id"], task["block_num"]) for task in records["tasks"]] == [(0, 20)]
+        assert not records["tasks"][0]["waits"]
         for kind in ("KERNEL_BEGIN", "KERNEL_END"):
             observed = sorted(
                 (row["task_id"], row["block_idx"], row["core_id"], row["pe_id"])
@@ -58,14 +62,23 @@ def check_dispatches(output, device_ids):
     assert sorted(devices) == sorted(device_ids)
 
 
-@pytest.mark.parametrize("case", application.cases)
+@pytest.mark.parametrize("case", [*application.cases, "hc_sharded", "hc_boundary"])
 def test_qa_norm(request, tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
+    resident = case.startswith("hc_")
+    if resident:
+        order = (3, 1, 0, 2) if case == "hc_boundary" else (0, 1, 2, 3)
+        st_device_ids = tuple(sorted(st_device_ids)[index] for index in order)
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
     try:
-        handles = program.register(worker, st_platform, build_dir=tmp_path / "build")
+        handles = program.register(worker, st_platform, distributed=resident, build_dir=tmp_path / "build")
+        if resident:
+            producer = hc.register(worker, st_platform, build_dir=tmp_path / "hc")
         worker.init()
+        if resident:
+            check_resident(worker, producer, handles, st_device_ids, case[3:], tmp_path, requested_chip_level(request))
+            return
 
         def run(inputs):
             binding = application.deploy(worker, inputs, device_ids=st_device_ids)
@@ -90,7 +103,22 @@ def test_qa_norm(request, tmp_path, st_platform, st_device_ids, qa_norm_profile,
                     check_dispatches(output, st_device_ids)
 
             if verify_reuse:
-                codes_only = application.deploy(worker, inputs, device_ids=st_device_ids, publish_bf16=False)
+                arenas = tuple(arena.base for arena in binding.arenas)
+                program.update_inputs(worker, binding, application.golden.make_inputs("random"))
+                config.output_prefix = str(tmp_path / "changed-inputs")
+                program.launch(worker, handles, binding, config).wait(timeout=180)
+                changed_views = read_outputs(worker, binding)
+                errors, checked = application.final_checks["qa_norm_shards"]("random", changed_views)
+                assert checked > 0 and not errors, "\n".join(errors)
+                assert any(
+                    not np.array_equal(value, first_views["qr_codes"][rank])
+                    for rank, value in changed_views["qr_codes"].items()
+                )
+                assert tuple(arena.base for arena in binding.arenas) == arenas
+                program.update_inputs(worker, binding, inputs)
+                codes_only = binding
+                codes_only["publish_bf16"] = False
+                del codes_only["outputs"]["qr"]
                 assert set(codes_only.output_endpoints) == {"qr_codes", "qr_scales"}
                 qr_offset, qr_size = FIELDS["qr"]
                 unpublished_qr = Endpoint(codes_only.arenas[0] + qr_offset, qr_size, 0, 0, st_device_ids[0])
@@ -123,3 +151,43 @@ def test_qa_norm(request, tmp_path, st_platform, st_device_ids, qa_norm_profile,
         application.example(case, run, compare)
     finally:
         worker.close()
+
+
+def check_resident(worker, producer, handle, devices, case, directory, chip_level):
+    inputs = hc_golden.make_inputs(case)
+    gamma = application.golden.make_inputs("fixed_batch")["gamma"]
+    # The QA collective adds K64 panels in logical rank order before BF16 rounding.
+    front = hc_golden.compute(*inputs[0])
+    reference_qa = qa_projection(front["q"], front["qscale"], *inputs[0][-2:])
+    expected = application.golden.reference(dict(qa=reference_qa, gamma=gamma))
+    h = hc.prepare(worker, inputs, device_ids=devices)
+    q = program.prepare(
+        worker,
+        dict(qa=h["outputs"]["qa"], gamma=gamma),
+        global_offset=h["next_global_offset"],
+        device_ids=devices,
+        cores=h["cores"],
+    )
+    assert q.input_endpoints["qa"] == h.output_endpoints["qa"]
+    for child, cores in enumerate(h["cores"]):
+        args = program.arguments(q, child)
+        for core in cores:
+            source = h["outputs"]["qa"]["windows"][child][core]
+            bound = args.tensor(30 + core)
+            assert bound.buffer == source.buffer and bound.byte_offset == source.byte_offset
+            assert bound.shapes == source.shapes and bound.strides == source.strides
+            assert bound.dtype == source.dtype
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    for iteration in range(2):
+        config.output_prefix = str(directory / f"hc-{iteration}")
+        hc.launch(worker, producer, h, config).wait(timeout=1800)
+        output = directory / f"qa-{iteration}"
+        config.output_prefix = str(output)
+        program.launch(worker, handle, q, config).wait(timeout=180)
+        if chip_level:
+            check_dispatches(output, devices)
+        actual = read_outputs(worker, q)
+        assert actual.keys() == expected.keys()
+        for name, reference in expected.items():
+            np.testing.assert_array_equal(np.stack([actual[name][rank] for rank in range(80)]), reference)

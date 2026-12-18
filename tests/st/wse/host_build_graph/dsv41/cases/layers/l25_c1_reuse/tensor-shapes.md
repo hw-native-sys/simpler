@@ -1,6 +1,6 @@
 # l25_c1_reuse
 
-This document preserves the source model shapes and logical owner numbering. Source Plan commands refer to kernel-lib; native execution uses the sibling test entry. The migration report records the actual native Device/Core bindings and transport differences.
+The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
 ## Current 120-core deployment
 
@@ -14,9 +14,9 @@ five-Core group processes the private L25 window.
 Each of the remaining 15 C1 layers consumes the latest index and L20 compressed cache. L25 separately checks the provenance of the L24 IDs and L20 cache, as well as the L20 run identifier used by L24. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
 The existing `l25_c1_reuse` case runs the device and computes reference outputs from the same `LayerSample`. L25 `golden.py`
-converts inputs to logical arrays and reuses the math shared with standalone operators under `examples/dsv41/golden/`: mHC, Q/KV projection,
+converts inputs to logical arrays and reuses the math shared with standalone operators under `cases/common/golden/`: mHC, Q/KV projection,
 window update, C1 Reuse Attention, WO, and Gate. Activations, expert IDs, and weights from Gate
-feed four slots. The standalone case follows kernel-lib `7ac79f42060231d9b320d50587ae83337497b235`.
+feed four slots.
 Its Gate uses `DSV41_GATE_RECIPES_DISPATCH` for local routed rows with upward-rounded MX32 scales.
 Cross-rank requests use the sample’s prequantized FP8 and scale bytes. The shared slot retains OCP quantization
 and the original local request order. `DSV41_FFN_RECIPES_BF16` rounds Gate and Up to BF16 before SwiGLU.

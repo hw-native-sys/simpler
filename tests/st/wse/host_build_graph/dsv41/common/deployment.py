@@ -38,7 +38,7 @@ __all__ = [
 
 CORE_LIST_WORDS = core_words(ROWS * COLUMNS)
 
-SOURCE_REVISION = "7ac79f42060231d9b320d50587ae83337497b235"
+SOURCE_REVISION = "1e53e700343148eaa3e2558e289881e531afcf97"
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
 SHARED_UP = tuple(range(90, 120)) + tuple(30 * r + lane for r in range(3) for lane in (24, 25))
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)

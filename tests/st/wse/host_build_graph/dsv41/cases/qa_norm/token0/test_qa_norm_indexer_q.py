@@ -78,7 +78,7 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
         actual = {}
 
         def run(inputs):
-            qa = qa_norm.deploy(
+            qa = qa_norm.prepare(
                 worker,
                 {"qa": inputs["producer_qa"], "gamma": inputs["producer_gamma"]},
                 device_ids=st_device_ids,
@@ -90,7 +90,7 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
             assert len(qa.arenas) == 10
             outputs = qa.output_endpoints
             with pytest.raises(KeyError, match=r"Core counts \[2\]"):
-                qa.launch(None, {3: qa_handles[3]}, config)
+                qa_norm.invoke(None, {3: qa_handles[3]}, qa, config)
             ready = qa_norm.launch(worker, qa_handles, qa, config)
             source = qr_source(outputs["qr_codes"], outputs["qr_scales"], ready)
             binding = q.prepare(worker, dict(inputs, qr_source=source), device_ids=st_device_ids)

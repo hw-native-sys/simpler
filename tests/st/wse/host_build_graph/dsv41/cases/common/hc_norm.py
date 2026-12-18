@@ -26,10 +26,9 @@ __all__ = ["produce", "launch_source"]
 def launch_source(worker, handle, batch, config, *, device_ids=(0, 1, 2, 3)):
     """Publish an actual HC norm source without waiting in its caller."""
     operands = fixture(41080 + batch)
-    binding = hc_program.deploy(
+    binding = hc_program.prepare(
         worker,
         (operands, "fixed_batch"),
-        workspace_offset=batch * 8 * 1024 * 1024,
         global_offset=(64 + 32 * batch) * 1024 * 1024,
         device_ids=device_ids,
     )
@@ -47,8 +46,6 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
         completion = source["completion"]
         completion.wait(timeout=600)
         endpoints = binding.output_endpoints["norm"]
-        assert ARENA_BYTES < 8 * 1024 * 1024
-        assert batch * 8 * 1024 * 1024 + ARENA_BYTES < 16 * 1024 * 1024
         # Device readback is checked independently; downstream references use the original CPU inputs.
         values = np.concatenate(
             [
@@ -70,7 +67,6 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
                 batch=batch,
                 producer="hc_qa.norm",
                 precision=verdict,
-                arena_offset=batch * 8 * 1024 * 1024,
                 arena_bytes=ARENA_BYTES,
                 endpoints=[
                     dict(

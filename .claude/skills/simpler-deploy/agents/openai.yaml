@@ -1,0 +1,4 @@
+interface:
+  display_name: "Simpler Deploy"
+  short_description: "Refactor deployment of existing Simpler operators"
+  default_prompt: "Use $simpler-deploy to restructure an existing Simpler operator or layer deployment while preserving its computation and verification contract."

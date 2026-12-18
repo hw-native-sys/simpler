@@ -17,7 +17,6 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
@@ -34,17 +33,20 @@ SHAPES = {"window": ((256, 544), "u1")}
 
 @pytest.mark.parametrize("case", application.cases)
 def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_device_ids):
-    built = program.build(st_platform, build_dir=str(tmp_path / "build"))
-    transfer = exchange.build(build_dir=str(tmp_path / "transfer"))
+    built = {
+        mode: program.build(
+            st_platform,
+            distributed_kv=mode == "resident",
+            distributed_rotation=mode == "resident",
+            build_dir=str(tmp_path / mode),
+        )
+        for mode in ("host", "resident")
+    }
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
     try:
-        handles = (
-            {mode: worker.register(value) for mode, value in built.items()}
-            if isinstance(built, dict)
-            else worker.register(built)
-        )
+        handles = {mode: worker.register(value) for mode, value in built.items()}
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = requested_chip_level(request)
@@ -52,14 +54,22 @@ def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_d
         all_values = {}
         checks = set()
 
-        def run(inputs):
-            with pytest.raises(ValueError, match="window cache requires kv_sum"):
-                program.deploy(worker, dict(inputs, kv=None), gather_program=transfer, device_ids=st_device_ids)
-            kwargs = {"gather_program": transfer} if transfer is not None else {}
-            binding = program.deploy(worker, inputs, **kwargs, device_ids=st_device_ids)
+        def observe(mode, binding):
+            count = 32 if mode == "resident" else 1
+            for child in range(4):
+                args = program.arguments(binding, child)
+                assert args.tensor_count() == 120 + 2 * count + 3
+                assert args.tensor_count() + args.scalar_count() == built[mode].sig_count
+                if mode == "resident":
+                    for operand, start in (("kv_sum", 120), ("rotation", 152)):
+                        for rank, source in enumerate(binding["inputs"][child][operand]):
+                            tensor = args.tensor(start + rank)
+                            assert tensor.buffer.body == source.buffer.body
+                            assert tensor.byte_offset == source.byte_offset
             for iteration in range(2):
-                config.output_prefix = str(tmp_path / "trace" / str(iteration))
-                program.launch(worker, handles, binding, config).wait(timeout=1800)
+                config.output_prefix = str(tmp_path / "trace" / mode / str(iteration))
+                program.launch(worker, handles[mode], binding, config).wait(timeout=1800)
+
                 values = {
                     name: {
                         rank: read(worker, endpoint, dtype, shape)
@@ -73,6 +83,23 @@ def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_d
                             assert np.array_equal(value, all_values[name][rank])
                 all_values.update(values)
             return values
+
+        def run(inputs):
+            with pytest.raises(ValueError, match=r"cache kv_sum shape must be \(8, 512\)"):
+                program.prepare(worker, dict(inputs, kv=None), device_ids=st_device_ids)
+            host = program.prepare(worker, inputs, device_ids=st_device_ids)
+            observe("host", host)
+            sources = host.input_endpoints
+            resident = program.prepare(
+                worker,
+                inputs,
+                device_ids=st_device_ids,
+                global_offset=host.next_global_offset,
+                resident={name: dict(endpoints=sources[name]) for name in ("kv_sum", "rotation")},
+            )
+            for name in ("kv_sum", "rotation"):
+                assert resident.input_endpoints[name] == sources[name]
+            return observe("resident", resident)
 
         def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
             if final_check is not None:
@@ -98,7 +125,7 @@ def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_d
             errors, count = application.final_checks[check](case, all_values)
             assert count > 0 and not errors, "\n".join(errors)
         (tmp_path / "validation.json").write_text(
-            json.dumps(dict(case=case, repetitions=2, checks=sorted(checks)), indent=2)
+            json.dumps(dict(case=case, repetitions=2, modes=list(built), checks=sorted(checks)), indent=2)
         )
     finally:
         worker.close()
