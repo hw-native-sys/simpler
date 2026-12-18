@@ -31,7 +31,7 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
         if span.name in selected[key]:
             raise ValueError("duplicate invocation timing marker")
         selected[key][span.name] = span
-    rows: list[dict[str, Any]] = []
+    by_device = defaultdict(list)
     for key in sorted(invocations):
         group = selected[key]
         if len(group) != 4:
@@ -56,7 +56,7 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
             raise ValueError("chip envelopes require Host-clock enclosing spans")
         host = containment.host_windows(group.values())[0]
         placement = containment.place(host)
-        rows.append(
+        by_device[attrs["dev_id"]].append(
             dict(
                 identity=dict(
                     os_pid=root.pid, host_invocation=root.inv, **{k: identity[k] for k in _PIPELINE_IDENTITY_FIELDS}
@@ -69,10 +69,20 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
                 placement=placement,
             )
         )
-    if not rows:
+    if not by_device:
         raise ValueError("no selected chip invocations")
-    if len({(r["device_id"], r["frequency"]) for r in rows}) != 1:
-        raise ValueError("chip envelopes require one chip and counter frequency")
+    events, devices = [], []
+    for _, rows in sorted(by_device.items()):
+        intervals, placement = _place_device(rows, origin_ns)
+        events.extend(intervals)
+        devices.append(placement)
+    return events, {"devices": devices}
+
+
+def _place_device(rows, origin_ns):
+    """A chip has one counter domain. Other chips can have unrelated epochs and frequencies."""
+    if len({r["frequency"] for r in rows}) != 1:
+        raise ValueError("inconsistent counter frequency on one chip")
     rows.sort(key=lambda r: r["start_cycle"])
     anchor = rows[0]["start_cycle"]
     frequency = rows[0]["frequency"]

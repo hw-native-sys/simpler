@@ -9,12 +9,13 @@
 # -----------------------------------------------------------------------------------------------------------
 
 import json
-from collections import defaultdict
 from io import StringIO
 
 import pytest
 from simpler.worker_level import WorkerLevel
 
+from simpler_setup.tools.host_trace import build_host_trace
+from simpler_setup.tools.host_trace import main as export_host_trace
 from simpler_setup.tools.strace_timing import (
     _CHIP_WORD,
     _CORE_WORD,
@@ -33,9 +34,9 @@ from simpler_setup.tools.strace_timing import (
     parse_drop_summaries,
     parse_spans,
     print_rounds_table,
+    print_tpot_table,
+    read_log_spans,
     span_family,
-    to_chrome_trace,
-    to_host_swimlane,
 )
 
 
@@ -226,10 +227,10 @@ def test_host_swimlane_keeps_real_host_lanes_and_builds_dispatch_flow():
         ),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
     events = trace["traceEvents"]
     slices = [event for event in events if event["ph"] == "X"]
-    flows = [event for event in events if event["ph"] in {"s", "f"}]
+    flows = [event for event in events if event["ph"] in {"s", "f"} and event["name"] == "submit to dispatch"]
 
     assert {(event["pid"], event["tid"]) for event in slices} == {(41, 410), (41, 411)}
     assert [(event["ph"], event["pid"], event["tid"]) for event in flows] == [
@@ -244,7 +245,7 @@ def test_host_swimlane_keeps_real_host_lanes_and_builds_dispatch_flow():
         for event in events
         if event["ph"] == "M" and event["name"] == "thread_name"
     }
-    assert thread_names == {(41, 410): "orchestrator / facade", (41, 411): "scheduler"}
+    assert thread_names == {(41, 410): "L3 Facade / TID 410", (41, 411): "L3 Scheduler / TID 411"}
 
 
 def test_host_swimlane_names_the_scheduler_lane_from_every_role_it_emits():
@@ -286,14 +287,14 @@ def test_host_swimlane_names_the_scheduler_lane_from_every_role_it_emits():
         ),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
     thread_names = {
         (event["pid"], event["tid"]): event["args"]["name"]
         for event in trace["traceEvents"]
         if event["ph"] == "M" and event["name"] == "thread_name"
     }
 
-    assert thread_names == {(41, 411): "scheduler"}
+    assert thread_names == {(41, 411): "L3 Scheduler / TID 411"}
 
 
 def test_a_scheduler_loop_span_lands_on_the_scheduler_lane_and_no_invocation():
@@ -321,13 +322,13 @@ def test_a_scheduler_loop_span_lands_on_the_scheduler_lane_and_no_invocation():
 
     assert invocation_spans(spans) == []
 
-    trace = to_host_swimlane(spans)
+    trace = build_host_trace(spans)
     thread_names = {
         (event["pid"], event["tid"]): event["args"]["name"]
         for event in trace["traceEvents"]
         if event["ph"] == "M" and event["name"] == "thread_name"
     }
-    assert thread_names == {(41, 411): "scheduler"}
+    assert thread_names == {(41, 411): "L3 Scheduler / TID 411"}
 
     slices = [event for event in trace["traceEvents"] if event["ph"] == "X"]
     assert [event["name"] for event in slices] == ["node.scheduler_loop"]
@@ -352,7 +353,7 @@ def test_parse_spans_decodes_percent_escaped_name_and_attribute_values():
     span = next(iter(parse_spans(lines)))
     assert span.name == "host.odd name"
 
-    trace = to_host_swimlane([span])
+    trace = build_host_trace([span])
     args = next(event["args"] for event in trace["traceEvents"] if event["ph"] == "X")
     assert args["reason"] == "submit failed: [fatal]"
     # The raw field stays verbatim: it is the record as written.
@@ -399,17 +400,14 @@ def test_host_swimlane_pairs_dispatch_with_latest_preceding_submit():
         ),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
-    flows = [event for event in trace["traceEvents"] if event["ph"] in {"s", "f"}]
-
-    assert [event["id"] for event in flows] == [1, 1, 2, 2]
-    assert [event["ts"] for event in flows if event["ph"] == "s"] == [0.12, 0.32]
-    assert [event["args"]["dispatch_key"] for event in flows] == [
-        "dispatch:41:7:12:0:3:1",
-        "dispatch:41:7:12:0:3:1",
-        "dispatch:41:7:12:0:3:2",
-        "dispatch:41:7:12:0:3:2",
+    trace = build_host_trace(list(parse_spans(lines)))
+    flows = [
+        event for event in trace["traceEvents"] if event["ph"] in {"s", "f"} and event["name"] == "submit to dispatch"
     ]
+
+    assert len(flows) == 4
+    assert [event["ts"] for event in flows if event["ph"] == "s"] == [0, 0.2]
+    assert [event["ts"] for event in flows if event["ph"] == "f"] == [0.1, 0.3]
 
 
 def test_host_swimlane_keeps_unaligned_device_clock_out_of_visible_timeline():
@@ -438,12 +436,10 @@ def test_host_swimlane_keeps_unaligned_device_clock_out_of_visible_timeline():
         )
     )
 
-    trace = to_host_swimlane(spans)
+    trace = build_host_trace(spans)
     visible_slices = [event for event in trace["traceEvents"] if event.get("ph") == "X"]
 
-    assert [(event["name"], event["ts"], event["dur"]) for event in visible_slices] == [
-        ("node.graph_build", 1_000_000.0, 0.9)
-    ]
+    assert [(event["name"], event["ts"], event["dur"]) for event in visible_slices] == [("run7 L3 Build", 0.0, 0.9)]
     assert trace["unalignedDeviceSpans"] == [
         {
             "name": "chip.run.runner_run.device_wall",
@@ -494,9 +490,7 @@ def test_invocation_views_ignore_host_swimlane_markers():
         "chip.run.bind",
         "chip.unknown.stage",
     ]
-    assert to_chrome_trace(old_invocations, bucket_by_hid(old_invocations)) == to_chrome_trace(
-        mixed_invocations, bucket_by_hid(mixed_invocations)
-    )
+    assert mixed_invocations == old_invocations
 
 
 def test_span_family_classifies_the_level_words_and_reserves_ext():
@@ -567,11 +561,11 @@ def test_swimlane_cli_writes_trace(tmp_path):
         encoding="utf-8",
     )
 
-    assert main([str(log_path), "--swimlane", str(output_path)]) == 0
+    export_host_trace([str(log_path), "-o", str(output_path)])
 
     trace = json.loads(output_path.read_text(encoding="utf-8"))
-    event = next(event for event in trace["traceEvents"] if event.get("name") == "node.graph_build")
-    assert event["ts"] == 0.1
+    event = next(event for event in trace["traceEvents"] if event.get("name") == "run2 L3 Build")
+    assert event["ts"] == 0
 
 
 def test_cli_reads_every_input_so_a_run_needs_no_manual_merge(tmp_path, capsys):
@@ -588,12 +582,12 @@ def test_cli_reads_every_input_so_a_run_needs_no_manual_merge(tmp_path, capsys):
         encoding="utf-8",
     )
     second.write_text(
-        _span_record(pid=72, tid=720, inv=1, name="chip.run", ts=200, dur=20),
+        _span_record(pid=72, tid=720, inv=1, name="chip.run.bind", ts=200, dur=20),
         encoding="utf-8",
     )
     output_path = tmp_path / "swimlane.json"
 
-    assert main([str(first), str(second), "--swimlane", str(output_path)]) == 0
+    export_host_trace([str(first), str(second), "-o", str(output_path)])
 
     trace = json.loads(output_path.read_text(encoding="utf-8"))
     assert {event["pid"] for event in trace["traceEvents"] if event.get("ph") == "X"} == {71, 72}
@@ -608,13 +602,13 @@ def test_cli_expands_a_run_directory_to_its_per_process_log_files(tmp_path):
         _span_record(pid=71, tid=710, inv=1, name="node.submit", ts=100, dur=10), encoding="utf-8"
     )
     (prefix / "host.72.log").write_text(
-        _span_record(pid=72, tid=720, inv=1, name="chip.run", ts=200, dur=20), encoding="utf-8"
+        _span_record(pid=72, tid=720, inv=1, name="chip.run.bind", ts=200, dur=20), encoding="utf-8"
     )
     # A sibling artifact must not be read as a log.
     (prefix / "pmu.csv").write_text("not,a,log\n", encoding="utf-8")
     output_path = tmp_path / "swimlane.json"
 
-    assert main([str(prefix), "--swimlane", str(output_path)]) == 0
+    export_host_trace([str(prefix), "-o", str(output_path)])
 
     trace = json.loads(output_path.read_text(encoding="utf-8"))
     assert {event["pid"] for event in trace["traceEvents"] if event.get("ph") == "X"} == {71, 72}
@@ -875,76 +869,37 @@ def test_instant_proof_before_root_preserves_native_overlap(name):
     assert all(invocation.by_name()[name].depth == 1 for invocation in invocations)
 
 
-def test_swimlane_splits_an_interleaved_thread_into_one_lane_per_pipeline_slot():
-    """A K-deep pipeline runs on one OS thread, so tid is not the unit of concurrency.
-
-    Flattening overlapping runs onto one lane makes Perfetto nest run N+1's spans
-    inside run N's root by timestamp containment — false nesting that hides the
-    very overlap the lane is meant to show. The pipeline slot is what a run holds
-    exclusively, so runs sharing one cannot overlap.
-    """
+def test_interleaved_runs_share_the_physical_thread():
     lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
     lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
     lines += _run_records(generation=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
-
-    trace = to_host_swimlane(list(parse_spans(lines)))
-    lanes = {
-        event["tid"]: event["args"]["name"]
-        for event in trace["traceEvents"]
-        if event["ph"] == "M" and event["name"] == "thread_name"
-    }
-
-    assert sorted(lanes.values()) == ["pipeline slot 0 (tid 7)", "pipeline slot 1 (tid 7)"]
-    # Submission points carry no invocation, but must land on their own slot.
-    markers = [e for e in trace["traceEvents"] if e.get("name") == "chip.direct_submit"]
-    assert len(markers) == 3
-    assert all(lanes[e["tid"]].startswith(f"pipeline slot {e['args']['slot_id']} ") for e in markers)
-    # Two runs shared slot 0, so that lane holds both — and neither overlaps.
-    roots = defaultdict(list)
-    for event in trace["traceEvents"]:
-        if event["ph"] == "X" and event["name"] == "chip.run":
-            roots[event["tid"]].append((event["ts"], event["ts"] + event["dur"]))
-    assert sorted(len(windows) for windows in roots.values()) == [1, 2]
-    for windows in roots.values():
-        windows.sort()
-        assert all(a[1] <= b[0] for a, b in zip(windows, windows[1:]))
-    # The real thread stays recoverable from the slice.
-    slices = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-    assert {event["args"]["os_tid"] for event in slices} == {7}
+    trace = build_host_trace(list(parse_spans(lines)))
+    assert _lanes(trace) == {7: "L2 Orch Main / TID 7"}
+    bars = [event for event in trace["traceEvents"] if event["ph"] == "X"]
+    assert {event["tid"] for event in bars} == {7}
+    assert [event["args"]["slot_id"] for event in bars if event["args"]["source_event_name"] == "chip.run.bind"] == [
+        0,
+        1,
+        0,
+    ]
 
 
-def test_swimlane_keeps_a_sequential_thread_on_its_own_tid():
-    """Splitting a thread whose runs never overlapped would only fragment it.
-
-    The L3 scheduler thread carries a pipeline slot but runs strictly
-    sequentially, so it must keep its real tid.
-    """
-    lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(generation=2, slot_id=1, prepare=(300, 20), device=(350, 100), release=460)
-
-    trace = to_host_swimlane(list(parse_spans(lines)))
-    lanes = {
-        event["tid"]: event["args"]["name"]
-        for event in trace["traceEvents"]
-        if event["ph"] == "M" and event["name"] == "thread_name"
-    }
-
-    assert list(lanes) == [7]
-
-
-def test_chrome_trace_cli_writes_trace(tmp_path):
+def test_host_trace_keeps_an_invocation_without_any_detailed_host_spans(tmp_path):
     log_path = tmp_path / "run.log"
-    output_path = tmp_path / "strace.json"
+    output_path = tmp_path / "host.json"
     log_path.write_text(
-        _span_record(pid=71, tid=710, inv=2, name="chip.run", ts=100, dur=25),
-        encoding="utf-8",
+        _span_record(pid=71, tid=710, inv=2, name="chip.run", ts=100, dur=25)
+        + _span_record(pid=71, tid=710, inv=3, name="chip.run", ts=150, dur=60)
+        + _span_record(pid=71, tid=710, inv=3, name="chip.run.bind", ts=160, dur=30, depth=1)
     )
-
-    assert main([str(log_path), "--trace-out", str(output_path)]) == 0
-
-    trace = json.loads(output_path.read_text(encoding="utf-8"))
-    event = next(event for event in trace["traceEvents"] if event.get("name") == "chip.run")
-    assert event["ts"] == 0.1
+    export_host_trace([str(log_path), "-o", str(output_path)])
+    trace = json.loads(output_path.read_text())
+    events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    assert [(e["args"]["source_event_name"], e["args"]["host_invocation"]) for e in events] == [
+        ("chip.run", 2),
+        ("chip.run.bind", 3),
+    ]
+    assert (events[0]["pid"], events[0]["tid"], events[0]["dur"]) == (71, 710, 0.025)
 
 
 def test_host_phase_records_loader_keeps_only_well_formed_passes(tmp_path):
@@ -1008,14 +963,14 @@ def test_host_record_spans_nest_bind_segments_and_orchestrator_operations(tmp_pa
     assert by_name["chip.run.bind.host_orch.record_sub_task"].tid == 42
     assert by_name["chip.run.bind.host_orch.graph_submit"].tid == 9
 
-    trace = to_host_swimlane(spans + out)
+    trace = build_host_trace(spans + out)
     lane_names = {
         event["tid"]: event["args"]["name"]
         for event in trace["traceEvents"]
         if event["ph"] == "M" and event["name"] == "thread_name"
     }
-    assert lane_names[9] == "graph submit main"
-    assert lane_names[42] == "graph record worker"
+    assert lane_names[9] == "L2 Orch Main / TID 9"
+    assert lane_names[42] == "Graph Recorder / TID 42"
 
 
 def test_host_record_spans_do_not_accept_a_pre_rename_record_phase():
@@ -1045,13 +1000,13 @@ def test_host_record_spans_do_not_accept_a_pre_rename_record_phase():
         by_name = {span.name: span for span in out}
         # Recorded under host_main, not the recorder lane its own tid would have earned.
         assert f"chip.run.bind.host_orch.{legacy_phase}" in by_name, legacy_phase
-        trace = to_host_swimlane(spans + out)
+        trace = build_host_trace(spans + out)
         lane_names = {
             event["tid"]: event["args"]["name"]
             for event in trace["traceEvents"]
             if event["ph"] == "M" and event["name"] == "thread_name"
         }
-        assert lane_names.get(42) != "graph record worker", legacy_phase
+        assert lane_names.get(42) != "Graph Recorder / TID 42", legacy_phase
 
 
 def test_host_record_spans_keep_legacy_recording_on_main_lane():
@@ -1072,13 +1027,13 @@ def test_host_record_spans_keep_legacy_recording_on_main_lane():
 
     assert dropped == 0
     assert {span.tid for span in out} == {9}
-    trace = to_host_swimlane(spans + out)
+    trace = build_host_trace(spans + out)
     lane_names = {
         event["tid"]: event["args"]["name"]
         for event in trace["traceEvents"]
         if event["ph"] == "M" and event["name"] == "thread_name"
     }
-    assert lane_names[9] == "graph submit main"
+    assert lane_names[9] == "L2 Orch Main / TID 9"
 
 
 def test_host_record_spans_drop_passes_with_no_matching_bind(tmp_path):
@@ -1215,9 +1170,6 @@ def test_ext_spans_stay_out_of_the_invocation_keyed_views():
     invocations = group_invocations(invocation_spans(spans))
     assert [(inv.pid, inv.inv) for inv in invocations] == [(41, 7)]
 
-    trace = to_chrome_trace(invocations, bucket_by_hid(invocations))
-    assert "ext.pypto.decode_layer" not in {event.get("name") for event in trace["traceEvents"]}
-
 
 def test_ext_spans_appear_on_the_swimlane_attributed_to_their_producer():
     """The swimlane is where an external span is visible, and the only such view.
@@ -1230,14 +1182,14 @@ def test_ext_spans_appear_on_the_swimlane_attributed_to_their_producer():
         _span_record(pid=90, tid=900, inv=0, name="ext.pypto.attention", ts=110, dur=20),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
 
     assert {event["name"] for event in trace["traceEvents"] if event["ph"] == "X"} == {
         "ext.pypto.decode_layer",
         "ext.pypto.attention",
     }
-    assert _metadata(trace, "process_name") == ["external producer pypto (pid=90)"]
-    assert _metadata(trace, "thread_name") == ["ext pypto"]
+    assert _metadata(trace, "process_name") == ["External pypto / PID 90"]
+    assert _metadata(trace, "thread_name") == ["External pypto / TID 900"]
 
 
 def test_a_shared_process_stays_ours_when_a_producer_emits_into_it():
@@ -1251,10 +1203,10 @@ def test_a_shared_process_stays_ours_when_a_producer_emits_into_it():
         _span_record(pid=41, tid=411, inv=0, name="ext.pypto.decode_layer", ts=120, dur=60),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
 
-    assert _metadata(trace, "process_name") == ["simpler node (pid=41)"]
-    assert _lanes(trace) == {410: "orchestrator / facade", 411: "ext pypto"}
+    assert _metadata(trace, "process_name") == ["L3 Worker / PID 41"]
+    assert _lanes(trace) == {410: "L3 Facade / TID 410", 411: "External pypto / TID 411"}
 
 
 def test_a_device_clock_span_still_proves_the_process_is_ours():
@@ -1271,9 +1223,9 @@ def test_a_device_clock_span_still_proves_the_process_is_ours():
         ),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
 
-    assert _metadata(trace, "process_name") == ["simpler chip child (pid=41)"]
+    assert _metadata(trace, "process_name") == ["L2 Chip Worker / Host / PID 41"]
     # The device span stays off the visible timeline all the same.
     assert {event["name"] for event in trace["traceEvents"] if event["ph"] == "X"} == {"ext.pypto.decode_layer"}
 
@@ -1289,65 +1241,43 @@ def test_ext_attributes_cannot_take_over_one_of_our_lane_names():
         _span_record(pid=90, tid=901, inv=0, name="ext.pypto.step", ts=100, dur=80, attrs="role=scheduler worker_id=3"),
     ]
 
-    trace = to_host_swimlane(list(parse_spans(lines)))
+    trace = build_host_trace(list(parse_spans(lines)))
 
-    assert _lanes(trace) == {900: "ext pypto", 901: "ext pypto"}
-
-
-def test_ext_spans_cannot_reshape_our_lanes_or_our_dispatch_flow():
-    """A pipeline slot is ours, and ``slot_id`` / ``depth`` / ``run_id`` are plain fields.
-
-    An interleaved thread splits into one lane per slot. A producer emitting on
-    that same thread must not decide whether the split happens, into how many
-    lanes, or which spans a dispatch flow arrow connects.
-    """
-    lines = _run_records(generation=1, slot_id=0, prepare=(50, 20), device=(100, 100), release=200)
-    lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
-    lines += _run_records(generation=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
-    baseline = to_host_swimlane(list(parse_spans(lines)))
-
-    # The same log, plus a producer on that thread claiming a slot of its own, a
-    # root-looking depth, and the run/slot pair the flow pairing keys on.
-    lines += [
-        _span_record(
-            pid=7,
-            tid=7,
-            inv=0,
-            name="ext.pypto.decode_layer",
-            ts=60,
-            dur=400,
-            attrs="run_id=0 task_slot=12 slot_id=99 role=facade",
-        )
-    ]
-    mixed = to_host_swimlane(list(parse_spans(lines)))
-
-    def flows(trace):
-        return [event for event in trace["traceEvents"] if event["ph"] in ("s", "f")]
-
-    assert _metadata(baseline, "thread_name") == ["pipeline slot 0 (tid 7)", "pipeline slot 1 (tid 7)"]
-    assert _metadata(mixed, "thread_name") == ["ext pypto", *_metadata(baseline, "thread_name")]
-    assert flows(mixed) == flows(baseline)
-    # The producer's span is still on the timeline, on the thread's real tid.
-    external = next(event for event in mixed["traceEvents"] if event.get("name") == "ext.pypto.decode_layer")
-    assert external["tid"] == 7
+    assert _lanes(trace) == {900: "External pypto / TID 900", 901: "External pypto / TID 901"}
 
 
-def test_ext_spans_reach_the_swimlane_but_not_the_tables_through_the_cli(tmp_path, capsys):
-    """End to end: one log carrying both, through the same CLI a downstream repo runs."""
+def test_ext_spans_reach_the_swimlane_but_not_the_tables_through_the_cli(tmp_path):
+    """The same input feeds both the physical timeline and the per-callable table."""
     log_path = tmp_path / "run.log"
     swimlane_path = tmp_path / "host_swimlane.json"
-    trace_path = tmp_path / "strace.json"
     log_path.write_text(
         _span_record(pid=41, tid=410, inv=7, name="chip.run", ts=100, dur=500, attrs="run_id=7 slot_id=0")
         + _span_record(pid=41, tid=411, inv=0, name="ext.pypto.decode_layer", ts=120, dur=80),
         encoding="utf-8",
     )
 
-    assert main([str(log_path), "--swimlane", str(swimlane_path), "--trace-out", str(trace_path)]) == 0
-    capsys.readouterr()
-
+    export_host_trace([str(log_path), "-o", str(swimlane_path)])
     swimlane = json.loads(swimlane_path.read_text(encoding="utf-8"))
-    trace = json.loads(trace_path.read_text(encoding="utf-8"))
-
     assert "ext.pypto.decode_layer" in {event.get("name") for event in swimlane["traceEvents"]}
-    assert "ext.pypto.decode_layer" not in {event.get("name") for event in trace["traceEvents"]}
+
+    table = StringIO()
+    print_tpot_table(bucket_by_hid(group_invocations(invocation_spans(read_log_spans([log_path])))), stream=table)
+    assert "1 invocation(s)" in table.getvalue()
+    assert "ext.pypto" not in table.getvalue()
+
+
+def test_host_trace_stdin_ignores_external_submit_with_matching_task_identity(monkeypatch, tmp_path):
+    attrs = "run_id=7 task_slot=3 group_index=0"
+    lines = [
+        _span_record(pid=41, tid=410, inv=7, name="node.submit", ts=100, dur=20, attrs=attrs),
+        _span_record(pid=41, tid=410, inv=0, name="ext.pypto.submit", ts=130, dur=20, attrs=attrs),
+        _span_record(pid=41, tid=411, inv=7, name="node.dispatch", ts=200, dur=20, attrs=attrs),
+    ]
+    monkeypatch.setattr("sys.stdin", StringIO("".join(lines)))
+    target = tmp_path / "host.json"
+    export_host_trace(["-", "-o", str(target)])
+    trace = json.loads(target.read_text())
+    events = trace["traceEvents"]
+    assert _lanes(trace) == {410: "L3 Facade / TID 410", 411: "L3 Scheduler / TID 411"}
+    starts = [e for e in events if e["ph"] == "s" and e["name"] == "submit to dispatch"]
+    assert [e["ts"] for e in starts] == [0]

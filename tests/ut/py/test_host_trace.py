@@ -9,6 +9,7 @@
 """Host log export connects recorded execution, actors and submit identities."""
 
 import copy
+import json
 
 import pytest
 
@@ -91,8 +92,8 @@ def test_host_log_export_builds_the_three_process_views_with_recorded_step_label
     assert [e["name"] for e in chip] == ["step685 / run7 Chip Execution", "step686 / run8 Chip Execution"]
     assert [e["dur"] for e in chip] == [2000, 2000]
     assert chip[1]["ts"] - chip[0]["ts"] == 3000
-    states = [e for e in trace["traceEvents"] if e.get("cat") == "host_inflight"]
-    assert len(states) == 2 and {e["args"]["completion_pid"] for e in states} == {100}
+    states = trace["metadata"]["host_async"]["runs"]
+    assert len(states) == 2 and {e["completion_pid"] for e in states} == {100}
     assert all(e["tid"] > 0 for e in trace["traceEvents"] if e.get("ph") == "X")
     assert trace["metadata"]["host_flows"]["rendered_edges"] > 0
 
@@ -114,12 +115,50 @@ def test_ambiguous_parent_process_does_not_create_a_call_lifetime():
     spans.append(duplicate)
     trace = build_host_trace(spans, run_ids=[7])
     assert not trace["metadata"]["host_async"]["runs"]
-    assert not any(e.get("cat") == "host_inflight" for e in trace["traceEvents"])
 
 
 def test_incomplete_selected_host_buffer_cannot_look_like_complete_detail():
     with pytest.raises(ValueError, match="incomplete"):
         build_host_trace(captured_spans(), phase_records=[dict(pid=200, inv=7, dropped=1, records=[])])
+
+
+@pytest.mark.parametrize("failure", ["write", "close"])
+def test_output_failure_removes_only_the_new_file(tmp_path, monkeypatch, failure):
+    source = tmp_path / "host.log"
+    source.write_text("[STRACE] v=1 pid=10 tid=11 inv=1 hid=0 depth=0 name=engine.dispatch ts=1 dur=10\n")
+    target = tmp_path / "output.json"
+    argv = [str(source), "-o", str(target)]
+    original_open = type(target).open
+
+    class FailingFile:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def write(self, text):
+            self.stream.write(text)
+            if failure == "write":
+                raise OSError("injected write failure")
+
+        def __exit__(self, *args):
+            self.stream.close()
+            if failure == "close":
+                raise OSError("injected close failure")
+
+    def open_output(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        return FailingFile(stream) if path == target and args == ("x",) else stream
+
+    monkeypatch.setattr(type(target), "open", open_output)
+    with pytest.raises(OSError, match="injected"):
+        main(argv)
+    assert not target.exists()
+    target.write_text("existing output")
+    with pytest.raises(FileExistsError):
+        main(argv)
+    assert target.read_text() == "existing output"
 
 
 def test_cli_converts_recorded_logs_and_preserves_existing_output(tmp_path):
@@ -132,9 +171,29 @@ def test_cli_converts_recorded_logs_and_preserves_existing_output(tmp_path):
         )
     )
     target = tmp_path / "HostTrace.json"
-    main([str(log), "--run-id", "8", "-o", str(target)])
+    supply = tmp_path / "supply.jsonl"
+    supply.write_text("".join(json.dumps(record) + "\n" for record in supply_records()))
+    identity = tmp_path / "steps.jsonl"
+    identity.write_text("".join(json.dumps(record) + "\n" for record in submit_records()))
+    main(
+        [
+            str(log),
+            "--run-id",
+            "8",
+            "--supply-records",
+            str(supply),
+            "--step-run-records",
+            str(identity),
+            "-o",
+            str(target),
+        ]
+    )
     original = target.read_bytes()
-    assert b"Chip Execution" in original and b"Call Outstanding" in original
+    trace = json.loads(original)
+    assert any(e["name"] == "step686 / run8 Chip Execution" for e in trace["traceEvents"])
+    assert any(e.get("args", {}).get("source") == "host_supply_records" for e in trace["traceEvents"])
+    assert trace["metadata"]["host_flows"]["rendered_edges"] > 0
+    assert b"Chip Execution" in original and b"Call Outstanding" not in original
     with pytest.raises(FileExistsError):
         main([str(log), "--run-id", "8", "-o", str(target)])
     assert target.read_bytes() == original
@@ -163,6 +222,8 @@ def test_native_process_selection_excludes_foreign_parent_events_with_reused_run
         span.attrs = span.attrs.replace("dispatch_id=70", "dispatch_id=700").replace(
             "dispatch_id=80", "dispatch_id=800"
         )
+    with pytest.raises(ValueError, match="native-pid"):
+        build_host_trace(spans + foreign, run_ids=[7])
     trace = build_host_trace(spans + foreign, run_ids=[7], native_pid=200)
     assert {e["args"]["os_pid"] for e in trace["traceEvents"] if e.get("ph") == "X"} == {100, 200}
 
@@ -202,3 +263,103 @@ def test_unscoped_scheduler_intervals_do_not_expand_the_selected_capture_window(
     trace = build_host_trace(spans, run_ids=[7], native_pid=200)
     assert trace["metadata"]["host_async"]["window_end_ns"] == 4610000
     assert not any(e.get("args", {}).get("host_invocation") == 999 for e in trace["traceEvents"])
+
+
+def test_two_devices_keep_independent_epochs_gaps_and_host_threads():
+    first = captured_spans()
+    second = copy.deepcopy([s for s in first if s.pid == 200])
+    for span in second:
+        span.pid = span.tid = 300
+        if span.is_device:
+            # Independent 2 MHz counter with an unrelated epoch.
+            cycle = 99000000 + (span.inv - 7) * 6000
+            span.attrs = f"clk=dev dev_id=1 dev_start_cycle={cycle} dev_end_cycle={cycle + 4000} dev_cnt_hz=2000000"
+        else:
+            span.ts += 100000
+    trace = build_host_trace(first + second)
+    assert [d["device_id"] for d in trace["metadata"]["chip_execution"]["devices"]] == [0, 1]
+    for dev, pid in enumerate([200, 300]):
+        events = [e for e in trace["traceEvents"] if e.get("ph") == "X" and e["pid"] == pid]
+        host = [e for e in events if e["cat"] == "host_operation"]
+        chip = [e for e in events if e["cat"] == "host_device_execution"]
+        assert {e["tid"] for e in host} == {pid}
+        assert {e["args"]["device_id"] for e in chip} == {dev}
+        assert [e["args"]["previous_device_gap_ns"] for e in chip] == [None, 1000000]
+        assert [e["ts"] for e in chip] == [1200 + 100 * dev, 4200 + 100 * dev]
+        assert all(e["dur"] == 2000 and e["tid"] != pid for e in chip)
+    assert not any("Slot " in e.get("args", {}).get("name", "") for e in trace["traceEvents"])
+
+
+@pytest.mark.parametrize("level", ["node", "network1"])
+def test_group_submit_links_each_dispatch_without_child_logs(level):
+    def event(name, start, fields, pid=42):
+        return Span(
+            pid,
+            50 if name == "submit" else 51,
+            7,
+            "abc",
+            0,
+            f"{level}.{name}",
+            start,
+            10,
+            f"run_id=7 task_slot=3 {fields}",
+        )
+
+    spans = [
+        event("submit", 100, "group_index=-1 group_size=2"),
+        event("dispatch", 150, "group_index=0 worker_id=0"),
+        event("dispatch", 180, "group_index=1 worker_id=1"),
+        event("dispatch", 200, "group_index=2 worker_id=2"),
+        event("dispatch", 220, "group_index=1 worker_id=1", pid=43),
+        event("submit", 250, "group_index=0 worker_id=3"),
+        event("dispatch", 270, "group_index=0 worker_id=0"),
+        event("dispatch", 280, "group_index=0 worker_id=3"),
+    ]
+    trace = build_host_trace(reversed(spans))
+    links = [e for e in trace["traceEvents"] if e["name"] == "submit to dispatch"]
+    assert [e["ts"] for e in links if e["ph"] == "s"] == [0, 0, 0.15]
+    assert [e["ts"] for e in links if e["ph"] == "f"] == [0.05, 0.08, 0.18]
+    assert all(e["pid"] == 42 for e in links)
+
+
+@pytest.mark.parametrize("other_dispatch", [70, 71])
+def test_grouped_run_preserves_both_dispatches_and_links_only_unique_chip_identities(other_dispatch):
+    first = [s for s in captured_spans() if s.inv == 7]
+    second = copy.deepcopy([s for s in first if s.name != "node.graph_build"])
+    for span in second:
+        if span.pid == 200:
+            span.pid = span.tid = 300
+        span.ts += 100000
+        span.attrs = span.attrs.replace("dev_id=0", "dev_id=1").replace(
+            "dispatch_id=70", f"dispatch_id={other_dispatch}"
+        )
+        span.attrs = span.attrs.replace("worker_id=0 group_index=0", "worker_id=1 group_index=1")
+    trace = build_host_trace(first + second, run_ids=[7])
+    bars = {e["id"]: e["args"] for e in trace["traceEvents"] if e["ph"] == "X"}
+    assert sum(a.get("source_event_name") == "node.dispatch" for a in bars.values()) == 2
+    if other_dispatch == 70:
+        assert not trace["metadata"]["host_async"]["runs"]
+        assert not any(
+            e["relation"] == "chip to completion observation" for e in trace["metadata"]["host_flows"]["edges"]
+        )
+        return
+    for relation in ["dispatch to activation", "activation to native prepare", "chip to completion observation"]:
+        edges = [e for e in trace["metadata"]["host_flows"]["edges"] if e["relation"] == relation]
+        assert sorted((bars[e["source"]]["dispatch_id"], bars[e["target"]]["dispatch_id"]) for e in edges) == [
+            (70, 70),
+            (71, 71),
+        ]
+
+
+def test_image_staging_is_a_single_phase_of_publish_image_when_both_sources_are_present():
+    spans = captured_spans()
+    spans += [
+        Span(200, 200, 7, "0", 1, "chip.run.publish_image", 2110000, 9000, ""),
+        Span(200, 200, 7, "0", 2, "chip.run.bind.image_stage", 2111000, 4000, "cpu_ns=3960"),
+    ]
+    passes = [dict(pid=200, inv=7, records=[dict(phase="image_stage", start_ns=2111000, end_ns=2115000)])]
+    trace = build_host_trace(spans, phase_records=passes)
+    stages = [e for e in trace["traceEvents"] if e.get("args", {}).get("phase") == "image_stage"]
+    assert [e["name"] for e in stages] == ["run7 Image Stage"]
+    assert stages[0]["args"]["cpu_ns"] == 3960
+    assert trace["metadata"]["host_phase_records"]["skipped_duplicate_segments"] == 1

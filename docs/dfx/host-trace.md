@@ -121,7 +121,7 @@ Every record carries its own `pid`, so the tools take several inputs and
 concatenate them, and a directory expands to the `host.*.log` files inside it:
 
 ```bash
-python -m simpler_setup.tools.strace_timing <host-log-directory> --swimlane swimlane.json
+python -m simpler_setup.tools.host_trace <host-log-directory> -o swimlane.json
 ```
 
 ## Marker grammar
@@ -387,9 +387,9 @@ What the namespace guarantees, in both directions:
 
 | Guarantee | What holds |
 | --------- | ---------- |
-| **Visible in** | `--swimlane`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
-| **Cannot affect** | lane naming, lane splitting, or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
+| **Visible in** | `host_trace`, on the emitting pid/tid. This is the only view that renders external spans. |
+| **Excluded from** | the TPOT, rounds and `--tree` tables, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
+| **Cannot affect** | Simpler thread names or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
 | **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
 
 The contract is executable: `tests/ut/py/test_strace_timing.py` asserts each row
@@ -473,35 +473,38 @@ separates is *whose* span it is, not which format it uses — a producer outside
 this repository writes the same records, on the same clock, through the same
 gate, and they render on the same lanes.
 
-## Reading the markers — `strace_timing.py`
+## Reading the markers with `strace_timing` and `host_trace`
+
+Use the [Host Swimlane skill](../../.claude/skills/host-swimlane/SKILL.md) to
+choose the capture scope and verify multi-device traces.
 
 ```bash
 # TPOT table (per-callable, decode = most-invoked hid bucket)
 python -m simpler_setup.tools.strace_timing path/to/host_or_device.log
 
-# also emit the established per-invocation call-tree JSON
-python -m simpler_setup.tools.strace_timing path/to/log --trace-out strace.json
+# Per-callable stage tree with median timings
+python -m simpler_setup.tools.strace_timing path/to/log --tree
 
 # emit the L3/L4 host scheduler timeline on real OS pid/tid lanes
-python -m simpler_setup.tools.strace_timing path/to/log --swimlane host_swimlane.json
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json
 
 # ... and subdivide the bind stage with a runtime's own per-event records
-python -m simpler_setup.tools.strace_timing path/to/log --swimlane host_swimlane.json \
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json \
     --host-phase-records outputs/<case>/host_phase_records.jsonl
 ```
 
-The tool groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
+`strace_timing` groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
 buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
-means. With `--trace-out` it writes one `ph:"X"` event per span on a synthetic
-per-invocation lane, so each call renders as an isolated nested tree in
-[Perfetto](https://ui.perfetto.dev) / `chrome://tracing`.
+means. Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
+An invocation with no detailed Host stages retains its `chip.run` interval on
+the recorded thread. When stages are present the timeline shows their detail.
 
 ### Process-organized HostTrace
 
 Use `host_trace` to inspect a Serving capture across Engine, L3 and L2 processes,
 including collector detail, chip envelopes and submission-identity handoffs.
-Use `strace_timing --swimlane` for the direct STRACE scheduler timeline with
-the parser's native names and thread layout.
+The same command accepts standalone L3/L4 scheduler logs or standard input (`-`).
+Select a slice to see its original STRACE name, attributes and thread ID.
 
 The supported Serving workflow uses logs and sidecars from one capture session
 on one Host clock. Host logs provide native run/invocation IDs, runtime spans,
@@ -524,21 +527,23 @@ python -m simpler_setup.tools.host_trace server.log host_logs/ \
 ```
 
 Only the logs and output path are required. `--runtime` names the L2 Host
-thread appropriately for HBG or TMR. Repeated `--run-id` selects native runs;
-`--native-pid` disambiguates run IDs from different processes. Engine, L3 Worker
+thread for HBG or TMR. Repeated `--run-id` selects native runs across cards
+when all selected invocations map to one parent process. Use `--native-pid` to
+select one worker or disambiguate unrelated processes. Engine, L3 Worker
 and L2 Chip Worker Host processes have separate groups. Recorded operations and
 buffer details share the same physical TID. `--buffer-detail omit` produces a
 compact pipeline view from the same capture. The exporter creates its output
 exclusively and leaves an existing file intact.
 
-Logical slot tracks describe the Host launch-to-L3-completion observation
-interval. Each process gets one logical track per slot observed in these intervals.
-Runs that reuse a slot share its track. For example, observing slots 0 and 7 creates
-two tracks. Their positive display IDs are separate from real OS threads. Waiting,
-call state and nested preparation intervals retain their original elapsed times;
-they do not measure CPU utilization or isolated device execution time. A call
-state requires a unique matching parent dispatch and recorded launch/completion
-boundaries. Missing or ambiguous evidence leaves that association absent.
+All Host operations stay on their recorded PID/TID. The slot and generation
+are event attributes. The launch-to-completion intervals in
+`metadata.host_async.runs` provide correlation evidence without creating
+overlapping slices on a thread or additional tracks per slot.
+
+Each dispatch links to the most recent submission for the same process,
+worker level, run and task slot. A grouped submission with `group_index=-1`
+can dispatch to multiple workers. The group size bounds valid indices.
+These links work with scheduler logs alone.
 
 For Host detail use `enable_chip_swimlane=0`,
 `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`, and a per-invocation output prefix.
@@ -557,8 +562,11 @@ inside the L2 Host process only for invocations with all four markers:
 `device_wall` carrying absolute cycles. A run missing its launch marker is
 omitted from the chip track; placement uses the remaining eligible runs.
 An absent envelope does not prove that a run performed no chip work.
-Event details retain the Host placement uncertainty. Select one chip's native
-process when logs contain multiple devices.
+For multiple devices each chip has its own counter origin and Host placement
+bounds in `metadata.chip_execution.devices`. The displayed gap on the same
+device follows its measured cycles. Check the placement uncertainty before
+comparing start times across devices. Unplaced device records remain in
+`unalignedDeviceSpans` with their original timestamps.
 
 Serving collectors can supply JSONL intervals with `name`, `pid`, `tid`,
 `start_ns`, `end_ns` and producer attributes such as `step` or `step_id`.
@@ -584,9 +592,9 @@ recorded L3 completion observer. Conflicts are rejected and unmatched blocks
 keep their original label. A step with several explicitly recorded runs lists
 them together.
 
-Reapplying correlation invalidates previously derived flow endpoints, dependency
-lists and Result Observation intervals. Run `host_flows` afterward to regenerate
-navigation from the current submission evidence. Unscoped scheduler-loop spans
+When the submission evidence changes, run `host_trace` again with the original
+logs and updated sidecars. It computes labels and arrows in the same export.
+Unscoped scheduler-loop spans
 retain their measured OS thread and interval without acquiring a run identity.
 
 Click a block to navigate recorded handoffs. Same-thread order and enclosing
@@ -604,24 +612,9 @@ flows touching those tracks are omitted and reported in
 remain visible. Dependency names, evidence and connected block IDs are retained
 in the attributes of supported endpoints.
 
-Individual transformations are also available for an existing HostTrace whose
-blocks carry `args.os_pid` and `args.os_tid`:
-
-```bash
-python -m simpler_setup.tools.host_views HostTrace.json -o HostTrace-processes.json
-python -m simpler_setup.tools.host_correlation HostTrace-processes.json \
-    --records step-run-engine.jsonl --records step-run-worker.jsonl \
-    -o HostTrace-correlated.json
-python -m simpler_setup.tools.host_flows HostTrace-correlated.json -o HostTrace-flows.json
-```
-
-The organizer stores source points and flows as metadata. It preserves the saved
-`metadata.host_async.window_start_ns` / `window_end_ns`; for a trace produced by
-a splitter, the saved source origin and the last visible interval bound supply
-restoration when explicit window bounds are absent.
-
-`--swimlane` is a separate view. Host slices keep their real OS pid/tid, and
-task submission-to-dispatch handoffs render as flow arrows.
+The exporter groups operations by process and thread, associates submitted
+steps with runs, then builds flow arrows. Pass the sidecars directly with the
+logs. No intermediate Perfetto files are needed.
 
 **A runtime subdivides a stage it owns with these same markers.** `[STRACE]` is
 the one timeline format: an interval a reader can place on a timeline is a span,
@@ -645,26 +638,6 @@ only `detail`. See
 for what that runtime records, and
 [hbg-bind-phases.md](hbg-bind-phases.md) for what those segments are and
 what produces both the log and the artifact on a real decode network.
-
-**One exception, because a K-deep pipeline is not K threads.** The direct-chip
-lane drives prepare(N+1) and finalize(N) from the *same* OS thread, so a 40-run
-K=2 stress produces 40 overlapping run lifetimes on one tid. Perfetto nests
-slices by timestamp containment within a track, so flattening them there puts
-run N+1's spans *inside* run N's root — false nesting that hides the very
-overlap the view exists to show. A thread whose depth-0 spans overlap is
-therefore split into one lane per pipeline slot (`pipeline slot 0 (tid …)`),
-which reads as a plain sequence because a run holds its slot exclusively. The
-overlap then shows where it belongs: across lanes. Each slice keeps `os_tid` in
-its args, and a thread that ran sequentially — the L3 scheduler, which carries a
-slot but never interleaves — keeps its real tid.
-
-Chrome Trace JSON has only one visible timestamp axis, so putting the raw
-per-invocation device clock beside `CLOCK_MONOTONIC` would create a multi-day
-empty interval. The converter therefore keeps `clk=dev` records, with their
-original ns timestamps, in the top-level `unalignedDeviceSpans` array instead of
-`traceEvents`; it does not guess a clock offset. Perfetto opens directly on the
-host activity, while the existing tables, tree, and `--trace-out` still provide
-the device-phase timing views.
 
 ## Async pipeline proof
 
