@@ -24,8 +24,15 @@ from .kernels.orchestration.deploy import create_binding, deploy, input_window, 
 __all__ = ["build", "build_backbone", "create_binding", "deploy", "input_window", "output_ffn"]
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
-    programs = build_backbone(platform, build_dir=build_dir, pto_isa_root=pto_isa_root, **kwargs)
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False):
+    programs = build_backbone(
+        platform,
+        build_dir=build_dir,
+        pto_isa_root=pto_isa_root,
+        recipes_dispatch=True,
+        recipes_bf16=True,
+        publish_layer_output=publish_layer_output,
+    )
     programs["swa"] = attention.build_program(Path(build_dir) / "swa", pto_isa_root=pto_isa_root)
     return programs
 

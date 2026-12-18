@@ -58,7 +58,7 @@ void rms_inverse(unsigned pe, BF *qa, Scalar &inverse) {
     Scalar width;
     TEXPANDS(width, 1280.f);
     TDIV(mean, sum, width);
-    TADDS(shifted, mean, 1e-6f);
+    TADDS(shifted, mean, 1e-20f);
     TSQRT(root, shifted);
     TRECIP(inverse, root);
 }

@@ -66,9 +66,12 @@ static void compute_sparse_attn(
             mode = paged ? 3 : 1;
         }
     }
+    // Fetch can supply selected records directly without a paged cache capacity.
+    const bool split_window = !has_selection && cache_rows == 0;
     sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, records ? records : cache_pool, positions,
-        count, mode, kv_block, sink + 8 * pe, groups, paged ? cache_pages : nullptr, paged ? page_count : 0, cache_rows
+        count, mode, kv_block, sink + 8 * pe, groups, paged ? cache_pages : nullptr, paged ? page_count : 0, cache_rows,
+        split_window
     );
 }
 

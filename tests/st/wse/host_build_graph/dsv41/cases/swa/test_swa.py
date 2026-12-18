@@ -14,6 +14,7 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import recipes_attention_rows
 from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, RETICLES, ROWS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import (
     bind_window,
@@ -29,6 +30,14 @@ pytestmark = [
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),
 ]
+
+
+def test_single_key_rounding():
+    """A single visible key places exp(-sink) at a BF16 rounding boundary."""
+    query = np.zeros((1, 512), dtype=np.float32)
+    sink = np.array([3.511698007583618], dtype=np.float32)
+    output = recipes_attention_rows(query, [np.ones_like(query)], sink)
+    np.testing.assert_array_equal(output, np.full_like(query, 0.0289306640625))
 
 
 @pytest.fixture

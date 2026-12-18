@@ -1,6 +1,6 @@
 # L0 SWA full-layer case
 
-The fixed source is kernel-lib `7ac79f42060231d9b320d50587ae83337497b235`.
+The fixed source is kernel-lib `3dcca34cac0e97a68cbc91cf02455c5d02729108`.
 The native case retains batch 8, hidden 5120, 64 attention heads, 384 expert
 scores and four complete expert-slot outputs. The selected runtime is the
 explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
@@ -42,3 +42,37 @@ uses the 80 dense HC owners. The BF16 `engram_y` view has shape
 addresses. The original floating check applies per owner with atol 0.002,
 rtol 0.016 and max_nrms 0.008. The original `l0_swa` case has no Engram
 input or output.
+
+## Precision and standalone replay
+
+The single CPU reference runs the pre-attention and pre-FFN RMSNorm
+with epsilon `1e-20`. The mHC mixing epsilon is `1e-6`. The five SWA
+lanes share one 128-key tile peak including the sink. Local routed rows
+use round-up MX scales. The remote requests carry prequantized rows,
+and the shared slot uses OCP. Gate and Up round to BF16 before SwiGLU.
+
+Run each case with its own fresh output directory. The CPU mode records
+the input and output digests and the stage tensors without a device.
+
+```bash
+export DSV41_FIXTURES="$work/fixtures"
+python -m tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.recipes \
+    --cpu-only --case l0_swa --out "$work/l0-cpu"
+```
+
+For A5 replay use the pinned cann-recipes-infer checkout
+`2239704f489094605cf6db9bf9d5837841754c1c` as the working directory.
+Make the Simpler checkout importable and select one visible NPU.
+The default backend requires the 544-byte Decode operator. The DSL
+backend uses the installed transformer wheel and Recipes extension.
+
+```bash
+PYTHONPATH="$SIMPLER_REPO:$PWD" python -m tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.recipes \
+    --case with_engram --out "$work/l1-a5" --swa-backend dsl-wheel \
+    --custom-ops-library "$CUSTOM_OPS_LIBRARY" --compat-unused-indexer-imports
+```
+
+Both modes accept `l0_swa` and `with_engram`. For A5, inspect
+`report.json` and the exit status. Active expert rows are checked
+individually and padding must match exactly. The WSE diagnostics in
+the report are independent of the A5 verdict.

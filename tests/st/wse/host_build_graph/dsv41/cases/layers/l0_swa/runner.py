@@ -18,7 +18,7 @@ from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, digest
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
+from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import check, collect
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import FIELDS
@@ -84,7 +84,7 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
             device_ids=device_ids,
         )
         actual = collect(worker, binding, expected)
-        checks = golden.check(actual, expected)
+        checks = check(actual, expected)
         stages = binding.stages
         _check_attention_sources(stages["front"], stages["swa"])
         for name, rows in (stage_placements or {}).items():

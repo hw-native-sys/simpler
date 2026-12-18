@@ -8,7 +8,7 @@ The complete layer's `window_kv` performs an in-place AllReduce of FP32 `kv_sum[
 
 Native entry 20 runs on local Cores 20–27 of each reticle by default. In the MLA composition, it reads the projection's local `kv_sum` and `rotation` Tensor views directly after the projection completes. Entry 20 takes those views, the local 128-channel `gamma` view, and the writable 136-byte shard view. Each resident input binding supplies one same-Core endpoint per rank and a producer completion. A producer submitted in the same orchestration supplies its dependency when entry 20 is launched.
 
-Entry 20 receives the RMS epsilon as an FP32 scalar encoded in the launch arguments. The standalone operator and L25 use `1e-6`. The MLA component and other layer callers use `1e-20`.
+Entry 20 receives the RMS epsilon as an FP32 scalar encoded in the launch arguments. The standalone operator uses `1e-6`. The MLA component and all layers, including L25, use `1e-20`.
 
 ## Inputs, shards and delivery
 

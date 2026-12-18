@@ -396,7 +396,6 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
                 sink=fields["sink"].tensor(shapes=(32,), dtype=DataType.FLOAT32),
                 visible=fields["visible"].tensor(shapes=(128,), dtype=DataType.INT32),
                 cache=pool[child],
-                cache_rows=slots,
                 selection=header,
             )
             if lane:

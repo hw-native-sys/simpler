@@ -24,7 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import (
     update_window,
     window_qkv,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_post, hc_pre_rms
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS, hc_post, hc_pre_rms
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.gate import select_from_logits
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import evaluate_experts
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode, rms_norm
@@ -36,6 +36,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views as gate_vie
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.golden import make_inputs as source_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.predecessors import bind_selection, private_window_and_cache
 
+from ..production_moe import expert_inputs, reference_experts
 from .remote_experts import remote_contribution
 
 PRECISION_CHECK = "layer_precision"
@@ -119,14 +120,24 @@ def reference_pre_dispatch(inputs):
     """Evaluate the logical observations through the input to MoE dispatch."""
     x = inputs
     residual = x["hidden_states"]
-    attn = hc_pre_rms(residual, x["pre_mix"], x["hc_attn_fn"], x["attn_gamma"], x["hc_attn_scale"], x["hc_attn_base"])
+    attn = hc_pre_rms(
+        residual,
+        x["pre_mix"],
+        x["hc_attn_fn"],
+        x["attn_gamma"],
+        x["hc_attn_scale"],
+        x["hc_attn_base"],
+        norm_eps=RMS_NORM_EPS,
+    )
     codes, scales = quantize(attn["norm"], "ocp_e4m3")
     qa = qa_projection(codes, scales, x["wqa"], x["wqa_scale"])
-    qr = rms_norm(qa, x["qr_gamma"])
+    qr = rms_norm(qa, x["qr_gamma"], eps=RMS_NORM_EPS)
 
     cos, sin = bf16(x["rope_cos"]), bf16(x["rope_sin"])
     qkv = window_qkv(qr, attn["norm"], x["wqb"], x["wqb_scale"], x["wkv"], x["wkv_scale"], cos, sin)
-    window = update_window(qkv["kv_sum"], x["kv_gamma"], cos, sin, x["window"], x["window_slots"], norm_eps=1e-6)
+    window = update_window(
+        qkv["kv_sum"], x["kv_gamma"], cos, sin, x["window"], x["window_slots"], norm_eps=RMS_NORM_EPS
+    )
 
     positions = [row[:count] for row, count in zip(x["selected_positions"], x["selected_counts"], strict=True)]
     fa = c1_reuse_attention(
@@ -138,7 +149,13 @@ def reference_pre_dispatch(inputs):
     attn_residual = hc_post(attention, residual, attn["coefficients"])
 
     ffn = hc_pre_rms(
-        attn_residual, attn["coefficients"][:, :4], x["hc_ffn_fn"], x["ffn_gamma"], x["hc_ffn_scale"], x["hc_ffn_base"]
+        attn_residual,
+        attn["coefficients"][:, :4],
+        x["hc_ffn_fn"],
+        x["ffn_gamma"],
+        x["hc_ffn_scale"],
+        x["hc_ffn_base"],
+        norm_eps=RMS_NORM_EPS,
     )
     hidden = ffn["norm"]
     selected, weights = select_from_logits(hidden @ x["gate_weight"].T, x["gate_bias"], upstream=True)
@@ -168,30 +185,6 @@ def evaluate(inputs):
 
 def gate_inputs(inputs, prefix):
     return dict(local=prefix["dispatch_input"], external_mx=inputs.ep_mx, options=inputs.options)
-
-
-def expert_inputs(inputs):
-    return dict(options=dict(seed=inputs.options.get("expert_seed", 41112)), expert_weights=inputs.expert_weights)
-
-
-def reference_experts(inputs, dispatch):
-    """Evaluate the four slots through the last device output."""
-    expert = expert_inputs(inputs)
-    outputs = {}
-
-    for slot, result in enumerate(dispatch.slots):
-        hq, hs, value = ffn_golden.expert_rows(expert, slot, result.codes, result.scales)
-        outputs.update(
-            {
-                f"slot{slot}_rows": result.rows,
-                f"slot{slot}_codes": result.codes,
-                f"slot{slot}_scales": result.scales,
-                f"slot{slot}_hidden_codes": hq,
-                f"slot{slot}_hidden_scales": hs,
-                f"slot{slot}_output": value,
-            }
-        )
-    return outputs
 
 
 def combine_experts(ids, weights, experts, remote):

@@ -98,7 +98,7 @@ def run_layer(inputs, sample):
             raise ValueError(f"{name}: fixture {value.shape} != Recipes {template.shape}")
         setattr(module, name, torch.nn.Parameter(value, requires_grad=False))
 
-    config, quant, infer = production_config(len(inputs["hidden_states"]))
+    config, quant, infer = production_config(len(inputs["hidden_states"]), rms_norm_eps=golden.RMS_NORM_EPS)
     comm = CommManager(infer.parallel_config, infer.model_config.platform_version)
     owner = torch.nn.Module()
     owner.config, owner.infer_config, owner.comm_manager = config, infer, comm

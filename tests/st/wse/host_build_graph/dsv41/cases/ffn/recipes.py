@@ -83,7 +83,7 @@ def checkpoint_weight(inputs, slot, part):
     return codes, scales
 
 
-def production_config(tokens):
+def production_config(tokens, *, rms_norm_eps=1e-6):
     from executor.core.config import InferenceConfig
     from models.deepseek_v4_1.models.configuration_deepseek import DeepseekV41Config
     from module.fuse_moe_gmm import FusedMoEGMM
@@ -101,6 +101,7 @@ def production_config(tokens):
     config = DeepseekV41Config(
         quant_config=quant,
         sliding_window=128,
+        rms_norm_eps=rms_norm_eps,
         index_topk=512,
         hc_mult=4,
         hc_sinkhorn_iters=20,

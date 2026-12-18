@@ -10,7 +10,6 @@
 """Host-only native Tensor collection; no source math."""
 
 import numpy as np
-from simpler.task_interface import ArgDirection as D
 
 
 def check_registration(chip, *, chip_args, core_args):
@@ -24,6 +23,8 @@ def check_registration(chip, *, chip_args, core_args):
 
 def check_retrieval_registration(scan):
     # Arena, Q, weights, split pages and candidate header.
+    from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
+
     block = [D.INOUT] + [D.IN] * 4
     peers = [D.IN] * 4
     check_registration(
