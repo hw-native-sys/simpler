@@ -79,6 +79,7 @@ struct LocalContext {
     int32_t thread_num;
     AsyncCtx async_ctx;
     uint32_t group_mask{};
+    uint64_t task_ref{};
     wse::BlockGroupPort block_group{};
 };
 

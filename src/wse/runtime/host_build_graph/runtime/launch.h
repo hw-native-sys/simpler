@@ -40,6 +40,9 @@ struct WseNodePlan {
     uint32_t wait_count;
     uint32_t sync_start;
     uint64_t waits_offset;
+    // Indices into the submission's declarations, captured when this task was submitted.
+    uint32_t group_count;
+    uint64_t groups_offset;
 };
 
 namespace wse {

@@ -848,6 +848,7 @@ static void execute_pe(WseRun *run) {
             context.block_num = plan.blocks;
             context.thread_num = work.thread_num;
             context.group_mask = work.group_mask;
+            context.task_ref = plan.ref;
             auto &barrier = *run->block_barriers.at({plan.ref, work.block});
             const uint32_t ordinal = work.pe_rank[pe];
             context.block_group = {&barrier, ordinal, work.thread_num, [](void *p, uint32_t rank) {
@@ -870,7 +871,7 @@ static void execute_pe(WseRun *run) {
             );
             run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe, run->event_time_ns(1));
             if (work.thread_num > 1) barrier.depart(ordinal);
-            if (work.group_mask) run->groups.depart(run->groups.context, work.group_mask, core, pe);
+            if (work.group_mask) run->groups.depart(run->groups.context, plan.ref, work.group_mask, core, pe);
         }
         lock.lock();
         const uint64_t retire_begin = run->event_time_ns(3);

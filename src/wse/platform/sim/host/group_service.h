@@ -15,6 +15,7 @@
 #include "wse/barrier_trace.h"
 #include <memory>
 #include <map>
+#include <tuple>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -80,24 +81,35 @@ public:
 private:
     friend class GroupService;
     explicit GroupRun(GroupService &service);
-    uint32_t rank(uint32_t id, uint32_t core, uint32_t pe) const;
-    uint32_t size(uint32_t id) const;
-    GroupMember member(uint32_t id, uint32_t rank) const;
-    void sync(uint32_t id, uint32_t core, uint32_t pe);
-    void depart(uint32_t group_mask, uint32_t core, uint32_t pe);
+    struct Binding {
+        uint32_t id{};
+        std::vector<GroupMember> members;
+        std::vector<uint32_t> remaining;
+        uint64_t first_task{UINT64_MAX};
+        uint64_t generation{};
+        uint32_t previous{UINT32_MAX};
+    };
+    void bind_tasks(const WseGraphDescriptor &);
+    Binding &binding(uint64_t task, uint32_t id);
+    void activate_locked(Binding &binding);
+    uint32_t rank(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
+    void sync(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
+    void depart(uint64_t task, uint32_t group_mask, uint32_t core, uint32_t pe);
     void trace(
-        const char *phase, uint32_t id, uint64_t epoch, uint32_t rank, uint64_t stamp, const char *error = nullptr
+        uint64_t task, const char *phase, const Binding &binding, uint64_t epoch, uint32_t rank, uint64_t stamp,
+        const char *error = nullptr
     ) noexcept;
     GroupService &service_;
     GroupService::Key key_{};
-    std::map<uint32_t, std::vector<GroupMember>> groups_;
+    std::vector<Binding> bindings_;
+    std::map<uint64_t, std::map<uint32_t, uint32_t>> task_bindings_;
+    std::map<uint32_t, uint32_t> active_;
     std::map<uint32_t, uint64_t> generations_;
     std::map<uint32_t, uint32_t> slot_indices_;
     std::unique_ptr<GroupService::Invocation> invocation_;
     std::unique_ptr<BarrierTrace> trace_;
     BarrierTracePort trace_port_{};
-    uint64_t group_task_{};
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> blocks_;
+    std::map<std::tuple<uint64_t, uint32_t, uint32_t>, uint32_t> blocks_;
     bool prepared_ = false;
 };
 }  // namespace wse

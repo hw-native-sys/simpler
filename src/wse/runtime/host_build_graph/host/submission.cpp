@@ -93,12 +93,10 @@ void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMem
                 throw std::invalid_argument("WSE group has duplicate or invalid members");
         }
         std::lock_guard lock(state.launches_mutex);
-        auto found = state.launches.groups.find(id);
-        if (found != state.launches.groups.end() &&
-            (found->second.size() != members.size() ||
-             std::memcmp(found->second.data(), members.data(), members.size() * sizeof(wse::GroupMember)) != 0))
-            throw std::invalid_argument("conflicting WSE group definition");
-        state.launches.groups[id] = members;
+        if (state.launches.groups.size() >= UINT32_MAX)
+            throw std::overflow_error("WSE group declaration count overflow");
+        state.launches.groups.push_back({id, members});
+        state.launches.current_groups[id] = state.launches.groups.size() - 1;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "WSE group definition rejected: %s\n", e.what());
         ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
@@ -130,14 +128,19 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         uint32_t group_mask = 0;
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
-        for (auto id : launch.group_ids) {
-            if (id >= WSE_GROUP_COUNT || !state.launches.groups.count(id) || (group_mask & (1u << id)))
-                throw std::invalid_argument("WSE launch group is undefined, duplicated or out of range");
-            group_mask |= 1u << id;
+        WseKernelLaunch captured;
+        if (!launch.group_ids.empty()) {
+            std::lock_guard lock(state.launches_mutex);
+            for (auto id : launch.group_ids) {
+                auto found = state.launches.current_groups.find(id);
+                if (id >= WSE_GROUP_COUNT || found == state.launches.current_groups.end() || (group_mask & (1u << id)))
+                    throw std::invalid_argument("WSE launch group is undefined, duplicated or out of range");
+                group_mask |= 1u << id;
+                captured.groups.push_back(found->second);
+            }
         }
         if (group_mask && args.predicate().op != PredicateOp::NONE)
             throw std::invalid_argument("WSE group launches cannot be predicated");
-        WseKernelLaunch captured;
         captured.blocks.resize(count);
         size_t tensor_count = 0;
         for (int32_t b = 0; b < count; ++b) {

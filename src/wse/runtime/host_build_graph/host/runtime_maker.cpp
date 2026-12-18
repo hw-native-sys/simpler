@@ -759,6 +759,10 @@ bool create_scheduler_state(
             }
             if (!plan.host_done && !plans[producer].host_done) task.waits.push_back(producer);
         }
+        if (launches[ref] && !launches[ref]->groups.empty()) {
+            plan.group_count = launches[ref]->groups.size();
+            plan.groups_offset = reserve(plan.group_count * sizeof(uint32_t), alignof(uint32_t));
+        }
         plan.wait_count = task.waits.size();
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
@@ -798,6 +802,10 @@ bool create_scheduler_state(
         );
     for (uint64_t ref = 0; ref < count; ++ref) {
         const auto &plan = plans[ref];
+        if (plan.group_count)
+            std::memcpy(
+                descriptor_bytes + plan.groups_offset, launches[ref]->groups.data(), plan.group_count * sizeof(uint32_t)
+            );
         if (plan.wait_count)
             std::memcpy(
                 descriptor_bytes + plan.waits_offset, tasks[ref].waits.data(), plan.wait_count * sizeof(uint32_t)

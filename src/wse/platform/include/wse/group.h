@@ -18,10 +18,10 @@ namespace wse {
 class Group {
 public:
     uint32_t id() const { return id_; }
-    uint32_t rank() const { return port().rank(port().context, id_, get_core_id(), get_pe_id()); }
-    uint32_t size() const { return port().size(port().context, id_); }
-    GroupMember member(uint32_t rank) const { return port().member(port().context, id_, rank); }
-    void sync() const { port().sync(port().context, id_, get_core_id(), get_pe_id()); }
+    uint32_t rank() const { return port().rank(port().context, task(), id_, get_core_id(), get_pe_id()); }
+    uint32_t size() const { return port().size(port().context, task(), id_); }
+    GroupMember member(uint32_t rank) const { return port().member(port().context, task(), id_, rank); }
+    void sync() const { port().sync(port().context, task(), id_, get_core_id(), get_pe_id()); }
 
 private:
     friend Group init_group(const int64_t *, uint32_t);
@@ -33,6 +33,7 @@ private:
         if (!global || !global->groups.context) throw std::logic_error("WSE group service is not bound");
         return global->groups;
     }
+    uint64_t task() const { return reinterpret_cast<const LocalContext *>(args_[SPMD_LOCAL_CONTEXT_INDEX])->task_ref; }
     const int64_t *args_;
     uint32_t id_;
 };
