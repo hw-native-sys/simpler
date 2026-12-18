@@ -93,6 +93,7 @@ from .remote_l3_protocol import (
     FEATURE_TASK_CANCEL,
     HELLO_FEATURE_L3_HOST_ARGS,
     HELLO_FEATURE_REMOTE_CHIP,
+    HELLO_FEATURE_STAGE_FD,
     HELLO_FEATURE_TASK_STAGING,
     HELLO_PIPELINE_DEPTH_SHIFT,
     HOST_FD,
@@ -795,6 +796,36 @@ class _HostImports:
             for fd in fds:
                 os.close(fd)
 
+    def stage_batch(self, frame: Frame, *, reject: bool) -> StageAck:
+        # A refused batch must still consume its remaining socket packets.
+        # Undo only newly imported keys. Failed rollback fails the endpoint.
+        data = frame.payload
+        imported = []
+        stride = HOST_FD_KEY.size + _FD_META.size
+        for offset in range(0, len(data), stride):
+            entry = data[offset : offset + stride]
+            key = entry[: HOST_FD_KEY.size]
+            # _import may publish a mapping before closing the received FD fails.
+            # Reserve rollback ownership before that handoff, never for an older key.
+            if not reject and key not in self.imports:
+                imported.append(key)
+            try:
+                self._import(entry, reject=reject)
+            except Exception:  # noqa: BLE001 -- mapping refusal is local to the successor
+                if not reject:
+                    logging.getLogger(__name__).exception(
+                        "Staged Host FD import failed for worker=%d token=%d record=%d",
+                        frame.header.worker_id,
+                        frame.header.sequence,
+                        offset // stride,
+                    )
+                reject = True
+        if reject:
+            for key in imported:
+                self.release(key)
+            return StageAck.IMPORT_REJECTED
+        return StageAck.IMPORTED
+
     def resolve(self, descriptor) -> Buffer:
         identity = descriptor.identity
         key = host_fd_key(identity)
@@ -1445,6 +1476,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if header.frame_type == FrameType.TASK_STAGE:
             if not frame.payload:
                 raise _L2EndpointFailure("empty MPI staging payload")
+        elif header.frame_type == FrameType.TASK_IMPORT_FD:
+            count, extra = divmod(len(frame.payload), HOST_FD_KEY.size + _FD_META.size)
+            if (
+                not stage.local
+                or extra
+                or not 1 <= count <= 8
+                or header.sequence in staged
+                or header.sequence in drained_tokens
+            ):
+                raise _L2EndpointFailure("invalid MPI staging FD import")
         elif len(frame.payload) != (8 if header.frame_type == FrameType.TASK_ACTIVATE else 0):
             raise _L2EndpointFailure("invalid MPI staging payload length")
 
@@ -1477,6 +1518,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     def stage_command(frame: Frame) -> None:
         check_staging(frame)
         token = frame.header.sequence
+        if frame.header.frame_type == FrameType.TASK_IMPORT_FD:
+            result = stage.fd.stage_batch(frame, reject=task_admission_closed)
+            trace_task("fd_import", token, result=int(result))
+            reply_stage(token, result)
+            return
         if task_admission_closed:
             settle_drained(frame.header.frame_type, token)
             return
@@ -1526,6 +1572,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
 
     if poll_staging:
         feature_flags |= HELLO_FEATURE_TASK_STAGING | (staging_grant << HELLO_PIPELINE_DEPTH_SHIFT)
+        if manifest.get("mpi_local_stage") is True and staging_grant >= 2:
+            feature_flags |= HELLO_FEATURE_STAGE_FD
     hello = HelloPayload(
         session_id=session_id,
         worker_id=worker_id,
@@ -1555,6 +1603,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 FrameType.TASK_CANCEL,
                 FrameType.TASK_LAUNCH,
                 FrameType.TASK_PREPARE,
+                FrameType.TASK_IMPORT_FD,
             ):
                 stage_command(frame)
                 continue

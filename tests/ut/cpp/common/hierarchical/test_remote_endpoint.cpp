@@ -758,6 +758,90 @@ TEST(RemoteEndpoint, RejectsNonDeferredGroupPeerBeforePostingStagedTask) {
 }
 
 #if defined(__linux__)
+TEST(RemoteEndpoint, FirstFdReceiptGatesStagingPromotionAndCancellation) {
+    using Type = remote_l3::FrameType;
+    using Ack = remote_l3::StageAck;
+    class Transport final : public FakeRemoteTransport {
+    public:
+        uint32_t task_pipeline_depth() const override { return 2; }
+        int32_t ack{0};
+        std::vector<Type> sent;
+        bool
+        try_submit_staging_import(const std::vector<uint8_t> &frame, const std::function<void()> &send_fd) override {
+            send_fd();
+            return try_submit_staging_frame(frame);
+        }
+        bool try_submit_staging_frame(const std::vector<uint8_t> &frame) override {
+            auto decoded = remote_l3::decode_frame(frame);
+            EXPECT_EQ(decoded.header.sequence, 7U);
+            sent.push_back(decoded.header.frame_type);
+            return true;
+        }
+        int32_t poll_staging_reply(uint64_t token) override {
+            EXPECT_EQ(token, 7U);
+            return std::exchange(ack, 0);
+        }
+    };
+    enum class Scenario { PREPARE, CANCEL, REJECT };
+    for (const auto scenario : {Scenario::PREPARE, Scenario::CANCEL, Scenario::REJECT}) {
+        const bool cancel = scenario == Scenario::CANCEL;
+        const bool reject = scenario == Scenario::REJECT;
+        int sockets[2];
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);
+        Ring ring;
+        ring.init(1ULL << 20);
+        auto transport = std::make_unique<Transport>();
+        auto *raw = transport.get();
+        raw->deferred = true;
+        raw->progress_polls_before_ready = cancel ? 0 : 2;
+        RemoteL3Endpoint endpoint(
+            3, 99, "fake", std::move(transport), WorkerEndpointKind::REMOTE_L2, false, false, true
+        );
+        endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, scalar_args()), 0, 6});
+        std::vector<uint8_t> storage(8);
+        TaskArgs args;
+        args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::H2D);
+        const auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->run_id = 40;
+        auto &sidecar = ring.slot_state(slot)->remote_sidecar;
+        sidecar.host_directions = {ArgDirection::INOUT};
+        sidecar.host_socket = sockets[0];
+        sidecar.host_fds = {sockets[0]};
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0, 7, true});
+        WorkerEndpointProgress event;
+        EXPECT_EQ(endpoint.poll_progress(event), cancel);  // The predecessor may finish first.
+        ASSERT_EQ(raw->sent, (std::vector<Type>{Type::TASK_IMPORT_FD}));
+        EXPECT_FALSE(endpoint.activate_progress(40));
+        if (cancel) endpoint.cancel_staged_progress(40);
+        EXPECT_FALSE(endpoint.poll_progress(event));
+        raw->ack = static_cast<int32_t>(reject ? Ack::IMPORT_REJECTED : Ack::IMPORTED);
+        if (cancel || reject) {
+            ASSERT_TRUE(endpoint.poll_progress(event));
+            EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_EQ(event.dispatch.dispatch_id, 7U);
+            EXPECT_EQ(raw->sent.size(), 1U);
+        } else {
+            ASSERT_TRUE(endpoint.poll_progress(event));
+            EXPECT_EQ(raw->sent, (std::vector<Type>{Type::TASK_IMPORT_FD, Type::TASK_STAGE}));
+            raw->ack = static_cast<int32_t>(Ack::PREPARED);
+            ASSERT_TRUE(endpoint.poll_progress(event));
+            EXPECT_EQ(event.kind, WorkerProgressKind::FRAME_STAGED);
+        }
+        std::array<char, 20> key{};
+        EXPECT_EQ(recv(sockets[1], key.data(), key.size(), MSG_DONTWAIT), 20);
+        EXPECT_EQ(recv(sockets[1], key.data(), key.size(), MSG_DONTWAIT), -1);
+        if (cancel) {
+            endpoint.control_remote_domain(
+                remote_l3::ControlName::RELEASE_HOST_FD, std::vector<uint8_t>(key.begin(), key.end())
+            );
+            EXPECT_EQ(raw->last_control_name, remote_l3::ControlName::RELEASE_HOST_FD);
+        }
+        close(sockets[0]);
+        close(sockets[1]);
+        ring.shutdown();
+    }
+}
+
 TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
     int sockets[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);

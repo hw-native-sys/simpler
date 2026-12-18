@@ -132,6 +132,7 @@ bool valid_frame_type(uint32_t v) {
     case FrameType::TASK_PROGRESS:
     case FrameType::TASK_LAUNCH:
     case FrameType::TASK_PREPARE:
+    case FrameType::TASK_IMPORT_FD:
     case FrameType::TASK_ACTIVATE:
     case FrameType::TASK_CANCEL:
         return true;

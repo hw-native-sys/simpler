@@ -87,11 +87,19 @@ enum class FrameType : uint32_t {
     TASK_LAUNCH = 14,
     TASK_PREPARE = 15,
     TASK_PROGRESS = 16,
+    TASK_IMPORT_FD = 17,
     TASK_ACTIVATE = 9,
     TASK_CANCEL = 10,
 };
 
-enum class StageAck : uint8_t { VALIDATED = 1, PREPARED = 2, CANCELLED = 3, QUEUED = 4 };
+enum class StageAck : uint8_t {
+    VALIDATED = 1,
+    PREPARED = 2,
+    CANCELLED = 3,
+    QUEUED = 4,
+    IMPORTED = 5,
+    IMPORT_REJECTED = 6,
+};
 
 enum class ControlName : uint32_t {
     UNREGISTER_CALLABLE = 1,
@@ -155,6 +163,7 @@ inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
 inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
 inline constexpr uint64_t HELLO_FEATURE_TASK_STAGING = 1ULL << 3;
+inline constexpr uint64_t HELLO_FEATURE_STAGE_FD = 1ULL << 4;
 inline constexpr unsigned HELLO_PIPELINE_DEPTH_SHIFT = 32;
 
 struct FrameHeader {
