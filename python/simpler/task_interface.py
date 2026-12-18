@@ -809,6 +809,8 @@ class _RemoteTaskArgsSidecar:
     inline_payload: bytes = b""
     domain_contexts: tuple[_DomainContextBinding, ...] = ()
     host_directions: tuple[ArgDirection, ...] = ()
+    host_socket: int = -1
+    host_fds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

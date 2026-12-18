@@ -20,6 +20,7 @@ class SharedMemoryAttachment:
     """A local mapping without resource-tracker registration or unlink ownership."""
 
     def __init__(self, fd: int):
+        self.name = ""
         self.size = os.fstat(fd).st_size
         self._mmap: mmap.mmap | None = mmap.mmap(fd, self.size)
         self._buffer: memoryview | None = memoryview(self._mmap)
@@ -29,7 +30,9 @@ class SharedMemoryAttachment:
     def from_name(cls, name: str) -> SharedMemoryAttachment:
         fd = _posixshmem.shm_open("/" + name.lstrip("/"), os.O_RDWR, mode=0o600)
         try:
-            return cls(fd)
+            attachment = cls(fd)
+            attachment.name = name
+            return attachment
         finally:
             os.close(fd)
 

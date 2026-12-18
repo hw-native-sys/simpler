@@ -1448,6 +1448,259 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             for backing in reversed(inline_backings):
                 backing.close()
 
+    def test_mpi_stage_checks_generation_and_completeness_before_readback(self):
+        import struct
+        from unittest.mock import Mock
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+
+        cmd = wire.ControlName
+        token = struct.pack("<Q", 13)
+        chunk = struct.pack("<QIQI", 13, 0, 0, 4)
+        desc = wire.RemoteTensorDesc(
+            wire.RemoteAddressSpace.HOST_INLINE,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            13,
+            0,
+            0,
+            wire.HOST_STAGED
+            | wire.HOST_INLINE_WRITEBACK
+            | wire.HOST_INLINE_L3_ARGS
+            | (TensorArgType.INOUT.value << 4)
+            | (TensorTransfer.H2D.value << 2),
+        )
+        payload = wire.RemoteTaskArgsWire(
+            (_remote_arg_tensor((4,), nbytes=4),), (wire.RemoteTensorSidecar(True, desc),), (), b""
+        )
+        chip = Mock(spec=Worker)
+        chip.create_buffer.side_effect = _session_buffer_minter()
+        chip.release_buffer.side_effect = lambda buf: buf.close()
+        stage = _HostStage(chip, False)
+        try:
+            layout = struct.pack("<IIQI", 1, 0, 4, 3)
+            stage.control(cmd.OPEN_HOST_STAGE, struct.pack("<Q", 12) + layout)
+            with pytest.raises(ValueError, match="incomplete"):
+                stage.bind(payload)
+            stage.control(cmd.CLOSE_HOST_STAGE, struct.pack("<Q", 12))
+            stage.control(cmd.OPEN_HOST_STAGE, token + layout)
+            with pytest.raises(ValueError, match="generation"):
+                stage.control(cmd.CLOSE_HOST_STAGE, struct.pack("<Q", 12))
+            with pytest.raises(ValueError, match="upload"):
+                stage.control(cmd.WRITE_HOST_STAGE, chunk + b"abc")
+            stage.control(cmd.WRITE_HOST_STAGE, chunk + b"abcd")
+            args, owned = _materialize_task_args(
+                payload, {}, 0, mint_inline_buffer=chip.create_buffer, stage=stage, forward_mapped_host=True
+            )
+            assert not owned and args.transfer(0) == TensorTransfer.H2D
+            with pytest.raises(ValueError, match="readback"):
+                stage.control(cmd.READ_HOST_STAGE, chunk)
+            stage.complete = True
+            assert stage.control(cmd.READ_HOST_STAGE, chunk) == b"abcd"
+            backing = stage.views[0].backing
+            stage.retained = True
+            assert stage.control(cmd.CLOSE_HOST_STAGE, token) == b"\x01"
+            assert not backing.closed and stage.views
+            stage.retained = False
+            assert stage.control(cmd.CLOSE_HOST_STAGE, token) == b""
+            assert stage.control(cmd.CLOSE_HOST_STAGE, token) == b""
+            assert backing.closed and not stage.views
+        finally:
+            stage.close()
+
+    @pytest.mark.parametrize("size", [1 << 20, (1 << 20) + 1])
+    def test_mpi_readonly_task_cannot_widen_grant_across_inline_boundary(self, size):
+        from unittest.mock import Mock
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+
+        mint = _session_buffer_minter()
+        worker = Mock(spec=Worker)
+        worker.create_buffer.side_effect = mint
+        worker.release_buffer.side_effect = lambda buf: buf.close()
+        stage = _HostStage(worker, False)
+        flags = wire.HOST_INLINE_L3_ARGS | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
+        data = b"x" * size
+        token = 0
+        if size > (1 << 20):
+            token = 1
+            flags |= wire.HOST_STAGED
+            stage.control(wire.ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQI", token, 1, 0, size, 1))
+            for offset in range(0, size, 1 << 20):
+                part = data[offset : offset + (1 << 20)]
+                stage.control(
+                    wire.ControlName.WRITE_HOST_STAGE, struct.pack("<QIQI", token, 0, offset, len(part)) + part
+                )
+            data = b""
+        desc = wire.RemoteTensorDesc(
+            wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, size, 0, 0, token, 0, len(data), flags
+        )
+        tensor = _remote_arg_tensor((size,), nbytes=size)
+        payload = wire.RemoteTaskArgsWire((tensor,), (wire.RemoteTensorSidecar(True, desc),), (), data)
+        backings = []
+        try:
+            args, backings = _materialize_task_args(
+                payload, {}, 0, mint_inline_buffer=mint, stage=stage, forward_mapped_host=True
+            )
+            assert args.tensor(0).buffer.access == AccessMode.READ
+            with pytest.raises(ValueError, match="access"):
+                TaskArgs().add_tensor(args.tensor(0), TensorArgType.OUTPUT_EXISTING)
+        finally:
+            for backing in backings:
+                backing.close()
+            stage.close()
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_mpi_untagged_h2d_rebuilds_write_only_chip_output(self, staged):
+        from unittest.mock import Mock
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+
+        mint = _session_buffer_minter()
+        worker = Mock(spec=Worker)
+        chip = worker._resolve_handle.return_value.target
+        chip.sig_count = 1
+        chip.sig.return_value = ArgDirection.OUT
+        worker.create_buffer.side_effect = mint
+        worker.release_buffer.side_effect = lambda buf: buf.close()
+        stage = _HostStage(worker, False)
+        flags = wire.HOST_INLINE_WRITEBACK
+        data = bytes(4)
+        if staged:
+            flags |= wire.HOST_STAGED
+            stage.control(wire.ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQI", 1, 1, 0, 4, 2))
+            data = b""
+        desc = wire.RemoteTensorDesc(
+            wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, int(staged), 0, len(data), flags
+        )
+        payload = wire.RemoteTaskArgsWire(
+            (_remote_arg_tensor((4,), nbytes=4),), (wire.RemoteTensorSidecar(True, desc),), (), data
+        )
+        backings = []
+        try:
+            args, backings = _materialize_task_args(
+                payload, {}, 0, mint_inline_buffer=mint, stage=stage, chip_handle=Mock(), host_writebacks=[]
+            )
+            assert args.tag(0) == TensorArgType.OUTPUT_EXISTING
+            assert args.tensor(0).buffer.access == AccessMode.WRITE
+        finally:
+            for buf in backings:
+                buf.close()
+            stage.close()
+
+    @pytest.mark.parametrize("direction, tag", [(2, TensorArgType.INOUT), (3, TensorArgType.OUTPUT)])
+    def test_stage_requires_both_directions_before_materializing(self, direction, tag):
+        from unittest.mock import Mock
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage
+
+        worker = Mock(spec=Worker)
+        worker.create_buffer.side_effect = _session_buffer_minter()
+        worker.release_buffer.side_effect = lambda buf: buf.close()
+        stage = _HostStage(worker, False)
+        flags = (
+            wire.HOST_STAGED
+            | wire.HOST_INLINE_WRITEBACK
+            | wire.HOST_INLINE_L3_ARGS
+            | (tag.value << 4)
+            | (TensorTransfer.H2D.value << 2)
+        )
+        desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, 13, 0, 0, flags)
+        payload = wire.RemoteTaskArgsWire(
+            (_remote_arg_tensor((4,), nbytes=4),), (wire.RemoteTensorSidecar(True, desc),), (), b""
+        )
+        stage.control(wire.ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQI", 13, 1, 0, 4, direction))
+        if direction == 3:
+            stage.control(wire.ControlName.WRITE_HOST_STAGE, struct.pack("<QIQI", 13, 0, 0, 4) + b"abcd")
+        try:
+            with pytest.raises(ValueError, match="direction mismatch"):
+                stage.bind(payload)
+        finally:
+            stage.control(wire.ControlName.CLOSE_HOST_STAGE, struct.pack("<Q", 13))
+        assert not stage.views
+
+    @pytest.mark.parametrize(
+        ("access", "tag"),
+        [(AccessMode.READWRITE, TensorArgType.INPUT), (AccessMode.WRITE, TensorArgType.OUTPUT_EXISTING)],
+    )
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux Host FD transport")
+    def test_mpi_map_requires_local_attachment_and_preserves_the_owner(self, access, tag):
+        import select
+        import socket
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.buffer import create_host_fd_buffer
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+
+        mint = _session_buffer_minter()
+        identity = CanonicalIdentity(mint_owner_instance_id(), 7, 3)
+        parent = create_host_fd_buffer(identity, 8, access)
+        key = struct.pack("<8sQI", bytes(identity.owner_instance_id), 7, 3)
+        flags = wire.HOST_FD | wire.HOST_INLINE_L3_ARGS | (tag.value << 4) | (TensorTransfer.MAP.value << 2)
+        if tag != TensorArgType.INPUT:
+            flags |= wire.HOST_INLINE_WRITEBACK
+        desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, 0, 0, 0, flags)
+        placeholder = BufferDescriptor(
+            identity=identity,
+            address_space=AddressSpace.HOST,
+            access=access,
+            backend_kind=BackendKind.REMOTE_SIDECAR,
+            nbytes=8,
+            body=b"",
+        )
+        views = tuple(placeholder.tensor((4,), DataType.UINT8, byte_offset=i) for i in (0, 4))
+        payload = wire.RemoteTaskArgsWire(views, (wire.RemoteTensorSidecar(True, desc),) * 2, (), b"")
+        sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        try:
+            with pytest.raises(ValueError, match="same-host"):
+                _materialize_task_args(payload, {}, 0, mint_inline_buffer=mint)
+            with Worker(level=2, platform="a2a3sim", device_id=0) as chip:
+                stage = _HostStage(chip, True)
+                stage.fd.link = receiver
+                fd = int.from_bytes(parent.body[4:8], "little")
+                socket.send_fds(sender, [key], [fd])
+                stage.control(wire.ControlName.IMPORT_HOST_FD, key + struct.pack("<QB", 8, access.value))
+                alias = stage.fd.imports[key]
+                for _ in range(2):
+                    args, backings = _materialize_task_args(
+                        payload, {}, 0, mint_inline_buffer=mint, stage=stage, allow_map=True
+                    )
+                    assert not backings and args.transfer(1) == TensorTransfer.MAP
+                    assert args.tag(1) == tag and alias.access == access
+                    assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity == alias.identity
+                ctypes.memmove(alias.base + args.tensor(1).byte_offset, b"test", 4)
+                for bid in (8, 9):
+                    other = struct.pack("<8sQI", bytes(identity.owner_instance_id), bid, 3)
+                    socket.send_fds(sender, [other], [fd])
+                    with pytest.raises(RuntimeError, match="only resource cleanup"):
+                        stage.control(
+                            wire.ControlName.IMPORT_HOST_FD,
+                            other + struct.pack("<QB", 8, access.value),
+                            reject_import=True,
+                        )
+                    assert not select.select([receiver], [], [], 0)[0]
+                    assert list(stage.fd.imports) == [key]
+                socket.send_fds(sender, [other], [fd])
+                with pytest.raises(ValueError, match="packet"):
+                    stage.control(wire.ControlName.IMPORT_HOST_FD, key, reject_import=True)
+                assert receiver.fileno() == -1
+                stage.control(wire.ControlName.RELEASE_HOST_FD, key)
+                assert alias.closed and ctypes.string_at(parent.base + 4, 4) == b"test"
+                with pytest.raises(ValueError, match="missing"):
+                    stage.fd.resolve(placeholder)
+        finally:
+            sender.close()
+            receiver.close()
+            parent.close()
+
     def test_host_inline_backing_is_released_when_the_caller_closes_it(self):
         from simpler.remote_l3_protocol import (
             RemoteAddressSpace as WireRemoteAddressSpace,

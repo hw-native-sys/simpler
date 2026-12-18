@@ -28,13 +28,26 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# CallConfig carries Core Swimlane ring size and Calendar PGO mode.
-PROTOCOL_VERSION = 7
+# Version 9 adds FD and staged Host views to the startup-capacity protocol.
+PROTOCOL_VERSION = 9
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
 MAX_SCALARS = 4096
 MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
+OPEN_NOT_ADOPTED = 2
+OPEN_ADOPTED = 3
+HOST_FD_KEY = struct.Struct("<8sQI")
+
+
+def host_fd_key(identity: CanonicalIdentity) -> bytes:
+    return HOST_FD_KEY.pack(bytes(identity.owner_instance_id), identity.buffer_id, identity.generation)
+
+
+HOST_STAGED = 1 << 8
+MAX_STAGE_BYTES = 512 * 1024 * 1024
+STAGE_CHUNK_BYTES = 4 * 1024 * 1024
+HOST_FD = 1 << 7
 HOST_INLINE_WRITEBACK = 1
 # Matches the optional Direct MPI L4 -> L3 metadata in remote_wire.h.
 HOST_INLINE_L3_ARGS = 1 << 1
@@ -124,6 +137,13 @@ class ControlName(enum.IntEnum):
     INIT_CHIP_COMM = 40
     ALLOC_CHIP_DOMAIN = 41
     RELEASE_CHIP_DOMAIN = 42
+    OPEN_HOST_STAGE = 43
+    WRITE_HOST_STAGE = 44
+    READ_HOST_STAGE = 45
+    CLOSE_HOST_STAGE = 46
+    CONNECT_HOST_FD = 47
+    IMPORT_HOST_FD = 48
+    RELEASE_HOST_FD = 49
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -569,14 +589,16 @@ def decode_host_inline_l3_args(flags: int, address_space: AddressSpace) -> tuple
         | (_HOST_INLINE_TRANSFER_MASK << _HOST_INLINE_TRANSFER_SHIFT)
         | (_HOST_INLINE_TAG_MASK << _HOST_INLINE_TAG_SHIFT)
     )
-    if flags & ~valid_flags:
+    if flags & ~(valid_flags | HOST_FD):
         raise ValueError("remote_wire: invalid RemoteTensorDesc flags")
     try:
         tag = TensorArgType((flags >> _HOST_INLINE_TAG_SHIFT) & _HOST_INLINE_TAG_MASK)
         transfer = TensorTransfer((flags >> _HOST_INLINE_TRANSFER_SHIFT) & _HOST_INLINE_TRANSFER_MASK)
     except ValueError as exc:
         raise ValueError("remote_wire: invalid HOST_INLINE argument metadata") from exc
-    if transfer not in (TensorTransfer.NONE, TensorTransfer.H2D):
+    if transfer not in (TensorTransfer.NONE, TensorTransfer.H2D) and not (
+        flags & HOST_FD and transfer == TensorTransfer.MAP
+    ):
         raise ValueError("remote_wire: invalid HOST_INLINE transfer")
     if (tag != TensorArgType.INPUT) != bool(flags & HOST_INLINE_WRITEBACK):
         raise ValueError("remote_wire: HOST_INLINE argument tag disagrees with writeback")
@@ -587,7 +609,23 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int, address_spac
     if desc.offset + desc.nbytes > 0xFFFFFFFFFFFFFFFF:
         raise ValueError("remote_wire: RemoteTensorDesc offset+nbytes overflows")
     if desc.address_space == RemoteAddressSpace.HOST_INLINE:
-        decode_host_inline_l3_args(desc.flags, address_space)
+        if desc.flags & HOST_STAGED:
+            if (
+                address_space != AddressSpace.HOST
+                or desc.flags & HOST_FD
+                or not desc.generation
+                or desc.owner_worker_id
+                or desc.buffer_id
+                or desc.remote_addr
+                or desc.rkey_or_token
+                or desc.offset
+                or desc.inline_payload_offset
+                or desc.inline_payload_len
+                or not 0 < desc.nbytes <= MAX_STAGE_BYTES
+            ):
+                raise ValueError("remote_wire: invalid staged Host descriptor")
+            decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, address_space)
+            return
         if (
             desc.owner_worker_id != 0
             or desc.buffer_id != 0
@@ -596,8 +634,19 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int, address_spac
             or desc.generation != 0
         ):
             raise ValueError("remote_wire: HOST_INLINE remote handle fields must be zero")
-        if desc.inline_payload_len != desc.nbytes:
-            raise ValueError("remote_wire: HOST_INLINE inline length must equal nbytes")
+        if desc.flags & HOST_FD:
+            if (
+                desc.offset
+                or desc.inline_payload_offset
+                or desc.inline_payload_len
+                or not desc.nbytes
+                or decode_host_inline_l3_args(desc.flags, address_space) is None
+            ):
+                raise ValueError("remote_wire: invalid shared Host descriptor")
+        else:
+            decode_host_inline_l3_args(desc.flags, address_space)
+            if desc.inline_payload_len != desc.nbytes:
+                raise ValueError("remote_wire: HOST_INLINE inline length must equal nbytes")
         if desc.inline_payload_offset + desc.inline_payload_len > inline_payload_len:
             raise ValueError("remote_wire: HOST_INLINE payload range exceeds inline arena")
     else:

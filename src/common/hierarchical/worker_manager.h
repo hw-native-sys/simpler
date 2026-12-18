@@ -542,6 +542,8 @@ struct WorkerEndpointCaps {
     bool supports_cohort_prepare{false};
     bool supports_host_staging{false};
     bool supports_host_none{false};
+    bool supports_host_stage_barrier{false};
+    bool local_host{false};
     std::string transport{"local-mailbox"};
 };
 

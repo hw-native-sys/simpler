@@ -58,6 +58,7 @@ void TaskSlotState::reset() {
         group_first_failure_index = -1;
         group_first_failure_message.clear();
     }
+    pending_host_prepares = 0;
     group_terminal_count.store(0, std::memory_order_relaxed);
 }
 
@@ -248,6 +249,21 @@ bool ReadyQueue::try_pop(RunId run_id, TaskSlot &out) {
     return true;
 }
 
+bool ReadyQueue::pop_if_front(std::optional<RunId> run, TaskSlot expected) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (run_order_.empty()) return false;
+    const auto id = run.value_or(run_order_.front());
+    auto it = queues_.find(id);
+    if (it == queues_.end() || it->second.empty() || it->second.front() != expected) return false;
+    it->second.pop();
+    if (it->second.empty()) {
+        queues_.erase(it);
+        auto order = std::find(run_order_.begin(), run_order_.end(), id);
+        if (order != run_order_.end()) run_order_.erase(order);
+    }
+    return true;
+}
+
 bool ReadyQueue::empty() const {
     std::lock_guard<std::mutex> lk(mu_);
     return run_order_.empty();
@@ -319,6 +335,10 @@ void NextLevelReadyQueues::push_single(int32_t worker_id, RunId run_id, TaskSlot
 
 bool NextLevelReadyQueues::try_pop_single(int32_t worker_id, TaskSlot &out) {
     return queues_[index_for(worker_id)]->try_pop(out);
+}
+
+bool NextLevelReadyQueues::pop_single_if_front(int32_t worker_id, std::optional<RunId> run, TaskSlot expected) {
+    return queues_[index_for(worker_id)]->pop_if_front(run, expected);
 }
 
 bool NextLevelReadyQueues::try_front_single(int32_t worker_id, TaskSlot &out) {

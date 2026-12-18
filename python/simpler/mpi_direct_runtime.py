@@ -994,6 +994,8 @@ def _execute_subworker_task(function, args) -> bytes:
         raise ValueError("MPI SubWorker requires Host arguments")
     if len(args.tensors) != len(args.remote_desc):
         raise ValueError("MPI SubWorker descriptor count does not match tensor count")
+    if len(args.inline_payload) > MAX_INLINE_PAYLOAD_BYTES:
+        raise ValueError("MPI SubWorker Host tensor staging exceeds the inline byte limit")
     arena = ctypes.create_string_buffer(args.inline_payload, len(args.inline_payload))
     base = ctypes.addressof(arena)
     arena_view = memoryview(arena)
@@ -1170,6 +1172,8 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "mpi_nested_python_subworkers": spec.level == 3
         and any(child.level == 0 for child in topology.children_of(spec.rank)),
         "mpi_worker_path": topology.worker_path(spec.rank),
+        "mpi_local_stage": topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
+        "mpi_local_host_map": topology.supports_host_map(spec),
     }
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []

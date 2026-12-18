@@ -37,7 +37,7 @@ The recognized placement and configuration keys are:
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A2/A3 device workers default to MPI for both runtimes. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
@@ -139,12 +139,14 @@ Construct the L4, register its callables, and call `init()` from the application
 joins the application process to the MPI job and makes its declared children
 ready. Subsequent requests reuse that topology until the Worker closes.
 
-L4 Host Buffers created with `create_buffer()` can be passed to a declared
-L3 through `TaskArgs`. Use contiguous tensor views and tag each argument
-`INPUT`, `OUTPUT` or `INOUT` to specify the copy direction. Direct MPI stages
-the bytes when the task dispatches and returns output bytes before completion.
-The combined inline payload is limited to 1 MiB per task. Explicit remote
-Buffers remain available for resident data.
+After `init()`, use `create_buffer()` to pass Host views to L3 or L2 through
+`TaskArgs`. Direct MPI selects the transfer for each parent-child pair.
+On the same Linux host, the child maps the original anonymous file on first
+use and reuses it until release. Writes are visible even if the task fails.
+Across hosts, use contiguous views. The scheduler copies `INPUT` and `INOUT`
+after dependencies complete and returns `OUTPUT` and `INOUT` on success.
+It sends up to 1 MiB inline and transfers larger payloads in chunks.
+Explicit remote Buffers remain available for resident data.
 
 Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
 support. Call the first MPI Worker's `init()` on the application main thread.
@@ -175,9 +177,10 @@ To use one L3 on the controller host for the same two devices, set
 `children` to `[{"device_ids": [0, 0], "device_ips": [None, "192.0.2.20"]}]`.
 
 On `a2a3` or `a2a3sim`, declared children can use `tensormap_and_ringbuffer`
-or `host_build_graph`. A standalone A2/A3 `host_build_graph` Worker
-uses the local transport by default. To select Direct MPI, construct it with
-`Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0], l2_transport="mpi")`.
+or `host_build_graph`. A standalone L3 with local devices starts Direct MPI
+in `init()` for either runtime. For example,
+`Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0])`
+uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 
 ### Lifecycle
 

@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -57,7 +58,7 @@ struct ResolveTcpResult {
 
 // Only reachable element offsets participate in the copy. A sliding
 // window along each stride bounds sparse traversal by the staged extent.
-std::vector<uint8_t> host_view_copy_mask(const Tensor &view) {
+std::vector<bool> host_view_copy_mask(const Tensor &view) {
     std::array<uint32_t, MAX_TENSOR_DIMS> dims{};
     size_t dimension_count = 0;
     for (uint32_t dim = 0; dim < view.ndims; ++dim) {
@@ -76,8 +77,8 @@ std::vector<uint8_t> host_view_copy_mask(const Tensor &view) {
     if (first_sparse == dimension_count) return {};
 
     const auto elements = tensor_extent_bytes(view) / get_element_size(view.dtype);
-    std::vector<uint8_t> reachable(elements, 0);
-    std::vector<uint8_t> next(elements, 0);
+    std::vector<bool> reachable(elements, 0);
+    std::vector<bool> next(elements, 0);
     std::fill_n(reachable.begin(), contiguous, 1);
     size_t prefix = contiguous;
     for (size_t index = first_sparse; index < dimension_count; ++index) {
@@ -101,18 +102,21 @@ std::vector<uint8_t> host_view_copy_mask(const Tensor &view) {
 }
 
 void copy_host_view(
-    uint8_t *dst, const uint8_t *src, size_t size, size_t element_size, const std::vector<uint8_t> &reachable
+    uint8_t *dst, const uint8_t *src, size_t size, size_t element_size, const std::vector<bool> &reachable,
+    size_t offset = 0
 ) {
     if (reachable.empty()) {
         std::memcpy(dst, src, size);
         return;
     }
+    const size_t first = offset / element_size;
+    const size_t count = size / element_size;
     size_t begin = 0;
-    while (begin < reachable.size()) {
-        while (begin < reachable.size() && !reachable[begin])
+    while (begin < count) {
+        while (begin < count && !reachable[first + begin])
             ++begin;
         auto end = begin;
-        while (end < reachable.size() && reachable[end])
+        while (end < count && reachable[first + end])
             ++end;
         if (end != begin)
             std::memcpy(dst + begin * element_size, src + begin * element_size, (end - begin) * element_size);
@@ -1413,7 +1417,7 @@ void MpiGroupMailboxTransport::shutdown() {
 
 RemoteL3Endpoint::RemoteL3Endpoint(
     int32_t worker_id, uint64_t session_id, std::string transport_name, std::unique_ptr<RemoteL3Transport> transport,
-    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers, bool stage_l2_host_none
+    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers, bool stage_l2_host_none, bool local_host
 ) :
     session_id_(session_id),
     transport_(std::move(transport)) {
@@ -1426,6 +1430,8 @@ RemoteL3Endpoint::RemoteL3Endpoint(
     caps_.supports_task_dispatch = true;
     caps_.supports_control = true;
     caps_.supports_host_staging = endpoint_kind == WorkerEndpointKind::REMOTE_L2 || stage_l3_host_buffers;
+    caps_.supports_host_stage_barrier = caps_.supports_host_staging && transport_->supports_deferred_progress();
+    caps_.local_host = local_host;
     caps_.supports_host_none = stage_l3_host_buffers || stage_l2_host_none;
     caps_.transport = std::move(transport_name);
     if (endpoint_kind == WorkerEndpointKind::REMOTE_L2) {
@@ -1443,8 +1449,8 @@ MpiGroupMailboxEndpoint::MpiGroupMailboxEndpoint(
     ) {}
 
 remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
-    const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
-) const {
+    const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks, HostStage &stage
+) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest = slot.callable.digest;
     payload.config = slot.config;
@@ -1463,11 +1469,11 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
-    const auto host_staging = caps_.supports_host_staging ?
-                                  remote_l3::plan_host_staging(
-                                      a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3, caps_.supports_host_none
-                                  ) :
-                                  std::vector<remote_l3::HostStagingRange>{};
+    const auto host_staging = caps_.supports_host_staging ? remote_l3::plan_host_staging(
+                                                                a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3,
+                                                                caps_.supports_host_none, caps_.local_host
+                                                            ) :
+                                                            std::vector<remote_l3::HostStagingRange>{};
     for (int32_t i = 0; i < a.tensor_count(); ++i) {
         const Tensor &ref = a.tensor(i);
         RemoteTensorSidecar tensor_sidecar{};
@@ -1484,31 +1490,57 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
             desc.nbytes = size;
             desc.inline_payload_offset = inline_bytes.size();
             desc.inline_payload_len = size;
-            if (staging.reads) {
-                inline_bytes.insert(inline_bytes.end(), address, address + size);
+            if (staging.fd >= 0) {
+                const auto &id = ref.buffer.identity;
+                std::vector<uint8_t> key(std::begin(id.owner_instance_id), std::end(id.owner_instance_id));
+                put_u64(key, id.buffer_id);
+                put_u32(key, id.generation);
+                stage.imports.push_back(
+                    {sidecar.host_socket, staging.fd, std::string(key.begin(), key.end()), ref.buffer.nbytes,
+                     ref.buffer.access}
+                );
+                desc.flags |= remote_l3::HOST_FD;
+                desc.inline_payload_offset = desc.inline_payload_len = 0;
             } else {
-                inline_bytes.resize(inline_bytes.size() + size);
+                // Copy only logical elements. Never send or overwrite holes in a strided Host view.
+                auto mask = host_view_copy_mask(ref);
+                const auto element_size = static_cast<size_t>(get_element_size(ref.dtype));
+                if (staging.staged) {
+                    if (!stage.token) {
+                        if (!transport_->supports_deferred_progress())
+                            throw std::invalid_argument("large Host arguments require Direct MPI progress");
+                        stage.token = next_stage_++;
+                        stage.phase = StagePhase::OPEN;
+                    }
+                    stage.views.push_back({static_cast<uint32_t>(i), staging, element_size, std::move(mask)});
+                    if (staging.writes) stage.views.back().result.resize(size);
+                    desc.flags |= remote_l3::HOST_STAGED;
+                    desc.generation = stage.token;
+                    desc.inline_payload_offset = desc.inline_payload_len = 0;
+                } else {
+                    const auto offset = inline_bytes.size();
+                    inline_bytes.resize(offset + size);
+                    if (staging.reads) copy_host_view(inline_bytes.data() + offset, address, size, element_size, mask);
+                    if (staging.writes) host_writebacks.push_back({address, size, element_size, std::move(mask)});
+                }
             }
-            if (staging.writes) {
-                desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
-                host_writebacks.push_back({address, size});
-            }
+            if (staging.writes) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
             if (caps_.kind == WorkerEndpointKind::REMOTE_L3) {
                 desc.flags |= remote_l3::host_inline_l3_args_flags(a.tag(i), a.transfer(i));
-            } else if (a.transfer(i) == TensorTransfer::NONE) {
+            } else if (staging.fd >= 0 || a.transfer(i) == TensorTransfer::NONE) {
                 // CHIP signature directions, rather than the parent DAG tags, govern writeback.
                 const auto tag = !staging.writes ? TensorArgType::INPUT :
                                  staging.reads   ? TensorArgType::INOUT :
                                                    TensorArgType::OUTPUT_EXISTING;
-                desc.flags |= remote_l3::host_inline_l3_args_flags(tag, TensorTransfer::NONE);
+                desc.flags |= remote_l3::host_inline_l3_args_flags(tag, a.transfer(i));
             }
 
             Tensor wire_tensor = ref;
             wire_tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
-            wire_tensor.buffer.nbytes = size;
+            if (staging.fd < 0) wire_tensor.buffer.nbytes = size;
             wire_tensor.buffer.body_len = 0;
             std::memset(wire_tensor.buffer.body, 0, sizeof(wire_tensor.buffer.body));
-            wire_tensor.byte_offset = 0;
+            if (staging.fd < 0) wire_tensor.byte_offset = 0;
             payload.args.tensors.push_back(wire_tensor);
             payload.args.transfers.push_back(a.transfer(i));
             payload.args.remote_desc.push_back(tensor_sidecar);
@@ -1662,6 +1694,185 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
     return payload;
 }
 
+// Progress one command at a time on the same ordered lane as TASK. A blocked
+// send keeps its sequence and frame; the scheduler can still serve other ranks.
+bool RemoteL3Endpoint::stage_command(
+    remote_l3::ControlName name, std::vector<uint8_t> bytes, std::vector<uint8_t> &result
+) {
+    auto &p = pending_task_;
+    if (!p.sequence) {
+        p.sequence = command_lane_.begin_command();
+        p.frame = remote_l3::encode_frame(
+            {remote_l3::FrameType::CONTROL, session_id_, caps_.worker_id, p.sequence},
+            remote_l3::encode_control({name, 1, std::move(bytes)})
+        );
+    }
+    if (!p.frame.empty()) {
+        if (!transport_->try_submit_progress_frame(p.frame)) return false;
+        p.frame = {};
+    }
+    std::vector<uint8_t> raw;
+    if (!transport_->poll_progress_reply(remote_l3::FrameType::CONTROL_REPLY, p.sequence, raw)) return false;
+    const auto seq = p.sequence;
+    command_lane_.finish_reply(seq);
+    p.sequence = 0;
+    auto reply = remote_l3::decode_frame(raw);
+    if (reply.header.session_id != session_id_ || reply.header.worker_id != caps_.worker_id ||
+        reply.header.sequence != seq || reply.header.frame_type != remote_l3::FrameType::CONTROL_REPLY)
+        throw std::runtime_error("Host stage reply identity mismatch");
+    auto ack = remote_l3::decode_control_reply(reply.payload.data(), reply.payload.size(), seq, name, 1);
+    if (name == remote_l3::ControlName::OPEN_HOST_STAGE) {
+        if (ack.error_code == remote_l3::OPEN_NOT_ADOPTED) {
+            p.stage.ownership = StageOwnership::NONE;
+            p.stage.error = "Host stage refused: " + ack.error_message;
+            p.stage.phase = StagePhase::FINISHED;
+            return false;
+        }
+        if (!ack.error_code || ack.error_code == remote_l3::OPEN_ADOPTED) p.stage.ownership = StageOwnership::ADOPTED;
+    }
+    if (ack.error_code && name == remote_l3::ControlName::IMPORT_HOST_FD) {
+        // A rejected mapping consumed the FD packet, but no TASK was admitted.
+        p.stage.error = "Host FD import failed: " + ack.error_message;
+        p.stage.phase = StagePhase::FINISHED;
+        return false;
+    }
+    if (ack.error_code) throw std::runtime_error("Host stage control failed: " + ack.error_message);
+    result = std::move(ack.result_bytes);
+    return true;
+}
+
+bool RemoteL3Endpoint::group_prepared() {
+    auto &p = pending_task_;
+    if (!p.group) return true;
+    std::lock_guard<std::mutex> lock(p.group->group_mu);
+    if (p.group->group_failed) {
+        // This member has not published a TASK. A peer's rejection does not poison its command lane.
+        p.stage.error = "peer failed during Host preparation";
+        p.stage.phase = p.stage.ownership == StageOwnership::ADOPTED ? StagePhase::RELEASE : StagePhase::FINISHED;
+        return false;
+    }
+    if (!p.arrived && p.group->pending_host_prepares > 0) {
+        --p.group->pending_host_prepares;
+        p.arrived = true;
+    }
+    return p.group->pending_host_prepares == 0;
+}
+
+namespace {
+// Only the FD travels out of band. Match its packet to the ordered MPI command
+// and wait for the importer acknowledgement before admitting the TASK.
+void send_host_fd(int socket, int fd, const std::string &key) {
+    alignas(cmsghdr) unsigned char ancillary[CMSG_SPACE(sizeof(int))]{};
+    iovec vec{const_cast<char *>(key.data()), key.size()};
+    msghdr msg{};
+    msg.msg_iov = &vec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ancillary;
+    msg.msg_controllen = sizeof(ancillary);
+    auto *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+    ssize_t sent;
+    do {
+        sent = sendmsg(socket, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent != static_cast<ssize_t>(key.size())) throw std::runtime_error("cannot send Host FD to local MPI child");
+}
+}  // namespace
+
+bool RemoteL3Endpoint::advance_stage() {
+    using Name = remote_l3::ControlName;
+    auto &p = pending_task_;
+    auto &s = p.stage;
+    if (control_active_ || pending_lease_reply_) return false;
+    std::vector<uint8_t> bytes, result;
+    if (s.phase == StagePhase::IMPORT) {
+        while (!s.imports.empty()) {
+            auto &v = s.imports.back();
+            if (!host_imports_.count(v.key)) {
+                if (!p.sequence) {
+                    bytes.assign(v.key.begin(), v.key.end());
+                    put_u64(bytes, v.size);
+                    bytes.push_back(v.access);
+                    send_host_fd(v.socket, v.fd, v.key);
+                }
+                if (!stage_command(Name::IMPORT_HOST_FD, std::move(bytes), result)) return false;
+                if (!result.empty()) throw std::runtime_error("unexpected Host FD import reply");
+                host_imports_.insert(v.key);
+            }
+            s.imports.pop_back();
+        }
+        s.phase = s.token ? StagePhase::OPEN : StagePhase::TASK;
+        if (!s.token) return false;
+    }
+    if (!p.sequence) put_u64(bytes, s.token);
+    if (s.phase == StagePhase::OPEN) {
+        if (!p.sequence) {
+            put_u32(bytes, static_cast<uint32_t>(s.views.size()));
+            for (const auto &v : s.views) {
+                put_u32(bytes, v.index);
+                put_u64(bytes, v.range.size);
+                put_u32(bytes, (v.range.reads ? 1u : 0u) | (v.range.writes ? 2u : 0u));
+            }
+        }
+        s.ownership = StageOwnership::UNCONFIRMED;
+        if (!stage_command(Name::OPEN_HOST_STAGE, std::move(bytes), result)) return false;
+        if (!result.empty()) throw std::runtime_error("unexpected Host stage response");
+        s.phase = StagePhase::UPLOAD;
+        return false;
+    }
+    if (s.phase == StagePhase::UPLOAD || s.phase == StagePhase::DOWNLOAD) {
+        const bool upload = s.phase == StagePhase::UPLOAD;
+        while (s.index < s.views.size()) {
+            auto &v = s.views[s.index];
+            if (upload ? !v.range.reads : !v.range.writes) {
+                ++s.index;
+                continue;
+            }
+            const auto n = std::min(remote_l3::STAGE_CHUNK_BYTES, v.range.size - s.cursor);
+            auto *ptr = (upload ? reinterpret_cast<uint8_t *>(v.range.address) : v.result.data()) + s.cursor;
+            if (!p.sequence) {
+                put_u32(bytes, v.index);
+                put_u64(bytes, s.cursor);
+                put_u32(bytes, static_cast<uint32_t>(n));
+                if (upload) {
+                    const auto start = bytes.size();
+                    bytes.resize(start + n);
+                    copy_host_view(bytes.data() + start, ptr, n, v.element_size, v.mask, s.cursor);
+                }
+            }
+            if (!stage_command(upload ? Name::WRITE_HOST_STAGE : Name::READ_HOST_STAGE, std::move(bytes), result))
+                return false;
+            if (result.size() != (upload ? 0 : n)) throw std::runtime_error("Host stage chunk size mismatch");
+            if (!upload) std::memcpy(ptr, result.data(), n);
+            s.cursor += n;
+            if (s.cursor == v.range.size) {
+                s.cursor = 0;
+                ++s.index;
+            }
+            return false;
+        }
+        s.index = 0;
+        s.phase = upload ? StagePhase::TASK : StagePhase::RELEASE;
+        return false;
+    }
+    if (s.phase == StagePhase::RELEASE) {
+        if (!stage_command(Name::CLOSE_HOST_STAGE, std::move(bytes), result)) return false;
+        if (result.empty()) {
+            s.ownership = StageOwnership::NONE;
+        } else if (result.size() == 1 && result[0] == 1) {
+            s.succeeded = false;
+            if (s.error.empty()) s.error = "Host stage retained until teardown";
+        } else {
+            throw std::runtime_error("unexpected Host stage release payload");
+        }
+        s.phase = StagePhase::FINISHED;
+    }
+    return s.phase == StagePhase::FINISHED;
+}
+
 bool RemoteL3Endpoint::try_post_pending_task() {
     if (control_active_ || pending_lease_reply_) return false;
     if (pending_task_.sequence == 0) {
@@ -1689,10 +1900,11 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     TaskSlotState *slot = ring->slot_state(dispatch.task_slot);
     if (slot == nullptr) throw std::out_of_range("RemoteL3Endpoint::submit_progress: invalid task slot");
     std::vector<HostWriteback> host_writebacks;
+    HostStage stage;
     auto payload = remote_l3::encode_task_payload(
         caps_.kind == WorkerEndpointKind::MPI_SUB ?
             build_sub_task_payload(*ring, *slot, dispatch.group_index, host_writebacks) :
-            build_task_payload(*slot, dispatch.group_index, host_writebacks)
+            build_task_payload(*slot, dispatch.group_index, host_writebacks, stage)
     );
 
     std::lock_guard<std::mutex> command_lk(command_mu_);
@@ -1703,7 +1915,9 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         if (!caps_.supports_frame_staging || staged_tasks_.size() >= caps_.max_inflight_tasks - 1) {
             throw std::runtime_error("RemoteL3Endpoint: prepared lane is occupied or unavailable");
         }
-        staged_tasks_.push_back(StagedTask{dispatch, slot->run_id, std::move(payload), std::move(host_writebacks)});
+        staged_tasks_.push_back(
+            StagedTask{dispatch, slot->run_id, std::move(payload), std::move(host_writebacks), std::move(stage.imports)}
+        );
         return;
     }
     if (transport_->supports_deferred_progress()) {
@@ -1713,7 +1927,10 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         pending_task_.run_id = slot->run_id;
         pending_task_.payload = std::move(payload);
         pending_task_.host_writebacks = std::move(host_writebacks);
-        (void)try_post_pending_task();
+        if (!stage.imports.empty()) stage.phase = StagePhase::IMPORT;
+        pending_task_.stage = std::move(stage);
+        if (slot->is_group() && slot->remote_sidecar_for(0).prepare_host) pending_task_.group = slot;
+        if (!pending_task_.group && pending_task_.stage.phase == StagePhase::TASK) (void)try_post_pending_task();
         return;
     }
     if (pending_task_.occupied || command_lane_.in_flight()) {
@@ -1796,6 +2013,10 @@ bool RemoteL3Endpoint::activate_progress(RunId run_id) {
         }
     } else {
         pending_task_.payload = std::move(staged.payload);
+        if (!staged.imports.empty()) {
+            pending_task_.stage.imports = std::move(staged.imports);
+            pending_task_.stage.phase = StagePhase::IMPORT;
+        }
     }
     return true;
 }
@@ -1867,6 +2088,13 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                 return true;
             } else if (staged.phase == Phase::LOCAL && !control_active_ && !pending_lease_reply_ &&
                        (!pending_task_.occupied || (pending_task_.sequence && pending_task_.frame.empty()))) {
+                // TASK_STAGE cannot open a second Host stage or race an ordered FD import.
+                // Keep the first cold successor local until activation, without bypassing it.
+                if (pending_task_.stage.token || pending_task_.stage.phase != StagePhase::TASK ||
+                    std::any_of(staged.imports.begin(), staged.imports.end(), [&](const HostImport &v) {
+                        return !host_imports_.count(v.key);
+                    }))
+                    break;
                 const remote_l3::FrameHeader header{
                     remote_l3::FrameType::TASK_STAGE, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
                 };
@@ -1907,18 +2135,54 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
     progress.completion.worker_id = caps_.worker_id;
     progress.completion.task_slot = dispatch.task_slot;
     progress.completion.group_index = dispatch.group_index;
+    auto &stage = pending_task_.stage;
+    const auto finish = [&] {
+        // Retained views and an unconfirmed CLOSE both keep their reservation.
+        if (stage.ownership != StageOwnership::NONE) {
+            for (const auto &v : stage.views)
+                progress.completion.retained_stage_bytes += v.range.size;
+        }
+        finish_progress_command(pending_task_.sequence);
+    };
     if (progress_stop_requested_) {
         progress.completion.outcome = EndpointOutcome::ENDPOINT_FAILURE;
         progress.completion.execution_unconfirmed =
             caps_.kind == WorkerEndpointKind::REMOTE_L2 && pending_task_.remote_owns_task;
         progress.completion.error_message =
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_;
-        finish_progress_command(pending_task_.sequence);
+        finish();
         return true;
     }
 
     try {
-        if (transport_->supports_deferred_progress() && !try_post_pending_task()) return false;
+        if (!pending_task_.sequence && pending_task_.peer_cancel_requested &&
+            (stage.token || stage.phase == StagePhase::IMPORT) && stage.phase != StagePhase::RELEASE &&
+            stage.phase != StagePhase::FINISHED) {
+            stage.error = "cancelled staged Host task";
+            stage.phase = stage.ownership == StageOwnership::ADOPTED ? StagePhase::RELEASE : StagePhase::FINISHED;
+        }
+        if (stage.phase != StagePhase::TASK) {
+            if (!advance_stage()) return false;
+            if (stage.succeeded && stage.error.empty()) {
+                for (const auto &v : stage.views)
+                    if (v.range.writes)
+                        copy_host_view(
+                            reinterpret_cast<uint8_t *>(v.range.address), v.result.data(), v.range.size, v.element_size,
+                            v.mask
+                        );
+                progress.completion.admissible_run_resource_sets = stage.capacity;
+                progress.completion.outcome = EndpointOutcome::SUCCESS;
+            } else {
+                progress.completion.outcome = EndpointOutcome::TASK_FAILURE;
+                progress.completion.error_message = stage.error;
+            }
+            finish();
+            return true;
+        }
+        if (transport_->supports_deferred_progress()) {
+            if (!pending_task_.sequence && !group_prepared()) return false;
+            if (!try_post_pending_task()) return false;
+        }
         const uint64_t sequence = pending_task_.sequence;
         if (pending_task_.peer_cancel_requested && !pending_task_.peer_cancel_sent) {
             if (caps_.kind == WorkerEndpointKind::REMOTE_L2) {
@@ -1986,6 +2250,15 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             reply.payload.data(), reply.payload.size(), sequence, writeback_size,
             transport_->reports_task_capacity() ? &capacity : nullptr
         );
+        if (stage.token) {
+            command_lane_.finish_reply(sequence);
+            pending_task_.sequence = 0;
+            stage.capacity = std::min(capacity, caps_.max_inflight_tasks);
+            stage.succeeded = decoded.error_code == 0;
+            stage.error = decoded.error_message;
+            stage.phase = stage.succeeded ? StagePhase::DOWNLOAD : StagePhase::RELEASE;
+            return false;
+        }
         if (decoded.error_code == 0) {
             size_t offset = 0;
             for (const auto &writeback : pending_task_.host_writebacks) {
@@ -2000,6 +2273,12 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             progress.completion.error_message = decoded.error_message;
         }
     } catch (const std::exception &e) {
+        // A replied command leaves the lane usable. Never retry on an unresolved transport timeout.
+        if (stage.ownership == StageOwnership::ADOPTED && !pending_task_.sequence && stage.release_attempts++ < 2) {
+            if (stage.phase != StagePhase::RELEASE) stage.error = e.what();
+            stage.phase = StagePhase::RELEASE;
+            return false;
+        }
         progress.completion.outcome = EndpointOutcome::ENDPOINT_FAILURE;
         progress.completion.error_message =
             std::string("RemoteL3Endpoint progress(worker_id=") + std::to_string(caps_.worker_id) + "): " + e.what();
@@ -2011,7 +2290,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             transport_->shutdown();
         }
     }
-    finish_progress_command(pending_task_.sequence);
+    finish();
     return true;
 }
 
@@ -2025,7 +2304,8 @@ void RemoteL3Endpoint::request_peer_cancel(RunId run_id) {
         progress_stop_requested_) {
         return;
     }
-    if (caps_.kind == WorkerEndpointKind::REMOTE_L2 || pending_task_.sequence == 0) {
+    if (pending_task_.stage.phase != StagePhase::TASK || caps_.kind == WorkerEndpointKind::REMOTE_L2 ||
+        pending_task_.sequence == 0) {
         pending_task_.peer_cancel_requested = true;
         return;
     }
@@ -2449,6 +2729,17 @@ void RemoteL3Endpoint::control_remote_release_import(const RemoteBufferHandle &h
 std::vector<uint8_t> RemoteL3Endpoint::control_remote_domain(
     remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target
 ) {
+    if (control_name == remote_l3::ControlName::RELEASE_HOST_FD) {
+        const std::string key(command_bytes.begin(), command_bytes.end());
+        {
+            std::lock_guard<std::mutex> lock(command_mu_);
+            if (!host_imports_.count(key)) return {};
+        }
+        run_control(control_name, command_bytes, false);
+        std::lock_guard<std::mutex> lock(command_mu_);
+        host_imports_.erase(key);
+        return {};
+    }
     return run_control(control_name, command_bytes, group_target).result_bytes;
 }
 

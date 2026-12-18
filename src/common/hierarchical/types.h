@@ -329,6 +329,13 @@ struct RemoteTaskArgsSidecar {
     std::vector<DomainContextBinding> domain_contexts;
     // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
     std::vector<ArgDirection> host_directions;
+    // Sender-local only. Run pins keep these descriptors valid through dispatch.
+    int host_socket{-1};
+    std::vector<int> host_fds;
+    // The first member carries the whole group's reservation, consumed once by Scheduler.
+    bool prepare_host{false};
+    size_t stage_bytes{0};
+    static constexpr size_t STAGE_BUDGET = 2ULL * 1024 * 1024 * 1024;
 
     bool empty() const {
         if (!inline_payload.empty() || !domain_contexts.empty()) return false;
@@ -343,6 +350,10 @@ struct RemoteTaskArgsSidecar {
         inline_payload.clear();
         domain_contexts.clear();
         host_directions.clear();
+        host_socket = -1;
+        host_fds.clear();
+        prepare_host = false;
+        stage_bytes = 0;
     }
 };
 
@@ -371,6 +382,8 @@ struct WorkerCompletion {
     uint32_t admissible_run_resource_sets{0};
     // Route loss wakes waiters but cannot return the run's physical lease.
     bool execution_unconfirmed{false};
+    // This endpoint's share of the reservation still held until tree teardown.
+    size_t retained_stage_bytes{0};
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.
@@ -490,6 +503,8 @@ struct TaskSlotState {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
+    int32_t pending_host_prepares{0};
+    size_t retained_stage_bytes{0};
     bool group_failed{false};
     int32_t group_first_failure_index{-1};
     std::string group_first_failure_message;
@@ -577,6 +592,7 @@ public:
     // Non-blocking: returns false immediately if empty.
     bool try_pop(TaskSlot &out);
     bool try_pop(RunId run_id, TaskSlot &out);
+    bool pop_if_front(std::optional<RunId> run, TaskSlot expected);
 
     bool empty() const;
     bool empty(RunId run_id) const;
@@ -602,6 +618,10 @@ public:
     void push_single(int32_t worker_id, RunId run_id, TaskSlot slot);
     bool try_pop_single(int32_t worker_id, TaskSlot &out);
     bool try_pop_single(int32_t worker_id, RunId run_id, TaskSlot &out);
+    bool pop_single_if_front(int32_t worker_id, std::optional<RunId> run, TaskSlot expected);
+    bool pop_group_if_front(std::optional<RunId> run, TaskSlot expected) {
+        return group_queue_.pop_if_front(run, expected);
+    }
     bool try_front_single(int32_t worker_id, TaskSlot &out);
     bool try_front_single(int32_t worker_id, RunId run_id, TaskSlot &out);
     void push_group(TaskSlot slot);

@@ -155,8 +155,12 @@ its mapping while preparing its MAP arguments, alongside native H2D handling.
 Outer arguments need no MAP declaration. Callback-created views of owned shared
 Host backing are supported; each child resolves its own Device address. Multiple
 backings and overlapping calls are supported, including first-time mappings,
-with parent-owned lifetime and coordinated cleanup. L3 HBG, L4+, remote workers, Host compute leaves, borrowed L2 contexts
-and unresolved native ChipWorker execution reject MAP. See the
+with parent-owned lifetime and coordinated cleanup. Direct MPI supports MAP on
+a same-host A3 TMR L3-to-L2 edge with an imported shared FD. Locality is
+relative to the immediate parent, including a nested L3. Cross-host edges,
+L3 HBG, L4-to-L3, Host compute leaves, borrowed L2 contexts and unresolved
+native ChipWorker execution reject MAP. L3 HBG accepts HOST/NONE control
+views. TMR requires H2D or an eligible MAP for Host inputs. See the
 [L3 shared-table contract](design/a5-host-ddr.md#l3-shared-tables).
 
 MAP supports callable IN / OUT / INOUT and ordinary TensorArgType grant checks.
@@ -226,7 +230,8 @@ HBG registers HOST/NONE view bounds before copying any tensor. `get_tensor_data`
 reads only HOST/NONE IN/INOUT, and `set_tensor_data` writes only HOST/NONE
 OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry also
 checks that its Buffer grant covers the callable direction; a weaker TaskArgs
-tag cannot authorize additional host writes. Strided HOST/NONE views are accepted without packing. Overlapping
+tag cannot authorize additional host writes. Strided HOST/NONE views retain their strides. Direct MPI transfers only
+the addressed elements when staging a copy and skips gaps on writeback. Overlapping
 HOST/NONE views with a writer are rejected. Empty views bind but have no readable
 or writable elements. Bind does not create a device allocation for these views.
 
@@ -240,7 +245,7 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-Remote protocol v6 represents location defaults and carries transfer metadata
+Remote protocol v9 represents location defaults and carries transfer metadata
 for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
@@ -338,7 +343,13 @@ A Tensor view for a chip task inherits the device buffer or window's identity.
 At L3, submit it to the child that owns the handle. Two WSE children sharing
 physical GM each query their own handle for that GM.
 
-`create_buffer` uses POSIX shared memory. After direct A5 L2 initialization,
+On Linux, an initialized Direct MPI Worker creates ordinary Host Buffers
+with anonymous `memfd` storage (`SHARED_FD_SLICE`). A same-host child
+imports the descriptor on demand. Across hosts, each task carries a copy
+with the requested access. Explicit named Host exports and ordinary POSIX
+shared-memory allocations on the local path use `POSIX_SHM`.
+
+After direct A5 L2 initialization,
 a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts chip children in
 new interpreters and uses explicit shared inputs. Managed intermediates use
 `SHARED_FD_SLICE` for these children, and `FORK_SHM` for forked chip children.
@@ -495,8 +506,8 @@ gates, or keys on it.
 
 | Backend | Materializes to | `body` must be | Used for |
 | ------- | --------------- | -------------- | -------- |
-| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` |
-| `SHARED_FD_SLICE` | an allocation-bounded view of a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
+| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | named Host exports and local POSIX buffers |
+| `SHARED_FD_SLICE` | a view of an anonymous memory file or a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | Linux Direct MPI `create_buffer` and `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |

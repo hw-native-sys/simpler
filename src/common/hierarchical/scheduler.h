@@ -196,6 +196,11 @@ private:
     // through. Atomic for the same reason as the round count above: the loop
     // writes it on sched_thread_ while a reader is on another thread.
     std::atomic<uint64_t> dispatched_total_{0};
+    // Outstanding includes retained storage. Only endpoint teardown retires the latter.
+    std::atomic<size_t> staged_bytes_{0};
+    std::atomic<size_t> retained_stage_bytes_{0};
+    bool stage_budget_busy(size_t bytes) const;
+    bool stage_budget_exhausted(size_t bytes) const;
     // sched_thread_ owns this: update_reservation_stall() writes it under
     // loop_mu_ and reservation_stall_deadline() reads it under completion_mu_,
     // which is only race-free because both run on that one thread. start()

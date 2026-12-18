@@ -37,7 +37,9 @@ def test_a3_hbg_direct_mpi(st_platform, st_device_ids, level, require_mpi):
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids):
+@pytest.mark.direct_mpi
+def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     from tests.st.a2a3.host_build_graph.vector_example.test_vector_example import (  # noqa: PLC0415
         TestVectorExampleHostBuildGraph as _HbgVectorScene,
     )
@@ -54,6 +56,7 @@ def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids):
     ):
         handle = worker.register(chip)
         worker.init()
+        assert worker._mpi_direct_worker_ids == [0]
         args = TaskArgs()
         for value, elements, tag in (
             (2.0, bulk_elements, TensorArgType.INPUT),

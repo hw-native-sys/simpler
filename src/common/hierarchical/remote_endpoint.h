@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "mpi_group_mailbox.h"
@@ -259,7 +260,7 @@ public:
     RemoteL3Endpoint(
         int32_t worker_id, uint64_t session_id, std::string transport_name,
         std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3,
-        bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
+        bool stage_l3_host_buffers = false, bool stage_l2_host_none = false, bool local_host = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -322,13 +323,49 @@ private:
         uint8_t *destination;
         size_t size;
         size_t element_size{1};
-        std::vector<uint8_t> mask{};
+        std::vector<bool> mask{};
     };
+
+    struct StageView {
+        uint32_t index;
+        remote_l3::HostStagingRange range;
+        size_t element_size{1};
+        std::vector<bool> mask{};
+        std::vector<uint8_t> result{};
+    };
+
+    struct HostImport {
+        int socket;
+        int fd;
+        std::string key;
+        uint64_t size;
+        uint8_t access;
+    };
+    std::unordered_set<std::string> host_imports_;  // guarded by command_mu_, scoped to this child
+    enum class StagePhase { IMPORT, OPEN, UPLOAD, TASK, DOWNLOAD, RELEASE, FINISHED };
+    enum class StageOwnership { NONE, UNCONFIRMED, ADOPTED };
+    struct HostStage {
+        StagePhase phase{StagePhase::TASK};
+        uint64_t token{0};
+        std::vector<HostImport> imports;
+        std::vector<StageView> views;
+        size_t index{0};
+        size_t cursor{0};
+        std::string error;
+        StageOwnership ownership{StageOwnership::NONE};
+        bool succeeded{false};
+        uint32_t capacity{0};
+        unsigned release_attempts{0};
+    };
+    uint64_t next_stage_{1};
 
     struct PendingTask {
         bool occupied{false};
         bool remote_owns_task{false};
         bool launch_reported{false};
+        HostStage stage;
+        TaskSlotState *group{nullptr};
+        bool arrived{false};
         bool peer_cancel_requested{false};
         bool peer_cancel_sent{false};
         WorkerDispatch dispatch{};
@@ -352,6 +389,7 @@ private:
         RunId run_id;
         std::vector<uint8_t> payload;
         std::vector<HostWriteback> host_writebacks;
+        std::vector<HostImport> imports;
         enum class Phase { LOCAL, AWAITING_ACK, QUEUED, VALIDATED, PREPARED, LAUNCH_SENT, CANCEL_SENT };
         Phase phase{Phase::LOCAL};
         bool cancelled{false};
@@ -362,8 +400,11 @@ private:
     std::string progress_stop_reason_;
 
     remote_l3::TaskPayloadWire build_task_payload(
-        const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
-    ) const;
+        const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks, HostStage &stage
+    );
+    bool advance_stage();
+    bool group_prepared();
+    bool stage_command(remote_l3::ControlName name, std::vector<uint8_t> bytes, std::vector<uint8_t> &result);
     static remote_l3::TaskPayloadWire build_sub_task_payload(
         const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
     );
