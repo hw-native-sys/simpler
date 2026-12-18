@@ -17,6 +17,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding
+from ...common.compiler import compiler_with_flags
 from ...common.deployment import CORE_LIST_WORDS
 from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
@@ -30,9 +31,9 @@ CORE_FIELDS = [D.INOUT] + [D.IN] * (len(FIELDS) - 1)
 PAGED_SIGNATURE = ([D.INOUT] + [D.IN] * (len(PAGED_FIELDS) - 1)) * 20 + [D.IN]
 
 
-def children(platform="wsesim", *, build_dir, pto_isa_root=None):
+def children(platform="wsesim", *, build_dir, pto_isa_root=None, c2_reuse_mla=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler(platform)
+    compiler = compiler_with_flags(platform, *(["-DDSV41_C2_REUSE_MLA"] if c2_reuse_mla else []))
     incore = compiler.compile_incore(
         str(HERE / "kernels/incore/kernel.cpp"),
         core_type="",
@@ -43,8 +44,8 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
     return [(134, CoreCallable.build(signature=CORE_FIELDS + [D.SCALAR] * 7, binary=incore))]
 
 
-def _build(work_dir, pto_isa_root, name, signature):
-    compiled = children(build_dir=work_dir, pto_isa_root=pto_isa_root)
+def _build(work_dir, pto_isa_root, name, signature, *, c2_reuse_mla=False):
+    compiled = children(build_dir=work_dir, c2_reuse_mla=c2_reuse_mla, pto_isa_root=pto_isa_root)
     orch = KernelCompiler("wsesim").compile_orchestration(
         "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
     )
@@ -61,8 +62,14 @@ def build_program(work_dir, *, pto_isa_root=None):
     return _build(work_dir, pto_isa_root, "bound_attention", CORE_FIELDS * 20 + [D.SCALAR] * BOUND_SCALARS)
 
 
-def build_reuse(work_dir, *, pto_isa_root=None):
-    return _build(work_dir, pto_isa_root, "paged_attention", PAGED_SIGNATURE + [D.SCALAR] * PAGED_SCALARS)
+def build_reuse(work_dir, *, pto_isa_root=None, c2_reuse_mla=False):
+    return _build(
+        work_dir,
+        pto_isa_root,
+        "paged_attention",
+        PAGED_SIGNATURE + [D.SCALAR] * PAGED_SCALARS,
+        c2_reuse_mla=c2_reuse_mla,
+    )
 
 
 def publish_pool(binding):

@@ -350,12 +350,12 @@ def check_candidate_segments(worker, scan, *, require_moved):
         assert any(nonzero_prefix), "expected a merge stripe after the first block segment"
 
 
-def check_rebind(inputs, reference, platform, devices, work, chip_level):
+def check_rebind(inputs, reference, platform, devices, work, chip_level, *, c2_reuse_mla=False):
     """Compare replays and a same-address replacement with a fresh Worker at the public entry."""
     changed = dict(inputs, q=np.bitwise_xor(inputs["q"], np.uint16(0x8000)))
     changed["ids"] = [row[::-1].copy() for row in inputs["ids"]]
     expected = [reference(data)["attention"] for data in (inputs, changed)]
-    compiled = program.build_reuse(work / "build")
+    compiled = program.build_reuse(work / "build", c2_reuse_mla=c2_reuse_mla)
     originals = {}
     for fresh in (False, True):
         worker = Worker(

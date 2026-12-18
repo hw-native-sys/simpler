@@ -27,3 +27,5 @@ The standalone cases are `fixed_batch`, `random`, and `boundary`. Fixed batch ch
 The MLA composition binds the existing HC QA output as a read-only SRAM Tensor on each rank. Its launch waits for HC completion and publishes only QR codes and scales. The standalone case initializes its own QA input and also publishes BF16 QR by default.
 
 The `hc_sharded` and `hc_boundary` cases launch HC QA and pass its resident replica descriptors to QA Norm. Both runs check the original Tensor identities, offsets and strides. Their independent CPU reference computes HC from the original inputs and adds the QA projection in K64 rank order before BF16 rounding. The QA Norm reference uses that result and the original gamma to check QR, codes and scales exactly on both repetitions.
+
+The standalone operator uses RMSNorm epsilon `1e-6`. [C2 Full](../layers/l2_c2_full/tensor-shapes.md) builds this kernel with `DSV41_LAYER_RMS_NORM_EPS=1e-20f` to match the Flash checkpoint.

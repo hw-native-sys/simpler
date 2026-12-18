@@ -57,6 +57,14 @@ inline void k_quant_group32(const __bf16 *input, uint8_t *payload, uint8_t *scal
     TCVT(values, input_values);
     TMOV(inverse_scale, reinterpret_tile<float>(inverse_scale_bits));
     TROWEXPANDMUL(values, values, inverse_scale);
+#ifdef DSV41_C2_FUSED_K
+    // Fused K selects the lower magnitude at a tie. One FP32 ULP
+    // towards zero cannot move any other normalized BF16 value over a cutoff.
+    F zero;
+    TEXPANDS(zero, 0.f);
+    TADD(values, values, zero);
+    TMULS(values, values, 0x1.fffffep-1f);
+#endif
     using O = VecTileM32<__fp4_e2m1x2, 32, 32, 1, 32>;
     O packed_payload;
     TCVT(packed_payload, values);

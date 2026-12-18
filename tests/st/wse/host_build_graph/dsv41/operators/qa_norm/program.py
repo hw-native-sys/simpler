@@ -16,6 +16,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.compiler import flash_norm_compiler
 from ...common.deployment import CORE_LIST_WORDS
 from ...common.host_binding import encode_bf16, preparation
 from .kernels.orchestration import deploy as deployment
@@ -48,10 +49,11 @@ def signature():
     return [D.INOUT] * 20 + [D.IN] * 20 + [D.SCALAR] * (3 + CORE_LIST_WORDS)
 
 
-def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, flash_norm=False, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler(platform)
+
+    compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     return CoreCallable.build(
         signature=[D.IN, D.INOUT] + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
@@ -64,8 +66,8 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     )
 
 
-def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    return [(KERNEL_ID, build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))]
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm=False):
+    return [(KERNEL_ID, build_core(platform, flash_norm=flash_norm, build_dir=build_dir, pto_isa_root=pto_isa_root))]
 
 
 def build(platform="wsesim", *, counts=None, build_dir=None, pto_isa_root=None):

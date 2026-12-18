@@ -16,12 +16,12 @@ from ..operators.weights import program as weights_program
 from . import indexer_runtime
 
 
-def qw_children(platform="wsesim", *, build_dir, pto_isa_root=None):
+def qw_children(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False):
     from .indexer_qw import QW_IDS  # noqa: PLC0415
 
     root = Path(build_dir)
     return [
-        (QW_IDS["q"], q_program.build_core(platform, build_dir=root / "q", pto_isa_root=pto_isa_root)),
+        (QW_IDS["q"], q_program.build_core(platform, build_dir=root / "q", fused_q=fused_q, pto_isa_root=pto_isa_root)),
         (
             QW_IDS["weights"],
             weights_program.build_core(platform, build_dir=root / "weights", pto_isa_root=pto_isa_root),

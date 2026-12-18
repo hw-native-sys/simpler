@@ -150,6 +150,8 @@ def build_backbone(
     build_dir,
     pto_isa_root=None,
     publish_layer_output=False,
+    flash_norm=False,
+    c2_reuse_mla=False,
     recipes_dispatch=False,
     recipes_bf16=False,
     compensated_wo_a=False,
@@ -161,6 +163,8 @@ def build_backbone(
         build_dir=build_dir,
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
+        flash_norm=flash_norm,
+        c2_reuse_mla=c2_reuse_mla,
         recipes_dispatch=recipes_dispatch,
         recipes_bf16=recipes_bf16,
         compensated_wo_a=compensated_wo_a,
@@ -341,8 +345,12 @@ def compile_children(built, *, include_front):
     options = dict(platform=built.platform, pto_isa_root=built.pto_isa_root)
     root, children = built.build_dir, []
     if include_front:
-        for name, module in (("front", mla_program), ("swa", attention)):
-            children.extend(module.children(build_dir=root / name, **options))
+        children.extend(
+            mla_program.children(build_dir=root / "front", flash_norm=built.options.get("flash_norm", False), **options)
+        )
+        children.extend(
+            attention.children(build_dir=root / "swa", c2_reuse_mla=built.options.get("c2_reuse_mla", False), **options)
+        )
     children.append((26, input_program.build_core(build_dir=root / "wo_input", **options)))
     children.append(
         (

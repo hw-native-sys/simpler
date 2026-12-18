@@ -16,10 +16,12 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_retrieval import (
+    compute_scores,  # noqa: F401 - public C1 replay API
+    logical_inputs,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import (
     dequant,
-    main_cache_encoding,
-    position_scores,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, rms_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import sample, scan_weights
@@ -129,80 +131,33 @@ def make_inputs(case):
     return inputs
 
 
-def logical_inputs(inputs):
-    return dict(
-        pool=inputs["pool"],
-        table=inputs["table"],
-        latent=inputs["latent"],
-        scan_weights=inputs["scan_weights"],
-        query_codes=inputs["query_codes"],
-        start=inputs["start"],
-        ratio=inputs["ratio"],
-        history=inputs["history"],
-        index_projection=inputs.get("index_projection"),
+def compute_caches(logical, *, fused_k=False):
+    from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (  # noqa: PLC0415
+        fused_index_cache,
+        updated_cache,
     )
 
-
-def compute_caches(logical, *, fused_k=False):
-    """Independent Recipes cache update: dense K projection, eps=1e-20 RMSNorm, BF16 RoPE, Formula-B RNE FP4."""
-    split, combined, w_key, g_key, cs, hist, scales = logical["history"]
-    if logical["index_projection"] is not None:
-        w_key, g_key, cs = logical["index_projection"]
-    y = logical["latent"]
-    n = len(y)
-    pos = np.arange(logical["start"] // logical["ratio"], logical["start"] // logical["ratio"] + n)
-    pool = logical["pool"].copy()
-    cs_bf16 = bf16(cs)
-
-    def rotate_tail(a, angles):
-        v = a.copy()
-        u = a[:, -64::2]
-        w = a[:, -63::2]
-        v[:, -64::2] = bf16(u * angles[:n, :, 0] - w * angles[:n, :, 1])
-        v[:, -63::2] = bf16(w * angles[:n, :, 0] + u * angles[:n, :, 1])
-        return v
-
-    for slot, row in zip(128 * logical["table"][pos // 128] + pos % 128, rotate_tail(y, cs_bf16)):
-        pool[slot] = np.frombuffer(main_cache_encoding(row), "u1")
-
-    key_proj = bf16((y.astype(np.float64) @ w_key.astype(np.float64).T).astype(np.float32))
-    # The fused CANN K prologue takes FP32 RoPE angles, publishes BF16, and
-    # chooses the lower-magnitude E2M1 code at a midpoint.
-    key_angles = cs if fused_k else cs_bf16
-    key = rotate_tail(rms_norm(key_proj, g_key, eps=1e-20), key_angles)
-    packed = fp4_pack(key, "k" if fused_k else None)
-
-    rows = len(split) * 128
-    k = np.full((rows, 64), 0xA5, "u1")
-    s = np.full((rows, 4), 0xA5, "u1")
-    both = np.full((rows // 8, 544), 0xA5, "u1")
-    for i, row in enumerate(np.concatenate((np.concatenate((hist, scales), axis=1), packed))):
-        slot = 128 * int(split[i // 128]) + i % 128
-        k[slot] = row[:64]
-        s[slot] = row[64:]
-        slot = 128 * int(combined[i // 128]) + i % 128
-        g, j = divmod(slot, 8)
-        both[g, 64 * j : 64 * j + 64] = row[:64]
-        both[g, 512 + 4 * j : 516 + 4 * j] = row[64:]
-    return dict(pool=pool, split_k=k, split_s=s, combined_k=both)
-
-
-def compute_scores(logical, caches, *, bf16_accumulation=False):
-    """Independent Recipes FP32 Lightning Indexer scoring: ReLU(K @ Q^T) @ w."""
-    split = logical["history"][0]
-    q = logical["query_codes"].reshape(8, 32, 68)
-    decoded_q = dequant(q[..., :64], q[..., 64:])
-    w = logical["scan_weights"]
-    per_query = []
-    for t in range(8):
-        visible = (logical["start"] + t + 1) // logical["ratio"]
-        pos = np.arange(visible)
-        phys = 128 * split[pos // 128] + pos % 128
-        key_val = dequant(caches["split_k"][phys], caches["split_s"][phys])
-        qk = key_val @ decoded_q[t].T
-        scores = position_scores(qk, w[t]) if bf16_accumulation else np.maximum(qk, np.float32(0.0)) @ w[t]
-        per_query.append(scores.astype(np.float32))
-    return per_query
+    y, history = logical["latent"], logical["history"]
+    if fused_k:
+        return fused_index_cache(y, logical["start"], logical["ratio"], logical, history)
+    wk, gamma, angles = logical["index_projection"] or history[2:5]
+    projected = bf16(y.astype(np.float64) @ wk.astype(np.float64).T)
+    key = rms_norm(projected, gamma, eps=1e-20)
+    angles = bf16(angles)
+    cos, sin = (angles[: len(y), :, i] for i in (0, 1))
+    even, odd = key[:, -64::2].copy(), key[:, -63::2].copy()
+    key[:, -64::2] = bf16(even * cos - odd * sin)
+    key[:, -63::2] = bf16(odd * cos + even * sin)
+    return updated_cache(
+        y,
+        logical["ratio"],
+        logical["start"],
+        logical["table"],
+        logical["pool"],
+        history,
+        (wk, gamma, angles),
+        key_records=fp4_pack(key),
+    )
 
 
 def reference(inputs):

@@ -44,7 +44,7 @@ def index_keys(seed, rows, options):
         transformed = (raw.astype("f8") @ h.astype("f8")).astype("f4")
         records = quantize_k(bf16(transformed * np.float32(1 / np.sqrt(128))))
     else:
-        records = fp4_pack(raw)
+        records = fp4_pack(raw, "k" if options.get("index_ratio") == 2 else None)
     return records[:, :64].copy(), records[:, 64:].copy()
 
 

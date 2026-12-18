@@ -53,6 +53,16 @@ occupy 11819008 B. The remaining 27 owners contribute
 
 ## Layer graph and placement
 
+The layer uses the Flash checkpoint RMSNorm epsilon of `1e-20`.
+Standalone QA normalization retains its operator default of `1e-6`.
+
+The C2 Q path keeps compact FP32 `[8,32,128]` in SRAM, rotates the
+two halves of the last 64 channels and rounds E2M1 ties away from zero.
+The C2 K path keeps FP32 rotation angles and selects the lower magnitude at E2M1 midpoints
+(`rope-mxfp4-fused-k-v1`). Any nonempty history must use the same
+`index_cache_basis`. `cross_page_top512` starts at `index_start=1023`
+(511 history rows) and writes rows 511..514 across two physical pages.
+
 The [program](../../../layers/l2_c2_full/program.py) plans one SRAM batch.
 The [root](../../../layers/l2_c2_full/kernels/orchestration/orchestration.cpp)
 uses 121 Tensor arguments per child. Slots 0 through 29 hold the local
@@ -68,13 +78,13 @@ normalized X shards and writes the four compressed pool rows, the eight
 state outputs and eight BF16 [4,64] K input prefixes. K132 reads each
 prefix with its own static zero tail, starting at logical cache position
 `index_start // 2`. It updates 4352 B in 128 ordered targets across
-eight split and combined replicas. The default quantization uses adjacent
-RoPE followed by MXFP4 RNE. History must use the same `index_cache_basis`.
+eight split and combined replicas. K132 uses the fused K quantization
+basis described above for both the incoming history and the new rows.
 
 Weights (K131) consumes the same 80 normalized inputs and produces one
 BF16 [8,32] matrix. Each of 64 K130 projection Blocks uses the local
 K226 replica with U8 [8,1280] codes and U8 [8,40] scales. K130 postprocessing
-combines the half-heads in logical order at the active stripe sites.
+combines 256-byte FP32 half-heads in logical order at the active stripe sites.
 Each consumer reads its U8 [1,2176] record and one BF16 [1,32] weight row
 locally. Empty stripes have no projected payload. The count of active
 postprocessing Blocks depends on the actual visible rows.
@@ -224,3 +234,36 @@ input or output.
 The C2 manifest checks the case, layer number, logical owners and complete
 output set against the source itinerary and its route capacity. L3 accepts
 only L2 from `l2_c2_full`, including when L14 uses the same cache geometry.
+The cross-page case verifies its own archive locally and cannot issue a
+resident L3 handoff or overwrite the baseline export.
+
+## C2 Full and Reuse migration notes
+
+This port combines wse-kernel-lib #145 (`b86aeffa`) and #146 (`a0b71023`).
+Each operator and layer under `tests/st/wse/host_build_graph/dsv41` has a
+`program.py` build entry point. Device kernels live in `kernels/incore`
+and orchestration code lives in `kernels/orchestration`.
+
+| Component | Build and runtime behavior |
+| --------- | -------------------------- |
+| K | The single-core entry point in `operators/k/program.py` takes five input tensors, five read/write tensors and one scalar. The pipeline takes two tensors and ten scalars. |
+| Q and index cache | The Q postprocessing descriptor uses mode 3 for fused Q and preserves modes 0, 1 and 2. `require_index_cache_basis` checks the K cache layout. |
+| QA normalization and C2 compression | L2 passes `flash_norm=True` to the MLA front end and compressor to set `DSV41_LAYER_RMS_NORM_EPS` to `1e-20f`. Standalone operators default to `1e-6f`. |
+| Index quantization | For exponent 0, `encode_main_group` uses `TANDS` to preserve the sign bit before conversion. For exponent 255, it clears the group with `TEXPANDS` and returns. `TLOAD` and `TSTORE` transfer eight bytes per group. |
+| Sparse attention | L3 and C2 Reuse FA set `c2_reuse_mla=True` to enable `DSV41_C2_REUSE_MLA` without changing the kernel signature. |
+| FFN | L2 and L3 set `compensated_projection=False` and use `TMATMUL_MX_ACC` for projection accumulation. |
+
+### Reference computation and replay
+
+In `cases/common/golden`, `evaluate_recipes` calls `hc_pre`, `recipes_rms_norm`
+and `hc_post` and retains `post_z` and `ffn_coeff`. L3 uses these values in
+`layer_reference` to compute expert outputs. WSE compensates WO-A panel sums before
+BF16 rounding. Both CPU references use the dense Recipes output projection.
+In `cases/layers/c1_recipes.py`, `execute` forwards the attention type and FFN
+normalization parameters. `index_replay` and `reuse_mla` share the A5 mixed-quant
+sparse MLA invocation and `index_retrieval` provides the CPU reference.
+
+A5 Full sets `a5_mhc=True` to model FP32 accumulation rounding in K16 blocks.
+With the FP64 reference, all four expert outputs exceeded tolerance in
+`cross_page_top512`, including 960 of 81920 elements in `slot0_result`.
+This setting is independent of the MLA mode. WSE and L3 retain the FP64 reference.

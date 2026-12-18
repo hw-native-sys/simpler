@@ -9,14 +9,7 @@
 
 from . import golden
 
-cases = (
-    "fixed_batch",
-    "cross_page_top512",
-    "history_128k",
-    "key_midpoints_and_top512_ties",
-    "score_rounding_top512",
-    "ratio_one_history_16401",
-)
+cases = golden.CASES
 
 
 def example(case, run, compare):

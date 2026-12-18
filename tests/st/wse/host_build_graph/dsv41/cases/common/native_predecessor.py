@@ -81,7 +81,13 @@ def _compare(layer, case, actual, expected, records, references, provenance):
 
 def layer_output_owners(layer, case):
     """Reconstruct the full source observation set without reading an archive."""
-    cases = {"l2_c2_full": 2, "with_engram": 14, "l20_c1_full": 20, "l24_c1_reindex": 24}
+    cases = {
+        "l2_c2_full": 2,
+        "with_engram": 14,
+        "cross_page_top512": 2,
+        "l20_c1_full": 20,
+        "l24_c1_reindex": 24,
+    }
     cases.update(
         l2_c2_full_128k=2,
         l20_c1_full_128k=20,
@@ -302,7 +308,7 @@ def export_layer(
     This function never uploads a reference or an intermediate tensor.
     """
     worker = binding.worker
-    publish_l2 = layer == 2 and case in ("l2_c2_full", "l2_c2_full_128k")
+    publish_l2 = layer == 2 and case in ("l2_c2_full", "l2_c2_full_128k", "cross_page_top512")
     if publish_l2 != (hasattr(binding, "scan_producer") and "engram_y" not in binding.outputs):
         raise ValueError("L2 source binding, case and layer differ")
     metadata = _cache_metadata(
@@ -411,7 +417,9 @@ def _publish_archive(binding, root, manifest, payloads, expected, publish_l2):
             for path, raw in payloads.items():
                 if (private / path).read_bytes() != raw:
                     raise ValueError("L2 archived bytes differ from the original terminal read")
-            acceptance = prepare_acceptance(binding, manifest)
+            # The cross-page archive has its own history and cannot supply the L3 baseline.
+            if manifest["case"] != "cross_page_top512":
+                acceptance = prepare_acceptance(binding, manifest)
         encoded = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
         (private / "native-layer.json").write_text(encoded)
         if (private / "native-layer.json").read_text() != encoded:

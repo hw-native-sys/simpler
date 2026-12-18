@@ -61,13 +61,14 @@ def index_transform_operand(options):
 def index_cache_basis(options):
     """Version the on-device representation, independently of page placement."""
     if index_quant_mode(options) == 2:
-        return "rope-mxfp4-rne-v1"
+        return "rope-mxfp4-fused-k-v1" if options.get("index_ratio") == 2 else "rope-mxfp4-rne-v1"
     return "normalized-hadamard-fp4-v1:" + hashlib.sha256(hadamard(options).tobytes()).hexdigest()
 
 
 def require_index_cache_basis(basis, options):
-    if basis != index_cache_basis(options):
-        raise ValueError("index K history must be rebuilt with the same quantization basis as Indexer Q")
+    expected = index_cache_basis(options)
+    if basis != expected:
+        raise ValueError(f"index K history must be rebuilt for {expected} (received {basis!r})")
 
 
 def projection_fields(inputs):
@@ -228,6 +229,7 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
     q = query.prepare_rows(
         batch,
         dict(encoded, kernel_id=QW_IDS["q"]),
+        fused_q=inputs.get("fused_q", False),
         device_ids=devices,
         qr=qr,
         active=active,
@@ -257,7 +259,9 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
     )
 
 
-def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placement=None, group_ids=(3, 4)):
+def prepare_host(
+    batch, query, *, device_ids, scope_owners=range(120), q_placement=None, group_ids=(3, 4), fused_q=False
+):
     """The public 120-row output includes every stripe, including empty Scan stripes."""
     devices = tuple(device_ids)
     memories = require_die(batch.worker, devices)
@@ -291,7 +295,7 @@ def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placeme
         qr.append(tuple(pair))
     return prepare_rows(
         batch,
-        query,
+        dict(query, fused_q=fused_q),
         device_ids=devices,
         active=active,
         qr=tuple(qr),

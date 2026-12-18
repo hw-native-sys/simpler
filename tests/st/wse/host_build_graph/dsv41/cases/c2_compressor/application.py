@@ -10,7 +10,7 @@
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("fixed_batch", "two_batches", "even_start")
+cases = golden.CASES
 
 
 def example(case, run, compare):

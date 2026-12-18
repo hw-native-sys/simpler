@@ -94,8 +94,17 @@ def c1_reuse_attention(q, window, visible, sink, pool, table, selected):
     return attend(q, window, visible, sink, pool, table, selected)
 
 
-def recipes_attention_rows(query, pools, sink):
-    """Accumulate online softmax in rank order, starting with the sink."""
+def _a5_pv(probability, values):
+    # BF16 Cube reduces K16 fragments before accumulating their FP32 results.
+    result = np.zeros((len(probability), values.shape[1]), dtype=np.float32)
+    for start in range(0, len(values), 16):
+        rows = slice(start, start + 16)
+        result += (probability[:, rows].astype(np.float64) @ values[rows]).astype(np.float32)
+    return result
+
+
+def recipes_attention_rows(query, pools, sink, *, a5_mla=False):
+    """Run Decode Sparse MLA over window tiles followed by compressed tiles."""
     peak = sink[:, None].copy()
     denominator = np.ones_like(peak)
     accumulated = np.zeros_like(query)
@@ -109,15 +118,24 @@ def recipes_attention_rows(query, pools, sink):
             partial = fragments.sum(axis=-1, dtype=np.float64).astype(np.float32)
             scores = np.add.accumulate(partial, axis=-1)[..., -1] * scale
             next_peak = np.maximum(peak, scores.max(axis=1, keepdims=True))
-            correction = np.exp(peak - next_peak)
-            probability = np.exp(scores - next_peak)
+            # A5 MLA reduces the entire masked vector for max. Inactive lanes
+            # contribute zero to max only, never to probability mass or PV.
+            if a5_mla and len(values) < 128:
+                next_peak = np.maximum(next_peak, 0)
+            # Round exp to FP32 once. A one-ULP difference can flip BF16 probabilities.
+            correction = np.exp((peak - next_peak).astype(np.float64)).astype(np.float32)
+            probability = np.exp((scores - next_peak).astype(np.float64)).astype(np.float32)
             denominator = denominator * correction + probability.sum(axis=1, keepdims=True)
-            accumulated = accumulated * correction + bf16(probability) @ values
+            weights = bf16(probability)
+            pv = _a5_pv(weights, values) if a5_mla else weights @ values
+            accumulated = accumulated * correction + pv
             peak = next_peak
     return bf16(accumulated / denominator)
 
 
-def attend(q, window, visible, sink, pool=None, table=None, selected=None):
+def attend(q, window, visible, sink, pool=None, table=None, selected=None, *, mode="online"):
+    if mode not in ("online", "a5_mla"):
+        raise ValueError(f"unknown attention mode {mode!r}")
     val = decode_fp8(window[:, :512]).reshape(-1, 16, 32)
     scale = (window[:, 512:].copy().view("<u2").astype("<u4") << 16).view("<f4")
     win = bf16(val * scale[:, :, None]).reshape(-1, 512)
@@ -135,7 +153,7 @@ def attend(q, window, visible, sink, pool=None, table=None, selected=None):
             nib = np.stack((codes & 15, codes >> 4), axis=-1)
             scales = (packed[:, 256:].copy().view("<u2").astype("<u4") << 16).view("<f4")
             pools.append(bf16(F4[nib].reshape(-1, 32, 16) * scales[:, :, None]).reshape(-1, 512))
-        result[t] = recipes_attention_rows(q[t], pools, sink)
+        result[t] = recipes_attention_rows(q[t], pools, sink, a5_mla=mode == "a5_mla")
     return result
 
 

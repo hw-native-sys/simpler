@@ -64,7 +64,7 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = attention_program.build_reuse(tmp_path / "build")
+    program = attention_program.build_reuse(tmp_path / "build", c2_reuse_mla=True)
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -179,4 +179,5 @@ def test_c2_reuse_rebind(request, tmp_path, st_platform, st_device_ids, native_p
         tuple(reversed(st_device_ids)),
         tmp_path,
         requested_chip_level(request),
+        c2_reuse_mla=True,
     )

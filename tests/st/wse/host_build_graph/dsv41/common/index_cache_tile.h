@@ -82,11 +82,12 @@ __attribute__((noinline)) inline uint16_t encode_main_group(const uint16_t *sour
     const uint16_t scale = e == 255 ? 0x7f81 : e > 2 ? (e - 2) << 7 : 0;
     VecTileM16<uint8_t, 1, 8> bytes;
     global_tensor<uint8_t, RowMajor<1, 8>> payload(output);
-    if (e == 0 || e == 255) {
+    if (e == 255) {
         TEXPANDS(bytes, uint8_t{0});
         TSTORE(payload, bytes);
         return scale;
     }
+    if (e == 0) TANDS(bits, bits, uint16_t(0x8000));
     auto input = reinterpret_tile<BF>(bits);
     Values values, scaled;
     TCVT(values, input);

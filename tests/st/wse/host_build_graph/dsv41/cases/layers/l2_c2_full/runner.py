@@ -463,7 +463,9 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
             assert roles["scan_roles_per_device"]["scoring"] == [2] * 4
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = (
-            work / "producer" if resident else Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
+            work / "producer"
+            if resident or case not in ("l2_c2_full", "l2_c2_full_128k")
+            else Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
         )
         export = dict(
             layer=inputs.options["layer"],
@@ -481,6 +483,9 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
         evidence["native_run_id"] = manifest["run_id"]
         (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         assert manifest["status"] == "PASS"
+        if case == "cross_page_top512":
+            with pytest.raises(ValueError, match="unused acceptance"):
+                application.program.resident_outputs(binding, acceptance=manifest)
         if resident:
             layer = observations.submitted_run(worker, binding.completion, evidence["scan_attention"]["host"]["events"])
             _resident(worker, binding, expected, manifest, work / "resident", device_ids, layer)

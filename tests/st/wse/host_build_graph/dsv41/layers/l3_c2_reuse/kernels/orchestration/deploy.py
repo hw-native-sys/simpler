@@ -68,7 +68,7 @@ def prepare_attention(binding, inputs, front, sources):
 
 def prepare(binding, inputs, sources):
     """L3 and L25 share a read-only home, their own window and the same output chain."""
-    front = prepare_front(binding, inputs)
+    front = prepare_front(binding, dict(inputs, compensated_wq_b=True))
     fa = prepare_attention(binding, inputs, front, sources)
     abi, batch = binding.bindings, binding.batch
     abi.bind_home(batch, fa["source"].homes, writer_children=())

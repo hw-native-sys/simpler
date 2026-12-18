@@ -129,7 +129,9 @@ def _probe(batch, memories, cache, producer, start, site):
 def _prepare_scan(batch, inputs, scope, cache):
     devices = cache.devices
     start = inputs["batches"][0]["start"]
-    qw = indexer_qw.prepare_host(batch, inputs["query"], device_ids=devices, scope_owners=scope, group_ids=(3, 4))
+    qw = indexer_qw.prepare_host(
+        batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope, group_ids=(3, 4)
+    )
     slots = tuple(tuple(divmod(scope[owner], 30) for owner in group) for group in LI_GROUPS)
     rows = tuple(tuple(f.rows for f in partition((start + t + 1) // 2)) for t in range(8))
     layout = SimpleNamespace(

@@ -3,7 +3,9 @@
 One grouped root composes the Compressor, K and the original latest-record probe.
 The Compressor writes four main-cache rows and supplies eight BF16 K64 shards directly in
 the K input allocations. Each shard has four valid rows and an initialized 124-row zero tail. K 132 uses eight Cores on child 0 and one record owner.
-The default path quantizes BF16 RoPE directly using E2M1 nearest-even.
+Fused K keeps the rotation angles in FP32 and selects the smaller
+magnitude at E2M1 midpoints. The scan uses the same fused Q and K
+formats as [C2 Full](../layers/l2_c2_full/tensor-shapes.md).
 
 | Case | Check |
 | ---- | ----- |
