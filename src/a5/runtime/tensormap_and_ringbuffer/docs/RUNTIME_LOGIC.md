@@ -93,63 +93,26 @@ Two platform implementations exist under `src/platform/`, sharing a common inter
 
 ### 2.4 Host Temporary Buffer
 
-TRB bind normally allocates one device buffer per ordinary non-child tensor
-during host-side argument staging, copies input bytes as needed, records
-copy-back metadata, and frees those temporary buffers during runtime
-validation. TRB replaces those per-run malloc/free pairs with a retained buffer
-that its runs reuse. This is always on for TRB — an internal allocation
-optimization, not user-facing configuration.
+TMR uses a retained device buffer to stage Program arguments marked
+`HOST/H2D`. Device tensors keep their original addresses. Kernel mode accepts
+only `DEVICE/NONE` tensors in TMR, so eager launches and graph capture require
+no staging allocation or tensor upload.
 
-The buffer is owned per pipeline slot, not per runner: TRB's task args are
-`DELIVERED`, so two runs holding different slot leases stage through
-different buffers even though they share arena bank 0 for device scratch.
+Each pipeline slot can retain a buffer. During binding, `packed_temp_bytes`
+sums the sizes of the nonempty host tensors, rounding each up to 1024 bytes.
+For a nonzero total, `RetainedTempBump::begin_status` requests that size plus
+1023 bytes through `acquire_retained_temp` so the first slice can start at an
+aligned address. The platform can reuse an available block or obtain a larger
+one. It keeps storage in use by another execution alive until release.
 
-The platform side is deliberately thin: `DeviceRunnerBase` only remembers a
-`{addr, size}` slot per pipeline slot, exposed through two HostApi callbacks —
-`get_retained_temp_buffer` and `set_retained_temp_buffer`. It is not an
-allocator; the grow/slice logic lives in `RetainedTempBump`
-(`src/common/utils/retained_temp_bump.h`) and the packing that sizes it in
-`packed_temp_bytes` (`src/common/utils/temp_buffer_plan.h`). Both are one copy
-shared by `host_build_graph` and both architectures.
+`RetainedTempBump::acquire` assigns one aligned slice per nonempty host
+tensor. A failed request or a slice that does not fit fails the bind.
+The runtime records each slice as a `BufferNoop` lease. Releasing the run's
+bindings drops those leases without freeing individual slices.
 
-On each trb bind, argument copy-in:
-
-- packs the run's non-child, non-empty tensors to a required size, aligning
-  each slice up to 1024 bytes. Kernels require 1024-aligned device pointers and
-  `RetainedTempBump` is what makes every slice one: it does not assume the
-  backend returns an aligned allocation, because the sim backend's
-  `device_malloc` is `std::malloc` and guarantees only `max_align_t`;
-- reads the slot via `get_retained_temp_buffer`; if `required + 1023` exceeds
-  the retained size it `device_free`s the old buffer, `device_malloc`s a new one
-  of that size, and writes it back via `set_retained_temp_buffer` (no data
-  preserved across this grow — the buffer is per-run scratch). The extra 1023
-  bytes are the headroom the base alignment may consume, so `required` bytes are
-  always sliceable whatever address the backend returned; the slot keeps the raw
-  pointer, which is what `device_free` must receive. Smaller later runs keep the
-  larger buffer; the slot only grows;
-- bump-slices each tensor from the retained base at the next 1024-aligned
-  offset. Slices always fit because the buffer was sized from the same
-  tensors; a miss is a caller bug (reported, bind fails). The runtime never
-  falls back to `device_malloc` mid-run.
-
-A pure `OUT` tensor gets a slice but is never copied in, and nothing
-zero-fills it, so the bytes a kernel does not write are whatever the slice last
-held. On a run that reuses the retained buffer unchanged, that is whatever the
-previous tensor occupying that byte range left there — the same tensor's own
-bytes only when the same callable runs consecutively with the same argument
-layout, since the slot is keyed by pipeline slot alone. A run that allocated or
-grew the buffer gets uninitialized allocator residue, since `begin()` neither
-preserves nor initializes a replacement buffer. A kernel that writes only part of
-its output therefore fails deterministically across a fixed-shape workload's
-steady-state rounds and randomly elsewhere. `device_memset` exists for
-zero-filling pure outputs; it is not used here, because it would cost a device
-operation per output per run.
-
-Slices are recorded as `BufferNoop` leases: per-tensor release is a no-op, and
-the retained buffer is neither freed at end of run nor per run — each slot's
-buffer lives on the runner and is freed once in `finalize`. The uniform host-runtime contract
-requires the retained-buffer callbacks on every backend; bind has no
-per-tensor allocation fallback.
+A pure `OUT` tensor also takes a slice. It skips input copy and zero-fill,
+so the kernel must write every output byte that the caller reads. A reused
+slice can contain bytes from a different tensor or an earlier run.
 
 The selected device memory's `malloc` and `free` allocate and release caller-owned
 device buffers through `device_malloc_ctx` and `device_free_ctx`. TRB uses the
