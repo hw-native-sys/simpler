@@ -388,6 +388,10 @@ inline std::optional<CalendarDfxDifference> check_outer_structure(
                 field(i, "has_predicate", task.has_predicate);
                 field(i, "may_defer", task.may_defer);
                 field(i, "timing_slot", static_cast<uint32_t>(task.timing_slot));
+                field(i, "fixed_cluster", task.fixed_cluster);
+                field(i, "cluster_base", task.cluster_base);
+                field(i, "lease_producer", static_cast<uint32_t>(task.lease_producer));
+                field(i, "lease_space_mask", task.lease_space_mask);
                 for (size_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
                     if (task.active_mask & (1U << lane)) field(i, "kernel_id", metadata[i].kernel_ids[lane]);
             }
