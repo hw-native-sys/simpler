@@ -17552,7 +17552,7 @@ class Worker:
         return run, cancel.request
 
     def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
-        if cfg.outer_calendar_hash is not None or cfg.calendar_pgo_mode != 0 or self._disable_pgo:
+        if cfg.outer_calendar_hash is not None or cfg.calendar_pgo_mode not in (0, 3) or self._disable_pgo:
             return
         if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
             getattr(state, "target", None), ChipCallable

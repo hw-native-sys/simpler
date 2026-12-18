@@ -3956,7 +3956,7 @@ NB_MODULE(_task_interface, m) {
             [](CallConfig &c, nb::object v) {
                 if (PyBool_Check(v.ptr())) {
                     throw std::invalid_argument(
-                        "calendar_pgo_mode: expected 'default' / 'graph_only' / 'disabled' or int 0..2, not bool"
+                        "calendar_pgo_mode: expected 'default' / 'graph_only' / 'disabled' / 'static' or int 0..3, not bool"
                     );
                 }
                 if (nb::isinstance<nb::str>(v)) {
@@ -3967,9 +3967,11 @@ NB_MODULE(_task_interface, m) {
                         c.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
                     } else if (name == "disabled") {
                         c.calendar_pgo_mode = CallConfig::kCalendarPgoDisabled;
+                    } else if (name == "static") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoStatic;
                     } else {
                         throw std::invalid_argument(
-                            "calendar_pgo_mode: unknown mode '" + name + "' (default / graph_only / disabled)"
+                            "calendar_pgo_mode: unknown mode '" + name + "' (default / graph_only / disabled / static)"
                         );
                     }
                     return;
@@ -3978,7 +3980,7 @@ NB_MODULE(_task_interface, m) {
                 CallConfig::validate_calendar_pgo_mode(mode);
                 c.calendar_pgo_mode = mode;
             },
-            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
+            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', 2/'disabled', or 3/'static'."
         )
         .def_prop_rw(
             "outer_calendar_hash",

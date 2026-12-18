@@ -152,7 +152,8 @@ struct GraphConfigStructures {
 
 inline bool validate_graph_config_structures(
     GraphConfigStructures &structures, CalendarCache *cache, uint32_t clusters, const GraphInputs &graph,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, GraphReferences &references
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, GraphReferences &references,
+    uint64_t hash_salt = 0
 ) {
     std::vector<bool> checked(graph.templates.size(), false);
     const std::scoped_lock lock(structures.mutex);
@@ -166,7 +167,7 @@ inline bool validate_graph_config_structures(
             return false;
         }
         const auto &id = hint->second;
-        const GraphBucketKey key{id.config_id, id.calendar_hash};
+        const GraphBucketKey key{id.config_id, id.calendar_hash ^ hash_salt};
         auto &reference = references[key.config_id];
         // Every bucket must have been recorded under DFX, even when a sibling shares its Config.
         if (cache) {
@@ -380,15 +381,18 @@ inline int publish_calendar_state(
     const bool dfx_enabled = is_calendar_dfx_enabled();
     {
         STRACE("chip.run.bind.calendar.plan");
+        constexpr uint64_t kStaticCalendarKeySalt = 0x9e3779b97f4a7c15ULL;
         const auto pgo_mode = api->calendar_pgo_mode();
+        const bool static_only = pgo_mode == CalendarPgoMode::Static;
+        const uint64_t static_salt = static_only ? kStaticCalendarKeySalt : 0ULL;
         if (pgo_mode != CalendarPgoMode::Disabled) {
             cache = std::static_pointer_cast<CalendarCache>(
                 api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
             );
         }
-        const bool use_ordinary_cache = cache != nullptr && pgo_mode == CalendarPgoMode::Default;
+        const bool use_ordinary_cache = cache != nullptr && (pgo_mode == CalendarPgoMode::Default || static_only);
         const bool use_graph_cache = cache != nullptr && pgo_mode != CalendarPgoMode::Disabled;
-        const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
+        const bool feedback_enabled = !static_only && api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
         if (use_ordinary_cache) {
             outer_hash_opt = api->outer_calendar_hash();
             if (!outer_hash_opt.has_value()) {
@@ -397,6 +401,7 @@ inline int publish_calendar_state(
                 );
                 return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
             }
+            if (static_only) *outer_hash_opt ^= kStaticCalendarKeySalt;
         }
 
         CalendarDfxReference pending_outer_dfx_reference;
@@ -405,7 +410,7 @@ inline int publish_calendar_state(
             const uint64_t outer_hash = *outer_hash_opt;
             const std::scoped_lock lock(cache->mutex);
             const auto *reference = cache->outer_reference(outer_hash);
-            if (!reference && (!feedback_enabled || phases.empty())) return true;
+            if (!reference && ((!feedback_enabled && !static_only) || phases.empty())) return true;
             if (reference && !*reference) {
                 LOG_ERROR(
                     "A5 HBG calendar DFX: scope=outer outer_calendar_hash=%016" PRIx64
@@ -437,7 +442,7 @@ inline int publish_calendar_state(
             ));
             if (!structures) structures = std::make_shared<GraphConfigStructures>();
             return validate_graph_config_structures(
-                *structures, cache.get(), cluster_count, graph, calendar_hints, graph_references
+                *structures, cache.get(), cluster_count, graph, calendar_hints, graph_references, static_salt
             );
         };
         const bool valid = !dfx_enabled || ((!use_ordinary_cache || validate_outer()) &&
@@ -485,9 +490,29 @@ inline int publish_calendar_state(
                     if (log_cache_events) {
                         outer_event = CalendarEvent{"MISS", outer_calendar_plan_id(*skeleton), 0, outer_hash};
                     }
-                    outer_pure_graph_cold = true;
-                    if (feedback_enabled) {
-                        pending_skeleton = {std::move(skeleton), std::move(pending_outer_dfx_reference)};
+                    if (static_only) {
+                        const bool inserted = cache->publish_outer(
+                            outer_hash, OuterCalendarEntry{skeleton, std::move(pending_outer_dfx_reference)}
+                        );
+                        if (const auto *stored = cache->outer_calendars.find_and_touch(outer_hash);
+                            stored != nullptr && stored->plan != nullptr) {
+                            outer_plan_uid = stored->plan->plan_uid;
+                            selected_generation = cache->plan_eviction_generation;
+                            outer_ready_from_cache = true;
+                        }
+                        if (inserted && log_cache_events) {
+                            LOG_INFO(
+                                "A5 calendar: STORE plan=%016" PRIx64
+                                " rows=0 changed=0 pid=%d base_cycles=0 selected_cycles=0 deferred_rows=0 "
+                                "variant=static_graph_skeleton training_us=0 kind=outer key=%016" PRIx64,
+                                outer_calendar_plan_id(*skeleton), getpid(), outer_hash
+                            );
+                        }
+                    } else {
+                        outer_pure_graph_cold = true;
+                        if (feedback_enabled) {
+                            pending_skeleton = {std::move(skeleton), std::move(pending_outer_dfx_reference)};
+                        }
                     }
                 }
             } else {
@@ -639,7 +664,9 @@ inline int publish_calendar_state(
                             seed_rows += initial->logical_row_by_packed.size();
                         }
                         range_inputs[idx].plan = initial;
-                        if (!feedback_enabled) {
+                        if (static_only) {
+                            range_inputs[idx].cacheable = true;
+                        } else if (!feedback_enabled) {
                             range_inputs[idx].cacheable = false;
                         } else {
                             range_inputs[idx].sample = true;
@@ -650,7 +677,40 @@ inline int publish_calendar_state(
                         if (log_cache_events) {
                             outer_event = CalendarEvent{"MISS", seed_id, seed_rows, outer_hash};
                         }
-                        if (feedback_enabled) {
+                        if (static_only) {
+                            auto static_outer = std::make_shared<OuterCalendarPlan>();
+                            static_outer->initial_phase_count = static_cast<uint32_t>(phases.size());
+                            static_outer->placed_phase_count = static_cast<uint32_t>(phases.size());
+                            static_outer->graph_slots = extract_outer_graph_slots(phases, graph_plan);
+                            static_outer->ordinary_plans = seeds;
+                            bool inserted = false;
+                            {
+                                const std::scoped_lock lock(cache->mutex);
+                                inserted = cache->publish_outer(
+                                    outer_hash, OuterCalendarEntry{static_outer, std::move(pending_outer_dfx_reference)}
+                                );
+                                if (const auto *stored = cache->outer_calendars.find_and_touch(outer_hash);
+                                    stored != nullptr && stored->plan != nullptr &&
+                                    stored->plan->ordinary_plans.size() == ordinary_phase_positions.size()) {
+                                    outer_plan_uid = stored->plan->plan_uid;
+                                    selected_generation = cache->plan_eviction_generation;
+                                    if (!inserted) {
+                                        for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
+                                            range_inputs[ordinary_phase_positions[s]].plan =
+                                                stored->plan->ordinary_plans[s];
+                                        }
+                                    }
+                                }
+                            }
+                            if (inserted && log_cache_events) {
+                                LOG_INFO(
+                                    "A5 calendar: STORE plan=%016" PRIx64
+                                    " rows=%zu changed=0 pid=%d base_cycles=0 selected_cycles=0 deferred_rows=0 "
+                                    "variant=static training_us=0 kind=outer key=%016" PRIx64,
+                                    outer_calendar_plan_id(*static_outer), seed_rows, getpid(), outer_hash
+                                );
+                            }
+                        } else if (feedback_enabled) {
                             outer_training = std::make_shared<OuterCalendarTraining>();
                             outer_training->cache = cache;
                             outer_training->outer_hash = outer_hash;
@@ -704,7 +764,7 @@ inline int publish_calendar_state(
                 );
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
-            const GraphBucketKey key{hint->second.config_id, hint->second.calendar_hash};
+            const GraphBucketKey key{hint->second.config_id, hint->second.calendar_hash ^ static_salt};
             const auto record_event = [&](const char *status) {
                 if (log_cache_events) calendar_events[n] = {status, 0, 0, graph_bucket_log_id(key)};
             };
@@ -730,6 +790,33 @@ inline int publish_calendar_state(
                 break;
             record_event("MISS");
             entry.plan = initial;
+            if (static_only) {
+                SampledCalendar cached_entry{
+                    initial, dfx_enabled ? graph_references.at(key.config_id) : CalendarDfxReference{}
+                };
+                const auto [stored, inserted] = cache->graph_plans.try_emplace_with_evict(
+                    key,
+                    [&](const GraphBucketKey &, const SampledCalendar &evicted) {
+                        if (evicted.plan != nullptr) cache->erase_cached_for_plan(evicted.plan.get());
+                    },
+                    std::move(cached_entry)
+                );
+                if (stored != nullptr && stored->plan != nullptr) {
+                    entry.plan = stored->plan;
+                    entry.cacheable = true;
+                    if (!selected_generation) selected_generation = cache->plan_eviction_generation;
+                }
+                if (inserted && log_cache_events) {
+                    LOG_INFO(
+                        "A5 calendar: STORE plan=%016" PRIx64
+                        " rows=%zu changed=0 pid=%d base_cycles=0 selected_cycles=0 deferred_rows=0 "
+                        "variant=static training_us=0 kind=graph_bucket key=%016" PRIx64,
+                        calendar_plan_id(*initial), initial->logical_row_by_packed.size(), getpid(),
+                        graph_bucket_log_id(key)
+                    );
+                }
+                continue;
+            }
             if (!feedback_enabled) {
                 entry.cacheable = false;
                 continue;
