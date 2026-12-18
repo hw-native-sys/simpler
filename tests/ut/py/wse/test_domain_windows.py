@@ -37,7 +37,7 @@ def test_domain_windows_keep_device_core_and_sync_word_identity():
         windows.add(dict(owner=7, base=6000, bytes=128, core_id=2, source_device_id=3))
 
 
-def test_dma_decodes_admitted_peer_sram_without_permitting_remote_destinations():
+def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers():
     windows = _Windows()
     windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
     windows.add(dict(owner=7, base=2000, bytes=128, core_id=6, source_device_id=3))
@@ -57,6 +57,11 @@ def test_dma_decodes_admitted_peer_sram_without_permitting_remote_destinations()
     source, destination = list(windows.dma(row, "all", 0))
     assert source["source_device_id"] == 3 and source["core_id"] == 6 and source["op"] == "read"
     assert destination["core_id"] == 2 and destination["op"] == "write"
+    push = {**row, "src": 1000, "dst": 2000}
+    local, remote = list(windows.dma(push, "all", 0))
+    assert local["op"] == "read" and local["core_id"] == 2
+    assert remote["op"] == "write" and remote["source_device_id"] == 3
+    assert list(windows.dma(push, "remote", 0)) == [remote]
     with pytest.raises(ValueError, match="DMA destination"):
         list(windows.dma({**row, "src": 1000, "dst": 2000, "issuer_core_id": 0}, "all", 0))
 
@@ -94,6 +99,40 @@ def test_dma_report_requires_the_measured_remote_device_and_core():
     for field, value in (("src_device_id", 4), ("src_device_id", None), ("src_core", 7)):
         with pytest.raises(ValueError, match="DMA"):
             _join_dma_completion(row, dict(access), ends, {"traceEvents": [{"ts": 1, "args": {**args, field: value}}]})
+
+
+def test_remote_only_push_trace_resolves_the_destination():
+    from simpler_setup.tools.wse.capture_export import _native_trace  # noqa: PLC0415
+    from simpler_setup.tools.wse.memory_events import (  # noqa: PLC0415
+        _dma_intervals,
+        _join_dma_completion,
+        _verify_dma_coverage,
+    )
+
+    row = dict(
+        actor="dma",
+        issuer_core_id=2,
+        pe_id=0,
+        request_id=1,
+        memory="local",
+        core_id=2,
+        source_device_id=3,
+        op="write",
+        offset=16,
+        rows=2,
+        row_bytes=4,
+        stride_bytes=8,
+        measured_bytes=8,
+        monotonic_ns=1000,
+    )
+    trace = _native_trace(dict(kernel_scopes=[], accesses=[row], capture_id="push", mode="remote", windows=[row]))
+    ends = _dma_intervals(trace["traceEvents"], "remote")
+    access = dict(row, path="remote", stamp=0, window="Device 3 / core-2", start=16)
+    _join_dma_completion(row, access, ends, trace)
+    assert access["dst_device_id"] == 3
+    _verify_dma_coverage([access], ends, "remote")
+    with pytest.raises(ValueError, match="DMA endpoint"):
+        _join_dma_completion(dict(row, source_device_id=4), access, ends, trace)
 
 
 def test_gm_grants_preserve_source_offsets_and_retire_only_the_matching_mapping():

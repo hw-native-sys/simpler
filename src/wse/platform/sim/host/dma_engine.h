@@ -24,6 +24,7 @@ struct DmaTraceEntry {
     uint32_t core, pe;
     int32_t src_core;
     uint32_t src_device;
+    uint32_t dst_core, dst_device;
     DmaEvent event;
     DmaTransfer transfer;
     uint64_t src_offset, dst_offset, timestamp_ns;

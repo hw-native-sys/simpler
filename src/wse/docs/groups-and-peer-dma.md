@@ -226,9 +226,9 @@ synchronize in a declared same-domain Group. Separate task phases use completion
 dependencies. In either case, bind the actual source Tensor and retain it through
 the last read. Use a direct PTO load when the consumer needs no local staging.
 
-[Peer DMA](sram.md#asynchronous-dma-reads-into-local-sram) copies into the issuing
-Core's application SRAM. Wait for completion before consuming that copy and
-release its event slot separately. See the
+[Peer DMA](sram.md#asynchronous-dma-pulls-and-pushes) supports producer pushes and
+consumer pulls. The issuer waits for completion and releases its event slot.
+For a push, synchronize with the consumer before it reads the destination. See the
 [implementation status](groups-and-peer-dma-implementation.md).
 
 ## Native LINX execution and local store ordering

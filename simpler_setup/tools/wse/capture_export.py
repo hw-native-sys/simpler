@@ -43,18 +43,23 @@ def _native_trace(capture):
     earliest.extend(r["monotonic_ns"] for r in capture["accesses"] if r["actor"] != "pe")
     origin = min(earliest, default=0)
     for (core, req), operands in dma.items():
-        source = operands["read"]
-        dest = operands.get("write") if capture.get("mode") == "remote" else operands["write"]
+        payload = next(iter(operands.values()))
         keys = ("pe_id", "rows", "row_bytes", "monotonic_ns", "measured_bytes")
-        if dest and any(source[k] != dest[k] for k in keys):
-            raise ValueError("DMA transfer operands have inconsistent completion identity or geometry")
-        target = (
-            {"src_core": source["core_id"]}
-            if source["memory"] == "local"
-            else {"src_gm_domain_id": source["gm_domain_id"]}
-        )
-        if "source_device_id" in source:
-            target["src_device_id"] = source["source_device_id"]
+        target = {}
+        for op, operand in operands.items():
+            if any(payload[k] != operand[k] for k in keys):
+                raise ValueError("DMA transfer operands have inconsistent completion identity or geometry")
+            side = "src" if op == "read" else "dst"
+            if operand["memory"] == "local":
+                target[side + "_core"] = operand["core_id"]
+            else:
+                target["src_gm_domain_id"] = operand["gm_domain_id"]
+            if "source_device_id" in operand:
+                target[side + "_device_id"] = operand["source_device_id"]
+            target[side + "_offset"] = operand["offset"]
+            target[side + "_stride_bytes"] = operand["stride_bytes"]
+        if "read" not in operands and capture.get("mode") == "remote":
+            target["src_core"] = core
         events.append(
             {
                 "ph": "i",
@@ -62,19 +67,16 @@ def _native_trace(capture):
                 "pid": 1,
                 "tid": lanes[core],
                 "cat": "wse.memory.dma",
-                "name": f"DMA complete · #{req} · {source['measured_bytes']} B",
-                "ts": (source["monotonic_ns"] - origin) / 1000,
+                "name": f"DMA complete · #{req} · {payload['measured_bytes']} B",
+                "ts": (payload["monotonic_ns"] - origin) / 1000,
                 "args": {
                     "phase": "complete",
                     "core_id": core,
                     "request_id": req,
-                    "bytes": source["measured_bytes"],
-                    "pe_id": source["pe_id"],
-                    "rows": source["rows"],
-                    "row_bytes": source["row_bytes"],
-                    "src_offset": source["offset"],
-                    "src_stride_bytes": source["stride_bytes"],
-                    **({"dst_offset": dest["offset"], "dst_stride_bytes": dest["stride_bytes"]} if dest else {}),
+                    "bytes": payload["measured_bytes"],
+                    "pe_id": payload["pe_id"],
+                    "rows": payload["rows"],
+                    "row_bytes": payload["row_bytes"],
                     **target,
                 },
             }

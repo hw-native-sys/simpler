@@ -145,7 +145,7 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
-## Asynchronous DMA reads into local SRAM
+## Asynchronous DMA pulls and pushes
 
 At Worker initialization wsesim starts one DMA thread per configured Core.
 All four PEs submit to their Core's engine. Each PE owns two descriptor slots
@@ -154,20 +154,30 @@ in the Core's runtime reserve. The SRAM report lists each pool as
 in `sync_memory`. Engines sleep while idle and are joined before the Worker
 releases its memory.
 
-A kernel includes `wse/dma.h`. The source can be its Device's home GM or
-another Core's application SRAM on this Device or another Device in its
-physical GM domain. Source Device/Core identity comes from the native SRAM
-table; remote windows do not create extra local engines. The destination is the
-issuing Core's application SRAM. On Device 4, for example, a PE can prefetch
-a KV page from GM 1. A DMA request using mapped GM 0 as its source is rejected
-at submission. That page remains accessible to a direct `TLOAD`.
+A kernel includes `wse/dma.h`. Exactly one endpoint must be in the issuing
+Core's application SRAM. The same `DmaTransfer{dst, src, ...}` describes both
+directions. The runtime resolves both addresses against the admitted windows.
 
-Bind the real source Tensor as an input and preserve producer-ready and
-last-consumer dependencies. The request does not make the producer ready;
-releasing its event frees only a descriptor slot. Same-domain peer SRAM is
-copied directly into the issuer's SRAM, without a GM payload publication.
-Kernel Sync SRAM, runtime reserve and foreign-domain SRAM are not sources.
-Notification addresses remain in the issuing Device's application sync SRAM.
+| Issuer | Source | Destination | Operation |
+| ------ | ------ | ----------- | --------- |
+| Producer | Local SRAM | Peer SRAM | Push |
+| Consumer | Peer SRAM | Local SRAM | Pull |
+| Consumer | Home GM | Local SRAM | Prefetch |
+
+A peer may be on the same Device or another Device in the same physical GM
+domain. SRAM copies go directly between Cores. Kernel sync SRAM, runtime
+reserve and foreign-domain SRAM are excluded. Mapped foreign GM remains
+accessible to direct `TLOAD` only. Trace records identify the issuer and both
+endpoints, with offsets relative to their respective windows. Export Push
+recordings with the matching simulator tools. A reader that assumes every
+destination is local can reject the capture or mislabel the write. Keep the
+raw recording to re-export it with a reader that uses the recorded destination.
+
+Bind the actual source and destination Tensors and preserve their lifetimes.
+With a push, the producer owns the event and must wait for completion before
+signalling a consumer on another Device. The optional notification word belongs
+to the issuing Device's application sync SRAM. There is no implicit group barrier.
+Releasing the event frees only a submission slot.
 
 This example reads three 64-byte rows starting 256 bytes apart into three
 adjacent local rows.
@@ -382,7 +392,7 @@ inspect requests submitted by that PE.
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
 include every row. A home-GM source contributes to its GM domain's read traffic. A source in
-another Core's SRAM contributes to remote reads. The destination write is local in both cases.
+another Core's SRAM contributes to remote reads. A push contributes a local read and a remote write.
 The replay shows each DMA request from its measured engine start through completion and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.

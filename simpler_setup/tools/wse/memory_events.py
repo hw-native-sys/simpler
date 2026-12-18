@@ -311,17 +311,18 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
     else:
         access["src_core"] = _integer(args, "src_core")
         source = f"core-{access['src_core']}"
-        if side == "src" and "source_device_id" in row:
-            device = _integer(row, "source_device_id")
-            if args.get("src_device_id") != device:
-                raise ValueError("DMA source Device differs from its measured completion")
-            access["src_device_id"] = device
-            source = f"Device {device} / {source}"
+    endpoint = source if side == "src" else f"core-{args.get('dst_core', core)}"
+    if "source_device_id" in row:
+        device = _integer(row, "source_device_id")
+        if args.get(side + "_device_id") != device:
+            raise ValueError("DMA endpoint Device differs from its measured completion")
+        access[side + "_device_id"] = device
+        endpoint = f"Device {device} / {endpoint}"
     if (
         (begin_ns is not None and begin_ns > access["stamp"])
         or round(event["ts"] * 1000) != access["stamp"]
         or args["pe_id"] != pe
-        or access["window"] != (source if side == "src" else f"core-{core}")
+        or access["window"] != endpoint
         or (access["start"], access["rows"], access["row_bytes"], access["stride_bytes"], access["measured_bytes"])
         != (
             args[side + "_offset"],
@@ -338,11 +339,11 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
 
 
 def _verify_dma_coverage(accesses, completions, mode):
-    directions = ("read", "write") if mode == "all" else ("read",)
+    directions = ("read", "write") if mode == "all" else ("remote",)
     expected = {(core, req, op) for core, req in completions for op in directions}
     for row in accesses:
         if row["actor"] == "dma":
-            key = row["core"], row["request_id"], row["op"]
+            key = row["core"], row["request_id"], row["op"] if mode == "all" else row["path"]
             if key not in expected:
                 raise ValueError("DMA capture repeats a completed transfer operand")
             expected.remove(key)
