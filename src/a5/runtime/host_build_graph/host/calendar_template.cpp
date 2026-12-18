@@ -20,6 +20,68 @@ namespace simpler::percounter::range_calendar_detail {
 
 namespace {
 
+// A worker's queue can be retired by any observer. Calendar order alone does not
+// settle a deferred row, so each pair needs a path of actual waits in either direction.
+void plan_exclusive_urma_rows(const CalendarPhase &phase, uint32_t clusters, RangeCalendarTemplate &layout) {
+    const auto count = phase.tasks.size();
+    auto &exclusive = layout.exclusive_urma_rows;
+    const auto candidate = [](const auto &task) {
+        return task.may_defer && !task.inline_completed && (task.active_mask & 6U) != 0;
+    };
+    if (std::none_of(phase.tasks.begin(), phase.tasks.end(), candidate)) return;
+    exclusive.resize(count);
+    std::transform(phase.tasks.begin(), phase.tasks.end(), exclusive.begin(), candidate);
+    std::vector<std::vector<uint32_t>> workers(layout.worker_count - clusters);
+    for (uint32_t w = clusters; w < layout.worker_count; ++w) {
+        auto &list = workers[w - clusters];
+        for (uint32_t i = layout.indexes[w]; i < layout.indexes[w + 1]; ++i) {
+            const auto id = percounter_order_task_id(layout.rows[i].entry);
+            if (candidate(phase.tasks[id])) list.push_back(id);
+        }
+    }
+
+    // Bound reachability work on long phases. Workers with a single use need no graph walk.
+    constexpr size_t max_sources = 256;
+    auto &sources = layout.reused_urma_rows;
+    sources.assign(count, false);
+    for (const auto &list : workers)
+        if (list.size() > 1)
+            for (auto id : list)
+                sources[id] = true;
+    const auto shared = std::count(sources.begin(), sources.end(), true);
+    if (!shared) return;
+    if (static_cast<size_t>(shared) > max_sources) {
+        for (size_t i = 0; i < count; ++i)
+            if (sources[i]) exclusive[i] = false;
+        return;
+    }
+    std::vector<bool> reached(count);
+    for (size_t src = 0; src < count; ++src) {
+        if (!sources[src]) continue;
+        std::fill(reached.begin(), reached.end(), false);
+        reached[src] = true;
+        for (size_t v = src + 1; v < count; ++v) {
+            if (phase.tasks[v].inline_completed) continue;
+            const auto waits_for_source = [&](const auto &inputs) {
+                return std::any_of(inputs.begin(), inputs.end(), [&](int32_t u) {
+                    return reached[u];
+                });
+            };
+            reached[v] = (layout.polls_task_fanins[v] && waits_for_source(layout.barrier_waits.task_fanins[v])) ||
+                         (!layout.barrier_inputs.empty() && waits_for_source(layout.barrier_inputs[v]));
+        }
+        for (const auto &list : workers) {
+            if (list.size() < 2) continue;
+            const auto occurrences = std::count(list.begin(), list.end(), src);
+            if (!occurrences) continue;
+            if (occurrences > 1) exclusive[src] = false;
+            for (auto other : list) {
+                if (other > src && !reached[other]) exclusive[src] = exclusive[other] = false;
+            }
+        }
+    }
+}
+
 bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &layout, std::vector<bool> &paced) {
     paced_wait_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     const auto &waits = layout.barrier_waits;
@@ -374,6 +436,7 @@ bool emit_template(
             if (observers[task] == CompletionObserver::PhaseExit && !phase.tasks[task].may_defer)
                 observers[task] = CompletionObserver::BarrierOnly;
     }
+    plan_exclusive_urma_rows(phase, clusters, result);
     // Follower fallback waits are known only after all lanes have been encoded.
     // Bake the final classification into the reusable rows before copying the prefix.
     // A window may start at any row after an input wait. Compute its

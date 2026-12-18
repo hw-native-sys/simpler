@@ -255,8 +255,12 @@ including any earlier deferred requests on that row. It publishes the verified
 prefix before calling ISA `Wait`. In TMR the caller must have exclusive use of
 each row until FIN. Drain any earlier tasks using those rows before starting
 the kernel. After FIN the AICPU can observe the deferred targets through the
-published tails. In HBG the helper acquires the same row owner as the Core
-that checks deferred targets. A timeout or CQ error returns `false`.
+published tails. In HBG, use a task with `set_may_defer(true)` for
+`wait_native_event` so the helper can bind the live async context. The
+helper takes the row lock. A deferred observer may skip the lock only
+when the calendar orders all other deferred users of the physical AIV
+and the queue has one outstanding CQE. Both paths publish the SQ tail
+before the CQ tail. A timeout or CQ error returns `false`.
 Simpler request descriptors support one segment per immediate submission.
 
 The selected MTE mappings or URMA workspace belong to this communication domain. They do not replace the

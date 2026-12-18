@@ -80,6 +80,7 @@ struct RangeCalendarImage {
     std::vector<bool> barrier_only_completion;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
+    uint32_t exclusive_urma_task_count{0};
     CalendarCompletionPlan completion;
     std::array<uint64_t, 3> sync_widths{};
     uint32_t fanin_slot_count{0};

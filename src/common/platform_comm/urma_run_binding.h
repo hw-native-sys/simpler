@@ -62,6 +62,10 @@ struct alignas(128) UrmaRowOwner {
     uint64_t value;
     // Valid in publishing state: the Core checked every CQE through this (CQE, BB) pair.
     uint64_t verified_targets;
+    // An armed single-entry probe identifies both legal values of each tail.
+    // A zero span means no exclusive publication can be in progress.
+    uint64_t exclusive_targets;
+    uint64_t exclusive_span;
 };
 static_assert(sizeof(UrmaRowOwner) == 128);
 
@@ -77,11 +81,13 @@ struct UrmaRunBinding {
     uint32_t jetties_per_core;
 };
 
-// Byte offset from PercounterControl to the first binding in the same published image.
+inline constexpr uint32_t URMA_RUN_BINDING_EXCLUSIVE_ROWS = 1U;
+
 struct UrmaRunBindings {
+    // Byte offset from PercounterControl to the first binding in the same published image.
     uint64_t offset;
     uint32_t count;
-    uint32_t _pad{0};
+    uint32_t flags{0};
 };
 static_assert(std::is_trivially_copyable_v<UrmaRunBinding> && std::is_standard_layout_v<UrmaRunBinding>);
 static_assert(sizeof(UrmaRunBinding) == 40);
@@ -89,5 +95,5 @@ static_assert(std::is_trivially_copyable_v<UrmaRunBindings> && std::is_standard_
 static_assert(sizeof(UrmaRunBindings) == 16);
 static_assert(__builtin_offsetof(UrmaRunBindings, offset) == 0);
 static_assert(__builtin_offsetof(UrmaRunBindings, count) == 8);
-static_assert(__builtin_offsetof(UrmaRunBindings, _pad) == 12);
+static_assert(__builtin_offsetof(UrmaRunBindings, flags) == 12);
 static_assert(std::is_trivially_copyable_v<UrmaRowOwner> && std::is_standard_layout_v<UrmaRowOwner>);

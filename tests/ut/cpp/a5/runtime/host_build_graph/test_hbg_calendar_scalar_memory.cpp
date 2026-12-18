@@ -106,6 +106,96 @@ TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
     EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
 }
 
+TEST(PercounterScalarMemory, ExclusiveScanKeepsTheProbeAcrossFirstReadyAndBusyPeers) {
+    simpler::test::UrmaQueueFixture queues;
+    UrmaRowOwner owners[simpler::test::kRows]{};
+    struct Image {
+        PercounterControl control;
+        UrmaRunBinding domain;
+    } image{};
+    image.domain = {queues.addr(), queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 1, 4, 2, 2};
+    image.control.urma = {offsetof(Image, domain), 1, URMA_RUN_BINDING_EXCLUSIVE_ROWS};
+    image.control.image_bytes = sizeof(image);
+    LaneConfig cfg{};
+    cfg.control = &image.control;
+    PercounterAsyncCompletion groups[3]{};
+    cfg.async_completions = groups;
+    cfg.async_completion_capacity = 3;
+    alignas(32) uint32_t done = 0;
+    CalendarTiming timing{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        auto &g = groups[i];
+        g.calendar_defer_owner = percounter_calendar_owner_id(cfg);
+        g.pending_mask = 1;
+        g.flags = i == 2 ? 0 : PERCOUNTER_ASYNC_EXCLUSIVE_URMA_ROW;
+        g.completion_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+        g.urma_sender_plus_one = i / 2 + 1;
+        g.entries[0] = {
+            (uint64_t{i} << 32) | 1, queues.addr(), 1, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, 0
+        };
+        queues.sq_head[i] = queues.sq[i].submittedWqeCount = 1;
+    }
+    groups[1].calendar_sample = reinterpret_cast<uint64_t>(&timing);
+    CalendarUrmaFastPoll fast{};
+    auto visit = [&](uint64_t ref) {
+        return percounter_calendar_service_defer(cfg, 0, &ref, &fast);
+    };
+    ASSERT_TRUE(visit(1));
+    ASSERT_TRUE(fast.exclusive);
+    for (unsigned i = 1; i < CALENDAR_URMA_PROBE_INTERVAL; ++i)
+        ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Pending);
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Scan);
+    ASSERT_TRUE(visit(1));
+    owners[1].value = UrmaRowOwner::inspecting;
+    ASSERT_TRUE(visit(2));
+    EXPECT_EQ(owners[0].exclusive_span, 1U);
+    ASSERT_TRUE(fast.exclusive);
+    ASSERT_EQ(fast.ref, 1U);
+    owners[1].value = 0;
+    queues.set_cqe(1, 0, true);
+    ASSERT_TRUE(visit(2));
+    EXPECT_NE(timing.defer_completion, 0U);
+    EXPECT_EQ(owners[0].exclusive_span, 1U);
+    EXPECT_EQ(done, 1U);
+    ASSERT_EQ(fast.ref, 1U);
+    ASSERT_TRUE(fast.exclusive);
+    ASSERT_TRUE(visit(3));
+    EXPECT_EQ(owners[0].exclusive_span, 0U);
+    ASSERT_FALSE(fast.exclusive);
+    ASSERT_EQ(fast.ref, 3U);
+    queues.set_cqe(2, 0, true);
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Scan);
+    EXPECT_NE(owners[2].verified_targets, 0U);
+    ASSERT_TRUE(visit(1));
+    ASSERT_TRUE(fast.exclusive);
+    queues.set_cqe(0, 0, true);
+    Observation observation;
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Scan);
+    const auto phases = observation.phases();
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicCas), 0);
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::BypassStoreIssue), 3);
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::DsbDdr), 2);
+    EXPECT_EQ(owners[0].verified_targets, 0U);
+    const auto add = std::find(phases.begin(), phases.end(), ProfilePhase::SocSramAddIssue);
+    ASSERT_NE(add, phases.end());
+    const auto fence = std::find(phases.begin(), add, ProfilePhase::DsbDdr);
+    ASSERT_NE(fence, add);
+    EXPECT_EQ(std::count(phases.begin(), fence, ProfilePhase::BypassStoreIssue), 2);
+    EXPECT_EQ(std::count(fence, add, ProfilePhase::BypassStoreIssue), 1);
+    EXPECT_NE(std::find(fence + 1, add, ProfilePhase::DsbDdr), add);
+    EXPECT_LT(add, std::find(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue));
+    EXPECT_LT(
+        std::find(add, phases.end(), ProfilePhase::DsbAll),
+        std::find(add, phases.end(), ProfilePhase::AtomicFetchAddIssue)
+    );
+    EXPECT_EQ(owners[0].exclusive_span, 0U);
+    EXPECT_EQ(done, 3U);
+    EXPECT_EQ(image.control.async_settled, 3U);
+    EXPECT_EQ(groups[0].calendar_defer_owner, UINT64_MAX);
+    EXPECT_EQ(groups[0].pending_mask, 0U);
+    EXPECT_FALSE(fast.exclusive);
+}
+
 TEST(PercounterScalarMemory, BusyUrmaRowSkipsCasAcrossProbeBoundaryAndListRescan) {
     simpler::test::UrmaQueueFixture queues;
     UrmaRowOwner owners[simpler::test::kRows]{};

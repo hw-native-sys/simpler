@@ -37,6 +37,8 @@ struct RangeCalendarTemplate {
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
+    std::vector<bool> exclusive_urma_rows;
+    std::vector<bool> reused_urma_rows;
     std::vector<bool> plain_workers;
     std::vector<bool> polls_task_fanins;
     std::vector<CompletionObserver> completion_observers;
