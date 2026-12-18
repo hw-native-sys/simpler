@@ -398,7 +398,7 @@ public:
     size_t unobserved_completed_run_count() const noexcept;
     size_t unobserved_completed_run_high_water() const noexcept;
 
-    uint64_t malloc(size_t size);
+    uint64_t malloc(size_t size, DevicePagePolicy page_policy = DevicePagePolicy::DEFAULT);
     /** Transfer fresh VMM storage into this initialized owner; a refusal transfers no ownership. */
     void adopt_shared_buffer(
         uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage,
@@ -636,7 +636,7 @@ private:
     };
     std::optional<DeviceGroup> device_group_;
     using DestroyDeviceContextFn = void (*)(void *);
-    using DeviceMallocCtxFn = void *(*)(void *, size_t);
+    using DeviceAllocateCallerBufferCtxFn = decltype(&device_allocate_caller_buffer_ctx);
     using DeviceFreeCtxFn = void (*)(void *, void *);
     using DeviceFreeCallerBufferCtxFn = decltype(&device_free_caller_buffer_ctx);
     using DeviceBorrowCallerBuffersCtxFn = decltype(&device_borrow_caller_buffers_ctx);
@@ -775,7 +775,7 @@ private:
 
     std::shared_ptr<RuntimeModule> runtime_module_;
     DestroyDeviceContextFn destroy_device_context_fn_ = nullptr;
-    DeviceMallocCtxFn device_malloc_ctx_fn_ = nullptr;
+    DeviceAllocateCallerBufferCtxFn device_allocate_caller_buffer_ctx_fn_ = nullptr;
     DeviceFreeCtxFn device_free_ctx_fn_ = nullptr;
     DeviceFreeCallerBufferCtxFn device_free_caller_buffer_ctx_fn_ = nullptr;
     DeviceBorrowCallerBuffersCtxFn device_borrow_caller_buffers_ctx_fn_ = nullptr;

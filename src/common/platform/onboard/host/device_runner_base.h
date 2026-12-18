@@ -511,6 +511,7 @@ public:
      * be named by a run's arguments: this runner's own regions — workspace, retained temporaries,
      * arena banks — go through that one and stay unrecorded, so they cannot be borrowed.
      */
+    int allocate_caller_buffer(std::size_t bytes, DevicePagePolicy page_policy, void **out);
     void *allocate_caller_buffer(std::size_t bytes);
 
     bool external_buffer_borrows_live() const {

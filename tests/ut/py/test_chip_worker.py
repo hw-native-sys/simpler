@@ -39,6 +39,7 @@ from simpler.task_interface import (
     ChipCallable,
     ChipWorker,
     DataType,
+    DevicePagePolicy,
     ExecutionContextRefused,
     TaskArgs,
     Tensor,
@@ -230,7 +231,7 @@ def kernel_symbol_runtime(tmp_path_factory):
     build_dir = tmp_path_factory.mktemp("kernel_symbol_runtime")
     worker_headers = Path(__file__).resolve().parents[3] / "src" / "common" / "worker"
     unused_symbols = """
-        device_malloc_ctx device_free_ctx device_free_caller_buffer_ctx
+        device_allocate_caller_buffer_ctx device_malloc_ctx device_free_ctx device_free_caller_buffer_ctx
         device_borrow_caller_buffers_ctx device_release_caller_buffers_ctx
         committed_device_memory_ctx device_memory_info_ctx
         copy_to_device_ctx copy_from_device_ctx simpler_register_callable simpler_run
@@ -471,6 +472,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                 )
 
         memory_symbols = {
+            "device_allocate_caller_buffer_ctx",
             "device_malloc_ctx",
             "device_free_ctx",
             "device_free_caller_buffer_ctx",
@@ -494,9 +496,26 @@ def kernel_symbol_runtime(tmp_path_factory):
                     "static int memory_calls = 0, allocated = 0;\n"
                     "static unsigned char backing[64][64];\n"
                     'extern "C" int test_memory_calls() { return memory_calls; }\n'
-                    "void *device_malloc_ctx(DeviceContextHandle, size_t bytes) {\n"
-                    "    ++memory_calls; if (bytes > 64 || allocated == 64) std::abort();\n"
-                    "    return backing[allocated++];\n"
+                    "int device_allocate_caller_buffer_ctx(\n"
+                    "    DeviceContextHandle, size_t bytes, uint32_t policy, void **out\n"
+                    ") {\n"
+                    "    ++memory_calls;\n"
+                    "    if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;\n"
+                    "    *out = nullptr;\n"
+                    "    if (!is_valid_device_page_policy(policy)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;\n"
+                    "    if (policy == static_cast<uint32_t>(DevicePagePolicy::HUGE_ONLY)) {\n"
+                    "        return bytes == 0 ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : PTO_RUNTIME_ERR_UNSUPPORTED;\n"
+                    "    }\n"
+                    "    if (bytes > 64 || allocated == 64) std::abort();\n"
+                    "    *out = backing[allocated++];\n"
+                    "    return 0;\n"
+                    "}\n"
+                    "void *device_malloc_ctx(DeviceContextHandle ctx, size_t bytes) {\n"
+                    "    void *ptr = nullptr;\n"
+                    "    return device_allocate_caller_buffer_ctx(\n"
+                    "               ctx, bytes, static_cast<uint32_t>(DevicePagePolicy::DEFAULT), &ptr) == 0\n"
+                    "               ? ptr\n"
+                    "               : nullptr;\n"
                     "}\n"
                     "void device_free_ctx(DeviceContextHandle, void *) { ++memory_calls; }\n"
                     "int device_free_caller_buffer_ctx(DeviceContextHandle, void *) { ++memory_calls; return 0; }\n"
@@ -1205,6 +1224,7 @@ class TestChipWorkerKernelSymbols:
             "simpler_execution_environment_releasable_ctx",
             "simpler_get_init_error_ctx",
             "simpler_finalize_run_with_delivery",
+            "device_allocate_caller_buffer_ctx",
         ),
     )
     def test_missing_required_runtime_symbol_allows_retry(self, kernel_symbol_runtime, missing):
@@ -1224,6 +1244,15 @@ class TestChipWorkerKernelSymbols:
             assert worker._run_slot_grant == 0
             assert (observer.test_creates(), observer.test_program_inits(), observer.test_borrowed_inits()) == before
             worker.init(str(complete), os.devnull, os.devnull, "", device_id=0)
+            assert worker.initialized
+        finally:
+            worker.finalize()
+
+    def test_runtime_without_legacy_device_malloc_ctx_initializes(self, kernel_symbol_runtime):
+        runtime = kernel_symbol_runtime(supported=1, missing=("device_malloc_ctx",))
+        worker = _ChipWorker()
+        try:
+            worker.init(str(runtime), os.devnull, os.devnull, "", device_id=0)
             assert worker.initialized
         finally:
             worker.finalize()
@@ -3385,6 +3414,21 @@ class TestChipWorkerBorrowedInit:
         finally:
             observer.test_validation(0)
             owner.close()
+            chip.finalize()
+
+    def test_chip_worker_malloc_forwards_page_policy_and_maps_errors(self, kernel_symbol_runtime):
+        runtime = kernel_symbol_runtime(borrowed=True, memory=True)
+        chip = ChipWorker()
+        chip._impl.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
+        try:
+            ptr = chip.malloc(16, page_policy=DevicePagePolicy.DEFAULT)
+            assert ptr != 0
+            chip.free(ptr)
+            with pytest.raises(NotImplementedError):
+                chip.malloc(4096, page_policy=DevicePagePolicy.HUGE_ONLY)
+            with pytest.raises(ValueError):
+                chip.malloc(0, page_policy=DevicePagePolicy.HUGE_ONLY)
+        finally:
             chip.finalize()
 
     def test_operation_preflight_releases_lifecycle_lock(self):

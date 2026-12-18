@@ -1213,8 +1213,8 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     def set_exported_device_regions_live(self, live: bool) -> None:
         self.exported_device_regions_live = bool(live)
 
-    def malloc(self, size: int) -> int:
-        self.events.append(("malloc", int(size)))
+    def malloc(self, size: int, *, page_policy=None) -> int:
+        self.events.append(("malloc", int(size), page_policy))
         self.malloc_called.set()
         return 0xCAFE
 
@@ -2014,15 +2014,53 @@ def test_two_frame_processes_control_while_native_run_is_active():
         assert harness.cw.launched[0].wait(5.0)
 
         struct.pack_into("Q", harness.buf, worker_mod._OFF_CALLABLE, worker_mod._CTRL_MALLOC)
-        struct.pack_into("Q", harness.buf, worker_mod._CTRL_OFF_ARG0, 4096)
+        worker_mod._CTRL_MALLOC_REQUEST.pack_into(
+            harness.buf, worker_mod._CTRL_OFF_ARG0, 4096, worker_mod.DevicePagePolicy.DEFAULT.value, 0
+        )
         _mailbox_store_i32(harness.mailbox_addr + _OFF_STATE, worker_mod._CONTROL_REQUEST)
         assert harness.cw.malloc_called.wait(5.0)
         assert _mailbox_load_i32(harness.mailbox_addr + _OFF_STATE) == worker_mod._CONTROL_DONE
         assert struct.unpack_from("Q", harness.buf, worker_mod._CTRL_OFF_RESULT)[0] == 0xCAFE
+        assert ("malloc", 4096, worker_mod.DevicePagePolicy.DEFAULT) in harness.cw.events
         assert not harness.cw.completed[0].is_set()
 
         harness.cw.completed[0].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+def test_ctrl_malloc_decodes_page_policy_and_rejects_bad_reserved_or_policy():
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+
+        def send_malloc(nbytes: int, policy_raw: int, reserved: int) -> int:
+            harness.cw.malloc_called.clear()
+            struct.pack_into("<i", harness.buf, worker_mod._OFF_ERROR, 0)
+            struct.pack_into("Q", harness.buf, worker_mod._OFF_CALLABLE, worker_mod._CTRL_MALLOC)
+            worker_mod._CTRL_MALLOC_REQUEST.pack_into(
+                harness.buf, worker_mod._CTRL_OFF_ARG0, nbytes, policy_raw, reserved
+            )
+            _mailbox_store_i32(harness.mailbox_addr + _OFF_STATE, worker_mod._CONTROL_REQUEST)
+            deadline = time.monotonic() + 5.0
+            while _mailbox_load_i32(harness.mailbox_addr + _OFF_STATE) != worker_mod._CONTROL_DONE:
+                assert time.monotonic() < deadline, "CTRL_MALLOC reply timed out"
+                time.sleep(0.001)
+            return struct.unpack_from("<i", harness.buf, worker_mod._OFF_ERROR)[0]
+
+        assert send_malloc(1024, worker_mod.DevicePagePolicy.DEFAULT.value, 0) == 0
+        assert send_malloc(512 * 1024, worker_mod.DevicePagePolicy.HUGE_ONLY.value, 0) == 0
+        assert send_malloc(2048, worker_mod.DevicePagePolicy.DEFAULT.value, 0) == 0
+        assert [ev for ev in harness.cw.events if ev[0] == "malloc"] == [
+            ("malloc", 1024, worker_mod.DevicePagePolicy.DEFAULT),
+            ("malloc", 512 * 1024, worker_mod.DevicePagePolicy.HUGE_ONLY),
+            ("malloc", 2048, worker_mod.DevicePagePolicy.DEFAULT),
+        ]
+
+        assert send_malloc(4096, worker_mod.DevicePagePolicy.DEFAULT.value, 1) != 0
+        assert send_malloc(4096, 99, 0) != 0
+        assert len([ev for ev in harness.cw.events if ev[0] == "malloc"]) == 3
     finally:
         harness.close()
 
@@ -7173,7 +7211,7 @@ class TestDirectControlOrdering:
         release_control = threading.Event()
         submit_entered = threading.Event()
 
-        def _blocking_native_malloc(*_args):
+        def _blocking_native_malloc(*_args, **_kwargs):
             in_control.set()
             assert release_control.wait(5.0), "test never released the control call"
             return 0x1000

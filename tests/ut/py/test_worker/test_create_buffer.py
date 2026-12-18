@@ -345,7 +345,8 @@ class _CountingMalloc:
         self.calls = 0
         self.fail = fail
 
-    def malloc(self, worker_id: int, nbytes: int) -> int:
+    def malloc(self, worker_id: int, nbytes: int, *, page_policy=None) -> int:
+        _ = page_policy
         self.calls += 1
         if self.fail:
             raise RuntimeError("native malloc failed")

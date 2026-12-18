@@ -392,6 +392,14 @@ settles that release, including a marker cleanup error after reclamation.
 Other control requests report the observed child exit, so a pending
 `CTRL_MALLOC` fails before the caller can register the address as a buffer.
 
+`CTRL_MALLOC` carries a 16-byte POD `ControlMallocRequest`
+(`{uint64_t logical_bytes; uint32_t page_policy; uint32_t reserved;}`) at
+`CTRL_OFF_ARG0` (offset 16, before `CTRL_OFF_RESULT` at offset 40). The parent
+always writes all 16 bytes — including `DevicePagePolicy::DEFAULT` and
+`reserved = 0` — so a reused control frame cannot leak an earlier policy or
+reserved word; the child rejects any unknown `page_policy` or nonzero
+`reserved`.
+
 `MAILBOX_OFF_TEARDOWN_REPORT` carries the chip child's observation of its own
 device teardown, published once on the control base frame after the child's
 `ChipWorker::finalize()` returns or raises. It is a record rather than a state

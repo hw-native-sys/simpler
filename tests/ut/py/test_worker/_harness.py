@@ -292,7 +292,8 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
     def unregister_callable(self, _cid) -> None:
         pass
 
-    def malloc(self, size: int) -> int:
+    def malloc(self, size: int, *, page_policy=None) -> int:
+        _ = page_policy
         block = (ctypes.c_char * int(size))()
         ptr = ctypes.addressof(block)
         self._blocks[ptr] = block

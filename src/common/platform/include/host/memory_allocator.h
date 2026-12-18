@@ -34,6 +34,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "worker/device_page_policy.h"
+
 /**
  * MemoryAllocator class for managing memory allocations
  *
@@ -45,6 +47,12 @@
  * prevent memory leaks. Uses RAII pattern for automatic cleanup.
  */
 class MemoryAllocator {
+private:
+    struct AllocationRecord {
+        size_t logical_bytes{0};
+        size_t physical_bytes{0};
+    };
+
 public:
     MemoryAllocator() = default;
     ~MemoryAllocator();
@@ -54,19 +62,28 @@ public:
     MemoryAllocator &operator=(const MemoryAllocator &) = delete;
 
     /**
-     * Allocate memory and track the pointer
+     * Allocate memory with an explicit page policy and track the pointer.
      *
-     * Platform-specific behavior:
-     * - onboard: Allocates device memory using rtMalloc
-     * - sim: Allocates 64-byte-aligned host memory
+     * `logical_bytes` bounds views (`owning_allocation`) and is passed to the
+     * `finalize_except` classifier. `committed_bytes()` and
+     * `relinquished_bytes()` account for `physical_bytes` (aligned up to 2 MiB
+     * for `DevicePagePolicy::HUGE_ONLY`).
      *
-     * @param size  Size in bytes to allocate
-     * @param status Optional raw platform status. When supplied, return any
-     *               nonnull output even on error so the caller can retain it.
-     * @return The allocation on success. Without status, failure returns null.
-     *         Every nonnull platform output is tracked for checked cleanup;
-     *         an error does not establish that its contents are usable.
+     * Backends without huge-page support return null with `*status = PTO_RUNTIME_ERR_UNSUPPORTED`
+     * for `HUGE_ONLY`. On A5 onboard, `HUGE_ONLY` verifies the allocated page size
+     * via `aclrtPointerGetAttributes` and never falls back to 4 KiB pages or
+     * exposes a non-huge pointer. When `rtMalloc` itself returns a nonzero status
+     * with a nonnull output, the pointer remains tracked for checked cleanup and
+     * is returned only when `status` is supplied.
+     *
+     * @param size        Requested logical size in bytes
+     * @param page_policy Backing page policy (`DEFAULT` or `HUGE_ONLY`)
+     * @param status      Optional raw platform or `PTO_RUNTIME_ERR_*` status
+     * @return The allocation on success; see above for error cases.
      */
+    void *alloc(size_t size, DevicePagePolicy page_policy, int *status = nullptr);
+
+    /** Allocate memory with `DevicePagePolicy::DEFAULT` and track the pointer. */
     void *alloc(size_t size, int *status = nullptr);
 
     /**
@@ -99,7 +116,7 @@ public:
             ptr_size_map_.count(base)) {
             return false;
         }
-        ptr_size_map_.emplace(base, logical_bytes);
+        ptr_size_map_.emplace(base, AllocationRecord{logical_bytes, physical_bytes});
         try {
             adopted_.emplace(base, AdoptedStorage{physical_bytes, release_storage, storage});
         } catch (...) {
@@ -154,21 +171,23 @@ public:
         bool valid() const noexcept { return owner_ != nullptr && !node_.empty(); }
 
         /**
-         * Allocate `size` bytes and commit this slot's bookkeeping.
+         * Allocate `size` bytes with `page_policy` and commit this slot's bookkeeping.
          *
-         * @param status Optional raw platform status, with the same error-output
-         *               ownership contract as alloc().
-         * @return the allocation on success; null on error when status is absent.
-         *         A nonnull error output is tracked. An invalid reservation or
-         *         null platform output commits no allocation.
+         * @param status Optional raw platform or `PTO_RUNTIME_ERR_*` status, with the
+         *               same ownership and non-fallback contract as alloc().
+         * @return the allocation on success; null on error when status is absent or
+         *         when a `HUGE_ONLY` post-allocation page-size check fails.
          */
+        void *commit_alloc(size_t size, DevicePagePolicy page_policy, int *status = nullptr);
+
+        /** Allocate `size` bytes with `DevicePagePolicy::DEFAULT` and commit this slot's bookkeeping. */
         void *commit_alloc(size_t size, int *status = nullptr);
 
     private:
         friend class MemoryAllocator;
         MemoryAllocator *owner_{nullptr};
         std::unique_lock<std::mutex> lock_;
-        std::unordered_map<void *, size_t>::node_type node_;
+        std::unordered_map<void *, AllocationRecord>::node_type node_;
     };
 
     /**
@@ -185,7 +204,7 @@ public:
         // keeps, so it is never observable in the map. Its value is not a
         // possible allocation: no platform allocator returns address 1.
         void *sentinel = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
-        auto [it, inserted] = ptr_size_map_.try_emplace(sentinel, 0);
+        auto [it, inserted] = ptr_size_map_.try_emplace(sentinel, AllocationRecord{});
         if (!inserted) return res;  // invalid: commit_alloc refuses rather than allocating
         res.node_ = ptr_size_map_.extract(it);
         res.owner_ = this;
@@ -258,13 +277,13 @@ public:
      */
     bool owning_allocation(const void *ptr, void **base, size_t *size) const {
         if (ptr == nullptr) return false;
-        const auto *addr = static_cast<const unsigned char *>(ptr);
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
         std::scoped_lock lk(mu_);
-        for (const auto &[alloc_ptr, alloc_size] : ptr_size_map_) {
-            const auto *alloc_addr = static_cast<const unsigned char *>(alloc_ptr);
-            if (addr < alloc_addr || addr >= alloc_addr + alloc_size) continue;
+        for (const auto &[alloc_ptr, record] : ptr_size_map_) {
+            const auto alloc_addr = reinterpret_cast<uintptr_t>(alloc_ptr);
+            if (addr < alloc_addr || addr - alloc_addr >= record.logical_bytes) continue;
             if (base != nullptr) *base = alloc_ptr;
-            if (size != nullptr) *size = alloc_size;
+            if (size != nullptr) *size = record.logical_bytes;
             return true;
         }
         return false;
@@ -283,9 +302,10 @@ public:
     /**
      * Get total bytes currently committed by this allocator
      *
-     * Sums committed physical bytes, including VMM padding. Used by
-     * downstream runtimes to account for device HBM this process has reserved
-     * (which may be invisible to aclrtGetMemInfo) when sizing their own caches.
+     * Sums committed physical bytes, including VMM padding and huge-page
+     * rounding. Used by downstream runtimes to account for device HBM this
+     * process has reserved (which may be invisible to aclrtGetMemInfo) when
+     * sizing their own caches.
      *
      * @return Physical bytes committed by currently tracked allocations
      */
@@ -317,7 +337,8 @@ private:
     sweep_adopted_locked(SweepClassifyFn classify = nullptr, SweepRecordFn record = nullptr, void *context = nullptr) {
         while (!adopted_.empty()) {
             void *base = adopted_.begin()->first;
-            if (classify != nullptr && classify(base, ptr_size_map_.at(base), context) == SweepAction::KeepIt) {
+            if (classify != nullptr &&
+                classify(base, ptr_size_map_.at(base).logical_bytes, context) == SweepAction::KeepIt) {
                 return -1;
             }
             const int status = release_adopted_locked(base);
@@ -329,7 +350,7 @@ private:
 
     std::unordered_map<void *, AdoptedStorage> adopted_;
     mutable std::mutex mu_;
-    std::unordered_map<void *, size_t> ptr_size_map_;
+    std::unordered_map<void *, AllocationRecord> ptr_size_map_;
     size_t committed_bytes_ = 0;
     uint64_t relinquished_bytes_ = 0;
 };

@@ -51,9 +51,10 @@ void release_provider_state() {
 extern "C" {
 // The CPU transport has no device SDMA channels to warm up.
 uint32_t dma_workspace_channel_count(void) { return 0; }
-int rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
+int rtMalloc(void **out, uint64_t bytes, uint32_t type, uint16_t) {
     auto &c = native_admission_transport::control();
     ++c.allocations;
+    c.rt_malloc_types.push_back(type);
     *out = nullptr;
     const bool failed = c.allocations == c.fail_allocation ||
                         (c.failed_allocation_bytes != 0 && bytes == c.failed_allocation_bytes) || c.bytes > c.ceiling ||
@@ -220,6 +221,15 @@ int aclrtMallocHost(void **out, size_t bytes) {
     return 0;
 }
 int aclrtFreeHost(void *pointer) { return rtFreeHost(pointer); }
+int aclrtPointerGetAttributes(const void *, aclrtPtrAttributes *attributes) {
+    auto &c = native_admission_transport::control();
+    ++c.pointer_attr_calls;
+    if (attributes == nullptr) return -1;
+    *attributes = {};
+    if (c.pointer_attr_rc != 0) return c.pointer_attr_rc;
+    attributes->pageSize = c.pointer_attr_page_size;
+    return ACL_SUCCESS;
+}
 int aclrtCreateNotify(aclrtNotify *out, uint64_t) {
     auto &c = native_admission_transport::control();
     *out = nullptr;

@@ -21,7 +21,8 @@ struct rtHostInputInfo_t {
 using rtStream_t = void *;
 using rtError_t = int32_t;
 constexpr rtError_t RT_ERROR_NONE = 0;
-constexpr uint32_t RT_MEMORY_HBM = 0;
+constexpr uint32_t RT_MEMORY_HBM = 0x2U;
+constexpr uint32_t RT_MEMORY_POLICY_HUGE_PAGE_ONLY = 0x800U;
 enum rtMemcpyKind_t { RT_MEMCPY_HOST_TO_DEVICE = 1, RT_MEMCPY_DEVICE_TO_DEVICE = 3 };
 
 extern "C" {

@@ -472,7 +472,20 @@ size_t get_runtime_size(void) { return sizeof(SimNativeRunContext); }
 size_t get_runtime_alignment(void) { return alignof(SimNativeRunContext); }
 
 // WSE application memory is provisioned for the lifetime of the device context.
-void *device_malloc_ctx(DeviceContextHandle, size_t) { return nullptr; }
+int device_allocate_caller_buffer_ctx(DeviceContextHandle ctx, size_t logical_bytes, uint32_t page_policy, void **out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (ctx == nullptr || !is_valid_device_page_policy(page_policy) ||
+        !validate_device_page_policy_request(logical_bytes, static_cast<DevicePagePolicy>(page_policy))) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    return PTO_RUNTIME_ERR_UNSUPPORTED;
+}
+void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) {
+    void *ptr = nullptr;
+    (void)device_allocate_caller_buffer_ctx(ctx, size, static_cast<uint32_t>(DevicePagePolicy::DEFAULT), &ptr);
+    return ptr;
+}
 void device_free_ctx(DeviceContextHandle, void *) {}
 int device_free_caller_buffer_ctx(DeviceContextHandle ctx, void *dev_ptr) {
     if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

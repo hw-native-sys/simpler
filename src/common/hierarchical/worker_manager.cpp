@@ -157,7 +157,7 @@ namespace {
 
 }  // namespace
 
-uint64_t WorkerEndpoint::control_malloc(size_t) { throw_unsupported_control("control_malloc"); }
+uint64_t WorkerEndpoint::control_malloc(size_t, DevicePagePolicy) { throw_unsupported_control("control_malloc"); }
 uint64_t WorkerEndpoint::control_committed_device_memory() {
     throw_unsupported_control("control_committed_device_memory");
 }
@@ -2197,10 +2197,20 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
     write_mailbox_state(consumed_state);
 }
 
-uint64_t LocalMailboxEndpoint::control_malloc(size_t size) {
+uint64_t LocalMailboxEndpoint::control_malloc(size_t size, DevicePagePolicy page_policy) {
+    if (!is_valid_device_page_policy(static_cast<uint32_t>(page_policy))) {
+        throw std::invalid_argument("control_malloc: invalid DevicePagePolicy");
+    }
     std::lock_guard<std::mutex> lk(mailbox_mu_);
     require_control_admission();
-    write_control_args(mbox(), CTRL_MALLOC, static_cast<uint64_t>(size));
+    const uint64_t sub_cmd = CTRL_MALLOC;
+    const ControlMallocRequest request{
+        static_cast<uint64_t>(size),
+        static_cast<uint32_t>(page_policy),
+        0,
+    };
+    std::memcpy(mbox() + MAILBOX_OFF_CALLABLE, &sub_cmd, sizeof(sub_cmd));
+    std::memcpy(mbox() + CTRL_OFF_ARG0, &request, sizeof(request));
     run_control_command("control_malloc");
     return read_control_result(mbox());
 }
@@ -2516,9 +2526,9 @@ void LocalMailboxEndpoint::control_comm_init(const char *request_shm_name) {
     run_control_command("control_comm_init");
 }
 
-uint64_t WorkerThread::control_malloc(size_t size) {
+uint64_t WorkerThread::control_malloc(size_t size, DevicePagePolicy page_policy) {
     if (!endpoint_) throw std::runtime_error("control_malloc: null endpoint");
-    return endpoint_->control_malloc(size);
+    return endpoint_->control_malloc(size, page_policy);
 }
 
 uint64_t WorkerThread::control_committed_device_memory() {

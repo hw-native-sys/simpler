@@ -403,10 +403,31 @@ static constexpr uint64_t CTRL_DFX_FLUSH = 27;
 // region protocol, so no C++ endpoint method claims it.
 
 // Control args occupy the base frame's config-sized region:
-//   offset 16: uint64 arg0 (size for malloc/register; ptr for free)
+//   offset 16: ControlMallocRequest (16 B) for CTRL_MALLOC; uint64 arg0 for other controls
 //   offset 40: uint64 result (returned ptr from malloc)
 static constexpr ptrdiff_t CTRL_OFF_ARG0 = 16;
 static constexpr ptrdiff_t CTRL_OFF_RESULT = 40;
+
+/**
+ * CTRL_MALLOC payload written at CTRL_OFF_ARG0.
+ *
+ * Always written in full (including `DEFAULT` and `reserved = 0`) so reused
+ * control frames never retain a prior request's page policy or reserved bits.
+ */
+struct ControlMallocRequest {
+    uint64_t logical_bytes;
+    uint32_t page_policy;
+    uint32_t reserved;
+};
+static_assert(
+    std::is_trivially_copyable_v<ControlMallocRequest> && std::is_standard_layout_v<ControlMallocRequest>,
+    "ControlMallocRequest crosses a process boundary, so it must be POD"
+);
+static_assert(sizeof(ControlMallocRequest) == 16, "ControlMallocRequest wire layout is 16 bytes");
+static_assert(
+    CTRL_OFF_ARG0 + static_cast<ptrdiff_t>(sizeof(ControlMallocRequest)) <= CTRL_OFF_RESULT,
+    "ControlMallocRequest must not overlap CTRL_OFF_RESULT"
+);
 
 /**
  * CTRL_DFX_FLUSH result, written by the child at CTRL_OFF_RESULT.
@@ -615,7 +636,7 @@ public:
     virtual bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason);
 
     virtual void shutdown_child() {}
-    virtual uint64_t control_malloc(size_t size);
+    virtual uint64_t control_malloc(size_t size, DevicePagePolicy page_policy = DevicePagePolicy::DEFAULT);
     virtual uint64_t control_committed_device_memory();
     virtual DeviceMemoryInfo control_device_memory_info();
     /**
@@ -711,7 +732,7 @@ public:
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) override;
 
     void shutdown_child() override;
-    uint64_t control_malloc(size_t size) override;
+    uint64_t control_malloc(size_t size, DevicePagePolicy page_policy = DevicePagePolicy::DEFAULT) override;
     uint64_t control_committed_device_memory() override;
     DeviceMemoryInfo control_device_memory_info() override;
     DfxFlushReport control_dfx_flush(double timeout_s) override;
@@ -1001,7 +1022,7 @@ public:
     // may be running a task. Commands serialize with each other on
     // `mailbox_mu_`. Task dispatch uses separate task frames, so the single
     // child progress owner may observe a control request while a task is active.
-    uint64_t control_malloc(size_t size);
+    uint64_t control_malloc(size_t size, DevicePagePolicy page_policy = DevicePagePolicy::DEFAULT);
     uint64_t control_committed_device_memory();
     DeviceMemoryInfo control_device_memory_info();
     DfxFlushReport control_dfx_flush(double timeout_s);

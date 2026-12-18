@@ -11,6 +11,8 @@
 // Minimal RTS declarations for the CPU-only KernelArgsHelper tests.
 #pragma once
 
+#include <cstdint>
+
 enum aclmdlRICaptureMode {
     ACL_MODEL_RI_CAPTURE_MODE_GLOBAL,
     ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL,
@@ -33,5 +35,12 @@ typedef enum {
     ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED,
 } aclmdlRICaptureStatus;
 
+struct aclrtPtrAttributes {
+    int location;
+    uint32_t pageSize;
+    uint32_t rsv[4];
+};
+
+extern "C" aclError aclrtPointerGetAttributes(const void *ptr, aclrtPtrAttributes *attributes);
 extern "C" aclError aclmdlRICaptureGetInfo(aclrtStream stream, aclmdlRICaptureStatus *status, aclmdlRI *modelRI);
 extern "C" aclError aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *mode);

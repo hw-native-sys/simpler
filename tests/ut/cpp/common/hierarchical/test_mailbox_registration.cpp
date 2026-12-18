@@ -306,3 +306,40 @@ TEST(MailboxRegistration, ControlReleaseDomainChildExitBeforeControlDoneThrowsPl
         EXPECT_TRUE(msg.find("exited") != std::string::npos || msg.find("child") != std::string::npos) << msg;
     }
 }
+
+TEST(MailboxRegistration, ControlMallocAlwaysWritesFull16ByteRequestAcrossReuse) {
+    std::vector<char> region(mailbox_size(1), 0);
+    std::memset(region.data() + CTRL_OFF_ARG0, 0xCC, sizeof(ControlMallocRequest));
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, /*granted_sets=*/1);
+
+    std::vector<ControlMallocRequest> observed;
+    std::thread child([&]() {
+        for (int i = 0; i < 3; ++i) {
+            wait_for_control_request(region.data());
+            ControlMallocRequest req{};
+            std::memcpy(&req, region.data() + CTRL_OFF_ARG0, sizeof(req));
+            observed.push_back(req);
+            const uint64_t ptr = 0x100000ULL + static_cast<uint64_t>(i) * 0x1000ULL;
+            std::memcpy(region.data() + CTRL_OFF_RESULT, &ptr, sizeof(ptr));
+            publish_control_reply(region.data(), 0);
+        }
+    });
+
+    EXPECT_EQ(endpoint.control_malloc(1024, DevicePagePolicy::DEFAULT), 0x100000ULL);
+    EXPECT_EQ(endpoint.control_malloc(512 * 1024, DevicePagePolicy::HUGE_ONLY), 0x101000ULL);
+    EXPECT_EQ(endpoint.control_malloc(2048, DevicePagePolicy::DEFAULT), 0x102000ULL);
+    child.join();
+
+    ASSERT_EQ(observed.size(), 3u);
+    EXPECT_EQ(observed[0].logical_bytes, 1024u);
+    EXPECT_EQ(observed[0].page_policy, static_cast<uint32_t>(DevicePagePolicy::DEFAULT));
+    EXPECT_EQ(observed[0].reserved, 0u);
+    EXPECT_EQ(observed[1].logical_bytes, 512u * 1024u);
+    EXPECT_EQ(observed[1].page_policy, static_cast<uint32_t>(DevicePagePolicy::HUGE_ONLY));
+    EXPECT_EQ(observed[1].reserved, 0u);
+    EXPECT_EQ(observed[2].logical_bytes, 2048u);
+    EXPECT_EQ(observed[2].page_policy, static_cast<uint32_t>(DevicePagePolicy::DEFAULT));
+    EXPECT_EQ(observed[2].reserved, 0u);
+
+    EXPECT_THROW(endpoint.control_malloc(4096, static_cast<DevicePagePolicy>(99)), std::invalid_argument);
+}

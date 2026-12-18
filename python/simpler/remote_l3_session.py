@@ -37,7 +37,12 @@ from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
 
-from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
+from _task_interface import (
+    _REMOTE_DEVICE_LEASE_RETRY,
+    DevicePagePolicy,
+    _ChipRunCancelledBeforeLaunch,
+    _DeviceLeaseReplyPending,
+)
 
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from ._runtime_env import unpack_runtime_env
@@ -1720,6 +1725,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             0,
                             nbytes,
                             exportable=exportable,
+                            page_policy=DevicePagePolicy.DEFAULT,
                             require_fabric=exportable and not manifest.get("local_mpi_chip"),
                         )
                         buffer_id = next_buffer_id

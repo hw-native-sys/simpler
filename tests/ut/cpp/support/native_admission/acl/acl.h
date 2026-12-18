@@ -42,6 +42,11 @@ enum aclmdlRICaptureMode {
     ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL,
     ACL_MODEL_RI_CAPTURE_MODE_RELAXED,
 };
+struct aclrtPtrAttributes {
+    int location;
+    uint32_t pageSize;
+    uint32_t rsv[4];
+};
 extern "C" {
 const char *aclGetRecentErrMsg();
 int aclFinalize();
@@ -59,6 +64,7 @@ int aclrtFree(void *);
 int aclrtMallocHost(void **, size_t);
 int aclrtFreeHost(void *);
 int aclrtGetMemInfo(int, size_t *, size_t *);
+int aclrtPointerGetAttributes(const void *ptr, aclrtPtrAttributes *attributes);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);
 int aclrtRecordEvent(aclrtEvent, aclrtStream);
