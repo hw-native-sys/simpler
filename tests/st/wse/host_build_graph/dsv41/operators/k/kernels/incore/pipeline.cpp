@@ -18,7 +18,7 @@ using namespace dsv41_li_frontend;
 template <class T>
 static T *address(int64_t value) {
     auto *t = reinterpret_cast<Tensor *>(value);
-    return reinterpret_cast<T *>(t->buffer.addr) + t->start_offset;
+    return reinterpret_cast<T *>(t->buffer.addr + t->start_offset);
 }
 template <unsigned Rows>
 static void reduce_rows(const peer::Group &lane, float *p, unsigned owner) {

@@ -18,6 +18,8 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
+PEER = struct.Struct("<QQQIIII")
+
 
 def remapped_rows(count):
     return tuple(tuple((29 - 7 * block + child) % 30 for block in range(count)) for child in range(4))
@@ -46,20 +48,34 @@ def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
         address = deployment.addresses[rank]
         assert address == window + offset
         for payload in deployment.binding.payloads:
-            base, _, size, device, physical = struct.unpack_from("<QQQII", payload, 32 * rank)
+            base, _, size, device, physical, visible, reserved = PEER.unpack_from(payload, PEER.size * rank)
+            assert visible == 1 and reserved == 0
             assert (base, device, physical) == (address.base, deployment.device_ids[child], core)
             assert 0 < size <= window.nbytes - offset
     assert slots == list(map(len, rows))
 
 
-def _check_groups(path, folders, rows, devices):
+def _check_groups(path, folders, rows, devices, fences):
     records, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
     _, rounds = associate(records, issues)
     assert not issues, issues
     children = set()
+    domains = 0
     for barrier in rounds:
         first = barrier["arrivals"][0]
         if first["kind"] != "group":
+            continue
+        if first["group_id"] == 7:
+            domains += 1
+            assert barrier["complete"] and len(barrier["arrivals"]) == len(devices)
+            for rank, device in enumerate(devices):
+                member = barrier["arrivals"][rank]
+                assert (member["device_id"], member["core_id"], member["pe_id"], member["block_idx"]) == (
+                    device,
+                    0,
+                    0,
+                    0,
+                )
             continue
         child = first["chip_rank"]
         children.add(child)
@@ -73,9 +89,10 @@ def _check_groups(path, folders, rows, devices):
                 rank,
             )
     assert children == set(range(4))
+    assert domains == fences
 
 
-def check_launches(config, entry, rows, phases, *, group_devices=None):
+def check_launches(config, entry, rows, phases, *, group_devices=None, fences=0):
     """Match each block and all four PEs to the requested row, including repeated phases."""
     sync = group_devices is not None and os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if config.enable_chip_swimlane != 2 and not sync:
@@ -87,7 +104,7 @@ def check_launches(config, entry, rows, phases, *, group_devices=None):
         if identity["callable_digest"] == entry.digest.hex():
             folders[file.parent] = identity["chip_rank"]
     if sync:
-        _check_groups(path, list(folders), rows, group_devices)
+        _check_groups(path, list(folders), rows, group_devices, fences)
     if config.enable_chip_swimlane != 2:
         return
     observed = Counter()
@@ -95,12 +112,16 @@ def check_launches(config, entry, rows, phases, *, group_devices=None):
         records = json.loads((folder / "chip_swimlane_records.json").read_bytes())
         for task in records["tasks"]:
             count = task["block_num"]
-            assert task["sync_start"] == (group_devices is not None)
+            fence = fences and count == 1
+            assert task["sync_start"] == (group_devices is not None and not fence)
             actual = sorted(
                 (e["block_idx"], e["core_id"], e["pe_id"])
                 for e in records["pe_records"]
                 if e["task_id"] == task["task_id"] and e["kind"] == "KERNEL_BEGIN"
             )
-            assert actual == [(b, rows[child][b], pe) for b in range(count) for pe in range(4)]
+            if fence:
+                assert actual == [(0, 0, 0)]
+            else:
+                assert actual == [(b, rows[child][b], pe) for b in range(count) for pe in range(4)]
             observed[child, count] += 1
-    assert observed == Counter((child, count) for child in range(4) for count in phases)
+    assert observed == Counter((child, count) for child in range(4) for count in [*phases, *([1] * fences)])

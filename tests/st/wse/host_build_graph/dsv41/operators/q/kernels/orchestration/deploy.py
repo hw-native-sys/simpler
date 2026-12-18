@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
-from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pack_core_list
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
     make_q_inputs as make_inputs,
@@ -27,11 +27,11 @@ from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
     resident_roles,
 )
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import invocation_args
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, CORES, RETICLES, ROWS
 
+from .....common.operator_tasks import Pipeline
 from .qa_norm_input import transfers as input_transfers
 from .qa_norm_input import validate_source
 
@@ -163,7 +163,7 @@ class Binding:
     arguments: tuple
     fields: dict
     gathers: tuple
-    counts: tuple
+    cores: tuple
     placement: tuple
     next_global_offset: int
     inputs: dict
@@ -176,20 +176,34 @@ class Binding:
     def query_receivers(self):
         return self.inputs["plan"].li_receivers
 
-    def launch(self, orch, handles, gather_handles, config, *, dependencies=()):
+    def register(self, worker, program):
+        devices = tuple(next(device for c, _, device in self.placement if c == child) for child in range(4))
+        plan = Pipeline(devices, program)
+        kernel = self.inputs.get("kernel_id", 0)
+        plan.gather(self.gathers[0])
+        for stage, arguments in enumerate(self.arguments, 1):
+            plan.fence()
+            for child, args in enumerate(arguments):
+                plan.chips[child].add(
+                    kernel,
+                    [
+                        (core, (args.tensor(2 * block), args.tensor(2 * block + 1)), (stage,))
+                        for block, core in enumerate(self.cores[child])
+                    ],
+                    writes=(0,),
+                )
+            if stage < len(self.gathers):
+                plan.fence()
+                plan.gather(self.gathers[stage])
+        if len(self.gathers) > 3:
+            plan.fence()
+            plan.gather(self.gathers[3])
+        return plan.register(worker, {kernel: program.cores[0]})
+
+    def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("QR declared producer stage requires actual TaskHandle dependencies")
-        ready = (*dependencies, *self.input_dependencies)
-        ready = self.gathers[0].launch(orch, gather_handles, config, dependencies=ready)
-        for arguments, phases in zip(self.arguments, ((1,), (2, 3)), strict=True):
-            invocations = [invocation_args(args, ready) for args in arguments]
-            ready = (
-                orch.submit_next_level_group(handles[self.counts[0]], invocations, config, workers=list(range(4))),
-            )
-            for phase in phases:
-                if phase < len(self.gathers):
-                    ready = self.gathers[phase].launch(orch, gather_handles, config, dependencies=ready)
-        return ready
+        return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
 
 
 def _placement(inputs):
@@ -301,8 +315,6 @@ def prepare(  # noqa: PLR0912
             args.add_scalar(count)
             args.add_scalar(stage)
             args.add_scalar(inputs.get("kernel_id", 0))
-            for word in pack_core_list(rows[child]):
-                args.add_scalar(word)
             by_child.append(args)
         arguments.append(tuple(by_child))
     gathers = []
@@ -389,7 +401,7 @@ def prepare(  # noqa: PLR0912
         tuple(arguments),
         fields,
         tuple(gathers),
-        (count,) * 4,
+        rows,
         tuple(locations),
         global_offset,
         inputs,

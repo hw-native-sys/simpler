@@ -60,12 +60,12 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent
-    core = CoreCallable.build(
+    return CoreCallable.build(
         signature=[D.IN, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "native.cpp"),
@@ -75,6 +75,14 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             pto_isa_root=pto_isa_root,
         ),
     )
+
+
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
+    compiler = KernelCompiler(platform)
+    root = Path(__file__).parent
+    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     return Program(
         core,
         compiler.compile_orchestration("host_build_graph", str(root / "native_orchestration.cpp"), build_dir=build_dir),

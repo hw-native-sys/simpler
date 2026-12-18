@@ -258,8 +258,12 @@ def _prepare(binding, module, name, inputs):
     )
     binding.stages[name] = stage
     binding.next_global_offset = stage.next_global_offset
-    handle = binding.built[name].register(binding.worker)
-    binding.complete(stage.launch(handle, config=binding.config_for(name)), registrations=(handle,))
+    if module is wo_input:
+        handle = stage.register(binding.worker, binding.built[name])
+        registration = handle.handle
+    else:
+        registration = handle = binding.built[name].register(binding.worker)
+    binding.complete(stage.launch(handle, config=binding.config_for(name)), registrations=(registration,))
     return stage.resident_outputs(binding.completion)
 
 
@@ -301,7 +305,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     config = binding.config_for("gate")
     binding.complete(
         binding.worker.submit(lambda orch, _args, _config: routed.launch(orch, handles, config)),
-        registrations=tuple(handle for group in handles.values() for handle in group.values()),
+        registrations=(handles.handle,),
     )
     publish_layer_output = inputs.get("publish_layer_output", False)
     outputs = ffn.prepare(
@@ -324,7 +328,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     config = binding.config_for("ffn")
     binding.complete(
         binding.worker.submit(lambda orch, _args, _config: outputs.launch(orch, handles, config)),
-        registrations=tuple(handle for group in handles.values() for handle in group.values()),
+        registrations=(handles.handle,),
     )
     binding.outputs.update(outputs.resident_outputs())
     if publish_layer_output:

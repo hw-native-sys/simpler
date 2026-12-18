@@ -299,32 +299,18 @@ def _task_dependencies(values, name):
 @dataclass
 class Registrations:
     worker: object
-    q: dict
-    gathers: dict
+    q: object
     weights: object
-    weight_transfers: object
-    k: dict
-    k_delivery: dict
-    k_writeback: dict
+    k: object
     owned: list = field(default_factory=list)
     retired: bool = False
 
     @property
     def ledger(self):
-        roles = dict(
-            q=self.q,
-            gathers=self.gathers,
-            weights=self.weights,
-            weight_transfers=self.weight_transfers,
-            k=self.k,
-            k_delivery=self.k_delivery,
-            k_writeback=self.k_writeback,
-        )
         return tuple(
-            dict(role=role, count=count, handle=repr(handle))
-            for role, value in roles.items()
+            dict(role=role, count=None, handle=repr(value.handle))
+            for role, value in (("q", self.q), ("weights", self.weights), ("k", self.k))
             if value is not None
-            for count, handle in (value.items() if isinstance(value, dict) else ((None, value),))
         )
 
     def retire(self, completion):
@@ -368,34 +354,18 @@ class Binding:
         owned = []
 
         def keep(value):
-            owned.extend(value.values() if isinstance(value, dict) else (value,))
+            owned.append(value.handle)
             return value
 
         try:
-            q_handles = keep(built.q.register(self.worker, self.q_binding.counts, kernel_id=self.kernel_ids["q"]))
-            counts = set().union(*(plan.counts for plan in self.q_binding.gathers))
-            gathers = keep(built.exchange.register(self.worker, counts, kernel_id=self.kernel_ids["gather"]))
-            weight_handle = keep(built.weights.register(self.worker, kernel_id=self.kernel_ids["weights"]))
-            weight_transfers = self.weight_binding.register_transport()
-            if weight_transfers is not None:
-                keep(weight_transfers)
-            k_handles, delivery, writeback = {}, {}, {}
-            if self.k_binding is not None:
-                k_handles = keep(
-                    built.k.register(self.worker, (len(self.k_binding.members),), kernel_id=self.kernel_ids["k"])
-                )
-                delivery, writeback = self.k_binding.register_transport(
-                    self.worker, build_dir=build_dir, pto_isa_root=pto_isa_root
-                )
-                keep(delivery)
-                keep(writeback)
+            q = keep(self.q_binding.register(self.worker, built.q))
+            weights = keep(self.weight_binding.register(self.worker, built.weights))
+            k = keep(self.k_binding.register(self.worker, built.k)) if self.k_binding is not None else None
         except BaseException:
             for handle in reversed(owned):
                 self.worker.unregister(handle)
             raise
-        return Registrations(
-            self.worker, q_handles, gathers, weight_handle, weight_transfers, k_handles, delivery, writeback, owned
-        )
+        return Registrations(self.worker, q, weights, k, owned)
 
     def launch_into(
         self,
@@ -422,16 +392,13 @@ class Binding:
             raise ValueError("diagnostic weights stage requires actual norm producer TaskHandles")
         if self.k_binding is not None and self.k_binding.deferred_input and not k_dependencies:
             raise ValueError("diagnostic K stage requires actual latent producer TaskHandles")
-        ready = self.q_binding.launch(
-            orch, registration.q, registration.gathers, config, dependencies=(*dependencies, *qr_dependencies)
-        )
+        ready = self.q_binding.launch(orch, registration.q, config, dependencies=(*dependencies, *qr_dependencies))
         ready = self.weight_binding.launch_into(
             orch,
             registration.weights,
             config,
             dependencies=ready,
             producer_dependencies=weight_dependencies,
-            transfer_handles=registration.weight_transfers,
         )
         if self.k_binding is None:
             return ready
@@ -440,8 +407,6 @@ class Binding:
             registration.k,
             config,
             dependencies=(*ready, *k_dependencies),
-            delivery_handles=registration.k_delivery,
-            writeback_handles=registration.k_writeback,
         )
 
 

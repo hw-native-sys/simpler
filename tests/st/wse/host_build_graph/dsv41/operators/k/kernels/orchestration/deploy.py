@@ -10,23 +10,23 @@
 """Original K slicing, ordered local SUM, resident input delivery and cache publication."""
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pack_core_list
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16, invocation_args, resident_dependencies
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16, resident_dependencies
 from tests.st.wse.host_build_graph.dsv41.common.index_cache_binding import index_record_edges, index_target_addresses
 from tests.st.wse.host_build_graph.dsv41.common.index_traffic import track_transfers
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_peers as bind_peers
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 
+from .....common.operator_tasks import Pipeline
 from .latent_binding import validate_latent_k64, validate_latent_source
 
 POST_NAMES = (
@@ -85,36 +85,34 @@ class Binding:
             return outputs
         return {name: self.fields[rank, name] for name in POST_NAMES}
 
-    def launch(self, orch, handles, config, *, dependencies=(), delivery_handles=None, writeback_handles=None):
+    def register(self, worker, program):
+        plan = Pipeline(self.device_ids, program)
+        if self.delivery is not None:
+            plan.gather(self.delivery)
+            plan.fence()
+        args = self.arguments
+        kernel = args.scalar(5)
+        blocks = []
+        for rank in range(len(self.members)):
+            operands = [args.tensor(11 * rank + i) for i in range(11 if self.pipeline else 10)]
+            scalars = (
+                (self.rows, self.members.index(self.owner), rank, self.device_ids[0], args.scalar(3), args.scalar(6))
+                if self.pipeline
+                else (args.scalar(3),)
+            )
+            blocks.append((self.cores[rank], operands, scalars))
+        plan.chips[0].add(
+            kernel, blocks, writes=(2, 7, 8, 9) if self.pipeline else (5, 6, 7, 8, 9), groups=4 if self.pipeline else 0
+        )
+        if self.writeback is not None and self.writeback.counts:
+            plan.fence()
+            plan.transfer(self.writeback)
+        return plan.register(worker, {kernel: program.cores[int(self.pipeline)]})
+
+    def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("K latent stage readiness requires actual producer TaskHandle dependencies")
-        ready = (*dependencies, *self.input_dependencies)
-        if self.delivery is not None:
-            if delivery_handles is None:
-                raise ValueError("resident K input requires registered common transfer handles")
-            ready = self.delivery.launch(orch, delivery_handles, config, dependencies=ready)
-        args = invocation_args(self.arguments, ready)
-        completed = (orch.submit_next_level(handles[len(self.members)], args, config, worker=0),)
-        if self.writeback is not None:
-            if self.writeback.counts and writeback_handles is None:
-                raise ValueError("foreign cache publication requires common writeback handles")
-            return self.writeback.launch(orch, writeback_handles or {}, config, dependencies=completed)
-        return completed
-
-    def register_transport(self, worker, *, build_dir, pto_isa_root=None):
-        """Compile/register required common transport before the Worker becomes busy."""
-        build_dir = Path(build_dir)
-        delivery = {}
-        writeback = {}
-        if self.delivery is not None:
-            delivery = exchange.build(build_dir=build_dir / "delivery", pto_isa_root=pto_isa_root).register(
-                worker, self.delivery.counts, kernel_id=self.delivery.kernel_id
-            )
-        if self.writeback is not None and self.writeback.counts:
-            writeback = tensor_transfer.build(build_dir=build_dir / "writeback", pto_isa_root=pto_isa_root).register(
-                worker, self.writeback.counts
-            )
-        return delivery, writeback
+        return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
 
 
 def pipeline_field_sizes(inputs, *, member, owner, rows):
@@ -435,7 +433,6 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         members.index(owner),
         inputs.get("kernel_id", 4) if pipeline else 0,
         int(cache is not None),
-        *pack_core_list(cores),
     ):
         args.add_scalar(scalar)
     return Binding(

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.common import host_binding
+from tests.st.wse.host_build_graph.dsv41.common import host_binding, peer_binding
 from tests.st.wse.host_build_graph.dsv41.common.deployment import pack_core_list, place_blocks
 from tests.st.wse.host_build_graph.dsv41.common.exchange import (
     native as exchange,
@@ -34,13 +34,13 @@ class Binding:
     arguments: tuple
     fields: dict
     peers: object
-    publication: object
     widths: tuple
     placement: tuple
     next_global_offset: int
 
-    def launch(self, orch, handles, publication_handles, config, *, dependencies=()):
-        ready = self.publication.launch(orch, publication_handles, config, dependencies=dependencies)
+    def launch(self, orch, handles, config, *, dependencies=()):
+        self.peers.bind(orch)
+        ready = dependencies
         arguments = [host_binding.invocation_args(blueprint, ready) for blueprint in self.arguments]
         return (orch.submit_next_level_group(handles[30], arguments, config, workers=list(range(4))),)
 
@@ -128,7 +128,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             offset += (size + 63) // 64 * 64
             fields[rank, name] = Endpoint(address, size, child, core, devices[child])
             exchange.upload(worker, address, bytes(size) if payload is None else payload)
-    peers, publication = exchange.prepare_publication(
+    peers = peer_binding.prepare_peers(
         worker,
         [fields[0, "source"]],
         memories,
@@ -157,8 +157,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         tuple(arguments),
         fields,
         peers,
-        publication,
         widths,
         placement,
-        publication.next_global_offset,
+        peers.next_global_offset,
     )

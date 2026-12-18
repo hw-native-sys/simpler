@@ -12,14 +12,15 @@
 from dataclasses import dataclass
 
 import numpy as np
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import pack_core_list, place_blocks, require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
 from .....common.host_binding import resident_dependencies
+from .....common.operator_tasks import Pipeline
 from .....common.peer_binding import prepare_peers as bind_peers
 from . import layout as L
 
@@ -43,37 +44,29 @@ class Deployment:
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
-    transfer_program: object = None
     dependencies: tuple = ()
     gather: object = None
-    gather_program: object = None
 
-    def _phase(self, orch, entry, config, phase, dependencies=()):
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            ranks = [rank for rank, place in enumerate(self.placement[:64]) if place[0] == child]
-            for rank in ranks:
-                args.add_tensor(
-                    tensor_transfer.Endpoint(
-                        self.addresses[rank],
-                        L.ARENA,
-                        child,
-                        self.placement[rank][1],
-                        self.device_ids[child],
-                    ).tensor(),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(self.tables[rank], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_scalar(phase)
-            args.add_scalar(child)
-            for word in pack_core_list(self.placement[rank][1] for rank in ranks):
-                args.add_scalar(word)
-            for dep in dependencies:
-                args.add_dep(dep)
-            arguments.append(args)
-        return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
+    def register(self, worker, program):
+        plan = Pipeline(self.device_ids, program)
+        plan.transfer(self.transfers)
+        plan.gather(self.gather)
+        plan.retain.extend(self.bindings)
+        for phase in (27, 28):
+            for child, chip in enumerate(plan.chips):
+                blocks = []
+                for rank, (owner, core) in enumerate(self.placement[:64]):
+                    if owner == child:
+                        arena = self.addresses[rank].tensor(shapes=(L.ARENA,), dtype=DataType.UINT8)
+                        blocks.append(
+                            (
+                                core,
+                                (arena, self.tables[rank], self.transport[child]),
+                                (phase, rank, self.device_ids[child]),
+                            )
+                        )
+                chip.add(phase, blocks, writes=(0, 2), groups=8)
+        return plan.register(worker, {27: program.core, 28: program.core})
 
     def output_bindings(self):
         return {
@@ -99,21 +92,13 @@ class Deployment:
             for name, records in self.outputs.items()
         }
 
-    def launch(self, entry, *, config=None):
-        config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
-        gather_handles = self.gather_program.register(self.worker, self.gather.counts) if self.gather else None
+    def launch_into(self, orch, submission, config):
+        return submission.launch(orch, config, self.dependencies)
 
-        def orchestration(orch, _args, _config):
-            previous = self.dependencies
-            if self.transfers:
-                previous = self.transfers.launch(orch, handles, config, dependencies=previous)
-            if self.gather:
-                previous = self.gather.launch(orch, gather_handles, config, dependencies=previous)
-            previous = (self._phase(orch, entry, config, 27, previous),)
-            previous = (self._phase(orch, entry, config, 28, previous),)
-
-        return self.worker.submit(orchestration)
+    def launch(self, submission, *, config=None):
+        return self.worker.submit(
+            lambda orch, _args, _config: self.launch_into(orch, submission, config or CallConfig())
+        )
 
 
 def prepare(  # noqa: PLR0912
@@ -283,7 +268,5 @@ def prepare(  # noqa: PLR0912
     if edges:
         result.transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)
         result.next_global_offset = result.transfers.next_global_offset
-        result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
     result.gather = gather
-    result.gather_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
     return result
