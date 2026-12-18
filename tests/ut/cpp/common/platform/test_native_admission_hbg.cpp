@@ -104,10 +104,20 @@ TEST_F(NativeAdmissionTest, ZeroReferenceAlignedImageStagesInPlaceAndDetachesWhe
     };
     InPlaceUploadRunner runner;
     alignas(128) unsigned char target[128]{};
+    RuntimeImagePacketLayout layout{};
+    ASSERT_TRUE(RuntimeImagePacketLayout::make(RUNTIME_LAUNCH_DESCRIPTOR_BYTES, 0, 128, 0, layout));
+    // Exercise nonzero padding even when the launch descriptor size changes.
+    ASSERT_GT(layout.data_offset, 0U);
+    size_t alignment = 128;
+    while (layout.data_offset % alignment == 0) {
+        ASSERT_LE(alignment, SIZE_MAX / 2);
+        alignment *= 2;
+    }
+
     void *owned = nullptr;
-    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &owned, 0), 0);
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, alignment, &owned, 0), 0);
     ASSERT_NE(owned, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(owned) % 128U, 0U);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(owned) % alignment, 0U);
     std::memset(owned, 0x6b, 128);
 
     HostMetadataRegion region{target, owned, 128, true};
@@ -117,15 +127,13 @@ TEST_F(NativeAdmissionTest, ZeroReferenceAlignedImageStagesInPlaceAndDetachesWhe
     auto owner = metadata.execution_image_owner();
     ASSERT_NE(owner, nullptr);
 
-    RuntimeImagePacketLayout layout{};
-    ASSERT_TRUE(RuntimeImagePacketLayout::make(RUNTIME_LAUNCH_DESCRIPTOR_BYTES, 0, 128, 0, layout));
-    EXPECT_NE(layout.data_offset % 128U, 0U);
+    EXPECT_NE(owner->packet_base, owner->storage.get());
     EXPECT_TRUE(owner->holds_packet(layout, owned, 128));
 
     void *next = nullptr;
-    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, 128, &next, 0), 0);
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 128, alignment, &next, 0), 0);
     ASSERT_NE(next, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(next) % 128U, 0U);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(next) % alignment, 0U);
     EXPECT_NE(next, owned);
     std::memset(next, 0x2c, 128);
     const auto *snapshot = static_cast<const unsigned char *>(metadata.execution_image().host_source);
