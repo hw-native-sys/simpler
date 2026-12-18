@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include "async_completion_types.h"
+#include "common/dma_workspace.h"
 #include "common/lane_mask.h"
 #include "scheduler/ssbuf.h"
 #include "invocation_context.h"
@@ -289,6 +290,7 @@ struct alignas(128) PercounterControl {
     alignas(128) uint64_t cluster_count;
     uint64_t aiv_per_cluster;
     uint64_t scheduler_timeout_cycles;
+    uint64_t dma_workspace[DMA_WORKSPACE_KIND_COUNT];
     uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
 };
 static_assert(
@@ -304,6 +306,12 @@ static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
 static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
 static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
 static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
+static_assert(offsetof(PercounterControl, dma_workspace) == PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);
+static_assert(
+    offsetof(PercounterControl, dma_workspace) + sizeof(PercounterControl::dma_workspace) <=
+    offsetof(PercounterControl, cluster_count) + 64
+);
+static_assert(sizeof(PercounterControl) == 1280);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

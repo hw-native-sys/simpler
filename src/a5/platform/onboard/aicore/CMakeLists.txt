@@ -144,3 +144,28 @@ add_custom_target(aicore_kernel ALL
     BYPRODUCTS ${AICORE_KERNEL_OBJ}
     COMMENT "Linking AICore kernel binary"
 )
+
+# Build the vector-only warmup ELF separately from the resident executor.
+if(DEFINED PTO_ISA_ROOT)
+    set(SDMA_WARMUP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/sdma_warmup_kernel.cpp")
+    set(SDMA_WARMUP_OBJ_AIV "${CMAKE_CURRENT_BINARY_DIR}/sdma_warmup_kernel_aiv.o")
+    set(SDMA_WARMUP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/sdma_warmup_kernel.o")
+    add_custom_command(
+        OUTPUT ${SDMA_WARMUP_OBJ_AIV}
+        COMMAND ${BISHENG_CC} ${AICORE_FLAGS}
+                -I${PTO_ISA_ROOT}/include -I${PTO_ISA_ROOT}/include/pto -I${PTO_ISA_ROOT}/pkg_inc
+                --cce-aicore-arch=dav-c310-vec
+                -MD -MF ${SDMA_WARMUP_OBJ_AIV}.d -MT ${SDMA_WARMUP_OBJ_AIV}
+                -o ${SDMA_WARMUP_OBJ_AIV} ${SDMA_WARMUP_SRC}
+        DEPENDS ${SDMA_WARMUP_SRC}
+        DEPFILE ${SDMA_WARMUP_OBJ_AIV}.d
+        COMMENT "Compiling SDMA warmup for A5 AIV"
+    )
+    add_custom_command(
+        OUTPUT ${SDMA_WARMUP_OBJ}
+        COMMAND ${BISHENG_LD} -m aicorelinux -Ttext=0 -static -n -o ${SDMA_WARMUP_OBJ} ${SDMA_WARMUP_OBJ_AIV}
+        DEPENDS ${SDMA_WARMUP_OBJ_AIV}
+        COMMENT "Linking the SDMA warmup ELF"
+    )
+    add_custom_target(sdma_warmup_kernel ALL DEPENDS ${SDMA_WARMUP_OBJ})
+endif()

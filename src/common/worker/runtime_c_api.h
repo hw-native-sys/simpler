@@ -888,25 +888,17 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *      simpler_run invocations reuse this resident pair — no binary bytes
  *      cross the C ABI on per-run paths.
  *
- *   4. Provision this device's async-DMA workspaces and latch their device
- *      addresses into the resident AICPU globals, so every subsequent run
- *      carries them (the scheduler prefills each core's GlobalContext from
- *      there, and kernels read them through get_dma_workspace(args, kind); a
- *      kind this device did not provision reads back 0). The addresses are
- *      published by the same one-shot AICPU init launch that step 2's device
- *      bring-up performs, so provisioning is ordered before it rather than
- *      re-latching afterwards.
+ *   4. Provision supported async-DMA workspaces before AICPU initialization.
+ *      The scheduler publishes their addresses through each core's GlobalContext
+ *      or the A5 HBG control block. get_dma_workspace(args, kind) returns
+ *      nullptr for an unprovisioned slot.
  *
- *      Every engine the platform supports is provisioned except SDMA, which is
- *      provisioned only when `enable_sdma` is non-zero. SDMA is the one engine
- *      a caller can decline, and the parameter is a flag rather than an engine
- *      set for that reason: its workspace cannot be obtained without also
- *      creating 48 CP-process STARS streams, and a Worker holding those gets a
- *      single device-reset attempt after an AICore fault instead of three, so
- *      defaulting it on would put every Worker in that population.
- *      `enable_sdma` on a platform/runtime without SDMA support fails init, so
- *      a Worker opting in on sim / a5 / hbg fails fast rather than reaching its
- *      first run reading a zero workspace address.
+ *      Worker-level SDMA requires a non-zero `enable_sdma` flag. Both A2/A3 onboard
+ *      runtimes create 48 STARS streams when enabled. A Worker holding these
+ *      streams gets one device-reset attempt after an AICore fault instead
+ *      of three. The A2/A3 and A5 simulators provide inert scratch without
+ *      creating streams. A5 onboard rejects
+ *      Worker-level SDMA and provisions it only through communication domains.
  *
  *      `sdma_warmup_binary` / `sdma_warmup_size` carry the vector-only ELF that
  *      walks the SDMA control path once per channel against the workspace just

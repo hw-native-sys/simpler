@@ -18,12 +18,8 @@
  * GM write fully completes before kernel exit. Without this drain, the next
  * dispatched kernel can read stale GM and produce silent numerical errors.
  *
- * Usage prerequisite: this header does NOT pull in <pto/pto-inst.hpp>; it
- * leaves PTO-ISA includes to the caller. The caller must already have done
- *   #include <pto/pto-inst.hpp>
- *   using namespace pto;
- * before including pipe_sync.h, so that set_flag, wait_flag, PIPE_*, and
- * EVENT_ID7 are visible at the point where pipe_sync() is parsed.
+ * Include <pto/pto-inst.hpp> before this header so the target's set_flag,
+ * wait_flag, PIPE_* and EVENT_ID7 declarations are visible.
  *
  * Core-type selection uses the kernel toolchain's predefined macros:
  *   __DAV_VEC__  → AIV build (TSTORE through MTE3)

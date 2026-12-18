@@ -187,7 +187,7 @@ shared by every incore kernel on the Worker:
 | `get_block_idx(args)` | logical block index in `[0, block_num)` | per-dispatch | `LocalContext.block_idx` |
 | `get_block_num(args)` | total logical blocks for this task | per-dispatch | `LocalContext.block_num` |
 | `get_sub_block_id(args)` | AIV lane in cluster (0 = AIV0, 1 = AIV1) | per-core, init once | `GlobalContext.sub_block_id` |
-| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker init (SDMA-enabled) | `GlobalContext.dma_workspace[kind]` |
+| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker lifetime | A5 HBG uses `PercounterControl`. TMR and A2/A3 HBG use `GlobalContext`. |
 | `get_l2_cache_offset(args)` | distance to this device's nocache GM alias, or zero | Worker init | `GlobalContext.l2_cache_offset` |
 
 `sub_block_id` is **only meaningful for AIV kernels in MIX tasks**.
@@ -198,15 +198,21 @@ binary and use `sub_block_id` to pick which half of the work they own
 
 The scheduler initialises `GlobalContext.sub_block_id` once per AIV core at
 startup, based on each core's position in its cluster
-(`scheduler_cold_path.cpp::SchedulerContext::init`). It also copies the
-async-DMA workspace addresses from `KernelArgs` into
-`GlobalContext.dma_workspace`.
-Async-DMA is opt-in per Worker: construct the Worker with `enable_sdma=True`
-and the runtime provisions the SDMA workspace once at init, latches its address
-into `KernelArgs`, and injects it into every run's `GlobalContext`. A Worker
-that does not opt in creates no SDMA streams, and `get_dma_workspace` returns
-`nullptr`. Provisioning fails fast (Worker init raises) on a platform/runtime
-without support for the requested workspace kind. Every event submitted through the workspace must be waited
+(`scheduler_cold_path.cpp::SchedulerContext::init`).
+
+TMR and A2/A3 HBG copy the resident DMA workspace addresses into each core's
+`GlobalContext`. On A5 HBG the AICPU publishes the slots in `PercounterControl`
+before START. The kernel reads them through its lane's image pointer, even for
+tasks that never request deferred completion.
+
+Use `enable_sdma=True` on A2/A3 onboard or on either simulator. On `a5sim`,
+the [HBG example](../examples/a5/host_build_graph/prefetch_async_demo/) and
+[TMR example](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+exercise address injection with inert scratch. A5 onboard rejects the Worker
+option. Its [communication-domain workspace](comm-domain.md#4-backends)
+is accessed through `CommContext` and does not populate the Worker slot.
+
+Every event submitted through the workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
 mechanism.
 An invalid kind or unprovisioned slot returns `nullptr` and must not be used to

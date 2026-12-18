@@ -224,11 +224,9 @@ class RuntimeBinaries:
     dispatcher; the field is ``None`` there. ``_lookup_binaries`` resolves
     and validates the path against the build output directory.
 
-    ``sdma_warmup_path`` points at ``sdma_warmup_kernel.o``, the vector-only ELF
-    that warms the SDMA control path once at worker init. Unlike the dispatcher
-    it is optional: only arches whose aicore CMakeLists builds it have one, and
-    a missing warmup ELF costs latency on the first TPREFETCH_ASYNC rather than
-    breaking the worker, so the field is left ``None`` instead of raising.
+    ``sdma_warmup_path`` points at the optional vector-only ``sdma_warmup_kernel.o``.
+    The runner launches it only when the Worker owns an SDMA workspace.
+    The field is ``None`` on simulators and when the build did not stage the ELF.
 
     ``a5_calendar_host_contract_version`` carries the required A5 Calendar host
     contract version for A5 ``host_build_graph`` binaries (``None`` for other
@@ -614,19 +612,7 @@ class RuntimeBuilder:
         )
 
     def _resolve_sdma_warmup_path(self) -> Optional[Path]:
-        """Return path to sdma_warmup_kernel.o, or None when this build has none.
-
-        Staged per arch under ``build/lib/<arch>/sdma_warmup/`` by
-        runtime_compiler when the arch's aicore CMakeLists builds the vector-only
-        warmup ELF. Returns ``None`` for sim and whenever the file is absent:
-        without it the first TPREFETCH_ASYNC pays the cold SDMA control path
-        (~4.4 ms) but nothing breaks, so this is deliberately not validated the
-        way ``_resolve_dispatcher_path`` is.
-
-        A missing ELF for an arch that *does* carry the source is a build or
-        staging regression, and every consumer of it degrades silently, so it is
-        warned about here rather than left to be noticed as lost performance.
-        """
+        """Return the staged warmup path and warn if an onboard build omitted its ELF."""
         if self._variant == "sim":
             return None
         path = self._LIB_DIR / self._arch / "sdma_warmup" / "sdma_warmup_kernel.o"
@@ -634,12 +620,7 @@ class RuntimeBuilder:
             return path
         source = PROJECT_ROOT / "src" / self._arch / "platform" / "onboard" / "aicore" / "sdma_warmup_kernel.cpp"
         if source.is_file():
-            logger.warning(
-                "SDMA warmup ELF not staged at %s though %s carries its source; "
-                "an enable_sdma Worker will pay the cold SDMA control path on its first TPREFETCH_ASYNC",
-                path,
-                self._arch,
-            )
+            logger.warning("SDMA warmup ELF not staged at %s. Check the %s AICore build and staging.", path, self._arch)
         return None
 
     def _resolve_dispatcher_path(self) -> Optional[Path]:

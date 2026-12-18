@@ -26,6 +26,7 @@
 
 #include "aicore_lifecycle.h"
 #include "aicore_scheduler_error.h"
+#include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
@@ -70,6 +71,12 @@ inline uint64_t percounter_report_graph_prepare_error(PercounterGraphPrepare &pr
     else if (failed != 0)
         LOG_ERROR("A5 HBG: Graph invocation %" PRIu64 " failed to prepare, code=%" PRIu64, failed - 1, error);
     return error;
+}
+
+inline void publish_dma_workspaces(PercounterControl &control) {
+    for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
+        control.dma_workspace[kind] = get_dma_workspace_addr(kind);
+    }
 }
 
 /**
@@ -182,6 +189,7 @@ inline int32_t percounter_post_handshake_init(
     control->aiv_per_cluster = static_cast<uint64_t>(PLATFORM_AIV_CORES_PER_BLOCKDIM);
     // Publish the configured timeout for AICPU supervision and bounded lane startup waits.
     control->scheduler_timeout_cycles = scheduler_timeout_cycles;
+    publish_dma_workspaces(*control);
     cache_flush_range(control, sizeof(*control));
     const uint64_t offset = control->calendar_offset;
     if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||

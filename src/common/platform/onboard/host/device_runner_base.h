@@ -3027,11 +3027,9 @@ protected:
     // without publishing any usable workspace address.
     void *dma_workspace_handle_{nullptr};
     bool dma_workspace_failed_{false};
-    // Provisioned async-DMA workspace device addresses, indexed by
-    // DmaWorkspaceKind. Published into InitArgs by ensure_aicpu_initialized()
-    // so the resident AICPU SO latches them into g_dma_workspace_addr; the
-    // scheduler prefills each core's GlobalContext from there. All-zero until a
-    // Worker opts into SDMA via set_dma_workspace_request().
+    // InitArgs carries the Worker's workspace addresses to the resident AICPU.
+    // A5 HBG publishes them in PercounterControl. TMR and A2/A3 HBG use
+    // each core's GlobalContext. Unprovisioned slots stay zero.
     uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
     // This Worker's async-DMA request, recorded by set_dma_workspace_request()
     // before device bring-up. `sdma_warmup_binary_` is released once
