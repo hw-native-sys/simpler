@@ -52,6 +52,7 @@ PTO ISA headers are automatically cloned on first run. See [Getting Started](doc
 | `a2a3sim` | Thread-based A2/A3 simulation | gcc/g++ only (no Ascend SDK needed) |
 | `a5` | Real Ascend A5 hardware | CANN toolkit (ccec, aarch64 cross-compiler) |
 | `a5sim` | Thread-based A5 simulation | gcc/g++ only (no Ascend SDK needed) |
+| `a6` | [Single-card A6 calendar](src/a6/README.zh-CN.md) with `host_build_graph` | [Build and capture a swimlane](docs/zh-cn/a6-swimlane.md) with a dav-920r1 toolchain |
 
 ## Runtime Variants
 
