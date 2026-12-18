@@ -3400,3 +3400,199 @@ TEST(CalendarDirectRun, PrunesDeadBarrierRelaySsbufPubEdges) {
         EXPECT_FALSE(cl1_pub);
     }
 }
+
+TEST(CalendarDirectRun, FollowerKeepsTheOriginalCompletionEscape) {
+    const auto check = [](bool compact) {
+        constexpr unsigned clusters = 32;
+        CalendarPhase phase;
+        phase.invocation = -1;
+        phase.allow_cross_group_handoffs = compact;
+        phase.tasks.resize(4);
+        phase.task_ids = {0, 1, 2, 3};
+        phase.fanins = {{}, {0}, {1}, {2}};
+        for (size_t i = 0; i < phase.tasks.size(); ++i) {
+            auto &task = phase.tasks[i];
+            task.core_type_index = i == 1 || i == 2;
+            task.active_mask = task.core_type_index ? 2 : 1;
+            task.block_num = i == 1 ? 6 : i == 2 ? 20 : 1;
+            task.fixed_cluster = true;
+            task.barrier_resources_available = true;
+        }
+        calendar_phase_detail::bind_fanins(phase);
+        std::vector<CalendarRowCost> costs(28);
+        for (auto &cost : costs)
+            cost.occupancy_cycles = 1000;
+        CalendarPlacementOptions opts;
+        opts.stable_mix_blocks = true;
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, plan.get(), opts));
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, 4, clusters, &image));
+        constexpr auto flags = CALENDAR_DIRECT_RUN_ROLE_STATUS | CALENDAR_DIRECT_RUN_RELOC_SAFE |
+                               CALENDAR_DIRECT_RUN_ALLOW_FALLBACK | CALENDAR_DIRECT_RUN_SSA_BLOCK_WIDTH |
+                               CALENDAR_DIRECT_RUN_EXT_PUBLISH;
+        CalendarDirectRegistrationInput owner{
+            218,
+            CALENDAR_DIRECT_ROLE_AIV0,
+            flags,
+            {1, 2},
+            R"({"role":1,"phase_widths":[6,20],"edge_shape":[[[],[8]],[[9,6],[]]]})",
+        };
+        CalendarDirectRegistrationInput follower{
+            220,
+            CALENDAR_DIRECT_ROLE_AIV1,
+            flags | CALENDAR_DIRECT_RUN_FOLLOWER_COUNTER,
+            {1, 2},
+            R"({"role":2,"phase_widths":[6,20],"edge_shape":[[[],[8]],[[11,9],[]]]})",
+        };
+        CalendarDirectDerivedSet derived;
+        if (compact) {
+            // The ordinary compact release-only join has no DONE escape.
+            // A program asking for the OR wait must fail to bind to it.
+            (void)derive_calendar_direct_chains_from_image(image, phase, *plan, clusters, {owner, follower}, derived);
+            EXPECT_NE(derived.reg_reject_code[1], 0U);
+            follower.run_flags = flags;
+            follower.role_shape_json = R"({"role":2,"phase_widths":[6,20],"edge_shape":[[[],[8]],[[7],[]]]})";
+            ASSERT_TRUE(
+                derive_calendar_direct_chains_from_image(image, phase, *plan, clusters, {owner, follower}, derived)
+            );
+            ASSERT_EQ(derived.candidates.size(), 6U);
+            for (const auto &chain : derived.candidates) {
+                if (chain.role != CALENDAR_DIRECT_ROLE_AIV1) continue;
+                const auto &edges = chain.phases[1].pre_edges;
+                ASSERT_EQ(edges.size(), 1U);
+                EXPECT_EQ(edges[0].kind, CALENDAR_EDGE_SSBUF_SEQ_WAIT);
+                EXPECT_EQ(edges[0].target_value, 2U);
+            }
+            return;
+        }
+        ASSERT_TRUE(
+            derive_calendar_direct_chains_from_image(image, phase, *plan, clusters, {owner, follower}, derived)
+        );
+        ASSERT_EQ(derived.candidates.size(), 6U);
+        ASSERT_EQ(derived.rejected_registrations, 0U);
+        unsigned followers = 0;
+        for (const auto &chain : derived.candidates) {
+            if (chain.role != CALENDAR_DIRECT_ROLE_AIV1) continue;
+            ++followers;
+            const auto &edges = chain.phases[1].pre_edges;
+            ASSERT_EQ(edges.size(), 2U);
+            EXPECT_EQ(edges[0].kind, CALENDAR_EDGE_FOLLOWER_OR);
+            EXPECT_EQ(edges[1].kind, CALENDAR_EDGE_SRAM_WAIT);
+            ASSERT_LT(edges[1].addr_or_offset, derived.sram_notify_slots.size());
+            EXPECT_EQ(derived.sram_notify_slots[edges[1].addr_or_offset], image.completion.tasks[1].slot);
+            EXPECT_EQ(edges[1].target_value, image.completion.tasks[1].target);
+        }
+        EXPECT_EQ(followers, 3U);
+        auto legacy = follower;
+        legacy.run_flags = flags;
+        legacy.role_shape_json = R"({"role":2,"phase_widths":[6,20],"edge_shape":[[[],[8]],[[7],[]]]})";
+        (void)derive_calendar_direct_chains_from_image(image, phase, *plan, clusters, {owner, legacy}, derived);
+        EXPECT_NE(derived.reg_reject_code[1], 0U);
+    };
+    check(false);
+    check(true);
+}
+
+TEST(CalendarDirectRun, FollowerWindowLengthIsNotPartOfTheReleaseOrdinal) {
+    CalendarExecutionRow follower{};
+    follower.flags = CALENDAR_EXEC_WINDOW | 1;
+    constexpr uint32_t original = (2U << CALENDAR_JOIN_PAYLOAD_SHIFT) | CALENDAR_JOIN_RELEASE | 2U;
+    follower.mix_delta = original | (3U << CALENDAR_WINDOW_SHIFT);
+    ASSERT_TRUE(percounter_window_row(follower));
+    EXPECT_EQ(follower.mix_delta >> CALENDAR_JOIN_PAYLOAD_SHIFT, 24578U);
+    EXPECT_EQ(calendar_mix_payload(follower, follower.flags) >> CALENDAR_JOIN_PAYLOAD_SHIFT, 2U);
+    EXPECT_EQ(calendar_mix_payload(follower, follower.flags) & CALENDAR_JOIN_TAG, 2U);
+}
+
+TEST(CalendarDirectRun, BoundedFrameRequiresCubeRoleAndStatusFlag) {
+#if !defined(SIMPLER_DIRECT_RUN_BOUNDED_STACK_V1) || !defined(SIMPLER_DIRECT_RUN_FOLLOWER_OR_V1)
+    FAIL() << "DirectRun bounded stack and follower OR capability macros must be defined";
+#endif
+    constexpr uint32_t kClusters = 1;
+    std::vector<std::vector<int32_t>> deps = {{}, {0}};
+    std::vector<TaskInput> tasks;
+    for (int32_t idx = 0; idx < 2; ++idx) {
+        TaskInput t{};
+        t.core_type_index = 0;
+        t.active_mask = 1;
+        t.block_num = 1;
+        t.subtask_count = 1;
+        t.fixed_cluster = true;
+        t.cluster_base = 0;
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        tasks.push_back(t);
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+
+    std::vector<CalendarDirectEntrySpec> entries = {
+        {500, 0x100000ULL, CALENDAR_DIRECT_ROLE_AIC, 3},
+    };
+    CalendarDirectChainCandidate cand{};
+    cand.entry_id = 0;
+    cand.worker = 0;
+    cand.role = CALENDAR_DIRECT_ROLE_AIC;
+    cand.run_flags =
+        CALENDAR_DIRECT_RUN_RELOC_SAFE | CALENDAR_DIRECT_RUN_ROLE_STATUS | CALENDAR_DIRECT_RUN_BOUNDED_FRAME;
+    cand.phases = {
+        {0, CALENDAR_REG_ALL_AIC, 0, 0, 10, 1, {}, {}},
+        {1, 0, 0, CALENDAR_PHASE_PUBLISH_GM, 11, 1, {}, {}},
+    };
+    CalendarDirectBuildResult built;
+    ASSERT_TRUE(build_calendar_direct_side_table(phases.front(), plan, kClusters, entries, {}, {cand}, 0x5BU, built));
+    ASSERT_TRUE(bind_calendar_direct_side_table(
+        built.side_table_bytes, kClusters, {0x100000ULL}, 0, {0x1000ULL, 0x2000ULL}, {}, 1
+    ));
+    EXPECT_TRUE(validate_calendar_direct_side_table(
+        built.side_table_bytes.data(), static_cast<uint32_t>(built.side_table_bytes.size()), 3, 1, true
+    ));
+
+    // Clearing ROLE_STATUS while BOUNDED_FRAME stays set must fail closed.
+    auto bad = built.side_table_bytes;
+    const auto &hdr = *reinterpret_cast<const CalendarDirectSideTableHeader *>(bad.data());
+    reinterpret_cast<CalendarDirectRun *>(bad.data() + hdr.run_table_off)->flags &= ~CALENDAR_DIRECT_RUN_ROLE_STATUS;
+    EXPECT_FALSE(validate_calendar_direct_side_table(bad.data(), static_cast<uint32_t>(bad.size()), 3, 1, true));
+
+    // AIV role with BOUNDED_FRAME or unpaired FOLLOWER_OR edge must fail closed.
+    std::vector<TaskInput> aiv_tasks = tasks;
+    for (auto &t : aiv_tasks) {
+        t.core_type_index = 1;
+        t.active_mask = 2;
+    }
+    std::vector<CalendarPhase> aiv_phases;
+    ASSERT_TRUE(plan_calendar_phases(aiv_tasks, {}, &aiv_phases));
+    CalendarPlan aiv_plan;
+    ASSERT_TRUE(build_static_calendar(aiv_tasks, kClusters, {}, &aiv_plan));
+    std::vector<CalendarDirectEntrySpec> aiv_entries = {
+        {501, 0x200000ULL, CALENDAR_DIRECT_ROLE_AIV0, 3},
+    };
+    CalendarDirectChainCandidate aiv_bounded{};
+    aiv_bounded.entry_id = 0;
+    aiv_bounded.worker = 1;
+    aiv_bounded.role = CALENDAR_DIRECT_ROLE_AIV0;
+    aiv_bounded.run_flags =
+        CALENDAR_DIRECT_RUN_RELOC_SAFE | CALENDAR_DIRECT_RUN_ROLE_STATUS | CALENDAR_DIRECT_RUN_BOUNDED_FRAME;
+    aiv_bounded.phases = {
+        {0, CALENDAR_REG_ALL_AIV, 0, 0, 10, 1, {}, {}},
+        {1, 0, 0, CALENDAR_PHASE_PUBLISH_GM, 11, 1, {}, {}},
+    };
+    CalendarDirectBuildResult aiv_built;
+    EXPECT_FALSE(build_calendar_direct_side_table(
+        aiv_phases.front(), aiv_plan, kClusters, aiv_entries, {}, {aiv_bounded}, 0x5CU, aiv_built
+    ));
+
+    CalendarDirectChainCandidate aiv_unpaired_or = aiv_bounded;
+    aiv_unpaired_or.run_flags =
+        CALENDAR_DIRECT_RUN_RELOC_SAFE | CALENDAR_DIRECT_RUN_ROLE_STATUS | CALENDAR_DIRECT_RUN_FOLLOWER_COUNTER;
+    const uint64_t rel_off = PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, mix) +
+                             offsetof(PercounterMixSignal, release) + sizeof(uint32_t);
+    aiv_unpaired_or.phases[1].pre_edges = {{CALENDAR_EDGE_FOLLOWER_OR, CALENDAR_EDGE_DIR_PRE, 0, 1U, rel_off}};
+    EXPECT_FALSE(build_calendar_direct_side_table(
+        aiv_phases.front(), aiv_plan, kClusters, aiv_entries, {}, {aiv_unpaired_or}, 0x5DU, aiv_built
+    ));
+}

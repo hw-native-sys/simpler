@@ -245,6 +245,16 @@ inline bool percounter_window_row(const CalendarExecutionRow &row) {
     return (row.flags & CALENDAR_EXEC_WINDOW) && !row.wait_count;
 }
 
+#if defined(__CCE_AICORE__)
+static inline __aicore__ uint32_t calendar_mix_payload(const __gm__ CalendarExecutionRow &row, uint16_t flags) {
+#else
+inline uint32_t calendar_mix_payload(const CalendarExecutionRow &row, uint16_t flags) {
+#endif
+    if ((flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0) return 0U;
+    if (percounter_window_row(row)) return row.mix_delta & UINT16_MAX;
+    return (flags & CALENDAR_ROW_AUX) != 0 ? (row.mix_delta & ~CALENDAR_ROW_ACTIONS) : row.mix_delta;
+}
+
 // An ordinary same-engine exit can resume window binding at a new
 // hardware entry. A MIX exit prepares the next call individually.
 #if defined(__CCE_AICORE__)
@@ -485,6 +495,12 @@ enum CalendarDirectRole : uint16_t {
 #ifndef SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1
 #define SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1 1
 #endif
+#ifndef SIMPLER_DIRECT_RUN_FOLLOWER_OR_V1
+#define SIMPLER_DIRECT_RUN_FOLLOWER_OR_V1 1
+#endif
+#ifndef SIMPLER_DIRECT_RUN_BOUNDED_STACK_V1
+#define SIMPLER_DIRECT_RUN_BOUNDED_STACK_V1 1
+#endif
 
 enum CalendarDirectRunFlags : uint32_t {
     CALENDAR_DIRECT_RUN_RELOC_SAFE = 1U << 0,
@@ -493,7 +509,9 @@ enum CalendarDirectRunFlags : uint32_t {
     CALENDAR_DIRECT_RUN_SSA_BLOCK_WIDTH = 1U << 3,
     CALENDAR_DIRECT_RUN_ALLOW_FALLBACK = 1U << 4,
     CALENDAR_DIRECT_RUN_ROLE_STATUS = 1U << 5,
-    CALENDAR_DIRECT_RUN_KNOWN_MASK = 0x3FU,
+    CALENDAR_DIRECT_RUN_BOUNDED_FRAME = 1U << 6,
+    CALENDAR_DIRECT_RUN_FOLLOWER_COUNTER = 1U << 7,
+    CALENDAR_DIRECT_RUN_KNOWN_MASK = 0xFFU,
 };
 
 enum CalendarDirectRegBits : uint16_t {
@@ -531,6 +549,7 @@ enum CalendarDirectEdgeKind : uint8_t {
     CALENDAR_EDGE_SRAM_ADD = 8,
     CALENDAR_EDGE_SRAM_WAIT = 9,
     CALENDAR_EDGE_DDR_STORE_FENCE = 10,
+    CALENDAR_EDGE_FOLLOWER_OR = 11,  // SSBUF release OR following SRAM_WAIT
 };
 
 enum CalendarDirectEdgeDir : uint8_t {
@@ -835,6 +854,9 @@ inline bool validate_calendar_direct_side_table(
                 lease_end > uint64_t{hdr.lease_sec_off} + hdr.lease_sec_bytes)
                 return false;
 
+            if ((run.flags & CALENDAR_DIRECT_RUN_BOUNDED_FRAME) &&
+                (!worker_is_cube || !(run.flags & CALENDAR_DIRECT_RUN_ROLE_STATUS)))
+                return false;
             const auto &lease = *reinterpret_cast<const CalendarDirectLease *>(side_base + run.lease_off);
             if (lease.worker != w || lease.cluster != expected_cluster || lease.subblock != expected_subblock)
                 return false;
@@ -854,7 +876,7 @@ inline bool validate_calendar_direct_side_table(
                 const auto *edges = reinterpret_cast<const CalendarDirectEdge *>(side_base + edge_start);
                 for (uint32_t ei = 0; ei < n_edges; ++ei) {
                     const auto &ed = edges[ei];
-                    if (ed.kind == CALENDAR_EDGE_NONE || ed.kind > CALENDAR_EDGE_DDR_STORE_FENCE || ed.direction > 1)
+                    if (ed.kind == CALENDAR_EDGE_NONE || ed.kind > CALENDAR_EDGE_FOLLOWER_OR || ed.direction > 1)
                         return false;
                     if (ed.kind == CALENDAR_EDGE_FFTS_SAME_TYPE) {
                         const uint16_t expected_ev =
@@ -876,7 +898,14 @@ inline bool validate_calendar_direct_side_table(
                                                                     ((1U << 6) | (1U << 7));
                         if (ed.event_id != expected_ev || (lease.event_bank_mask & need_mask) != need_mask)
                             return false;
-                    } else if (ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB || ed.kind == CALENDAR_EDGE_SSBUF_SEQ_WAIT) {
+                    } else if (ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB || ed.kind == CALENDAR_EDGE_SSBUF_SEQ_WAIT ||
+                               ed.kind == CALENDAR_EDGE_FOLLOWER_OR) {
+                        if (ed.kind == CALENDAR_EDGE_FOLLOWER_OR &&
+                            (worker_is_cube || !(run.flags & CALENDAR_DIRECT_RUN_FOLLOWER_COUNTER) ||
+                             ei + 1 >= ph.pre_edge_count || ed.direction != CALENDAR_EDGE_DIR_PRE ||
+                             edges[ei + 1].kind != CALENDAR_EDGE_SRAM_WAIT ||
+                             edges[ei + 1].direction != CALENDAR_EDGE_DIR_PRE))
+                            return false;
                         if (ed.target_value == 0 || (ed.addr_or_offset % 4U) != 0 ||
                             ed.addr_or_offset < PERCOUNTER_SSBUF_REGION_OFFSET ||
                             ed.addr_or_offset + sizeof(uint32_t) > PLATFORM_SSBUF_SIZE)

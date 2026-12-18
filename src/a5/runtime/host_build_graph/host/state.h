@@ -1192,6 +1192,47 @@ inline int publish_calendar_state(
                 std::memcpy(&hdr_bound, host_calendar, sizeof(hdr_bound));
                 hdr_bound.direct_side_table_generation = active_gen;
                 std::memcpy(host_calendar, &hdr_bound, sizeof(hdr_bound));
+                static std::atomic_flag traced_first_binding = ATOMIC_FLAG_INIT;
+                const char *trace_bind = std::getenv("SIMPLER_DIRECT_RUN_TRACE_BIND");
+                if (trace_bind != nullptr && std::strcmp(trace_bind, "1") == 0 &&
+                    !traced_first_binding.test_and_set(std::memory_order_relaxed)) {
+                    const auto &trace_hdr = *reinterpret_cast<const CalendarDirectSideTableHeader *>(side_buf.data());
+                    const auto *trace_runs =
+                        reinterpret_cast<const CalendarDirectRun *>(side_buf.data() + trace_hdr.run_table_off);
+                    const auto *trace_entries =
+                        reinterpret_cast<const CalendarDirectEntry *>(side_buf.data() + trace_hdr.entry_table_off);
+                    for (uint32_t j = 0; j < trace_hdr.run_count; ++j) {
+                        const auto &trace_run = trace_runs[j];
+                        const auto &trace_lease =
+                            *reinterpret_cast<const CalendarDirectLease *>(side_buf.data() + trace_run.lease_off);
+                        const auto *trace_phases =
+                            reinterpret_cast<const CalendarDirectPhase *>(side_buf.data() + trace_run.phase_off);
+                        for (uint32_t k = 0; k < trace_run.count; ++k) {
+                            const auto &trace_phase = trace_phases[k];
+                            LOG_INFO(
+                                "A5 direct-run gen=%u span=%u entry=%u worker=%u phase=%u task=%u block=%u width=%u "
+                                "pre=%u post=%u",
+                                active_gen, j, trace_entries[trace_run.entry_id].kernel_id, trace_lease.worker, k,
+                                trace_phase.task_id, trace_phase.block, trace_phase.width, trace_phase.pre_edge_count,
+                                trace_phase.post_edge_count
+                            );
+                            if (trace_run.edge_off == 0) continue;
+                            const auto *trace_edges =
+                                reinterpret_cast<const CalendarDirectEdge *>(side_buf.data() + trace_run.edge_off);
+                            const uint32_t edge_count =
+                                uint32_t{trace_phase.pre_edge_count} + trace_phase.post_edge_count;
+                            for (uint32_t e = 0; e < edge_count; ++e) {
+                                const auto &edge = trace_edges[trace_phase.edge_begin + e];
+                                LOG_INFO(
+                                    "A5 direct-run span=%u phase=%u edge=%u direction=%u kind=%u event=%u target=%u "
+                                    "operand=%#llx",
+                                    j, k, e, edge.direction, edge.kind, edge.event_id, edge.target_value,
+                                    static_cast<unsigned long long>(edge.addr_or_offset)
+                                );
+                            }
+                        }
+                    }
+                }
                 LOG_INFO(
                     "A5 calendar direct-run: bound accepted=%u fallback=%u covered_rows=%u interior_edges=%u "
                     "sram_slots=%zu side_bytes=%u gen=%u",

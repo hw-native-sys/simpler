@@ -266,7 +266,7 @@ inline bool build_calendar_direct_side_table(
                     if (ed.kind == CALENDAR_EDGE_FFTS_SAME_TYPE || ed.kind == CALENDAR_EDGE_FFTS_CLUSTER ||
                         ed.kind == CALENDAR_EDGE_MIX_FULL || ed.kind == CALENDAR_EDGE_INTRA_WAIT ||
                         ed.kind == CALENDAR_EDGE_SRAM_WAIT || ed.kind == CALENDAR_EDGE_SSBUF_SEQ_WAIT ||
-                        ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB) {
+                        ed.kind == CALENDAR_EDGE_SSBUF_SEQ_PUB || ed.kind == CALENDAR_EDGE_FOLLOWER_OR) {
                         has_pre_sync = true;
                         break;
                     }
@@ -1353,8 +1353,7 @@ inline bool derive_calendar_direct_chains_from_image(
             for (uint32_t i = 0; i < ln.row_count; ++i) {
                 const auto &er = lrows[i];
                 if ((er.flags & CALENDAR_EXEC_INPUT_FOLLOWER) == 0) continue;
-                const uint32_t raw_mix =
-                    (er.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0 ? 0U : (er.mix_delta & ~CALENDAR_ROW_ACTIONS);
+                const uint32_t raw_mix = calendar_mix_payload(er, er.flags);
                 const uint32_t rslot = raw_mix >> CALENDAR_RELAY_SLOT_SHIFT;
                 const uint32_t rpos = raw_mix & ((1U << CALENDAR_RELAY_SLOT_SHIFT) - 1U);
                 if (rpos == 0 || rslot > CALENDAR_RELAY_EXIT_SLOT) continue;
@@ -1480,8 +1479,7 @@ inline bool derive_calendar_direct_chains_from_image(
 
                     const uint32_t cl_lane = calendar_detail::worker_lane(clusters, w);
                     const uint32_t cl_idx = calendar_detail::worker_cluster(clusters, w);
-                    const uint32_t clean_mix_delta =
-                        (er.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0 ? 0U : (er.mix_delta & ~CALENDAR_ROW_ACTIONS);
+                    const uint32_t clean_mix_delta = calendar_mix_payload(er, er.flags);
                     const bool has_collect_action =
                         (er.flags & CALENDAR_ROW_AUX) != 0 && (er.mix_delta & CALENDAR_ROW_ACTIONS) != 0;
                     const bool bad_owner = want_cube && (er.flags & CALENDAR_EXEC_INPUT_OWNER) != 0;
@@ -1618,9 +1616,49 @@ inline bool derive_calendar_direct_chains_from_image(
                             const uint32_t peer_lane = 3U - cl_lane;
                             const uint64_t off = PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, mix) +
                                                  offsetof(PercounterMixSignal, release) + peer_lane * sizeof(uint32_t);
+                            // The ordinary follower may use the original DONE counter when
+                            // the owner is itself blocked on a peer. Preserve this escape.
+                            if (!(cand.run_flags & CALENDAR_DIRECT_RUN_FOLLOWER_COUNTER) ||
+                                !(cand.run_flags & CALENDAR_DIRECT_RUN_ROLE_STATUS)) {
+                                reject_reg(ri, 8);
+                                cand_ok = false;
+                                break;
+                            }
+                            const uint32_t disp_off = calendar_dispatch_offset(er.dispatch_and_barriers);
+                            if (disp_off + sizeof(CalendarDispatch) > calendar.bytes.size()) {
+                                reject_reg(ri, 7);
+                                cand_ok = false;
+                                break;
+                            }
+                            const auto disp = calendar.load<CalendarDispatch>(disp_off);
+                            const uint32_t wait_off =
+                                (er.flags & CALENDAR_EXEC_INLINE_WAIT) ?
+                                    static_cast<uint32_t>(disp_off + offsetof(CalendarDispatch, inline_wait)) :
+                                    disp.waits_offset;
+                            const auto alternative = wait_by_off.find(wait_off);
+                            if (alternative == wait_by_off.end() ||
+                                alternative->second->kind != RangeCalendarImage::WaitKind::COMPLETION ||
+                                alternative->second->index >= calendar.completion.tasks.size()) {
+                                reject_reg(ri, 8);
+                                cand_ok = false;
+                                break;
+                            }
+                            const auto &ct = calendar.completion.tasks[alternative->second->index];
+                            if (ct.slot >= cal_hdr.notify_slots_count || ct.defer_bit != 0 || ct.target == 0 ||
+                                ct.target > CALENDAR_COUNT_MASK) {
+                                reject_reg(ri, 8);
+                                cand_ok = false;
+                                break;
+                            }
+                            const uint32_t local_si = get_local_sram_slot(ct.slot);
                             ps.pre_edges.push_back(
-                                {CALENDAR_EDGE_SSBUF_SEQ_WAIT, CALENDAR_EDGE_DIR_PRE, 0, clean_mix_delta, off}
+                                {CALENDAR_EDGE_FOLLOWER_OR, CALENDAR_EDGE_DIR_PRE, 0, clean_mix_delta, off}
                             );
+                            ps.pre_edges.push_back(
+                                {CALENDAR_EDGE_SRAM_WAIT, CALENDAR_EDGE_DIR_PRE, 0, ct.target, local_si}
+                            );
+                            sram_wait_regs[ct.slot].push_back(ri);
+                            if (local_si < 32) ps.lease_slot_mask |= 1U << local_si;
                             cand.ssbuf_seq_mask |= (1U << 6);
                         } else {
                             // Interior MIX local_join (matches calendar_loop.h:835-903 & 1990-2010):
