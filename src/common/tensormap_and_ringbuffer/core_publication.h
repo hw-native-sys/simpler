@@ -13,7 +13,14 @@
 
 #include <atomic>
 #include <cstdint>
+// Host runtime makers include the scheduler layout without AICPU headers.
+#ifndef SPIN_WAIT_HINT
+#if __has_include("spin_hint.h")
 #include "spin_hint.h"
+#else
+#define SPIN_WAIT_HINT() ((void)0)
+#endif
+#endif
 #include "common/memory_barrier.h"
 
 namespace simpler::tmr {
