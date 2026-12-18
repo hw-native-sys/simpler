@@ -11,6 +11,7 @@
 
 import json
 import os
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -57,12 +58,10 @@ def _outputs(deployment):
 
 
 def _invalidate_previous_result(deployment):
-    """Poison each reused producer, publication and final shard before resubmission."""
+    """Poison each reused producer and final shard before resubmission."""
     partial = np.full((8, 5120), np.nan, dtype="<f4").tobytes()
-    for rank, slots in enumerate(deployment.bindings[0].publications):
-        child, _ = deployment.placement[rank]
+    for rank in range(64):
         upload(deployment.worker, deployment.addresses[rank] + layout.PARTIAL, partial)
-        upload(deployment.worker, slots[child], partial)
     for address, size in deployment.output_bindings()["attention_out"]:
         upload(deployment.worker, address, b"\xff" * size)
 
@@ -71,13 +70,17 @@ def _check_reduce_scatter(deployment, shards):
     """Check the full FP32 producer order and the two 32-column slices of every owner."""
     assert np.isfinite(shards).all(), "WO output was not refreshed"
     assert shards.shape == (80, 8, 64)
-    publications = deployment.bindings[0].publications
-    assert len(publications) == 64
+    binding = deployment.bindings[0]
+    assert binding.publications == (None,) * 64
     total = np.zeros((8, 5120), dtype="<f4")
-    for rank, slots in enumerate(publications):
-        child, _ = deployment.placement[rank]
-        payload = _read(deployment.worker, deployment.addresses[rank] + layout.PARTIAL, total.nbytes)
-        assert _read(deployment.worker, slots[child], total.nbytes) == payload, rank
+    # Check every consumer's actual peer table, including the direct SRAM bit.
+    for rank in range(64):
+        child, core = deployment.placement[rank]
+        source = deployment.addresses[rank] + layout.PARTIAL
+        for table in binding.payloads:
+            entry = struct.unpack_from("<QQQIIII", table, rank * struct.calcsize("<QQQIIII"))
+            assert entry == (source.base, 0, total.nbytes, deployment.device_ids[child], core, 1, 0)
+        payload = _read(deployment.worker, source, total.nbytes)
         partial = np.frombuffer(payload, dtype="<f4").reshape(total.shape)
         assert np.isfinite(partial).all(), f"WO partial {rank} was not refreshed"
         total += partial
@@ -114,7 +117,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
+            config.output_prefix = str(work / f"capture-{repetition}")
             if repetition:
                 _invalidate_previous_result(deployment)
             deployment.launch(entry, config=config).wait(timeout=600)

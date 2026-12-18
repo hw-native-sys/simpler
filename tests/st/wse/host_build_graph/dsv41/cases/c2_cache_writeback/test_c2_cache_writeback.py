@@ -45,8 +45,8 @@ def test_c2_writeback_probe_targets_remapped_physical_owner(request, tmp_path, s
     assert first["replicas"] == [34, 5, 18, 26, 44, 65, 89, 110]
     writeback = first["writeback"]
     assert writeback["remote_replicas"] == [34, 44, 65, 89, 110]
-    # Each 68-byte record is published once. Every replica then consumes split and
-    # combined code/scale spans. Alignment and the GM hop are not in this payload.
-    assert writeback["publication_copies"] == 4 * 2
-    assert writeback["planned_remote_bytes"] == 4 * 68
+    # Other Devices here share the producer's domain. Both layouts read the
+    # original code/scale spans for every replica without a GM publication.
+    assert writeback["publication_copies"] == 0
+    assert writeback["planned_remote_bytes"] == 0
     assert writeback["consumption_copies"] == 4 * len(first["replicas"]) * 4

@@ -141,6 +141,12 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                 pto_isa_root=pto,
                 device_ids=device_ids,
             )
+            # Preserve each producer address even when WO assigns its reader to a different Device.
+            for index, name in enumerate(("codes", "scales")):
+                for rank, source in enumerate(resident[name]["endpoints"]):
+                    panel = second.operands[rank % 4][index][rank // 4]
+                    assert panel.buffer == source.tensor().buffer
+                    assert panel.byte_offset == source.tensor().byte_offset
             first_run.wait(timeout=600)
             packed = _collect(first, first_run, {"codes": ("u1", (8, 4096)), "scales": ("u1", (8, 128))})
             expected_packed = input_golden.reference(original)

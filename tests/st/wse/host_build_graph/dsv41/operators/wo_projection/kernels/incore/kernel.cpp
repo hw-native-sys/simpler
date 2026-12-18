@@ -12,6 +12,7 @@
 #include "tensor.h"
 #include "intrinsic.h"
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
 #include "../orchestration/layout.h"
 #include "../../../../common/mx_tile.h"
 #include "../../../../common/shared_relay.h"
@@ -197,26 +198,29 @@ static void project(
 }
 
 static void project_wo(
-    unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
+    int64_t *args, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
     const wse::Group &barrier
 ) {
     auto lane = peer::mixed_group(arena + layout::PARTIAL, 8 * 5120 * 4, rank % 64, 64, endpoints, device, &barrier);
     auto *partial = reinterpret_cast<float *>(arena + layout::PARTIAL);
-    if (phase == 101) {
-        if (rank < 64)
-            project(
-                pe, reinterpret_cast<dsv41::F8 *>(arena + layout::CODES),
-                reinterpret_cast<dsv41::E8 *>(arena + layout::SCALES),
-                reinterpret_cast<dsv41::F8 *>(arena + layout::WA), reinterpret_cast<dsv41::E8 *>(arena + layout::SA),
-                reinterpret_cast<dsv41::F8 *>(arena + layout::WB), reinterpret_cast<dsv41::E8 *>(arena + layout::SB),
-                partial
-            );
-        lane.sync();
-        if (rank < 64) peer::publish_rows(lane, partial, 8, 5120 * 4, 5120 * 4, pe, 32 * 4);
-    } else
-        exchange::ReduceScatter8x64<64, 80>::run(
-            lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe
+    // Original projection phase 101. All six panels are contiguous byte views.
+    if (rank < 64) {
+        auto data = [&](unsigned field) {
+            auto &t = *reinterpret_cast<const Tensor *>(args[2 + field]);
+            return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset;
+        };
+        project(
+            pe, reinterpret_cast<dsv41::F8 *>(data(0)), reinterpret_cast<dsv41::E8 *>(data(1)),
+            reinterpret_cast<dsv41::F8 *>(data(2)), reinterpret_cast<dsv41::E8 *>(data(3)),
+            reinterpret_cast<dsv41::F8 *>(data(4)), reinterpret_cast<dsv41::E8 *>(data(5)), partial
         );
+    }
+    pipe_sync();
+    lane.sync();
+    // Original owner phase 1101 reads all 64 partials in rank order.
+    exchange::ReduceScatter8x64<64, 80>::run(lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe);
+    pipe_sync();
+    lane.sync();
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
@@ -225,9 +229,9 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
     auto *endpoints =
         reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
-    auto lane = wse::init_group(args, pe);
+    const unsigned rank = args[8], device = args[9], pe = get_pe_id();
+    auto lane = wse::init_group(args, args[10]);
     operator_linx::invoke(args, [&] {
-        project_wo(phase, rank, pe, device, arena, endpoints, lane);
+        project_wo(args, rank, pe, device, arena, endpoints, lane);
     });
 }

@@ -1,15 +1,18 @@
-# Group implementation status and deferred DMA work
+# Group implementation and peer DMA
 
 The implemented contract is [in-kernel groups](groups-and-peer-dma.md).
-Direct DMA from another Device's Local SRAM is deferred. Publication to shared
-GM followed by DMA into the consumer's own Local SRAM is supported.
+The consumer can pull directly from same-domain peer SRAM. Existing applications
+can still publish to home GM and pull from that GM into Local SRAM.
 
 ## Feature summary
 
-Each physical Device owns eight independent Group IDs 0–7. GM-domain sharing
-does not merge their namespaces: a Group containing both Device0 and Device3
-is invalid, while each Device may concurrently use its own ID 0. This Device-local
-contract determines admission, control storage and kernel membership.
+Each physical Device owns eight independent Group IDs 0–7. Same-domain Groups
+can reserve a matching ID on their explicit participating Devices; disjoint
+Groups retain independent instances. Shared control storage is sized from the
+actual active domain topology. Slot roots contain immutable ordered physical
+members and epochs; per-Device aliases reserve the same ID without sharing
+unrelated namespaces. The actual model's Devices-per-GM-domain value determines
+membership, rather than a hardcoded four or child-index range.
 
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
@@ -48,16 +51,31 @@ Host runtime and PE runtime must be rebuilt together after their context ABI cha
 
 ## Resource and failure behavior
 
-Each Device control image has exactly eight slot headers and member storage sized
-from its configured Core/PE topology. GM sharing does not merge Group namespaces. It is simulator control metadata, not an
-application GM payload. A slot's owner is the parent Worker incarnation, run and
-grouped task; each lease has a monotonically increasing generation. Initialization
-of an in-core handle performs no allocation, membership change or counter reset.
+Each domain control image has eight resources per active Device and member
+storage sized from the actual domain Core/PE topology. This is simulator control
+metadata, not application GM payload. A root lease owns the parent Worker
+incarnation, run and grouped task, plus a monotonically increasing generation.
+Aliases preserve their own generation counters and refer to the root generation.
+Initialization of an in-core handle does not allocate, change membership or reset
+epochs. Robust-mutex owner death aborts only the owning invocation's roots.
+Each joined Device lease retains its process identity. Service admission, barrier
+and cleanup paths detect exited participants, including unreaped processes, and
+fail and wake only affected instances. A confirmed dead participant retires its
+own join; surviving participants still drain before generation-matched leases
+are reusable. An idle blocked waiter retains the existing bounded deadline;
+there is no separate process-monitor thread.
+Barrier rounds inspect only their own root's participants, while admission and
+cleanup sweep the domain leases. Independent Device-local Groups therefore do
+not trigger peer-process probes on every local synchronization round.
 
 Admission compares complete definitions, validates each local member's unique
 selected-PE placement and rejects multiple collective-bearing kernel tasks per
 device invocation. All requested definitions are checked under the shared control
-mutex. Participants publish ready only after local PE-image validation succeeds.
+mutex. Participants publish ready only after local PE-image validation succeeds. Shared
+invocation contracts count prepared Device bindings for every barrier instance.
+The final admission participant validates all contracts before any Device starts,
+so an ordinary peer cannot outrun a missing collective binding. Failed admission
+propagates to the root leases and permits a clean subsequent invocation.
 A failed local prepare aborts the whole submission. The separate parent admission
 record includes ordinary SS participants and releases no kernels until every
 submitted Device is ready; local Group readiness alone is insufficient.
@@ -101,11 +119,11 @@ python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim --manual
   --require-pto-isa -q
 ```
 
-Tests cover two/four Devices with independent IDs, all eight IDs on one Device, one group containing all selected
+Tests cover same-domain cross-Device four-PE barriers, independent IDs, all eight IDs on one Device, one group containing all selected
 PEs, repeated in-kernel epochs, independent PE lanes combined with local Block
 barriers, reversed device ordering and ID reuse across submissions. Negative
 checks name duplicate/conflicting membership, an out-of-range ninth ID, missing
-PE placement, unknown devices and a real injected member exception. Error checks
+PE placement, cross-domain membership, missing remote bindings, ordered-list conflicts, unknown devices and a real injected member exception. Error checks
 retain the actual originating diagnostic rather than accepting any exception.
 
 The integer reduction kernels prove publication and reuse with three or ten
@@ -114,17 +132,12 @@ kernel/arrival/release records also drive the Perfetto converter's completeness
 and ordering checks. Existing calendar, placement and sync-SRAM tests supply
 regression coverage. The output bundle records the exact executed checks.
 
-## Deferred work
+## Direct peer DMA checks
 
-Peer-Device SRAM payload mapping and peer DMA remain unimplemented. They require
-orchestration-owned read exports, bounded references carrying device/Core/export
-identity and lease generation, peer mapping resolution, source-range validation,
-DMA descriptor/port changes, source-read lifetime leases, cancellation/drain and
-physical source-owner memory capture. Existing DMA is unchanged.
-
-Subsequent independent migrations of WO and window kernels should use this
-Group/BlockGroup API while retaining original entry boundaries, barrier positions,
-rank order, numeric conversion points and required replicas. Shared GM with
-supported local DMA can carry payloads until peer SRAM transport is implemented.
-The migration must not claim direct peer SRAM movement or replace the original
-collective with final-owner-only reduction.
+The [two-round exchange](../../../tests/st/wse/host_build_graph/dma/test_domain_dma.py)
+covers same-domain SRAM sources on four Devices, including reordered physical IDs.
+The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
+holds the producer through a delayed copy and a timed-out wait. Capture attributes
+reads to the physical source Device and Core. The destination and any completion
+notification remain local to the issuer. Cross-domain SRAM and imported GM are
+invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-reads-into-local-sram).

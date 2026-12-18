@@ -23,6 +23,7 @@ struct DmaTraceEntry {
     DmaPhase phase;
     uint32_t core, pe;
     int32_t src_core;
+    uint32_t src_device;
     DmaEvent event;
     DmaTransfer transfer;
     uint64_t src_offset, dst_offset, timestamp_ns;
@@ -32,7 +33,7 @@ using DmaObserver = std::function<void(const DmaTraceEntry &)>;
 
 class DmaEngine {
 public:
-    DmaEngine(uint32_t core, const std::vector<MemoryWindow> &windows, MemoryWindow home_gm);
+    DmaEngine(uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width);
     ~DmaEngine();
     DmaPort port();
     void bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer = {});
@@ -46,7 +47,9 @@ private:
     void run();
     DmaTraceEntry record(DmaPhase phase, uint32_t slot) const;
     const uint32_t core_;
-    const std::vector<MemoryWindow> windows_;
+    const std::vector<SramAllocation> windows_;
+    const uint32_t cores_;
+    const uint32_t domain_width_;
     const MemoryWindow home_gm_;
     std::mutex mutex_;
     std::condition_variable changed_;

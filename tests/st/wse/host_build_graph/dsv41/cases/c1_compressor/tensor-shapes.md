@@ -12,8 +12,8 @@ The working group uses the first 80 entries of the Runtime owner table and suppo
 | Task 81 standalone RMSNorm | FP32[8,512] projection results and FP32[512] gamma | Ranks 0–7 each process one row, with the four PEs retaining the projection's N128 partitioning. | Each of the four PEs writes BF16 N128, forming `latent_out[rank,:]` on the same owner. |
 | Task 82 standalone Q and latent gathering | Indexer Q logical shards and published latent rows | Q shard `s` occupies a slot on rank `s%80`, indexed by `s//80`. Each token contributes 16 B of codes and 1 B of scale. Each rank publishes only its live shards. | Each of the 80 working Cores uses `gather_segments` for U8[8,2176] Q and BF16[8,512] latent. Each PE gathers Q for two tokens and moves 256 B from each remote latent row. |
 
-A producer publishes an N32 partial to GM only when its reduction owner
-is on another Device. All batches on a Core share the first arena’s weights and gamma.
+A same-domain reduction owner reads each N32 partial directly from
+the producer's SRAM. All batches on a Core share the first arena’s weights and gamma.
 Only the eight row owners receive gamma and any cache writeback fields. Each launch
 updates the live X and Q shards or binds the resident X transfer.
 

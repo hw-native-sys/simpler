@@ -7,26 +7,28 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original deployment slicing with native physical bindings and explicit communication phases."""
+
+"""Bind complete operands or existing SRAM views. No upload or execution here."""
 
 from dataclasses import dataclass
 
-import numpy as np
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
-from .....common import host_binding, tensor_transfer
-from .....common.deployment import require_die
-from .....common.exchange.native import upload
-from .....common.host_binding import resident_dependencies
-from .....common.peer_binding import prepare_peers as bind_peers
+from .....common import host_binding
+from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
 DEVICE_IDS = (0, 1, 2, 3)
-
-
-def _bytes(value, dtype=None):
-    value = getattr(value, "data", value) if not isinstance(value, np.ndarray) else value
-    return np.asarray(value, dtype=dtype).tobytes()
+# Whole encoded operands in panel-major order. The last two dimensions
+# are exactly the contiguous rows/columns consumed by the original kernel.
+SHAPES = {
+    "codes": (8, 8, 4096),
+    "scales": (8, 8, 128),
+    "wa": (8, 8, 4096, 128),
+    "sa": (8, 8, 128, 128),
+    "wb": (64, 128, 5120),
+    "sb": (64, 5120, 4),
+}
 
 
 @dataclass
@@ -34,44 +36,33 @@ class Deployment:
     worker: object
     addresses: tuple
     placement: tuple
-    tables: tuple
-    transport: tuple
-    bindings: tuple
+    operands: tuple
     outputs: dict
-    next_global_offset: int
-    device_ids: tuple = DEVICE_IDS
-    transfers: object = None
-    transfer_program: object = None
-    dependencies: tuple = ()
-    gather: object = None
-    gather_program: object = None
+    device_ids: tuple
+    dependencies: tuple
+    bindings: tuple = ()
+    next_global_offset: int = 0
 
-    def _phase(self, orch, entry, config, phase, dependencies=()):
+    def arguments(self, group_id):
+        if type(group_id) is not int or not 0 <= group_id < 8:
+            raise ValueError("WO requires one Group ID in [0, 7]")
         arguments = []
-        for child in range(4):
+        for child, fields in enumerate(self.operands):
             args = TaskArgs()
-            ranks = [rank for rank, place in enumerate(self.placement[:80]) if place[0] == child]
-            for rank in ranks:
-                args.add_tensor(
-                    tensor_transfer.Endpoint(
-                        self.addresses[rank],
-                        L.ARENA,
-                        child,
-                        self.placement[rank][1],
-                        self.device_ids[child],
-                    ).tensor(),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(self.tables[rank], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_scalar(phase)
-            args.add_scalar(child)
-            for word in host_binding.pack_cores(self.placement[rank][1] for rank in ranks):
-                args.add_scalar(word)
-            for dep in dependencies:
+            for address in self.addresses[child::4]:
+                args.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
+            args.add_tensor(self.bindings[0].endpoints[child], TensorArgType.INPUT)
+            # A fixed Chip signature supports any mixture of whole and resident
+            # fields. Repeated whole descriptors refer to one allocation.
+            for field in fields:
+                for tensor in field:
+                    args.add_tensor(tensor, TensorArgType.INPUT)
+            for value in (child, *self.device_ids, group_id):
+                args.add_scalar(value)
+            for dep in self.dependencies:
                 args.add_dep(dep)
             arguments.append(args)
-        return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
+        return arguments
 
     def output_bindings(self):
         return {
@@ -83,7 +74,7 @@ class Deployment:
         return {
             name: {
                 "endpoints": tuple(
-                    tensor_transfer.Endpoint(
+                    Endpoint(
                         self.addresses[rank] + offset,
                         size,
                         self.placement[rank][0],
@@ -97,153 +88,52 @@ class Deployment:
             for name, records in self.outputs.items()
         }
 
-    def launch(self, entry, *, config=None):
+    def launch(self, entry, *, config=None, group_id=2):
+        calls = self.arguments(group_id)
         config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
-        gather_handles = self.gather_program.register(self.worker, self.gather.counts) if self.gather else None
 
         def orchestration(orch, _args, _config):
-            previous = self.dependencies
-            if self.transfers:
-                previous = self.transfers.launch(orch, handles, config, dependencies=previous)
-            if self.gather:
-                previous = self.gather.launch(orch, gather_handles, config, dependencies=previous)
-            previous = (self._phase(orch, entry, config, 101, previous),)
-            previous = (self._phase(orch, entry, config, 1101, previous),)
+            orch.submit_next_level_group(entry, calls, config, workers=[0, 1, 2, 3])
 
         return self.worker.submit(orchestration)
 
 
-def prepare(  # noqa: PLR0912
-    worker,
-    inputs,
-    *,
-    device_ids=DEVICE_IDS,
-    arena_offset=0,
-    global_offset=0,
-    build_dir=None,
-    pto_isa_root=None,
-):  # noqa: PLR0912
-    dependencies = list(resident_dependencies(inputs))
-    memories = require_die(worker, device_ids)
+def prepare(worker, fields, *, memories, device_ids, arena_offset, dependencies):
+    """Reserve the original caller-owned arenas and return pending output views."""
     placement = tuple((r % 4, r // 4) for r in range(80))
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
-    edges = []
-
-    def endpoint(rank, offset, size):
-        child, core = placement[rank]
-        return tensor_transfer.Endpoint(addresses[rank] + offset, size, child, core, device_ids[child])
-
-    def put(rank, offset, value, size=None):
-        if isinstance(value, tensor_transfer.Endpoint):
-            if size is not None and size != value.nbytes:
-                raise ValueError("source resident extent differs from declared field")
-            target = endpoint(rank, offset, value.nbytes)
-            if value.address.base != target.address.base or value.device_id != target.device_id:
-                edges.append(tensor_transfer.Edge(value, target))
-        else:
-            if size is not None and len(value) != size:
-                raise ValueError("encoded field extent differs from original deployment")
-            upload(worker, addresses[rank] + offset, value)
-
-    def resident(name):
-        value = inputs[name]
-        if isinstance(value, dict) and "endpoints" in value:
-            return value["endpoints"]
-        return value
-
     live, writes = [], []
-    # Source input bindings are read-only; private outputs are writable.
-    for name, offset, size in [
-        ("codes", L.CODES, 32768),
-        ("scales", L.SCALES, 1024),
-        ("wa", L.WA, 524288),
-        ("sa", L.SA, 16384),
-        ("wb", L.WB, 655360),
-        ("sb", L.SB, 20480),
-    ]:
-        value = resident(name)
-        endpoints = isinstance(value, (tuple, list)) and value and isinstance(value[0], tensor_transfer.Endpoint)
-        if endpoints and len(value) != 64:
-            raise ValueError(f"{name}: resident owner count differs from the source deployment")
-        for rank in range(64):
-            target = endpoint(rank, offset, size)
-            if endpoints:
-                source = value[rank]
-                if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
-                    raise ValueError(f"{name}: resident field extent differs from the source deployment")
-                live.append((f"{name}[{rank}]", source))
-                if host_binding.same_span(source, target):
-                    continue
-            writes.append((f"{name}[{rank}]", target))
-    for rank in range(80):
-        for name, offset, size in [
-            ("partial", L.PARTIAL, 163840),
-            ("out", L.OUT, 1024),
-        ]:
-            if name != "partial" or rank < 64:
-                writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
+    for rank, (child, core) in enumerate(placement):
+        address = addresses[rank]
+        if L.ARENA > address.nbytes:
+            raise ValueError("WO arena exceeds application SRAM")
+        start = L.PARTIAL if rank < 64 else L.OUT
+        writes.append(("WO result", Endpoint(address + start, L.ARENA - start, child, core, device_ids[child])))
+    for name, value in fields.items():
+        if isinstance(value, tuple):
+            if len(value) != 64:
+                raise ValueError(f"{name}: expected 64 resident producers")
+            rows, cols = SHAPES[name][-2:]
+            for endpoint in value:
+                if not isinstance(endpoint, Endpoint) or endpoint.nbytes != rows * cols:
+                    raise ValueError(f"{name}: incorrect resident extent")
+                live.append((name, endpoint))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
 
-    for rank in range(64):
-        group, part = divmod(rank, 8)
-        for name, offset, size in (
-            ("codes", L.CODES, 32768),
-            ("scales", L.SCALES, 1024),
-            ("wa", L.WA, 524288),
-            ("sa", L.SA, 16384),
-            ("wb", L.WB, 655360),
-            ("sb", L.SB, 20480),
-        ):
-            value = resident(name)
-            if isinstance(value, (tuple, list)) and value and isinstance(value[0], tensor_transfer.Endpoint):
-                put(rank, offset, value[rank], size)
-                continue
-            value = getattr(value, "data", value) if not isinstance(value, np.ndarray) else value
-            if name == "codes":
-                payload = np.asarray(value).reshape(8, 8, 4096)[:, group, :].copy().tobytes()
-            elif name == "scales":
-                payload = np.asarray(value).reshape(8, 8, 128)[:, group, :].copy().tobytes()
-            elif name == "wa":
-                payload = np.asarray(value)[group, 4 * part : 4 * part + 4].transpose(1, 0, 2).copy().tobytes()
-            elif name == "sa":
-                payload = (
-                    np.asarray(value)[group, :, 128 * part : 128 * part + 128, :].transpose(1, 0, 2).copy().tobytes()
+    operands = []
+    for child, memory in enumerate(memories):
+        bound = []
+        for name, shape in SHAPES.items():
+            value = fields[name]
+            if isinstance(value, tuple):
+                bound.append(
+                    tuple(
+                        memory.bind_input(ep.tensor(shapes=shape[-2:]), shape=shape[-2:], dtype=DataType.UINT8)
+                        for ep in value[child::4]
+                    )
                 )
-            elif name == "wb":
-                payload = np.asarray(value)[:, 128 * rank : 128 * rank + 128, :].transpose(1, 0, 2).copy().tobytes()
             else:
-                payload = np.asarray(value)[2 * rank : 2 * rank + 2].transpose(1, 0, 2).copy().tobytes()
-            put(rank, offset, payload, size)
-    binding = bind_peers(
-        worker,
-        [endpoint(r, L.PARTIAL, 8 * 5120 * 4) for r in range(64)],
-        memories,
-        consumer_devices=device_ids,
-        global_offset=global_offset,
-        device_ids=device_ids,
-    )
-    bindings = [binding]
-    cursor = binding.next_global_offset
-    tables = [binding.endpoints[child] for child, core in placement]
-    transport = binding.transport
+                bound.append((memory.bind_input(value, shape=shape, dtype=DataType.UINT8),) * 16)
+        operands.append(tuple(bound))
     outputs = {"attention_out": [(r, L.OUT, 1024) for r in range(80)]}
-
-    result = Deployment(
-        worker,
-        addresses,
-        placement,
-        tuple(tables),
-        tuple(transport),
-        tuple(bindings),
-        outputs,
-        cursor,
-        tuple(device_ids),
-        dependencies=tuple(dependencies),
-    )
-    if edges:
-        result.transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)
-        result.next_global_offset = result.transfers.next_global_offset
-        result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
-
-    return result
+    return Deployment(worker, addresses, placement, tuple(operands), outputs, tuple(device_ids), dependencies)

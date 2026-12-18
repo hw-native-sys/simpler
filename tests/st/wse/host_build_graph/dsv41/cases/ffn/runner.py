@@ -21,6 +21,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP, balanced_expert_placement
+from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYTES
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program
 from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.deploy import DOWN_GROUPS
 
@@ -79,8 +80,10 @@ def run_case(case, work, *, repeats=2, chip_level=0, device_ids=(0, 1, 2, 3)):
             root_device = binding.arenas[consumers[0]].device_id
             table = binding.publish_peers[slot].payloads[0]
             for source in range(len(consumers)):
-                _sram, published, _extent, device, _core = struct.unpack_from("<QQQII", table, source * 32)
-                assert bool(published) == (device != root_device), (slot, source, device, root_device, published)
+                _sram, published, _extent, device, _core, direct, _reserved = struct.unpack_from(
+                    "<QQQIIII", table, source * ENDPOINT_BYTES
+                )
+                assert direct and not published, (slot, source, device, root_device, published)
         handles = binding.register(worker, compiled)
         config = CallConfig()
         config.enable_chip_swimlane = chip_level

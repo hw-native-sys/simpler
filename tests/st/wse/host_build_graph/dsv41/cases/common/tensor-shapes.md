@@ -108,9 +108,9 @@ compressor layouts, `gather_segments` generates whole segments in PE order.
 PE `p` handles segment indices `p, p+4, ...` so it can consume its own column
 stripe. Empty slices and ranks without output participate in the same group
 barriers. Native copies use 1×128 M16 byte tiles with a dynamic valid column count and RowMajor memory views.
-Same-Device
-reads resolve to peer SRAM. Remote reads consume an earlier shared-GM
-publication and finish before the producer may reuse the region.
+Visible sources use the original SRAM, including other Devices in the same
+domain. A reader outside that domain needs an explicit read grant on the
+published GM interval. Wait for all readers before reusing their input.
 
 ## Single-entry expert fusion
 

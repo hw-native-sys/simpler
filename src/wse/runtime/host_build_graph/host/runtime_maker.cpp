@@ -1005,7 +1005,8 @@ int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt,
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
-    const std::vector<wse::GlobalMemoryWindow> &global_windows, uint32_t device_id
+    const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
+    uint32_t device_id
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1038,7 +1039,7 @@ int32_t run_host_orchestration(
     }
     auto &storage = *static_cast<OrchestrationScratch *>(scratch.get());
     OrchestratorState orchestrator{};
-    WseLaunchState launch_state(global_windows, device_id);
+    WseLaunchState launch_state(global_windows, sync_windows, device_id);
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
     orch_ctx.orchestrator = &orchestrator;
@@ -1399,7 +1400,8 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window,
     [[maybe_unused]] const uint64_t *ring_heap, [[maybe_unused]] const uint64_t *ring_dep_pool,
-    const std::vector<wse::GlobalMemoryWindow> &global_windows, uint32_t device_id
+    const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
+    uint32_t device_id
 ) {
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
@@ -1624,7 +1626,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, device_id
+            *plan, global_windows, sync_windows, device_id
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

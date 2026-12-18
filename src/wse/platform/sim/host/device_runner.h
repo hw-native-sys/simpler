@@ -26,7 +26,10 @@ public:
     std::vector<wse::GlobalMemoryWindow> global_memory_windows() const override {
         return sram_.global_memory_windows();
     }
-    wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
+    std::vector<wse::KernelSyncWindow> kernel_sync_windows() const override { return sram_.kernel_sync_windows(); }
+    wse::MemoryWindow fixed_memory_window(int32_t core, int32_t device = -1) const {
+        return sram_.window(core, device);
+    }
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;
@@ -51,6 +54,9 @@ public:
     int request_peer_cancel(const ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &) override;
     int finalize() override;
+
+    wse::MemoryWindow import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes);
+    void release_gm_range(uint64_t token);
 
 private:
     WseLaunchTransactionResult launch_execution_impl(PreparedExecution &, WseLaunchPermit) override;

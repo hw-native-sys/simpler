@@ -8,36 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_map.h"
-#include <vector>
+#include "import.h"
+
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * 2 + 6};
+    return {.expected_arg_count = dsv41::wo_projection::ArgumentCount};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const unsigned phase = args.scalar<unsigned>(0), child = args.scalar<unsigned>(1);
-    const auto device = rt_wse_device_id();
-    for (unsigned id = 0; id < 4; ++id) {
-        std::vector<wse::GroupMember> members;
-        for (unsigned i = 0; i < 20; ++i) {
-            members.push_back({device, dsv41::core_at(args, 2, i), id % 4});
-        }
-        rt_define_wse_group(id, members);
-    }
-    CoreTaskArgs blocks[20];
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    for (unsigned id = 0; id < 4; ++id)
-        launch.group_ids.push_back(id);
-    for (unsigned i = 0; i < 20; ++i) {
-        blocks[i].add_inout(args.tensor(2 * i).ref());
-        blocks[i].add_input(args.tensor(2 * i + 1).ref());
-        blocks[i].add_inout(args.tensor(2 * 20).ref());
-        blocks[i].add_scalar(phase, i * 4 + child, device);
-        launch.placement.emplace_back(dsv41::core_at(args, 2, i));
-        launch.block_args.push_back(&blocks[i]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(phase, invocation, launch);
-}
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) { dsv41::wo_projection::deploy(args); }

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,50 @@ class FixedDeviceMemory:
     _worker: Worker
     _worker_id: int
 
-    def get_base_addr(self, memory: str | None = None, *, coreid: int | None = None) -> FixedMemoryAddress:
+    def get_base_addr(
+        self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None
+    ) -> FixedMemoryAddress:
         """Return the global window or the local application window for coreid."""
-        return self._worker._get_fixed_memory_address(self._worker_id, memory, coreid)
+        return self._worker._get_fixed_memory_address(self._worker_id, memory, coreid, deviceid)
+
+    def alloc_local(self, cores, *, shape, dtype, deviceid: int | None = None) -> tuple[FixedMemoryAddress, ...]:
+        """Reserve one aligned, bounded application allocation per Core, atomically.
+
+        The addresses share the source Device's allocation records across views.
+        No upload, initialization or task submission occurs here.
+        """
+        return self._worker._alloc_fixed_local(self._worker_id, cores, deviceid, shape, dtype)
+
+    def free_local(self, addresses) -> None:
+        """Revoke complete allocations after every referencing run has retired."""
+        self._worker._free_fixed_local(self._worker_id, addresses)
+
+    def bind_input(self, tensor, *, shape, dtype, strides=None):
+        """Validate an existing native Tensor and protect its live range without copying."""
+        shape = tuple(shape)
+        if not shape or any(size <= 0 for size in shape):
+            raise ValueError("input shape must be positive")
+        if strides is None:
+            contiguous, stride = [], 1
+            for size in reversed(shape):
+                contiguous.append(stride)
+                stride *= size
+            strides = tuple(reversed(contiguous))
+        return self._worker._bind_fixed_input(self._worker_id, tensor, shape, dtype, tuple(strides))
+
+
+def _fixed_window_request(memory: str | None, coreid: int | None, deviceid: int | None) -> tuple[str, int, int]:
+    if memory is None:
+        memory = "local" if coreid is not None else "global"
+    if memory == "local" and coreid is not None:
+        core = operator.index(coreid)
+        if isinstance(coreid, bool) or not 0 <= core < 1 << 31:
+            raise ValueError("local memory requires a non-negative Core ID")
+    elif memory == "global" and coreid is None:
+        core = -1
+    else:
+        raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
+    device = -1 if deviceid is None else operator.index(deviceid)
+    if isinstance(deviceid, bool) or device < -1 or device >= 1 << 31 or (deviceid is not None and device < 0):
+        raise ValueError("deviceid must be a non-negative physical Device ID")
+    return memory, core, device

@@ -45,12 +45,12 @@ def make_worker(platform, devices):
     return Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0)
 
 
-def build_reader(platform, kernel="read_kv.cpp"):
+def build_reader(platform, kernel="read_kv.cpp", *, bound=False):
     return build_callable(
         platform,
         Path(__file__).parent / "kernels",
-        "read_orch.cpp",
-        [D.IN, D.OUT, D.SCALAR, D.SCALAR],
+        "read_bound_orch.cpp" if bound else "read_orch.cpp",
+        [D.IN, D.IN, D.OUT] if bound else [D.IN, D.OUT, D.SCALAR, D.SCALAR],
         [(kernel, [D.IN, D.IN, D.OUT])],
     )
 
@@ -89,12 +89,12 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1):
     seeds = (17, 7001)
     worker = make_worker(platform, devices)
     write = worker.register(writer)
-    read = worker.register(build_reader(platform))
+    read = worker.register(build_reader(platform, bound=True))
     try:
         worker.init()
         memory = [worker.device_memory(worker_id=rank) for rank in range(2)]
         kv = [chip.get_base_addr(memory="global") + KV_OFFSET for chip in memory]
-        assert kv[0].identity != kv[1].identity
+        assert (kv[0].identity == kv[1].identity) == shared
         local = [chip.get_base_addr(coreid=2) for chip in memory]
         result_words = WORDS if shared else 2 * WORDS
         staging = worker.create_buffer(result_words * 4)
@@ -111,7 +111,26 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1):
             submit_kernel(worker, rank, write, local[rank], 1, kv[rank], WORDS, config)
 
         # The second device consumes the first domain's KV and, across the boundary, its own distinct KV.
-        submit_kernel(worker, 1, read, kv[1], WORDS, local[1], result_words, config, domains[0], KV_OFFSET)
+        def consume(orch, _args, _config):
+            source = kv[1].tensor(shapes=(WORDS,), dtype=DataType.INT32)
+            if not shared:
+                grant = orch.allocate_domain(
+                    name="published-kv",
+                    members=[0, 1],
+                    bindings={
+                        "kv": {"source": kv[0].tensor(shapes=(WORDS,), dtype=DataType.INT32), "reader_ranks": [1]}
+                    },
+                )
+                source = grant.member(1).buffers["kv"].tensor(shapes=(WORDS,), dtype=DataType.INT32)
+            args = TaskArgs()
+            args.add_tensor(source, TensorArgType.INPUT)
+            args.add_tensor(kv[1].tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT)
+            args.add_tensor(
+                local[1].tensor(shapes=(result_words,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING
+            )
+            orch.submit_next_level(read, args, config, worker=1)
+
+        worker.submit(consume).wait(timeout=120)
         worker.copy_from(staging, local[1])
         expected = [seed + 3 * i for seed in (seeds[:1] if shared else seeds) for i in range(WORDS)]
         assert array("i", bytes(staging.shm.buf)).tolist() == expected
@@ -155,7 +174,7 @@ def verify_report(output, devices):
     windows = [json.loads(path.read_text())["global_memory"] for path in output.rglob("wse_sram.json")]
     assert windows
     window_capacity = hardware["global_memory_bytes"]
-    assert all(window["bytes"] == window_capacity for window in windows)
+    assert all(window["bytes"] == window_capacity for window in windows if not window.get("mapping_id"))
     domains = {domain["gm_domain_id"]: domain for domain in layout["domains"]}
     assert len(layout["domains"]) == len(domains)
     assert domains.keys() == {device // width for device in devices}
@@ -178,7 +197,10 @@ def verify_report(output, devices):
     for index, domain in domains.items():
         members = [device for device in devices if device // width == index]
         assert sorted(domain["device_ids"]) == sorted(members)
-        assert sorted(domain["mapped_device_ids"]) == sorted(devices)
+        expected_mapped = set(members)
+        if index == devices[0] // width:
+            expected_mapped.add(devices[1])
+        assert sorted(domain["mapped_device_ids"]) == sorted(expected_mapped)
         assert domain["declared_bytes"] == KV_BYTES
         assert domain["capacity_bytes"] == window_capacity
         assert domain["regions"] == [{"name": "KV", "kind": "kv_cache", "offset": KV_OFFSET, "bytes": KV_BYTES}]
@@ -264,13 +286,29 @@ def test_dma_prefetch_home_kv(tmp_path, st_platform, request):
 def test_dma_rejects_mapped_peer_kv(st_platform, capfd):
     width = hardware_spec()["devices_per_gm_domain"]
     with make_worker(st_platform, [width - 1, width]) as worker:
-        reader = worker.register(build_reader(st_platform, "prefetch_kv.cpp"))
+        reader = worker.register(build_reader(st_platform, "prefetch_kv.cpp", bound=True))
         worker.init()
         memory = worker.device_memory(worker_id=1)
         home = memory.get_base_addr(memory="global") + KV_OFFSET
         local = memory.get_base_addr(coreid=2)
+        source = worker.device_memory(worker_id=0).get_base_addr(memory="global") + KV_OFFSET
+
+        def consume(orch, _args, _config):
+            grant = orch.allocate_domain(
+                name="dma-denied",
+                members=[0, 1],
+                bindings={"kv": {"source": source.tensor(shapes=(WORDS,), dtype=DataType.INT32), "reader_ranks": [1]}},
+            )
+            args = TaskArgs()
+            args.add_tensor(
+                grant.member(1).buffers["kv"].tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT
+            )
+            args.add_tensor(home.tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT)
+            args.add_tensor(local.tensor(shapes=(3 * WORDS,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_next_level(reader, args, CallConfig(), worker=1)
+
         with pytest.raises(RuntimeError):
-            submit_kernel(worker, 1, reader, home, WORDS, local, 3 * WORDS, CallConfig(), 0, KV_OFFSET)
+            worker.submit(consume).wait(timeout=120)
         assert "DMA source must fit in home GM" in capfd.readouterr().err
 
 
@@ -390,7 +428,9 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         fresh.init()
         (directory,) = tmp_path.iterdir()
         assert directory.name.startswith("simpler-device-group-")
-        assert {path.name for path in directory.iterdir()} == {"gm"}
+        domains = {device // width for device in devices}
+        expected = {"gm", "address-space"} | {f"{kind}-{domain}" for kind in ("sram", "sync") for domain in domains}
+        assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
     assert not list(tmp_path.iterdir())

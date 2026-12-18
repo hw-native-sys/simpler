@@ -20,6 +20,7 @@ struct BarrierRecord {
     uint32_t block, core, pe, id, rank, count;
     BarrierKind kind;
     BarrierEventPhase phase;
+    uint32_t group_root_device{}, group_device_count{};
 };
 struct BarrierTracePort {
     void *context{};

@@ -26,6 +26,12 @@ rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->global_tensor(ctx, domain_id, byte_offset, shape, ndims, dtype);
 }
+// Bind only an aligned application synchronization word in this Device's native domain.
+static inline uint64_t rt_wse_kernel_sync_address(uint32_t device, uint64_t byte_offset, uint32_t word_bytes = 4) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return 0;
+    return static_cast<const WseOrchOps *>(ctx->ops)->kernel_sync_address(ctx, device, byte_offset, word_bytes);
+}
 static inline uint32_t rt_wse_device_id() {
     return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
 }

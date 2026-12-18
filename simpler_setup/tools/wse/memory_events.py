@@ -15,7 +15,7 @@ from itertools import accumulate
 
 from . import PTO_MEMORY_INSTRUCTIONS, event_tasks
 from .memory_capture import RUN, SUMMARY
-from .sync_events import append_kernel_sync, kernel_sync_evidence
+from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
 
@@ -28,13 +28,14 @@ def _integer(row, key, minimum=0):
 
 
 def _window(row, home_domain=None):
+    prefix = f"Device {_integer(row, 'source_device_id')} / " if "source_device_id" in row else ""
     if row["memory"] == "global" and row.get("core_id") is None:
         domain = _integer(row, "gm_domain_id") if "gm_domain_id" in row else home_domain
         return f"GM {domain}" if domain is not None else "global"
     if row["memory"] == "sync" and row.get("core_id") is None:
-        return row["memory"]
+        return prefix + row["memory"]
     if row["memory"] == "local":
-        return f"core-{_integer(row, 'core_id')}"
+        return prefix + f"core-{_integer(row, 'core_id')}"
     raise ValueError(f"invalid memory window: {row}")
 
 
@@ -310,6 +311,12 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
     else:
         access["src_core"] = _integer(args, "src_core")
         source = f"core-{access['src_core']}"
+        if side == "src" and "source_device_id" in row:
+            device = _integer(row, "source_device_id")
+            if args.get("src_device_id") != device:
+                raise ValueError("DMA source Device differs from its measured completion")
+            access["src_device_id"] = device
+            source = f"Device {device} / {source}"
     if (
         (begin_ns is not None and begin_ns > access["stamp"])
         or round(event["ts"] * 1000) != access["stamp"]
@@ -360,11 +367,16 @@ def _empty_calls(capture, origin, indexed, scopes, issues):
 
 def _window_sizes(records):
     windows = {}
+    fixed = set()
     for window in records:
         key = _window(window)
-        if key in windows:
+        granted = bool(window.get("mapping_id"))
+        capacity = _integer(window, "source_capacity" if granted else "bytes")
+        if key in windows and (windows[key] != capacity or (not granted and key in fixed)):
             raise ValueError(f"duplicate memory window: {key}")
-        windows[key] = _integer(window, "bytes")
+        windows[key] = capacity
+        if not granted:
+            fixed.add(key)
     return windows
 
 
@@ -461,8 +473,9 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         }
         if "device_id" in capture:
             access["device_id"] = capture["device_id"]
-        if "gm_domain_id" in row:
-            access["gm_domain_id"] = row["gm_domain_id"]
+        access.update(
+            {key: row[key] for key in ("gm_domain_id", "mapping_id", "mapping_offset", "read_only") if key in row}
+        )
         if actor == "pe":
             core, pe = _integer(row, "issuer_core_id"), _integer(row, "pe_id")
             if "pc" in row:
@@ -565,6 +578,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
         "windows": windows,
+        "mapping_events": capture.get("mapping_events", []),
         "used": sorted(
             used, key=lambda key: int(key[5:]) if key.startswith("core-") else -1 if key == "global" else -2
         ),
@@ -587,7 +601,7 @@ def _trace_access_arguments(row):
         "operation": row["op"],
         "access_path": row["path"],
     }
-    for key in ("device_id", "gm_domain_id"):
+    for key in ("device_id", "gm_domain_id", "mapping_id", "mapping_offset", "read_only"):
         if key in row:
             args[key] = row[key]
     if "instruction" in row:
@@ -750,7 +764,9 @@ def append_memory_events(trace, capture, selection, annotations=None):
     _append_access_slices(events, selected, joined, host, shift)
     if selection == "all":
         _append_empty_calls(events, joined, shift)
-    append_kernel_sync(trace, joined)
+    append_kernel_sync(
+        trace, joined, competing_words=capture.get("sync_write_words", ()), device_id=capture.get("device_id")
+    )
     metadata["wse_memory"] = {
         "memory_capture": capture.get("memory_capture", True),
         "captured": captured,
@@ -770,7 +786,7 @@ def append_memory_events(trace, capture, selection, annotations=None):
         metadata["wse_memory"].update({k: joined[k] for k in ("selected_tasks", "projected_tasks") if k in joined})
 
 
-def _dispatch_capture(capture, trace, device_id):
+def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
     """Select PE intervals and DMA completions from this Device's process-wide capture."""
     streams = [s for s in capture["devices"] if s["device_id"] == device_id]
     if len(streams) != 1:
@@ -815,6 +831,9 @@ def _dispatch_capture(capture, trace, device_id):
     return {
         **stream,
         "dispatch_only": True,
+        "sync_write_words": (
+            sync_write_words(capture["devices"], device_id) if competing_words is None else competing_words
+        ),
         "windows": windows,
         "accesses": accesses,
         "record_counts": counts,

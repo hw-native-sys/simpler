@@ -21,9 +21,11 @@ struct Endpoint {
     uint64_t extent;
     uint32_t device_id;
     uint32_t core_id;
+    uint32_t sram_visible;
+    uint32_t reserved;
 };
 static_assert(std::is_standard_layout_v<Endpoint> && std::is_trivially_copyable_v<Endpoint>);
-static_assert(sizeof(Endpoint) == 32);
+static_assert(sizeof(Endpoint) == 40);
 static_assert(offsetof(Endpoint, device_id) == 24);
 static_assert(offsetof(Endpoint, core_id) == 28);
 

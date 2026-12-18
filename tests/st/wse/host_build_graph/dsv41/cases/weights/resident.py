@@ -62,6 +62,8 @@ def _source(worker, endpoints):
 
 def _placement(binding, deployment):
     records = []
+    regions = deployment.transfers.region_binding.regions
+    assert len(regions) == 80
     for rank in range(80):
         endpoint = binding.output_endpoints["norm"][rank]
         child, core = deployment.placement[rank]
@@ -73,6 +75,10 @@ def _placement(binding, deployment):
         assert endpoint.address.base == binding.arenas[rank].base + FIELDS["norm"][0]
         assert endpoint.nbytes == FIELDS["norm"][1] == 1024
         assert deployment.device_ids[child] == binding.device_ids[child]
+        assert regions[rank].endpoint == endpoint
+        view = deployment.worker.device_memory(worker_id=child)
+        source = view.get_base_addr(deviceid=endpoint.device_id, coreid=endpoint.core)
+        assert source.identity == endpoint.address.identity
         records.append(
             dict(
                 logical_rank=rank,
@@ -96,11 +102,11 @@ def _placement(binding, deployment):
                     address=deployment.addresses[rank].base + L.XP,
                     bytes=1024,
                 ),
-                route="local_sram" if child == endpoint.child else "foreign_gm",
+                route="local_sram" if child == endpoint.child else "peer_device_sram",
             )
         )
     assert sum(record["route"] == "local_sram" for record in records) == 40
-    assert sum(record["route"] == "foreign_gm" for record in records) == 40
+    assert sum(record["route"] == "peer_device_sram" for record in records) == 40
     assert [sum(record["consumer"]["device"] == device for record in records) for device in deployment.device_ids] == [
         20
     ] * 4
@@ -114,13 +120,13 @@ def _check_consumer(worker, deployment, source_payloads, expected):
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
-    assert len([p for p in deployment.transfers.region_binding.publications if p is not None]) == 40
+    assert deployment.transfers.region_binding.publications == (None,) * 80
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=1,
         final_output_owners=1,
         input_shards=80,
-        foreign_publications=40,
+        foreign_publications=0,
     )
 
 

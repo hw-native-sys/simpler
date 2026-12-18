@@ -14,8 +14,9 @@ from html import escape
 
 from . import gm_report, memory_capture, whole_run
 from .capture_export import build_trace
-from .group_trace import append_barrier_events
+from .group_trace import append_barrier_events, append_domain_barriers
 from .memory_events import _dispatch_capture, append_memory_events
+from .sync_events import sync_write_words
 
 
 def _local_pids(directory, capture):
@@ -67,8 +68,14 @@ def _merged(parts, capture_id, settings):
         default=0,
     )
     events, ids, seen, barriers = [], {}, set(), []
+    protocols = []
     for device, identity, trace in parts:
         meta = trace["metadata"]
+        # Edge indices are local to the Device record array.
+        protocols.extend(
+            {"device_id": device, **identity, **{k: check[k] for k in ("name", "status", "message")}}
+            for check in meta.get("wse_sync", {}).get("protocols", ())
+        )
         if "barrier_evidence" in meta:
             barriers.append({"device_id": device, **identity, **meta["barrier_evidence"]})
         if meta.get("device_clock_domain") != "host_monotonic_ns" or meta.get("memory_capture_id") != capture_id:
@@ -120,6 +127,7 @@ def _merged(parts, capture_id, settings):
             "memory_capture_id": capture_id,
             "dfx": settings,
             "barrier_evidence": barriers,
+            "sync_protocols": protocols,
         },
     }
 
@@ -175,7 +183,7 @@ def _chip_parts(stream, dispatches, capture, chip_level, labels):
         if compact:
             enriched = _compact_dispatch(stream, invocations, trace)
         else:
-            view = _dispatch_capture(capture, trace, device)
+            view = _dispatch_capture(capture, trace, device, competing_words=stream["sync_write_words"])
             for row in view["accesses"]:
                 if row["source_index"] not in pending:
                     raise ValueError("Device access matched multiple dispatches")
@@ -232,6 +240,8 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
         device = stream["device_id"]
         if stream["clock"] != "CLOCK_MONOTONIC" or stream["capture_id"] != capture["capture_id"]:
             raise ValueError("Device observations have a different launch or clock")
+        if not compact:
+            stream = {**stream, "sync_write_words": sync_write_words(capture["devices"], device)}
         scopes = stream["kernel_scope_count"] if compact else len(stream["kernel_scopes"])
         host_copies = any(r["actor"] == "host" for r in stream.get("accesses", ()))
         observed = compact or host_copies or (not chip_level and (scopes or sync))
@@ -255,6 +265,8 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             )
             reports.append(f'<li><a href="{dest.name}/wse_memory_report.html">Device {device}</a></li>')
     trace = _merged(parts, capture["capture_id"], settings)
+    if sync:
+        append_domain_barriers(trace, directory)
     trace["metadata"]["device_ids"] = [stream["device_id"] for stream in capture["devices"]]
     output = memory_capture._write_json(directory / "merged_swimlane.json", trace)
     if memory:

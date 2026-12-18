@@ -217,6 +217,8 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
         tid = _pe_tid(1, cores, pes, core, pe) if phase == "submit" else dma_lanes[core]
         where = {"pid": 1, "tid": tid, "ts": (r["monotonic_ns"] - origin) / 1000}
         source = f"GM {args['src_gm_domain_id']}" if "src_gm_domain_id" in args else f"Core {args['src_core']}"
+        if "src_device_id" in args:
+            source = f"Device {args['src_device_id']} / {source}"
         events.append(
             {
                 **where,

@@ -12,6 +12,11 @@ occupy its tail. DMA can also publish a release notification to an application
 word, which a consumer PE can observe directly. Instrumentation
 rejects a captured kernel access crossing into the calendar region.
 
+A DMA notification arrow requires an unambiguous observed transition. A
+successful kernel write overlapping the same physical Device and sync word in
+any captured stream suppresses that arrow. The measured events remain visible.
+Equal offsets on distinct Devices refer to independent words.
+
 ## Capture one execution
 
 The exchange runs a producer on Core 2 PE 2. In the cross-core case Core 6 PE 3 reads
@@ -25,12 +30,17 @@ python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
 The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
 synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
 show synchronization-word accesses as well as runtime-start, Block and explicit
-Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
+Device and same-domain cross-Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
 `wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings.
 The simulator creates an exclusive file per recording. Each PE capture lists its
 own files in `metadata.barrier_files`, so repeated submissions with the same
 dispatch fields can share a directory. The barrier's `epoch` counts rounds
-within the group.
+within the group. Version-2 records also carry the root Device and participating
+Device count. The reader reports older versions as mismatched because they
+lack the evidence needed to identify a shared round. Recapture with the
+current runtime to obtain version 2. A shared Group round joins across its parent submission; local
+Groups, startup and Block rounds keep their exact dispatch scope. The merged
+export reports shared-round completeness in `metadata.domain_barrier_evidence`.
 The merged trace marks the last arrival, separates startup from in-kernel waits and
 reports incomplete or mismatched evidence. Protected-data ordering needs data evidence as well.
 The workload declares its producer, consumer and protected region in `memory_annotations.json`.

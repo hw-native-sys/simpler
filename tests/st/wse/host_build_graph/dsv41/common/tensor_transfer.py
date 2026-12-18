@@ -10,12 +10,14 @@
 """Bounded native Tensor edges between resident producers and consumers.
 
 This backend helper has no source kernel-lib counterpart. It binds metadata;
-PTO movement remains in tensor_transfer.cpp and peer.copy_bytes. Cross-Device
-sources are published once to shared home GM and reused only after every
-consumer completion. No Worker lifecycle or payload arithmetic lives here.
+PTO movement remains in tensor_transfer.cpp and peer.copy_bytes. Consumers
+read visible SRAM directly. Only remote domains need an explicit read grant
+on a source-owned GM page. Reuse waits for every consumer completion.
 """
 
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
@@ -24,6 +26,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from .host_binding import CORE_CAPACITY, core_words, pack_cores
+from .peer_binding import _shared_home, prepare_publications, sram_visible
 
 MAX_BATCH = 80
 
@@ -120,6 +123,12 @@ class Plan:
     publications: tuple
     consumptions: tuple
     next_global_offset: int
+    domain: object = None
+
+    def bind(self, orch):
+        if self.domain is not None:
+            orch.get_domain(self.domain.ref)
+        return self
 
     @property
     def counts(self):
@@ -156,6 +165,7 @@ class Plan:
         return tuple(completions)
 
     def launch(self, orch, handles, config, *, dependencies=()):
+        self.bind(orch)
         published = self._launch_groups(orch, handles, self.publications, config, 0, dependencies)
         return self._launch_groups(orch, handles, self.consumptions, config, 1, tuple(dependencies) + published)
 
@@ -174,48 +184,108 @@ def _groups(operations):
     return tuple(groups)
 
 
-def prepare(_worker, edges, memories, *, global_offset, device_ids=(0, 1, 2, 3)):
-    """Prepare bounded descriptor metadata before orchestration starts.
-
-    The caller reserves the home-GM interval [global_offset,next_global_offset)
-    for foreign publication snapshots. Distinct Plans reserve disjoint intervals.
-    Reuse waits for every consumer completion.
-    """
-    if global_offset < 0 or global_offset % 64 or len(memories) != 4:
-        raise ValueError("resident transfer requires four home-GM views and aligned storage")
-    devices = tuple(device_ids)
-    if len(devices) != 4 or len(set(devices)) != 4 or len({device // 4 for device in devices}) != 1:
-        raise ValueError("resident transfers require four Devices in one shared home-GM domain")
-    publications, consumptions = {}, {}
-    snapshots = {}
-    cursor = global_offset
+def _validate_edges(edges, memories, devices):
     windows = {}
-
     for edge in edges:
-        source, target = edge.source, edge.target
-        if source.device_id != devices[source.child] or target.device_id != devices[target.child]:
-            raise ValueError("endpoint physical Device differs from its L3 child binding")
-        for endpoint in (source, target):
+        for endpoint in (edge.source, edge.target):
+            if endpoint.device_id != devices[endpoint.child]:
+                raise ValueError("endpoint physical Device differs from its L3 child binding")
             location = (endpoint.child, endpoint.core)
             if location not in windows:
                 windows[location] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
             window = windows[location]
+            if endpoint.address.identity.owner_instance_id != window.identity.owner_instance_id:
+                raise ValueError("resident endpoint belongs to a different Worker session")
+            endpoint.tensor()
             relative = endpoint.address.base - window.base
             if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
                 raise ValueError("resident endpoint address is outside its declared Core application SRAM")
-        if source.child == target.child:
+
+
+def reject_source_destination_overlaps(reads, writes):
+    """Check half-open byte spans on each physical Core in one Worker session.
+
+    A raw window and an allocation can name the same bytes with different
+    allocation identities. Compare addresses within the physical SRAM window.
+    """
+    destinations = {}
+    for target, offset, size in writes:
+        start = target.address.base + offset
+        destinations.setdefault((target.device_id, target.core), []).append((start, start + size))
+    indexed = {}
+    for location, spans in destinations.items():
+        spans.sort()
+        indexed[location] = ([start for start, _ in spans], list(accumulate((end for _, end in spans), max)))
+    for source, offset, size in reads:
+        location = (source.device_id, source.core)
+        if location not in indexed:
+            continue
+        start = source.address.base + offset
+        starts, ends = indexed[location]
+        stop = bisect_left(starts, start + size)
+        if stop and ends[stop - 1] > start:
+            raise ValueError("transfer Plan source and destination ranges overlap; preserve sources before writing")
+
+
+def prepare(
+    _worker,
+    edges,
+    memories,
+    *,
+    global_offset,
+    device_ids=(0, 1, 2, 3),
+    grant_allocator=None,
+):
+    """Bind source spans and reserve disjoint home-GM pages for invisible readers."""
+    if global_offset < 0 or global_offset % 64 or len(memories) != 4:
+        raise ValueError("resident transfer requires four home-GM views and aligned storage")
+    devices = tuple(device_ids)
+    if len(devices) != 4 or len(set(devices)) != 4:
+        raise ValueError("resident transfers require four distinct physical Devices")
+    edges = tuple(edges)
+    publications, consumptions = {}, {}
+    snapshots = {}
+    cursor = global_offset
+    _validate_edges(edges, memories, devices)
+    reject_source_destination_overlaps(
+        ((edge.source, 0, edge.source.nbytes) for edge in edges),
+        ((edge.target, 0, edge.target.nbytes) for edge in edges),
+    )
+    publication = None
+    source_indices = {}
+    if not _shared_home(memories) and edges:
+        sources, readers = [], []
+        for edge in edges:
+            source = edge.source
+            key = (source.child, source.core, source.address.base, source.nbytes)
+            if key not in source_indices:
+                source_indices[key] = len(sources)
+                sources.append(source)
+                readers.append(set())
+            readers[source_indices[key]].add(edge.target.device_id)
+        visible = tuple(tuple(sram_visible(memory, source) for source in sources) for memory in memories)
+        publication = prepare_publications(
+            sources, memories, readers, devices, visible, global_offset, grant_allocator=grant_allocator
+        )
+        cursor = publication.next_global_offset
+
+    for edge in edges:
+        source, target = edge.source, edge.target
+        if sram_visible(memories[target.child], source):
             consumptions.setdefault(target.child, []).append((source.tensor(), target.tensor(), target.core))
             continue
+        if publication is None:
+            raise ValueError("unreachable source SRAM requires an explicit source-GM grant")
         key = (source.child, source.core, source.address.base, source.nbytes)
         if key not in snapshots:
-            offset = cursor
-            cursor += (source.nbytes + 63) // 64 * 64
             slots = tuple(
-                (memory.get_base_addr(memory="global") + offset).tensor(shapes=(source.nbytes,), dtype=DataType.UINT8)
-                for memory in memories
+                None if address is None else address.tensor(shapes=(source.nbytes,), dtype=DataType.UINT8)
+                for address in publication.addresses[source_indices[key]]
             )
             snapshots[key] = slots
             publications.setdefault(source.child, []).append((source.tensor(), slots[source.child], source.core))
         slots = snapshots[key]
         consumptions.setdefault(target.child, []).append((slots[target.child], target.tensor(), target.core))
-    return Plan(_groups(publications), _groups(consumptions), cursor)
+    return Plan(
+        _groups(publications), _groups(consumptions), cursor, None if publication is None else publication.domain
+    )

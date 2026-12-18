@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -30,7 +31,20 @@ struct GlobalMemoryWindow {
     uint32_t domain_id;
     MemoryWindow window;
     uint64_t file_offset;
+    uint32_t read_only{};
+    uint64_t mapping_id{}, source_byte_origin{};
 };
+static_assert(std::is_trivially_copyable_v<GlobalMemoryWindow> && std::is_standard_layout_v<GlobalMemoryWindow>);
+static_assert(
+    sizeof(GlobalMemoryWindow) == 56 && offsetof(GlobalMemoryWindow, read_only) == 32 &&
+    offsetof(GlobalMemoryWindow, mapping_id) == 40 && offsetof(GlobalMemoryWindow, source_byte_origin) == 48
+);
+// An application synchronization window with physical ownership.
+struct KernelSyncWindow {
+    uint32_t device_id;
+    MemoryWindow window;
+};
+static_assert(std::is_trivially_copyable_v<KernelSyncWindow> && std::is_standard_layout_v<KernelSyncWindow>);
 struct SramRegion {
     uint64_t base;
     uint64_t capacity;
@@ -40,8 +54,8 @@ struct SramRegion {
 struct SramAllocation {
     uint64_t base;
     uint64_t bytes;
-    uint32_t owner;
-    uint32_t reserved;
+    uint32_t owner;  // Index in the execution context's complete SRAM region table.
+    uint32_t device_id;
 };
 static_assert(std::is_trivially_copyable_v<SramRegion> && std::is_standard_layout_v<SramRegion>);
 static_assert(std::is_trivially_copyable_v<SramAllocation> && std::is_standard_layout_v<SramAllocation>);
