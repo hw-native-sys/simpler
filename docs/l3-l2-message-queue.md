@@ -16,6 +16,11 @@ is no 12-scalar TaskArgs path and no decoder fallback.
 
 ## 1. Create And Bind
 
+Direct L2 queues use the same [Host route selection](direct-l2-region.md)
+as an individual Region. Pass `remote_payload` and `remote_counter` to
+`create_worker_chip_queue` to override the worker defaults. Check
+`queue.region.payload_transport` and `queue.region.counter_transport` after creation.
+
 L3 creates one queue for one chip worker:
 
 ```python

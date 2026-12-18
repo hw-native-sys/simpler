@@ -121,6 +121,8 @@ def create_worker_chip_queue(
     depth: object,
     input_arena_bytes: object,
     output_arena_bytes: object,
+    remote_payload=None,
+    remote_counter=None,
 ) -> WorkerChipQueue:
     worker = orch._worker
     worker_id = _require_worker_chip_id(worker_id)
@@ -130,6 +132,8 @@ def create_worker_chip_queue(
     host = at(root_path, HOST_CPU)
     peer = at(provider_path, DEVICE_AICPU)
     placement = _RegionTemplatePlacementRequest(
+        remote_payload=remote_payload,
+        remote_counter=remote_counter,
         members=(host, peer),
         topology=SingleOwner(provider=peer),
         slot_bindings=(

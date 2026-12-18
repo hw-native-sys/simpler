@@ -103,6 +103,15 @@ class WorkerChipOrchRegion:
         self._released = False
 
     @property
+    def counter_transport(self) -> str:
+        return self._instance.counter_transport
+
+    @property
+    def payload_transport(self) -> str:
+        """The immutable data path selected when this Region was allocated."""
+        return self._instance.payload_transport
+
+    @property
     def descriptor(self) -> WorkerChipOrchRegionDesc:
         return self._descriptor
 

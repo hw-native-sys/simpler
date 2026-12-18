@@ -3038,17 +3038,10 @@ std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
     if (!wt || wt->caps().kind != WorkerEndpointKind::REMOTE_L2) {
         throw std::runtime_error("L2 memory control requires a Direct MPI chip endpoint");
     }
-    switch (control_name) {
-    case remote_l3::ControlName::ALLOC_L2_DEVICE_BUFFER:
-    case remote_l3::ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
-    case remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER:
-    case remote_l3::ControlName::FREE_REMOTE_BUFFER:
-    case remote_l3::ControlName::COPY_TO_REMOTE:
-    case remote_l3::ControlName::COPY_FROM_REMOTE:
-        return wt->control_remote_domain(control_name, command_bytes, false);
-    default:
+    if (!remote_l3::is_l2_memory_control(control_name)) {
         throw std::runtime_error("invalid L2 memory control");
     }
+    return wt->control_remote_domain(control_name, command_bytes, false);
 }
 
 std::vector<ControlResult>

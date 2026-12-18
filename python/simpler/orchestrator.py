@@ -46,6 +46,7 @@ from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[r
 from .buffer import AddressSpace, Buffer
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
+from .region_route import Transport
 from .task_interface import (
     ArgDirection,
     CallConfig,
@@ -1007,15 +1008,36 @@ class Orchestrator:
             with self._worker._registry_lock:
                 self._worker._buffers.pop(int(host.identity.buffer_id), None)
 
-    def create_worker_chip_region(self, *, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def create_worker_chip_region(
+        self,
+        *,
+        worker_id: int,
+        payload_bytes: int,
+        counter_bytes: int,
+        remote_payload: Transport | None = None,
+        remote_counter: Transport | None = None,
+    ):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires an Orchestrator bound to a Worker")
         with self._control_admission("create_worker_chip_region"):
-            return self._worker._create_worker_chip_region(int(worker_id), int(payload_bytes), int(counter_bytes))
+            return self._worker._create_worker_chip_region(
+                int(worker_id),
+                int(payload_bytes),
+                int(counter_bytes),
+                remote_payload=remote_payload,
+                remote_counter=remote_counter,
+            )
 
     def create_worker_chip_queue(
-        self, *, worker_id: object, depth: object, input_arena_bytes: object, output_arena_bytes: object
+        self,
+        *,
+        worker_id: object,
+        depth: object,
+        input_arena_bytes: object,
+        output_arena_bytes: object,
+        remote_payload: Transport | None = None,
+        remote_counter: Transport | None = None,
     ):
         """Create an L3-L2 message queue on one NEXT_LEVEL chip worker."""
         if self._worker is None:
@@ -1028,6 +1050,8 @@ class Orchestrator:
             depth=depth,
             input_arena_bytes=input_arena_bytes,
             output_arena_bytes=output_arena_bytes,
+            remote_payload=remote_payload,
+            remote_counter=remote_counter,
         )
 
     # ------------------------------------------------------------------

@@ -44,6 +44,14 @@ endif()
 # Include Python bindings
 add_subdirectory(python/bindings)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(URMA_INCLUDE_DIR ub/umdk/urma/urma_api.h)
+    find_library(URMA_LIBRARY urma)
+    if(URMA_INCLUDE_DIR AND URMA_LIBRARY)
+        add_subdirectory(tools/region_urma)
+    endif()
+endif()
+
 # Compiler sanitizer for host-compiled targets (sim runtime/kernels and the
 # onboard host runtime). Default `none`. Preset (asan/ubsan/tsan) or a raw
 # -fsanitize token list. Enable at `pip install` time via

@@ -144,6 +144,8 @@ class ControlName(enum.IntEnum):
     IMPORT_HOST_FD = 48
     RELEASE_HOST_FD = 49
     ALLOC_SHARED_L2_DEVICE_BUFFER = 50
+    OPEN_L2_REGION = 51
+    CLOSE_L2_REGION = 52
 
 
 class RemoteRegistryTarget(enum.IntEnum):

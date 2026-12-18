@@ -316,8 +316,10 @@ class EndpointRegistry:
                 self.registry_epoch,
             ):
                 raise ValueError("MPI endpoint record does not belong to this registry identity")
-            self._parse(view.owner_path)
-            rank_path = _format_worker_path(3, parent_path=view.owner_path, index=view.worker_id)
+            owner_level = self._parse(view.owner_path).segments[-1].level
+            rank_path = _format_worker_path(
+                2 if owner_level == 3 else 3, parent_path=view.owner_path, index=view.worker_id
+            )
             if record.path != rank_path and not record.path.startswith(rank_path + "/"):
                 raise ValueError("MPI session view does not match its endpoint path")
             session_key = (view.owner_path, view.session_id)

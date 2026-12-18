@@ -1540,6 +1540,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     if inner_worker.level == 2 and isinstance(manifest.get("mpi_worker_path"), str):
         inner_worker._mpi_host_leaf = True  # noqa: SLF001
     stage = _HostStage(inner_worker, manifest.get("mpi_local_stage") is True)
+    from .remote_region import DirectRegionStore  # noqa: PLC0415
+
+    regions = DirectRegionStore(manifest)
     task_admission_closed = False
     staging_drained = False
     try:
@@ -1705,6 +1708,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise KeyError("PREPARE_CALLABLE digest is not committed in dispatcher registry")
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name in (ControlName.OPEN_L2_REGION, ControlName.CLOSE_L2_REGION):
+                        if inner_worker.level != 2:
+                            raise ValueError("Region control requires an L2 endpoint")
+                        result = regions.control(control.control_name, control.control_version, control.command_bytes)
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name in (
                         ControlName.ALLOC_L2_DEVICE_BUFFER,
@@ -2329,7 +2339,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         drained_tokens.update(dict.fromkeys(staged))
                         staging_drained = drain_staged()
                         if (
-                            inner_worker._global_node_domains  # noqa: SLF001
+                            regions
+                            or inner_worker._global_node_domains  # noqa: SLF001
                             or inner_worker._mpi_native_contexts  # noqa: SLF001
                             or inner_worker._buffer_exports  # noqa: SLF001
                             or any(entry.export_leases for entry in buffers.values())
@@ -2378,36 +2389,49 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 payload = encode_completion(header.sequence, 1, _format_remote_error(context, exc))
             send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
-        drain_staged()
-        if stage.fd.link is not None:
-            stage.fd.link.close()
-        # Imported buffers remain registered on the inner Worker through its native drain.
-        if stage.views and not terminate_endpoint:
-            try:
-                stage.close()
-            except Exception as exc:
-                if cleanup_errors is None:
-                    raise
-                cleanup_errors.append(exc)
-        for key, entry in list(buffers.items()):
-            if (
-                entry.released
-                and entry.owner is inner_worker
-                and isinstance(entry.data, Buffer)
-                and entry.data.address_space == AddressSpace.DEVICE
-            ):
-                # A native release may have completed before its failure was reported. The
-                # closing L2 allocator sweeps its own remaining allocations without replaying a VA.
-                continue
-            try:
-                entry.close(unlink=len(key) == 2)
-            except BaseException as exc:
-                if cleanup_errors is None:
-                    raise
-                cleanup_errors.append(exc)
-        buffers.clear()
-        with _INNER_HANDLE_LOCK:
-            _INNER_HANDLES.clear()
+        _close_command_resources(
+            inner_worker, regions, drain_staged, stage, terminate_endpoint, buffers, cleanup_errors
+        )
+
+
+def _close_command_resources(inner_worker, regions, drain_staged, stage, terminate_endpoint, buffers, cleanup_errors):
+    cleanup_failures = cleanup_errors if cleanup_errors is not None else []
+    if regions:
+        inner_worker._abandoned_regions = regions
+        try:
+            regions.abandon()
+        except Exception as exc:
+            cleanup_failures.append(exc)
+        else:
+            cleanup_failures.append(RuntimeError("remote Region cleanup unconfirmed at L2 shutdown"))
+    drain_staged()
+    if stage.fd.link is not None:
+        stage.fd.link.close()
+    # Imported buffers remain registered on the inner Worker through its native drain.
+    if stage.views and not terminate_endpoint:
+        try:
+            stage.close()
+        except Exception as exc:
+            cleanup_failures.append(exc)
+    for key, entry in list(buffers.items()):
+        if (
+            entry.released
+            and entry.owner is inner_worker
+            and isinstance(entry.data, Buffer)
+            and entry.data.address_space == AddressSpace.DEVICE
+        ):
+            # A native release may have completed before its failure was reported. The
+            # closing L2 allocator sweeps its own remaining allocations without replaying a VA.
+            continue
+        try:
+            entry.close(unlink=len(key) == 2)
+        except BaseException as exc:
+            cleanup_failures.append(exc)
+    buffers.clear()
+    with _INNER_HANDLE_LOCK:
+        _INNER_HANDLES.clear()
+    if cleanup_errors is None and cleanup_failures:
+        raise cleanup_failures[0]
 
 
 def run_session(

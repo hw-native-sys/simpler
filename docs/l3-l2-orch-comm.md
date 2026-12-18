@@ -47,8 +47,9 @@ region.free()
 
 The L3 handle exposes `descriptor_scalars`, `payload_write`, `payload_read`,
 `counter(offset)`, and `free`. Payload operations copy contiguous bytes between
-the caller's Host buffer and the region payload range. The steady-state data
-path runs in the L3 Host process on both simulation and onboard platforms.
+the caller's Host buffer and the region payload range. Direct MPI endpoints use
+[Host routing](direct-l2-region.md) and keep the allocations on the L2.
+The following mapping details describe the mailbox path.
 Simulation uses POSIX shared memory. On hardware the Host imports the child’s
 payload and counter ranges through separate VMM shareable handles. It transfers
 payload bytes with ACL copies. Counter handles expose `notify`, `test`, and
@@ -135,7 +136,8 @@ checks determine descriptor validity.
 
 ## 3. Control Path
 
-The lifecycle control path carries one delegated-region control command over the
+Direct L2 uses [OPEN and CLOSE](remote-l3-worker-design/protocol.md#direct-l2-region-controls).
+The mailbox lifecycle path carries one delegated-region control command over the
 existing worker mailbox. The operation — allocate or release — is a field of the
 envelope rather than a separate command number, and request and reply share a
 single staging buffer, so the reply overwrites the request in place and its
