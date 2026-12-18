@@ -401,7 +401,8 @@ inline int publish_calendar_state(
     };
     std::vector<CalendarEvent> calendar_events;
     const bool log_cache_events = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
-    RangeCalendarImage calendar;
+    std::shared_ptr<const RangeCalendarImage> cached_calendar;
+    RangeCalendarImage owned_calendar;
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
         worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
@@ -433,7 +434,7 @@ inline int publish_calendar_state(
         const auto *phase_group = api->calendar_phase_group();
         const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
         std::optional<uint64_t> outer_signature_id;
-        if (use_ordinary_cache &&
+        if (use_ordinary_cache && !phases.empty() &&
             (phase_group != nullptr || std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
                  return phase.invocation < 0;
              }))) {
@@ -456,6 +457,8 @@ inline int publish_calendar_state(
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
+        bool has_plan_eviction_gen = false;
+        uint64_t plan_eviction_gen = 0;
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -517,6 +520,10 @@ inline int publish_calendar_state(
             if (log_cache_events) event.key_id = calendar_key_id(key);
             std::unique_lock<std::mutex> lock(cache->mutex);
             if (const auto *found = cache->plans.find_and_touch(key); found != nullptr) {
+                if (!has_plan_eviction_gen) {
+                    plan_eviction_gen = cache->plan_eviction_generation;
+                    has_plan_eviction_gen = true;
+                }
                 entry.plan = found->plan;
                 event.status = "HIT";
                 continue;
@@ -563,14 +570,17 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_cached_range_calendar(
-                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
+        if (!build_cached_range_calendar_shared(
+                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &cached_calendar,
+                &owned_calendar, api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get(),
+                has_plan_eviction_gen ? &plan_eviction_gen : nullptr
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
+
+    const RangeCalendarImage &calendar = cached_calendar ? *cached_calendar : owned_calendar;
 
     // The launch packet places the Graph section before the task image.
     if (graph.section_bytes != 0) {
@@ -722,12 +732,15 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
+    std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
     for (size_t id = task_count; id < copy_offsets.size(); ++id) {
         if (copy_offsets[id] == 0) continue;
         const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch);
-        auto patch = calendar.load<CalendarDispatchPatch>(offset);
+        CalendarDispatchPatch patch{};
+        std::memcpy(&patch, host_calendar + offset, sizeof(patch));
         patch.argument_replica_base = device_base + copy_offsets[id];
-        calendar.store(offset, patch);
+        std::memcpy(host_calendar + offset, &patch, sizeof(patch));
     }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
@@ -830,13 +843,13 @@ inline int publish_calendar_state(
                 HostPhaseKind::Count, {}
             );
         }
-        if (!bind_range_calendar(calendar, layout, host_base, notifications.addresses)) {
+        if (!bind_range_calendar_to_buffer(
+                calendar, layout, host_base, host_calendar, calendar_upload, notifications.addresses
+            )) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
-        auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
-        std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
         runtime->add_pending_metadata(
             static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
             HostPhaseKind::Count, {}
@@ -866,9 +879,10 @@ inline int publish_calendar_state(
             fusion_counts[3], fusion_counts[4]
         );
         if (collect_sample) {
+            always_assert(!cached_calendar);
             runtime->on_pending_execution_complete(
                 [sample_owner = std::move(sample_owner), training = std::move(training),
-                 offsets = std::move(calendar.sample_offsets), timings_base = device_base + calendar_offset,
+                 offsets = std::move(owned_calendar.sample_offsets), timings_base = device_base + calendar_offset,
                  completed = device_base + layout.control_offset +
                              offsetof(PercounterControl, calendar_sample_complete)](const HostApi &run_api) {
                     uint32_t ready = 0;

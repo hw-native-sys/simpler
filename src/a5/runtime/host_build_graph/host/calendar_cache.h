@@ -737,8 +737,13 @@ struct CalendarCache {
     // rolled-back or replaced training plans.
     PhaseTemplatePool phase_templates;
 
+    // Incremented under mutex whenever any cached plan is evicted, replaced, or rolled back.
+    // Allows lock-free range-image assembly to detect concurrent plan eviction before writeback.
+    uint64_t plan_eviction_generation{0};
+
     // Caller holds mutex.
     void erase_cached_for_plan(const CalendarPlan *plan) {
+        ++plan_eviction_generation;
         phase_templates.erase(
             std::remove_if(
                 phase_templates.begin(), phase_templates.end(),
@@ -861,10 +866,14 @@ inline CalendarKey make_calendar_key(
     const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
 ) {
     const auto &args = runtime.get_orch_args();
-    CalendarKey key{
-        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())
-    };
+    CalendarKey key;
+    key.reserve(
+        4 + static_cast<size_t>(args.scalar_count()) + static_cast<size_t>(args.tensor_count()) * 8 + tasks.size() * 16
+    );
+    key.insert(
+        key.end(), {static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
+                    static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())}
+    );
     append_calendar_argument_key(
         key, args.scalar_count(), args.tensor_count(),
         [&](int32_t i) {
