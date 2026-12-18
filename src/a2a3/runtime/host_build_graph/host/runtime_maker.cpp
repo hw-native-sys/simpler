@@ -88,7 +88,6 @@
 #include "utils/retained_temp_bump.h"
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
-#include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
 // This file returns both kinds of negative status — a latched device code
@@ -403,14 +402,6 @@ static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, S
 
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
     return runtime_status_from_error_code(sched_error_code);
-}
-
-static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
-    const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases(), api);
-    LOG_DEBUG(
-        "Released tensor leases: freed=%d buffer_noop=%d external_noop=%d", counts.freed, counts.buffer_noop,
-        counts.external_noop
-    );
 }
 
 namespace {
@@ -1476,9 +1467,7 @@ extern "C" int bind_callable_to_runtime_impl(
         // tensor entries). Anything not provably IN keeps the safe default of
         // copying back.
         bool needs_copy_back = !read_only;
-        runtime->tensor_leases().push_back(
-            {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
-        );
+        runtime->tensor_leases().push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
@@ -1508,8 +1497,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     auto plan = std::make_shared<HostPreparePlan>();
     plan->staging_bytes = RetainedTempBump::allocation_bytes(staging.retained_bytes);
-    size_t staging_capacity = 0;
-    api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
+    plan->staging_backing = bump.backing();
     DeviceArena &host_arena = plan->host_arena;
     RuntimeArenaLayout &layout = plan->layout;
 
@@ -1710,7 +1698,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
-    release_run_tensor_leases(runtime, api);
+    runtime->tensor_leases().clear();
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
     // before replaying the active callable's addresses. The chip-callable device
     // buffer behind those addresses is pool-managed by DeviceRunner (keyed by
@@ -1801,7 +1789,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
             // Read-only INPUT tensors were uploaded H2D but the kernel never
             // wrote them — copying them back (potentially ~GB) is pure waste.
-            // They are still released through release_kind below.
             if (!lease.needs_copy_back) {
                 LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
                 continue;

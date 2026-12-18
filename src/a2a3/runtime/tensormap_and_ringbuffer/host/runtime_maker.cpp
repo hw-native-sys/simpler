@@ -31,8 +31,7 @@
  *     are skipped). Releases nothing
  *
  * release_run_bindings_impl:
- *   - Releases the run's leases. The slices are no-ops: the retained buffer
- *     outlives the run and is freed once at Worker finalization.
+ *   - Clears the run's transfer records. The platform owns the staging block.
  */
 
 #include <stddef.h>
@@ -72,7 +71,6 @@
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
 #include "utils/tensor_lease_copy_in.h"
-#include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
 // This file returns both kinds of negative status — a latched device code
@@ -271,14 +269,6 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
     return runtime_status_from_error_codes(orch_error_code, sched_error_code);
-}
-
-static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
-    const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases_, api);
-    LOG_DEBUG(
-        "Released tensor leases: freed=%d buffer_noop=%d external_noop=%d", counts.freed, counts.buffer_noop,
-        counts.external_noop
-    );
 }
 
 /**
@@ -501,9 +491,7 @@ static bool copy_in_device_args(
         // tensor entries). Anything not provably IN keeps the safe default of
         // copying back.
         bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases_.push_back(
-            {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
-        );
+        runtime->tensor_leases_.push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
@@ -654,7 +642,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     auto bind_cleanup = RAIIScopeGuard([&]() {
         runtime->scope_stats_capacity_ = {};
-        release_run_tensor_leases(runtime, api);
+        runtime->tensor_leases_.clear();
     });
 
     ChipStorageTaskArgs device_args;
@@ -714,7 +702,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("release_run_bindings_impl: null runtime or HostApi");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    release_run_tensor_leases(runtime, api);
+    runtime->tensor_leases_.clear();
     return 0;
 }
 
@@ -831,7 +819,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
             // Read-only INPUT tensors were uploaded H2D but the kernel never
             // wrote them — copying them back (potentially ~GB) is pure waste.
-            // They are still released through release_kind below.
             if (!lease.needs_copy_back) {
                 LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
                 continue;
