@@ -81,7 +81,7 @@ public:
     }
     static bool claim_shutdown(SchedulerContext &ctx, int32_t lane) { return ctx.begin_emergency_shutdown(lane); }
     static void latch(SharedMemoryHeader &header, int32_t lane, int32_t code) {
-        EXPECT_TRUE(SchedulerContext::latch_scheduler_error(&header, lane, code));
+        EXPECT_TRUE(latch_scheduler_error(&header, lane, code));
     }
     static int32_t deadline(SchedulerContext &ctx, int32_t lane, SharedMemoryHeader &header, Runtime &runtime) {
         return ctx.handle_timeout_exit(lane, &header, &runtime, 1, 0, 0);

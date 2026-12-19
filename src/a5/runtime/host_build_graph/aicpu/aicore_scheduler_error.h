@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "host_build_graph/runtime_status.h"
+#include "runtime_status/scheduler_error.h"
 #include "scheduler/scheduler_graph.h"
 
 inline int32_t aicore_scheduler_runtime_error_code(uint64_t scheduler_error) {
@@ -34,10 +35,6 @@ inline int32_t aicore_scheduler_runtime_error_code(uint64_t scheduler_error) {
 }
 
 inline bool latch_aicore_scheduler_runtime_error(std::atomic<int32_t> *sched_error_code, uint64_t scheduler_error) {
-    if (sched_error_code == nullptr || scheduler_error == 0) return false;
-    int32_t expected = SIMPLER_ERROR_NONE;
-    return sched_error_code->compare_exchange_strong(
-        expected, aicore_scheduler_runtime_error_code(scheduler_error), std::memory_order_acq_rel,
-        std::memory_order_acquire
-    );
+    return sched_error_code != nullptr &&
+           try_latch_runtime_error(*sched_error_code, aicore_scheduler_runtime_error_code(scheduler_error));
 }

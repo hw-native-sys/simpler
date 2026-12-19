@@ -415,7 +415,7 @@ void SchedulerContext::log_shutdown_stall_snapshot(
     }
 }
 
-SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() const {
+StallClassification SchedulerContext::classify_stall_reason() const {
     StallClassification cls{};
     cls.stuck_task_id = TaskId::invalid();
     cls.stuck_core = -1;
@@ -790,6 +790,7 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
         if (core_id < 0 || core_id >= cores_total_num_) continue;
         const uint64_t reg_addr = core_exec_states_[core_id].reg_addr;
         if (reg_addr == 0) continue;
+        core_publications_[core_id].close();
         claimed_ids[count] = core_id;
         targets[count] = {reg_addr, &runtime->get_teardown_gates()[core_id], &runtime->get_workers()[core_id].exit_ack};
         ++count;
@@ -1510,6 +1511,8 @@ int32_t SchedulerContext::pre_handshake_init(
 
     // Zero all per-core execution state before handshake
     memset(core_exec_states_, 0, sizeof(core_exec_states_));
+    for (auto &publication : core_publications_)
+        publication.reset();
     memset(retirement_state_, 0, sizeof(retirement_state_));
     retirement_error_.store(0, std::memory_order_relaxed);
 
@@ -1791,6 +1794,7 @@ void SchedulerContext::deinit() {
 void SchedulerContext::bind_runtime(RuntimeContext *rt) {
     rt_ = rt;
     sched_ = &rt->scheduler;
+    sched_->core_publications = core_publications_;
 }
 
 void SchedulerContext::wait_for_orchestration_done_before_dispatch(Runtime *runtime, int32_t thread_idx) {
@@ -1838,7 +1842,10 @@ void SchedulerContext::on_orchestration_done(
         orch_err = sched_->sm_header->orch_error_code.load(std::memory_order_acquire);
     }
     if (orch_err != SIMPLER_ERROR_NONE) {
-        emergency_shutdown(runtime, -1);
+        // This is the orchestrator, not an owner paused in its dispatch loop.
+        handle_failure(
+            runtime, -1, simpler::tmr::SharedFailure{simpler::tmr::SharedFailure::Source::Orchestrator, orch_err}
+        );
     }
 
 #if SIMPLER_DFX
@@ -1853,4 +1860,20 @@ void SchedulerContext::on_orchestration_done(
         }
     }
 #endif
+}
+
+void SchedulerContext::retire_after_failure(
+    Runtime *runtime, int32_t thread_idx, const simpler::tmr::Failure &failure
+) {
+    if (const auto *timeout = std::get_if<simpler::tmr::ProgressTimeout>(&failure)) {
+        handle_timeout_exit(
+            thread_idx, timeout->header, runtime, timeout->idle_iterations, timeout->last_progress_count
+#if SIMPLER_DFX
+            ,
+            get_sys_cnt_aicpu()
+#endif
+        );
+        return;
+    }
+    emergency_shutdown(runtime, thread_idx);
 }

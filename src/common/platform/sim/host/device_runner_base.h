@@ -23,6 +23,8 @@
  */
 
 #pragma once
+
+#include "sim_run_completion.h"
 #include "host/aligned_image_storage.h"
 
 #include <dlfcn.h>
@@ -872,6 +874,28 @@ public:
         const DfxRunConfig &dfx, uint32_t pipeline_slot, bool device_execution_complete, bool device_producers_stopped,
         uint64_t dfx_recording_key
     );
+
+    // Join the producers before reading their execution result or collecting diagnostics.
+    template <typename Join, typename Diagnostics>
+    DrainOutcome drain_simulated_run(
+        PreparedExecution &prepared, const simpler::common::sim_host::SimRunCompletion &completion, Join &&join,
+        Diagnostics &&diagnostics
+    ) {
+        prepared.stop_run_producers(join);
+        if (!prepared.producers_stopped()) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
+        const int device_rc = completion.first_error();
+        // Producer exit belongs to this execution even if exporting diagnostics fails.
+        int diagnostics_rc = PTO_RUNTIME_ERR_INTERNAL;
+        try {
+            diagnostics_rc = diagnostics(device_rc);
+        } catch (...) {
+            LOG_ERROR(
+                "Sim diagnostics threw after joining run %llu (device_rc=%d)",
+                static_cast<unsigned long long>(prepared.dfx_recording_key), device_rc
+            );
+        }
+        return {device_rc, diagnostics_rc, true};
+    }
 
     // Joining the producer threads permits releasing the bank. Only a
     // completed execution permits consuming the terminal snapshot.

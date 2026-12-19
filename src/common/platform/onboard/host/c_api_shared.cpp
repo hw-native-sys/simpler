@@ -3000,6 +3000,7 @@ static int wait_native_run_result(DeviceContextHandle ctx, RuntimeHandle runtime
         }
     } catch (...) {
         quarantine_undrained_run(*state->runner, drain.device_rc);
+        if (state->completion_rc == 0) state->completion_rc = drain.device_rc;
         LOG_ERROR("simpler_wait_run: drain threw (%s)", state->trace_attrs);
         return drain.device_rc;
     }
