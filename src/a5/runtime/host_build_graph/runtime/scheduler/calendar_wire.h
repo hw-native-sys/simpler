@@ -239,8 +239,8 @@ inline bool percounter_window_row(const CalendarExecutionRow &row) {
     return (row.flags & CALENDAR_EXEC_WINDOW) && !row.wait_count;
 }
 
-// An ordinary same-engine exit can resume window binding at a new
-// hardware entry. A MIX exit prepares the next call individually.
+// An ordinary same-engine exit can resume window binding at any following
+// window-eligible row. A MIX exit prepares the next call individually.
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
@@ -254,8 +254,7 @@ calendar_resume_window(CalendarBarrierKind kind, bool cube, const __gm__ Calenda
 #else
 inline bool calendar_resume_window(CalendarBarrierKind kind, bool cube, const CalendarExecutionRow &next) {
 #endif
-    return kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector) &&
-           (next.flags & CALENDAR_EXEC_BARRIER_RECEIVE) && percounter_window_row(next);
+    return kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector) && percounter_window_row(next);
 }
 
 #if defined(__CCE_AICORE__)

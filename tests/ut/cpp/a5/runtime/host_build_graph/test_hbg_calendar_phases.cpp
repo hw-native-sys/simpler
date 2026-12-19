@@ -5495,5 +5495,51 @@ TEST(CalendarPhases, AdvanceSeenEpochBaseHandlesMonotonicityResizeAndWraparound)
     EXPECT_EQ(seen_base, 5U);
 }
 
+TEST(CalendarPhases, CalendarResumeWindowAllowsSameEngineExitWithoutEntryBarrier) {
+    CalendarExecutionRow next_win{};
+    next_win.flags = CALENDAR_EXEC_WINDOW | CALENDAR_EXEC_ZERO_MIX_DELTA | CALENDAR_EXEC_COMPLETION_BARRIER;
+    next_win.wait_count = 0;
+
+    // Exit-only Vector/Cube window row (no CALENDAR_EXEC_BARRIER_RECEIVE) resumes window execution.
+    EXPECT_TRUE(calendar_resume_window(CalendarBarrierKind::Vector, false, next_win));
+    EXPECT_TRUE(calendar_resume_window(CalendarBarrierKind::Cube, true, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Vector, true, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Cube, false, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Mix, false, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Mix, true, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::CubeToMix, true, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::VectorToMix, false, next_win));
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::None, false, next_win));
+
+    // Entry-barrier window rows continue to resume same-engine window execution.
+    CalendarExecutionRow next_entry = next_win;
+    next_entry.flags |= CALENDAR_EXEC_BARRIER_RECEIVE;
+    EXPECT_TRUE(calendar_resume_window(CalendarBarrierKind::Vector, false, next_entry));
+    EXPECT_TRUE(calendar_resume_window(CalendarBarrierKind::Cube, true, next_entry));
+
+    // Slow rows (wait_count != 0 or WINDOW flag cleared) never resume window execution.
+    CalendarExecutionRow next_slow = next_win;
+    next_slow.wait_count = 1;
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Vector, false, next_slow));
+    next_slow.wait_count = 0;
+    next_slow.flags &= ~CALENDAR_EXEC_WINDOW;
+    EXPECT_FALSE(calendar_resume_window(CalendarBarrierKind::Cube, true, next_slow));
+
+    // Confirm exit deferral and successor preparation eligibility across barrier kinds and next-row constraints.
+    EXPECT_TRUE(calendar_can_prepare_successor(CalendarBarrierKind::Cube));
+    EXPECT_TRUE(calendar_can_prepare_successor(CalendarBarrierKind::Vector));
+    EXPECT_TRUE(calendar_can_prepare_successor(CalendarBarrierKind::Mix));
+    EXPECT_FALSE(calendar_can_prepare_successor(CalendarBarrierKind::CubeToMix));
+    EXPECT_FALSE(calendar_can_prepare_successor(CalendarBarrierKind::VectorToMix));
+    EXPECT_FALSE(calendar_can_prepare_successor(CalendarBarrierKind::None));
+
+    EXPECT_TRUE(calendar_can_defer_mix_exit(0U, false, false));
+    EXPECT_TRUE(calendar_can_defer_mix_exit(0U, true, false));
+    EXPECT_FALSE(calendar_can_defer_mix_exit(1U, false, false));
+    EXPECT_FALSE(calendar_can_defer_mix_exit(CALENDAR_MIX_PREFIX, false, false));
+    EXPECT_TRUE(calendar_can_defer_mix_exit(CALENDAR_MIX_PREFIX, true, false));
+    EXPECT_FALSE(calendar_can_defer_mix_exit(0U, false, true));
+}
+
 }  // namespace
 }  // namespace simpler::percounter
