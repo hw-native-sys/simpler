@@ -275,15 +275,6 @@ acquire_graph_staging(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, si
     );
 }
 
-static int publish_graph_section(
-    void *runner_ctx, uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
-) {
-    if (runner_ctx == nullptr) return -1;
-    return guarded_runner_call<&WseHostRunner::publish_graph_section>(
-        runner_ctx, -1, pipeline_slot, bytes, length, source_out, base_out
-    );
-}
-
 static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
@@ -430,7 +421,7 @@ static const HostApiOps g_host_api_ops = {
     .set_retained_temp_buffer = set_retained_temp_buffer,
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
-    .publish_graph_section = publish_graph_section,
+    .publish_graph_section = nullptr,
     .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,

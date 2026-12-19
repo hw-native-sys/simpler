@@ -26,7 +26,7 @@ the multi-round statistics described below.
 | `args` | copying readable caller tensors in H2D into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. On A2/A3 HBG Program runs with a managed workspace and diagnostics disabled, each call stages read-only H2D inputs in a separate workspace block instead, and the retained buffer grows only to the writable H2D high-water. The buffers are reused, so a steady-state workload allocates no device memory here |
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
 | `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
-| `graph_pack` | assembling this run's Graph image section in `bind_recorded_graphs` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Graph |
+| `graph_pack` | Preparing Graphs in `bind_recorded_graphs`. A2/A3 packs a framed section for the AICPU launch package. A5 retains a Host snapshot and publishes its resident scheduler image later. WSE builds scheduler templates directly from recordings. This phase excludes Graph task binding and H2D. It is absent when there is no Graph |
 | `image_stage` | Onboard runtimes snapshot prerequisites and the compact execution image into run-owned host metadata. Device transfers occur outside this segment. CPU transports without a staging callback copy synchronously here |
 | `arena_h2d` | historical synchronous H2D of the arena's copied zone and shared-memory image; retained for old traces, not emitted by the current image-staging path |
 | `host_view_close` | dropping the explicit HOST/NONE access registrations after host orchestration and recorder completion; no mapping or device-copy fallback is performed. Historical `count`, `bytes`, and `devcopy` attributes are no longer emitted |
@@ -35,9 +35,10 @@ The parser's **control plane** label is the instrumented subtotal
 `host_orch + graph_pack + image_stage` for current logs (historical logs use
 `arena_h2d` instead), not the complete cost between "the
 caller's data is in place" and "the device can start". `bind_recorded_graphs`
-runs after the `BindHostOrch` span ends: its Graph task binding is outside all
-three segments, while its staging growth, header writes and spill copies are now
-inside `graph_pack`. The A5/A2A3 tensor heap planner and A5 resident scheduler
+runs after the `BindHostOrch` span ends. Graph task binding falls outside all
+three segments. `graph_pack` includes staging growth and, on A2/A3 and A5,
+header writes and spill copies. On WSE it includes building the templates.
+The A5/A2A3 tensor heap planner and A5 resident scheduler
 preparation and publication also have no dedicated segment. These costs still
 exist; the subtotal does not measure them. The < 1 ms target for the complete
 control plane cannot be accepted from this subtotal alone.
@@ -246,16 +247,19 @@ invocation. The process ID keeps ranks that write to one stream distinct. Sum th
 and take the minimum of those sums. Never sum minima taken across binds; that
 total belongs to no bind and can point the wrong way (see below).
 
-**`spilled=` should be 0 on every bind but the first.** It counts the framed Graph images the recorders could not build inside the retained staging, which
-`bind_recorded_graphs` copies into staging before publication. The count is
-reported on `graph_pack`, and that host copy is inside its timing window.
-The first bind of a process has nothing retained and so spills all of them; a later bind that still spills means the run's
-Graphs outgrew the high-water mark the previous one left, and the copies are
-back. It is not spelled `copied=` on purpose: on `image_stage` that name means a
-zone, not a count.
+**`spilled=` counts recordings that did not fit in retained storage.**
+A cold slot starts empty. Repeating the same workload on that slot should
+bring the count to zero. A later bind can spill again if it introduces more
+or larger recordings.
 
-**A segment's `bytes=` describes its named operation, not a total transfer
-counter.** `graph_pack` counts the framed Graph images it packs. `image_stage`'s
+- A2/A3 and A5 copy spilled recordings into staging during `graph_pack`.
+  Its `bytes=` includes Graph headers and alignment.
+- WSE builds each scheduler template from the recording in place or from
+  its spill buffer. Once the templates own the bytes, WSE can grow the
+  recorder arena for the next bind. Here `bytes=` counts aligned recording
+  bytes without Graph framing. Repeated invocations share one template.
+
+**Read `bytes=` in the context of its segment.** `image_stage`'s
 `bytes=` describes the main image, partitioned by `copied=` and `sm=`; prerequisite
 metadata can also be snapshotted in the interval but is not part of that image
 size. On A5 the private upload includes prerequisites and excludes the
@@ -333,7 +337,7 @@ segment's scope has moved twice, and a log carries only the name. At #2353 the
 segment was called `graph_upload` and changed from Graph image packing/binding
 plus H2D to just the publication copy, leaving packing outside `host_orch`,
 `graph_upload` and `arena_h2d` — it had not disappeared or moved into another
-one of those segments. Today's `graph_pack` measures packing only. A2/A3
+one of those segments. On Ascend, today's `graph_pack` measures packing only. A2/A3
 delivers Graph images in the AICPU launch arguments. A5 stages its scheduler
 image separately. The segment has held three different scopes, and the
 parser, which matches names, can detect none of them. Across either boundary,
@@ -560,8 +564,8 @@ meant to outlive it.
 † The total and three upload rows use the measurement scopes and segment names at
 that commit. Before the upload was restructured, `graph_upload`'s `bytes=` also
 counted the Graph submission block, `sm_h2d` was still a copy of its own, and
-`arena_h2d` was the copied zone alone. Today `graph_pack` counts only the
-framed Graph images. `image_stage` accounts for the compact execution image,
+`arena_h2d` was the copied zone alone. On Ascend, `graph_pack` now counts
+only the framed Graph images. `image_stage` accounts for the compact execution image,
 including its shared-memory region. Neither `sm_h2d` nor `arena_h2d` is emitted.
 The segment names, the byte accounting and the timing boundaries have
 all changed, so no row here is comparable to a current reading of the

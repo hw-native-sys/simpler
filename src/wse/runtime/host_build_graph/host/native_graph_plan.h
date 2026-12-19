@@ -30,17 +30,15 @@ struct NativeGraphPlan {
     std::vector<uint16_t> sinks;
     uint64_t args_bytes{0};
     uint64_t execution_count{0};
-    bool resident_supported{true};
 };
 
-// Invalid input leaves out unchanged. Legal shapes not currently supported by
-// the resident executor still receive full validation before fallback is chosen.
+// A valid template owns its image independently of the recorder's storage.
+// Invalid input leaves out unchanged.
 bool native_graph_plan_template(
     const void *image, size_t bytes, uint64_t graph_key, NativeGraphPlan *out, std::string *error
 );
 
 struct NativeGraphHostPlan {
-    std::vector<std::byte> legacy_section;
     std::vector<NativeGraphPlan> templates;
     std::vector<SchedulerNodeBinding> bindings;
     std::vector<int64_t> completion_refs;

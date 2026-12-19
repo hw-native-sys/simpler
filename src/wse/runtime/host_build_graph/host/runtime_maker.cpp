@@ -44,7 +44,6 @@
 #include "dso.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
-#include "host_build_graph/graph_execution.h"
 #include "native_graph_plan.h"
 #include "calendar_plan.h"
 #include "scheduler/scheduler_graph.h"
@@ -347,178 +346,94 @@ struct HostOrchEntryPoints {
 // an index from its own block. The bytes the host wrote are therefore the bytes
 // the device schedules, with no on-device or pre-copy pointer fixup.
 
-// Counts distinct Graph objects and packed bytes, including alignment.
-// Replay can create more Graph tasks than Graphs; fallback objects require copying.
-struct GraphImageUploads {
-    size_t count;
-    uint64_t bytes;
-    size_t spilled;
-};
-
-// Bind each outer Graph task to its Graph. Recorders build into retained staging;
-// headers and fallback objects are copied before the used prefix is published.
+// Native templates own the recorded images until the scheduler image is built.
 bool bind_recorded_graphs(
-    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, GraphImageUploads *uploads,
-    NativeGraphHostPlan *native_plan, int32_t total_tasks
+    const HostApi *api, GraphHostState &graph_state, NativeGraphHostPlan *native_plan, int32_t total_tasks
 ) {
-    *uploads = GraphImageUploads{};
-    *native_plan = NativeGraphHostPlan{};
-    std::unordered_map<uint64_t, uint32_t> template_indices;
-    std::vector<uint32_t> invocation_templates;
-    if (graph_host_upload_count(graph_state) != 0)
-        invocation_templates.resize(static_cast<size_t>(total_tasks), SCHEDULER_NATIVE_NO_INSTANCE);
     const size_t count = graph_host_upload_count(graph_state);
-    std::vector<GraphHostImage> graphs = graph_host_images(graph_state);
-    const auto align_up = [](size_t value) {
-        return (value + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1);
-    };
-    struct PackedGraphImage {
-        size_t object_offset;   // of the object's header, from the block base
-        size_t image_bytes;     // the recorded Graph without its frame
-        const std::byte *copy;  // the image to copy in, or nullptr when built in place
-    };
-    std::unordered_map<uint64_t, PackedGraphImage> packed;
-    // Objects the recorders built already occupy the arena's used prefix at the
-    // offsets they claimed, so the block starts out that long and the rest are
-    // appended past them.
-    size_t block_bytes = graph_host_arena_used(graph_state);
-    for (const GraphHostImage &entry : graphs) {
-        if (entry.bytes < sizeof(Graph)) continue;
-        if (entry.spill == nullptr) {
-            packed.emplace(entry.graph_key, PackedGraphImage{entry.object_offset, entry.bytes, nullptr});
-            continue;
-        }
-        const size_t object_offset = block_bytes;
-        block_bytes += align_up(sizeof(GraphImageHeader) + entry.bytes);
-        packed.emplace(entry.graph_key, PackedGraphImage{object_offset, entry.bytes, entry.spill});
-        uploads->spilled++;
-    }
-
-    // Named before anything is packed, so a run with no Graph task leaves the
-    // device expecting nothing rather than inheriting a predecessor's section.
-    runtime->publish_graph_section(GraphSectionSource::None, 0, 0);
-
-    std::byte *staging = nullptr;
-    if (block_bytes != 0) {
-        const BindPhaseMark pack_phase = bind_phase_begin();
-        void *staging_addr = nullptr;
-        // Growing the staging preserves what the recorders wrote into it, and the
-        // offsets above name positions rather than addresses, so a block that moves
-        // here costs nothing. Nothing is recording by now, which is what makes the
-        // move safe at all.
-        if (api->acquire_graph_staging(block_bytes, GRAPH_IMAGE_OBJECT_ALIGN, &staging_addr) != 0) {
-            LOG_ERROR(
-                "host-orch: failed to retain %zu bytes for %zu recorded Graph object(s)", block_bytes, packed.size()
-            );
-            return false;
-        }
-        staging = static_cast<std::byte *>(staging_addr);
-        for (const auto &[key, object] : packed) {
-            std::byte *base = staging + object.object_offset;
-            std::byte *image = base + sizeof(GraphImageHeader);
-            if (object.copy != nullptr) std::memcpy(image, object.copy, object.image_bytes);
-            // Built value-initialized and copied over the whole header, so every byte
-            // of the object's framing — padding included — is defined by this write
-            // rather than by what the retained staging held before it.
-            const auto *recorded_graph = reinterpret_cast<const Graph *>(image);
-            GraphImageHeader framing{};
-            framing.magic = GRAPH_IMAGE_OBJECT_MAGIC;
-            framing.graph_key = recorded_graph->graph_key;
-            framing.graph_image_bytes = recorded_graph->total_bytes;
-            std::memcpy(base, &framing, sizeof(framing));
-            const size_t object_bytes = sizeof(GraphImageHeader) + object.image_bytes;
-            const size_t padded = align_up(object_bytes);
-            std::memset(base + object_bytes, 0, padded - object_bytes);
-        }
-        uploads->count = packed.size();
-        uploads->bytes = block_bytes;
-        char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs), "graphs=%zu bytes=%zu submissions=%zu spilled=%zu", uploads->count, block_bytes,
-            count, uploads->spilled
-        );
-        // Packing retains a host section. The selected scheduler determines
-        // whether commit copies Graphs to GM or the AICPU launch package.
-        record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, block_bytes);
-    }
-
-    for (const auto &[key, object] : packed) {
+    if (count == 0) return true;
+    const BindPhaseMark pack_phase = bind_phase_begin();
+    std::unordered_map<uint64_t, uint32_t> template_indices;
+    size_t staging_bytes = graph_host_arena_used(graph_state);
+    size_t spilled = 0;
+    for (const GraphHostImage &entry : graph_host_images(graph_state)) {
+        const auto *image = entry.spill ? entry.spill : graph_state.image_at(entry.object_offset);
         NativeGraphPlan graph_template;
         std::string error;
-        const auto *image = staging + object.object_offset + sizeof(GraphImageHeader);
-        if (!native_graph_plan_template(image, object.image_bytes, key, &graph_template, &error)) {
-            LOG_ERROR("host-orch: invalid recorded Graph key=%" PRIu64 ": %s", key, error.c_str());
+        if (!native_graph_plan_template(image, entry.bytes, entry.graph_key, &graph_template, &error)) {
+            LOG_ERROR("host-orch: invalid recorded Graph key=%" PRIu64 ": %s", entry.graph_key, error.c_str());
             return false;
         }
-        template_indices.emplace(key, static_cast<uint32_t>(native_plan->templates.size()));
+        template_indices.emplace(entry.graph_key, static_cast<uint32_t>(native_plan->templates.size()));
         native_plan->templates.push_back(std::move(graph_template));
+        if (entry.spill) {
+            staging_bytes += CHIP_ALIGN_UP(entry.bytes, GRAPH_IMAGE_OBJECT_ALIGN);
+            ++spilled;
+        }
+    }
+    // Growing storage for the next recording can invalidate every in-place image.
+    // All templates own their bytes before that happens.
+    if (spilled != 0) {
+        void *staging = nullptr;
+        if (api->acquire_graph_staging(staging_bytes, GRAPH_IMAGE_OBJECT_ALIGN, &staging) != 0) {
+            LOG_ERROR("host-orch: failed to retain %zu bytes for Graph recording", staging_bytes);
+            return false;
+        }
+    }
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(
+            attrs, sizeof(attrs), "graphs=%zu bytes=%zu submissions=%zu spilled=%zu", template_indices.size(),
+            staging_bytes, count, spilled
+        );
+        record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, staging_bytes);
     }
 
+    std::vector<uint32_t> invocation_templates(static_cast<size_t>(total_tasks), SCHEDULER_NATIVE_NO_INSTANCE);
     for (size_t index = 0; index < count; ++index) {
         std::optional<GraphHostUpload> upload = graph_host_upload(graph_state, index);
         if (!upload.has_value() || upload->outer_slot == nullptr || upload->outer_slot->task_kind != TaskKind::GRAPH) {
             LOG_ERROR("host-orch: invalid pending Graph task");
             return false;
         }
-        auto object_it = packed.find(upload->graph_key);
-        if (object_it == packed.end() || staging == nullptr) {
-            LOG_ERROR("host-orch: Graph task has no matching prepared Graph object");
+        const auto object = template_indices.find(upload->graph_key);
+        if (object == template_indices.end()) {
+            LOG_ERROR("host-orch: Graph task has no matching native template");
             return false;
         }
-        // Validate the prepared bytes that publication will copy to the device.
-        const auto *recorded_graph =
-            reinterpret_cast<const Graph *>(staging + object_it->second.object_offset + sizeof(GraphImageHeader));
-        if (recorded_graph->total_bytes != object_it->second.image_bytes) {
-            LOG_ERROR("host-orch: Graph task has no matching prepared Graph object");
-            return false;
-        }
-        GraphExecutionStorageLayout storage_layout{};
-        if (recorded_graph->task_count <= 0 || recorded_graph->task_count > SUB_TASK_MAX_NUM ||
-            recorded_graph->graph_key != upload->graph_key ||
-            !graph_execution_storage_layout(
-                recorded_graph->task_count, recorded_graph->tensor_arg_count, recorded_graph->scalar_arg_count,
-                recorded_graph->edge_count, &storage_layout
-            ) ||
-            storage_layout.total_bytes != recorded_graph->execution_storage_bytes ||
-            upload->outer_slot->to_payload().tensor_count != recorded_graph->boundary_tensor_count ||
-            upload->outer_slot->to_payload().scalar_count != recorded_graph->boundary_scalar_count) {
+        const Graph &recorded_graph = native_plan->templates[object->second].graph;
+        if (upload->outer_slot->to_payload().tensor_count != recorded_graph.boundary_tensor_count ||
+            upload->outer_slot->to_payload().scalar_count != recorded_graph.boundary_scalar_count) {
             LOG_ERROR("host-orch: invalid recorded Graph for task");
             return false;
         }
         const uintptr_t outer_base =
             reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const uintptr_t outer_end = reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_end);
-        if (outer_end < outer_base || recorded_graph->required_heap > UINTPTR_MAX - outer_base ||
-            storage_layout.total_bytes > outer_end - outer_base ||
-            recorded_graph->required_heap > outer_end - outer_base - storage_layout.total_bytes) {
+        if (outer_end < outer_base || recorded_graph.required_heap > UINTPTR_MAX - outer_base ||
+            recorded_graph.execution_storage_bytes > outer_end - outer_base ||
+            recorded_graph.required_heap > outer_end - outer_base - recorded_graph.execution_storage_bytes) {
             LOG_ERROR("host-orch: Graph runtime storage does not fit its outer task heap");
             return false;
         }
-        const uintptr_t storage_addr = outer_base + recorded_graph->required_heap;
+        const uintptr_t storage_addr = outer_base + recorded_graph.required_heap;
         if (storage_addr % alignof(ChipTaskStorage) != 0) {
             LOG_ERROR("host-orch: Graph runtime storage address is misaligned");
             return false;
         }
-        // The shell names its recorded Graph by offset in this run's image.
-        upload->outer_slot->to_descriptor().graph_image_offset =
-            static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphImageHeader));
-        upload->outer_slot->graph_context = nullptr;
         const TaskId shell_id = upload->outer_slot->to_descriptor().task_id;
         if (!shell_id.is_global() || shell_id.local_id() < 0 || shell_id.local_id() >= total_tasks ||
             invocation_templates[static_cast<size_t>(shell_id.local_id())] != SCHEDULER_NATIVE_NO_INSTANCE) {
             LOG_ERROR("host-orch: invalid or duplicate Graph shell identity");
             return false;
         }
-        invocation_templates[static_cast<size_t>(shell_id.local_id())] = template_indices.at(upload->graph_key);
+        invocation_templates[static_cast<size_t>(shell_id.local_id())] = object->second;
     }
-    if (!invocation_templates.empty()) {
-        std::string error;
-        if (!native_graph_plan_nodes(invocation_templates, native_plan, &error)) {
-            LOG_ERROR("host-orch: invalid native Graph node map: %s", error.c_str());
-            return false;
-        }
+    std::string error;
+    if (!native_graph_plan_nodes(invocation_templates, native_plan, &error)) {
+        LOG_ERROR("host-orch: invalid native Graph node map: %s", error.c_str());
+        return false;
     }
-    if (block_bytes != 0) native_plan->legacy_section.assign(staging, staging + block_bytes);
     return true;
 }
 
@@ -944,17 +859,6 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         )) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (!plan.native_graph.legacy_section.empty() &&
-        runtime->dev.scheduler_bootstrap.runtime_mode != SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING) {
-        uint32_t source = static_cast<uint32_t>(GraphSectionSource::None);
-        uint64_t base = 0;
-        const auto &section = plan.native_graph.legacy_section;
-        if (api->publish_graph_section(section.data(), section.size(), &source, &base) != 0)
-            return PTO_RUNTIME_ERR_INTERNAL;
-        runtime->publish_graph_section(
-            static_cast<GraphSectionSource>(source), base, static_cast<uint32_t>(section.size())
-        );
-    }
 
     // Prepared, not published: `publish_run_image_impl` performs this write, and
     // records the BindArenaH2d segment that measures it. The pool counters travel
@@ -1028,10 +932,7 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // Recorders use retained Graph staging; overflow objects are built separately.
-    // Publication grows staging and copies those objects, reaching the run's high-water mark.
     GraphImageArena graph_image_arena{};
-    graph_image_arena.object_prefix_bytes = sizeof(GraphImageHeader);
     graph_image_arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
     {
         void *staging = nullptr;
@@ -1149,10 +1050,7 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // Bind Graph tasks to retained Graph addresses. The slot holds the
-    // prepared source until synchronous publication consumes it.
-    GraphImageUploads graph_uploads{};
-    if (!bind_recorded_graphs(runtime, api, *graph_state, &graph_uploads, &plan.native_graph, total_tasks)) {
+    if (!bind_recorded_graphs(api, *graph_state, &plan.native_graph, total_tasks)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 

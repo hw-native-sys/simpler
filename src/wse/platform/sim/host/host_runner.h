@@ -237,11 +237,6 @@ public:
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out);
-    // Retain a packed Graph section for this slot. Source storage may be reused
-    // after return; release occurs with the slot's graph staging, not the prepare stack.
-    int publish_graph_section(
-        uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
-    );
     void get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size);
     // Grow-only per-slot scheduler storage; the Host allocation is aligned and retained.
     // Reuse never initializes bytes: the runtime owns initialization and publication.
@@ -454,12 +449,8 @@ protected:
     CallerDeviceBuffers caller_device_buffers_;
     RunResourceSlots<void *> retained_temp_addrs_;
     RunResourceSlots<size_t> retained_temp_sizes_;
-    // Per-slot Graph staging is grow-only; the separate snapshot remains stable
-    // while a later bind grows staging and a previous run still reads the snapshot.
-    struct RetainedGraphStaging {
-        std::vector<std::byte> bytes;
-        std::vector<std::byte> snapshot;
-    };
+    // Each slot retains recorder scratch. The scheduler image owns the execution bytes.
+    using RetainedGraphStaging = std::vector<std::byte>;
     RunResourceSlots<RetainedGraphStaging> graph_staging_;
     // Scheduler-state storage, one retained pair per pipeline slot — see
     // HostApi acquire_scheduler_state_storage and

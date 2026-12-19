@@ -242,7 +242,7 @@ bool native_graph_plan_template(
                 return fail(error, "invalid child predicate");
         }
     }
-    if (next.args_bytes > graph.execution_storage_bytes) next.resident_supported = false;
+    if (next.args_bytes > graph.execution_storage_bytes) return fail(error, "Graph arguments exceed reserved storage");
     if (error != nullptr) error->clear();
     *out = std::move(next);
     return true;
