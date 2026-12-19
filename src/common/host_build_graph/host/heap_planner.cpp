@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -100,18 +101,204 @@ struct BufferLifetime {
 };
 
 // Bind rebuilds the task image even when consecutive calls have the same execution lifetimes.
-// Keep one address-independent placement per Host runtime library. The key contains every input to
-// placement, including search limits; pass 1 may speculatively rewrite matching prefixes, and
-// SpeculativeRewriteGuard rolls them back unless the full key matches.
+// Retain a bounded LRU set of address-independent placements per Host runtime library so
+// alternating shapes/programs stay cached. The key contains every input to placement, including
+// search limits; pass 1 may speculatively rewrite matching prefixes against the MRU header match,
+// and SpeculativeRewriteGuard rolls them back unless the full key matches.
 struct HeapPlacement {
     std::vector<uint64_t> key;
     std::vector<uint64_t> offsets;
     std::vector<uint64_t> old_vaddrs;
     std::vector<uint8_t> live_mask;
+    uint64_t key_hash{0};
     uint64_t peak{0};
     uint64_t host_bytes{0};
     uint32_t reused{0};
 };
+
+struct HeapPlacementHeader {
+    uint64_t raw_heap_bytes{0};
+    uint64_t respect_early_dispatch{0};
+    uint64_t max_host_bytes{0};
+    uint64_t max_conflict_checks{0};
+    uint64_t ntasks{0};
+};
+
+bool matches_placement_header(const HeapPlacement &placement, const HeapPlacementHeader &header) {
+    return placement.key.size() >= 6 + 2 * header.ntasks && placement.key[0] == header.raw_heap_bytes &&
+           placement.key[1] == header.respect_early_dispatch && placement.key[2] == header.max_host_bytes &&
+           placement.key[3] == header.max_conflict_checks && placement.key[4] == header.ntasks;
+}
+
+uint64_t hash_placement_key(const std::vector<uint64_t> &key) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint64_t word : key) {
+        h ^= word;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+constexpr size_t kPerBufferSnapshotBytes = 2 * sizeof(uint64_t) + sizeof(uint8_t);
+
+bool try_placement_snapshot_bytes(size_t key_words, size_t buffer_count, size_t &bytes_out) {
+    constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+    if (key_words > (kMaxSize - sizeof(HeapPlacement)) / sizeof(uint64_t)) return false;
+    const size_t base_and_key = sizeof(HeapPlacement) + key_words * sizeof(uint64_t);
+    if (buffer_count > (kMaxSize - base_and_key) / kPerBufferSnapshotBytes) return false;
+    bytes_out = base_and_key + buffer_count * kPerBufferSnapshotBytes;
+    return true;
+}
+
+size_t placement_snapshot_bytes(const HeapPlacement &placement) {
+    return sizeof(HeapPlacement) + placement.key.size() * sizeof(uint64_t) +
+           placement.offsets.size() * sizeof(uint64_t) + placement.old_vaddrs.size() * sizeof(uint64_t) +
+           placement.live_mask.size() * sizeof(uint8_t);
+}
+
+// Fixed-capacity LRU keeps lookup, touch, and eviction allocation-free and exception-safe while
+// bounding retained snapshot memory across alternating decode/prefill/batch shapes.
+class HeapPlacementCache {
+public:
+    static constexpr size_t kMaxEntries = 16;
+    static constexpr size_t kMaxEntryBytes = 4 * 1024 * 1024;
+    static constexpr size_t kMaxTotalBytes = 16 * 1024 * 1024;
+    static_assert(kMaxEntryBytes <= kMaxTotalBytes);
+
+    std::shared_ptr<const HeapPlacement> find_mru(const HeapPlacementHeader &header, bool &has_other_matches) {
+        has_other_matches = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        size_t best_idx = kMaxEntries;
+        uint64_t best_used = 0;
+        size_t matches = 0;
+        for (size_t i = 0; i < kMaxEntries; ++i) {
+            const auto &slot = slots_[i];
+            if (!slot.placement || !matches_placement_header(*slot.placement, header)) continue;
+            ++matches;
+            if (best_idx == kMaxEntries || slot.last_used > best_used) {
+                best_idx = i;
+                best_used = slot.last_used;
+            }
+        }
+        has_other_matches = matches > 1;
+        return best_idx < kMaxEntries ? slots_[best_idx].placement : nullptr;
+    }
+
+    size_t collect_other_matches(
+        const HeapPlacementHeader &header, const HeapPlacement *skip,
+        std::array<std::shared_ptr<const HeapPlacement>, kMaxEntries> &out
+    ) {
+        std::array<std::pair<uint64_t, size_t>, kMaxEntries> matched{};
+        size_t n = 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < kMaxEntries; ++i) {
+            const auto &slot = slots_[i];
+            if (!slot.placement || slot.placement.get() == skip) continue;
+            if (matches_placement_header(*slot.placement, header)) {
+                matched[n++] = {slot.last_used, i};
+            }
+        }
+        std::sort(matched.begin(), matched.begin() + static_cast<std::ptrdiff_t>(n), [](const auto &a, const auto &b) {
+            return a.first > b.first;
+        });
+        for (size_t k = 0; k < n; ++k) {
+            out[k] = slots_[matched[k].second].placement;
+        }
+        return n;
+    }
+
+    void touch(const HeapPlacement *entry) {
+        if (entry == nullptr) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &slot : slots_) {
+            if (slot.placement.get() == entry) {
+                slot.last_used = ++access_clock_;
+                return;
+            }
+        }
+    }
+
+    void publish(std::shared_ptr<const HeapPlacement> entry) {
+        if (!entry) return;
+        const size_t entry_bytes = placement_snapshot_bytes(*entry);
+        if (entry_bytes > kMaxEntryBytes) return;
+
+        // Destroy replaced or evicted snapshots outside mutex_ so deallocation never runs under lock.
+        std::array<std::shared_ptr<const HeapPlacement>, kMaxEntries> evicted{};
+        size_t evicted_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &slot : slots_) {
+                if (slot.placement && slot.placement->key_hash == entry->key_hash &&
+                    slot.placement->key == entry->key) {
+                    total_bytes_ = total_bytes_ - slot.bytes + entry_bytes;
+                    evicted[evicted_count++] = std::move(slot.placement);
+                    slot.placement = std::move(entry);
+                    slot.bytes = entry_bytes;
+                    slot.last_used = ++access_clock_;
+                    return;
+                }
+            }
+            while ((count_ >= kMaxEntries || total_bytes_ + entry_bytes > kMaxTotalBytes) && count_ > 0) {
+                size_t victim = kMaxEntries;
+                uint64_t oldest = 0;
+                for (size_t i = 0; i < kMaxEntries; ++i) {
+                    if (!slots_[i].placement) continue;
+                    if (victim == kMaxEntries || slots_[i].last_used < oldest) {
+                        victim = i;
+                        oldest = slots_[i].last_used;
+                    }
+                }
+                if (victim == kMaxEntries) break;
+                total_bytes_ -= slots_[victim].bytes;
+                --count_;
+                evicted[evicted_count++] = std::move(slots_[victim].placement);
+                slots_[victim].bytes = 0;
+                slots_[victim].last_used = 0;
+            }
+            for (auto &slot : slots_) {
+                if (!slot.placement) {
+                    slot.placement = std::move(entry);
+                    slot.bytes = entry_bytes;
+                    slot.last_used = ++access_clock_;
+                    total_bytes_ += entry_bytes;
+                    ++count_;
+                    return;
+                }
+            }
+        }
+    }
+
+private:
+    struct Slot {
+        std::shared_ptr<const HeapPlacement> placement;
+        size_t bytes{0};
+        uint64_t last_used{0};
+    };
+
+    std::mutex mutex_;
+    std::array<Slot, kMaxEntries> slots_{};
+    size_t count_{0};
+    size_t total_bytes_{0};
+    uint64_t access_clock_{0};
+};
+
+HeapPlacementCache &heap_placement_cache() {
+    static HeapPlacementCache cache;
+    return cache;
+}
+
+struct AfterLookupHookState {
+    std::atomic<bool> enabled{false};
+    std::mutex mutex;
+    void (*fn)(void *){nullptr};
+    void *ctx{nullptr};
+};
+
+AfterLookupHookState &after_lookup_hook_state() {
+    static AfterLookupHookState state;
+    return state;
+}
 
 struct FlatHeapBuffer {
     uint64_t vaddr{0};
@@ -269,13 +456,24 @@ std::vector<uint64_t> build_flat_placement_key(
     const std::vector<uint8_t> &ed_flags, const std::vector<int32_t> &flat_users, size_t total_fanin_edges,
     const HeapPlanOptions &options, uint64_t raw_bytes
 ) {
-    // Small graphs are cheap to pack. Bound the retained placement snapshot to 4 MiB per library.
+    // Small graphs are cheap to pack. Bound each individual retained placement snapshot using
+    // the exact same byte accounting as HeapPlacementCache::publish (kMaxEntryBytes = 4 MiB).
     constexpr size_t min_buffers = 256;
-    constexpr size_t max_words = (4 * 1024 * 1024) / sizeof(uint64_t);
+    constexpr size_t max_bytes = HeapPlacementCache::kMaxEntryBytes;
+    constexpr size_t max_words = max_bytes / sizeof(uint64_t);
     const size_t ntasks = static_cast<size_t>(total_tasks);
-    if (buffers.size() < min_buffers || buffers.size() > max_words || ntasks > max_words) return {};
-    const size_t words = 6 + 2 * ntasks + total_fanin_edges + 4 * buffers.size() + flat_users.size();
-    if (words + 2 * buffers.size() + (buffers.size() + 7) / 8 > max_words) return {};
+    const size_t nbufs = buffers.size();
+    if (nbufs < min_buffers || ntasks > max_words / 2 || nbufs > max_words / 4 || total_fanin_edges > max_words ||
+        flat_users.size() > max_words) {
+        return {};
+    }
+    const size_t fixed_words = 6 + 2 * ntasks + 4 * nbufs;
+    if (fixed_words > max_words || total_fanin_edges > max_words - fixed_words) return {};
+    const size_t words_with_fanins = fixed_words + total_fanin_edges;
+    if (flat_users.size() > max_words - words_with_fanins) return {};
+    const size_t words = words_with_fanins + flat_users.size();
+    size_t snapshot_bytes = 0;
+    if (!try_placement_snapshot_bytes(words, nbufs, snapshot_bytes) || snapshot_bytes > max_bytes) return {};
 
     std::vector<uint64_t> key(words);
     uint64_t *dst = key.data();
@@ -357,6 +555,37 @@ bool verify_cached_placement_buffers(
         pk += buf.user_count;
     }
     return true;
+}
+
+template <typename StorageT>
+bool verify_full_placement_key(
+    const HeapPlacement &candidate, const StorageT *storage_base, int32_t total_tasks,
+    const std::vector<uint8_t> &ed_flags, const std::vector<FlatHeapBuffer> &buffers,
+    const std::vector<int32_t> &flat_users
+) {
+    const size_t ntasks = static_cast<size_t>(total_tasks);
+    const size_t key_size = candidate.key.size();
+    if (key_size < 6 + 2 * ntasks || candidate.key[4] != ntasks) return false;
+    const uint64_t *pk = candidate.key.data();
+    size_t pos = 6;
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &payload = storage_base[i].payload;
+        const int32_t fc = payload.fanin_count;
+        if (fc < 0 || pos + 2 + static_cast<size_t>(fc) > key_size) return false;
+        if (pk[pos] != ed_flags[static_cast<size_t>(i)] || pk[pos + 1] != static_cast<uint64_t>(fc)) return false;
+        pos += 2;
+        if (fc > 0) {
+            const int32_t *fanin_ptr = payload.fanin_data();
+            if (fanin_ptr == nullptr) return false;
+            for (int32_t e = 0; e < fc; ++e) {
+                if (pk[pos + static_cast<size_t>(e)] != static_cast<uint64_t>(static_cast<int64_t>(fanin_ptr[e]))) {
+                    return false;
+                }
+            }
+            pos += static_cast<size_t>(fc);
+        }
+    }
+    return verify_cached_placement_buffers(candidate, pos, buffers, flat_users);
 }
 
 template <typename StorageT, typename LookupFn>
@@ -828,21 +1057,36 @@ bool plan_and_rewrite_host_heap(
     size_t rw_len = 0;
     size_t ru_len = 0;
 
-    // Concurrent binds can plan independently; an immutable snapshot stays live until its reader finishes.
-    static std::shared_ptr<const HeapPlacement> last_placement;
-    const auto previous = std::atomic_load(&last_placement);
+    // Concurrent binds can plan independently; immutable snapshots stay live until their readers finish.
+    auto &placement_cache = heap_placement_cache();
+    const HeapPlacementHeader cache_header{
+        raw_heap_bytes,
+        options.respect_early_dispatch ? 1ULL : 0ULL,
+        options.max_host_bytes,
+        options.max_conflict_checks,
+        ntasks,
+    };
+    bool has_other_header_matches = false;
+    const auto previous = placement_cache.find_mru(cache_header, has_other_header_matches);
     const uint64_t *prev_key = nullptr;
     size_t prev_key_size = 0;
     size_t prev_pos = 6;
     bool prev_match = false;
-    if (previous != nullptr && previous->key.size() >= 6 + 2 * ntasks) {
-        const uint64_t *pk = previous->key.data();
-        if (pk[0] == raw_heap_bytes && pk[1] == (options.respect_early_dispatch ? 1ULL : 0ULL) &&
-            pk[2] == options.max_host_bytes && pk[3] == options.max_conflict_checks && pk[4] == ntasks) {
-            prev_key = pk;
-            prev_key_size = previous->key.size();
-            prev_match = true;
+    if (previous != nullptr) {
+        auto &hook_state = after_lookup_hook_state();
+        if (__builtin_expect(hook_state.enabled.load(std::memory_order_acquire), 0)) {
+            void (*fn)(void *) = nullptr;
+            void *ctx = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(hook_state.mutex);
+                fn = hook_state.fn;
+                ctx = hook_state.ctx;
+            }
+            if (fn != nullptr) fn(ctx);
         }
+        prev_key = previous->key.data();
+        prev_key_size = previous->key.size();
+        prev_match = true;
     }
 
     std::map<uint64_t, uint64_t> graph_output_ranges;
@@ -1291,9 +1535,23 @@ bool plan_and_rewrite_host_heap(
     auto &flat_users = scratch.flat_users;
     scatter_flat_users(buffers, raw_users, total_user_entries, flat_users, scratch.user_cursor);
 
+    std::shared_ptr<const HeapPlacement> secondary_hit;
     const HeapPlacement *hit_entry = nullptr;
     if (prev_match && verify_cached_placement_buffers(*previous, prev_pos, buffers, flat_users)) {
         hit_entry = previous.get();
+        placement_cache.touch(hit_entry);
+    } else if (has_other_header_matches) {
+        std::array<std::shared_ptr<const HeapPlacement>, HeapPlacementCache::kMaxEntries> candidates{};
+        const size_t candidate_count = placement_cache.collect_other_matches(cache_header, previous.get(), candidates);
+        for (size_t c = 0; c < candidate_count; ++c) {
+            if (verify_full_placement_key(*candidates[c], storage_base, total_tasks, ed_flags, buffers, flat_users)) {
+                secondary_hit = std::move(candidates[c]);
+                hit_entry = secondary_hit.get();
+                all_speculative = false;
+                placement_cache.touch(hit_entry);
+                break;
+            }
+        }
     }
 
     uint64_t planned_peak = 0;
@@ -1385,6 +1643,7 @@ bool plan_and_rewrite_host_heap(
                 );
                 if (!key.empty()) {
                     HeapPlacement placement;
+                    placement.key_hash = hash_placement_key(key);
                     placement.key = std::move(key);
                     placement.peak = planned_peak;
                     placement.reused =
@@ -1397,10 +1656,10 @@ bool plan_and_rewrite_host_heap(
                         placement.old_vaddrs[b] = buffers[b].vaddr;
                         placement.live_mask[b] = (buffers[b].pinned || buffers[b].user_count > 0) ? 1u : 0u;
                     }
-                    std::atomic_store(&last_placement, std::make_shared<const HeapPlacement>(std::move(placement)));
+                    placement_cache.publish(std::make_shared<const HeapPlacement>(std::move(placement)));
                 }
             } catch (const std::bad_alloc &) {
-                // The previous snapshot stays published. This bind already owns its offsets in scratch.
+                // Existing cached snapshots stay published. This bind already owns its offsets in scratch.
             }
         }
     }
@@ -1446,6 +1705,14 @@ bool plan_and_rewrite_host_heap(
         finish_timing(stats);
     }
     return true;
+}
+
+void set_placement_cache_after_lookup_hook_for_test(void (*fn)(void *), void *ctx) {
+    auto &state = after_lookup_hook_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.fn = fn;
+    state.ctx = ctx;
+    state.enabled.store(fn != nullptr, std::memory_order_release);
 }
 
 }  // namespace simpler::hbg

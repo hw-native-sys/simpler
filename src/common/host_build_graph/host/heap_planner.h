@@ -82,4 +82,12 @@ bool plan_and_rewrite_host_heap(
     OrchestratorState &orch, int32_t total_tasks, const HeapPlanOptions &options = {}, HeapPlanStats *stats = nullptr
 );
 
+// Test seam only: invoke `fn(ctx)` once a cache lookup returns a retained placement
+// snapshot (outside the cache mutex), before the caller consumes the snapshot.
+// Production never installs a hook; pass nullptr to clear. Clearing the hook does
+// not wait for already-dispatched callbacks, so callers must join or quiesce all
+// threads running plan_and_rewrite_host_heap() before clearing the hook and
+// destroying `ctx`.
+void set_placement_cache_after_lookup_hook_for_test(void (*fn)(void *), void *ctx);
+
 }  // namespace simpler::hbg
