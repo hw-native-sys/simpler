@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -598,4 +599,85 @@ TEST(HbgHeapCacheTest, ByteCapEvictsLeastRecentlyUsedBeforeSlotLimit) {
     run_large_entry(0, true);
     run_large_entry(4, true);
     run_large_entry(1, false);
+}
+
+TEST(HbgHeapCacheTest, SingleEntryByteLimitUsesUnifiedSnapshotAccounting) {
+    if (run_in_isolated_child(
+            "SIMPLER_HEAP_SINGLE_ENTRY_CAP_CHILD", "HbgHeapCacheTest.SingleEntryByteLimitUsesUnifiedSnapshotAccounting"
+        )) {
+        return;
+    }
+
+    DeviceArena arena;
+    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    ASSERT_NE(sm, nullptr);
+    OrchestratorState orch{};
+    constexpr int kTasks = 4400;
+    constexpr int kMaxFanin = 120;
+    constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 7000;
+
+    // With kTasks = 4400 (nbufs = 4400, flat_users = 4400):
+    //   fixed_words = 6 + 2*4400 + 4*4400 + 4400 = 30,806 -> 246,448 bytes
+    //   per-buffer snapshot arrays = 4400 * (2*8 + 1) = 74,800 bytes
+    //   base excluding sizeof(HeapPlacement) = 321,248 bytes.
+    // Adding 484,132 fanin words reaches exactly 4,194,304 bytes (4 MiB) before sizeof(HeapPlacement),
+    // so unified accounting must reject it; 484,100 fanin words stays within 4 MiB including
+    // sizeof(HeapPlacement) and must be admitted and hit with zero allocations.
+    auto run_with_fanins = [&](size_t target_fanins, uint64_t budget, bool expect_hit, size_t *alloc_out) {
+        ASSERT_TRUE(orch.init(
+            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
+        ));
+        orch.begin_scope();
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        uint32_t shape[] = {16};
+        TensorCreateInfo output(shape, 1, DataType::INT32);
+        std::vector<TaskId> tids;
+        tids.reserve(kTasks);
+        size_t extra_remaining = target_fanins - static_cast<size_t>(kTasks - 1);
+        for (int i = 0; i < kTasks; ++i) {
+            CoreTaskArgs task;
+            task.add_output(output);
+            if (i > 0) {
+                const size_t max_extra = static_cast<size_t>(std::min(i - 1, kMaxFanin - 1));
+                const size_t take_extra = std::min(max_extra, extra_remaining);
+                extra_remaining -= take_extra;
+                const int dep_count = 1 + static_cast<int>(take_extra);
+                task.set_dependencies(tids.data() + (i - dep_count), static_cast<size_t>(dep_count));
+            }
+            const TaskId tid = orch.submit_task(kernels, task).task_id();
+            ASSERT_TRUE(tid.is_valid()) << "task " << i;
+            tids.push_back(tid);
+        }
+        ASSERT_EQ(extra_remaining, 0u);
+        orch.end_scope();
+
+        simpler::hbg::HeapPlanOptions options;
+        options.max_conflict_checks = budget;
+        simpler::hbg::HeapPlanStats stats;
+        PlanAllocations allocations{0, 0, false, false};
+        bool planned = false;
+        {
+            plan_allocations = &allocations;
+            RAIIScopeGuard stop([] {
+                plan_allocations = nullptr;
+            });
+            planned =
+                simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats);
+        }
+        ASSERT_TRUE(planned);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit) << "target_fanins=" << target_fanins;
+        if (alloc_out != nullptr) *alloc_out = allocations.count;
+    };
+
+    // Over 4 MiB once sizeof(HeapPlacement) is included: never cached.
+    run_with_fanins(484132, base_budget, false, nullptr);
+    run_with_fanins(484132, base_budget, false, nullptr);
+
+    // Just below 4 MiB including sizeof(HeapPlacement): admitted and hits with zero allocations.
+    size_t allocs = 999;
+    run_with_fanins(484100, base_budget + 1, false, nullptr);
+    run_with_fanins(484100, base_budget + 1, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
 }

@@ -139,6 +139,17 @@ uint64_t hash_placement_key(const std::vector<uint64_t> &key) {
     return h;
 }
 
+constexpr size_t kPerBufferSnapshotBytes = 2 * sizeof(uint64_t) + sizeof(uint8_t);
+
+bool try_placement_snapshot_bytes(size_t key_words, size_t buffer_count, size_t &bytes_out) {
+    constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+    if (key_words > (kMaxSize - sizeof(HeapPlacement)) / sizeof(uint64_t)) return false;
+    const size_t base_and_key = sizeof(HeapPlacement) + key_words * sizeof(uint64_t);
+    if (buffer_count > (kMaxSize - base_and_key) / kPerBufferSnapshotBytes) return false;
+    bytes_out = base_and_key + buffer_count * kPerBufferSnapshotBytes;
+    return true;
+}
+
 size_t placement_snapshot_bytes(const HeapPlacement &placement) {
     return sizeof(HeapPlacement) + placement.key.size() * sizeof(uint64_t) +
            placement.offsets.size() * sizeof(uint64_t) + placement.old_vaddrs.size() * sizeof(uint64_t) +
@@ -150,7 +161,9 @@ size_t placement_snapshot_bytes(const HeapPlacement &placement) {
 class HeapPlacementCache {
 public:
     static constexpr size_t kMaxEntries = 16;
+    static constexpr size_t kMaxEntryBytes = 4 * 1024 * 1024;
     static constexpr size_t kMaxTotalBytes = 16 * 1024 * 1024;
+    static_assert(kMaxEntryBytes <= kMaxTotalBytes);
 
     std::shared_ptr<const HeapPlacement> find_mru(const HeapPlacementHeader &header, bool &has_other_matches) {
         has_other_matches = false;
@@ -208,7 +221,7 @@ public:
     void publish(std::shared_ptr<const HeapPlacement> entry) {
         if (!entry) return;
         const size_t entry_bytes = placement_snapshot_bytes(*entry);
-        if (entry_bytes > kMaxTotalBytes) return;
+        if (entry_bytes > kMaxEntryBytes) return;
 
         // Destroy replaced or evicted snapshots outside mutex_ so deallocation never runs under lock.
         std::array<std::shared_ptr<const HeapPlacement>, kMaxEntries> evicted{};
@@ -273,6 +286,18 @@ private:
 HeapPlacementCache &heap_placement_cache() {
     static HeapPlacementCache cache;
     return cache;
+}
+
+struct AfterLookupHookState {
+    std::atomic<bool> enabled{false};
+    std::mutex mutex;
+    void (*fn)(void *){nullptr};
+    void *ctx{nullptr};
+};
+
+AfterLookupHookState &after_lookup_hook_state() {
+    static AfterLookupHookState state;
+    return state;
 }
 
 struct FlatHeapBuffer {
@@ -431,14 +456,24 @@ std::vector<uint64_t> build_flat_placement_key(
     const std::vector<uint8_t> &ed_flags, const std::vector<int32_t> &flat_users, size_t total_fanin_edges,
     const HeapPlanOptions &options, uint64_t raw_bytes
 ) {
-    // Small graphs are cheap to pack. Bound each individual retained placement snapshot to 4 MiB;
-    // HeapPlacementCache bounds total retained memory across all cached entries.
+    // Small graphs are cheap to pack. Bound each individual retained placement snapshot using
+    // the exact same byte accounting as HeapPlacementCache::publish (kMaxEntryBytes = 4 MiB).
     constexpr size_t min_buffers = 256;
-    constexpr size_t max_words = (4 * 1024 * 1024) / sizeof(uint64_t);
+    constexpr size_t max_bytes = HeapPlacementCache::kMaxEntryBytes;
+    constexpr size_t max_words = max_bytes / sizeof(uint64_t);
     const size_t ntasks = static_cast<size_t>(total_tasks);
-    if (buffers.size() < min_buffers || buffers.size() > max_words || ntasks > max_words) return {};
-    const size_t words = 6 + 2 * ntasks + total_fanin_edges + 4 * buffers.size() + flat_users.size();
-    if (words + 2 * buffers.size() + (buffers.size() + 7) / 8 > max_words) return {};
+    const size_t nbufs = buffers.size();
+    if (nbufs < min_buffers || ntasks > max_words / 2 || nbufs > max_words / 4 || total_fanin_edges > max_words ||
+        flat_users.size() > max_words) {
+        return {};
+    }
+    const size_t fixed_words = 6 + 2 * ntasks + 4 * nbufs;
+    if (fixed_words > max_words || total_fanin_edges > max_words - fixed_words) return {};
+    const size_t words_with_fanins = fixed_words + total_fanin_edges;
+    if (flat_users.size() > max_words - words_with_fanins) return {};
+    const size_t words = words_with_fanins + flat_users.size();
+    size_t snapshot_bytes = 0;
+    if (!try_placement_snapshot_bytes(words, nbufs, snapshot_bytes) || snapshot_bytes > max_bytes) return {};
 
     std::vector<uint64_t> key(words);
     uint64_t *dst = key.data();
@@ -1038,6 +1073,17 @@ bool plan_and_rewrite_host_heap(
     size_t prev_pos = 6;
     bool prev_match = false;
     if (previous != nullptr) {
+        auto &hook_state = after_lookup_hook_state();
+        if (__builtin_expect(hook_state.enabled.load(std::memory_order_acquire), 0)) {
+            void (*fn)(void *) = nullptr;
+            void *ctx = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(hook_state.mutex);
+                fn = hook_state.fn;
+                ctx = hook_state.ctx;
+            }
+            if (fn != nullptr) fn(ctx);
+        }
         prev_key = previous->key.data();
         prev_key_size = previous->key.size();
         prev_match = true;
@@ -1659,6 +1705,14 @@ bool plan_and_rewrite_host_heap(
         finish_timing(stats);
     }
     return true;
+}
+
+void set_placement_cache_after_lookup_hook_for_test(void (*fn)(void *), void *ctx) {
+    auto &state = after_lookup_hook_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.fn = fn;
+    state.ctx = ctx;
+    state.enabled.store(fn != nullptr, std::memory_order_release);
 }
 
 }  // namespace simpler::hbg
