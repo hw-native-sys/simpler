@@ -19,10 +19,6 @@
 
 #include "../../../../common/runtime_status/error_codes.h"
 
-#define SIMPLER_ERROR_KERNEL_INVALID_OUTPUT SIMPLER_A2A3_TMR_KERNEL_INVALID_OUTPUT
-#define SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE SIMPLER_A2A3_TMR_KERNEL_INDEX_OUT_OF_RANGE
-#define SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE SIMPLER_A2A3_TMR_KERNEL_NON_FINITE_VALUE
-
 // These failures can leave a valid registered prefix and an untracked request.
 // Draining that prefix does not prove complete retirement of the failed run.
 static inline bool is_async_tracking_error(int32_t code) {

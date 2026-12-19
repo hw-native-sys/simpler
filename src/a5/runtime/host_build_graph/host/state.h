@@ -987,10 +987,12 @@ inline int publish_calendar_state(
             return PTO_RUNTIME_ERR_INTERNAL;
         uint64_t functions[PLATFORM_CORES_PER_BLOCKDIM]{};
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
-            if (input.active_mask & (1U << lane))
+            if (input.active_mask & (1U << lane)) {
+                counters[id].kernel_ids[lane] = task_metadata[id].kernel_ids[lane];
                 functions[lane] = scheduler_resolve_callable_entry(
                     runtime->get_function_bin_addr(task_metadata[id].kernel_ids[lane]), address_space
                 );
+            }
         const auto prepared = percounter_prepare_argument_metadata(
             counters[id], functions, input.active_mask, arguments_address, arguments[id], tensors, scalars
         );

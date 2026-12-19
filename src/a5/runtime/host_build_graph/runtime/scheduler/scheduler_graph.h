@@ -16,6 +16,7 @@
 #include "common/lane_mask.h"
 #include "common/platform_config.h"
 #include "task_image_predicate.h"
+#include "kernel_error.h"
 #include "scheduler_types.h"
 
 enum class SchedulerGraphResult : uint64_t {
@@ -32,6 +33,9 @@ enum class SchedulerGraphResult : uint64_t {
     ASYNC_COMPLETION_INVALID = 11,
     ASYNC_WAIT_OVERFLOW = 12,
     ASYNC_REGISTRATION_FAILED = 13,
+    KERNEL_INVALID_OUTPUT = static_cast<uint64_t>(KernelErrorCode::INVALID_OUTPUT),
+    KERNEL_INDEX_OUT_OF_RANGE = static_cast<uint64_t>(KernelErrorCode::INDEX_OUT_OF_RANGE),
+    KERNEL_NON_FINITE_VALUE = static_cast<uint64_t>(KernelErrorCode::NON_FINITE_VALUE),
 };
 
 inline constexpr bool

@@ -20,6 +20,8 @@ static_assert(static_cast<int32_t>(KernelErrorCode::INVALID_OUTPUT) == SIMPLER_E
 static_assert(static_cast<int32_t>(KernelErrorCode::INDEX_OUT_OF_RANGE) == SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
 static_assert(static_cast<int32_t>(KernelErrorCode::NON_FINITE_VALUE) == SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE);
 
+inline __aicore__ AsyncCtx get_kernel_error_ctx(__gm__ int64_t *args) { return get_async_ctx(args); }
+
 // The caller must return from kernel_entry after reporting. This operation does
 // not cancel DMA requests or unblock a cooperating MIX lane.
 inline __aicore__ bool report_kernel_error(AsyncCtx &ctx, KernelErrorCode code) {

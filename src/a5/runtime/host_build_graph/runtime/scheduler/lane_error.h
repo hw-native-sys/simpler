@@ -18,10 +18,13 @@
 namespace simpler::percounter {
 
 // Error publication must work even when the lane has no valid scalar trace binding.
+template <typename PublishDetail = std::nullptr_t>
 static inline __aicore__ __attribute__((noinline, cold)) void percounter_publish_lane_error(
-    __gm__ PercounterControl *control, SchedulerGraphResult result, int64_t task_id = -1, uint64_t detail = 0
+    __gm__ PercounterControl *control, SchedulerGraphResult result, int64_t task_id = -1, uint64_t detail = 0,
+    PublishDetail publish_detail = nullptr
 ) {
     if (percounter_gm_compare_exchange<false>(control->lane_error_claim, uint64_t{0}, uint64_t{1}) != 0) return;
+    if constexpr (!std::is_same_v<PublishDetail, std::nullptr_t>) publish_detail();
     percounter_gm_store<false>(control->lane_error_task, static_cast<uint64_t>(task_id + 1));
     percounter_gm_store<false>(control->lane_error_detail, detail);
     if (percounter_gm_compare_exchange<false>(control->lane_error, uint64_t{0}, static_cast<uint64_t>(result)) == 0)

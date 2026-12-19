@@ -17,7 +17,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     const auto *src = reinterpret_cast<__gm__ int32_t *>(input->buffer.addr);
     const int64_t index = src[input->start_offset];
     if (index < 0 || index >= args[2]) {
-        auto ctx = get_async_ctx(args);
+        auto ctx = get_kernel_error_ctx(args);
         report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE, KernelErrorDetail{index, 0, args[2], 0});
         return;
     }
