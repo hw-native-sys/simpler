@@ -44,7 +44,8 @@ def test_li_chain(request, case, tmp_path, st_device_ids):
     )
 
 
-def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
+@pytest.mark.parametrize("weights_id", [2, 150])
+def test_reuse_registration(request, tmp_path, st_device_ids, st_platform, weights_id):
     """A second submission must not retain TaskHandles from the previous run."""
     built = indexer_build.add_qw(st_platform, with_k=True, build_dir=tmp_path / "build")
     with Worker(
@@ -57,6 +58,7 @@ def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
     ) as worker:
         worker.init()
         inputs = application.make_inputs("li_chain")
+        inputs["kernel_ids"] = dict(weights=weights_id)
         binding = deploy(
             worker, inputs, built=built, resident_cores=80, build_dir=tmp_path / "input", device_ids=st_device_ids
         )

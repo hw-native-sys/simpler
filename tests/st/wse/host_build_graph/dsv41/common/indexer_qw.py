@@ -432,8 +432,8 @@ def prepare(  # noqa: PLR0912, PLR0913
     ids = roles | inputs.get("kernel_ids", {})
     if (
         set(ids) != set(roles)
-        or len(set(ids.values())) != len(roles)
         or any(type(v) is not int or not 0 <= v <= 0xFFFFFFFF for v in ids.values())
+        or len(set(ids.values())) != len(roles)
     ):
         raise ValueError("Indexer kernel role IDs must be distinct nonnegative integers")
     q_inputs = q_arguments(inputs, ids)

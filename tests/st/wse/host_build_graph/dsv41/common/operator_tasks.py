@@ -24,8 +24,26 @@ from .exchange import native
 from .host_binding import invocation_args
 
 ROOT = Path(__file__).parent
-FENCE = 150
-COPY = 151
+FENCE = "fence"
+COPY = "copy"
+
+
+def _kernel_ids(kernels, gathers, *, fenced, copy):
+    """Resolve symbolic stage keys once for both the C++ layout and child table."""
+    if any(type(k) is not int or not 0 <= k <= 0xFFFFFFFF for k in (*kernels, *gathers)):
+        raise ValueError("kernel IDs must be uint32")
+    ids = {k: k for k in kernels}
+    # Reserve every caller ID first. A standalone operator may give its
+    # compute and gather the same ID because they used separate callables.
+    occupied = set(kernels).union(gathers)
+    free = (k for k in range(1 << 32) if k not in occupied)
+    for k in sorted(gathers):
+        ids["gather", k] = next(free) if k in kernels else k
+    if fenced:
+        ids[FENCE] = next(free)
+    if copy:
+        ids[COPY] = next(free)
+    return ids
 
 
 def _key(tensor):
@@ -112,7 +130,7 @@ class Device:
         if writable:
             self.writes.add(owner)
 
-    def lower(self, child, inputs, outputs):
+    def lower(self, child, inputs, outputs, ids):
         # All Devices share one signature. Only referenced indices enter native Blocks.
         args = TaskArgs()
         indices = {}
@@ -139,7 +157,7 @@ class Device:
                     refs = "{" + ",".join(refs) + "}"
                     lines.append(f"{{{int(core)}, {refs}, {_values(scalars)}}},")
                 lines.append("};")
-            stages.append(_values(header)[:-1] + ", " + name + "},")
+            stages.append(_values((ids[header[0]], *header[1:]))[:-1] + ", " + name + "},")
         lines.extend([f"static constexpr Stage stages_{child}[] = {{", *stages, "};"])
         return args, lines
 
@@ -213,7 +231,7 @@ class Pipeline:
             self.exchange_ids.add(plan.kernel_id)
             for child, batch in group.items():
                 self.chips[child].add(
-                    plan.kernel_id,
+                    ("gather", plan.kernel_id),
                     [(core, args, (1, self.devices[child], int(plan.local_barriers), 0)) for *args, core in batch],
                     writes=(1,),
                     groups=4 if plan.local_barriers else 0,
@@ -232,6 +250,7 @@ class Pipeline:
 
     def register(self, worker, kernels):
         platform, pto_isa_root = self.program.platform, self.program.pto_isa_root
+        ids = _kernel_ids(kernels, self.exchange_ids, fenced=self.fenced, copy=self.copy)
         active = {i: chip for i, chip in enumerate(self.chips) if chip.tensors}
         for chip in active.values():
             chip.fold_views()
@@ -243,7 +262,7 @@ class Pipeline:
         arguments = {}
         lines = ['#include "operator_tasks.h"', "using namespace dsv41;"]
         for child, chip in active.items():
-            args, constants = chip.lower(child, inputs, outputs)
+            args, constants = chip.lower(child, inputs, outputs, ids)
             for scalar in (child, *(self.devices[i] for i in active)):
                 args.add_scalar(scalar)
             arguments[child] = args
@@ -265,7 +284,7 @@ class Pipeline:
         with tempfile.TemporaryDirectory() as directory:
             binary = _compile_layout(platform, source)
             if self.fenced:
-                children[FENCE] = CoreCallable.build(
+                children[ids[FENCE]] = CoreCallable.build(
                     signature=[],
                     binary=compiler.compile_incore(
                         str(ROOT / "domain_fence.cpp"),
@@ -277,10 +296,13 @@ class Pipeline:
                 )
             if self.exchange_ids:
                 gather = native.build_core(platform, build_dir=directory, pto_isa_root=pto_isa_root)
-                children.update(dict.fromkeys(self.exchange_ids, gather))
+                for k in sorted(self.exchange_ids):
+                    children[ids["gather", k]] = gather
             if self.copy:
-                children[COPY] = tensor_transfer.build_core(platform, build_dir=directory, pto_isa_root=pto_isa_root)
-        if len(children) != len(kernels) + self.fenced + len(self.exchange_ids) + self.copy:
+                children[ids[COPY]] = tensor_transfer.build_core(
+                    platform, build_dir=directory, pto_isa_root=pto_isa_root
+                )
+        if len(children) != len(ids):
             raise ValueError("operator kernel ID collision")
         target = ChipCallable.build(
             signature=signature,
