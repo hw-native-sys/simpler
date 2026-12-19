@@ -143,6 +143,80 @@ inline bool describe(
             const uint32_t limit = placement == TaskPlacement::AIV ? 2U * clusters : clusters;
             if (task.block_num < 2 || static_cast<uint32_t>(task.block_num) > limit) return false;
         }
+        if (task.fixed_cluster) {
+            if (task.active_mask == 0) return false;
+            if (placement == TaskPlacement::AIV) {
+                if (2U * static_cast<uint32_t>(task.cluster_base) + static_cast<uint32_t>(task.block_num) >
+                    2U * clusters)
+                    return false;
+            } else {
+                if (static_cast<uint32_t>(task.cluster_base) + static_cast<uint32_t>(task.block_num) > clusters)
+                    return false;
+            }
+        }
+        if (task.lease_producer >= 0 || task.lease_space_mask != 0) {
+            if (task.lease_producer < 0 || static_cast<uint32_t>(task.lease_producer) >= id || !task.fixed_cluster ||
+                (task.lease_space_mask & (SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB)) == 0 ||
+                (task.lease_space_mask & ~SIMPLER_CLUSTER_LEASE_MASK_VALID) != 0)
+                return false;
+            const auto &prod = tasks[task.lease_producer];
+            const auto &ps = shape->tasks[task.lease_producer];
+            if (prod.inline_completed || !prod.fixed_cluster || prod.active_mask == 0) return false;
+            bool has_direct_edge = false;
+            for (int32_t i = 0; i < task.fanin_count; ++i) {
+                if (task.fanin_ids[i] == task.lease_producer) {
+                    has_direct_edge = true;
+                    break;
+                }
+            }
+            if (!has_direct_edge) return false;
+            const auto cluster_span = [&](const TaskInput &t, uint32_t &lo, uint32_t &hi) {
+                if (!t.is_mix && t.core_type_index == 1) {
+                    lo = static_cast<uint32_t>(t.cluster_base);
+                    hi = lo + (static_cast<uint32_t>(t.block_num) + 1U) / 2U;
+                } else {
+                    lo = static_cast<uint32_t>(t.cluster_base);
+                    hi = lo + static_cast<uint32_t>(t.block_num);
+                }
+            };
+            uint32_t p_lo = 0, p_hi = 0, c_lo = 0, c_hi = 0;
+            cluster_span(prod, p_lo, p_hi);
+            cluster_span(task, c_lo, c_hi);
+            if (c_lo < p_lo || c_hi > p_hi) return false;
+            if (!prod.is_mix && prod.core_type_index == 1 && !task.is_mix && task.core_type_index == 1) {
+                const uint32_t p_aiv_lo = 2U * static_cast<uint32_t>(prod.cluster_base);
+                const uint32_t p_aiv_hi = p_aiv_lo + static_cast<uint32_t>(prod.block_num);
+                const uint32_t c_aiv_lo = 2U * static_cast<uint32_t>(task.cluster_base);
+                const uint32_t c_aiv_hi = c_aiv_lo + static_cast<uint32_t>(task.block_num);
+                if (c_aiv_lo < p_aiv_lo || c_aiv_hi > p_aiv_hi) return false;
+            }
+            if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0 &&
+                ((ps.role_mask & 1U) == 0 || (s.role_mask & 1U) == 0))
+                return false;
+            if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0) {
+                if ((ps.role_mask & 6U) == 0 || (s.role_mask & 6U) == 0) return false;
+                const auto prod_covers_aiv = [&](uint32_t aiv) -> bool {
+                    if (!prod.is_mix && prod.core_type_index == 1) {
+                        const uint32_t p_aiv_lo = 2U * static_cast<uint32_t>(prod.cluster_base);
+                        return aiv >= p_aiv_lo && aiv < p_aiv_lo + static_cast<uint32_t>(prod.block_num);
+                    }
+                    const uint32_t cl = aiv / 2U;
+                    const uint32_t sub = aiv % 2U;
+                    return cl >= p_lo && cl < p_hi && (ps.role_mask & (2U << sub)) != 0;
+                };
+                if (!task.is_mix && task.core_type_index == 1) {
+                    const uint32_t c_aiv_lo = 2U * static_cast<uint32_t>(task.cluster_base);
+                    for (uint32_t b = 0; b < static_cast<uint32_t>(task.block_num); ++b) {
+                        if (!prod_covers_aiv(c_aiv_lo + b)) return false;
+                    }
+                } else {
+                    for (uint32_t c = c_lo; c < c_hi; ++c) {
+                        if ((s.role_mask & 2U) != 0 && !prod_covers_aiv(2U * c)) return false;
+                        if ((s.role_mask & 4U) != 0 && !prod_covers_aiv(2U * c + 1U)) return false;
+                    }
+                }
+            }
+        }
         s.role_count = static_cast<uint32_t>(task.subtask_count);
         s.group_count = task.sync_start ? 1 : static_cast<uint32_t>(task.block_num);
         const uint64_t added = static_cast<uint64_t>(task.block_num) * s.role_count;
@@ -214,6 +288,26 @@ public:
         free_at_(free_at) {}
 
     auto begin(uint32_t mask) const { return ordered_[mask].begin(); }
+
+    const std::vector<Placement> &choices_for(uint32_t mask) {
+        (void)ready_at(mask, 1);
+        return ordered_[mask];
+    }
+
+    void update_cluster(uint32_t cluster, uint32_t mask) {
+        for (uint32_t other = 1; other < mask_count; ++other) {
+            auto &choices = ordered_[other];
+            if (choices.empty() || !(lanes(other) & mask)) continue;
+            for (auto it = choices.end(); it != choices.begin();) {
+                --it;
+                if (it->cluster != cluster || !(it->mask & mask)) continue;
+                it->free_at = availability(it->cluster, it->mask);
+                const auto pos = std::upper_bound(it + 1, choices.end(), *it, EarlierPlacement{});
+                std::rotate(it, it + 1, pos);
+                if (other != 2 && other != 4) break;
+            }
+        }
+    }
 
     uint64_t ready_at(uint32_t mask, uint32_t width) {
         auto &choices = ordered_[mask];
@@ -616,7 +710,7 @@ pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t 
     if (result.rows.size() != row_count) return false;
     result.indices.push_back(row_count);
     if (!range_calendar_detail::plan_calendar_waits(
-            tasks, result.rows, result.indices, state.joins.size(), result.waits
+            tasks, result.rows, result.indices, state.joins.size(), result.waits, {}, &state.joins
         ))
         return false;
     result.joins = state.joins;
@@ -628,6 +722,9 @@ inline bool valid_calendar_indices(const CalendarPlan &plan, uint32_t workers) {
     return plan.indices.size() == workers + 1 && !plan.rows.empty() && plan.indices.front() == 0 &&
            plan.indices.back() == plan.rows.size() && std::is_sorted(plan.indices.begin(), plan.indices.end());
 }
+
+inline bool
+validate_cluster_leases(const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan);
 
 inline bool validate_calendar_layout(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const Shape &shape, const CalendarPlan &plan
@@ -685,6 +782,97 @@ inline bool validate_calendar_layout(
         }))
         return false;
 
+    return validate_cluster_leases(tasks, cluster_count, plan);
+}
+
+inline bool
+validate_cluster_leases(const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan) {
+    bool any_pinned_or_leased = false;
+    for (const auto &task : tasks) {
+        if (!task.inline_completed && (task.fixed_cluster || task.has_cluster_lease())) {
+            any_pinned_or_leased = true;
+            break;
+        }
+    }
+    if (!any_pinned_or_leased) return true;
+    const uint32_t workers = cluster_count * lane_count;
+    if (!valid_calendar_indices(plan, workers)) return false;
+    const auto &indices = plan.indices;
+    const auto &rows = plan.rows;
+
+    // 1. Prove exact physical cluster/lane match for every fixed_cluster row.
+    for (uint32_t worker = 0; worker < workers; ++worker) {
+        const uint32_t lane = worker_lane(cluster_count, worker);
+        const uint32_t cluster = worker_cluster(cluster_count, worker);
+        for (uint32_t i = indices[worker]; i < indices[worker + 1]; ++i) {
+            const auto id = static_cast<uint32_t>(percounter_order_task_id(rows[i].entry));
+            const auto block = static_cast<uint32_t>(percounter_order_block_idx(rows[i].entry));
+            if (id >= tasks.size()) return false;
+            const auto &task = tasks[id];
+            if (!task.fixed_cluster) continue;
+            if (!task.is_mix && task.core_type_index == 1) {
+                const uint32_t expected_aiv = 2U * static_cast<uint32_t>(task.cluster_base) + block;
+                const uint32_t expected_cluster = expected_aiv / 2U;
+                const uint32_t expected_lane = 1U + (expected_aiv % 2U);
+                if (cluster != expected_cluster || lane != expected_lane) return false;
+            } else {
+                const uint32_t expected_cluster = static_cast<uint32_t>(task.cluster_base) + block;
+                if (cluster != expected_cluster) return false;
+            }
+        }
+    }
+
+    // 2. Prove producer < consumer and zero intervening L1/UB clobbers on every leased cluster.
+    for (uint32_t cid = 0; cid < tasks.size(); ++cid) {
+        const auto &consumer = tasks[cid];
+        if (consumer.inline_completed || !consumer.has_cluster_lease()) continue;
+        if (consumer.lease_producer < 0 || static_cast<uint32_t>(consumer.lease_producer) >= cid) return false;
+        const uint32_t pid = static_cast<uint32_t>(consumer.lease_producer);
+        const auto &producer = tasks[pid];
+        if (consumer.graph_invocation != producer.graph_invocation) return false;
+        const bool check_l1 = (consumer.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0;
+        const bool check_ub = (consumer.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0;
+        const auto check_worker_interval = [&](uint32_t worker, uint8_t required_space) -> bool {
+            uint32_t prod_pos = UINT32_MAX;
+            uint32_t cons_pos = UINT32_MAX;
+            for (uint32_t i = indices[worker]; i < indices[worker + 1]; ++i) {
+                const auto tid = static_cast<uint32_t>(percounter_order_task_id(rows[i].entry));
+                if (tid == pid) prod_pos = i;
+                if (tid == cid) cons_pos = i;
+            }
+            if (prod_pos == UINT32_MAX || cons_pos == UINT32_MAX || prod_pos >= cons_pos) return false;
+            for (uint32_t k = prod_pos + 1; k < cons_pos; ++k) {
+                const auto other_id = static_cast<uint32_t>(percounter_order_task_id(rows[k].entry));
+                if (other_id == pid || other_id == cid) continue;
+                const auto &other = tasks[other_id];
+                if (other.lease_producer != static_cast<int32_t>(pid) || (other.lease_space_mask & required_space) == 0)
+                    return false;
+            }
+            return true;
+        };
+        if (!consumer.is_mix && consumer.core_type_index == 1) {
+            if (check_l1) return false;
+            for (uint32_t b = 0; b < static_cast<uint32_t>(consumer.block_num); ++b) {
+                const uint32_t aiv = 2U * static_cast<uint32_t>(consumer.cluster_base) + b;
+                const uint32_t worker = worker_index(cluster_count, aiv / 2U, 1U + (aiv % 2U));
+                if (check_ub && !check_worker_interval(worker, SIMPLER_CLUSTER_LEASE_UB)) return false;
+            }
+        } else {
+            for (uint32_t b = 0; b < static_cast<uint32_t>(consumer.block_num); ++b) {
+                const uint32_t c = static_cast<uint32_t>(consumer.cluster_base) + b;
+                if (check_l1 && !check_worker_interval(worker_index(cluster_count, c, 0), SIMPLER_CLUSTER_LEASE_L1))
+                    return false;
+                if (check_ub) {
+                    if ((consumer.active_mask & 2U) != 0 &&
+                        !check_worker_interval(worker_index(cluster_count, c, 1), SIMPLER_CLUSTER_LEASE_UB))
+                        return false;
+                    if ((consumer.active_mask & 4U) != 0 &&
+                        !check_worker_interval(worker_index(cluster_count, c, 2), SIMPLER_CLUSTER_LEASE_UB))
+                        return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -948,10 +1136,519 @@ inline bool build_static_calendar(
         }
     }
 
-    if (costs.empty()) {
+    const bool has_cluster_leases_or_pins = std::any_of(tasks.begin(), tasks.end(), [](const TaskInput &t) {
+        return !t.inline_completed && (t.fixed_cluster || t.has_cluster_lease());
+    });
+    if (costs.empty() && !has_cluster_leases_or_pins) {
         schedule_vector_branches(tasks, cluster_count, successors, prerequisites);
         place_vector_tails(tasks, cluster_count, successors, prerequisites);
         pipeline_cube_waves(tasks, cluster_count, successors, prerequisites, priority);
+    }
+
+    if (has_cluster_leases_or_pins) {
+        // Lease-aware cluster-pinned scheduler (exact physical pinning + anti-clobber L1/UB leases).
+        // L1 is per cluster (cluster_count); UB is per physical AIV lane (2 * cluster_count).
+        const uint32_t aiv_count = 2U * cluster_count;
+        std::vector<std::vector<uint32_t>> rem_l1(tasks.size(), std::vector<uint32_t>(cluster_count, 0));
+        std::vector<std::vector<uint32_t>> rem_ub(tasks.size(), std::vector<uint32_t>(aiv_count, 0));
+        std::vector<std::vector<uint32_t>> lease_consumers(tasks.size());
+        for (uint32_t cid = 0; cid < tasks.size(); ++cid) {
+            const auto &c = tasks[cid];
+            if (c.inline_completed || !c.has_cluster_lease()) continue;
+            const uint32_t pid = static_cast<uint32_t>(c.lease_producer);
+            lease_consumers[pid].push_back(cid);
+            const bool is_l1 = (c.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0;
+            const bool is_ub = (c.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0;
+            if (!c.is_mix && c.core_type_index == 1) {
+                for (uint32_t b = 0; b < static_cast<uint32_t>(c.block_num); ++b) {
+                    const uint32_t aiv = 2U * static_cast<uint32_t>(c.cluster_base) + b;
+                    if (aiv >= aiv_count) return false;
+                    if (is_ub) ++rem_ub[pid][aiv];
+                }
+            } else {
+                for (uint32_t b = 0; b < static_cast<uint32_t>(c.block_num); ++b) {
+                    const uint32_t cl = static_cast<uint32_t>(c.cluster_base) + b;
+                    if (cl >= cluster_count) return false;
+                    if (is_l1) ++rem_l1[pid][cl];
+                    if (is_ub) {
+                        if ((c.active_mask & 2U) != 0) ++rem_ub[pid][2U * cl];
+                        if ((c.active_mask & 4U) != 0) ++rem_ub[pid][2U * cl + 1U];
+                    }
+                }
+            }
+        }
+        // Defer opening a producer's lease until every non-descendant ancestor of its leased consumer chain
+        // that cannot coexist with the lease has completed.
+        std::vector<std::vector<uint32_t>> lease_predecessors(tasks.size());
+        for (uint32_t pid = 0; pid < tasks.size(); ++pid) {
+            if (lease_consumers[pid].empty()) continue;
+            std::vector<bool> is_desc(tasks.size(), false);
+            std::vector<uint32_t> stack = {pid};
+            is_desc[pid] = true;
+            while (!stack.empty()) {
+                const uint32_t u = stack.back();
+                stack.pop_back();
+                for (uint32_t v : successors[u]) {
+                    if (!is_desc[v]) {
+                        is_desc[v] = true;
+                        stack.push_back(v);
+                    }
+                }
+            }
+            // Collect transitive lease consumers and all their strict DAG ancestors.
+            std::vector<bool> seen_anc(tasks.size(), false);
+            std::vector<uint32_t> rev_q;
+            std::vector<uint32_t> lq = lease_consumers[pid];
+            std::vector<bool> seen_cons(tasks.size(), false);
+            for (uint32_t cid : lq)
+                seen_cons[cid] = true;
+            while (!lq.empty()) {
+                const uint32_t cid = lq.back();
+                lq.pop_back();
+                for (uint32_t nxt : lease_consumers[cid]) {
+                    if (!seen_cons[nxt]) {
+                        seen_cons[nxt] = true;
+                        lq.push_back(nxt);
+                    }
+                }
+                for (int32_t e = 0; e < tasks[cid].fanin_count; ++e) {
+                    const uint32_t pr = static_cast<uint32_t>(tasks[cid].fanin_ids[e]);
+                    if (pr != pid && !seen_anc[pr]) {
+                        seen_anc[pr] = true;
+                        rev_q.push_back(pr);
+                    }
+                }
+            }
+            for (size_t idx = 0; idx < rev_q.size(); ++idx) {
+                const uint32_t q = rev_q[idx];
+                for (int32_t e = 0; e < tasks[q].fanin_count; ++e) {
+                    const uint32_t pr = static_cast<uint32_t>(tasks[q].fanin_ids[e]);
+                    if (pr != pid && !seen_anc[pr]) {
+                        seen_anc[pr] = true;
+                        rev_q.push_back(pr);
+                    }
+                }
+            }
+            for (uint32_t q : rev_q) {
+                if (is_desc[q] || tasks[q].inline_completed) continue;
+                const auto &qt = tasks[q];
+                bool conflicts = false;
+                if (qt.fixed_cluster) {
+                    if (!qt.is_mix && qt.core_type_index == 1) {
+                        const bool ok_ub = qt.lease_producer == static_cast<int32_t>(pid) &&
+                                           (qt.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0;
+                        for (uint32_t b = 0; b < static_cast<uint32_t>(qt.block_num) && !conflicts; ++b) {
+                            const uint32_t aiv = 2U * static_cast<uint32_t>(qt.cluster_base) + b;
+                            if (aiv < aiv_count && rem_ub[pid][aiv] > 0 && !ok_ub) conflicts = true;
+                        }
+                    } else {
+                        const bool ok_l1 = qt.lease_producer == static_cast<int32_t>(pid) &&
+                                           (qt.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0;
+                        const bool ok_ub = qt.lease_producer == static_cast<int32_t>(pid) &&
+                                           (qt.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0;
+                        for (uint32_t b = 0; b < static_cast<uint32_t>(qt.block_num) && !conflicts; ++b) {
+                            const uint32_t cl = static_cast<uint32_t>(qt.cluster_base) + b;
+                            if (cl >= cluster_count) continue;
+                            if ((qt.active_mask & 1U) != 0 && rem_l1[pid][cl] > 0 && !ok_l1) conflicts = true;
+                            if ((qt.active_mask & 2U) != 0 && rem_ub[pid][2U * cl] > 0 && !ok_ub) conflicts = true;
+                            if ((qt.active_mask & 4U) != 0 && rem_ub[pid][2U * cl + 1U] > 0 && !ok_ub) conflicts = true;
+                        }
+                    }
+                } else {
+                    const uint32_t min_width = qt.sync_start ? static_cast<uint32_t>(qt.block_num) : 1U;
+                    uint32_t free_slots = 0;
+                    if (!qt.is_mix && qt.core_type_index == 1) {
+                        for (uint32_t aiv = 0; aiv < aiv_count; ++aiv) {
+                            if (rem_ub[pid][aiv] == 0) ++free_slots;
+                        }
+                    } else {
+                        for (uint32_t cl = 0; cl < cluster_count; ++cl) {
+                            if (((qt.active_mask & 1U) == 0 || rem_l1[pid][cl] == 0) &&
+                                ((qt.active_mask & 2U) == 0 || rem_ub[pid][2U * cl] == 0) &&
+                                ((qt.active_mask & 4U) == 0 || rem_ub[pid][2U * cl + 1U] == 0))
+                                ++free_slots;
+                        }
+                    }
+                    if (free_slots < min_width) conflicts = true;
+                }
+                if (conflicts) lease_predecessors[pid].push_back(q);
+            }
+        }
+        std::vector<int32_t> active_l1(cluster_count, -1);
+        std::vector<int32_t> active_ub(aiv_count, -1);
+
+        const auto worker_count = static_cast<size_t>(cluster_count) * lane_count;
+        PlacementState state{
+            std::vector<std::vector<PackedRow>>(worker_count), std::vector<uint64_t>(worker_count, 0), {}
+        };
+        PlacementChoices choices(cluster_count, state.free_at);
+        std::vector<ReadyTask> ready_list;
+        const auto push_ready = [&](uint32_t id) {
+            ready_list.push_back({id, data_ready[id] + slack[id], priority[id]});
+        };
+        const auto release_succ = [&](uint32_t id) {
+            for (uint32_t succ : successors[id]) {
+                data_ready[succ] = std::max(data_ready[succ], task_complete[id]);
+                if (--prerequisites[succ] == 0) push_ready(succ);
+            }
+        };
+        for (uint32_t id = 0; id < tasks.size(); ++id) {
+            if (!tasks[id].inline_completed && prerequisites[id] == 0) push_ready(id);
+        }
+
+        const auto task_wave_width = [&](uint32_t id) -> uint32_t {
+            const auto &task = tasks[id];
+            const auto blocks = static_cast<uint32_t>(task.block_num);
+            if (task.fixed_cluster || task.has_cluster_lease()) return blocks;
+            const auto kind = calendar_barrier_kind(task, cluster_count);
+            const auto capacity = !task.is_mix && task.core_type_index == 1 ? 2U * cluster_count : cluster_count;
+            const bool one_wave = costs.empty() && !task.has_predicate && !task.may_defer && blocks <= capacity;
+            uint32_t width = task.sync_start || one_wave || kind != CalendarBarrierKind::None ? blocks : 1U;
+            if (options.independent_vector_batches > 1 && kind == CalendarBarrierKind::Vector && !task.sync_start &&
+                !task.has_predicate && !task.may_defer && blocks % options.independent_vector_batches == 0) {
+                width = blocks / options.independent_vector_batches;
+            }
+            return std::min(width, blocks - next_block[id]);
+        };
+
+        const auto try_admit = [&](uint32_t id, uint32_t width, std::vector<Placement> &picked_places,
+                                   uint64_t &res_ready) -> bool {
+            picked_places.clear();
+            if (next_block[id] == 0) {
+                for (uint32_t q : lease_predecessors[id]) {
+                    if (next_block[q] < static_cast<uint32_t>(tasks[q].block_num)) return false;
+                }
+            }
+            const auto &task = tasks[id];
+            const auto mask = shape.tasks[id].role_mask;
+            const auto can_use_cluster = [&](uint32_t cl, uint32_t pmask) -> bool {
+                if ((pmask & 1U) != 0) {
+                    const int32_t owner = active_l1[cl];
+                    const bool leases_l1 = owner != -1 && owner == task.lease_producer &&
+                                           (task.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0;
+                    if (owner != -1 && !leases_l1) return false;
+                    if (rem_l1[id][cl] > 0 && owner != -1) {
+                        const uint32_t own_u = static_cast<uint32_t>(owner);
+                        if (rem_l1[own_u][cl] > 1) return false;
+                    }
+                }
+                for (uint32_t sub = 0; sub < 2U; ++sub) {
+                    if ((pmask & (2U << sub)) == 0) continue;
+                    const uint32_t aiv = 2U * cl + sub;
+                    const int32_t owner = active_ub[aiv];
+                    const bool leases_ub = owner != -1 && owner == task.lease_producer &&
+                                           (task.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0;
+                    if (owner != -1 && !leases_ub) return false;
+                    if (rem_ub[id][aiv] > 0 && owner != -1) {
+                        const uint32_t own_u = static_cast<uint32_t>(owner);
+                        if (rem_ub[own_u][aiv] > 1) return false;
+                    }
+                }
+                return true;
+            };
+            res_ready = 0;
+            if (task.fixed_cluster) {
+                for (uint32_t i = 0; i < width; ++i) {
+                    const uint32_t blk = next_block[id] + i;
+                    Placement p{};
+                    if (!task.is_mix && task.core_type_index == 1) {
+                        const uint32_t aiv = 2U * static_cast<uint32_t>(task.cluster_base) + blk;
+                        p.cluster = aiv / 2U;
+                        p.mask = (aiv % 2U) ? 4U : 2U;
+                    } else {
+                        p.cluster = static_cast<uint32_t>(task.cluster_base) + blk;
+                        p.mask = mask;
+                    }
+                    if (!can_use_cluster(p.cluster, p.mask)) return false;
+                    uint64_t f = 0;
+                    for (uint32_t lane = 0; lane < lane_count; ++lane) {
+                        if ((p.mask & (1U << lane)) != 0)
+                            f = std::max(f, state.free_at[worker_index(cluster_count, p.cluster, lane)]);
+                    }
+                    p.free_at = f;
+                    res_ready = std::max(res_ready, f);
+                    picked_places.push_back(p);
+                }
+                return true;
+            }
+            const auto &avail = choices.choices_for(mask);
+            for (auto it = avail.begin(); it != avail.end() && picked_places.size() < width; ++it) {
+                if (!can_use_cluster(it->cluster, it->mask)) continue;
+                picked_places.push_back(*it);
+                res_ready = std::max(res_ready, it->free_at);
+            }
+            return picked_places.size() == width;
+        };
+
+        const auto wave_occupancy = [&](uint32_t tid, uint32_t width) {
+            const auto &task_shape = shape.tasks[tid];
+            uint64_t occupancy = 0;
+            for (uint32_t i = 0; i < width; ++i) {
+                auto block = next_block[tid] + i;
+                if (!tasks[tid].fixed_cluster && !block_order.empty() && !block_order[tid].empty())
+                    block = block_order[tid][block].second;
+                const auto first = task_shape.first_row + block * task_shape.role_count;
+                for (uint32_t role = 0; role < task_shape.role_count; ++role)
+                    occupancy = std::max(occupancy, row_cost(costs, first + role).occupancy_cycles);
+            }
+            return occupancy;
+        };
+
+        std::vector<Placement> preferred;
+        const auto prefer_shorter_clusters = [&](uint32_t tid, uint32_t width) {
+            const auto &task = tasks[tid];
+            if (!costs.empty() || task.fixed_cluster || task.has_cluster_lease() || task.active_mask != 2 ||
+                width <= 1 || width > cluster_count || task.sync_start || task.has_predicate || task.may_defer)
+                return false;
+            uint32_t parents = 0;
+            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+                const auto p = task.fanin_ids[edge];
+                if (tasks[p].active_mask == 7 && task_complete[p] == data_ready[tid] &&
+                    tasks[p].block_num >= task.block_num)
+                    ++parents;
+            }
+            if (parents != 1) return false;
+            preferred.clear();
+            uint64_t cutoff = 0;
+            uint32_t seen_admissible = 0;
+            const auto &avail = choices.choices_for(task.active_mask);
+            for (auto it = avail.begin(); it != avail.end(); ++it) {
+                const uint32_t aiv = 2U * it->cluster + (it->mask == 4U ? 1U : 0U);
+                if (active_ub[aiv] != -1) continue;
+                if (seen_admissible < width) {
+                    cutoff = it->free_at;
+                    ++seen_admissible;
+                    preferred.push_back(*it);
+                } else if (it->free_at <= cutoff) {
+                    preferred.push_back(*it);
+                } else {
+                    break;
+                }
+            }
+            if (preferred.size() <= width) return false;
+            uint32_t earlier = 0;
+            for (const auto &p : preferred)
+                earlier += p.free_at < cutoff;
+            const auto load = [&](const Placement &p) {
+                const auto v0 = worker_index(cluster_count, p.cluster, 1);
+                const auto &lane = state.workers[v0 + (p.mask == 4)];
+                if (lane.empty() || tasks[percounter_order_task_id(lane.back().row.entry)].active_mask != 7)
+                    return std::numeric_limits<size_t>::max();
+                return state.workers[v0].size() + state.workers[v0 + 1].size();
+            };
+            std::stable_sort(preferred.begin() + earlier, preferred.end(), [&](const Placement &a, const Placement &b) {
+                return load(a) < load(b);
+            });
+            return true;
+        };
+
+        std::vector<Placement> trial_places;
+        std::vector<Placement> best_places;
+        struct Candidate {
+            uint32_t mask;
+            uint32_t width;
+            uint64_t res_ready;
+            uint64_t earliest;
+            ReadyTask task;
+            bool grouped;
+        };
+        struct UnpinnedGroup {
+            bool admitted{false};
+            uint32_t available_width{0};
+            uint64_t res_ready{0};
+            std::vector<ReadyTask> members;
+        };
+        std::map<std::pair<uint32_t, uint32_t>, UnpinnedGroup> groups;
+        std::vector<Candidate> candidates;
+        std::vector<std::pair<uint32_t, uint32_t>> changed;
+
+        while (!ready_list.empty()) {
+            groups.clear();
+            candidates.clear();
+            uint64_t earliest_any = UINT64_MAX;
+            // Partition ready tasks: unpinned/non-leased tasks share (mask, width) classes
+            // with exact ready_through windowing matching the unpinned scheduler; pinned or
+            // leased tasks are evaluated individually on their exact target clusters/leases.
+            for (const auto &rt : ready_list) {
+                const uint32_t id = rt.id;
+                const uint32_t width = task_wave_width(id);
+                const uint32_t mask = shape.tasks[id].role_mask;
+                if (tasks[id].fixed_cluster || tasks[id].has_cluster_lease()) {
+                    uint64_t res_ready = 0;
+                    if (!try_admit(id, width, trial_places, res_ready)) continue;
+                    const uint64_t earliest = std::max(rt.data_ready, res_ready);
+                    earliest_any = std::min(earliest_any, earliest);
+                    candidates.push_back({mask, width, res_ready, earliest, rt, false});
+                } else {
+                    auto [it, inserted] = groups.try_emplace({mask, width});
+                    if (inserted) {
+                        uint64_t res_ready = 0;
+                        it->second.admitted = try_admit(id, width, trial_places, res_ready);
+                        it->second.available_width = static_cast<uint32_t>(trial_places.size());
+                        it->second.res_ready = res_ready;
+                    }
+                    if (it->second.admitted) {
+                        it->second.members.push_back(rt);
+                    } else if (!tasks[id].sync_start && it->second.available_width > 0) {
+                        const uint32_t shrunk = it->second.available_width;
+                        const uint64_t shrunk_ready = it->second.res_ready;
+                        auto [sit, sinserted] = groups.try_emplace({mask, shrunk});
+                        if (sinserted) {
+                            sit->second.admitted = true;
+                            sit->second.available_width = shrunk;
+                            sit->second.res_ready = shrunk_ready;
+                        }
+                        if (sit->second.admitted) sit->second.members.push_back(rt);
+                    }
+                }
+            }
+            for (const auto &[key, grp] : groups) {
+                if (!grp.admitted || grp.members.empty()) continue;
+                const uint64_t ready_through =
+                    grp.res_ready + std::min(options.priority_window_cycles, UINT64_MAX - grp.res_ready);
+                bool has_avail = false;
+                ReadyTask winner{};
+                for (const auto &rt : grp.members) {
+                    if (rt.data_ready <= ready_through) {
+                        if (!has_avail || LowerPriority{}(winner, rt)) {
+                            winner = rt;
+                            has_avail = true;
+                        }
+                    }
+                }
+                if (!has_avail) {
+                    winner = grp.members.front();
+                    for (size_t m = 1; m < grp.members.size(); ++m) {
+                        if (LaterData{}(winner, grp.members[m])) winner = grp.members[m];
+                    }
+                }
+                const uint64_t earliest = std::max(winner.data_ready, grp.res_ready);
+                earliest_any = std::min(earliest_any, earliest);
+                candidates.push_back({key.first, key.second, grp.res_ready, earliest, winner, true});
+            }
+            if (candidates.empty()) return false;
+
+            size_t pick_pos = SIZE_MAX;
+            for (size_t a = 0; a < candidates.size(); ++a) {
+                if (candidates[a].earliest - earliest_any > options.priority_window_cycles) continue;
+                if (pick_pos == SIZE_MAX || LowerPriority{}(candidates[pick_pos].task, candidates[a].task)) {
+                    pick_pos = a;
+                }
+            }
+            Candidate chosen = candidates[pick_pos];
+
+            const ReadyTask reserved = chosen.task;
+            const uint64_t reserved_start = chosen.earliest;
+            ReadyTask selected = reserved;
+            uint64_t start = reserved_start;
+            bool backfilled = false;
+
+            if (options.fill_wait_gaps && chosen.grouped && start > chosen.res_ready) {
+                const auto grp_it = groups.find({chosen.mask, chosen.width});
+                if (grp_it != groups.end()) {
+                    const uint64_t ready_through =
+                        chosen.res_ready + std::min(options.priority_window_cycles, UINT64_MAX - chosen.res_ready);
+                    std::vector<ReadyTask> avail_members;
+                    avail_members.reserve(grp_it->second.members.size());
+                    for (const auto &rt : grp_it->second.members) {
+                        if (rt.id != reserved.id && rt.data_ready <= ready_through) avail_members.push_back(rt);
+                    }
+                    std::sort(avail_members.begin(), avail_members.end(), [](const ReadyTask &a, const ReadyTask &b) {
+                        return LowerPriority{}(b, a);
+                    });
+                    const size_t limit = std::min<size_t>(4, avail_members.size());
+                    for (size_t k = 0; k < limit; ++k) {
+                        const auto &other = avail_members[k];
+                        const uint64_t other_start = std::max(chosen.res_ready, other.data_ready);
+                        if (other_start < start && wave_occupancy(other.id, chosen.width) <= start - other_start) {
+                            selected = other;
+                            start = other_start;
+                            backfilled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            uint64_t res_ready = 0;
+            if (!try_admit(reserved.id, chosen.width, best_places, res_ready)) return false;
+            changed.resize(chosen.width);
+
+            const auto place_task = [&](uint32_t tid, uint64_t tick, bool use_ranked) {
+                const auto &task = tasks[tid];
+                const bool reorder = !task.fixed_cluster && !block_order.empty() && !block_order[tid].empty();
+                const bool fixed_mix = !task.fixed_cluster && options.stable_mix_blocks && task.is_mix &&
+                                       task.sync_start && !task.has_predicate && !task.may_defer &&
+                                       task.active_mask == 7 && task.block_num == static_cast<int32_t>(cluster_count);
+                const bool ranked = use_ranked && prefer_shorter_clusters(tid, chosen.width);
+                for (uint32_t i = 0; i < chosen.width; ++i) {
+                    const auto &placement = ranked ? preferred[i] : best_places[i];
+                    const uint32_t index = next_block[tid]++;
+                    const uint32_t block = task.fixed_cluster ? index :
+                                           fixed_mix          ? placement.cluster :
+                                                                (reorder ? block_order[tid][index].second : index);
+                    const uint64_t complete =
+                        append_block(&state, cluster_count, task, shape.tasks[tid], tid, block, placement, tick, costs);
+                    task_complete[tid] = std::max(task_complete[tid], complete);
+                    changed[i] = {placement.cluster, placement.mask};
+                    if (task.has_cluster_lease()) {
+                        const uint32_t pid = static_cast<uint32_t>(task.lease_producer);
+                        if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_L1) != 0 &&
+                            rem_l1[pid][placement.cluster] > 0) {
+                            --rem_l1[pid][placement.cluster];
+                            if (rem_l1[pid][placement.cluster] == 0) active_l1[placement.cluster] = -1;
+                        }
+                        if ((task.lease_space_mask & SIMPLER_CLUSTER_LEASE_UB) != 0) {
+                            for (uint32_t sub = 0; sub < 2U; ++sub) {
+                                if ((placement.mask & (2U << sub)) == 0) continue;
+                                const uint32_t aiv = 2U * placement.cluster + sub;
+                                if (rem_ub[pid][aiv] > 0) {
+                                    --rem_ub[pid][aiv];
+                                    if (rem_ub[pid][aiv] == 0) active_ub[aiv] = -1;
+                                }
+                            }
+                        }
+                    }
+                    if (rem_l1[tid][placement.cluster] > 0) active_l1[placement.cluster] = static_cast<int32_t>(tid);
+                    for (uint32_t sub = 0; sub < 2U; ++sub) {
+                        if ((placement.mask & (2U << sub)) == 0) continue;
+                        const uint32_t aiv = 2U * placement.cluster + sub;
+                        if (rem_ub[tid][aiv] > 0) active_ub[aiv] = static_cast<int32_t>(tid);
+                    }
+                }
+                return next_block[tid] == static_cast<uint32_t>(task.block_num);
+            };
+
+            const bool selected_done = place_task(selected.id, start, !backfilled);
+            const bool reserved_done = backfilled ? place_task(reserved.id, reserved_start, false) : selected_done;
+            for (uint32_t i = 0; i < chosen.width; ++i)
+                choices.update_cluster(changed[i].first, changed[i].second);
+
+            const auto erase_ready = [&](uint32_t tid) {
+                for (size_t i = 0; i < ready_list.size(); ++i) {
+                    if (ready_list[i].id == tid) {
+                        ready_list.erase(ready_list.begin() + static_cast<ptrdiff_t>(i));
+                        return;
+                    }
+                }
+            };
+            if (backfilled && selected_done) {
+                erase_ready(selected.id);
+                release_succ(selected.id);
+            }
+            if (reserved_done) {
+                erase_ready(reserved.id);
+                release_succ(reserved.id);
+            }
+        }
+        for (uint32_t c = 0; c < cluster_count; ++c) {
+            if (active_l1[c] != -1) return false;
+        }
+        for (uint32_t a = 0; a < aiv_count; ++a) {
+            if (active_ub[a] != -1) return false;
+        }
+        if (!pack(state, tasks, shape.row_count, out)) return false;
+        return validate_calendar_layout(tasks, cluster_count, shape, *out);
     }
 
     // Tasks in each class have the same earliest available placement time.

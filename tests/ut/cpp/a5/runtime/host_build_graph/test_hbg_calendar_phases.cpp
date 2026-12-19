@@ -4824,5 +4824,1246 @@ TEST(CalendarPhases, AdvanceSeenEpochBaseHandlesMonotonicityResizeAndWraparound)
     EXPECT_EQ(seen_base, 5U);
 }
 
+TEST(CalendarClusterLease, ParallelPrimeMultiConsumerAndLocalDepPrunesWait) {
+    // 32 clusters:
+    // 0: root mix wave (32 MIX)
+    // 1: vector producer (60 AIV) depends on [0]
+    // 2: prime_a (4 AIC, c=0..3) depends on [0]
+    // 3: prime_b (14 AIC, c=4..17) depends on [0]
+    // 4: prime_c (4 AIC, c=18..21) depends on [0]
+    // 5: prime_d (10 AIC, c=22..31) depends on [0]
+    // 6: cons_a (4 AIC, c=0..3, lease L1|LOCAL_DEP from 2) depends on [1, 2]
+    // 7: cons_b1 (14 AIC, c=4..17, lease L1|LOCAL_DEP from 3) depends on [1, 3]
+    // 8: cons_b2 (14 AIC, c=4..17, lease L1|LOCAL_DEP from 3) depends on [1, 3, 7]
+    // 9: cons_c (4 AIC, c=18..21, lease L1|LOCAL_DEP from 4) depends on [1, 4]
+    // 10: cons_d (10 AIC, c=22..31, lease L1|LOCAL_DEP from 5) depends on [1, 5]
+    // 11: unpinned_aic_competitor (8 AIC) depends on [0] -- must not clobber c=0..31 until leases release.
+    constexpr uint32_t kClusters = 32;
+    std::vector<std::vector<int32_t>> deps = {
+        {},         // 0: root mix wave
+        {0},        // 1: vector producer (60 AIV)
+        {0},        // 2: prime_a (0..3)
+        {0},        // 3: prime_b (4..17)
+        {0},        // 4: prime_c (18..21)
+        {0},        // 5: prime_d (22..31)
+        {1, 2},     // 6: cons_a
+        {1, 3},     // 7: cons_b1
+        {1, 3, 7},  // 8: cons_b2 (second consumer of lease 3)
+        {1, 4},     // 9: cons_c
+        {1, 5},     // 10: cons_d
+        {0},        // 11: competitor (8 AIC)
+    };
+    auto make_task = [&](uint8_t core, bool mix, uint32_t mask, int32_t blocks, size_t idx) {
+        TaskInput t{};
+        t.core_type_index = core;
+        t.is_mix = mix;
+        t.active_mask = mask;
+        t.block_num = blocks;
+        t.subtask_count = __builtin_popcount(mask);
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        return t;
+    };
+    std::vector<TaskInput> tasks;
+    tasks.push_back(make_task(0, true, 7, 32, 0));
+    tasks.push_back(make_task(1, false, 2, 60, 1));
+    tasks.push_back(make_task(0, false, 1, 4, 2));
+    tasks.push_back(make_task(0, false, 1, 14, 3));
+    tasks.push_back(make_task(0, false, 1, 4, 4));
+    tasks.push_back(make_task(0, false, 1, 10, 5));
+    tasks.push_back(make_task(0, false, 1, 4, 6));
+    tasks.push_back(make_task(0, false, 1, 14, 7));
+    tasks.push_back(make_task(0, false, 1, 14, 8));
+    tasks.push_back(make_task(0, false, 1, 4, 9));
+    tasks.push_back(make_task(0, false, 1, 10, 10));
+    tasks.push_back(make_task(0, false, 1, 8, 11));
+
+    // Pin clusters and attach exclusive L1 + LOCAL_DEP leases.
+    tasks[2].fixed_cluster = true;
+    tasks[2].cluster_base = 0;
+    tasks[3].fixed_cluster = true;
+    tasks[3].cluster_base = 4;
+    tasks[4].fixed_cluster = true;
+    tasks[4].cluster_base = 18;
+    tasks[5].fixed_cluster = true;
+    tasks[5].cluster_base = 22;
+    const uint8_t l1_local = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+    tasks[6].fixed_cluster = true;
+    tasks[6].cluster_base = 0;
+    tasks[6].lease_producer = 2;
+    tasks[6].lease_space_mask = l1_local;
+    tasks[7].fixed_cluster = true;
+    tasks[7].cluster_base = 4;
+    tasks[7].lease_producer = 3;
+    tasks[7].lease_space_mask = l1_local;
+    tasks[8].fixed_cluster = true;
+    tasks[8].cluster_base = 4;
+    tasks[8].lease_producer = 3;
+    tasks[8].lease_space_mask = l1_local;
+    tasks[9].fixed_cluster = true;
+    tasks[9].cluster_base = 18;
+    tasks[9].lease_producer = 4;
+    tasks[9].lease_space_mask = l1_local;
+    tasks[10].fixed_cluster = true;
+    tasks[10].cluster_base = 22;
+    tasks[10].lease_producer = 5;
+    tasks[10].lease_space_mask = l1_local;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+
+    // Verify exact cluster pinning on AIC workers 4..17: prime_b(3) -> cons_b1(7) -> cons_b2(8) with zero clobber.
+    for (uint32_t c = 4; c < 18; ++c) {
+        std::vector<int64_t> tids;
+        for (uint32_t i = plan.indices[c]; i < plan.indices[c + 1]; ++i)
+            tids.push_back(percounter_order_task_id(plan.rows[i].entry));
+        auto p3 = std::find(tids.begin(), tids.end(), 3);
+        auto p7 = std::find(tids.begin(), tids.end(), 7);
+        auto p8 = std::find(tids.begin(), tids.end(), 8);
+        ASSERT_NE(p3, tids.end());
+        ASSERT_NE(p7, tids.end());
+        ASSERT_NE(p8, tids.end());
+        ASSERT_LT(p3, p7);
+        ASSERT_LT(p7, p8);
+        for (auto it = p3 + 1; it != p8; ++it) {
+            EXPECT_EQ(*it, 7);
+        }
+    }
+
+    // Verify LOCAL_DEP pruned cross-cluster SoC-SRAM counter waits on prime producers (2, 3, 4, 5).
+    for (size_t cons : {size_t{6}, size_t{7}, size_t{8}, size_t{9}, size_t{10}}) {
+        const int32_t prod = tasks[cons].lease_producer;
+        const auto &fanins = plan.waits.task_fanins[cons];
+        EXPECT_EQ(std::find(fanins.begin(), fanins.end(), prod), fanins.end());
+    }
+
+    // Verify emit_template succeeds cleanly with zero clobber.
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases.front(), plan, kClusters, prepared));
+}
+
+TEST(CalendarClusterLease, L1LeaseBlocksCompetingAicWhileAllowingAivWork) {
+    constexpr uint32_t kClusters = 32;
+    std::vector<std::vector<int32_t>> deps = {
+        {},      // 0: producer (32 MIX, L1 producer)
+        {0},     // 1: vector work (48 AIV, touches UB only -> allowed during L1 lease)
+        {0},     // 2: unrelated AIC competitor (8 AIC -> waits until consumer releases L1)
+        {0, 1},  // 3: consumer (32 MIX, L1 consumer of task 0)
+    };
+    auto make_task = [&](uint8_t core, bool mix, uint32_t mask, int32_t blocks, size_t idx) {
+        TaskInput t{};
+        t.core_type_index = core;
+        t.is_mix = mix;
+        t.active_mask = mask;
+        t.block_num = blocks;
+        t.subtask_count = __builtin_popcount(mask);
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        return t;
+    };
+    std::vector<TaskInput> tasks = {
+        make_task(0, true, 7, 32, 0),
+        make_task(1, false, 2, 48, 1),
+        make_task(0, false, 1, 8, 2),
+        make_task(0, true, 7, 32, 3),
+    };
+    tasks[0].fixed_cluster = true;
+    tasks[0].cluster_base = 0;
+    tasks[3].fixed_cluster = true;
+    tasks[3].cluster_base = 0;
+    tasks[3].lease_producer = 0;
+    tasks[3].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    // On every AIC cluster 0..31, task 0 must immediately precede task 3; competitor 2 runs after 3.
+    for (uint32_t c = 0; c < kClusters; ++c) {
+        std::vector<int64_t> tids;
+        for (uint32_t i = plan.indices[c]; i < plan.indices[c + 1]; ++i)
+            tids.push_back(percounter_order_task_id(plan.rows[i].entry));
+        ASSERT_GE(tids.size(), 2U);
+        EXPECT_EQ(tids[0], 0);
+        EXPECT_EQ(tids[1], 3);
+    }
+}
+
+TEST(CalendarClusterLease, DisjointClusterPinsWithL1AndUbLeaseChain) {
+    constexpr uint32_t kClusters = 32;
+    std::vector<std::vector<int32_t>> deps = {
+        {},      // 0: vector root (60 AIV)
+        {},      // 1: cube prime (28 AIC, c=0..27)
+        {},      // 2: disjoint cube branch (4 AIC, c=28..31)
+        {0, 1},  // 3: mix stage (28 MIX, c=0..27, L1 consumer of 1 and UB producer for 4)
+        {3},     // 4: vector stage (20 AIV, c=0..9 -> AIV 0..19, UB consumer of 3)
+    };
+    auto make_task = [&](uint8_t core, bool mix, uint32_t mask, int32_t blocks, size_t idx) {
+        TaskInput t{};
+        t.core_type_index = core;
+        t.is_mix = mix;
+        t.active_mask = mask;
+        t.block_num = blocks;
+        t.subtask_count = __builtin_popcount(mask);
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        return t;
+    };
+    std::vector<TaskInput> tasks = {
+        make_task(1, false, 2, 60, 0), make_task(0, false, 1, 28, 1), make_task(0, false, 1, 4, 2),
+        make_task(0, true, 7, 28, 3),  make_task(1, false, 2, 20, 4),
+    };
+    tasks[1].fixed_cluster = true;
+    tasks[1].cluster_base = 0;
+    tasks[2].fixed_cluster = true;
+    tasks[2].cluster_base = 28;
+    tasks[3].fixed_cluster = true;
+    tasks[3].cluster_base = 0;
+    tasks[3].lease_producer = 1;
+    tasks[3].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+    tasks[4].fixed_cluster = true;
+    tasks[4].cluster_base = 0;
+    tasks[4].lease_producer = 3;
+    tasks[4].lease_space_mask = SIMPLER_CLUSTER_LEASE_UB | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    // Verify zero collision between task 2 (c=28..31) and tasks 1/3 (c=0..27).
+    for (uint32_t c = 0; c < 28; ++c) {
+        for (uint32_t i = plan.indices[c]; i < plan.indices[c + 1]; ++i)
+            EXPECT_NE(percounter_order_task_id(plan.rows[i].entry), 2);
+    }
+    for (uint32_t c = 28; c < 32; ++c) {
+        bool saw_branch = false;
+        for (uint32_t i = plan.indices[c]; i < plan.indices[c + 1]; ++i) {
+            const auto tid = percounter_order_task_id(plan.rows[i].entry);
+            EXPECT_NE(tid, 1);
+            EXPECT_NE(tid, 3);
+            if (tid == 2) saw_branch = true;
+        }
+        EXPECT_TRUE(saw_branch);
+    }
+}
+
+TEST(CalendarClusterLease, FailClosedOnClobberDeadlockAndInvalidSpec) {
+    constexpr uint32_t kClusters = 4;
+    // Case A: Circular deadlock (consumer depends on unrelated full-AIC task that cannot bypass lease).
+    {
+        std::vector<std::vector<int32_t>> deps = {{}, {0}, {0, 1}};
+        auto mk = [&](size_t idx) {
+            TaskInput t{};
+            t.core_type_index = 0;
+            t.active_mask = 1;
+            t.block_num = 4;
+            t.subtask_count = 1;
+            t.barrier_resources_available = true;
+            t.fanin_count = static_cast<int32_t>(deps[idx].size());
+            t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+            return t;
+        };
+        std::vector<TaskInput> tasks = {mk(0), mk(1), mk(2)};
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[2].fixed_cluster = true;
+        tasks[2].cluster_base = 0;
+        tasks[2].lease_producer = 0;
+        tasks[2].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &plan));
+    }
+    // Case B: Out-of-range cluster_base rejected.
+    {
+        TaskInput t{};
+        t.core_type_index = 0;
+        t.active_mask = 1;
+        t.block_num = 3;
+        t.subtask_count = 1;
+        t.fixed_cluster = true;
+        t.cluster_base = 2;  // 2 + 3 > 4
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar({t}, kClusters, {}, &plan));
+    }
+    // Case C: Missing direct DAG edge between lease producer and consumer rejected.
+    {
+        TaskInput p{}, c{};
+        p.core_type_index = 0;
+        p.active_mask = 1;
+        p.block_num = 2;
+        p.subtask_count = 1;
+        p.fixed_cluster = true;
+        c.core_type_index = 0;
+        c.active_mask = 1;
+        c.block_num = 2;
+        c.subtask_count = 1;
+        c.fixed_cluster = true;
+        c.lease_producer = 0;
+        c.lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar({p, c}, kClusters, {}, &plan));
+    }
+    // Case D: Inline-completed task preceding a leased pair remaps lease_producer cleanly in 0-Graph phases.
+    {
+        std::vector<std::vector<int32_t>> deps = {{}, {}, {1}};
+        std::vector<TaskInput> tasks(3);
+        tasks[0].inline_completed = true;
+        for (size_t i : {size_t{1}, size_t{2}}) {
+            tasks[i].core_type_index = 0;
+            tasks[i].active_mask = 1;
+            tasks[i].block_num = 2;
+            tasks[i].subtask_count = 1;
+            tasks[i].fixed_cluster = true;
+            tasks[i].cluster_base = 0;
+            tasks[i].barrier_resources_available = true;
+            tasks[i].fanin_count = static_cast<int32_t>(deps[i].size());
+            tasks[i].fanin_ids = deps[i].empty() ? nullptr : deps[i].data();
+        }
+        tasks[2].lease_producer = 1;
+        tasks[2].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        ASSERT_EQ(phases[0].tasks.size(), 2U);
+        EXPECT_EQ(phases[0].tasks[1].lease_producer, 0);
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, kClusters, {}, &plan));
+        EXPECT_TRUE(calendar_detail::validate_cluster_leases(phases[0].tasks, kClusters, plan));
+    }
+}
+
+TEST(CalendarClusterLease, MultiHopFullWidth64AivUbLeaseChainSucceeds) {
+    constexpr uint32_t kClusters = 32;
+    constexpr uint32_t kAivs = 64;
+    // 8-hop full-width 64-AIV UB + LOCAL_DEP chain exercising per-AIV-lane active_ub[2 * clusters].
+    std::vector<std::vector<int32_t>> deps(8);
+    std::vector<TaskInput> tasks(8);
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (i > 0) deps[i] = {static_cast<int32_t>(i - 1)};
+        auto &t = tasks[i];
+        t.core_type_index = 1;
+        t.active_mask = 2;
+        t.block_num = kAivs;
+        t.subtask_count = 1;
+        t.fixed_cluster = true;
+        t.cluster_base = 0;
+        if (i > 0) {
+            t.lease_producer = static_cast<int32_t>(i - 1);
+            t.lease_space_mask = SIMPLER_CLUSTER_LEASE_UB | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+        }
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[i].size());
+        t.fanin_ids = deps[i].empty() ? nullptr : deps[i].data();
+    }
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    EXPECT_TRUE(calendar_detail::validate_cluster_leases(tasks, kClusters, plan));
+    // Every AIV lane (32..95) should hold all 8 hops in order 0..7.
+    for (uint32_t aiv = 0; aiv < kAivs; ++aiv) {
+        const uint32_t w = kClusters + aiv;
+        ASSERT_EQ(plan.indices[w + 1] - plan.indices[w], 8U);
+        for (uint32_t p = 0; p < 8; ++p) {
+            EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[w] + p].entry), p);
+            EXPECT_EQ(percounter_order_block_idx(plan.rows[plan.indices[w] + p].entry), aiv);
+        }
+    }
+}
+
+TEST(CalendarDualPassLp, ExactSamePlanRuntimeTaxAndCriticalPathBreakdown) {
+    constexpr uint32_t kClusters = 4;
+    std::vector<std::vector<int32_t>> deps = {{}, {0}, {1}};
+    auto mk = [&](uint8_t core, uint32_t mask, int32_t blocks, size_t idx) {
+        TaskInput t{};
+        t.core_type_index = core;
+        t.is_mix = (mask == 7);
+        t.active_mask = mask;
+        t.block_num = blocks;
+        t.subtask_count = __builtin_popcount(mask);
+        t.barrier_resources_available = true;
+        t.fanin_count = static_cast<int32_t>(deps[idx].size());
+        t.fanin_ids = deps[idx].empty() ? nullptr : deps[idx].data();
+        return t;
+    };
+    std::vector<TaskInput> tasks = {
+        mk(0, 1, 4, 0),
+        mk(1, 2, 8, 1),
+        mk(0, 7, 4, 2),
+    };
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    std::vector<CalendarRowCost> costs(plan.rows.size(), CalendarRowCost{1000, 0});
+
+    CalendarDualPassLpMetrics metrics{};
+    ASSERT_TRUE(
+        evaluate_calendar_dual_pass_lp(phases.front(), kClusters, plan, costs, calendar_event_costs, &metrics, true)
+    );
+    EXPECT_GT(metrics.full_cycles, metrics.zero_runtime_cycles);
+    EXPECT_EQ(metrics.runtime_tax_cycles, metrics.full_cycles - metrics.zero_runtime_cycles);
+    EXPECT_EQ(metrics.zero_runtime_cycles, 3000ULL);
+    EXPECT_EQ(metrics.critical.critical_calls, 3U);
+    EXPECT_EQ(
+        metrics.critical.service_cycles + metrics.critical.wrapper_cycles + metrics.critical.barrier_cycles +
+            metrics.critical.slow_cycles + metrics.critical.handoff_cycles,
+        metrics.full_cycles
+    );
+    EXPECT_GE(metrics.gate_formula_ticks, metrics.runtime_tax_cycles);
+}
+
+TEST(CalendarDualPassLp, CountsFoldedDirectWaitObservesInCriticalSlowEdges) {
+    constexpr uint32_t kClusters = 4;
+    // Two independent Cube producers (0, 1) feed one Vector consumer (2) with 2 direct DONE waits.
+    std::vector<std::vector<int32_t>> deps = {{}, {}, {0, 1}};
+    std::vector<TaskInput> tasks(3);
+    tasks[0].core_type_index = 0;
+    tasks[0].active_mask = 1;
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].fixed_cluster = true;
+    tasks[0].cluster_base = 0;
+    tasks[1].core_type_index = 0;
+    tasks[1].active_mask = 1;
+    tasks[1].block_num = 1;
+    tasks[1].subtask_count = 1;
+    tasks[1].fixed_cluster = true;
+    tasks[1].cluster_base = 1;
+    tasks[2].core_type_index = 1;
+    tasks[2].active_mask = 2;
+    tasks[2].block_num = 1;
+    tasks[2].subtask_count = 1;
+    tasks[2].fixed_cluster = true;
+    tasks[2].cluster_base = 2;
+    tasks[2].fanin_count = 2;
+    tasks[2].fanin_ids = deps[2].data();
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    ASSERT_EQ(plan.waits.task_fanins[2].size(), 2U);
+    ASSERT_FALSE(plan.waits.summarized_fanins[2]);
+    std::vector<CalendarRowCost> costs(plan.rows.size(), CalendarRowCost{1000, 0});
+
+    CalendarDualPassLpMetrics metrics{};
+    ASSERT_TRUE(
+        evaluate_calendar_dual_pass_lp(phases.front(), kClusters, plan, costs, calendar_event_costs, &metrics, false)
+    );
+    EXPECT_EQ(metrics.critical.slow_cycles, 2ULL * calendar_event_costs.direct_observe_cycles);
+    EXPECT_EQ(metrics.critical.critical_slow_edges, 2U);
+}
+
+TEST(CalendarClusterLease, SpaceSpecificLeasePreventsMixUbClobberByL1OnlyConsumer) {
+    constexpr uint32_t kClusters = 1;
+    // Pin three MIX tasks P(0), B(1), C(2) to cluster 0:
+    // B leases only L1 from P, C leases only UB from P, and C depends on B (forcing P -> B -> C).
+    // B would clobber UB while P's UB lease for C is live, so planning and validation must reject it.
+    std::vector<std::vector<int32_t>> deps = {{}, {0}, {0, 1}};
+    std::vector<TaskInput> tasks(3);
+    for (size_t i = 0; i < 3; ++i) {
+        tasks[i].core_type_index = 0;
+        tasks[i].is_mix = true;
+        tasks[i].active_mask = 7;
+        tasks[i].block_num = 1;
+        tasks[i].subtask_count = 3;
+        tasks[i].fixed_cluster = true;
+        tasks[i].cluster_base = 0;
+        tasks[i].barrier_resources_available = true;
+        tasks[i].fanin_count = static_cast<int32_t>(deps[i].size());
+        tasks[i].fanin_ids = deps[i].empty() ? nullptr : deps[i].data();
+    }
+    tasks[1].lease_producer = 0;
+    tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+    tasks[2].lease_producer = 0;
+    tasks[2].lease_space_mask = SIMPLER_CLUSTER_LEASE_UB;
+
+    CalendarPlan plan;
+    EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &plan));
+}
+
+TEST(CalendarClusterLease, NominalWaveShrinksAroundLeasedClusterForOrdinaryTask) {
+    constexpr uint32_t kClusters = 2;
+    // P(0) and C(2) are pinned to cluster 0 with an L1 lease. M(1) is an unpinned, unsync 2-block Cube
+    // task between P and C: M must shrink its wave to run both blocks serially on cluster 1.
+    std::vector<std::vector<int32_t>> deps = {{}, {0}, {0, 1}};
+    std::vector<TaskInput> tasks(3);
+    for (size_t i = 0; i < 3; ++i) {
+        tasks[i].core_type_index = 0;
+        tasks[i].active_mask = 1;
+        tasks[i].subtask_count = 1;
+        tasks[i].barrier_resources_available = true;
+        tasks[i].fanin_count = static_cast<int32_t>(deps[i].size());
+        tasks[i].fanin_ids = deps[i].empty() ? nullptr : deps[i].data();
+    }
+    tasks[0].block_num = 1;
+    tasks[0].fixed_cluster = true;
+    tasks[0].cluster_base = 0;
+    tasks[1].block_num = 2;
+    tasks[1].fixed_cluster = false;
+    tasks[2].block_num = 1;
+    tasks[2].fixed_cluster = true;
+    tasks[2].cluster_base = 0;
+    tasks[2].lease_producer = 0;
+    tasks[2].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    EXPECT_EQ(plan.indices[1] - plan.indices[0], 2U);  // P and C on cluster 0
+    EXPECT_EQ(plan.indices[2] - plan.indices[1], 2U);  // both blocks of M on cluster 1
+}
+
+TEST(CalendarClusterLease, DefersLeaseAcquisitionUntilConflictingPrerequisiteCompletes) {
+    constexpr uint32_t kClusters = 1;
+    // P(0) and Q(1) are independent roots pinned to cluster 0; C(2) depends on both and leases L1 from P.
+    // The planner must schedule Q -> P -> C instead of deadlocking by opening P's lease first.
+    std::vector<std::vector<int32_t>> deps = {{}, {}, {0, 1}};
+    std::vector<TaskInput> tasks(3);
+    for (size_t i = 0; i < 3; ++i) {
+        tasks[i].core_type_index = 0;
+        tasks[i].active_mask = 1;
+        tasks[i].block_num = 1;
+        tasks[i].subtask_count = 1;
+        tasks[i].fixed_cluster = true;
+        tasks[i].cluster_base = 0;
+        tasks[i].barrier_resources_available = true;
+        tasks[i].fanin_count = static_cast<int32_t>(deps[i].size());
+        tasks[i].fanin_ids = deps[i].empty() ? nullptr : deps[i].data();
+    }
+    tasks[2].lease_producer = 0;
+    tasks[2].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+    ASSERT_EQ(plan.indices[1] - plan.indices[0], 3U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[0].entry), 1);  // Q first
+    EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 0);  // P second
+    EXPECT_EQ(percounter_order_task_id(plan.rows[2].entry), 2);  // C third
+
+    // If Q itself depends on P (genuinely cyclic), planning must still fail closed.
+    std::vector<int32_t> q_dep = {0};
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = q_dep.data();
+    CalendarPlan cyclic_plan;
+    EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &cyclic_plan));
+}
+
+TEST(CalendarClusterLease, LocalDepPreservesDoneWaitForDeferredProducerAndTransitiveConsumers) {
+    constexpr uint32_t kClusters = 2;
+    // 1) Deferred producer P(0) -> local-dep consumer Q(1) must keep DONE wait.
+    {
+        std::vector<int32_t> d1 = {0};
+        std::vector<TaskInput> tasks(2);
+        for (size_t i = 0; i < 2; ++i) {
+            tasks[i].core_type_index = 0;
+            tasks[i].active_mask = 1;
+            tasks[i].block_num = 1;
+            tasks[i].subtask_count = 1;
+            tasks[i].fixed_cluster = true;
+            tasks[i].cluster_base = 0;
+            tasks[i].barrier_resources_available = true;
+        }
+        tasks[0].may_defer = true;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+        const auto &fanins = plan.waits.task_fanins[1];
+        EXPECT_NE(std::find(fanins.begin(), fanins.end(), 0), fanins.end());
+    }
+    // 2) P(0) on clusters 0..1 -> Q(1) on cluster 0 (LOCAL_DEP) -> R(2) Vector depending on both P and Q:
+    // Q drops its wait on P via local-dep, but R must KEEP its direct DONE wait on P!
+    {
+        std::vector<int32_t> d1 = {0};
+        std::vector<int32_t> d2 = {0, 1};
+        std::vector<TaskInput> tasks(3);
+        tasks[0].core_type_index = 0;
+        tasks[0].active_mask = 1;
+        tasks[0].block_num = 2;
+        tasks[0].subtask_count = 1;
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[0].barrier_resources_available = true;
+
+        tasks[1].core_type_index = 0;
+        tasks[1].active_mask = 1;
+        tasks[1].block_num = 1;
+        tasks[1].subtask_count = 1;
+        tasks[1].fixed_cluster = true;
+        tasks[1].cluster_base = 0;
+        tasks[1].barrier_resources_available = true;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 2;
+        tasks[2].block_num = 1;
+        tasks[2].subtask_count = 1;
+        tasks[2].barrier_resources_available = true;
+        tasks[2].fanin_count = 2;
+        tasks[2].fanin_ids = d2.data();
+
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, kClusters, {}, &plan));
+        EXPECT_EQ(
+            std::find(plan.waits.task_fanins[1].begin(), plan.waits.task_fanins[1].end(), 0),
+            plan.waits.task_fanins[1].end()
+        );
+        EXPECT_NE(
+            std::find(plan.waits.task_fanins[2].begin(), plan.waits.task_fanins[2].end(), 0),
+            plan.waits.task_fanins[2].end()
+        );
+    }
+}
+
+TEST(CalendarClusterLease, LocalDepPreservesWholeTaskWaitAcrossSameLaneProofAndBarriers) {
+    constexpr uint32_t kClusters = 2;
+    // 1) Same-lane proof must not drop R(2)'s DONE wait on multi-cluster P(0) via single-cluster LOCAL_DEP Q(1).
+    {
+        std::vector<int32_t> d1 = {0};
+        std::vector<int32_t> d2 = {0, 1};
+        std::vector<TaskInput> tasks(3);
+        for (size_t i = 0; i < 3; ++i) {
+            tasks[i].core_type_index = 0;
+            tasks[i].active_mask = 1;
+            tasks[i].subtask_count = 1;
+            tasks[i].fixed_cluster = true;
+            tasks[i].cluster_base = 0;
+            tasks[i].barrier_resources_available = true;
+        }
+        tasks[0].block_num = 2;
+        tasks[1].block_num = 1;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+        tasks[2].block_num = 1;
+        tasks[2].fanin_count = 2;
+        tasks[2].fanin_ids = d2.data();
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, kClusters, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[0], plan, kClusters, prepared));
+        const auto &q_waits = prepared.layout.barrier_waits.task_fanins[1];
+        const auto &r_waits = prepared.layout.barrier_waits.task_fanins[2];
+        EXPECT_EQ(std::find(q_waits.begin(), q_waits.end(), 0), q_waits.end());
+        EXPECT_NE(std::find(r_waits.begin(), r_waits.end(), 0), r_waits.end());
+    }
+    // 2) Barrier ordering must not treat partial LOCAL_DEP Q(1) -> V(2) as whole-task proof of P(0) for Vector R(3).
+    {
+        std::vector<int32_t> d1 = {0};
+        std::vector<int32_t> d2 = {1};
+        std::vector<int32_t> d3 = {0, 2};
+        std::vector<TaskInput> tasks(4);
+        tasks[0].core_type_index = 0;
+        tasks[0].active_mask = 1;
+        tasks[0].block_num = 2;
+        tasks[0].subtask_count = 1;
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[0].barrier_resources_available = true;
+
+        tasks[1].core_type_index = 0;
+        tasks[1].active_mask = 1;
+        tasks[1].block_num = 1;
+        tasks[1].subtask_count = 1;
+        tasks[1].fixed_cluster = true;
+        tasks[1].cluster_base = 0;
+        tasks[1].barrier_resources_available = true;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 2;
+        tasks[2].block_num = 4;
+        tasks[2].subtask_count = 1;
+        tasks[2].barrier_resources_available = true;
+        tasks[2].fanin_count = 1;
+        tasks[2].fanin_ids = d2.data();
+
+        tasks[3].core_type_index = 1;
+        tasks[3].active_mask = 2;
+        tasks[3].block_num = 4;
+        tasks[3].subtask_count = 1;
+        tasks[3].barrier_resources_available = true;
+        tasks[3].fanin_count = 2;
+        tasks[3].fanin_ids = d3.data();
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, kClusters, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[0], plan, kClusters, prepared));
+        ASSERT_GT(prepared.layout.exit_barriers.size(), 2U);
+        EXPECT_TRUE(prepared.layout.exit_barriers[2]);
+        const auto &r_waits = prepared.layout.barrier_waits.task_fanins[3];
+        EXPECT_NE(std::find(r_waits.begin(), r_waits.end(), 0), r_waits.end());
+        EXPECT_EQ(std::find(r_waits.begin(), r_waits.end(), 2), r_waits.end());
+    }
+    // 3) MIX consumer of Cube L1|LOCAL_DEP keeps AIC-led local_join, drops DONE wait on Cube, and keeps exit barrier.
+    {
+        std::vector<int32_t> d1 = {0};
+        std::vector<int32_t> d2 = {1};
+        std::vector<TaskInput> tasks(3);
+        tasks[0].core_type_index = 0;
+        tasks[0].active_mask = 1;
+        tasks[0].block_num = 2;
+        tasks[0].subtask_count = 1;
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[0].barrier_resources_available = true;
+
+        tasks[1].core_type_index = 0;
+        tasks[1].is_mix = true;
+        tasks[1].active_mask = 7;
+        tasks[1].block_num = 2;
+        tasks[1].subtask_count = 3;
+        tasks[1].fixed_cluster = true;
+        tasks[1].cluster_base = 0;
+        tasks[1].barrier_resources_available = true;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+        tasks[2].core_type_index = 1;
+        tasks[2].active_mask = 2;
+        tasks[2].block_num = 4;
+        tasks[2].subtask_count = 1;
+        tasks[2].barrier_resources_available = true;
+        tasks[2].fanin_count = 1;
+        tasks[2].fanin_ids = d2.data();
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, kClusters, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[0], plan, kClusters, prepared));
+        const auto &m_waits = prepared.layout.barrier_waits.task_fanins[1];
+        EXPECT_EQ(std::find(m_waits.begin(), m_waits.end(), 0), m_waits.end());
+        ASSERT_GT(prepared.layout.exit_barriers.size(), 1U);
+        EXPECT_TRUE(prepared.layout.exit_barriers[1]);
+        for (const auto &row : prepared.layout.rows) {
+            if (percounter_order_task_id(row.entry) == 1) EXPECT_NE(row.local_join, CALENDAR_NO_JOIN);
+        }
+    }
+}
+
+TEST(CalendarClusterLease, RejectsMismatchedUbAivLanesAndPinnedInlineOrControlTasks) {
+    constexpr uint32_t kClusters = 2;
+    std::vector<int32_t> d1 = {0};
+    // 1) MIX(AIC+AIV0) -> MIX(AIC+AIV1) shares no AIV lane for UB lease.
+    {
+        std::vector<TaskInput> tasks(2);
+        tasks[0].core_type_index = 0;
+        tasks[0].is_mix = true;
+        tasks[0].active_mask = 3;
+        tasks[0].block_num = 1;
+        tasks[0].subtask_count = 2;
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[1].core_type_index = 0;
+        tasks[1].is_mix = true;
+        tasks[1].active_mask = 5;
+        tasks[1].block_num = 1;
+        tasks[1].subtask_count = 2;
+        tasks[1].fixed_cluster = true;
+        tasks[1].cluster_base = 0;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_UB;
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &plan));
+    }
+    // 2) 1-block AIV (AIV0 only) -> MIX(AIC+AIV0+AIV1) misses AIV1 for UB lease.
+    {
+        std::vector<TaskInput> tasks(2);
+        tasks[0].core_type_index = 1;
+        tasks[0].active_mask = 2;
+        tasks[0].block_num = 1;
+        tasks[0].subtask_count = 1;
+        tasks[0].fixed_cluster = true;
+        tasks[0].cluster_base = 0;
+        tasks[1].core_type_index = 0;
+        tasks[1].is_mix = true;
+        tasks[1].active_mask = 7;
+        tasks[1].block_num = 1;
+        tasks[1].subtask_count = 3;
+        tasks[1].fixed_cluster = true;
+        tasks[1].cluster_base = 0;
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = d1.data();
+        tasks[1].lease_producer = 0;
+        tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_UB;
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &plan));
+    }
+    // 3) Pinned inline-completed task is rejected during phase planning.
+    {
+        TaskInput t{};
+        t.inline_completed = true;
+        t.fixed_cluster = true;
+        t.cluster_base = 0;
+        std::vector<CalendarPhase> phases;
+        EXPECT_FALSE(plan_calendar_phases({t}, {}, &phases));
+    }
+    // 4) Pinned control task (active_mask == 0) is not folded away and fails closed in planning.
+    {
+        TaskInput ctrl{};
+        ctrl.core_type_index = 1;
+        ctrl.active_mask = 0;
+        ctrl.block_num = 1;
+        ctrl.subtask_count = 1;
+        ctrl.fixed_cluster = true;
+        ctrl.cluster_base = 0;
+        std::vector<TaskInput> tasks{ctrl};
+        std::vector<std::vector<int32_t>> rows;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks(tasks, rows, folded));
+        EXPECT_TRUE(folded.empty());
+        EXPECT_FALSE(tasks[0].inline_completed);
+        CalendarPlan plan;
+        EXPECT_FALSE(build_static_calendar(tasks, kClusters, {}, &plan));
+    }
+}
+
+TEST(CalendarClusterLease, OuterDfxDetectsPinAndLeaseMismatch) {
+    constexpr uint32_t kClusters = 4;
+    std::vector<int32_t> edges = {0};
+    std::vector<size_t> edge_begin = {0, 0};
+    std::vector<TaskInput> tasks(2);
+    for (size_t i = 0; i < 2; ++i) {
+        tasks[i].core_type_index = 0;
+        tasks[i].active_mask = 1;
+        tasks[i].block_num = 1;
+        tasks[i].subtask_count = 1;
+        tasks[i].fixed_cluster = true;
+        tasks[i].cluster_base = 0;
+        tasks[i].barrier_resources_available = true;
+    }
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = edges.data();
+    tasks[1].lease_producer = 0;
+    tasks[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1;
+
+    std::vector<bool> inline_completed(2, false);
+    std::vector<SchedulerTaskMetadata> metadata(2);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+
+    CalendarDfxReference ref;
+    const auto initial_diff =
+        check_outer_structure(ref, kClusters, phases, {}, tasks, inline_completed, metadata, edges, edge_begin);
+    EXPECT_FALSE(initial_diff.has_value());
+    ASSERT_TRUE(ref != nullptr);
+
+    auto changed_pin = tasks;
+    changed_pin[0].cluster_base = 1;
+    const auto pin_diff =
+        check_outer_structure(ref, kClusters, phases, {}, changed_pin, inline_completed, metadata, edges, edge_begin);
+    ASSERT_TRUE(pin_diff.has_value());
+    EXPECT_EQ(pin_diff->task, 0);
+    EXPECT_STREQ(pin_diff->field, "cluster_base");
+
+    auto changed_lease = tasks;
+    changed_lease[1].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+    const auto lease_diff =
+        check_outer_structure(ref, kClusters, phases, {}, changed_lease, inline_completed, metadata, edges, edge_begin);
+    ASSERT_TRUE(lease_diff.has_value());
+    EXPECT_EQ(lease_diff->task, 1);
+    EXPECT_STREQ(lease_diff->field, "lease_space_mask");
+}
+
+TEST(CalendarPinnedParity, PinnedLeaseBranchMatchesUnpinnedStableMixAndBackfill) {
+    constexpr uint32_t kClusters = 4;
+    // T0: pinned 1-block AIC task on cluster 3 (selects the pinned/leased scheduler path)
+    // T1: unpinned 4-block full sync MIX cohort (sync_start=true, mask=7, depends on T0)
+    // T2: unpinned 1-block AIC wave (depends on T0)
+    // T3: unpinned short 1-block AIC wave (depends on T0)
+    // T4: unpinned 4-block full sync MIX cohort (sync_start=true, mask=7, depends on T1, T2, T3)
+    std::vector<std::vector<int32_t>> deps(5);
+    deps[1] = {0};
+    deps[2] = {0};
+    deps[3] = {0};
+    deps[4] = {1, 2, 3};
+    std::vector<TaskInput> tasks(5);
+    auto init_task = [&](uint32_t id, uint8_t cti, uint8_t mask, int32_t blk, bool mix, bool sync) {
+        auto &t = tasks[id];
+        t.core_type_index = cti;
+        t.active_mask = mask;
+        t.block_num = blk;
+        t.subtask_count = mix ? 3 : 1;
+        t.is_mix = mix;
+        t.sync_start = sync;
+        t.barrier_resources_available = true;
+        t.graph_invocation = -1;
+        t.timing_slot = TASK_TIMING_SLOT_NONE;
+        t.fanin_count = static_cast<int32_t>(deps[id].size());
+        t.fanin_ids = deps[id].empty() ? nullptr : deps[id].data();
+    };
+    init_task(0, 0, 1, 1, false, false);
+    tasks[0].fixed_cluster = true;
+    tasks[0].cluster_base = 3;
+    init_task(1, 0, 7, kClusters, true, true);
+    init_task(2, 0, 1, 1, false, false);
+    init_task(3, 0, 1, 1, false, false);
+    init_task(4, 0, 7, kClusters, true, true);
+
+    std::vector<CalendarRowCost> costs;
+    costs.push_back({1000, 0});  // T0 (1 row)
+    for (int i = 0; i < 12; ++i)
+        costs.push_back({2000, 0});  // T1 (12 rows)
+    costs.push_back({8000, 0});      // T2 (1 row)
+    costs.push_back({500, 0});       // T3 (1 row)
+    for (int i = 0; i < 12; ++i)
+        costs.push_back({2000, 0});  // T4 (12 rows)
+
+    CalendarPlacementOptions opt{};
+    opt.stable_mix_blocks = true;
+    opt.fill_wait_gaps = true;
+    opt.priority_window_cycles = 20000;
+
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, kClusters, costs, &plan, opt));
+    EXPECT_TRUE(calendar_detail::validate_cluster_leases(tasks, kClusters, plan));
+
+    // 1. T0 must be placed on AIC cluster 3.
+    ASSERT_GE(plan.indices[4] - plan.indices[3], 1U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[3]].entry), 0U);
+
+    // 2. stable_mix_blocks: every block of full sync MIX T1 and T4 must have block_idx == cluster.
+    for (uint32_t c = 0; c < kClusters; ++c) {
+        for (uint32_t r = plan.indices[c]; r < plan.indices[c + 1]; ++r) {
+            const uint32_t tid = percounter_order_task_id(plan.rows[r].entry);
+            if (tid == 1U || tid == 4U) {
+                EXPECT_EQ(percounter_order_block_idx(plan.rows[r].entry), c);
+            }
+        }
+    }
+
+    // 3. fill_wait_gaps backfill: T2 waits on slow Vector T1 (data_ready=5500 > AIC res_ready=0),
+    //    so short ready AIC T3 backfills immediately ahead of T2 on the same AIC cluster.
+    {
+        constexpr uint32_t kBfClusters = 2;
+        std::vector<std::vector<int32_t>> bf_deps(5);
+        bf_deps[1] = {0};
+        bf_deps[2] = {1};
+        bf_deps[3] = {0};
+        bf_deps[4] = {2, 3};
+        std::vector<TaskInput> bf_tasks(5);
+        for (uint32_t id = 0; id < 5; ++id) {
+            auto &t = bf_tasks[id];
+            t.barrier_resources_available = true;
+            t.graph_invocation = -1;
+            t.timing_slot = TASK_TIMING_SLOT_NONE;
+            t.fanin_count = static_cast<int32_t>(bf_deps[id].size());
+            t.fanin_ids = bf_deps[id].empty() ? nullptr : bf_deps[id].data();
+        }
+        bf_tasks[0].core_type_index = 0;
+        bf_tasks[0].active_mask = 1;
+        bf_tasks[0].block_num = 1;
+        bf_tasks[0].subtask_count = 1;
+        bf_tasks[0].fixed_cluster = true;
+        bf_tasks[0].cluster_base = 0;
+
+        bf_tasks[1].core_type_index = 1;
+        bf_tasks[1].active_mask = 2;
+        bf_tasks[1].block_num = 1;
+        bf_tasks[1].subtask_count = 1;
+
+        bf_tasks[2].core_type_index = 0;
+        bf_tasks[2].active_mask = 1;
+        bf_tasks[2].block_num = 1;
+        bf_tasks[2].subtask_count = 1;
+
+        bf_tasks[3].core_type_index = 0;
+        bf_tasks[3].active_mask = 1;
+        bf_tasks[3].block_num = 1;
+        bf_tasks[3].subtask_count = 1;
+
+        bf_tasks[4].core_type_index = 0;
+        bf_tasks[4].active_mask = 7;
+        bf_tasks[4].block_num = kBfClusters;
+        bf_tasks[4].subtask_count = 3;
+        bf_tasks[4].is_mix = true;
+        bf_tasks[4].sync_start = true;
+
+        std::vector<CalendarRowCost> bf_costs;
+        bf_costs.push_back({500, 0});   // T0 (1 row)
+        bf_costs.push_back({5000, 0});  // T1 (1 row)
+        bf_costs.push_back({4000, 0});  // T2 (1 row)
+        bf_costs.push_back({500, 0});   // T3 (1 row)
+        for (int i = 0; i < 6; ++i)
+            bf_costs.push_back({1000, 0});  // T4 (6 rows)
+
+        CalendarPlacementOptions bf_on = ranked_calendar_options(20000, true);
+        CalendarPlacementOptions bf_off = ranked_calendar_options(20000, false);
+        CalendarPlan plan_on, plan_off;
+        ASSERT_TRUE(build_static_calendar(bf_tasks, kBfClusters, bf_costs, &plan_on, bf_on));
+        ASSERT_TRUE(build_static_calendar(bf_tasks, kBfClusters, bf_costs, &plan_off, bf_off));
+
+        auto t3_before_t2_same_aic = [&](const CalendarPlan &p) {
+            for (uint32_t c = 0; c < kBfClusters; ++c) {
+                int pos2 = -1;
+                int pos3 = -1;
+                for (uint32_t r = p.indices[c]; r < p.indices[c + 1]; ++r) {
+                    const uint32_t tid = percounter_order_task_id(p.rows[r].entry);
+                    if (tid == 2U) pos2 = static_cast<int>(r);
+                    if (tid == 3U) pos3 = static_cast<int>(r);
+                }
+                if (pos2 >= 0 && pos3 >= 0 && pos3 < pos2) return true;
+            }
+            return false;
+        };
+        EXPECT_TRUE(t3_before_t2_same_aic(plan_on));
+        EXPECT_FALSE(t3_before_t2_same_aic(plan_off));
+    }
+
+    // 4. LONGEST_OUTPUT_FIRST (submission_lof) orders heavier blocks of unpinned waves first on pinned calendars.
+    {
+        constexpr uint32_t kLofClusters = 2;
+        std::vector<std::vector<int32_t>> lof_deps(2);
+        lof_deps[1] = {0};
+        std::vector<TaskInput> lof_tasks(2);
+        lof_tasks[0].core_type_index = 0;
+        lof_tasks[0].active_mask = 1;
+        lof_tasks[0].block_num = 1;
+        lof_tasks[0].subtask_count = 1;
+        lof_tasks[0].fixed_cluster = true;
+        lof_tasks[0].cluster_base = 0;
+        lof_tasks[0].barrier_resources_available = true;
+        lof_tasks[0].graph_invocation = -1;
+        lof_tasks[0].timing_slot = TASK_TIMING_SLOT_NONE;
+
+        lof_tasks[1].core_type_index = 0;
+        lof_tasks[1].active_mask = 1;
+        lof_tasks[1].block_num = 4;
+        lof_tasks[1].subtask_count = 1;
+        lof_tasks[1].barrier_resources_available = true;
+        lof_tasks[1].graph_invocation = -1;
+        lof_tasks[1].timing_slot = TASK_TIMING_SLOT_NONE;
+        lof_tasks[1].fanin_count = 1;
+        lof_tasks[1].fanin_ids = lof_deps[1].data();
+
+        // T1 block 3 is heaviest (9000), block 0 is lightest (1000).
+        std::vector<CalendarRowCost> lof_costs = {{500, 0}, {1000, 0}, {2000, 0}, {3000, 0}, {9000, 0}};
+        CalendarPlacementOptions lof_opt{};
+        lof_opt.block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST;
+        CalendarPlan lof_plan;
+        ASSERT_TRUE(build_static_calendar(lof_tasks, kLofClusters, lof_costs, &lof_plan, lof_opt));
+        // Cluster 1 is idle at tick 0, so the first scheduled block of T1 lands at the front of cluster 1.
+        ASSERT_GE(lof_plan.indices[2] - lof_plan.indices[1], 1U);
+        const auto first_entry = lof_plan.rows[lof_plan.indices[1]].entry;
+        EXPECT_EQ(percounter_order_task_id(first_entry), 1U);
+        EXPECT_EQ(percounter_order_block_idx(first_entry), 3U);
+    }
+}
+
+TEST(CalendarVectorRelay, FollowVectorRelaysWhenOtherFaninIsLocalLeaseDep) {
+    using namespace range_calendar_detail;
+    constexpr uint32_t kClusters = 4;
+    // T0: full sync MIX (4c/8v) -> entry barrier anchor
+    // T1: Cube prime (2c, pinned clusters 2..3, depends on T0)
+    // T2: partial Vector wave (6v, depends on T0)
+    // T3: Vector consumer (4v, depends on T2) -> ensures T2 gets a Vector partial barrier
+    // T4: Cube consumer (2c, pinned clusters 2..3, depends on T2 and T1 with L1|LOCAL_DEP lease on T1)
+    // T5: full sync MIX (4c/8v, depends on T3 and T4)
+    std::vector<std::vector<int32_t>> deps(6);
+    deps[1] = {0};
+    deps[2] = {0};
+    deps[3] = {2};
+    deps[4] = {1, 2};
+    deps[5] = {3, 4};
+
+    std::vector<TaskInput> tasks(6);
+    auto init_task = [&](uint32_t id, uint8_t cti, uint8_t mask, int32_t blk, bool mix, bool sync) {
+        auto &t = tasks[id];
+        t.core_type_index = cti;
+        t.active_mask = mask;
+        t.block_num = blk;
+        t.subtask_count = mix ? 3 : 1;
+        t.is_mix = mix;
+        t.sync_start = sync;
+        t.barrier_resources_available = true;
+        t.graph_invocation = -1;
+        t.timing_slot = TASK_TIMING_SLOT_NONE;
+        t.fanin_count = static_cast<int32_t>(deps[id].size());
+        t.fanin_ids = deps[id].empty() ? nullptr : deps[id].data();
+    };
+    init_task(0, 0, 7, kClusters, true, true);
+    init_task(1, 0, 1, 2, false, false);
+    tasks[1].fixed_cluster = true;
+    tasks[1].cluster_base = 2;
+    init_task(2, 1, 2, 2 * kClusters - 2, false, false);
+    init_task(3, 1, 2, kClusters, false, false);
+    init_task(4, 0, 1, 2, false, false);
+    tasks[4].fixed_cluster = true;
+    tasks[4].cluster_base = 2;
+    tasks[4].lease_producer = 1;
+    tasks[4].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+    init_task(5, 0, 7, kClusters, true, true);
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto &phase = phases[0];
+
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, kClusters, {}, plan.get()));
+    ASSERT_TRUE(calendar_detail::validate_cluster_leases(phase.tasks, kClusters, *plan));
+
+    PreparedOrdinaryCalendar prep{};
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, *plan, kClusters, prep));
+
+    // T4 has T1 proven by LOCAL_DEP and T2 proven by follow_vector relay -> zero SRAM waits.
+    EXPECT_TRUE(prep.layout.barrier_waits.task_fanins[4].empty());
+    ASSERT_FALSE(prep.layout.barrier_inputs.empty());
+    const auto &t4_bars = prep.layout.barrier_inputs[4];
+    EXPECT_NE(std::find(t4_bars.begin(), t4_bars.end(), 2), t4_bars.end());
+
+    // Build full RangeCalendarImage to verify relay_token + wait_count==0 passes calendar_template checks.
+    RangeCalendarImage img{};
+    std::vector<RangeCalendarInput> rin{{&phase, plan, false}};
+    ASSERT_TRUE(build_range_calendar(rin, {}, phase.tasks.size(), kClusters, &img));
+    EXPECT_EQ(img.fanin_slot_count, 0U);
+}
+
+TEST(CalendarVectorRelay, MixConsumerWithCubeOnlyLocalLeasePreservesLocalJoin) {
+    using namespace range_calendar_detail;
+    constexpr uint32_t kClusters = 4;
+    // Non-sync MIX consumer (active_mask=7) with Cube-only lease producer T1 (mask=1):
+    // follow_vector must not drop local_join for T4 because MIX AIC-leader local_dep depends on local_join.
+    std::vector<std::vector<int32_t>> deps(6);
+    deps[1] = {0};
+    deps[2] = {0};
+    deps[3] = {2};
+    deps[4] = {1, 2};
+    deps[5] = {3, 4};
+
+    std::vector<TaskInput> tasks(6);
+    auto init_task = [&](uint32_t id, uint8_t cti, uint8_t mask, int32_t blk, bool mix, bool sync) {
+        auto &t = tasks[id];
+        t.core_type_index = cti;
+        t.active_mask = mask;
+        t.block_num = blk;
+        t.subtask_count = mix ? 3 : 1;
+        t.is_mix = mix;
+        t.sync_start = sync;
+        t.barrier_resources_available = true;
+        t.graph_invocation = -1;
+        t.timing_slot = TASK_TIMING_SLOT_NONE;
+        t.fanin_count = static_cast<int32_t>(deps[id].size());
+        t.fanin_ids = deps[id].empty() ? nullptr : deps[id].data();
+    };
+    init_task(0, 0, 7, kClusters, true, true);
+    init_task(1, 0, 1, 2, false, false);
+    tasks[1].fixed_cluster = true;
+    tasks[1].cluster_base = 2;
+    init_task(2, 1, 2, 2 * kClusters - 2, false, false);
+    init_task(3, 1, 2, kClusters, false, false);
+    init_task(4, 0, 7, 2, true, false);
+    tasks[4].fixed_cluster = true;
+    tasks[4].cluster_base = 2;
+    tasks[4].lease_producer = 1;
+    tasks[4].lease_space_mask = SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+    init_task(5, 0, 7, kClusters, true, true);
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto &phase = phases[0];
+
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, kClusters, {}, plan.get()));
+    ASSERT_TRUE(calendar_detail::validate_cluster_leases(phase.tasks, kClusters, *plan));
+
+    PreparedOrdinaryCalendar prep{};
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, *plan, kClusters, prep));
+    // T4 must retain its local_join on AIC rows (cannot clear local_join for Cube-only LOCAL_DEP lease producer).
+    for (uint32_t w = 2; w < 4; ++w) {
+        for (uint32_t r = prep.layout.indexes[w]; r < prep.layout.indexes[w + 1]; ++r) {
+            if (percounter_order_task_id(prep.layout.rows[r].entry) == 4U) {
+                EXPECT_NE(prep.layout.rows[r].local_join, CALENDAR_NO_JOIN);
+            }
+        }
+    }
+    RangeCalendarImage img{};
+    std::vector<RangeCalendarInput> rin{{&phase, plan, false}};
+    ASSERT_TRUE(build_range_calendar(rin, {}, phase.tasks.size(), kClusters, &img));
+}
+
+TEST(CalendarVectorRelay, FollowVectorSkipsCubeConsumerWithActiveControlFanin) {
+    using namespace range_calendar_detail;
+    constexpr uint32_t kClusters = 4;
+    // T0: full sync MIX anchor
+    // T1: active control task (active_mask=0, not inline_completed)
+    // T2: partial Vector wave (6v, depends on T0)
+    // T3: Vector consumer (4v, depends on T2) -> gives T2 a Vector partial barrier
+    // T4: Cube consumer (2c, depends on T1 control task and T2 Vector wave)
+    // T5: full sync MIX (depends on T3 and T4)
+    std::vector<std::vector<int32_t>> deps(6);
+    deps[1] = {0};
+    deps[2] = {0};
+    deps[3] = {2};
+    deps[4] = {1, 2};
+    deps[5] = {3, 4};
+
+    std::vector<TaskInput> tasks(6);
+    auto init_task = [&](uint32_t id, uint8_t cti, uint8_t mask, int32_t blk, bool mix, bool sync) {
+        auto &t = tasks[id];
+        t.core_type_index = cti;
+        t.active_mask = mask;
+        t.block_num = blk;
+        t.subtask_count = mix ? 3 : 1;
+        t.is_mix = mix;
+        t.sync_start = sync;
+        t.barrier_resources_available = true;
+        t.graph_invocation = -1;
+        t.timing_slot = TASK_TIMING_SLOT_NONE;
+        t.fanin_count = static_cast<int32_t>(deps[id].size());
+        t.fanin_ids = deps[id].empty() ? nullptr : deps[id].data();
+    };
+    init_task(0, 0, 7, kClusters, true, true);
+    init_task(1, 1, 0, 1, false, false);
+    tasks[1].barrier_resources_available = false;
+    init_task(2, 1, 2, 2 * kClusters - 2, false, false);
+    init_task(3, 1, 2, kClusters, false, false);
+    init_task(4, 0, 1, 2, false, false);
+    init_task(5, 0, 7, kClusters, true, true);
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto &phase = phases[0];
+
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, kClusters, {}, plan.get()));
+    PreparedOrdinaryCalendar prep{};
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, *plan, kClusters, prep));
+    // T4 must keep its control wait on T1 and must not emit an invalid relay_token + wait_count > 0 row.
+    const auto &t4_waits = prep.layout.barrier_waits.task_fanins[4];
+    EXPECT_NE(std::find(t4_waits.begin(), t4_waits.end(), 1), t4_waits.end());
+    RangeCalendarImage img{};
+    std::vector<RangeCalendarInput> rin{{&phase, plan, false}};
+    ASSERT_TRUE(build_range_calendar(rin, {}, phase.tasks.size(), kClusters, &img));
+}
+
 }  // namespace
 }  // namespace simpler::percounter

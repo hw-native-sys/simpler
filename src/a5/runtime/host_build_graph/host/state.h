@@ -223,6 +223,7 @@ struct HostPreparePlan : RetainedHostPrepareState {
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
+    std::vector<TaskClusterAffinity> cluster_affinities;
 };
 
 // The scheduler reads the packed task records while it binds counters.
@@ -288,6 +289,40 @@ inline int publish_calendar_state(
     for (int32_t id : plan.phase_anchors) {
         if (id < 0 || id >= total_tasks) return PTO_RUNTIME_ERR_INTERNAL;
         inputs[id].phase_anchor = true;
+    }
+    for (const auto &aff : plan.cluster_affinities) {
+        if (aff.task_id < 0 || aff.task_id >= total_tasks) {
+            LOG_ERROR("A5 HBG calendar: cluster affinity task_id=%d out of range [0, %d)", aff.task_id, total_tasks);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        auto &in = inputs[aff.task_id];
+        if (in.graph_invocation >= 0) {
+            LOG_ERROR("A5 HBG calendar: cluster pin/lease is not supported on Graph task_id=%d", aff.task_id);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (inline_completed[aff.task_id]) {
+            LOG_ERROR(
+                "A5 HBG calendar: cluster pin/lease is not supported on inline-completed task_id=%d", aff.task_id
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (aff.fixed_cluster) {
+            in.fixed_cluster = true;
+            in.cluster_base = aff.cluster_base;
+        }
+        if (aff.lease_producer >= 0) {
+            if (aff.lease_producer >= aff.task_id ||
+                (aff.lease_space_mask & (SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB)) == 0 ||
+                (aff.lease_space_mask & ~SIMPLER_CLUSTER_LEASE_MASK_VALID) != 0) {
+                LOG_ERROR(
+                    "A5 HBG calendar: invalid cluster lease task=%d producer=%d mask=0x%x", aff.task_id,
+                    aff.lease_producer, static_cast<unsigned>(aff.lease_space_mask)
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            in.lease_producer = aff.lease_producer;
+            in.lease_space_mask = aff.lease_space_mask;
+        }
     }
     std::vector<int32_t> edges;
     std::vector<size_t> edge_begin(task_count, 0);
