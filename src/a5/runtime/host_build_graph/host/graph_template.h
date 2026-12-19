@@ -116,8 +116,6 @@ inline TemplateResult build_graph_template(
                     (shape.block_num < 1 || shape.block_num > UINT16_MAX / subtasks ||
                      shape.total_required_subtasks != shape.block_num * subtasks))
             return fail(TemplateStatus::MALFORMED, "inconsistent block and subtask counts", i);
-        if (shape.has_predicate && shape.total_required_subtasks != 1)
-            return fail(TemplateStatus::UNSUPPORTED, "a predicate on more than one block or lane", i);
         HostBodyTask &task = next.tasks[static_cast<size_t>(i)];
         task.subtask_total = static_cast<uint32_t>(shape.block_num * subtasks);
         task.active_mask = shape.active_mask;

@@ -47,7 +47,7 @@ namespace simpler::percounter {
 inline bool percounter_mode_enabled(const Runtime *runtime) {
     return runtime != nullptr && runtime->get_worker_count() > 0 &&
            runtime->dev.scheduler_bootstrap.lifecycle_notify_address != 0 &&
-           runtime->dev.scheduler_bootstrap.runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR;
+           runtime->dev.scheduler_bootstrap.runtime_mode == SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
 }
 
 /** The control block this run's host published, or null when the run is not percounter's. */
@@ -106,6 +106,13 @@ inline int32_t percounter_post_handshake_init(
     if (use_topology_summary) {
         for (int32_t t = 0; t < lifecycle.aicpu_thread_num(); ++t) {
             const auto &summary = lifecycle.partition_summary(t);
+            if (summary.mismatched_protocol_worker >= 0) {
+                LOG_ERROR(
+                    "A5 HBG calendar: worker %d reported incompatible bootstrap protocol %" PRIu64,
+                    summary.mismatched_protocol_worker, summary.mismatched_protocol
+                );
+                return -1;
+            }
             for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die)
                 active[die] |= summary.active_die_mask[die];
             aic_count += summary.aic_count;
@@ -119,6 +126,11 @@ inline int32_t percounter_post_handshake_init(
             if (!lifecycle.core_reported(i)) {
                 barrier_topology_ordered = false;
                 continue;
+            }
+            const uint64_t protocol = lifecycle.reported_protocol(i);
+            if (protocol != SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL) {
+                LOG_ERROR("A5 HBG calendar: worker %d reported incompatible bootstrap protocol %" PRIu64, i, protocol);
+                return -1;
             }
             const uint32_t physical = lifecycle.physical_core_id(i);
             const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);

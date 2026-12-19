@@ -36,7 +36,7 @@ CapturedCalendarState capture_calendar_state(const CapturedSubmission &submissio
     if (submission.launches.size() != 1 || submission.cpu_launches.size() != 1) return {};
     const auto &launch = submission.launches.front();
     const auto &cpu = submission.cpu_launches.front();
-    if (launch.runtime_mode != SCHEDULER_RUNTIME_MODE_CALENDAR || launch.worker_context_base == 0 ||
+    if (launch.runtime_mode != SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL || launch.worker_context_base == 0 ||
         launch.publication_count > submission.publications.size() || !cpu.inline_runtime || !cpu.working_address ||
         cpu.image_bytes < TASK_IMAGE_ERROR_CODE_OFFSET + sizeof(int32_t)) {
         return {};

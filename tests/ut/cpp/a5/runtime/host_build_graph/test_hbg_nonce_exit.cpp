@@ -116,7 +116,7 @@ void check_exit(CoreType type, uint32_t old_cond, ControlBase base) {
     if (base == ControlBase::MISALIGNED) ++control_address;
     alignas(32) uint32_t lifecycle = UINT32_MAX;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, control_address, reinterpret_cast<uint64_t>(&lifecycle),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, control_address, reinterpret_cast<uint64_t>(&lifecycle),
         reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     PollProbe probe;
@@ -140,8 +140,8 @@ void check_exit(CoreType type, uint32_t old_cond, ControlBase base) {
         probe.pause = false;
         probe.changed.notify_all();
     }
-    if (report.aicpu_ready != 0 || report.task != 0 || report.work_start_cycle != 0 || report.work_end_cycle != 0 ||
-        report.core_type != type)
+    if (report.aicpu_ready != 0 || report.task != SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL ||
+        report.work_start_cycle != 0 || report.work_end_cycle != 0 || report.core_type != type)
         std::_Exit(12);
     if (read_reg(address, RegId::COND) != old_cond) std::_Exit(13);
 
@@ -225,8 +225,8 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     runtime->set_worker_count(workers);
     alignas(32) uint32_t lifecycle = 1;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     // Exclusive global worker indices: AIC 0 and AIV 3 are the last assigned workers.
     runtime->dev.scheduler_bootstrap.calendar_worker_limits = (4U << 16) | 1U;
@@ -328,8 +328,8 @@ void check_calendar_handshake_exit(
     runtime->set_worker_count(workers);
     alignas(32) uint32_t lifecycle = 0;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     if (!assigned) {
         runtime->dev.scheduler_bootstrap.calendar_worker_limits = 0;
@@ -448,8 +448,8 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
     runtime->set_worker_count(workers);
     alignas(32) uint32_t lifecycle = 1;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
     constexpr uint32_t kExitSignal = 2U | AICORE_LIFECYCLE_EXIT_BIT;
@@ -601,8 +601,8 @@ void check_calendar_oneshot_exit(int worker_id, CoreType type, bool assigned) {
     runtime->set_worker_count(workers);
     alignas(32) uint32_t lifecycle = 1;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     if (!assigned) runtime->dev.scheduler_bootstrap.calendar_worker_limits = 0;
 
@@ -707,8 +707,8 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
     runtime->set_worker_count(workers);
     alignas(32) uint32_t lifecycle = 1;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
     auto &worker_report = runtime->get_workers()[worker_id];

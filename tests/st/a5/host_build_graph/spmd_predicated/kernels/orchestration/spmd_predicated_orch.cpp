@@ -12,10 +12,7 @@
 /**
  * A dispatch predicate on a task of many blocks.
  *
- * A predicate is read once, at the point the task is dispatched, and an SPMD
- * task is dispatched once per block by whichever cores claim them. The two
- * features have never met in a graph here, and this is the shape that puts
- * them together.
+ * A task-wide predicate verdict controls all the SPMD blocks.
  *
  * Args layout: [gate, out] + {block_num, gate_value}.
  */

@@ -426,6 +426,7 @@ struct CalendarExecutionExtra {
     uint32_t barrier_defer_wait_offset{0};
     uint32_t barrier_defer_wait_count{0};
     uint32_t may_defer{0};
+    uint32_t shared_predicate{0};
 };
 
 enum : uint64_t {

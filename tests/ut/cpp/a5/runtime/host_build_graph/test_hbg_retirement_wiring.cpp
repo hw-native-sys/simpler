@@ -180,8 +180,10 @@ public:
         lifecycle.core_count_ = 3;
         lifecycle.aicpu_thread_num_ = threads;
         lifecycle.retired_core_count_.store(0, std::memory_order_release);
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 3; ++i) {
             lifecycle.cores_[i].reg_addr = addrs[i];
+            lifecycle.cores_[i].reported_protocol = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
+        }
     }
 
     static void prepare_handshake(AicoreLifecycle &lifecycle, const uint64_t *registers) {
@@ -666,7 +668,7 @@ TEST_F(HbgRetirementWiring, UsesHandshakeRetirementInCalendarModeAndIsolatesSile
     std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
     alignas(32) uint32_t lifecycle_word = 0x2U | AICORE_LIFECYCLE_EXIT_BIT;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
     );
 
     AicoreLifecycle lifecycle;
@@ -718,7 +720,7 @@ TEST_F(HbgRetirementWiring, OneshotAbortPublishesExitWordAndResetsCleanlyOnDeini
     std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
     alignas(32) uint32_t lifecycle_word = 0;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
     );
 
     auto test_poll = +[](void *, size_t, uint64_t deadline) {
@@ -762,7 +764,7 @@ TEST_F(HbgRetirementWiring, SteadySelfClearedReportsSkipDirtyClearWhileFallbackC
     std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
     alignas(32) uint32_t lifecycle_word = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
     );
 
     AicoreLifecycle lifecycle;
@@ -1372,7 +1374,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
         auto runtime = std::make_unique<Runtime>();
         runtime->set_worker_count(kWorkers);
         runtime->publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&image.lifecycle_word)
         );
 
@@ -1388,6 +1390,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
             }
             report.physical_core_id = phys_ids[i];
             report.core_type = i < 4 ? CoreType::AIC : CoreType::AIV;
+            report.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
             __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
         }
         struct WaveState {
@@ -1404,6 +1407,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
                 auto &report = rt->get_workers()[i];
                 report.physical_core_id = state->ids[i];
                 report.core_type = i < 4 ? CoreType::AIC : CoreType::AIV;
+                report.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
                 __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
             }
             return true;
@@ -1460,7 +1464,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
         auto runtime = std::make_unique<Runtime>();
         runtime->set_worker_count(kSmallWorkers);
         runtime->publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&small_image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&small_image.control),
             reinterpret_cast<uint64_t>(&small_image.lifecycle_word)
         );
         std::array<uint64_t, 108> regs{};
@@ -1472,6 +1476,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
         for (uint32_t i = 0; i < kSmallWorkers; ++i) {
             runtime->get_workers()[i].physical_core_id = small_ids[i];
             runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
             __atomic_store_n(&runtime->get_workers()[i].aicore_done, i + 1U, __ATOMIC_RELEASE);
         }
         for (int32_t t = 0; t < 4; ++t)
@@ -1545,7 +1550,7 @@ TEST_F(HbgRetirementWiring, SubCapacitySimulationRegisterTableLeavesTrailingZero
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(kWorkers);
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
         reinterpret_cast<uint64_t>(&image.lifecycle_word)
     );
 
@@ -1555,6 +1560,7 @@ TEST_F(HbgRetirementWiring, SubCapacitySimulationRegisterTableLeavesTrailingZero
         auto &report = runtime->get_workers()[i];
         report.physical_core_id = i;
         report.core_type = (i % 3 == 0) ? CoreType::AIC : CoreType::AIV;
+        report.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
         __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
     }
 

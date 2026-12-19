@@ -7,32 +7,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Predicated Mix and multi-block tasks are refused by the a5 HBG resident scheduler.
-
-`create_scheduler_state()` requires a predicated task to carry exactly one
-active subtask and one logical block:
-
-    slot.task_attrs.has_predicate() && (active_subtasks != 1 || logical_block_num != 1)
-
-A Mix task has two or three active subtasks; a pure multi-block task has more
-than one logical block. Both are refused while the graph is prepared, regardless
-of the predicate value. One active subtask with one logical block is accepted and covered by
-`tests/st/a5/host_build_graph/predicated_dispatch/`.
-
-This test pins that boundary. It is a contract test, not an aspiration: the
-per-core Scheduler work deliberately keeps the restriction, so any change that
-starts accepting a predicated Mix task has to come here and say so rather than
-silently turning green. Lifting the restriction is what would make the
-"evaluate the predicate once and ship the result with the dispatch" rule
-meaningful — today a Mix task never carries a predicate at all.
-
-The worker is private to this test. A deliberate bind failure must not reach the
-session-scoped worker pool, whose other users would inherit a poisoned worker.
-"""
+"""Validate a shared predicate verdict and completion for every MIX role."""
 
 import functools
 import os
-import re
 
 import pytest
 import torch
@@ -58,37 +36,23 @@ AIC_SOURCE = os.path.join(HERE, "kernels", "aic", "mix_sentinel_aic.cpp")
 AIV0_SOURCE = os.path.join(HERE, "kernels", "aiv", "mix_sentinel_aiv0.cpp")
 AIV1_SOURCE = os.path.join(HERE, "kernels", "aiv", "mix_sentinel_aiv1.cpp")
 GATE_SOURCE = os.path.join(HERE, "..", "predicated_dispatch", "kernels", "aic", "kernel_write_gate.cpp")
+WITNESS_SOURCE = os.path.join(HERE, "kernels", "aic", "mix_witness_aic.cpp")
 
-ELEMS = 16
-
-# Platform selection sits here rather than on the test so that a per-parameter
-# platforms mark is the closer one and can narrow a case to hardware.
-pytestmark = [pytest.mark.platforms(["a5sim", "a5"])]
-
-# 0b011 / 0b101 / 0b110 / 0b111 — every Mix shape. 0b110 is the one
-# where the AIC holds no subtask of its own.
+FLOATS_PER_CACHE_LINE = 16
 MIX_MASKS = (3, 5, 6, 7)
-REFUSED_SHAPES = [(mask, 1) for mask in MIX_MASKS] + [(mask, 2) for mask in (1, 2, 4, *MIX_MASKS)]
-# Every case holds a private Worker because the refusal poisons it, so each one
-# costs a process of its own. A simulator run therefore carries one case per
-# refused class — a Mix task and a pure multi-block task — at a single gate
-# value, since the graph is refused before the predicate is read and the gate
-# selects no other path.
+SHAPES = [(mask, 1) for mask in MIX_MASKS] + [(mask, 2) for mask in (1, 2, 4, *MIX_MASKS)] + [(7, 32)]
 _SIM_SHAPES = frozenset({(7, 1), (1, 2)})
-_ONBOARD_ONLY = pytest.mark.platforms(["a5"])
-_A5_MANUAL = pytest.mark.manual(["a5"])
-# Keep a pure multi-block refusal and one single-block MIX with and without an AIC.
 _PER_PR_SHAPES = frozenset({(7, 1), (6, 1), (1, 2)})
 
+pytestmark = [pytest.mark.platforms(["a5sim", "a5"])]
 
-def _refused_shape_params():
-    params = []
-    for mask, blocks in REFUSED_SHAPES:
-        marks = [] if (mask, blocks) in _SIM_SHAPES else [_ONBOARD_ONLY]
+
+def _shape_params():
+    for mask, blocks in SHAPES:
+        marks = [] if (mask, blocks) in _SIM_SHAPES else [pytest.mark.platforms(["a5"])]
         if (mask, blocks) not in _PER_PR_SHAPES:
-            marks.append(_A5_MANUAL)
-        params.append(pytest.param(mask, blocks, marks=marks))
-    return params
+            marks.append(pytest.mark.manual(["a5"]))
+        yield pytest.param(mask, blocks, marks=marks)
 
 
 @functools.cache
@@ -113,68 +77,92 @@ def _build_callable(platform: str) -> ChipCallable:
         return CoreCallable.build(signature=signature, binary=binary)
 
     three_inout = [ArgDirection.INOUT] * 3
+    witness_sig = [ArgDirection.IN] * 3 + [ArgDirection.INOUT] + [ArgDirection.IN] * 3
     orchestration = compiler.compile_orchestration(runtime_name=RUNTIME, source_path=ORCHESTRATION_SOURCE)
     return ChipCallable.build(
-        signature=[ArgDirection.INOUT] * 4,
+        signature=[ArgDirection.INOUT] * 5 + [ArgDirection.IN] * 3,
         func_name="aicpu_orchestration_entry",
         binary=orchestration,
         children=[
             (0, incore(AIC_SOURCE, "aic", three_inout)),
             (1, incore(AIV0_SOURCE, "aiv", three_inout)),
             (2, incore(AIV1_SOURCE, "aiv", three_inout)),
-            (3, incore(GATE_SOURCE, "aic", [ArgDirection.INOUT])),
+            (3, incore(GATE_SOURCE, "aic", [ArgDirection.INOUT, ArgDirection.IN])),
+            (4, incore(WITNESS_SOURCE, "aic", witness_sig)),
         ],
     )
 
 
+def run_counts(worker, handle, mask, blocks, counts, config_for_count, before_run=None):
+    elements = blocks * FLOATS_PER_CACHE_LINE
+    roles = [torch.full((elements,), -1.0, dtype=torch.float32) for _ in range(3)]
+    status = [torch.full((1,), -1, dtype=torch.int32) for _ in range(2)]
+    values = (*roles, *status)
+    sentinels = (11, 22, 33)
+    assert len(roles) == len(sentinels)
+    memory = worker.device_memory()
+    storage = []
+    receipts = []
+    try:
+        for value in values:
+            storage.append(memory.malloc(value.nbytes))
+        assert len(storage) == len(values)
+        buffers = tuple(zip(storage, values))
+        for ordinal, count in enumerate(counts):
+            args = TaskArgs()
+            for buffer, value in buffers:
+                value.fill_(-1)
+                worker.copy_to(buffer, value)
+                dtype = DataType.INT32 if value.dtype == torch.int32 else DataType.FLOAT32
+                args.add_tensor(buffer.tensor(shapes=tuple(value.shape), dtype=dtype), TensorArgType.INOUT)
+            for scalar in (count, mask, blocks):
+                args.add_scalar(scalar)
+            config = config_for_count(ordinal, count)
+            if before_run is not None:
+                before_run(ordinal, count)
+            worker.run(handle, args, config)
+            assert worker.scheduler_runtime_mode == 5
+            for buffer, value in buffers:
+                worker.copy_from(value, buffer)
+            for role, (value, sentinel) in enumerate(zip(roles, sentinels)):
+                expected = torch.full_like(value, -1)
+                if count > 0 and mask & (1 << role):
+                    rows = expected.view(blocks, FLOATS_PER_CACHE_LINE)
+                    rows[:, 0] = sentinel
+                    rows[:, 1] = torch.arange(blocks, dtype=torch.float32)
+                    rows[:, 2] = blocks
+                assert torch.equal(value.view(torch.int32), expected.view(torch.int32)), (ordinal, count, role)
+            assert status[0].item() == count
+            assert status[1].item() == count + 101
+            receipts.append(
+                {
+                    "count": count,
+                    "written_roles": (bin(mask).count("1") * blocks if count else 0),
+                    "retired": status[1].item(),
+                }
+            )
+        return receipts
+    finally:
+        for buffer in storage:
+            memory.free(buffer)
+
+
+def _call_config(mask: int, blocks: int) -> CallConfig:
+    config = CallConfig()
+    config.outer_calendar_hash = (blocks << 3) | mask
+    return config
+
+
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
-@pytest.mark.parametrize("mask,blocks", _refused_shape_params())
-@pytest.mark.parametrize("gate", (pytest.param(0), pytest.param(1, marks=[_ONBOARD_ONLY, _A5_MANUAL])))
-def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask, blocks, gate, capfd, drain_host_log):
-    """Mix and pure multi-block shapes are refused for either gate value.
-
-    The refusal happens while the graph is prepared, before the predicate could
-    be evaluated, so it cannot depend on whether the predicate would have held.
-    """
+@pytest.mark.parametrize("mask,blocks", list(_shape_params()))
+def test_predicated_cooperative_task_retires(st_platform, st_device_ids, mask, blocks):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
-    buffers = []
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
-        memory = worker.device_memory()
-
-        for host_value in (
-            torch.full((ELEMS,), -1.0, dtype=torch.float32),
-            torch.full((ELEMS,), -1.0, dtype=torch.float32),
-            torch.full((ELEMS,), -1.0, dtype=torch.float32),
-            torch.full((ELEMS,), -1, dtype=torch.int32),
-        ):
-            buffer = memory.malloc(host_value.nbytes)
-            worker.copy_to(buffer, host_value)
-            buffers.append((buffer, host_value))
-
-        args = TaskArgs()
-        for buffer, host_value in buffers:
-            dtype = DataType.INT32 if host_value.dtype == torch.int32 else DataType.FLOAT32
-            args.add_tensor(buffer.tensor(shapes=(ELEMS,), dtype=dtype), TensorArgType.INOUT)
-        args.add_scalar(gate)
-        args.add_scalar(mask)
-        args.add_scalar(blocks)
-
-        config = CallConfig()
-        config.outer_calendar_hash = 0
-        with pytest.raises(RuntimeError, match=r"prepare_native_run failed with code -1000\b"):
-            worker.run(handle, args, config)
-
-        log = drain_host_log(capfd)
-        assert re.search(
-            r"A5 HBG AICore scheduler: task ref=\d+ has inconsistent shape/state or uses predicate/early-resolve",
-            log,
-        ), log
+        run_counts(worker, handle, mask, blocks, (0, blocks, 0, blocks), lambda *_: _call_config(mask, blocks))
     finally:
-        for buffer, _ in buffers:
-            memory.free(buffer)
         worker.close()
 
 

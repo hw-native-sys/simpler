@@ -84,6 +84,7 @@ struct LaneConfig {
     uint64_t pmu_reg_base{0};
     __gm__ PercounterCounter *counters;
     uint64_t task_count;
+    uint64_t run_generation{0};
     __gm__ pto2::resident::AsyncGroupData *async_group;
     __gm__ DeferredCompletionEntry *async_entries;
     __gm__ PercounterAsyncCompletion *async_completions;
@@ -669,6 +670,7 @@ inline __aicore__ void percounter_prepare_lane_context(
     cfg.task_timing_slots = binding.task_timing_slots;
     cfg.counters = binding.counters;
     cfg.task_count = binding.task_count;
+    cfg.run_generation = binding.generation;
     cfg.async_group = binding.group;
     cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(control, binding.entries_offset);
     cfg.async_completions = binding.async_completions;
@@ -958,7 +960,8 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     handshake->work_start_cycle = 0;
     handshake->work_end_cycle = 0;
     handshake->aicpu_ready = 0;
-    handshake->task = 0;
+    // Calendar binds its control through the bootstrap, leaving the task word for the protocol report.
+    handshake->task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
     handshake->physical_core_id = get_physical_core_id();
     handshake->core_type = core_type;
     percounter_store_retired_lifecycle(&handshake->retired_lifecycle, 0);

@@ -7,26 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A dispatch predicate on a task of many blocks is refused at bind.
-
-The two features never meet. A predicate is read once, at the moment the task
-is dispatched, and an SPMD task is dispatched once per block by whichever cores
-claim them -- there is no single moment to read it at. The bind walk refuses
-the graph rather than pick one.
-
-The refusal is older than SPMD support and is not a choice the resident
-scheduler makes: the check sits ahead of any scheduler selection, so the graph
-never reaches one. Before SPMD was resident, a multi-block task was handed to
-the AICPU scheduler, but only if it got that far, and a predicated one did not.
-So this is the same answer it has always given, and the case exists to say so
-in one place: the message a caller actually sees names predicates and
-early-resolve together and nothing about block counts, which makes it easy to
-read as something else.
-
-Both gate values are run because the predicate's value cannot matter. A refusal
-that depended on it would mean the gate had been read, which is the thing that
-cannot happen here.
-"""
+"""Predicates dispatch or skip an entire AIC SPMD task."""
 
 import os
 
@@ -121,32 +102,28 @@ def _run(worker, handle, block_num, gate_value):
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.manual(["a5"])
 @pytest.mark.parametrize("gate_value", [pytest.param(1, marks=pytest.mark.manual(["a5sim"])), 0])
-def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, gate_value, capfd, drain_host_log):
+def test_predicate_on_a_multi_block_task(st_platform, st_device_ids, gate_value):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
-        with pytest.raises(RuntimeError):
-            _run(worker, handle, block_num=BLOCK_NUM, gate_value=gate_value)
-        log = drain_host_log(capfd)
-        assert "uses predicate/early-resolve" in log, log
+        actual = _run(worker, handle, block_num=BLOCK_NUM, gate_value=gate_value)
+        expected = torch.full_like(actual, UNWRITTEN)
+        if gate_value:
+            rows = expected.view(BLOCK_NUM, FLOATS_PER_CACHE_LINE)
+            rows[:, 0] = torch.arange(BLOCK_NUM, dtype=torch.float32)
+            rows[:, 1] = BLOCK_NUM
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
     finally:
         worker.close()
 
 
-# Each case holds a device for a process of its own, so a simulator run
-# carries only the refusal above; the accepted shape stays on hardware.
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.manual(["a5"])
 @pytest.mark.parametrize(("gate_value", "expected"), [(1, 0.0), (0, UNWRITTEN)])
 def test_the_same_predicate_on_one_block_runs(st_platform, st_device_ids, gate_value, expected):
-    """The other half: the predicate itself is fine, the block count is not.
-
-    Without this the refusal above is satisfied by a build where predicates do
-    not work at all, which is a different defect wearing the same message.
-    """
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     try:
         handle = worker.register(_build_callable(st_platform))

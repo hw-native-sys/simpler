@@ -3609,16 +3609,18 @@ TEST(CalendarPhases, CountsOnlyDeferredGraphRows) {
     EXPECT_EQ(body.defer_rows, 6U);
 }
 
-TEST(CalendarPhases, PredicatedGraphChildRequiresOneBlockOnOneLane) {
+TEST(CalendarPhases, PredicatedGraphChildPreservesCooperativeShape) {
     HostGraphTemplate body;
     const int32_t offsets[] = {0, 0};
     const BodyTaskShape single{1, false, true, 1, 1};
     EXPECT_EQ(build_graph_template(&single, 1, offsets, nullptr, 0, 6, &body).status, TemplateStatus::OK);
-    const BodyTaskShape cooperative[] = {{3, false, true, 1, 2}, {1, false, true, 2, 2}};
+    const BodyTaskShape cooperative[] = {{3, false, true, 1, 2}, {1, false, true, 2, 2}, {7, true, true, 32, 96}};
     for (const auto &shape : cooperative) {
-        const auto result = build_graph_template(&shape, 1, offsets, nullptr, 0, 6, &body);
-        EXPECT_EQ(result.status, TemplateStatus::UNSUPPORTED);
-        EXPECT_EQ(result.body_index, 0);
+        const auto result = build_graph_template(&shape, 1, offsets, nullptr, 0, 96, &body);
+        ASSERT_EQ(result.status, TemplateStatus::OK);
+        EXPECT_TRUE(body.tasks[0].has_predicate);
+        EXPECT_EQ(body.tasks[0].subtask_total, shape.total_required_subtasks);
+        EXPECT_EQ(body.tasks[0].block_num, shape.block_num);
     }
 }
 

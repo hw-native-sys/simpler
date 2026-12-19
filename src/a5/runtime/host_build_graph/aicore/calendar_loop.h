@@ -977,15 +977,73 @@ percounter_calendar_wait_cluster_input(const LaneConfig &cfg, WaitTable wait_tab
 
 enum class CalendarDispatchDecision { Run, Skip, Stop };
 
+inline __aicore__ bool percounter_calendar_predicate(
+    const LaneConfig &cfg, const __gm__ CalendarExecutionExtra &extra, SchedulerPredicateResult &result
+) {
+    const auto evaluate = [&]() __aicore__ {
+        const auto address = percounter_gm_read_immutable_word(&extra.predicate_address);
+        return scheduler_evaluate_task_predicate(reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(address));
+    };
+    if (!extra.shared_predicate) {
+        result = evaluate();
+        return true;
+    }
+    constexpr uint64_t verdict_bits = 2;
+    constexpr uint64_t verdict_mask = (uint64_t{1} << verdict_bits) - 1;
+    static_assert(
+        static_cast<uint64_t>(SchedulerPredicateResult::PASS) == 0 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::FAIL) == 1 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::MALFORMED) == 2 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::MALFORMED) + 1 == verdict_mask
+    );
+    static_assert(
+        ((uint64_t{AICORE_LIFECYCLE_GENERATION_MASK} + 1U) << verdict_bits) >> verdict_bits ==
+        uint64_t{AICORE_LIFECYCLE_GENERATION_MASK} + 1U
+    );
+    if (extra.task_id >= cfg.task_count || cfg.counters == nullptr || cfg.run_generation == 0 ||
+        cfg.run_generation > (UINT64_MAX >> verdict_bits)) {
+        result = SchedulerPredicateResult::MALFORMED;
+        return true;
+    }
+
+    // Each launch derives a nonzero run_generation from its START lifecycle word
+    // (wrapping across the 31-bit START range), while zeroed counter uploads start at 0.
+    // Comparing generation prefixes by inequality refreshes stale verdicts across both
+    // ordinary rebinds and captured image replays without relying on monotonicity.
+    const uint64_t claim = cfg.run_generation << verdict_bits;
+    auto &slot = cfg.counters[extra.task_id].calendar_predicate_decision;
+    uint64_t observed = percounter_gm_read(slot);
+    if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+            if ((observed & ~verdict_mask) != claim) {
+                // Elect the first ready row. Block 0 need not be the first
+                // placed row, including on a worker with more than one block.
+                const uint64_t prior = percounter_gm_compare_exchange(slot, observed, claim);
+                if (prior == observed) {
+                    observed = claim + 1 + static_cast<uint64_t>(evaluate());
+                    percounter_gm_store(slot, observed);
+                } else {
+                    observed = prior;
+                }
+            } else if (observed == claim) {
+                observed = percounter_gm_read(slot);
+            }
+            return (observed & ~verdict_mask) == claim && (observed & verdict_mask) != 0;
+        }))
+        return false;
+    const uint64_t encoded = observed & verdict_mask;
+    result = encoded >= 1 && encoded <= verdict_mask ? static_cast<SchedulerPredicateResult>(encoded - 1) :
+                                                       SchedulerPredicateResult::MALFORMED;
+    return true;
+}
+
 __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_decide_special_dispatch(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra &extra, bool control_row, bool has_predicate,
     bool capture
 ) {
     bool skip_kernel = control_row;
     if (has_predicate) {
-        const uint64_t address = percounter_gm_read_immutable_word(&extra.predicate_address);
-        const auto verdict =
-            scheduler_evaluate_task_predicate(reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(address));
+        SchedulerPredicateResult verdict;
+        if (!percounter_calendar_predicate(cfg, extra, verdict)) return CalendarDispatchDecision::Stop;
         if (verdict == SchedulerPredicateResult::MALFORMED) {
             percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra.task_id);
             return CalendarDispatchDecision::Stop;

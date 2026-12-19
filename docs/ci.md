@@ -424,9 +424,9 @@ Storage readiness, local domain tensors, and SPSC
 fault checks also remain in the Sim Per-PR sweep. A2/A3 Sim's L3 child-memory
 and expert-dispatch examples and deferred-notify case run in Daily; A2/A3
 onboard and A5 Sim retain their Per-PR executions.
-In `spmd_predicated`, A5 Sim exercises multi-block refusal with gate 0 on
-affected PRs. Daily checks both gate values on A5 Sim and hardware.
-The A5 onboard Per-PR sweep covers multi-block refusal in `mix_predicated_dispatch`.
+The A5 predicate scenes exercise dispatch and skip of multi-block tasks.
+`mix_predicated_dispatch` checks the per-role outputs and dependent retirement
+witness, with a 32-cluster MIX case in the onboard Daily sweep.
 A5 onboard PRs retain the slot-1 shape for each timeout mode, both block
 counts for bounded failures, all three failed-lane positions for the
 nonreturning watchdog, and both lane capacities for two-wave ticket claims.

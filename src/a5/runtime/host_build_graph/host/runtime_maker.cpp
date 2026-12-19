@@ -799,13 +799,8 @@ int create_scheduler_state(
         }
         if ((!inline_dispatch_task && (!slot.active_mask.is_valid() ||
                                        static_cast<uint32_t>(slot.total_required_subtasks) != expected_subtasks)) ||
-            host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed) ||
-            (slot.task_attrs.has_predicate() && (active_subtasks != 1 || logical_block_num != 1))) {
-            LOG_ERROR(
-                "A5 HBG AICore scheduler: task ref=%" PRId64
-                " has inconsistent shape/state or uses predicate/early-resolve",
-                task_ref
-            );
+            host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed)) {
+            LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has inconsistent shape/state", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {

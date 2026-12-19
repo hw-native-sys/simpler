@@ -37,8 +37,10 @@ def predicate_native(pytestconfig):
 
 
 @pytest.fixture(scope="module")
-def predicate_refusal():
-    return _load_fixture("_hbg_predicate_refusal_fixture", "mix_predicated_dispatch", "test_mix_predicated_dispatch.py")
+def cooperative_predicate():
+    return _load_fixture(
+        "_hbg_cooperative_predicate_fixture", "mix_predicated_dispatch", "test_mix_predicated_dispatch.py"
+    )
 
 
 @pytest.fixture(params=(1, 2), ids=("predicate_false", "predicate_true"))
@@ -97,18 +99,16 @@ def test_predicate_fixture_cannot_skip_value_and_provenance_checks(monkeypatch, 
         _invoke_fixture(monkeypatch, predicate_native, predicate_case, 5, (1,), skip_golden=True)
 
 
-def test_predicate_refusal_matrix_covers_mix_and_pure_multiblock(predicate_refusal):
-    expected = {(mask, blocks) for mask in (3, 5, 6, 7) for blocks in (1, 2)} | {(mask, 2) for mask in (1, 2, 4)}
-    assert len(predicate_refusal.REFUSED_SHAPES) == len(expected) == 11
-    assert set(predicate_refusal.REFUSED_SHAPES) == expected
+def test_predicate_matrix_covers_mix_and_pure_multiblock(cooperative_predicate):
+    expected = (
+        {(mask, blocks) for mask in (3, 5, 6, 7) for blocks in (1, 2)} | {(mask, 2) for mask in (1, 2, 4)} | {(7, 32)}
+    )
+    assert len(cooperative_predicate.SHAPES) == len(expected)
+    assert set(cooperative_predicate.SHAPES) == expected
     marks = {
         mark.args[0]: mark.args[1]
-        for mark in predicate_refusal.test_predicated_cooperative_task_is_refused.pytestmark
+        for mark in cooperative_predicate.test_predicated_cooperative_task_retires.pytestmark
         if mark.name == "parametrize"
     }
-    # Every entry carries its arguments in `.values`, and the ones a simulator
-    # run skips carry an onboard-only platforms mark besides.
     assert {entry.values for entry in marks["mask,blocks"]} == expected
-    assert tuple(entry.values[0] for entry in marks["gate"]) == (0, 1)
-    assert {entry.values for entry in marks["mask,blocks"] if not entry.marks} == predicate_refusal._SIM_SHAPES
-    assert [entry.values[0] for entry in marks["gate"] if not entry.marks] == [0]
+    assert {entry.values for entry in marks["mask,blocks"] if not entry.marks} == cooperative_predicate._SIM_SHAPES

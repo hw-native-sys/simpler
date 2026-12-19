@@ -108,6 +108,10 @@ public:
         lifecycle.core_count_ = cores;
         lifecycle.retired_core_count_.store(cores, std::memory_order_release);
     }
+
+    static void clear_topology_summary(AicoreLifecycle &lifecycle) {
+        lifecycle.partition_summaries_[0].populated = false;
+    }
 };
 
 namespace {
@@ -121,7 +125,7 @@ protected:
         runtime.set_worker_count(8);
         runtime.set_gm_sm_ptr(&header_storage);
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&run_control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&run_control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         executor.aicpu_thread_num_ = participants;
@@ -364,7 +368,7 @@ TEST_F(CalendarFinalizer, GraphPrepareErrorSettlesOnlyWhenInitialized) {
             image.prepare.error_claim = 1;
         }
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         executor.graph_prepare_initialized_.store(initialized, std::memory_order_release);
@@ -389,7 +393,7 @@ TEST_F(CalendarFinalizer, SupervisorLaneErrorAbortsPendingGraphGatesAndPreserves
     sup.prepare.next_localize_step = 2;
     runtime.set_worker_count(6);
     runtime.publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&sup.control),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&sup.control),
         reinterpret_cast<uint64_t>(&lifecycle)
     );
     executor.graph_prepare_initialized_.store(true, std::memory_order_release);
@@ -431,7 +435,7 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
     runtime.dev.aicpu_thread_num = 2;
     lifecycle = 0;
     runtime.publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
         reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(image.control.rejected_exit)
     );
     for (int32_t w = 0; w < kWorkers; ++w) {
@@ -439,6 +443,7 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
         hs = {};
         hs.physical_core_id = static_cast<uint32_t>(w);
         hs.core_type = w == 0 ? CoreType::AIC : CoreType::AIV;
+        hs.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
         hs.aicore_done = 1;
     }
 
@@ -545,7 +550,7 @@ protected:
             urma_queue.init();
             urma_queue.post();
             runtime.publish_scheduler_bootstrap(
-                SCHEDULER_RUNTIME_MODE_CALENDAR, HbgUrmaShutdownQueueFixture::address(&urma_queue.image.control),
+                SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, HbgUrmaShutdownQueueFixture::address(&urma_queue.image.control),
                 HbgUrmaShutdownQueueFixture::address(&lifecycle)
             );
             AicoreLifecycleTestPeer::seed_retired(executor.aicore_lifecycle_, 1);
@@ -721,7 +726,7 @@ protected:
     static constexpr uint64_t kBudget = SCHEDULER_TIMEOUT_CYCLES;
     static constexpr int kWorkers = OneshotMockImage::kWorkers;
 
-    void start(int participants, bool with_urma = false) {
+    void prepare(int participants, bool with_urma = false) {
         executor.reset_entry_state();
         image.init(0, &progress_word);
         if (with_urma) {
@@ -737,15 +742,20 @@ protected:
         runtime.set_worker_count(kWorkers);
         runtime.dev.aicpu_thread_num = participants;
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(image.control.rejected_exit)
         );
         for (int w = 0; w < kWorkers; ++w) {
             auto &hs = runtime.get_workers()[w];
             hs.physical_core_id = static_cast<uint32_t>(w);
             hs.core_type = w == 0 ? CoreType::AIC : CoreType::AIV;
+            hs.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
             hs.aicore_done = static_cast<uint32_t>(w + 1);
         }
+    }
+
+    void start(int participants, bool with_urma = false) {
+        prepare(participants, with_urma);
         ASSERT_EQ(aicpu_begin_native_invocation(participants, reinterpret_cast<uint64_t>(&result_storage)), 0);
         std::future<int> peer;
         if (participants == 2)
@@ -807,6 +817,50 @@ protected:
     std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
 };
 
+TEST_F(OneshotRun, RejectsExecutorArtifactsWithDifferentCalendarProtocols) {
+    using simpler::percounter::percounter_mode_enabled;
+    using simpler::percounter::percounter_post_handshake_init;
+
+    prepare(2);
+    runtime.dev.scheduler_bootstrap.runtime_mode = SCHEDULER_RUNTIME_MODE_CALENDAR;
+    EXPECT_FALSE(percounter_mode_enabled(&runtime));
+    runtime.dev.scheduler_bootstrap.runtime_mode = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
+    EXPECT_TRUE(percounter_mode_enabled(&runtime));
+
+    const auto handshake_all = [&](AicoreLifecycle &lc) {
+        ASSERT_EQ(lc.pre_handshake_init(&runtime, 2, reinterpret_cast<uint64_t>(reg_ptrs.data())), 0);
+        lc.handshake_partition(&runtime, 0, 2);
+        lc.handshake_partition(&runtime, 1, 2);
+        ASSERT_EQ(lc.validate_discovery(), 0);
+    };
+
+    // Stale worker in a non-leader partition must be rejected on both the summary and fallback paths.
+    for (uint64_t bad_protocol : {uint64_t{0}, uint64_t{SCHEDULER_RUNTIME_MODE_CALENDAR}}) {
+        runtime.get_workers()[kWorkers - 1].task = bad_protocol;
+        AicoreLifecycle lc;
+        handshake_all(lc);
+        for (int w = 0; w < kWorkers; ++w)
+            EXPECT_TRUE(lc.core_reported(w));
+        ASSERT_TRUE(lc.has_valid_topology_summary());
+        EXPECT_NE(percounter_post_handshake_init(&runtime, lc, kBudget), 0);
+
+        AicoreLifecycleTestPeer::clear_topology_summary(lc);
+        ASSERT_FALSE(lc.has_valid_topology_summary());
+        EXPECT_NE(percounter_post_handshake_init(&runtime, lc, kBudget), 0);
+    }
+
+    // Matching protocol succeeds on both the summary and fallback paths.
+    runtime.get_workers()[kWorkers - 1].task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
+    AicoreLifecycle matched;
+    handshake_all(matched);
+    ASSERT_TRUE(matched.has_valid_topology_summary());
+    EXPECT_EQ(percounter_post_handshake_init(&runtime, matched, kBudget), 0);
+
+    AicoreLifecycleTestPeer::clear_topology_summary(matched);
+    ASSERT_FALSE(matched.has_valid_topology_summary());
+    EXPECT_EQ(percounter_post_handshake_init(&runtime, matched, kBudget), 0);
+}
+
 TEST_F(CalendarFinalizer, SupervisorDoesNotRenewAnAlreadyObservedCompletionAtFirstScan) {
     OneshotMockImage image{};
     uint32_t completed = 1;
@@ -818,7 +872,7 @@ TEST_F(CalendarFinalizer, SupervisorDoesNotRenewAnAlreadyObservedCompletionAtFir
     image.counters[1].completion_notify_address = image.notify_slots[1];
     image.counters[1].completion_notify_target = 1;
     runtime.publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
         reinterpret_cast<uint64_t>(&lifecycle)
     );
     constexpr uint64_t budget = SCHEDULER_TIMEOUT_CYCLES;
@@ -855,7 +909,7 @@ protected:
             image.counters[1].completion_notify_target = 2;
         }
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
 
@@ -911,7 +965,7 @@ protected:
         image.counters[1].completion_notify_address = image.notify_slots[1];
         image.counters[1].completion_notify_target = 2;
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
 
@@ -975,7 +1029,7 @@ protected:
         image.init(0, &notification);
         image.calendar.has_deferred_tasks = 1;
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         uint64_t next = 0;
@@ -1579,13 +1633,14 @@ TEST_F(CalendarFinalizer, NativeInvocationEntryPreservesMonotonicGatesAndResetsO
             hs = {};
             hs.physical_core_id = w;
             hs.core_type = w < 2 ? CoreType::AIC : CoreType::AIV;
+            hs.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
             __atomic_store_n(&hs.aicore_done, w + 1U, __ATOMIC_RELEASE);
         }
     };
     runtime.set_worker_count(kWorkers);
     runtime.dev.aicpu_thread_num = 3;
     runtime.publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
         reinterpret_cast<uint64_t>(&lifecycle)
     );
 
@@ -1672,7 +1727,7 @@ TEST_F(CalendarFinalizer, NativeInvocationEntryPreservesMonotonicGatesAndResetsO
         image.init();
         reset_workers();
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle_b)
         );
         NativeInvocationEntry rejected_entry{
@@ -1719,7 +1774,7 @@ TEST_F(CalendarFinalizer, NativeInvocationEntryPreservesMonotonicGatesAndResetsO
             EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, 7U);
 
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         image.init();
@@ -1774,6 +1829,7 @@ TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndReje
             hs = {};
             hs.physical_core_id = w;
             hs.core_type = w < 2 ? CoreType::AIC : CoreType::AIV;
+            hs.task = SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL;
             __atomic_store_n(&hs.aicore_done, w + 1U, __ATOMIC_RELEASE);
         }
     };
@@ -1787,7 +1843,7 @@ TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndReje
         lifecycle = 0;
         header().store(SIMPLER_ERROR_NONE);
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         setup_workers();
@@ -1843,7 +1899,7 @@ TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndReje
         lifecycle = 0;
         header().store(SIMPLER_ERROR_NONE);
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         setup_workers();
@@ -1883,7 +1939,7 @@ TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndReje
         lifecycle = 0;
         header().store(SIMPLER_ERROR_NONE);
         runtime.publish_scheduler_bootstrap(
-            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
         setup_workers();
@@ -1906,6 +1962,46 @@ TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndReje
         EXPECT_EQ(image.aicpu_timing[0].ready_publish_start_cycles, 0U);
         EXPECT_EQ(image.aicpu_timing[0].ready_publish_end_cycles, 0U);
         EXPECT_EQ(image.notify_values[StaticCalendarMockImage::kNotifySlots - 2], 0U);
+        for (int32_t rc : rcs)
+            EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_NE(acked_exit, 0U);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, acked_exit);
+            EXPECT_EQ(runtime.get_workers()[w].retired_lifecycle, 0U);
+            EXPECT_EQ(runtime.get_workers()[w].aicore_done, 0U);
+        }
+    }
+
+    // 4. An incompatible worker protocol in a non-leader partition prevents START and retires every reported worker.
+    {
+        image.init();
+        image.enable_completion_gate();
+        lifecycle = 0;
+        header().store(SIMPLER_ERROR_NONE);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        setup_workers();
+        runtime.get_workers()[kWorkers - 1].task = 0;
+        bool saw_start = false;
+        uint32_t acked_exit = 0;
+        const auto rcs =
+            run_production_aicpu_execute_three_threads(runtime, reinterpret_cast<uint64_t>(&result_storage), [&] {
+                const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+                if (word != 0 && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
+                    saw_start = true;
+                    image.completion_word.store(1U, std::memory_order_release);
+                }
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0 && word != acked_exit) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    acked_exit = word;
+                }
+            });
+        EXPECT_FALSE(saw_start);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_start_cycles, 0U);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_end_cycles, 0U);
         for (int32_t rc : rcs)
             EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_NE(acked_exit, 0U);
