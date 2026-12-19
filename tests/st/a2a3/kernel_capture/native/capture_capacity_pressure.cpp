@@ -78,7 +78,17 @@ int main(int argc, char **argv) {
         fixture.record(fixture.models[i]);
         ++accepted_models;
         const auto after = fixture.report("retained-cumulative-generation");
-        require(after.reserved_bytes > before.reserved_bytes, "retained-budget-increased");
+        require(before.live_blocked == i && after.live_blocked == accepted_models, "retained-model-accounted");
+        if (i == 0) {
+            // Kernel initialization has already committed the first TMR instance.
+            require(
+                before.reserved_bytes >= request_bytes && before.blocks_published != 0 &&
+                    after.reserved_bytes == before.reserved_bytes && after.blocks_published == before.blocks_published,
+                "first-model-reuses-initial-instance"
+            );
+        } else {
+            require(after.reserved_bytes >= before.reserved_bytes + request_bytes, "retained-budget-increased");
+        }
     }
     require(refused != 0 && accepted_models < maximum_models, "bounded-cumulative-refusal");
     for (size_t i = 0; i <= accepted_models; ++i)
