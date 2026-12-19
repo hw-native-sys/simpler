@@ -43,6 +43,8 @@ struct RetainedHostPrepareState {
 
     Runtime::RunImagePublication publication{};
     std::vector<TensorLease> leases;
+    void *retained_temp_base{nullptr};
+    size_t retained_temp_size{0};
 
     void park(Runtime &runtime) {
         graph_section_source = runtime.get_graph_section_source();
@@ -50,12 +52,18 @@ struct RetainedHostPrepareState {
         graph_section_bytes = runtime.get_graph_section_bytes();
         publication = runtime.take_pending_publication();
         leases = std::move(runtime.tensor_leases());
+        retained_temp_base = runtime.retained_temp_base();
+        retained_temp_size = runtime.retained_temp_size();
+        runtime.clear_retained_temp_bounds();
     }
     void resume(Runtime &runtime) {
         runtime.publish_graph_section(graph_section_source, graph_section_base, graph_section_bytes);
         runtime.restore_pending_publication(std::move(publication));
         publication = {};
         runtime.tensor_leases() = std::move(leases);
+        runtime.set_retained_temp_bounds(retained_temp_base, retained_temp_size);
+        retained_temp_base = nullptr;
+        retained_temp_size = 0;
     }
 };
 
