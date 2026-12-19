@@ -105,4 +105,9 @@ struct OrchOps {
     void (*graph_record_wait)(OrchContext *ctx);
     // Set for schedulers that validate Graph structure across binds.
     bool (*retain_graph_config_id)(OrchContext *ctx){nullptr};
+    // Cluster-pin and exclusive cluster-lease callbacks (supported on A5 Calendar).
+    void (*set_task_cluster_pin)(OrchContext *ctx, int64_t task_id, uint16_t cluster_base){nullptr};
+    void (*set_task_cluster_lease)(
+        OrchContext *ctx, int64_t consumer_task_id, int64_t producer_task_id, uint8_t space_mask
+    ){nullptr};
 };
