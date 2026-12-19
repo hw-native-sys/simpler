@@ -115,7 +115,7 @@ def make_chip_tensor_arg(tensor) -> ChipTensor:
             "make_chip_tensor_arg requires a contiguous tensor (TaskArgs ChipTensors are constructed "
             "contiguous); call tensor.contiguous() before passing it."
         )
-    shapes = tuple(int(s) for s in tensor.shape)
+    shapes = tuple(tensor.shape)
     return ChipTensor.make(tensor.data_ptr(), shapes, dt)
 
 
@@ -135,5 +135,5 @@ def make_tensor_arg(worker, tensor):
         raise ValueError(f"make_tensor_arg requires a CPU tensor, got device={tensor.device}.")
     if not tensor.is_contiguous():
         raise ValueError("make_tensor_arg requires a contiguous tensor; call tensor.contiguous() first.")
-    shapes = tuple(int(s) for s in tensor.shape)
+    shapes = tuple(tensor.shape)
     return worker.make_tensor_arg(tensor, shapes=shapes, dtype=int(dt.value))
