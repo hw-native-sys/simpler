@@ -10,6 +10,8 @@ If `$ARGUMENTS` is provided, use it as the runtime name. Otherwise default to
 implementation pattern (device log resolution, timing parsing, reporting
 format). Detection / isolation procedures live in
 [`../../lib/onboard-detection.md`](../../lib/onboard-detection.md).
+Use the [benchmark evidence guidelines](../benchmark/SKILL.md#evidence-for-a-performance-claim)
+when interpreting scene timings or comparing runs.
 
 1. Validate the runtime is one of: `host_build_graph`,
    `tensormap_and_ringbuffer`. If not, list valid runtimes and stop.

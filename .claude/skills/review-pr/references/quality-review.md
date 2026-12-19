@@ -235,6 +235,11 @@ capabilities, and trace them through the dependent feature.
 Load the current `.claude/rules/` and the affected subsystem's design contract.
 In particular, check:
 
+- **[Execution semantics](../../../rules/design-principles.md).** For changes
+  to program execution, trace a valid call through the affected paths.
+  Check for skipped or repeated side effects, new rejections or unnecessary
+  waits. Verify that borrowed resources remain valid through their last use.
+  Look for tests that distinguish these cases using observable events.
 - **Layering:** host orchestration, chip runtime, and core task responsibilities,
   plus the platform/runtime boundary; compare affected architecture siblings.
 - **Representations:** modern C++ and RAII for host-owned state; contiguous POD

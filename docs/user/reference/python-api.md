@@ -391,11 +391,18 @@ Concurrent host submissions alone cannot establish device-side overlap.
 | Method | Notes |
 | ------ | ----- |
 | `run(callable, args=None, config=None, *, caller_stream=None) -> None` | Blocks until the run completes |
-| `submit(callable, args=None, config=None, *, caller_stream=None) -> RunHandle` | Non-blocking |
+| `submit(callable, args=None, config=None, *, caller_stream=None, success_predecessor=None, completion_callback=None) -> RunHandle` | Returns a completion handle. Admission may wait for capacity. L3+ graph construction is synchronous. |
 | `live_domains() -> dict[str, CommDomainHandle]` | Currently allocated communication domains |
 
 `RunHandle` exposes the `done` property, `wait(timeout=None)`, and
 `result(timeout=None)`.
+
+`caller_stream` applies only to direct L2 submissions. Hierarchical Workers
+support two other options. `success_predecessor` requires a handle from the
+same Worker and gates device activation while Host orchestration can run
+early. A synchronous `completion_callback(error)` runs before the Worker
+publishes the result. See the [execution model](../../execution-model.md)
+for ordering, reuse and completion guarantees.
 
 Direct L2 handles validate the execution context inside the native wait.
 `ExecutionContextRefused`, imported from `simpler.task_interface`, is a
