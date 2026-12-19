@@ -15791,11 +15791,9 @@ class Worker:
         if not args._has_device_reference():
             return sidecar
         refs = list(sidecar.tensors) if sidecar is not None else [None] * args.tensor_count()
-        for index in range(args.tensor_count()):
+        for index in args._device_reference_slots():
             tensor = args.tensor(index)
             descriptor = tensor.buffer
-            if descriptor.address_space != AddressSpace.DEVICE or descriptor.backend_kind != BackendKind.REMOTE_SIDECAR:
-                continue
             bound = self._child_alloc.get(descriptor.identity)
             explicit = refs[index] is not None and refs[index].present
             if explicit and bound is None:

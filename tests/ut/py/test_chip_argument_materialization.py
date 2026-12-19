@@ -79,6 +79,33 @@ def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
         host.close()
 
 
+def test_repeated_binding_uses_current_view_scalar_and_transfer():
+    owner = mint_owner_instance_id()
+    host = create_host_shared_buffer(128, owner, 1)
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    try:
+        for step, transfer in enumerate((TensorTransfer.H2D, TensorTransfer.H2D, TensorTransfer.NONE)):
+            args = TaskArgs()
+            view = host.tensor((step + 1,), DataType.FLOAT32, strides=(step + 1,), byte_offset=step * 4)
+            args.add_tensor(view, transfer=transfer)
+            args.add_tensor(view, transfer=TensorTransfer.NONE)
+            args.add_scalar(step)
+            image = _materialize_chip_task_args(args, registry)
+            tensor = image.tensor(0)
+            assert tensor.data == registry.require(host.identity).base + view.byte_offset
+            assert tensor.shapes == view.shapes and tensor.strides == view.strides
+            assert image.scalar(0) == step and image.transfer(0) == transfer
+
+        mapped = TaskArgs()
+        mapped.add_tensor(view, transfer=TensorTransfer.MAP)
+        mapped.add_tensor(view, transfer=TensorTransfer.NONE)
+        with pytest.raises(ValueError, match="MAP requires a prepared device endpoint"):
+            _materialize_chip_task_args(mapped, registry)
+    finally:
+        registry.close()
+        host.close()
+
+
 @pytest.mark.parametrize("args", [None, object(), ChipStorageTaskArgs()])
 def test_address_free_type_gate_precedes_import(args, monkeypatch):
     registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))

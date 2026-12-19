@@ -2516,6 +2516,16 @@ BufferDescriptor decode_buffer_descriptor_wire(const uint8_t *raw, size_t size) 
     return desc;
 }
 
+nb::list matching_tensor_slots(const TaskArgs &args, bool TaskArgs::TensorUsage::*field) {
+    nb::list slots;
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        TaskArgs::TensorUsage usage;
+        usage.include(args.tensor(i), args.transfer(i));
+        if (usage.*field) slots.append(i);
+    }
+    return slots;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -3514,6 +3524,18 @@ NB_MODULE(_task_interface, m) {
             }
         )
 
+        .def(
+            "_host_control_slots",
+            [](const TaskArgs &self) {
+                return matching_tensor_slots(self, &TaskArgs::TensorUsage::host_control);
+            }
+        )
+        .def(
+            "_device_reference_slots",
+            [](const TaskArgs &self) {
+                return matching_tensor_slots(self, &TaskArgs::TensorUsage::device_reference);
+            }
+        )
         .def("clear", &TaskArgs::clear)
         .def(
             "snapshot_for_replay",

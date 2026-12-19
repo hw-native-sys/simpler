@@ -283,7 +283,7 @@ def test_host_view_uses_common_materializer_and_closes_import(chip, backing, mon
     worker, handle = chip
     args = args_for(backing)
     imports = []
-    original = ImportRegistry.materialize
+    original = ImportRegistry._materialize_locked
 
     def materialize(registry, descriptor):
         result = original(registry, descriptor)
@@ -292,7 +292,7 @@ def test_host_view_uses_common_materializer_and_closes_import(chip, backing, mon
         args.clear()
         return result
 
-    monkeypatch.setattr(ImportRegistry, "materialize", materialize)
+    monkeypatch.setattr(ImportRegistry, "_materialize_locked", materialize)
     worker.run(handle, args)
     assert ctypes.c_float.from_address(backing.base + 4).value == 12.0
     native = worker._impl.runs[0]
@@ -320,7 +320,7 @@ def test_whole_call_rejection_precedes_any_import(chip, backing, monkeypatch, re
     def forbidden(*_):
         raise AssertionError("invalid call reached import")
 
-    monkeypatch.setattr(ImportRegistry, "materialize", forbidden)
+    monkeypatch.setattr(ImportRegistry, "_materialize_locked", forbidden)
     with pytest.raises((ValueError, RuntimeError), match="DEVICE|grant|READ|HOST|transfer|contiguous"):
         worker.run(handle, args)
     assert worker._impl.runs == []
@@ -330,7 +330,7 @@ def test_partial_bind_failure_closes_import_and_allows_retry(chip, backing, monk
     worker, handle = chip
     args = args_for(backing, scalar=False)
     args.add_tensor(Tensor(backing, shapes=(1,), dtype=DataType.FLOAT32))
-    original = ImportRegistry.materialize
+    original = ImportRegistry._materialize_locked
     imports = []
 
     def materialize(registry, descriptor):
@@ -341,7 +341,7 @@ def test_partial_bind_failure_closes_import_and_allows_retry(chip, backing, monk
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(ImportRegistry, "materialize", materialize)
+        patch.setattr(ImportRegistry, "_materialize_locked", materialize)
         with pytest.raises(RuntimeError, match="bind failed"):
             worker.run(handle, args)
     assert imports[0].shm._mmap is None
@@ -352,7 +352,7 @@ def test_partial_bind_failure_closes_import_and_allows_retry(chip, backing, monk
 
 def test_unproven_run_keeps_import_through_failed_teardown(chip, backing, monkeypatch):
     worker, handle = chip
-    original = ImportRegistry.materialize
+    original = ImportRegistry._materialize_locked
     imports = []
 
     def materialize(registry, descriptor):
@@ -360,7 +360,7 @@ def test_unproven_run_keeps_import_through_failed_teardown(chip, backing, monkey
         imports.append(result)
         return result
 
-    monkeypatch.setattr(ImportRegistry, "materialize", materialize)
+    monkeypatch.setattr(ImportRegistry, "_materialize_locked", materialize)
     worker._impl.fail_run = True
     with pytest.raises(RuntimeError, match="unproven completion"):
         worker.run(handle, args_for(backing))
@@ -498,7 +498,7 @@ def test_safe_native_failure_releases_imports_and_allows_retry(chip, backing, mo
     worker, handle = chip
     args = args_for(backing)
     imports = []
-    original = ImportRegistry.materialize
+    original = ImportRegistry._materialize_locked
 
     def materialize(registry, descriptor):
         result = original(registry, descriptor)
@@ -508,7 +508,7 @@ def test_safe_native_failure_releases_imports_and_allows_retry(chip, backing, mo
     def fail_run(*_):
         raise failure
 
-    monkeypatch.setattr(ImportRegistry, "materialize", materialize)
+    monkeypatch.setattr(ImportRegistry, "_materialize_locked", materialize)
     with monkeypatch.context() as patch:
         patch.setattr(worker._impl, "run", fail_run)
         with pytest.raises(type(failure)) as error:
