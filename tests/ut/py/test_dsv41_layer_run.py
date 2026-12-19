@@ -281,3 +281,19 @@ def test_combine_core_partial_rollback(monkeypatch):
     with pytest.raises(RuntimeError, match="unavailable"):
         program.register(worker, [1, 2, 3])
     assert worker.unregister.call_args_list == [call(12), call(11)]
+
+
+def test_c1_batch_keeps_producer_for_same_run_retry():
+    producer = object()
+    batch = {"dependencies": (producer,)}
+    owner = Mock(metadata={"batch_bindings": [batch]})
+    orch, entry = Mock(), Mock()
+    entry.launch.side_effect = [RuntimeError("unavailable"), (object(),)]
+    with pytest.raises(RuntimeError, match="unavailable"):
+        C1Deployment._submit_batch(owner, orch, [entry], None, 0)
+    assert batch["dependencies"] == (producer,)
+    C1Deployment._submit_batch(owner, orch, [entry], None, 0)
+    assert entry.launch.call_args_list == [call(owner, orch, None, (producer,))] * 2
+    with pytest.raises(ValueError, match="fresh producer"):
+        C1Deployment._submit_batch(owner, orch, [entry], None, 0)
+    assert entry.launch.call_count == 2

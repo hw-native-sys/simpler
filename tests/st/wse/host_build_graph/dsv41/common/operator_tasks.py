@@ -217,8 +217,6 @@ class Submission:
             raise ValueError("operator requires fresh producer dependencies")
         if prepared:
             dependencies = (*dependencies, *prepared)
-            owner.input_dependencies = ()
-            owner.deferred_input = True
         for binding in self.retain:
             binding.bind(orch)
         tasks = []
@@ -228,7 +226,12 @@ class Submission:
                 if not any(task is prior for prior in tasks):
                     tasks.append(task)
         args = [invocation_args(a, tuple(tasks)) for a in self.arguments.values()]
-        return (orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments)),)
+        handle = orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments))
+        # Failed preparation leaves the producer available for a same-Run retry.
+        if prepared:
+            owner.input_dependencies = ()
+            owner.deferred_input = True
+        return (handle,)
 
 
 @lru_cache(maxsize=32)

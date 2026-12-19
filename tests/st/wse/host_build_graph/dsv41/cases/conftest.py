@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,18 @@ def check_layer_dispatch(request, monkeypatch):
     monkeypatch.setattr(program, "deploy", measured)
 
 
+def _expected_fences(operator, binding):
+    # In the layer-capable operators the initial gather feeds local work.
+    # Only a subsequent peer read needs a domain round.
+    if operator == "k":
+        return int(bool(binding.writeback and binding.writeback.counts))
+    if operator == "q":
+        return len(binding.gathers) - 1
+    if operator == "ffn":
+        return 1 + int(not binding.keep_down_shards)
+    return {"gate": 4, "weights": 2, "lm_head": 0, "wo_input": 0}.get(operator)
+
+
 @pytest.fixture(autouse=True)
 def check_operator_dispatch(request, monkeypatch):
     """Count actual NEXT_LEVEL calls inside one operator, excluding standalone fixture producers."""
@@ -99,6 +112,7 @@ def check_operator_dispatch(request, monkeypatch):
     else:
         binding, method = module.Binding, "launch"
     original = getattr(binding, method)
+    captures = Counter()
 
     @functools.wraps(original)
     def checked(self, orch, *args, **kwargs):
@@ -118,10 +132,20 @@ def check_operator_dispatch(request, monkeypatch):
 
         result = original(self, Counted(), *args, **kwargs)
         assert calls == ["submit_next_level_group"], (operator, calls)
+        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
+            expected = _expected_fences(operator, self)
+            if expected is not None:
+                submission, config = args[:2]
+                captures[Path(config.output_prefix), submission.handle.digest.hex(), expected] += 1
         return result
 
     monkeypatch.setattr(binding, method, checked)
     yield
+    if captures:
+        from .common.task_barrier import check_operator_trace  # noqa: PLC0415
+
+        for (path, digest, expected), count in captures.items():
+            check_operator_trace(path, digest, expected, count)
 
 
 @pytest.fixture

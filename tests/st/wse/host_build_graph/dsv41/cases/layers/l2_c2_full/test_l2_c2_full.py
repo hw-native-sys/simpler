@@ -32,7 +32,7 @@ def test_whole_layer(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 
-def test_resident_l2_to_l3(tmp_path, st_device_ids, monkeypatch):
+def test_resident_l2_to_l3(request, tmp_path, st_device_ids, monkeypatch):
     root = tmp_path / "resident"
     monkeypatch.setenv("DSV41_RUN_ROOT", str(root))
     monkeypatch.setenv("DSV41_NATIVE_EXPORT_ROOT", str(root / "layers/l2_c2_full/run"))
@@ -58,4 +58,10 @@ def test_resident_l2_to_l3(tmp_path, st_device_ids, monkeypatch):
         checks = reuse.check(actual, expected)
         assert all(result["passed"] for result in checks.values()), checks
 
-    run_case("l2_c2_full", tmp_path / "producer", device_ids=st_device_ids, on_accepted=consume)
+    run_case(
+        "l2_c2_full",
+        tmp_path / "producer",
+        chip_level=requested_chip_level(request),
+        device_ids=st_device_ids,
+        on_accepted=consume,
+    )

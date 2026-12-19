@@ -42,6 +42,38 @@ def check_domain_fences(kernels, rounds):
         assert sorted(sequence) == list(range(1, len(sequence) + 1))
 
 
+def _slot(row):
+    return row["owner_instance_id"], row["run_id"], row["task_slot"]
+
+
+def check_expected_epochs(headers, rounds, expected, calls):
+    """Use dispatch headers as the inventory, including slots with no recorded barriers."""
+    observed = {_slot(header): [] for header in headers}
+    assert len(observed) == calls, "missing or unexpected operator dispatch"
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] == "group" and first["group_id"] == 7 and first["group_device_count"] > 1:
+            observed[_slot(first)].append((first["task_id"], first["epoch"]))
+    for slot, events in observed.items():
+        epochs = [epoch for _, epoch in sorted(events)]
+        assert epochs == list(range(1, expected + 1)), (slot, "unexpected domain fence epochs", epochs, expected)
+
+
+def check_operator_trace(path, digest, expected, calls):
+    folders = [
+        file.parent
+        for file in dispatch_files(path, "dispatch_identity.json")
+        if json.loads(file.read_bytes())["callable_digest"] == digest
+    ]
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    kernels, rounds = associate(rows, issues)
+    assert not issues and kernels, (path, issues)
+    check_expected_epochs(headers.values(), rounds, expected, calls)
+    check_domain_fences(kernels, rounds)
+
+
 def _groups(path, *, digests=None):
     folders = [
         file.parent
@@ -212,7 +244,7 @@ def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
     _ordered(stages)
 
 
-def check_native_graph(binding, *, max_fences):
+def check_native_graph(binding, *, expected_fences):
     """Cross-check the Host node against the four actual Chip graphs."""
     if not binding.config.enable_chip_swimlane or not binding.capture_prefix:
         return {}
@@ -244,7 +276,9 @@ def check_native_graph(binding, *, max_fences):
     if fences:
         assert len(set(fences.values())) == 1
         rounds = fences[0]
-        assert 0 < rounds <= max_fences, fences
+        assert rounds == expected_fences, fences
+        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
+            check_operator_trace(root, identities[0]["callable_digest"], expected_fences, 1)
     return dict(
         next_level=1,
         dispatches=len(identities),

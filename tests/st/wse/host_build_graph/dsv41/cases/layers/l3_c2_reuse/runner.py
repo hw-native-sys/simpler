@@ -133,7 +133,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
-            graph=check_native_graph(binding, max_fences=19),
+            graph=check_native_graph(binding, expected_fences=19),
             source_schedule="one grouped layer dispatch with native task dependencies",
             capture_requested=bool(config.enable_chip_swimlane),
             chip_swimlane_level=int(config.enable_chip_swimlane),

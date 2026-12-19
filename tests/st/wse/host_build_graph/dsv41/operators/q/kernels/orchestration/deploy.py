@@ -167,15 +167,11 @@ class Binding:
     cores: tuple
     placement: tuple
     next_global_offset: int
-    inputs: dict
-    qr_source: object
+    kernel_id: int
+    query_receivers: tuple
     input_dependencies: tuple
     deferred_input: bool
     allocations: tuple
-
-    @property
-    def query_receivers(self):
-        return self.inputs["plan"].li_receivers
 
     def register(self, worker, program):
         plan, kernels = self.native_tasks(program)
@@ -184,7 +180,7 @@ class Binding:
     def native_tasks(self, program):
         devices = tuple(next(device for c, _, device in self.placement if c == child) for child in range(4))
         plan = Pipeline(devices, program)
-        kernel = self.inputs.get("kernel_id", 0)
+        kernel = self.kernel_id
         plan.gather(self.gathers[0])
         for stage, arguments in enumerate(self.arguments, 1):
             # Only the following gather reads a remote projection result.
@@ -410,8 +406,8 @@ def prepare(  # noqa: PLR0912
         rows,
         tuple(locations),
         global_offset,
-        inputs,
-        qr_source,
+        kernel_id,
+        tuple(inputs["plan"].li_receivers),
         dependencies,
         deferred,
         tuple(allocations),

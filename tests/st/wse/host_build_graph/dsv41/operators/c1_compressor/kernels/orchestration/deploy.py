@@ -263,10 +263,11 @@ class Deployment:
         if binding.get("deferred_input") and not dependencies:
             raise ValueError("C1 batch requires fresh producer dependencies")
         prepared = binding["dependencies"]
+        result = entry.launch(self, orch, config, (*prepared, *dependencies))
         if prepared:
             binding["dependencies"] = ()
             binding["deferred_input"] = True
-        return entry.launch(self, orch, config, (*prepared, *dependencies))
+        return result
 
     def launch_batch(self, entry, batch=0, *, config=None, consumers=()):
         # The completed consumer invocation acknowledges reuse of the arena.
