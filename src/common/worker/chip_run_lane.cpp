@@ -93,6 +93,8 @@ struct ChipRunState {
     // The requested observer of the executing head stays active until
     // retirement. The runtime owns the actual synchronization deadlines.
     bool observation_started{false};
+    // A timed successor can record a poll failure but cannot join this run's streams.
+    bool poll_cleanup_pending{false};
     bool observes_shared_streams{false};
     // Every device span this run names is covered by a caller allocation of
     // this device context, and this run holds the borrow over each. Set once at
@@ -565,6 +567,16 @@ struct ChipRunLaneState {
         // previously confirmed terminal results no longer enter this path.
         const std::exception_ptr prior_poison = poison;
         if (prior_poison != nullptr && run->poison_error == nullptr) run->poison_error = prior_poison;
+        auto record_finalize_error = [&](const std::exception_ptr &finalize_error) {
+            // A plain poll only signalled that cleanup was needed. Prefer the
+            // terminal device error, keeping independent lane failures intact.
+            if (run->poll_cleanup_pending && !run->observation_started) {
+                if (poison == run->error) poison = finalize_error;
+                if (run->poison_error == run->error) run->poison_error = finalize_error;
+                run->error = finalize_error;
+            }
+            if (run->error == nullptr) run->error = finalize_error;
+        };
         bool finalized = true;
         bool no_submission_released = false;
         try {
@@ -574,11 +586,11 @@ struct ChipRunLaneState {
                 &run->native_context_destroyed
             );
         } catch (const CoreSwimlaneCaptureFailed &) {
-            if (run->error == nullptr) run->error = std::current_exception();
+            record_finalize_error(std::current_exception());
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
-            if (run->error == nullptr) run->error = finalize_error;
+            record_finalize_error(finalize_error);
             if (!finalized) {
                 worker->withhold_native_run_outputs(run->native_run);
                 poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
@@ -1031,17 +1043,29 @@ struct ChipRunLaneState {
     }
 
     bool progress(
-        const std::shared_ptr<ChipRunState> &target, bool observation_requested = false, bool waiting_for_target = false
+        const std::shared_ptr<ChipRunState> &target, bool observation_requested = false,
+        bool waiting_for_target = false, bool allow_predecessor_cleanup = true
     ) {
         if (target->owner == ChipRunOwner::FrameworkObserver && target->error != nullptr)
             std::rethrow_exception(target->error);
         if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED) return true;
         if (retention_fenced) return false;
         worker->validate_execution_context();
+        const bool defer_cleanup = !waiting_for_target && !allow_predecessor_cleanup;
+        if (target->poll_cleanup_pending) {
+            if (defer_cleanup) return false;
+            finish(target);
+            launch_ready_prefix();
+            return true;
+        }
         const auto front = execution_at(0);
         if (!front) throw std::runtime_error("chip run lane lost a nonterminal execution");
         if (front != target) {
-            (void)progress(front, observation_requested && target->crossed_launch_fence, false);
+            // A nonblocking successor poll cannot take over deferred cleanup either.
+            if (front->poll_cleanup_pending && !waiting_for_target) return false;
+            (void)progress(
+                front, observation_requested && target->crossed_launch_fence, false, allow_predecessor_cleanup
+            );
             if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED)
                 return true;
             if (execution_at(0) != target) return false;
@@ -1075,6 +1099,14 @@ struct ChipRunLaneState {
             if (!complete) return false;
         } catch (...) {
             const std::exception_ptr poll_error = std::current_exception();
+            if (defer_cleanup && target->owner == ChipRunOwner::Lane) {
+                // Keep the carrier and borrows live. Poison prevents later launches
+                // until a direct observer, unbounded waiter or drain can finish it.
+                if (target->error == nullptr) target->error = poll_error;
+                poison_with(target, target->error);
+                target->poll_cleanup_pending = true;
+                return false;
+            }
             if (target->observation_started) {
                 // Observation failure is not a last-use proof. Preserve the
                 // runtime verdict and suppress HOST delivery before cleanup.
@@ -1122,6 +1154,10 @@ struct ChipRunLaneState {
         }
         const auto run = execution_at(0);
         if (!run) return DrainOutcome::Progressed;
+        if (run->poll_cleanup_pending) {
+            finish(run);
+            return DrainOutcome::Progressed;
+        }
         if (run->owner == ChipRunOwner::FrameworkObserver && run->error != nullptr) {
             if (!observe) std::rethrow_exception(run->error);
             finish(run);
@@ -1200,17 +1236,23 @@ struct ChipRunLaneState {
         run->credit_deadline = std::chrono::steady_clock::now();
     }
 
-    /**
-     * How long this run may still wait before its own deadline fails it.
-     *
-     * Zero when the deadline has passed, and the whole budget when the run has
-     * not been refused at the front yet — a successor blocked behind another
-     * run has no deadline of its own to bound the wait by.
-     */
+    // A native observer may hold the lane indefinitely. Permit one immediate
+    // attempt for a zero timeout, then check the deadline before every retry.
+    static bool acquire_until(std::unique_lock<std::mutex> &lk, ChipRun::Deadline deadline) {
+        if (deadline == ChipRun::Deadline::max()) {
+            lk.lock();
+            return true;
+        }
+        do {
+            if (lk.try_lock()) return true;
+        } while (ChipRun::Clock::now() < deadline);
+        return false;
+    }
+
     /**
      * Park until diagnostic credit moves, with this lane's mutex released.
      *
-     * `lk` owns this lane's mutex on entry and owns it again on return. In
+     * `lk` owns this lane's mutex on entry and reacquires it unless the caller times out. In
      * between it is released, because the threads that free capacity are the
      * collectors' writers and a waiter holding the lane would block the very
      * retirement it waits for — and, on the serial route, the interpreter.
@@ -1236,26 +1278,30 @@ struct ChipRunLaneState {
      * @return true when the caller should re-attempt under the re-acquired
      *         lock, false when it must not — the lane closed, was poisoned,
      *         stopped admitting, lost its worker, or this run is no longer the
-     *         front it was waiting as.
+     *         front it was waiting as, or the caller timed out while relocking.
      */
-    bool
-    park_for_credit(std::unique_lock<std::mutex> &lk, const std::shared_ptr<ChipRunState> &run, int caller_budget_ms) {
+    bool park_for_credit(
+        std::unique_lock<std::mutex> &lk, const std::shared_ptr<ChipRunState> &run,
+        ChipRun::Deadline deadline = ChipRun::Deadline::max()
+    ) {
         const uint64_t seen = run->credit_blocked_generation;
         int budget = credit_wait_budget_ms(run);
-        if (caller_budget_ms >= 0 && caller_budget_ms < budget) budget = caller_budget_ms;
-        if (budget < 0) budget = 0;
+        if (deadline != ChipRun::Deadline::max()) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - ChipRun::Clock::now());
+            if (left.count() <= 0) return false;
+            if (left.count() < budget) budget = static_cast<int>(left.count());
+        }
 
         lk.unlock();
         const bool waited = wait_for_credit(seen, budget);
-        lk.lock();
-
-        if (!waited) expire_credit_deadline(run);
+        if (deadline != ChipRun::Deadline::max() && ChipRun::Clock::now() >= deadline) return false;
+        if (!acquire_until(lk, deadline)) return false;
 
         // Re-read every decision input: the lane could have been closed,
         // poisoned or drained while this thread held nothing.
         if (closed || admission_stopped || poison != nullptr || worker == nullptr) return false;
-        if (run->phase == ChipRunState::Phase::TERMINAL) return false;
-        if (execution_at(0) != run) return false;
+        if (run->phase == ChipRunState::Phase::TERMINAL || execution_at(0) != run) return false;
+        if (!waited && run->credit_blocked && run->phase == ChipRunState::Phase::PREPARED) expire_credit_deadline(run);
         return true;
     }
 
@@ -1332,6 +1378,9 @@ bool ChipRun::done() {
     std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
     if (!lk.owns_lock()) return false;
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
+    // A failed poll does not prove last use. Only a waiter or an explicit
+    // observer may enter the blocking cleanup that a successor deferred.
+    if (run_->poll_cleanup_pending) return run_->phase == ChipRunState::Phase::TERMINAL;
     return lane_->progress(run_);
 }
 
@@ -1346,9 +1395,12 @@ bool ChipRun::progress_observation() {
 bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) {
     if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
+    if (!wait_for_own_completion) deadline = Clock::now();
+    const bool unbounded = deadline == Deadline::max();
     while (true) {
         {
-            std::lock_guard<std::mutex> lock(lane_->mu);
+            std::unique_lock lock(lane_->mu, std::defer_lock);
+            if (!lane_->acquire_until(lock, deadline)) return false;
             if (run_->owner != ChipRunOwner::FrameworkObserver)
                 throw std::logic_error("run has no framework observation owner");
             if (run_->framework_transferred) return true;
@@ -1372,13 +1424,17 @@ bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) 
                 lane_->retire_execution(run_);
                 return lane_->transfer_framework(run_);
             }
-            if (lane_->progress(run_)) return lane_->transfer_framework(run_);
+            if (lane_->progress(
+                    run_, /*observation_requested=*/false, /*waiting_for_target=*/false,
+                    /*allow_predecessor_cleanup=*/unbounded
+                ))
+                return lane_->transfer_framework(run_);
             if (!wait_for_own_completion) return false;
             if (run_->phase != ChipRunState::Phase::LAUNCHED)
                 throw std::runtime_error("framework run has not published its launch");
             // A finite caller budget must not enter the platform's blocking
             // completion wait, whose timeout belongs to the runtime instead.
-            if (deadline == Deadline::max()) {
+            if (unbounded) {
                 try {
                     lane_->wait_for_execution(run_);
                 } catch (...) {
@@ -1403,8 +1459,10 @@ bool ChipRun::framework_transferred() const {
 bool ChipRun::wait_until(Deadline deadline) {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
+    const bool unbounded = deadline == Deadline::max();
     {
-        std::unique_lock<std::mutex> lock(lane_->mu);
+        std::unique_lock lock(lane_->mu, std::defer_lock);
+        if (!lane_->acquire_until(lock, deadline)) return false;
         if (lane_->retention_fenced && run_->phase == ChipRunState::Phase::TERMINAL) {
             lane_->rethrow_run_error(run_);
             return true;
@@ -1430,11 +1488,10 @@ bool ChipRun::wait_until(Deadline deadline) {
             return complete;
         }
     }
-    const bool unbounded = deadline == Deadline::max();
     while (true) {
-        std::shared_ptr<ChipRunState> blocked_front;
         {
-            std::unique_lock<std::mutex> lk(lane_->mu);
+            std::unique_lock lk(lane_->mu, std::defer_lock);
+            if (!lane_->acquire_until(lk, deadline)) return false;
             lane_->require_reclamation_allowed();
             if (run_->owner == ChipRunOwner::FrameworkObserver && run_->error != nullptr &&
                 !run_->native_context_destroyed) {
@@ -1446,7 +1503,10 @@ bool ChipRun::wait_until(Deadline deadline) {
                 lane_->rethrow_run_error(run_);
                 return true;
             }
-            if (lane_->progress(run_, /*observation_requested=*/false, /*waiting_for_target=*/true)) {
+            if (lane_->progress(
+                    run_, /*observation_requested=*/false, /*waiting_for_target=*/true,
+                    /*allow_predecessor_cleanup=*/unbounded
+                )) {
                 if (run_->phase == ChipRunState::Phase::ENDED) {
                     // Observation still uses the original execution context. A refusal
                     // leaves the completed run intact for a later waiter.
@@ -1458,8 +1518,7 @@ bool ChipRun::wait_until(Deadline deadline) {
                 lane_->rethrow_run_error(run_);
                 return true;
             }
-            if (lane_->launch_observer && !run_->crossed_launch_fence) {
-                if (!unbounded && Clock::now() >= deadline) return false;
+            if (unbounded && lane_->launch_observer && !run_->crossed_launch_fence) {
                 lane_->finish(lane_->launch_observer);
                 continue;
             }
@@ -1467,26 +1526,15 @@ bool ChipRun::wait_until(Deadline deadline) {
             // here would spin for the whole run. Block on the device instead;
             // if nothing is blockable yet the poll loop below still applies.
             if (unbounded && lane_->block_on_front(run_)) continue;
-            // Nothing to block on at the device, because the front was never
-            // launched: it is waiting for a collector's capacity. That is the
-            // other thing this loop would otherwise spin on, and the only
-            // place it can be waited for is outside this mutex.
-            if (const auto front = lane_->execution_at(0)) {
-                if (front->credit_blocked && front->phase == ChipRunState::Phase::PREPARED) blocked_front = front;
+            // A declined diagnostic join can leave credit_blocked set while
+            // the predecessor still owns the streams. Only an ordinary
+            // launch attempt at the front can establish a credit wait.
+            // Check eligibility and compute both budgets without dropping the lane in between.
+            if (const auto front = lane_->execution_at(0); front && !lane_->launch_observer && front->credit_blocked &&
+                                                           front->phase == ChipRunState::Phase::PREPARED) {
+                (void)lane_->park_for_credit(lk, front, deadline);
+                if (!lk.owns_lock()) return false;
             }
-        }
-        if (blocked_front != nullptr) {
-            // Bounded by whichever of the two deadlines comes first. They mean
-            // different things and are never conflated: the caller's ends this
-            // wait and leaves the run live, the run's ends the run.
-            int caller_budget_ms = -1;
-            if (!unbounded) {
-                const auto left =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-                caller_budget_ms = left <= 0 ? 0 : static_cast<int>(left);
-            }
-            std::unique_lock<std::mutex> lk(lane_->mu);
-            (void)lane_->park_for_credit(lk, blocked_front, caller_budget_ms);
         }
         if (Clock::now() >= deadline) return false;
     }
@@ -1848,7 +1896,7 @@ ChipRun ChipRunLane::submit(
             // a collector's writer, which this thread is holding the lane
             // against. Park outside it instead, bounded by that run's own
             // admission deadline, and re-attempt once credit moves.
-            if (!state_->park_for_credit(lk, front, /*caller_budget_ms=*/-1)) {
+            if (!state_->park_for_credit(lk, front)) {
                 state_->require_usable();
                 continue;
             }
@@ -1942,7 +1990,7 @@ ChipRun ChipRunLane::submit(
             if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked && front != nullptr) {
                 // Same reason as the capacity loop above: nothing this thread
                 // can do under the lane mutex releases a collector's slot.
-                (void)state_->park_for_credit(lk, front, /*caller_budget_ms=*/-1);
+                (void)state_->park_for_credit(lk, front);
             }
             state_->launch_ready_prefix();
         }
@@ -1985,7 +2033,7 @@ void ChipRunLane::drain() {
             // because the queue moved under it is progress and is retried;
             // one that declines with this run still at the front is the lane
             // going away, and there is nothing further to drain.
-            if (!state_->park_for_credit(lk, front, /*caller_budget_ms=*/-1)) {
+            if (!state_->park_for_credit(lk, front)) {
                 if (state_->execution_at(0) == front) break;
             }
         }

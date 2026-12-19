@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <new>
 #include <string>
 #include <thread>
@@ -371,6 +372,70 @@ TEST(ChipRunLaneCreditBlockTest, TheDeadlineIsFixedOnceAndNotRenewedByPolling) {
     }
     lane.close();
     finalize_worker(worker);
+}
+
+TEST(ChipRunLaneCreditBlockTest, CallerDeadlineBoundsRelockAfterCreditWait) {
+    ChipWorker worker;
+    prime_worker(worker);
+    // Hold the predecessor in its native wait only after the successor
+    // has dropped the lane lock and entered the credit callback.
+    struct Gates {
+        std::promise<void> credit_entered;
+        std::promise<void> native_entered;
+        std::shared_future<void> holding_lane = native_entered.get_future().share();
+        std::promise<void> release_native;
+    } gates;
+    static Gates *active;
+    active = &gates;
+    worker.credit_wait_fn_ = [](void *, uint64_t, int32_t ms) {
+        const auto entered = ChipRun::Clock::now();
+        if (g_credit_waits.fetch_add(1) == 0) active->credit_entered.set_value();
+        // Return credit while the first observer still holds the lane and
+        // the caller has time left to attempt the bounded relock.
+        EXPECT_EQ(active->holding_lane.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_LT(ChipRun::Clock::now() - entered, std::chrono::milliseconds(ms));
+        return 1;
+    };
+    worker.wait_run_fn_ = [](void *ctx, void *runtime) {
+        if (slot_of(runtime) == 0) {
+            active->native_entered.set_value();
+            active->release_native.get_future().wait();
+        }
+        return wait_run(ctx, runtime);
+    };
+    ChipRunLane lane(worker);
+    g_launch_rc[1] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    ChipRun first = submit(lane, 304, 0, true, diagnostic_config());
+    ChipRun second = submit(lane, 305, 1, true, diagnostic_config());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    auto bounded = std::async(std::launch::async, [&] {
+        const auto start = ChipRun::Clock::now();
+        const bool done = second.wait_until(start + std::chrono::milliseconds(100));
+        const auto elapsed = ChipRun::Clock::now() - start;
+        EXPECT_GE(elapsed, std::chrono::milliseconds(100));
+        EXPECT_LT(elapsed, std::chrono::milliseconds(350));
+        return done;
+    });
+    const auto credit = gates.credit_entered.get_future().wait_for(std::chrono::seconds(5));
+    auto observer = std::async(std::launch::async, [&] {
+        return first.wait_until(ChipRun::Deadline::max());
+    });
+    const auto native = gates.holding_lane.wait_for(std::chrono::seconds(5));
+    const auto result = bounded.wait_for(std::chrono::seconds(1));
+    gates.release_native.set_value();
+    EXPECT_EQ(credit, std::future_status::ready);
+    EXPECT_EQ(native, std::future_status::ready);
+    EXPECT_EQ(result, std::future_status::ready);
+    EXPECT_FALSE(bounded.get());
+    EXPECT_TRUE(observer.get());
+    EXPECT_GT(second.credit_deadline_for_test(), ChipRun::Clock::now());
+    g_launch_rc[1] = 0;
+    g_generation.fetch_add(1);
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    finalize_worker(worker);
+    active = nullptr;
 }
 
 TEST(ChipRunLaneCreditBlockTest, AnExpiredDeadlineFailsOnlyThatRun) {

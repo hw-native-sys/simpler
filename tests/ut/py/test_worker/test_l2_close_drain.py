@@ -62,6 +62,7 @@ def chip(monkeypatch, request):
     class NativeRun:
         wait_count = 0
         _owner_recovery_required = True
+        lane_poisoned = True
 
         def done(self):
             return self not in live
@@ -95,7 +96,7 @@ def chip(monkeypatch, request):
     live.clear()
     try:
         worker.close()
-    except RuntimeError:
+    except (RuntimeError, TimeoutError):
         pass
 
 
@@ -109,6 +110,75 @@ def test_close_drains_unwaited_l2_run_before_workspace_teardown(chip):
     assert handle.done and handle.result() is None and handle.wait() is None
     assert chip.runs[0].wait_count == 1
     assert chip.impl.lane_closed_before_finalize and chip.impl.finalized
+
+
+@pytest.mark.parametrize("failure_type", [RuntimeError, TimeoutError])
+@pytest.mark.parametrize("expire_budget", [False, True])
+def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, monkeypatch, failure_type, expire_budget):
+    # Python run IDs can be allocated before another thread enters the native FIFO.
+    successor = chip.worker.submit(chip.callable)
+    predecessor = chip.worker.submit(chip.callable)
+    later, earlier = chip.runs
+    wait_later, wait_earlier = later.wait, earlier.wait
+    now = [0.0]
+    visits = []
+
+    class SuccessorFirst(set):
+        def __iter__(self):
+            return (h for h in (successor, predecessor) if h in self)
+
+    def wait_successor(timeout):
+        visits.append("successor")
+        if earlier in chip.live:
+            # A bounded successor cannot take over blocking poll-failure cleanup.
+            now[0] += timeout
+            return False
+        return wait_later(timeout)
+
+    def wait_predecessor(timeout):
+        visits.append("predecessor")
+        wait_earlier(timeout)
+        if expire_budget:
+            now[0] += 1000.0
+        raise failure_type("device error 507015")
+
+    monkeypatch.setattr("simpler.worker._monotonic", lambda: now[0])
+    monkeypatch.setattr(chip.worker, "_accepted_run_handles", SuccessorFirst(chip.worker._accepted_run_handles))
+    monkeypatch.setattr(later, "wait", wait_successor)
+    monkeypatch.setattr(earlier, "wait", wait_predecessor)
+    with pytest.raises(failure_type, match="507015") as caught:
+        chip.worker.close()
+    if expire_budget:
+        assert visits == ["successor", "predecessor"]
+        assert successor in chip.worker._accepted_run_handles
+        chip.worker.close()
+    else:
+        assert chip.worker._ordered_cleanup_error is caught.value
+    assert visits == ["successor", "predecessor", "successor"]
+    assert not chip.live and not chip.worker._accepted_run_handles
+    assert chip.impl.finalized
+
+
+def test_close_shares_one_deadline_across_incomplete_runs(chip, monkeypatch):
+    handles = [chip.worker.submit(chip.callable) for _ in range(3)]
+    now = [0.0]
+    visited = set()
+
+    def incomplete(run_id, timeout):
+        visited.add(run_id)
+        now[0] += timeout
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr("simpler.worker._monotonic", lambda: now[0])
+        patch.setattr("simpler.worker._ROLLBACK_GRACEFUL_TIMEOUT_S", 4.0)
+        patch.setattr(chip.worker, "_wait_run_handle", incomplete)
+        with pytest.raises(TimeoutError, match="cleanup budget"):
+            chip.worker.close()
+    assert now[0] == 4.0 and len(visited) == len(handles)
+    assert chip.worker._accepted_run_handles == set(handles) and not chip.impl.finalized
+    chip.worker.close()
+    assert not chip.live and chip.impl.finalized
 
 
 def test_close_owns_a_dropped_handle_and_drains_each_run_once(chip):
