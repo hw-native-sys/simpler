@@ -19,6 +19,7 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
 
 from ...common.exchange.native import upload
+from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
 from ...operators.engram.kernels.orchestration import layout as L
@@ -149,11 +150,17 @@ def verify_handoff(worker, binding, inputs):
     resident = inputs.resident or {}
     for rank, y in enumerate(binding.outputs["engram_y"]):
         assert y is stage.outputs["y"][rank]
-        assert y is front.outputs["x"][rank] and y is tail.residual[rank]
+        source, mix = front["hc"]["operands"][rank]
+        assert native_span(source) == (y.address.base, y.nbytes)
+        original = front.outputs["x"][rank]
+        residual = tail["resident"]["residual"][rank]
+        assert native_span(residual.tensor) == (original.address.base, original.nbytes)
+        assert (residual.child, residual.device, residual.core) == (original.child, original.device_id, original.core)
         if "x" in resident:
             assert stage.residual[rank] is resident["x"]["endpoints"][rank]
         if "pre_mix" in resident:
-            assert front.front.inputs["pre_mix"][rank] is resident["pre_mix"]["endpoints"][rank]
+            pre_mix = resident["pre_mix"]["endpoints"][rank]
+            assert native_span(mix) == (pre_mix.address.base, pre_mix.nbytes)
     assert stage.worker is worker
     if stage.all_masked:
         assert stage.peers is None and stage.outputs["y"] is stage.residual

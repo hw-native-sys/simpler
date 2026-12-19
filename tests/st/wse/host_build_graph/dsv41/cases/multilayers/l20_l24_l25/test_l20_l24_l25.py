@@ -29,6 +29,13 @@ pytestmark = [
 ]
 
 
+def _check_release(chain):
+    worker = chain.worker
+    assert worker._fixed_allocations
+    chain.close()
+    assert not worker._fixed_allocations
+
+
 def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
     work = Path(os.environ["DSV41_MULTI_WORK"]) / "l20_l24_l25"
     chain, inputs, *_ = run_with_worker(
@@ -39,6 +46,7 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
+    request.addfinalizer(lambda: _check_release(chain))
     producer, consumer = chain.layers[20], chain.layers[24]
     assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]
     options = dict(inputs[20].options)
@@ -73,6 +81,7 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
     placements = {
         layer: {
             "wo_projection": tuple(tuple((layer + child + 7 * b) % 30 for b in range(20)) for child in range(4)),
+            "gate": tuple(tuple((layer + child + 7 * b) % 30 for b in range(30)) for child in range(4)),
             "ffn": tuple(tuple((layer + child - b) % 30 for b in range(30)) for child in range(4)),
         }
         for layer in (20, 24, 25)
@@ -85,11 +94,14 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
         chip_level=requested_chip_level(request),
         stage_placements=placements,
     )
+    request.addfinalizer(lambda: _check_release(chain))
     for layer, rows in placements.items():
         stages = chain.layers[layer].stages
         for child in range(4):
             assert (
-                tuple(core for c, core in stages["wo_projection"].placement if c == child)
+                tuple(core for c, core in stages["wo_projection"]["placement"] if c == child)
                 == rows["wo_projection"][child]
             )
-            assert tuple(a.core for a in stages["ffn"].arenas if a.child == child) == rows["ffn"][child]
+            for stage in ("gate", "ffn"):
+                owners = stages[stage]["owners"]
+                assert tuple(owner % 30 for owner in owners if owner // 30 == child) == rows[stage][child]

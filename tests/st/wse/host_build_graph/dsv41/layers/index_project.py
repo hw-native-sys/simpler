@@ -17,7 +17,7 @@ MIB = 1024 * 1024
 
 def projection_inputs(front, completion):
     return dict(
-        qr_source=qr_source(front.qa.output_endpoints["qr_codes"], front.qa.output_endpoints["qr_scales"], completion),
+        qr_source=qr_source(front.outputs["qr_codes"], front.outputs["qa_scales"], completion),
         weight_source=norm_source(front.outputs["norm"], completion),
     )
 

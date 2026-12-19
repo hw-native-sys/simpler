@@ -8,15 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "submit.h"
-
+#include "deploy.h"
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 2 * args.scalar<unsigned>(2) + 3 + dsv41::CoreListWords};
+    return {.expected_arg_count = dsv41::qa_norm::Tensors + dsv41::qa_norm::Scalars};
 }
-
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    qa_norm::submit(
-        args, 0, args.scalar<int64_t>(0), args.scalar<unsigned>(2), args.scalar<unsigned>(1) != 0,
-        dsv41::CoreList(args, 3)
-    );
+    dsv41::orchestration::Composition graph;
+    graph.call(args, dsv41::qa_norm::deploy);
 }

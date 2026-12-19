@@ -17,7 +17,7 @@ from simpler.task_interface import CallConfig
 
 from ....common.deployment import LI_GROUPS
 from ....layers.l24_c1_reindex import program
-from ...common.layer_outputs import check_c1, collect, tail_fields, verify_c1_fetch, verify_indexer
+from ...common.layer_outputs import check_c1, collect, deploy_checked, tail_fields, verify_c1_fetch, verify_indexer
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
 from . import application, golden
@@ -53,7 +53,8 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,

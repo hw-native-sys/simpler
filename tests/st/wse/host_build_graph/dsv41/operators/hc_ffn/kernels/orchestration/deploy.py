@@ -7,256 +7,138 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original deployment slicing with native physical bindings and explicit communication phases."""
+"""Prepare HC rank-local inputs and the statistics AllReduce."""
 
-from dataclasses import dataclass
-from pathlib import Path
+from simpler.task_interface import DataType as DT
 
-import numpy as np
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
-
-from .....common import host_binding, tensor_transfer
-from .....common.deployment import pack_core_list, place_blocks, require_die
-from .....common.exchange.native import upload
-from .....common.host_binding import encode_bf16 as _bf
-from .....common.host_binding import resident_dependencies
-from .....common.peer_binding import prepare_peers as bind_peers
+from .....common.deployment import allocate_frames, place_blocks, require_die
+from .....common.peer_binding import prepare_sram_peers
+from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
-DEVICE_IDS = (0, 1, 2, 3)
+FIELDS = (
+    ("residual", 4096, (8, 4, 64), DT.BFLOAT16),
+    ("attention", 1024, (8, 64), DT.BFLOAT16),
+    ("coeff", 768, (8, 24), DT.FLOAT32),
+)
+OUTPUTS = (("post_z", L.Z, 4096), ("xffn", L.NORM, 1024), ("ffn_coeff", L.FFN_COEFF, 768))
 
 
-@dataclass
-class Deployment:
-    worker: object
-    addresses: tuple
-    placement: tuple
-    tables: tuple
-    transport: tuple
-    bindings: tuple
-    outputs: dict
-    residual: tuple[tensor_transfer.Endpoint, ...]
-    next_global_offset: int
-    device_ids: tuple = DEVICE_IDS
-    transfers: object = None
-    transfer_program: object = None
-    dependencies: tuple = ()
-
-    def _phase(self, orch, entry, config, phase, dependencies=()):
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            ranks = [rank for rank, place in enumerate(self.placement) if place[0] == child]
-            for rank in ranks:
-                args.add_tensor(
-                    tensor_transfer.Endpoint(
-                        self.addresses[rank] + L.ATTENTION,
-                        L.ARENA - L.ATTENTION,
-                        child,
-                        self.placement[rank][1],
-                        self.device_ids[child],
-                    ).tensor(),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(self.tables[rank], TensorArgType.INPUT)
-                args.add_tensor(self.residual[rank].tensor(), TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_scalar(phase)
-            for rank in ranks:
-                args.add_scalar(rank)
-            for word in pack_core_list(self.placement[rank][1] for rank in ranks):
-                args.add_scalar(word)
-            for dep in dependencies:
-                args.add_dep(dep)
-            arguments.append(args)
-        return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
-
-    def output_bindings(self):
-        return {
-            name: [(self.addresses[rank] + offset, size) for rank, offset, size in records]
-            for name, records in self.outputs.items()
-        }
-
-    def resident_outputs(self, completion):
-        return {
-            name: {
-                "endpoints": tuple(
-                    tensor_transfer.Endpoint(
-                        self.addresses[rank] + offset,
-                        size,
-                        self.placement[rank][0],
-                        self.placement[rank][1],
-                        self.device_ids[self.placement[rank][0]],
-                    )
-                    for rank, offset, size in records
-                ),
-                "completion": completion,
-            }
-            for name, records in self.outputs.items()
-        }
-
-    def launch(self, entry, *, config=None):
-        config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
-
-        def orchestration(orch, _args, _config):
-            previous = self.dependencies
-            if self.transfers:
-                previous = self.transfers.launch(orch, handles, config, dependencies=previous)
-            previous = (self._phase(orch, entry, config, 34, previous),)
-            previous = (self._phase(orch, entry, config, 35, previous),)
-            previous = (self._phase(orch, entry, config, 135, previous),)
-            previous = (self._phase(orch, entry, config, 36, previous),)
-
-        return self.worker.submit(orchestration)
+def _sources(batch, inputs, devices, pending):
+    resident = {}
+    for name, size, shape, dtype in FIELDS:
+        values = inputs[name]
+        if not isinstance(values, tuple):
+            continue
+        if len(values) != 80:
+            raise ValueError(f"HC {name} requires 80 shards")
+        views = []
+        for ep in values:
+            if ep.device_id != devices[ep.child] or ep.nbytes != size:
+                raise ValueError(f"HC {name} has incorrect owner or size")
+            tensor = ep.tensor(shapes=shape, dtype=dtype)
+            view = batch.view(tensor, child=ep.child, core=ep.core, address=ep.address if pending else None)
+            if view.device != ep.device_id:
+                raise ValueError("HC source Device mapping differs from Worker")
+            views.append(view)
+        resident[name] = views
+    return resident
 
 
-def prepare(
-    worker,
-    inputs,
-    *,
-    device_ids=DEVICE_IDS,
-    placement=None,
-    owners=None,
-    arena_offset=0,
-    global_offset=0,
-    build_dir=None,
-    pto_isa_root=None,
-):
-    dependencies = list(resident_dependencies(inputs))
-    memories = require_die(worker, device_ids)
-    owners = tuple(range(80)) if owners is None else tuple(owners)
-    if len(owners) != 80 or len(set(owners)) != 80 or any(owner not in range(120) for owner in owners):
-        raise ValueError("Expected 80 distinct physical owners within the 120-Core die")
-    placement = place_blocks(((owner % 4, owner // 4) for owner in owners), placement)
-    if any(sum(child == device for child, _ in placement) != 20 for device in range(4)):
-        raise ValueError("HC FFN requires 20 owners on each Device")
-    addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
+def _initialize(batch, address, slot, device, rank, inputs, resident, mask):
+    child, core = slot
 
-    def endpoint(rank, offset, size):
-        child, core = placement[rank]
-        return tensor_transfer.Endpoint(addresses[rank] + offset, size, child, core, device_ids[child])
+    def region(offset, count):
+        start = address + offset
+        return batch.view(start.tensor((count,), DT.UINT8), address=start, child=child, core=core)
 
-    if "native_root" in inputs:
-        inputs = dict(inputs)
-        root = Path(inputs["native_root"])
-        inputs.update(
-            fn=np.fromfile(root / "ffn-hc-950/fn.bin", "<f4").reshape(24, 4, 5120),
-            scale=np.fromfile(root / "ffn-hc-950/scales.bin", "<f4"),
-            bias=np.fromfile(root / "ffn-hc-950/base.bin", "<f4"),
-            gamma=np.fromfile(root / "norm-a3-D105/gamma.bin", "<u2"),
-        )
-    residual = [endpoint(rank, L.RESIDUAL, 4096) for rank in range(80)]
-    live, writes, uploads, edges = _prepare_inputs(inputs, endpoint, residual)
-    for rank in range(80):
-        for name, offset, size in [
-            ("z", L.Z, 4096),
-            ("work", L.WORK, 2048),
-            ("statistics", L.STATISTICS, 1024),
-            ("ffn_coeff", L.FFN_COEFF, 768),
-            ("norm", L.NORM, 1024),
-        ]:
-            writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
-    host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address, payload in uploads:
-        upload(worker, address, payload)
-    binding = bind_peers(
-        worker,
-        [endpoint(r, L.STATISTICS, 1024) for r in range(80)],
-        memories,
-        consumer_devices=device_ids,
-        global_offset=global_offset,
-        device_ids=device_ids,
-    )
-    bindings = [binding]
-    cursor = binding.next_global_offset
-    tables = [binding.endpoints[child] for child, core in placement]
-    transport = binding.transport
-    outputs = {
-        "post_z": [(r, L.Z, 4096) for r in range(80)],
-        "xffn": [(r, L.NORM, 1024) for r in range(80)],
-        "ffn_coeff": [(r, L.FFN_COEFF, 768) for r in range(80)],
-    }
-
-    result = Deployment(
-        worker,
-        addresses,
-        placement,
-        tuple(tables),
-        tuple(transport),
-        tuple(bindings),
-        outputs,
-        tuple(residual),
-        cursor,
-        tuple(device_ids),
-        dependencies=tuple(dependencies),
-    )
-    if edges:
-        result.transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)
-        result.next_global_offset = result.transfers.next_global_offset
-        result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
-
-    return result
-
-
-def _prepare_inputs(inputs, endpoint, residual):
-    live, writes, uploads, edges = [], [], [], []
-    # Prepare all input bytes and bindings before writing to the SRAM arena.
-    for name, offset, size, shape in (
-        ("residual", L.RESIDUAL, 4096, (8, 4, 5120)),
-        ("attention", L.ATTENTION, 1024, (8, 5120)),
-        ("coeff", L.COEFF, 768, (8, 24)),
-        ("fn", L.FN, 32768, (24, 4, 5120)),
-        ("scale", L.SCALE, 12, (3,)),
-        ("bias", L.BIAS, 96, (24,)),
-        ("gamma", L.GAMMA, 10240, (5120,)),
+    col = slice(rank * 64, rank * 64 + 64)
+    for start, payload in (
+        (L.FN, inputs["fn"][:, col, :].tobytes()),
+        (L.SCALE, inputs["scale"]),
+        (L.BIAS, inputs["bias"]),
+        (L.GAMMA, inputs["gamma"][col].tobytes()),
     ):
-        value = inputs[name]
-        if isinstance(value, dict) and "endpoints" in value:
-            value = value["endpoints"]
-        is_resident = (
-            isinstance(value, (tuple, list)) and bool(value) and isinstance(value[0], tensor_transfer.Endpoint)
-        )
-        if is_resident:
-            if len(value) != 80:
-                raise ValueError(f"{name}: resident owner count differs from the source deployment")
+        batch.write(region(start, len(payload)), payload)
+    batch.runtime_write(region(L.Z, L.TABLE - L.Z))
+    remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
+    if remote:
+        batch.runtime_write(region(L.INPUTS, remote))
+    arena = region(0, L.INPUTS + remote)
+    if arena.device != device:
+        raise ValueError("HC destination Device mapping differs from Worker")
+    cursor = arena.nbytes
+    operands = []
+    for name, size, shape, dtype in FIELDS:
+        if name in resident:
+            value = resident[name][rank].tensor
         else:
-            value = np.asarray(value)
-            if value.shape != shape:
-                raise ValueError(f"{name}: expected shape {shape}, got {value.shape}")
-        for rank in range(80):
-            target = endpoint(rank, offset, size)
-            if is_resident:
-                source = value[rank]
-                if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
-                    raise ValueError(f"{name}: resident field extent differs from the source deployment")
-                live.append((f"{name}[{rank}]", source))
-                if name == "residual" and (source.child, source.core) == (target.child, target.core):
-                    residual[rank] = source
-                    continue
-                if host_binding.same_span(source, target):
-                    continue
-                edges.append(tensor_transfer.Edge(source, target))
-            else:
-                payload = _encode_input_shard(name, value, rank)
-                if len(payload) != size:
-                    raise ValueError(f"{name}: encoded field extent differs from original deployment")
-                uploads.append((target.address, payload))
-            writes.append((f"{name}[{rank}]", target))
-    return live, writes, uploads, edges
+            payload = inputs[name] if name == "coeff" else inputs[name][..., col].tobytes()
+            batch.write(region(cursor, size), payload)
+            value = (address + cursor).tensor(shape, dtype)
+            cursor += size
+        operands.append(value)
+    return (arena.tensor, *operands), region(0, cursor).tensor, region(L.STATISTICS, 1024), region(L.TABLE, 3200)
 
 
-def _encode_input_shard(name, value, rank):
-    start = 64 * rank
-    if name in ("residual", "attention"):
-        return _bf(value[..., start : start + 64])
-    if name == "fn":
-        bits = value[..., start : start + 64].astype("<f4").view("<u4")
-        packed = (bits + np.uint32(0x1000)) & np.uint32(0xFFFFE000)
-        rounded = np.where((bits & 0x7F800000) == 0x7F800000, bits, packed).view("<f4")
-        full = np.zeros((4, 64, 32), "<f4")
-        full[:, :, :24] = rounded.transpose(1, 2, 0)
-        return full.tobytes()
-    if name == "gamma":
-        return _bf(value)
-    return value.astype("<f4", copy=False).tobytes()
+def prepare(batch, inputs, *, device_ids, owners, placement, pending):
+    owners = tuple(range(80)) if owners is None else tuple(owners)
+    if len(owners) != 80 or len(set(owners)) != 80 or any(type(o) is not int or o not in range(120) for o in owners):
+        raise ValueError("HC FFN requires 80 distinct owners within the 120-Core die")
+    slots = place_blocks(((owner % 4, owner // 4) for owner in owners), placement)
+    ranks = tuple(tuple(r for r, (owner, _) in enumerate(slots) if owner == child) for child in range(4))
+    rows = tuple(tuple(slots[r][1] for r in local) for local in ranks)
+    if any(len(row) != 20 for row in rows):
+        raise ValueError("HC FFN requires 20 owners on each Device")
+    memories = require_die(batch.worker, device_ids)
+    resident = _sources(batch, inputs, device_ids, pending)
+    masks, sizes = [], []
+    for rank, slot in enumerate(slots):
+        mask, size = 0, L.INPUTS
+        for index, (name, count, _, _) in enumerate(FIELDS):
+            if name in resident:
+                source = resident[name][rank]
+                if (source.child, source.core) == slot:
+                    continue
+                window = memories[slot[0]].get_base_addr(deviceid=source.device, coreid=source.core)
+                if window.identity != source.window.identity or window.base != source.window.base:
+                    raise ValueError("HC peer activation is inaccessible")
+                mask |= 1 << index
+            size += count
+        masks.append(mask)
+        sizes.append(size)
+    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks))
+    by_child = tuple(map(iter, windows))
+    addresses = tuple(next(by_child[child]) for child, _ in slots)
+    plans = [
+        _initialize(batch, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
+        for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
+    ]
+    blocks, frames, stats, tables = zip(*plans, strict=True)
+    prepare_sram_peers(batch, name="HC statistics", sources=stats, targets=tables)
+    outputs = {
+        name: tuple(
+            Endpoint(address + offset, size, child, core, device_ids[child])
+            for address, (child, core) in zip(addresses, slots, strict=True)
+        )
+        for name, offset, size in OUTPUTS
+    }
+    return dict(
+        worker=batch.worker,
+        batch=batch,
+        cleanup=cleanup,
+        cores=rows,
+        placement=slots,
+        owners=tuple(30 * child + core for child, core in slots),
+        sources=tuple(view.tensor for views in resident.values() for view in views),
+        device_ids=tuple(device_ids),
+        masks=tuple(masks),
+        ranks=ranks,
+        blocks=blocks,
+        rank_frames=frames,
+        outputs=outputs,
+        resident=resident,
+        pending={
+            name: dict(frames=frames, offset=offset, nbytes=size, placement=slots) for name, offset, size in OUTPUTS
+        },
+    )

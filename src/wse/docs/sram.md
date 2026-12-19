@@ -145,6 +145,76 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
+### Initialize local SRAM before submission
+
+A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
+in `simpler.wse.SramBinding`. Enter the context inside program preparation.
+Exiting it validates the entire batch and performs synchronous Host copies.
+The resulting binding is ready for one native `submit` per launch.
+
+This example uses an existing allocation on child 0, Core 3 and a registered
+reader. Its native argument and the upload name the same four bytes.
+
+```python
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.wse import SramBinding
+
+with SramBinding(worker) as binding:
+    address = allocation + 12
+    field = binding.view(address.tensor((4,), DataType.UINT8), child=0, core=3, address=address)
+    binding.write(field, b"data")
+
+
+def root(orch, _args, _config):
+    args = TaskArgs()
+    args.add_tensor(field.tensor, TensorArgType.INPUT)
+    orch.submit_next_level(read_handle, args, worker=field.child)
+
+
+run = binding.launch(worker, root)
+run.wait()
+binding.close()
+```
+
+- `view` returns an `SramOperand` preserving the original Tensor. It checks allocation, access,
+  session and Core. `device` is the physical Device. `base` includes the
+  view offset once. `offset` is relative to the Core application window.
+  `nbytes` counts logical bytes and `span` includes stride gaps.
+- Omit `address` to borrow and protect a live input. Native `bind_input`
+  reserves borrowed root ranges for the Worker's lifetime. For a writable
+  view pass the original `FixedMemoryAddress` at the exact first byte.
+  Use `protect` for live data and `runtime_write` for actual output regions.
+  Use `retain` for indirect operands. It pins them before the root callback
+  on each launch. The application still orders producers and consumers.
+- `write` takes packed bytes and `zero` clears the target. Both require an
+  exact contiguous slice. Split strided targets into contiguous rows.
+  Initialization cannot overlap another initialization, protected ranges
+  or runtime writes. Root writes must also avoid live suballocations and
+  their alignment padding. A failed transfer stops the batch and may leave
+  earlier writes visible. Prepare the entire batch again.
+- Register cleanup only for resources owned by this binding, for example
+  `binding.callback(memory.free_local, [scratch])`. The binding runs callbacks
+  in reverse order on preparation failure, confirmed submission failure,
+  close or replacement. Borrowed allocations remain the caller's responsibility.
+
+All programs using this Worker must participate in the same exclusion scheme.
+Use `with simpler.wse.exclusive(worker):` for other operations such as freeing
+memory or closing the Worker. Complete any native work inside that context.
+Direct concurrent access bypasses this protection. Build a batch on one
+thread. Launch, wait and close can run on different threads.
+
+Keep the binding alive and call `close()` to discard it, including when
+abandoning a prepared launch. After a successful wait, the same binding
+can replay with unchanged allocations, contents and layout. Starting another
+binding or exclusive operation after confirmed cleanup retires the old
+binding and prevents replay. A timeout leaves the original binding active.
+Wait on the same handle again. `done` alone does not authorize reuse.
+The completion callback can receive `RunReclamationUnconfirmed` while the
+caller sees only the original error. If binding cleanup or the next WSE
+operation reports unconfirmed cleanup, preserve the resources and call
+`worker.close()` directly for teardown. This also applies when submission
+failed before returning a handle.
+
 ## Asynchronous DMA pulls and pushes
 
 At Worker initialization wsesim starts one DMA thread per configured Core.

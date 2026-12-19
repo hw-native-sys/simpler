@@ -338,7 +338,7 @@ void project_window_q(int64_t *args) {
 void project_window_kv(int64_t *args) {
     auto *local = bytes(args[0]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned rank = args[3], phase = args[4], device = args[5], pe = get_pe_id();
+    const unsigned rank = args[2], device = args[3], group_id = args[4], pe = get_pe_id();
     KvProjectionArgs a{
         reinterpret_cast<BF *>(local),
         {reinterpret_cast<F8 *>(local + (layout::KV_CODES - layout::HIDDEN)),
@@ -350,27 +350,20 @@ void project_window_kv(int64_t *args) {
     constexpr unsigned RowBytes = HeadCols * sizeof(float);
     constexpr unsigned SumBytes = TokenRows * RowBytes;
 
-    if (phase == 0) {
-        auto block = wse::init_block_group(args);
-        quantize_kv(pe, a);
-        block.sync();
-        project_kv(pe, a);
-        block.sync();
-        auto lane =
-            peer::mixed_group(reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device);
-        peer::publish_rows(lane, a.partial, TokenRows, RowBytes, RowBytes, pe);
-        return;
-    }
+    quantize_kv(pe, a);
+    pipe_sync();
+    wse::init_block_group(args).sync();
+    project_kv(pe, a);
+    pipe_sync();
 
-    auto barrier = wse::init_group(args, pe);
+    auto barrier = wse::init_group(args, group_id);
     auto lane = peer::mixed_group(
         reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device, &barrier
     );
     allreduce::Fp32View<2, HeadCols, HeadCols> v{a.partial + 2 * HeadCols * pe};
-    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(
-        lane, v, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather
-    );
-    if (phase == 2) wse::init_block_group(args).sync();
+    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Reduce);
+    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Gather);
+    pipe_sync();
 }
 }  // namespace
 

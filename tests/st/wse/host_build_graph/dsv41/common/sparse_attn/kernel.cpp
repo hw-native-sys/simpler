@@ -22,27 +22,17 @@ static void compute_sparse_attn(
 ) {
     const unsigned pe = get_pe_id();
     if (chained && query_src) {
-        using QVec = VecTileM32<BF, 1, 32>;
-        using QMem = global_tensor<BF, RowMajor<1, 32>>;
-        QVec padding;
-        TEXPANDS(padding, 0.0f);
-        for (unsigned r = 8; r < 16; ++r) {
-            for (unsigned k = 0; k < 512; k += 32) {
-                QMem dest(query + (16 * pe + r) * 512 + k);
-                TSTORE(dest, padding);
-            }
+        // Transfer just the eight live rows per PE into the Shared QK layout.
+        for (unsigned group = 0; group < 4; ++group) {
+            exchange::gather_rows(
+                pe, 1, 1, exchange::UniformColumns{8192},
+                [&](unsigned, uint64_t) {
+                    return reinterpret_cast<const uint8_t *>(query_src + group * 8 * 512);
+                },
+                reinterpret_cast<uint8_t *>(query + group * 16 * 512)
+            );
         }
-        for (unsigned r = 0; r < 8; ++r) {
-            const BF *src = query_src + (8 * pe + r) * 512;
-            BF *dst = query + (16 * pe + r) * 512;
-            for (unsigned k = 0; k < 512; k += 32) {
-                QVec value;
-                QMem from(const_cast<BF *>(src + k));
-                QMem to(dst + k);
-                TLOAD(value, from);
-                TSTORE(to, value);
-            }
-        }
+        pipe_sync();
         groups[pe].block.sync();
     }
     const bool paged = has_selection == 2;
@@ -68,7 +58,8 @@ static void compute_sparse_attn(
     }
     sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, records ? records : cache_pool, positions,
-        count, mode, kv_block, sink + 8 * pe, groups, paged ? cache_pages : nullptr, paged ? page_count : 0, cache_rows
+        count, mode, kv_block, sink + 8 * pe, groups, paged ? cache_pages : nullptr, paged ? page_count : 0, cache_rows,
+        has_selection != 0
     );
 }
 

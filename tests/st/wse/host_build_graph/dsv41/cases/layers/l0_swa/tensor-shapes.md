@@ -1,6 +1,5 @@
 # L0 SWA full-layer case
 
-The fixed source is kernel-lib `7ac79f42060231d9b320d50587ae83337497b235`.
 The native case retains batch 8, hidden 5120, 64 attention heads, 384 expert
 scores and four complete expert-slot outputs. The selected runtime is the
 explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
@@ -19,13 +18,18 @@ explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
 | slot0_weight_i .. slot2_weight_i, i=0..15 | [1,1,1] each | FP32 | respective expert root |
 
 Source logical rank and physical Core are separate. MLA hidden and WO projection
-use balanced rank mappings; SWA retains token/half/lane geometry. Gate and FFN use
+use balanced rank mappings. SWA retains token/half/lane geometry. Gate and FFN use
 the common balanced expert placement with four logical roots on four Devices.
-All bindings and ordered group membership follow the same operator contract.
+Each of the five output stages accepts its own [Block placement](../../../README.md).
+WO Input reads the 16 attention roots in token/half order. The other stages
+look up the producer's actual SRAM views before mapping their own Blocks.
+Gate and FFN share the full-die Group across their dispatch and expert phases.
+Per-expert communication retains its logical rank order.
 
-The public outline is `input_window -> SWA -> output_ffn`.
-`input_window` invokes MLA, retaining its independent Q and KV branches.
-`output_ffn` calls WO input, WO projection, HC FFN, Gate and FFN in source order.
+The basic layer prepares one SRAM binding for MLA, SWA, WO input, WO projection,
+HC FFN, Gate and FFN. The native graph joins the independent Query and
+updated Window branches at SWA. The public `input_window` and `output_ffn`
+functions let other layers run their own attention between these stages.
 By default the case observes four complete slots without combine. Explicit
 publication uses the existing independent FFN combine interface and requires
 real remote expert outputs. No intermediate payload is reconstructed on Host.
@@ -38,7 +42,43 @@ profiles, captures and evidence only to its externally supplied work directory.
 
 The `with_engram` case selects L1. [Engram](../../engram/tensor-shapes.md)
 uses the 80 dense HC owners. The BF16 `engram_y` view has shape
-`[80,8,256]`. HC QA and HC FFN both consume the same local residual
-addresses. The original floating check applies per owner with atol 0.002,
+`[80,8,256]`. HC QA receives the Engram output and HC FFN reuses the local
+residual in the HC frame. The original floating check applies per owner with atol 0.002,
 rtol 0.016 and max_nrms 0.008. The original `l0_swa` case has no Engram
 input or output.
+
+## Basic L0 acceptance
+
+Each invocation uses one Host submission, one NEXT_LEVEL node, four Chip
+dispatches and one final wait. Static inputs, weights and peer tables are
+initialized in their final SRAM allocations before submission. The runner
+decodes actual grouped arguments with the child manifests and checks the
+live allocations, branch dependencies and physical ownership. QA and Query
+projection stay independent of KV projection and cache preparation through
+K20. Both branches may feed Query delivery at K216. Engram and
+Combine have independent launch boundaries.
+
+To compare two complete captures, run the following from the repository root.
+Keep the case, input, placement, model and ordered Device list identical.
+Each basic run records successful Host calls, transfers and per-Core SRAM
+high-water marks in `measurement.json` alongside `evidence.json`,
+`expected.npz` and the `capture` tree.
+Missing evidence is reported as unverified.
+
+```bash
+python -m tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts \
+  "$BEFORE" "$AFTER" --output "$WORK/comparison"
+```
+
+The runner archives the original numerical checks, actual and expected
+arrays, intermediate observations, dispatch counts, physical checks and
+dependency evidence. The default, reordered Device and remapped stage
+cases require all 110 Golden checks to pass.
+
+The changed-input test first replays the unchanged binding without uploads.
+It then prepares BF16(x * 0.875 + 0.0625) at the same input addresses and
+reuses the registered callable. The runner checks all 110 arrays against
+a fresh Worker exactly. Both executions report their independent Golden
+results. Four expert slot results on this perturbation have known pointwise
+discrepancies. The test bounds them by their original counts and NRMS,
+and requires all other checks to pass.

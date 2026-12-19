@@ -16,6 +16,7 @@ from .....common.deployment import require_die as require_native_die
 from .....common.indexer_qw import linked_inputs, make_qw_inputs, require_index_cache_basis, scan_inputs
 from .....common.sparse_attn.fetch import fetch_attention
 from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode, bind_scan, plan_scan
+from ....fixed_frames import reserve_c1
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
@@ -104,6 +105,7 @@ def deploy(  # noqa: PLR0912
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
+    reserve_c1(binding, inputs, 24)
     cache = input_window(binding, dict(inputs, compensated_wq_b=True))
     operands = make_qw_inputs(
         linked_inputs(index_projection(inputs), projection_inputs(cache, binding.completion), inputs["options"]), CORES

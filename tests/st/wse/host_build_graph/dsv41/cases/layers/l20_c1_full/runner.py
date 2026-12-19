@@ -21,6 +21,7 @@ from ....layers.l20_c1_full import program
 from ...common.layer_outputs import (
     check_c1,
     collect,
+    deploy_checked,
     tail_fields,
     verify_c1_fetch,
     verify_candidate_pool,
@@ -101,7 +102,8 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,

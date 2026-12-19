@@ -15,13 +15,18 @@ The Fn weight has logical shape `[24,20480]` and Host shape `[24,4,5120]`.
 Each logical rank packs its 64 hidden columns as HF32-in-FP32 `[4,64,32]`, padding the last eight output columns.
 Logical ranks index data shards. The Host assigns each rank to a physical Core, with 20 Cores per Device.
 
-Host inputs are checked for shape and encoded shard length before SRAM upload. BF16 inputs accept raw
-`uint16` bits or numeric values converted to BF16. The coefficients, scale, bias and Fn inputs are cast
-to FP32 before encoding.
+Host BF16 inputs accept raw `uint16` bits or numeric values converted to BF16.
+The coefficients, scale, bias and Fn inputs are cast to FP32 before encoding.
+Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,
+Host activation shards and 80 ordered statistics endpoints in local SRAM.
+The frame reserves 45,248 bytes plus 4,096 bytes for residual, 1,024 for attention
+and 768 for coefficients when each is supplied by the Host or a remote producer.
+A local resident input uses its original allocation directly. After all producer
+Devices reach the Group barrier, four PEs transfer disjoint quarters of each
+remote shard with `peer::copy_bytes`. A second barrier orders local computation
+after those transfers. The statistics AllReduce operates on 1,024 bytes per rank.
 
-Cases in this source run: `fixed_batch` PASS.
-
-The CPU reference follows kernel-lib #139. It runs Recipes HC Post and HC Pre, then applies standalone RMSNorm to the BF16 pre-mix output. HC Pre and RMSNorm use `1e-20` for RMS and Sinkhorn uses `1e-6`.
+The Simpler CPU reference runs Recipes HC Post and HC Pre, then applies standalone RMSNorm to the BF16 pre-mix output. HC Pre and RMSNorm use `1e-20` for RMS and Sinkhorn uses `1e-6`.
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
 

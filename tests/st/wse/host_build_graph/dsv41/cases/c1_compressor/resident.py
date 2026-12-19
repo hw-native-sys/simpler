@@ -56,7 +56,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         count = 1 if case == "norm" else 2
-        sources, values, readbacks, records = hc_norm.produce(
+        sources, values, readbacks, records, producer = hc_norm.produce(
             worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
         )
         original = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
@@ -92,10 +92,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
         # The same deterministic producer is live; prepare must fence it before control access.
-        live_source, _binding, _operands = hc_norm.launch_source(
-            worker, producer_entry, count - 1, config, device_ids=device_ids
-        )
-        sources[-1].update(live_source)
+        sources[-1]["completion"] = hc_program.launch(worker, producer_entry, producer, config)
         deployment = program.prepare(
             worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
         )
@@ -147,6 +144,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             acknowledgement="completed invocation and output reads before arena reuse",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        producer["batch"].close()
         return verdict
     finally:
         worker.close()

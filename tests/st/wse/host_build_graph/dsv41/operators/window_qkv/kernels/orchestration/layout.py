@@ -9,6 +9,7 @@
 
 """Original tensor extents in a native per-Core SRAM arena."""
 
+QUERY_BYTES = 696640
 FIELDS = {
     "qr_input": (0, 10240),
     "qr_scales": (10240, 320),
@@ -16,12 +17,12 @@ FIELDS = {
     "sq": (665920, 20480),
     "rotation": (686400, 2048),
     "query": (688448, 8192),
-    "hidden": (696640, 2048),
-    "kv_codes": (698688, 1024),
-    "kv_scales": (699712, 32),
-    "wkv": (699776, 65536),
-    "skv": (765312, 2048),
-    "kv_sum": (767360, 16384),
-    "kv_rotation": (783744, 2048),
+    "hidden": (0, 2048),
+    "kv_codes": (2048, 1024),
+    "kv_scales": (3072, 32),
+    "wkv": (3136, 65536),
+    "skv": (68672, 2048),
+    "kv_sum": (70720, 16384),
+    "kv_rotation": (87104, 2048),
 }
-ARENA_BYTES = 785792
+KV_BYTES = 89152

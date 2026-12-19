@@ -5,7 +5,7 @@
 `qa_norm` with four PEs each. Q projection uses owners 10 and 11. Owners
 12 and 13 receive the final packed Q record. Simpler maps logical owner
 `b` to Device `device_ids[b % 4]` and local Core `b // 4`.
-[Source case](https://github.com/zhusy54/wse-kernel-lib/blob/905c503/examples/dsv41/cases/qa_norm_indexer_q/tensor-shapes.md)
+[Simpler case](test_qa_norm_indexer_q.py)
 
 | Tensor | Shape or storage | Owners |
 | ------ | ---------------- | ------ |

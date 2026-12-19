@@ -63,10 +63,11 @@ def _source(worker, endpoints):
 
 def _placement(binding, deployment):
     records = []
+    endpoints = binding.output_endpoints["norm"]
     regions = deployment.transfers.region_binding.regions
     assert len(regions) == 80
     for rank in range(80):
-        endpoint = binding.output_endpoints["norm"][rank]
+        endpoint = endpoints[rank]
         child, core = deployment.placement[rank]
         assert (endpoint.child, endpoint.core, endpoint.device_id) == (
             rank % 4,
@@ -75,7 +76,7 @@ def _placement(binding, deployment):
         )
         assert endpoint.address.base == binding.arenas[rank].base + FIELDS["norm"][0]
         assert endpoint.nbytes == FIELDS["norm"][1] == 1024
-        assert deployment.device_ids[child] == binding.device_ids[child]
+        assert deployment.device_ids[child] == binding["device_ids"][child]
         assert regions[rank].endpoint == endpoint
         view = deployment.worker.device_memory(worker_id=child)
         source = view.get_base_addr(deviceid=endpoint.device_id, coreid=endpoint.core)
@@ -145,9 +146,7 @@ def _generation(
     device_ids=(0, 1, 2, 3),
 ):
     operands = fixture(41080 + generation)
-    binding = hc_program.deploy(
-        worker, (operands, "fixed_batch"), workspace_offset=0, global_offset=64 * 1024 * 1024, device_ids=device_ids
-    )
+    binding = hc_program.prepare(worker, (operands, "fixed_batch"), device_ids=device_ids)
     endpoints = binding.output_endpoints["norm"]
     source = _source(worker, endpoints)
     oracle_run = hc_program.launch(
@@ -214,6 +213,7 @@ def _generation(
         check_launches(consumer_config, entry, rows, [20] * 3, group_devices=device_ids)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
+    binding["batch"].close()
     return (
         dict(
             generation=generation,
@@ -228,7 +228,6 @@ def _generation(
             prior_consumer_acknowledged=generation > 0,
             producer_arena_bytes=ARENA_BYTES,
             producer_arena_offset=0,
-            producer_global_offset=64 * 1024 * 1024,
             consumer_arena_offset=16 * 1024 * 1024,
             consumer_global_offset=8 * 1024 * 1024,
             source_field=FIELDS["norm"],

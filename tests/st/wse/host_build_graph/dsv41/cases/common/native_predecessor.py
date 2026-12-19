@@ -118,12 +118,12 @@ def _index_output_owners(layer, case):
 
 
 def _location(name, rank, experts):
-    if name.startswith("slot") or name in ("selected", "weights"):
+    if name.startswith("slot"):
         return experts[rank][:2]
     if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
         child, row, column = coordinate(rank)
         return child, row * COLUMNS + column
-    if name in ("c2_state", "engram_y"):
+    if name in ("c2_state", "engram_y", "selected", "weights"):
         return rank % 4, rank // 4
     if name == "compressed_pool":
         return 0, 0

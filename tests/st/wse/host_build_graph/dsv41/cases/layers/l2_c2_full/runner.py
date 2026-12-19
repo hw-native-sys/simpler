@@ -33,7 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
-from ...common.layer_outputs import verify_indexer
+from ...common.layer_outputs import deploy_checked, verify_indexer
 from ...common.native_validation import verify_full_scan
 from ...common.task_barrier import check_layer
 from ...engram.runner import verify_handoff
@@ -116,7 +116,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        binding = program.deploy(
+        binding = deploy_checked(
+            program.deploy,
             worker,
             inputs,
             built=built,

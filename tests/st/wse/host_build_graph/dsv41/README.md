@@ -25,7 +25,7 @@ and applies them to both frame validation and execution.
 | Sparse Attention, SWA and FA reuse | Local token, then half, then lane. Each row has 20 entries. |
 | C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with Fetch and Attention. |
 | Weights, Compressor, HC FFN, Engram, WO Projection and LM Head | Logical ranks filtered by child, preserving rank order. |
-| WO Input | All 30 local gather participants, including the 16 head Blocks. |
+| WO Input | A 30-Core placement row. The first 16 Blocks read the attention roots and pack the local heads. |
 | Gate and FFN | Expert ranks filtered by Worker child. Each phase selects its active ranks. |
 
 Retrieval and sparse attention accept `inputs["scope_owners"]` in logical
@@ -62,13 +62,56 @@ and a stage dictionary for each named layer. All overrides are validated
 before the first device write or submission. They leave input, cache and
 attention layouts unchanged.
 
+## SRAM handoffs
+
+See [deployment acceptance](DEPLOYMENT_ACCEPTANCE.md) for the numerical,
+placement, graph and resource checks for this application.
+
+Prepare a standalone call in one `SramBinding`. For a composed call, give all
+children the same batch. Keep it alive through completion and output use.
+The native root exposes physical SRAM windows and explicit control operands.
+Validate operands at their actual offsets and preserve active allocations
+across replays. Rebind changed inputs only after the prior run has retired.
+The switched-input test retains the previous binding during replacement.
+
+- MLA writes Query and Window at the attention receivers. The attention
+  kernel consumes them with the original valid rows and reduction order.
+  WO Input verifies the producer's immutable rotation bytes before selecting
+  a matching local replica. Only missing static replicas need another upload.
+- WO assigns projection roles separately from reduction owners. Keep the
+  partial directory in mathematical shard order. Reduction-only frames
+  contain output and endpoint records. Explicitly remapped inputs use a
+  checked gather to local storage before the projection loads them.
+- Gate and FFN reserve fields by role. A local offset header describes each
+  frame. Valid counts and routed payloads stay dynamic. The shared expert
+  has a fixed token permutation. Preserve its initialized count and tails.
+- Keep the mixed-memory Engram and Combine cursors in their active callers.
+  Retain completed stage resources across batches for every later reader.
+
+`cases/common/locality.py` checks actual argument descriptors and decoded
+physical placements. These are operand checks. They do not measure link
+traffic, instruction repetition or barrier timestamps. The L0 runner writes
+`measurement.json` with completed host operations and per-Core high-water
+marks. Use `cases/common/dispatch_counts.py` for captured graph comparisons.
+Run the synthetic graph, locality and resource checks in `tests/ut/py/wse/`.
+Run manual WSE cases explicitly to verify their public entries.
+
 ## Host and orchestration contract
 
 Use `common/deployment.py` to validate rows and pack them in Block order.
-Each row occupies three 64-bit scalars with twelve 5-bit entries per scalar,
+Each packed row occupies three 64-bit scalars with twelve 5-bit entries per scalar,
 least significant entry first. Unused bits are zero. The Chip signature and
 argument count include these scalars. `common/core_placement.h` decodes them
-for launch placement and Group membership.
+for launch placement and Group membership. HC FFN, Gate and FFN pack their physical
+owners as `30 * child + core` in the low byte of each logical role word.
+Gate scoring follows the HC hidden shards independently of dispatch roles.
+The receiving Core owns the ordered peer table for each collective.
+
+In the basic L0 graph each cross-Device Group ID has one membership throughout
+the submission. WO Input, attention, HC QA, Gate reduction, full-die transfers,
+WO Projection, HC FFN and KV use IDs 0 through 7, respectively. Gate dispatch
+and FFN share the full-die Group for ready and consumed barriers. Their peer
+tables still select the logical subset for each transfer.
 
 Keep tensor order, peer table indices, reduction order and output ownership
 logical. Allocate each local buffer on the mapped Core and pass the resulting

@@ -24,6 +24,7 @@ from .....operators.c1_compressor import program as compressor
 from .....operators.mla_prolog.kernels.orchestration.deploy import norm_source
 from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode
 from .....operators.retrieval.kernels.orchestration.deploy import deploy as retrieve
+from ....fixed_frames import reserve_c1
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
@@ -203,17 +204,6 @@ def deploy(  # noqa: PLR0913
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
-    sparse = dict(
-        inputs["attention"],
-        cache_bindings=cache,
-        front_completion=binding.completion,
-        ratio=opts["index_ratio"],
-        start=opts["index_start"],
-        history=inputs["index"]["history"],
-    )
-    owners = tuple(range(8))
-    placement = {r: (0, r) for r in owners}
     selected_cache_offsets = {name: binding.offset(name, default) for name, default in CACHE_OFFSETS.items()}
     if cache_offsets is not None:
         if set(cache_offsets) != set(CACHE_OFFSETS):
@@ -227,6 +217,18 @@ def deploy(  # noqa: PLR0913
         for value in (*selected_cache_offsets.values(), selected_page_offset)
     ):
         raise ValueError("cache bases must be nonnegative 512-byte SRAM offsets")
+    reserve_c1(binding, inputs, 20, **selected_cache_offsets, main_pages=selected_page_offset)
+    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
+    sparse = dict(
+        inputs["attention"],
+        cache_bindings=cache,
+        front_completion=binding.completion,
+        ratio=opts["index_ratio"],
+        start=opts["index_start"],
+        history=inputs["index"]["history"],
+    )
+    owners = tuple(range(8))
+    placement = {r: (0, r) for r in owners}
     pool_offset = sparse.get("pool_offset")
     if pool_offset is None:
         pool_offset = binding.next_global_offset

@@ -1,6 +1,9 @@
 # l20_c1_full
 
-The kernel-lib contract is `7ac79f42060231d9b320d50587ae83337497b235`. The L25 fixture runs the full native predecessor and its original golden checks.
+The default Gate score producers store `selected` and `weights` for token `r`
+on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+
+The L25 fixture runs the full native predecessor and its original golden checks.
 
 ## Current 120-core deployment
 

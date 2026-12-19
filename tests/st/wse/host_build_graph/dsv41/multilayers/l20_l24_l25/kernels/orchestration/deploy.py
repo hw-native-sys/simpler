@@ -10,10 +10,11 @@
 """Compose the original L20, L24 and L25 entries on one resident Worker."""
 
 import hashlib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding
 from .....common.deployment import FA_GROUPS, require_die
@@ -40,6 +41,10 @@ class Binding:
     gm_ledger: list = field(default_factory=list)
     allocation_ledger: tuple = ()
     next_global_offset: int = 0
+
+    def close(self):
+        """Release all three layers after the last observation or downstream reader."""
+        self.layers[25].batch.close()
 
     @property
     def completion(self):
@@ -90,6 +95,9 @@ def _preflight(worker, device_ids, ledger):
                     )
                 )
     host_binding.validate(memories, device_ids, live=(), writes=writes)
+    # Fixed arenas stay live across subsequent layers' alloc_local calls and final readback.
+    for _, endpoint in writes:
+        memories[endpoint.child].bind_input(endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8)
 
 
 def _compressed_pages(binding, table, offset):
@@ -176,6 +184,24 @@ def deploy(
     stage_offsets, ledger, _ = allocate()
     _preflight(worker, tuple(device_ids), ledger)
     binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
+    with ExitStack() as retained:
+        _launch(
+            binding, retained, values, built, build_dir, global_offset, config, pto_isa_root, placements, stage_offsets
+        )
+        binding.layers[25].stages["front"]["cleanup"].callback(retained.pop_all().close)
+    return binding
+
+
+def _retain(layer, retained):
+    """Transfer completed stage allocations before another batch acquires this Worker."""
+    for name in ("front", "wo_input", "wo_projection", "hc_ffn", "gate", "ffn"):
+        retained.callback(layer.stages[name]["cleanup"].pop_all().close)
+
+
+def _launch(
+    binding, retained, values, built, build_dir, global_offset, config, pto_isa_root, placements, stage_offsets
+):
+    worker, device_ids = binding.worker, binding.device_ids
     config = config or CallConfig()
     prefix = config.output_prefix
     build_dir = Path(build_dir)
@@ -199,6 +225,7 @@ def deploy(
         main_page_offset=stage_offsets[20]["main_pages"],
     )
     binding.layers[20] = l20
+    _retain(l20, retained)
     incoming = l20_program.resident_outputs(l20)
     binding.gm_ledger.append(
         dict(
@@ -238,6 +265,7 @@ def deploy(
         stage_placements=placements.get(24),
     )
     binding.layers[24] = l24
+    _retain(l24, retained)
     selected = l24_program.resident_outputs(l24)
     binding.gm_ledger.append(
         dict(
@@ -312,4 +340,3 @@ def deploy(
         for name, value in child.outputs.items()
         if name != "selection_fa"
     }
-    return binding

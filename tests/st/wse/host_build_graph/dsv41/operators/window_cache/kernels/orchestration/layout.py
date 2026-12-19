@@ -9,11 +9,6 @@
 
 """Original tensor extents in a native per-Core SRAM arena."""
 
-FIELDS = {
-    "kv_sum": (0, 16384),
-    "rotation": (16384, 2048),
-    "gamma": (18432, 256),
-    "shard": (18688, 136),
-    "window": (18880, 139264),
-}
-ARENA_BYTES = 158144
+FIELDS = {"shard": (0, 136), "gamma": (192, 256)}
+ARENA_BYTES = 448
+WINDOW_BYTES = 139264

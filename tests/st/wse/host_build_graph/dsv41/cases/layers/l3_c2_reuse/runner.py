@@ -33,6 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
+from ...common.layer_outputs import deploy_checked
 from . import application, golden
 
 
@@ -112,7 +113,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        binding = program.deploy(
+        binding = deploy_checked(
+            program.deploy,
             worker,
             inputs,
             built=built,

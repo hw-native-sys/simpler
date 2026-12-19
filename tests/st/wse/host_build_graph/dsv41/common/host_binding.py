@@ -9,6 +9,8 @@
 
 """Host input encoding, live SRAM validation and resident completion dependencies."""
 
+from contextlib import contextmanager
+
 import numpy as np
 
 CORE_BITS = 5
@@ -87,7 +89,9 @@ def validate(memories, device_ids, *, live, writes):
             windows[key] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
         window = windows[key]
         if endpoint.address.identity != window.identity:
-            raise ValueError(f"{name}: endpoint backing differs from its actual Core SRAM window")
+            from simpler.task_interface import DataType  # noqa: PLC0415
+
+            memories[endpoint.child].bind_input(endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8)
         relative = endpoint.address.base - window.base
         if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
             raise ValueError(f"{name}: endpoint exceeds its actual Core application SRAM")
@@ -111,26 +115,27 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     retain their complete bounding byte extent, including row gaps.
     """
 
-    from simpler.task_interface import DataType, Tensor, get_element_size  # noqa: PLC0415
+    from simpler.task_interface import DataType, Tensor  # noqa: PLC0415
 
+    from .fixed_global_regions import native_span  # noqa: PLC0415
     from .tensor_transfer import Endpoint  # noqa: PLC0415
 
     if not isinstance(tensor, Tensor):
         raise TypeError("resident field must be an ordinary Tensor")
-    extent = (1 + sum((shape - 1) * stride for shape, stride in zip(tensor.shapes, tensor.strides, strict=True))) * int(
-        get_element_size(tensor.dtype)
-    )
     window = memory.get_base_addr(coreid=core)
-    descriptor = window.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
-    if tensor.buffer == descriptor:
-        return Endpoint(window + tensor.byte_offset, extent, child, core, device_id)
+    declared = memory.get_base_addr(coreid=core, deviceid=device_id)
+    if window.identity != declared.identity or window.base != declared.base:
+        raise ValueError("resident physical Device differs from its Worker child")
+    address, extent = native_span(tensor)
+    relative = address - window.base
+    if 0 <= relative <= window.nbytes and 0 < extent <= window.nbytes - relative:
+        memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
+        return Endpoint(window + relative, extent, child, core, device_id)
     if allow_global:
         gm = memory.get_base_addr(memory="global")
-        gm_descriptor = gm.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
-        if tensor.buffer == gm_descriptor:
-            relative = tensor.byte_offset
-            if relative > gm.nbytes or extent > gm.nbytes - relative:
-                raise ValueError("resident Tensor exceeds actual home GM")
+        relative = address - gm.base
+        if 0 <= relative <= gm.nbytes and 0 < extent <= gm.nbytes - relative:
+            memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
             return None
     raise ValueError("resident Tensor does not name its declared actual Core SRAM or permitted home GM")
 
@@ -189,3 +194,33 @@ def bind_input(memory, value, *, shape, dtype, strides=None):
     if isinstance(value, Tensor):
         return memory.bind_input(value, shape=shape, dtype=dtype, strides=strides)
     return {"source": value, "shape": tuple(shape), "dtype": dtype, "strides": strides}
+
+
+@contextmanager
+def preparation(worker, batch=None, *sources):
+    """Join the caller's batch or adopt the frames of completed upstream calls."""
+    from simpler.wse import SramBinding  # noqa: PLC0415
+
+    sources = [source for source in sources if source is not None]
+    if batch is not None:
+        if batch.worker is not worker or any(source["batch"] is not batch for source in sources):
+            raise ValueError("pending operands require their producing batch")
+        yield batch
+        return
+    if any(source["batch"].worker is not worker for source in sources):
+        raise ValueError("resident operands belong to another Worker")
+    retained = []
+    try:
+        for source in sources:
+            cleanup = source["cleanup"]
+            retained.append((cleanup, cleanup.pop_all()))
+        with SramBinding(worker) as active:
+            for cleanup, frames in retained:
+                cleanup.callback(frames.close)
+                active.callback(cleanup.close)
+            retained.clear()
+            yield active
+    finally:
+        # A rejected acquisition leaves the previous, possibly running, owner intact.
+        for cleanup, frames in retained:
+            cleanup.callback(frames.close)

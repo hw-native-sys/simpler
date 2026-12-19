@@ -20,11 +20,14 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYTES
 
 from ....common.deployment import LI_GROUPS
+from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span, tensor_endpoint
 from ....common.sparse_attn.fetch import FIELDS
 from ....multilayers.l20_l24_l25 import program
+from ....operators.ffn import program as ffn_program
 from ...common.layer_outputs import (
     collect,
+    deploy_checked,
     measure_owner,
     tail_fields,
     verify_c1_fetch,
@@ -58,9 +61,10 @@ def fields(binding, expected):
                 endpoints=tuple(child.outputs["selected_records"]),
                 storage_dtype=values["selected_positions"].dtype.str,
             )
+        shards = ffn_program.resident_outputs(child.stages["ffn"])
         for slot in range(4):
             name = f"slot{slot}_result"
-            endpoints = tuple(child.stages["ffn"].resident_outputs()[name])
+            endpoints = shards[name]
             mapped[name] = dict(
                 owners=list(range(80, 120)) if slot == 3 else list(range(80)), endpoints=endpoints, storage_dtype="bf16"
             )
@@ -104,15 +108,36 @@ def check(case, actual, expected):
     return results
 
 
+def verify_combine(layer):
+    """Decode the actual exchange tables for packed Down shards and Gate/HC results."""
+    stages = layer.stages
+    experts = ffn_program.combine_inputs(stages["ffn"])
+    sources = [ep for slot in range(4) for ep in experts[f"slot{slot}_result"]]
+    gate = stages["gate"]
+    sources.extend(gate["plans"][rank].endpoint("selection") for rank in gate["scores"][:8])
+    for name in ("post_z", "ffn_coeff"):
+        sources.extend(stages["hc_ffn"]["outputs"][name])
+    assert len(sources) == 280 + 8 + 160
+    plan = stages["combine"].transfers
+    (peers,) = plan.bindings
+    assert not plan.publications and len(peers.payloads) == 4
+    for payload in peers.payloads:
+        assert len(payload) == len(sources) * ENDPOINT_BYTES
+        for ep, descriptor in zip(sources, struct.iter_unpack("<QQQIIII", payload), strict=True):
+            assert descriptor == (ep.address.base, 0, ep.nbytes, ep.device_id, ep.core, 1, 0)
+
+
 def verify_resident(binding, inputs):
     """Check the exact views wired between the three native programs."""
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
+    for layer in (l20, l24, l25):
+        verify_combine(layer)
     for source, target in ((l20, l24), (l24, l25)):
-        front = target.stages["front"].front
-        assert front.resident_transfer is None
+        operands = target.stages["front"]["hc"]["operands"]
         for name in ("x", "pre_mix"):
             for rank, endpoint in enumerate(source.outputs[name]):
-                assert same_span(endpoint, front.input_endpoints[name][rank])
+                tensor = operands[rank][0 if name == "x" else 1]
+                assert native_span(tensor) == (endpoint.address.base, endpoint.nbytes)
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
     pages = inputs[20].index["history"][0]
@@ -177,7 +202,8 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,

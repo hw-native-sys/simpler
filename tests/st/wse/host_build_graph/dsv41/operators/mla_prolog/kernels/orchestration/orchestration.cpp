@@ -8,23 +8,18 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../qa_norm/kernels/orchestration/submit.h"
-#include "../../../window_qkv/kernels/orchestration/submit.h"
-
-namespace {
-constexpr unsigned KvMode = 18;
-constexpr unsigned QaTensors = 2 * qa_norm::MaxCores;
-}  // namespace
-
+#include "deploy.h"
+#include "mla_bindings.h"
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = QaTensors + window_qkv::KvCores + 2 + 1 + 2 * dsv41::CoreListWords};
+    return {.expected_arg_count = dsv41::mla_prolog::bindings::SignatureSize};
 }
-
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const unsigned child = args.scalar<unsigned>(0);
-    const dsv41::CoreList qa_cores(args, 1);
-    const dsv41::CoreList kv_cores(args, 1 + dsv41::CoreListWords);
-    if (qa_cores.mask(qa_norm::MaxCores) & kv_cores.mask(window_qkv::KvCores)) __builtin_trap();
-    qa_norm::submit(args, 0, child, qa_norm::MaxCores, false, qa_cores);
-    window_qkv::submit(args, QaTensors, child, 0, KvMode, kv_cores);
+    dsv41::orchestration::Composition graph;
+    auto hc = dsv41::mla_prolog::bindings::hc(args), qa = dsv41::mla_prolog::bindings::qa(args);
+    auto qkv = dsv41::mla_prolog::bindings::qkv(args), cache = dsv41::mla_prolog::bindings::cache(args);
+    auto hidden = dsv41::mla_prolog::bindings::hidden(args), qr = dsv41::mla_prolog::bindings::qr(args);
+    auto query = dsv41::mla_prolog::bindings::query(args);
+    dsv41::mla_prolog::deploy(
+        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}
+    );
 }

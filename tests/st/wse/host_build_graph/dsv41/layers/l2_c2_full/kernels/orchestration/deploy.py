@@ -33,16 +33,14 @@ from .....operators.retrieval.kernels.orchestration.deploy import (
 from .....operators.retrieval.kernels.orchestration.deploy import (
     deploy as retrieve,
 )
-from .....operators.sparse_attn.kernels.orchestration.deploy import bind_chained, placement, upload
+from .....operators.sparse_attn.kernels.orchestration.deploy import placement
 from .....operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
+from .....operators.sparse_attn.program import bind_chained, invoke_bound, upload
 from .....operators.weights.kernels.orchestration import layout as weights_layout
+from ....fixed_frames import reserve
 from ....index_project import project, projection_inputs
-from ....l0_swa.kernels.orchestration.deploy import (
-    create_binding,
-    index_projection,
-    input_window,
-    output_ffn,
-)
+from ....l0_swa.kernels.orchestration.deploy import index_projection
+from ....l0_swa.program import create_binding, input_window, output_ffn
 
 MIB = 1024 * 1024
 OFFSETS = dict(
@@ -292,7 +290,7 @@ def _attention(binding, inputs, front, scan, main, memories):
     handle = binding.worker.register(binding.built["attention"])
     config = binding.config_for("attention")
     binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: attention.launch(orch, handle, config)),
+        binding.worker.submit(lambda orch, _args, _config: invoke_bound(orch, handle, attention, config)),
         registrations=(handle,),
     )
     binding.stages["attention"] = attention
@@ -329,6 +327,7 @@ def deploy(
         pto_isa_root=pto_isa_root,
     )
     binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(opts))
+    reserve(binding, inputs, _c2_frames)
     front = input_window(binding, inputs, attention_frames=_c2_frames)
     memories = require_die(worker, device_ids)
     main, pages = _cache(binding, inputs, front, memories)

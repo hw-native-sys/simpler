@@ -31,16 +31,31 @@ static void execute_sparse_attn_native(int64_t *args) {
     uint64_t bases[5];
     for (unsigned i = 0; i < 5; ++i)
         bases[i] = args[FIELDS + 2 + i];
-    peer::Group lane{workspace, WORKSPACE_BYTES, rank, 5, bases, &barrier};
+    peer::Group lane{workspace, rank ? GATHERED_O : WORKSPACE_BYTES, rank, 5, bases, &barrier};
     sparse_attn_op::ThreadGroups groups[] = {{block, lane}, {block, lane}, {block, lane}, {block, lane}};
+    auto *window = sparse_tensor<uint8_t>(args[4]);
+    // In a selection-free launch the page-count word holds the remapped window offset.
+    if (!meta[2] && meta[3]) {
+        exchange::gather_rows(
+            get_pe_id(args), 1, 1, exchange::UniformColumns{256 * 544},
+            [&](unsigned, uint64_t) {
+                return window;
+            },
+            workspace + meta[3]
+        );
+        pipe_sync();
+        block.sync();
+        window = workspace + meta[3];
+    }
     execute(
         query, query_src, sparse_tensor<float>(args[2]), sparse_tensor<int32_t>(args[3]), meta[5], meta[6],
         reinterpret_cast<float *>(workspace + LOCAL_STAT), reinterpret_cast<float *>(workspace + ALL_STATS),
-        reinterpret_cast<float *>(workspace + PARTIAL_O), reinterpret_cast<float *>(workspace + GATHERED_O),
-        reinterpret_cast<BF *>(workspace + OUTPUT), reinterpret_cast<BF *>(workspace + KV_BLOCK),
-        sparse_tensor<uint8_t>(args[4]), sparse_tensor<uint8_t>(args[5]), sparse_tensor<uint32_t>(args[6]),
-        sparse_tensor<int32_t>(args[7]), meta[1], meta[2], meta[7] ? sparse_tensor<uint8_t>(args[8]) : nullptr,
-        sparse_tensor<uint32_t>(args[9]), sparse_tensor<uint32_t>(args[10]), meta[3], meta[4], groups
+        reinterpret_cast<float *>(workspace + PARTIAL_O),
+        rank ? nullptr : reinterpret_cast<float *>(workspace + GATHERED_O),
+        rank ? nullptr : reinterpret_cast<BF *>(workspace + OUTPUT), reinterpret_cast<BF *>(workspace + KV_BLOCK),
+        window, sparse_tensor<uint8_t>(args[5]), sparse_tensor<uint32_t>(args[6]), sparse_tensor<int32_t>(args[7]),
+        meta[1], meta[2], meta[7] ? sparse_tensor<uint8_t>(args[8]) : nullptr, sparse_tensor<uint32_t>(args[9]),
+        sparse_tensor<uint32_t>(args[10]), meta[3], meta[4], groups
     );
 }
 
