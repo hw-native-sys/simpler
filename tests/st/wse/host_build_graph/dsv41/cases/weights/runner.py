@@ -94,7 +94,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs):
@@ -109,12 +108,12 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            completion = deployment.launch(entry, config=config)
-            completion.wait(timeout=600)
+            entry = deployment.register(worker, compiled)
+            deployment.launch(entry, config=config).wait(timeout=600)
             if placement is not None:
                 check_arenas(deployment, placement, range(80))
                 check_endpoint(worker, deployment.weight, device_ids, 1, placement[1][9])
-                check_launches(config, entry, placement, [20] * 3, group_devices=device_ids)
+                check_launches(config, entry.handle, placement, [20] * 3, group_devices=device_ids, fences=2)
             _check_reduction(worker, deployment)
             return _outputs(deployment)
 

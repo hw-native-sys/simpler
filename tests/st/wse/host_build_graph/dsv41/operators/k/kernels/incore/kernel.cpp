@@ -16,7 +16,7 @@ using namespace dsv41_li_frontend;
 template <class T>
 static T *ptr(int64_t value) {
     auto *t = reinterpret_cast<Tensor *>(value);
-    return reinterpret_cast<T *>(t->buffer.addr) + t->start_offset;
+    return reinterpret_cast<T *>(t->buffer.addr + t->start_offset);
 }
 extern "C" void k_post_entry4threads(int64_t *args) {
     operator_linx::invoke(args, [&] {

@@ -40,6 +40,14 @@ class Compiler(KernelCompiler):
 @dataclass
 class Program:
     core: object
+    platform: str
+    pto_isa_root: object
+    entries: tuple = (44, 46, 47, 48)
+
+
+@dataclass
+class CombineProgram:
+    core: object
     orchestration: bytes
     exchange: object
     entries: tuple
@@ -75,14 +83,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (44, 46, 47, 48, 144),
-    )
+    return Program(core, platform, pto_isa_root)
 
 
 def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -100,7 +101,7 @@ def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
+    return CombineProgram(
         core,
         compiler.compile_orchestration(
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir

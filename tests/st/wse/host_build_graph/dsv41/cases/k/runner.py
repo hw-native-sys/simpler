@@ -50,7 +50,9 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
     cache = None
     members = (5, 31, 62, 93, 17, 44, 75, 106)
     prepared.update(k_members=members, k_owner=62, kernel_id=4)
-    if mode == "external":
+    if mode == "external_cache":
+        prepared.update(kernel_id=151, gather_kernel_id=151)
+    if mode in ("external", "external_cache"):
         bindings = {}
         for rank, owner in enumerate(members):
             child, core = rank % 4, 20 + rank // 4
@@ -74,7 +76,7 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
         prepared["latent_source"] = dict(
             dtype="bf16", rows=8, cols=512, owner=80, endpoint=destination, ready_after_task=0
         )
-    elif mode == "cache":
+    if mode in ("cache", "external_cache"):
         owners = (7, 30, 63, 90)
         placement = {owner: (child, 12) for child, owner in enumerate(owners)}
         initial = dict(
@@ -95,7 +97,7 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
             device_ids=device_ids,
         )
         prepared.update(index_cache=cache, start=124)
-    else:
+    elif mode not in ("external", "latent"):
         raise ValueError("unknown whole-operator native binding mode")
     return prepared, producer, cache
 
@@ -169,10 +171,7 @@ def run_case(
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            handles = compiled.register(worker, [len(binding.members)], kernel_id=inputs.get("kernel_id", 4))
-            delivery_handles, writeback_handles = binding.register_transport(
-                worker, build_dir=work / "transport-build", pto_isa_root=pto_isa_root
-            )
+            handles = binding.register(worker, compiled)
             producer_handles = {}
             if producer is not None:
                 producer_handles = tensor_transfer.build(
@@ -186,8 +185,6 @@ def run_case(
                     handles,
                     config,
                     dependencies=ready,
-                    delivery_handles=delivery_handles,
-                    writeback_handles=writeback_handles,
                 )
 
             worker.submit(launch).wait(timeout=600)

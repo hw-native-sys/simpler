@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,68 @@ import pytest
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+
+
+def _expected_fences(operator, binding):
+    # Counts follow the operator's data flow, independently of Pipeline stages.
+    if operator == "k":
+        return int(binding.delivery is not None) + int(bool(binding.writeback and binding.writeback.counts))
+    if operator == "q":
+        return len(binding.gathers) + 1
+    if operator == "weights":
+        return 2 + int(binding.transfers is not None)
+    if operator == "ffn":
+        return 2 + int(binding.relocation is not None) + int(not binding.keep_down_shards)
+    return {"gate": 4, "lm_head": 0, "wo_input": 0}[operator]
+
+
+@pytest.fixture(autouse=True)
+def check_operator_dispatch(request, monkeypatch):
+    """Count actual NEXT_LEVEL calls inside one operator, excluding standalone fixture producers."""
+    operator = Path(request.node.path).parent.name
+    if operator not in {"q", "k", "weights", "ffn", "gate", "lm_head", "wo_input"}:
+        yield
+        return
+    module = importlib.import_module(
+        f"tests.st.wse.host_build_graph.dsv41.operators.{operator}.kernels.orchestration.deploy"
+    )
+    if operator in {"weights", "wo_input"}:
+        binding, method = module.Deployment, "launch_into"
+    else:
+        binding, method = module.Binding, "launch"
+    original = getattr(binding, method)
+    captures = Counter()
+
+    @functools.wraps(original)
+    def checked(self, orch, *args, **kwargs):
+        calls = []
+
+        class Counted:
+            def __getattr__(self, name):
+                target = getattr(orch, name)
+                if name not in {"submit_next_level", "submit_next_level_group"}:
+                    return target
+
+                def record(*args, **kwargs):
+                    calls.append(name)
+                    return target(*args, **kwargs)
+
+                return record
+
+        result = original(self, Counted(), *args, **kwargs)
+        assert calls == ["submit_next_level_group"], (operator, calls)
+        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
+            submission, config = args[:2]
+            captures[Path(config.output_prefix), submission.handle.digest.hex(), _expected_fences(operator, self)] += 1
+        return result
+
+    monkeypatch.setattr(binding, method, checked)
+    yield
+    if captures:
+        from .common.task_barrier import check_operator_trace  # noqa: PLC0415
+
+        for (path, digest, expected), count in captures.items():
+            check_operator_trace(path, digest, expected, count)
 
 
 @pytest.fixture

@@ -17,7 +17,8 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common.deployment import EXPERT_UP, balanced_expert_placement, pack_core_list, require_die
 from .....common.exchange import native
-from .....common.peer_binding import Region
+from .....common.operator_tasks import Pipeline
+from .....common.peer_binding import Region, prepare_peers
 from .....common.tensor_transfer import Endpoint
 
 DOWN_GROUPS = tuple((root,) + tuple(block for block in range(80) if block != root) for root in (0, 30, 60)) + (
@@ -129,13 +130,12 @@ def layout(capacity):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
     metadata: tuple
     fields: dict
-    gathers: tuple
-    publications: tuple
     gather_peers: tuple
     publish_peers: tuple
     relocation: object
@@ -148,59 +148,29 @@ class Binding:
         return self.metadata[0].address.base + self.metadata[0].nbytes + 256 - self.arenas[0].address.base
 
     def register(self, worker, program):
-        exchange_counts = self.counts.counts
-        if self.relocation is not None:
-            exchange_counts |= self.relocation.counts
-        for plan in (*self.gathers, *self.publications):
-            exchange_counts |= plan.counts
-        return dict(
-            core=program.register(worker, range(1, 31)),
-            exchange=program.exchange.register(worker, exchange_counts),
-        )
+        plan = Pipeline(self.device_ids, program)
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        ready = tuple(dependencies)
         if self.relocation is not None:
-            ready = self.relocation.launch(orch, handles["exchange"], config, dependencies=ready)
-        ready = self.counts.launch(orch, handles["exchange"], config, dependencies=ready)
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
-        ready = _launch(self, orch, handles["core"], 44, range(120), config, ready)
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
+            plan.gather(self.relocation)
+            plan.fence()
+        plan.gather(self.counts)
+        plan.expert(self, 44, range(120))
+        plan.fence()
         for slot, (producers, consumers) in enumerate(zip(EXPERT_UP, DOWN_GROUPS, strict=True)):
-            consumers = tuple(sorted(consumers)) if self.keep_down_shards else consumers
+            if self.keep_down_shards:
+                consumers = tuple(sorted(consumers))
             members = producers + tuple(rank for rank in consumers if rank not in producers)
-            published = self.gathers[slot].launch(orch, handles["exchange"], config, dependencies=ready)
-            ready = _launch(
-                self,
-                orch,
-                handles["core"],
-                46,
-                members,
-                config,
-                published,
-                slot=slot,
-                barriers=True,
-                peers=self.gather_peers[slot],
-            )
-        ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
-        ready = _launch(self, orch, handles["core"], 47, range(120), config, ready)
+            plan.expert(self, 46, members, slot=slot, peers=self.gather_peers[slot])
+        plan.fence()
+        plan.expert(self, 47, range(120))
         if not self.keep_down_shards:
-            ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
+            plan.fence()
             for slot, consumers in enumerate(DOWN_GROUPS):
-                published = self.publications[slot].launch(orch, handles["exchange"], config, dependencies=ready)
-                ready = _launch(
-                    self,
-                    orch,
-                    handles["core"],
-                    48,
-                    consumers,
-                    config,
-                    published,
-                    slot=slot,
-                    barriers=True,
-                    peers=self.publish_peers[slot],
-                )
-        return ready
+                plan.expert(self, 48, consumers, slot=slot, peers=self.publish_peers[slot])
+        return plan.register(self, worker, {entry: program.core for entry in program.entries})
+
+    def launch(self, orch, submission, config, *, dependencies=()):
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         result = {}
@@ -322,8 +292,6 @@ def prepare(  # noqa: PLR0912
     count_regions, count_spans = [], [[] for _ in arenas]
     gather_peers = []
     publish_peers = []
-    gathers = []
-    publications = []
     for slot, (producers, original_consumers, width) in enumerate(
         zip(EXPERT_UP, DOWN_GROUPS, DOWN_WIDTHS, strict=True)
     ):
@@ -372,21 +340,20 @@ def prepare(  # noqa: PLR0912
                 _upload(worker, fields[f"{slot}_w"][rank], weight)
                 _upload(worker, fields[f"{slot}_ws"][rank], scale.tobytes())
         sources = [arenas[rank].slice(offsets["hq"], offsets["hs"] + 3 * cap - offsets["hq"]) for rank in members]
-        peers, publication = native.prepare_publication(
+        peers = prepare_peers(
             worker,
             sources,
             memories,
             consumer_devices=device_ids,
             global_offset=cursor,
             device_ids=device_ids,
-            source_indices=range(len(producers)),
+            consumer_devices_by_source=[device_ids if i < len(producers) else () for i in range(len(sources))],
         )
-        cursor = publication.next_global_offset
+        cursor = peers.next_global_offset
         gather_peers.append(peers)
-        gathers.append(publication)
         if not keep:
             sources = [fields[f"{slot}_local"][rank] for rank in consumers]
-            peers, publication = native.prepare_publication(
+            peers = prepare_peers(
                 worker,
                 sources,
                 memories,
@@ -394,9 +361,8 @@ def prepare(  # noqa: PLR0912
                 global_offset=cursor,
                 device_ids=device_ids,
             )
-            cursor = publication.next_global_offset
+            cursor = peers.next_global_offset
             publish_peers.append(peers)
-            publications.append(publication)
     counts = native.prepare_regions(
         worker,
         count_regions,
@@ -409,13 +375,12 @@ def prepare(  # noqa: PLR0912
     for metadata_endpoint, record in zip(metadata, records, strict=True):
         _upload(worker, metadata_endpoint, struct.pack("<" + "Q" * len(record), *record))
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),
         tuple(metadata),
         fields,
-        tuple(gathers),
-        tuple(publications),
         tuple(gather_peers),
         tuple(publish_peers),
         relocation,

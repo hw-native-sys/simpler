@@ -23,6 +23,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#endif
 #include <cerrno>
 #include <cstring>
 #include <climits>
@@ -58,6 +61,9 @@ struct GroupService::Header {
     pthread_cond_t changed;
     Key owner_key;
     uint32_t owner_valid, owner_device;
+#if defined(__APPLE__)
+    uint64_t change_epoch;
+#endif
 };
 namespace {
 bool process_exited(pid_t pid) noexcept {
@@ -318,7 +324,16 @@ void GroupService::unlock() noexcept {
     header_->owner_valid = 0;
     pthread_mutex_unlock(&header_->mutex);
 }
-void GroupService::wake() noexcept { pthread_cond_broadcast(&header_->changed); }
+void GroupService::wake() noexcept {
+#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
+    if (__builtin_available(macOS 14.4, *)) {
+        ++header_->change_epoch;
+        os_sync_wake_by_address_all(&header_->change_epoch, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+        return;
+    }
+#endif
+    pthread_cond_broadcast(&header_->changed);
+}
 void GroupService::fail(Slot &slot, const char *reason) noexcept {
     if (slot.failed) return;
     slot.failed = 1;
@@ -357,9 +372,26 @@ void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const 
         --remaining.tv_sec;
         remaining.tv_nsec += 1000000000;
     }
-    const int rc = remaining.tv_sec < 0 ?
-                       ETIMEDOUT :
-                       pthread_cond_timedwait_relative_np(&header_->changed, &header_->mutex, &remaining);
+    int rc = ETIMEDOUT;
+    if (remaining.tv_sec > 0 || (remaining.tv_sec == 0 && remaining.tv_nsec > 0)) {
+#if __has_include(<os/os_sync_wait_on_address.h>)
+        // Each Chip process maps this control page at its own virtual address.
+        // Compare the shared epoch after unlocking so a concurrent wake cannot be lost.
+        if (__builtin_available(macOS 14.4, *)) {
+            const auto observed = header_->change_epoch;
+            pthread_mutex_unlock(&header_->mutex);
+            const auto result = os_sync_wait_on_address_with_timeout(
+                &header_->change_epoch, observed, sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                OS_CLOCK_MACH_ABSOLUTE_TIME, uint64_t(remaining.tv_sec) * 1000000000 + remaining.tv_nsec
+            );
+            rc = result < 0 && errno != EINTR ? errno : 0;
+            pthread_mutex_lock(&header_->mutex);
+        } else
+#endif
+        {
+            rc = pthread_cond_timedwait_relative_np(&header_->changed, &header_->mutex, &remaining);
+        }
+    }
 #else
     const int rc = pthread_cond_timedwait(&header_->changed, &header_->mutex, &end);
 #endif

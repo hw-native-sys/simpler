@@ -14,8 +14,64 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
-from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
+from simpler_setup.tools.wse.barrier_records import associate, dispatch, endpoint, kernel_key, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
+
+
+def _slot(row):
+    return row["owner_instance_id"], row["run_id"], row["task_slot"]
+
+
+def check_expected_epochs(headers, rounds, expected, calls):
+    """Use dispatch headers as the inventory, including slots with no recorded barriers."""
+    observed = {_slot(header): [] for header in headers}
+    assert len(observed) == calls, "missing or unexpected operator dispatch"
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] == "group" and first["group_id"] == 7 and first["group_device_count"] > 1:
+            observed[_slot(first)].append((first["task_id"], first["epoch"]))
+    for slot, events in observed.items():
+        epochs = [epoch for _, epoch in sorted(events)]
+        assert epochs == list(range(1, expected + 1)), (slot, "unexpected domain fence epochs", epochs, expected)
+
+
+def check_operator_trace(path, digest, expected, calls):
+    folders = [
+        file.parent
+        for file in dispatch_files(path, "dispatch_identity.json")
+        if json.loads(file.read_bytes())["callable_digest"] == digest
+    ]
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    kernels, rounds = associate(rows, issues)
+    assert not issues and kernels, (path, issues)
+    check_expected_epochs(headers.values(), rounds, expected, calls)
+    check_domain_fences(kernels, rounds)
+
+
+def check_domain_fences(kernels, rounds):
+    """Compare local TaskIds only within their own dispatch. K can skip three children."""
+    local = defaultdict(list)
+    for begin, end in kernels.values():
+        local[dispatch(begin)].append((begin["task_id"], begin["monotonic_ns"], end["monotonic_ns"]))
+    epochs = defaultdict(list)
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] != "group" or first["group_id"] != 7 or first["group_device_count"] == 1:
+            continue
+        assert barrier["complete"] and len(barrier["arrivals"]) == first["group_size"]
+        epochs[barrier["key"][:-1]].append(first["epoch"])
+        for member in barrier["arrivals"].values():
+            assert (member["core_id"], member["pe_id"], member["block_idx"]) == (0, 0, 0)
+            begin, end = kernels[kernel_key(member)]
+            for task, start, finish in local[dispatch(member)]:
+                if task < member["task_id"]:
+                    assert finish <= begin["monotonic_ns"], "representative overtook a local producer"
+                elif task > member["task_id"]:
+                    assert start >= end["monotonic_ns"], "consumer started before local fence returned"
+    for sequence in epochs.values():
+        assert sorted(sequence) == list(range(1, len(sequence) + 1))
 
 
 def _groups(path, *, entry=None):
@@ -28,12 +84,13 @@ def _groups(path, *, entry=None):
     rows, headers, issues = read_records(
         path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
     )
-    kernels, _ = associate(rows, issues)
+    kernels, rounds = associate(rows, issues)
     assert not issues and kernels, (path, issues)
+    check_domain_fences(kernels, rounds)
     assert len({header["owner_instance_id"] for header in headers.values()}) == 1
     groups = defaultdict(list)
     for begin, end in kernels.values():
-        groups[begin["run_id"], begin["task_slot"]].append((begin, end))
+        groups[begin["run_id"], begin["task_slot"], begin["task_id"]].append((begin, end))
     return groups
 
 
@@ -74,7 +131,7 @@ def check_compressor(path, entry, devices, placement, *, batches, collect):
     runs = defaultdict(list)
     # The L3 ring allocates monotonic slots within each run. Execution order
     # comes from the paired kernel events, independent of slot allocation.
-    for (run, slot), group in sorted(groups.items()):
+    for (run, slot, _task), group in sorted(groups.items()):
         assert _covers(group, expected) and len(group) == len(expected), (run, slot)
         runs[run].append(((run, slot), _bounds(group)))
     assert len(runs) == batches
@@ -90,11 +147,15 @@ def _sequence(path, devices, phases):
     matched = []
     for name, expected in phases:
         for _, group in remaining:
+            # K runs on child 0. Other children may already be waiting on the
+            # next single-PE domain fence with the same local task ID.
+            if name == "K pipeline":
+                group = [pair for pair in group if pair[0]["group_index"] == 0]
             cohort = (
                 _covers(group, expected)
                 if len({d for d, _, _ in expected}) == 4
                 else {endpoint(begin) for begin, _ in group} == expected
-                and all(begin["group_size"] == 1 for begin, _ in group)
+                and all(begin["group_size"] in (1, 4) and begin["group_index"] == 0 for begin, _ in group)
             )
             if cohort and len(group) == len(expected):
                 matched.append((name, _bounds(group)))
