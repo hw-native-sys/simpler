@@ -58,7 +58,7 @@
 #include "hccl/hccl_comm.h"
 #include "hccl/hccl_types.h"
 #include "pto/comm/async/sdma/sdma_workspace_manager.hpp"
-#include "pto/comm/workspace.hpp"
+#include "platform_comm/sdma_workspace_onboard.h"
 
 #include <dlfcn.h>
 #include "driver/ascend_hal_base.h"
@@ -154,6 +154,7 @@ struct CommHandle_ {
     aclrtStream stream = nullptr;
     HcclComm hccl_comm = nullptr;
 
+    CommWorkspace sdma_workspace{};  // Borrowed from the Worker until all domains have closed.
     CommContext host_ctx{};
     CommContext *device_ctx = nullptr;
     bool owns_device_ctx = false;
@@ -1051,7 +1052,7 @@ static std::string domain_ipc_announce_path(
 
 static int domain_alloc_via_ipc(
     CommHandle h, uint64_t allocation_id, const uint32_t *, size_t rank_count, uint32_t domain_rank, uint64_t win_size,
-    DomainAllocation *out
+    DomainAllocation *out, bool sdma
 ) {
     const int subset_n = static_cast<int>(rank_count);
     const int local_rank = static_cast<int>(domain_rank);
@@ -1124,6 +1125,7 @@ static int domain_alloc_via_ipc(
     }
 
     CommContext ctx{};
+    if (sdma) comm_workspace<CommWorkspaceKind::SDMA>(ctx) = h->sdma_workspace;
     ctx.rankId = domain_rank;
     ctx.rankNum = static_cast<uint32_t>(subset_n);
     ctx.winSize = local_window.size;
@@ -1148,17 +1150,6 @@ static int domain_alloc_via_ipc(
     return status == ACL_SUCCESS ? 0 : -1;
 }
 
-// The workspace facade owns the ISA manager; the external device allocation is
-// tracked independently because a failed Init may not bind it to the manager.
-// The opaque handle returned to the runner IS this owner; dma_workspace_release()
-// destroys it. There is no per-device generation gate: an SDMA-enabled Worker
-// owns its provider for its whole life and releases it at finalize.
-struct SdmaWorkspaceOwner {
-    pto::comm::Workspace workspace{};
-    void *allocation = nullptr;
-    bool reclamation_unconfirmed = false;
-};
-
 extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
 
 extern "C" uint32_t dma_workspace_channel_count(void) {
@@ -1170,92 +1161,15 @@ extern "C" uint32_t dma_workspace_channel_count(void) {
 }
 
 extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
-    if (!addr_out || !handle_out || count < 0) return -1;
-    *handle_out = nullptr;
-    for (int i = 0; i < count; ++i)
-        addr_out[i] = 0;
-    const uint32_t supported = dma_workspace_supported_mask();
-    if ((required_mask & ~supported) != 0) return -1;
-    if ((required_mask & (uint32_t{1} << DMA_WORKSPACE_SDMA)) == 0) return 0;
-    if (count <= DMA_WORKSPACE_SDMA) return -1;
-    try {
-        auto owner = std::make_unique<SdmaWorkspaceOwner>();
-        pto::comm::WorkspaceRequest req{};
-        uint64_t workspace_size = 0;
-        const aclError size_status =
-            pto::comm::PtoCommGetWorkspaceSize(pto::comm::DmaEngine::SDMA, req, &workspace_size);
-        if (size_status != ACL_SUCCESS || workspace_size == 0) {
-            LOG_ERROR("dma_workspace_provision: SDMA GetWorkspaceSize failed");
-            return -1;
-        }
-        void *&workspace_addr = owner->allocation;
-        if (aclrtMalloc(&workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
-            LOG_ERROR("dma_workspace_provision: workspace aclrtMalloc failed");
-            return -1;
-        }
-        const aclError status = pto::comm::CreateWorkspace(
-            pto::comm::DmaEngine::SDMA, req, workspace_addr, workspace_size, &owner->workspace,
-            pto::comm::WorkspaceFailurePolicy::Retain
-        );
-        if (status != ACL_SUCCESS) {
-            if (owner->workspace.impl != nullptr) {
-                // Init creates STARS streams before binding the workspace, so a
-                // null workspace address can still mean partial stream ownership.
-                // Retain the manager and the workspace: destroying either on an
-                // error-state card can stall. AbandonWorkspace only clears the
-                // descriptor, and the caller never sees this handle.
-                if (owner->workspace.addr == nullptr && aclrtFree(workspace_addr) == ACL_SUCCESS) {
-                    owner->allocation = nullptr;
-                }
-                owner->reclamation_unconfirmed = true;
-                *handle_out = owner.release();
-                return COMM_RECLAMATION_UNCONFIRMED;
-            }
-            if (aclrtFree(workspace_addr) != ACL_SUCCESS) {
-                // The manager was never created, but the allocation is still
-                // live. Hand it back so the runner can retain it.
-                owner->reclamation_unconfirmed = true;
-                *handle_out = owner.release();
-                return COMM_RECLAMATION_UNCONFIRMED;
-            }
-            owner->allocation = nullptr;
-            return -1;
-        }
-        const uint64_t addr = reinterpret_cast<uint64_t>(owner->workspace.addr);
-        if (addr == 0) {
-            owner->reclamation_unconfirmed = true;
-            *handle_out = owner.release();
-            LOG_ERROR("dma_workspace_provision: manager returned a null workspace address");
-            return COMM_RECLAMATION_UNCONFIRMED;
-        }
-        addr_out[DMA_WORKSPACE_SDMA] = addr;
-        *handle_out = owner.release();
-        return 0;
-    } catch (...) {
-        LOG_ERROR("dma_workspace_provision: exception while provisioning SDMA");
-        return -1;
-    }
+    return sdma_workspace_onboard::provision(required_mask, addr_out, count, handle_out);
 }
 
-extern "C" int dma_workspace_release(void *handle) {
-    if (!handle) return 0;
-    auto *owner = static_cast<SdmaWorkspaceOwner *>(handle);
-    if (owner->reclamation_unconfirmed) return COMM_RECLAMATION_UNCONFIRMED;
-    owner->reclamation_unconfirmed = true;
-    try {
-        void *workspace_addr = owner->allocation;
-        pto::comm::DestroyWorkspace(&owner->workspace);
-        if (workspace_addr != nullptr && aclrtFree(workspace_addr) != ACL_SUCCESS) {
-            LOG_WARN("dma_workspace_release: workspace aclrtFree failed");
-            return COMM_RECLAMATION_UNCONFIRMED;
-        }
-        owner->allocation = nullptr;
-        delete owner;
-        return 0;
-    } catch (...) {
-        LOG_ERROR("dma_workspace_release: exception while releasing SDMA resources");
-        return COMM_RECLAMATION_UNCONFIRMED;
-    }
+extern "C" int dma_workspace_release(void *handle) { return sdma_workspace_onboard::release(handle); }
+
+extern "C" void dma_workspace_abandon_after_reset(void *handle) { sdma_workspace_onboard::abandon_after_reset(handle); }
+
+extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *owner) {
+    h->sdma_workspace = sdma_workspace_onboard::view(owner);
 }
 
 static std::string host_cleanup_failure_path(CommHandle h) {
@@ -1339,7 +1253,7 @@ static int release_host_domain_windows(CommHandle h, DomainAllocation &alloc) {
 // collective release after all domain users finish.
 static FabricAttempt domain_alloc_via_fabric(
     CommHandle h, uint64_t allocation_id, const uint32_t *, size_t rank_count, uint32_t domain_rank, uint64_t win_size,
-    DomainAllocation *out
+    DomainAllocation *out, bool sdma
 ) {
     const std::string &rootinfo = h->rootinfo_path;
     const uint64_t run_token = h->run_token;
@@ -1412,9 +1326,9 @@ static FabricAttempt domain_alloc_via_fabric(
     }
 
     // Build a host-side CommContext for the subset and upload it as device_ctx.
-    // Async-engine workspaces are runtime-owned and injected through each
-    // kernel's GlobalContext, independent of this communication domain.
+    // SDMA domains borrow the same Worker workspace exposed through GlobalContext.
     CommContext ctx{};
+    if (sdma) comm_workspace<CommWorkspaceKind::SDMA>(ctx) = h->sdma_workspace;
     ctx.rankId = domain_rank;
     ctx.rankNum = static_cast<uint32_t>(subset_n);
     ctx.winSize = out->local_window.size;
@@ -1831,8 +1745,10 @@ extern "C" int comm_alloc_domain_windows(
         (workspace_config->rdma_qp_num > 1 || workspace_config->rdma_base_port != 0 ||
          workspace_config->rdma_local_ip[0] != '\0'))
         return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
-    if (workspace_mask != 0 && !rdma_requested) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
+    const bool sdma_requested = workspace_mask == comm_workspace_bit(CommWorkspaceKind::SDMA);
+    if (workspace_mask != 0 && !rdma_requested && !sdma_requested) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     if (!h || !rank_ids || !device_ctx_out || !local_window_base_out || !actual_window_size_out) return -1;
+    if (sdma_requested && !h->sdma_workspace.addr) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     if (rank_count == 0 || rank_count > COMM_MAX_RANK_NUM || domain_rank >= rank_count || window_size == 0) {
         LOG_ERROR(
@@ -1892,13 +1808,15 @@ extern "C" int comm_alloc_domain_windows(
             *actual_window_size_out = window_size;
             return 0;
         }
-        const FabricAttempt fabric_result =
-            domain_alloc_via_fabric(h, allocation_id, rank_ids, rank_count, domain_rank, window_size, owner);
+        const FabricAttempt fabric_result = domain_alloc_via_fabric(
+            h, allocation_id, rank_ids, rank_count, domain_rank, window_size, owner, sdma_requested
+        );
         if (fabric_result == FabricAttempt::kError) return COMM_INITIALIZATION_ABORT_REQUIRED;
         if (fabric_result == FabricAttempt::kUnsupported) {
             LOG_INFO("[comm rank %d] Fabric V2 unsupported; using VMM IPC domain windows", h->rank);
-            const int rc =
-                domain_alloc_via_ipc(h, allocation_id, rank_ids, rank_count, domain_rank, window_size, owner);
+            const int rc = domain_alloc_via_ipc(
+                h, allocation_id, rank_ids, rank_count, domain_rank, window_size, owner, sdma_requested
+            );
             if (rc != 0) return COMM_INITIALIZATION_ABORT_REQUIRED;
         }
 
@@ -2069,6 +1987,7 @@ init_host_domain_context(CommHandle h, uint64_t allocation_id, DomainAllocation 
     const bool mapped =
         (!sdma || host_domain_sdma_supported()) && map_host_domain_window(owner, ctx.rankId, name, true);
     if (sdma) {
+        comm_workspace<CommWorkspaceKind::SDMA>(ctx) = h->sdma_workspace;
         std::vector<std::string> names;
         if (!exchange_host_window_names(h, allocation_id, owner, mapped ? name : nullptr, names)) return false;
         for (uint32_t peer = 0; peer < ctx.rankNum; ++peer) {
@@ -2096,6 +2015,7 @@ extern "C" int comm_alloc_host_domain_windows(
         !local_window_base_out || !actual_window_size_out || rank_count == 0 || rank_count > COMM_MAX_RANK_NUM ||
         domain_rank >= rank_count || window_size == 0 || rank_ids[domain_rank] != static_cast<uint32_t>(h->rank))
         return -1;
+    if (workspace_mask && !h->sdma_workspace.addr) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0 || window_size > static_cast<size_t>(std::numeric_limits<off_t>::max()) - page_size) return -1;

@@ -86,7 +86,7 @@
 #define __gm__
 #endif
 #include "pto/comm/async/rdma/rdma_workspace_manager.hpp"
-#include "pto/comm/workspace.hpp"
+#include "platform_comm/sdma_workspace_onboard.h"
 
 // Thin wrappers around the HCCL public APIs we use. Kept as a translation
 // layer in case we need to swap (e.g., InitConfig variant) later.
@@ -229,8 +229,7 @@ struct CommHandle_ {
     std::atomic_bool destroy_requested{false};
     uint64_t destroy_vote_attempt = 0;
     std::optional<std::chrono::milliseconds> teardown_vote_timeout_for_test;
-    pto::comm::Workspace sdma_workspace{};
-    void *sdma_workspace_addr = nullptr;
+    CommWorkspace sdma_workspace{};  // Borrowed from the Worker until all domains have closed.
 };
 
 // ============================================================================
@@ -1005,66 +1004,22 @@ static std::string domain_barrier_tag(uint64_t allocation_id, const char *phase)
     return std::string("alloc_") + std::to_string(allocation_id) + "_" + phase;
 }
 
-// Domains requesting asynchronous SDMA share this communicator-owned workspace.
-// The first successful request initializes and publishes its workspace.
-static void ensure_sdma_workspace(CommHandle h) {
-    if (h->sdma_workspace.impl != nullptr) return;
-    pto::comm::WorkspaceRequest req{};
-    uint64_t workspace_size = 0;
-    const aclError size_status = pto::comm::PtoCommGetWorkspaceSize(pto::comm::DmaEngine::SDMA, req, &workspace_size);
-    if (size_status != ACL_SUCCESS || workspace_size == 0) {
-        LOG_ERROR("[comm rank %d] SDMA GetWorkspaceSize failed", h->rank);
-        return;
-    }
-    void *workspace_addr = nullptr;
-    if (aclrtMalloc(&workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
-        return;
-    }
-    pto::comm::Workspace workspace{};
-    try {
-        const aclError status = pto::comm::CreateWorkspace(
-            pto::comm::DmaEngine::SDMA, req, workspace_addr, workspace_size, &workspace,
-            pto::comm::WorkspaceFailurePolicy::Destroy
-        );
-        if (status != ACL_SUCCESS) {
-            if (aclrtFree(workspace_addr) != ACL_SUCCESS) {
-                h->cleanup_failed = true;
-                h->sdma_workspace_addr = workspace_addr;
-            }
-            return;
-        }
-    } catch (...) {
-        if (aclrtFree(workspace_addr) != ACL_SUCCESS) {
-            h->cleanup_failed = true;
-            h->sdma_workspace_addr = workspace_addr;
-        }
-        throw;
-    }
-    set_comm_workspace(
-        h->host_ctx, CommWorkspaceKind::SDMA, reinterpret_cast<uint64_t>(workspace.addr), workspace.bytes
-    );
-    h->sdma_workspace_addr = workspace_addr;
-    h->sdma_workspace = workspace;
-}
-
-// Callable-declared workspace injection is not available on a5 yet. Its URMA
-// workspace is sized per communication domain (rank count), not per device;
-// reject required masks before a callable runs instead of silently launching
-// it with a null workspace.
-extern "C" uint32_t dma_workspace_supported_mask(void) { return 0; }
+extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
 
 // The warmup walks the ISA channel groups only when the runner owns a workspace.
 extern "C" uint32_t dma_workspace_channel_count(void) { return pto::comm::sdma::kSdmaMaxChannelGroups; }
 
 extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
-    if (!addr_out || !handle_out || count < 0) return -1;
-    *handle_out = nullptr;
-    for (int i = 0; i < count; ++i)
-        addr_out[i] = 0;
-    return required_mask == 0 ? 0 : -1;
+    return sdma_workspace_onboard::provision(required_mask, addr_out, count, handle_out);
 }
 
-extern "C" int dma_workspace_release(void *handle) { return handle == nullptr ? 0 : COMM_RECLAMATION_UNCONFIRMED; }
+extern "C" int dma_workspace_release(void *handle) { return sdma_workspace_onboard::release(handle); }
+
+extern "C" void dma_workspace_abandon_after_reset(void *handle) { sdma_workspace_onboard::abandon_after_reset(handle); }
+
+extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *owner) {
+    h->sdma_workspace = sdma_workspace_onboard::view(owner);
+}
 
 static uint32_t compiled_comm_workspaces() {
     uint32_t mask = comm_workspace_bit(CommWorkspaceKind::SDMA);
@@ -2014,14 +1969,7 @@ static int domain_alloc_via_ipc(
         );
     }
     if ((workspace_mask & comm_workspace_bit(CommWorkspaceKind::SDMA)) != 0) {
-        ensure_sdma_workspace(h);
-        if (comm_workspace<CommWorkspaceKind::SDMA>(h->host_ctx).addr == 0) {
-            return -1;
-        }
-        set_comm_workspace(
-            ctx, CommWorkspaceKind::SDMA, comm_workspace<CommWorkspaceKind::SDMA>(h->host_ctx).addr,
-            comm_workspace<CommWorkspaceKind::SDMA>(h->host_ctx).size
-        );
+        comm_workspace<CommWorkspaceKind::SDMA>(ctx) = h->sdma_workspace;
     }
     if (urma_requested) {
         const int urma_rc =
@@ -2439,7 +2387,8 @@ static int allocate_domain_windows(
         }
     }
     const bool urma_requested = (workspace_mask & comm_workspace_bit(CommWorkspaceKind::URMA)) != 0;
-    if ((workspace_mask & ~compiled_comm_workspaces()) != 0 ||
+    if (((workspace_mask & comm_workspace_bit(CommWorkspaceKind::SDMA)) != 0 && !h->sdma_workspace.addr) ||
+        (workspace_mask & ~compiled_comm_workspaces()) != 0 ||
         (urma_requested && workspace_mask != comm_workspace_bit(CommWorkspaceKind::URMA)) ||
         ((workspace_mask & comm_workspace_bit(CommWorkspaceKind::RDMA)) != 0 &&
          workspace_mask != comm_workspace_bit(CommWorkspaceKind::RDMA))) {
@@ -3387,11 +3336,6 @@ extern "C" int comm_destroy(CommHandle h) try {
     if (h->owns_device_ctx && h->device_ctx != nullptr) {
         if (aclrtFree(h->device_ctx) != ACL_SUCCESS) return unconfirmed();
         h->device_ctx = nullptr;
-    }
-    pto::comm::DestroyWorkspace(&h->sdma_workspace);
-    if (h->sdma_workspace_addr != nullptr) {
-        if (aclrtFree(h->sdma_workspace_addr) != ACL_SUCCESS) return unconfirmed();
-        h->sdma_workspace_addr = nullptr;
     }
     int rc = 0;
 

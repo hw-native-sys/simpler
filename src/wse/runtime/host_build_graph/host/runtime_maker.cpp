@@ -78,7 +78,6 @@
 #include "utils/retained_temp_bump.h"
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
-#include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
 // This file returns both kinds of negative status — a latched device code
@@ -355,14 +354,6 @@ extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) 
         LOG_WARN("%s", "WSE ignores ring_heap and sizes its graph heap after orchestration");
     }
     return 0;
-}
-
-static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
-    const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases(), api);
-    LOG_DEBUG(
-        "Released tensor leases: freed=%d buffer_noop=%d external_noop=%d", counts.freed, counts.buffer_noop,
-        counts.external_noop
-    );
 }
 
 namespace {
@@ -1551,9 +1542,7 @@ extern "C" int bind_callable_to_runtime_impl(
         // Skip copy-back only for proven IN arguments. Signature indices remain the original
         // tensor indices, including DEVICE tensors; scalars follow the tensor entries.
         bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases().push_back(
-            {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
-        );
+        runtime->tensor_leases().push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
@@ -1579,8 +1568,7 @@ extern "C" int bind_callable_to_runtime_impl(
     const BindPhaseMark arena_build_phase = bind_phase_begin();
     auto plan = std::make_shared<HostPreparePlan>();
     plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
-    size_t staging_capacity = 0;
-    api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
+    plan->staging_backing = bump.backing();
     DeviceArena &host_arena = plan->host_arena;
     RuntimeArenaLayout &layout = plan->layout;
     // Calendar rows live in Core SRAM; shared Host arena headers require no ready-queue slots.
@@ -1720,7 +1708,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
-    release_run_tensor_leases(runtime, api);
+    runtime->tensor_leases().clear();
     runtime->publish_scheduler_bootstrap(0, 0);
     // Each bind clears and repopulates the dispatch table from retained callable entries.
     // Registration backing stays pooled until unregistration or finalization.
@@ -1769,7 +1757,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
             // Read-only INPUT tensors were uploaded H2D but the kernel never
             // wrote them — copying them back (potentially ~GB) is pure waste.
-            // They are still released through release_kind below.
             if (!lease.needs_copy_back) {
                 LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
                 continue;

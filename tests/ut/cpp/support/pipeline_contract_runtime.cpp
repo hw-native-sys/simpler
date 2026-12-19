@@ -71,7 +71,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle) { return nullptr; }
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }

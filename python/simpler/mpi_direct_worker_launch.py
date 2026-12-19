@@ -229,10 +229,6 @@ class _WorkerMpiLaunch:
             num_sub_workers=0 if subworkers else config.get("num_sub_workers", 0),
             subworkers=resolved_subworkers,
         )
-        if config.get("enable_sdma", False):
-            for executor in deployment["executor_ranks"]:
-                if executor["level"] == 2:
-                    executor["enable_sdma"] = True
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True

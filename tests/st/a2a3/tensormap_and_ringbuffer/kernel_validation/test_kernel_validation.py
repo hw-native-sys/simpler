@@ -32,6 +32,7 @@ pytestmark = [
     pytest.mark.device_count(1),
     pytest.mark.runtime(RUNTIME),
     pytest.mark.timeout(180),
+    pytest.mark.usefixtures("st_fault_timeouts"),
 ]
 
 

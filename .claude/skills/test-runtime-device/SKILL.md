@@ -23,9 +23,9 @@ Detection / isolation procedures referenced below live in
    `-m "not sdma and not sdma_fault"`, a later step runs
    `-m "sdma and not sdma_fault"`, and a one-device step runs `-m sdma_fault`.
    `st-onboard-a5` uses `--exclude-level 4` and
-   does not exclude `sdma`. Both quarantined tests are
-   `tensormap_and_ringbuffer`, so the second pass is only needed when
-   `$ARGUMENTS` names that runtime.
+   does not exclude `sdma`. On a2a3, [prepare the SDMA scenes](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
+   with `--runtime $ARGUMENTS` before requesting devices. Only
+   `tensormap_and_ringbuffer` also needs the `sdma_fault` preparation and run.
 7. **Run through `task-submit`** (§E). On a5, the underlying command excludes
    only level-4 tests, so SDMA remains in the sweep:
 
@@ -44,14 +44,21 @@ Detection / isolation procedures referenced below live in
      --pto-session-timeout <timeout> -v
    ```
 
-   Then, for `tensormap_and_ringbuffer` on a platform whose job carries the
-   filter, the quarantined pass afterwards — never concurrently, since the
-   split exists so that no fault-injection case meets a device that has already
-   provisioned SDMA ([`../testing/SKILL.md`](../testing/SKILL.md), issue #1425):
+   After the a2a3 sweep, run the SDMA tests for the selected runtime. Use
+   `--device-num 1` for the `host_build_graph` prefetch scene or
+   `--device-num 2` for the `tensormap_and_ringbuffer` SDMA tests.
 
    ```bash
-   pytest examples tests/st -m sdma --platform <platform> --runtime $ARGUMENTS \
-     --device <2 devs or $TASK_DEVICE> --pto-session-timeout <timeout> -v
+   pytest examples tests/st -m "sdma and not sdma_fault" --exclude-level 4 --platform a2a3 --runtime $ARGUMENTS \
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
+   ```
+
+   For `tensormap_and_ringbuffer` on a2a3 only, run the fault cases next
+   in a separate allocation with `--device-num 1`.
+
+   ```bash
+   pytest examples tests/st -m sdma_fault --platform a2a3 --runtime $ARGUMENTS \
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
    ```
 
    Hardware parallelism is auto-driven by `--device` (one subprocess per

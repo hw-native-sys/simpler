@@ -21,6 +21,7 @@
 #include "support/native_admission/executor_elf.h"
 
 namespace {
+bool acl_initialized;
 int setter_calls;
 int reset_calls;
 int stream_calls;
@@ -48,6 +49,27 @@ extern "C" rtError_t rtDeviceReset(int32_t) {
     ++reset_calls;
     current_context = nullptr;
     return 0;
+}
+// A5 owns one ACL device reference from the first attach. Keep the
+// host-only probe inside the same fake context as the RTS path on A2/A3.
+extern "C" aclError aclInit(const char *) {
+    assert(!acl_initialized);
+    acl_initialized = true;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtSetDevice(int32_t device) {
+    assert(acl_initialized);
+    return rtSetDevice(device);
+}
+extern "C" aclError aclrtResetDevice(int32_t device) {
+    assert(acl_initialized);
+    return rtDeviceReset(device);
+}
+extern "C" aclError aclFinalizeReference(uint64_t *remaining) {
+    assert(acl_initialized && current_context == nullptr);
+    acl_initialized = false;
+    if (remaining) *remaining = 0;
+    return ACL_SUCCESS;
 }
 extern "C" aclError aclrtSetOpExecuteTimeOutV2(uint64_t requested, uint64_t *actual) {
     ++setter_calls;
@@ -84,7 +106,7 @@ int main() {
         const int expected = arm == 1 ? -4321 : -776;
         auto initialize = [&]() {
             return simpler_init(
-                &runner, 0, aicpu.data(), aicpu.size(), aicore.data(), aicore.size(), nullptr, 0, nullptr, 0, nullptr, 0
+                &runner, 0, aicpu.data(), aicpu.size(), aicore.data(), aicore.size(), nullptr, 0, nullptr, nullptr, 0
             );
         };
         const int init_rc = initialize();
@@ -119,6 +141,7 @@ int main() {
         assert(initialize() == PTO_RUNTIME_ERR_INVALID_STATE);
         assert(setter_calls == 1);
         assert(finalize_device(&runner) == 0);
+        assert(!acl_initialized);
         assert(runner.device_id() == -1);
         assert(reset_calls == 1);
         assert(setter_calls == 1);
@@ -130,6 +153,7 @@ int main() {
         assert(setter_calls == 2);
         assert(finalize_device(&runner) == 0);
         assert(reset_calls == 2);
+        assert(!acl_initialized);
         assert(setter_calls == 2);
         assert(finalize_device(&runner) == 0);
         assert(reset_calls == 2);

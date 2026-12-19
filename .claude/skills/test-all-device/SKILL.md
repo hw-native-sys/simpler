@@ -24,6 +24,8 @@ Detection / isolation procedures referenced below live in
    `--exclude-level 4` and does not exclude `sdma`. Take the expression from
    `ci.yml` rather than assuming, so this skill cannot drift from the job it
    reproduces.
+   On a2a3, [prepare both runtimes' SDMA scenes and the TMR fault cases](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
+   before requesting devices.
 6. **Run through `task-submit`** (§E). On a5, the underlying command excludes
    only level-4 tests, so SDMA remains in the sweep:
 
@@ -40,22 +42,26 @@ Detection / isolation procedures referenced below live in
      --device <range-or-$TASK_DEVICE> --pto-session-timeout <timeout> -v
    ```
 
-   Then the quarantined pass, after it — never at the same time, since the
-   point of the split is that no fault-injection case meets a device that has
-   already provisioned SDMA:
+   After the a2a3 sweep, run the SDMA tests with `--device-num 2`.
 
    ```bash
-   pytest examples tests/st -m sdma --platform <platform> \
-     --device <2 devs or $TASK_DEVICE> --pto-session-timeout <timeout> -v
+   pytest examples tests/st -m "sdma and not sdma_fault" --exclude-level 4 --platform a2a3 \
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
    ```
 
-   Dropping either pass changes what you tested: a single flat sweep is not
-   what CI runs and reports failures CI never sees
-   ([`../testing/SKILL.md`](../testing/SKILL.md), issue #1425).
+   Then use a separate allocation with `--device-num 1` for fault injection.
+   Pytest runs the four cases serially in separate processes on that device.
+
+   ```bash
+   pytest examples tests/st -m sdma_fault --platform a2a3 \
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
+   ```
 
    Parallelism is auto-driven by `--device`: on hardware, one in-flight
-   subprocess per device (`--max-parallel auto` = `len(--device)`); see
-   `docs/testing/parallel-execution.md` for the full reuse hierarchy.
+   subprocess per device (`--max-parallel auto` = `len(--device)`).
+   Within one pytest process, the [L2 fixture](../../../conftest.py) can
+   reuse a Worker across SDMA and ordinary scenes with matching runtime,
+   device and capacity.
 7. Report the results summary (pass/fail counts per task) across all applicable
    passes.
 8. If any tests fail, show the relevant error output and which device failed.

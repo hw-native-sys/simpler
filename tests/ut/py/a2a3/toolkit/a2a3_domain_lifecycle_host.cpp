@@ -286,6 +286,7 @@ static void test_host_registration_lifecycle(const std::string &scenario) {
     auto h = std::make_unique<CommHandle_>();
     h->rank = 0;
     h->nranks = sdma ? 1 : 2;
+    h->sdma_workspace = {0x12340000, 16384};
     char folder[] = "/tmp/simpler-host-lifecycle-XXXXXX";
     if (sdma) {
         assert(mkdtemp(folder));
@@ -320,7 +321,9 @@ static void test_host_registration_lifecycle(const std::string &scenario) {
         assert(rc == 0 && mapped == size && registered_hosts.size() == 1);
         const auto *context = reinterpret_cast<const CommContext *>(ctx);
         assert(context->windowsIn[0] == base && context->windowsIn[1] == 0);
-        assert(comm_workspace<CommWorkspaceKind::SDMA>(*context).addr == 0);
+        const auto &view = comm_workspace<CommWorkspaceKind::SDMA>(*context);
+        assert(view.addr == (sdma ? h->sdma_workspace.addr : 0));
+        assert(view.size == (sdma ? h->sdma_workspace.size : 0));
         if (!sdma) {
             fail_host_unregister = true;
             assert(comm_destroy(h.get()) == COMM_RECLAMATION_UNCONFIRMED);
@@ -360,6 +363,7 @@ static void test_host_sdma_capability_rejection(const std::string &scenario) {
         h = std::make_unique<CommHandle_>();
         h->rank = static_cast<int>(rank);
         h->nranks = 2;
+        h->sdma_workspace = {0x12340000, 16384};
         h->rootinfo_path = std::string(folder) + "/root";
         names[rank] = "simpler_cap_ut_" + std::to_string(getpid()) + "_" + std::to_string(rank);
         markers[rank] = barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "host_window"), rank);
@@ -627,6 +631,12 @@ int main(int argc, char **argv) {
     uint64_t ctx = 0, base = 0;
     size_t size = 0;
     const CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED};
+    const auto sdma = comm_workspace_bit(CommWorkspaceKind::SDMA);
+    assert(
+        comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, sdma, &ctx, &base, &size, &config) ==
+        COMM_DOMAIN_WORKSPACE_UNSUPPORTED
+    );
+    h->sdma_workspace = {0x12340000, 16384};
     const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, 0, &ctx, &base, &size, &config);
     if (scenario == "success") {
         assert(rc == 0 && ctx != 0 && base != 0 && size == 4096);
@@ -634,7 +644,10 @@ int main(int argc, char **argv) {
         assert(physical_handles == 2);
         prepare_peer(h, 2, true);
         uint64_t second_ctx = 0, second_base = 0;
-        assert(comm_alloc_domain_windows(h, 2, ranks, 2, 0, 4096, 0, &second_ctx, &second_base, &size) == 0);
+        assert(!comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(ctx)).addr);
+        assert(comm_alloc_domain_windows(h, 2, ranks, 2, 0, 4096, sdma, &second_ctx, &second_base, &size) == 0);
+        const auto &view = comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(second_ctx));
+        assert(view.addr == h->sdma_workspace.addr && view.size == h->sdma_workspace.size);
         assert(physical_handles == 4 && mappings.size() == 2 * saved);
         assert(comm_release_domain_windows(h, id, 2, 0) == 0);
         assert(physical_handles == 2 && mappings.size() == saved);

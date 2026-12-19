@@ -42,7 +42,6 @@ The recognized placement and configuration keys are:
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `enable_sdma` | `a2a3`, `a2a3sim`, `a5sim` | Defaults to `False`. A2/A3 onboard provisions the Worker SDMA workspace. Simulators supply inert scratch for address lookup. A5 onboard rejects this option when enabled and supplies SDMA through [communication domains](../../comm-domain.md#a5-communication-domain-workspaces). |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
@@ -193,13 +192,24 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
+Each onboard L2 program Worker that owns its context initializes a local SDMA
+workspace on its device. Local prefetch on A2/A3 and A5 needs no communication domain.
+For peer SDMA, pass `workspace_engines=("sdma",)` when allocating a
+[supported L3 domain](../../comm-domain.md#sdma-workspace-and-peer-access).
+The domain maps the peer windows and borrows the local workspace.
+On A3 `tensormap_and_ringbuffer`, Direct MPI supports peer SDMA when
+all domain members run on the L3 host. Local mailbox Workers support
+peer SDMA on A2/A3 TMR and A5 TMR or HBG Device domains.
+
+In `ChipWorker.init()`, pass options after `runtime_env` by keyword.
+
 ### Borrowed device context and caller ordering
 
 For direct onboard L2, `worker.init(borrowed_context_generation=token)` borrows
 an already-current RTS context. `token` is a nonzero uint64 supplied by the caller,
 which must keep that context alive and use a new token for a new context generation.
-It is not a reset detector or an allocation-ownership certificate. Simulator and
-SDMA options are rejected for borrowed initialization.
+It is not a reset detector or an allocation-ownership certificate. Borrowed
+initialization requires onboard execution and does not provision an SDMA workspace.
 
 Both onboard ownership policies install the same internal workspace accounting.
 `workspace_budget_bytes` optionally limits HOST argument staging (the retained

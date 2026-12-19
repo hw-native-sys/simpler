@@ -614,7 +614,17 @@ not need `--max-parallel` manually.
 
   The arch flags subtract `NON_CODE` before deciding, so a non-code-only change already makes all three `false`. An arch-gated job therefore needs no separate non-code check. See [`.claude/rules/ci-change-detection.md`](../.claude/rules/ci-change-detection.md) for the invariants these gates must keep.
 
-- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** Within the default test environment, three selections partition the single-host corpus (`examples tests/st`, with Network1 tests handled separately and the RDMA demo excluded from the ordinary sweep): the ordinary sweep takes `-m "not sdma and not sdma_fault"` with `--exclude-level 4`, one queued task runs `-m "sdma and not sdma_fault"` with `--exclude-level 4` for the single-host demos, and a separate one-device task runs `-m sdma_fault` for the AICore fault-injection case. The three are disjoint over both markers and exhaustive over the single-host corpus, and all three name the same paths, so a single-host case cannot land in two tasks or in none. Provisioning the SDMA workspace creates 48 device-only STARS streams that live in the device fault domain, and tearing them down once any AICore task has poisoned that card blocks minutes rather than milliseconds — whether the teardown is a device reset or an explicit stream destroy ([#1425](https://github.com/hw-native-sys/simpler/issues/1425)). The cost therefore falls on whichever process still holds those streams when the fault happens, which is why the fault-injection case gets a task containing nothing else. Separate `task-submit` tasks preserve that on every onboard runner, independent of pytest ordering. Network1 tests are selected by `--level 4` in `st-network1-onboard-a2a3`; the ordinary sweep and the non-fault SDMA task explicitly exclude them.
+- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** The default
+  test environment partitions the single-host corpus (`examples tests/st`)
+  into three selections. The ordinary sweep uses `-m "not sdma and not sdma_fault"`
+  and excludes the RDMA demo. A separate task runs `-m "sdma and not sdma_fault"`
+  for the SDMA demos. Both use `--exclude-level 4`. Network1 tests run under
+  `--level 4` in `st-network1-onboard-a2a3`. A dedicated one-device task runs
+  `-m sdma_fault` for AICore fault injection. This isolates resets and device
+  errors from other work on the card. The markers select tests independently
+  of workspace provisioning. Each owned program Worker initializes SDMA.
+  The compile step prepares the fault and prefetch kernels before device
+  allocation so the fault cases can use cache-only reads.
 
 ### Feature coverage verification
 

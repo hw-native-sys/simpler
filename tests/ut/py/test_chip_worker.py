@@ -401,7 +401,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             "    return &contract;\n"
             "}\n"
             "int simpler_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, const uint8_t *, size_t,\n"
-            "                 const uint8_t *, size_t, const RuntimeEnv *, int, const void *, uint64_t) {\n"
+            "                 const uint8_t *, size_t, const RuntimeEnv *, const void *, uint64_t) {\n"
             "    auto *context = static_cast<Context *>(ctx);\n"
             "    ++program_inits; enter_init();\n"
             "    context->initialized = 1;\n"
@@ -2340,7 +2340,6 @@ class TestWorkerNativeChip:
             bins,
             log_level=30,
             runtime_env=config,
-            enable_sdma=True,
             collect_across_runs=True,
             workspace_budget_bytes=1234,
             manage_workspace=True,
@@ -2354,7 +2353,6 @@ class TestWorkerNativeChip:
                 "dispatcher.so" if optional_paths else "",
                 3,
                 config,
-                True,
                 "sim.so" if optional_paths else "",
                 "warmup.o" if optional_paths else "",
                 True,
@@ -2805,13 +2803,6 @@ class TestPublicWorkerBorrowed:
         status, report = worker._chip_worker.workspace_report()
         assert status == "available"
         assert report["budget_enforced"] == 1 and report["limit_bytes"] == 4096
-
-    def test_sdma_is_rejected_before_startup(self):
-        worker = Worker(level=2, platform="a2a3", enable_sdma=True)
-        with pytest.raises(ValueError, match="does not support SDMA"):
-            worker.init(borrowed_context_generation=77)
-        assert worker._lifecycle is _Lifecycle.NEW and worker._chip_worker is None
-        worker.close()
 
     @pytest.mark.parametrize("stream", [None, 0, -1, True, 0.5, 1 << 64])
     def test_missing_or_invalid_stream_does_not_publish_a_run(self, owner, stream):
@@ -3764,7 +3755,6 @@ class TestChipWorkerBorrowedInit:
         "options",
         [
             {"borrowed_context_generation": 0},
-            {"enable_sdma": True},
             {"sim_context_path": "not-a-simulator"},
             {"sdma_warmup_path": "not-a-warmup"},
         ],
@@ -3776,6 +3766,14 @@ class TestChipWorkerBorrowedInit:
             worker.init("not-a-runtime", os.devnull, os.devnull, "", 0, **options)
         assert not worker.initialized
         assert worker._run_slot_grant == 0
+
+    def test_borrowed_init_rejects_removed_sdma_option(self):
+        worker = _ChipWorker()
+        with pytest.raises(TypeError):
+            worker.init(
+                "not-a-runtime", os.devnull, os.devnull, "", 0, borrowed_context_generation=77, enable_sdma=True
+            )
+        assert not worker.initialized
 
     @pytest.mark.parametrize("budget", [0, 4096])
     @pytest.mark.parametrize("manage", [False, True])

@@ -593,7 +593,6 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
         platform=platform,
         runtime="host_build_graph",
         device_id=int(device_id),
-        enable_sdma=False,
     )
     buffers = []
     failed = False

@@ -1118,7 +1118,12 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
         assert [(device, rank) for _, _, device, rank, _, _ in domain.topology[1]] == [(4, 7), (4, 9), (5, 11)]
         assert not worker._domain_config((1, 0), 4096, (), False).retain_after_run
         assert worker._native_comm_workers() == {0: 4, 2: 5}
-        for options in ({"memory_source": AddressSpace.HOST}, {"workspace_engines": ("rdma",)}):
+        for options in (
+            {"memory_source": AddressSpace.HOST},
+            {"workspace_engines": ("rdma",)},
+            {"workspace_engines": ("sdma",)},
+            {"memory_source": AddressSpace.HOST, "workspace_engines": ("sdma",)},
+        ):
             assert worker._domain_config((2, 0), 4096, (), True, **options).members == (2, 0)
             with pytest.raises(ValueError, match="on the L3 host"):
                 worker._domain_config((0, 1), 4096, (), True, **options)

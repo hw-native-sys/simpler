@@ -52,7 +52,6 @@ def test_sdma_local_and_remote_l2(
         platform=st_platform,
         runtime=_RUNTIME,
         comm_profile="a3-fabric-v1",
-        enable_sdma=True,
         device_ids=[*st_device_ids, *st_network1_remote_device_ids],
         device_ips=[None, remote_host],
         mpi_python_executable=mpi_python,
@@ -109,6 +108,7 @@ def _run_peer_fetch(worker, platform):
                 direction = TensorArgType.INPUT if name == "input" else TensorArgType.OUTPUT_EXISTING
                 args.add_tensor(member.buffers[name].tensor((scene.N,), DataType.FLOAT32), direction)
             args.add_domain_context(domain, rank)
+            args.add_scalar(0)  # Mixed ranks use GlobalContext alone for SDMA.
             tasks.append(args)
         orch.submit_next_level_group(handle, tasks, cfg, workers=[0, 1])
 

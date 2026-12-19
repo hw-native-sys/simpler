@@ -570,21 +570,16 @@ See [mailbox progress and activation](worker-manager.md#32-staged-progress-path)
 
 #### Retained temporary buffer
 
-Both host runtimes stage ordinary non-child tensor arguments in a retained
-temporary buffer owned per pipeline slot, instead of a per-run `device_malloc()` /
-`device_free()` pair. This is always on — an internal allocation
-optimization with no user-facing switch. It is not serialized in task mailboxes
-and does not change `TaskArgs`, `CallConfig`, child-memory tensors, or public
-device memory allocation and release semantics.
+TMR and HBG stage nonempty `HOST/H2D` arguments in device memory managed
+by the platform. A bind with no staging bytes skips the retained buffer
+lookup. Caller-owned device tensors pass through with their original addresses.
 
-On each bind the host runtime sizes the retained buffer from the run's H2D
-tensors that it stages there, growing it (free old + malloc new) only when a
-run needs more than is currently retained, and bump-slices each tensor from it.
-The buffer lives on the `DeviceRunner` across runs (freed once at finalize); the
-platform only stores its `{addr, size}` slot. If a grow allocation fails the
-run fails before the device arguments are copied in. The grow/slice logic is
-`RetainedTempBump` in `src/common/utils/retained_temp_bump.h`; see
-`tensormap_and_ringbuffer`'s `RUNTIME_LOGIC.md` §2.4 for the mechanics.
+For each pipeline slot the platform can retain a block across runs and
+grow it on demand. `RetainedTempBump` in `src/common/utils/retained_temp_bump.h`
+acquires the block and assigns aligned slices. A run records each borrowed
+slice and its copy directions in a `TensorLease`. Releasing the bindings
+clears the records. The platform keeps storage alive for outstanding users.
+See the TMR `RUNTIME_LOGIC.md` §2.4 for the sizing rules.
 
 On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
 disabled, each call stages its read-only `IN` H2D inputs in a separate

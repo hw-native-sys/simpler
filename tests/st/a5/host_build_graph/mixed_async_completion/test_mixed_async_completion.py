@@ -263,13 +263,13 @@ def cases(ranks):
     ]
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="host_build_graph")
 class TestMixedAsyncTwoRanks(_MixedBase):
     CASES = cases(2)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="host_build_graph")
 class TestMixedAsyncFourRanks(_MixedBase):
     CASES = cases(4)

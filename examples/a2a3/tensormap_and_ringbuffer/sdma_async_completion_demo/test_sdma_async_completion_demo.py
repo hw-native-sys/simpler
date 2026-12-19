@@ -32,6 +32,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
     with orch.allocate_domain(
         name="default",
         workers=list(range(NRANKS)),
+        workspace_engines=("sdma",),
         window_size=max(input_nbytes, 4 * 1024),
         buffers=[CommBufferSpec(name="input_window", dtype="float32", count=N, nbytes=input_nbytes)],
     ) as handle:
@@ -48,7 +49,8 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
-            args.add_scalar(domain.device_ctx)
+            args.add_scalar(handle.device_context(rank, workspace_engines=("sdma",)))
+            args.add_scalar(1)  # Expect CommContext to publish the Worker's SDMA workspace.
             orch.submit_next_level(callables.sdma_async_completion, args, config, worker=rank)
 
 
@@ -63,14 +65,14 @@ class TestSdmaAsyncCompletionDemo(SceneTestCase):
                 "orchestration": {
                     "source": "kernels/orchestration/sdma_async_completion_orch.cpp",
                     "function_name": "sdma_async_completion_orchestration",
-                    "signature": [D.IN, D.OUT, D.OUT, D.IN],
+                    "signature": [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR],
                 },
                 "incores": [
                     {
                         "func_id": func_id,
                         "source": source,
                         "core_type": "aiv",
-                        "signature": [D.IN, D.OUT, D.OUT, D.IN],
+                        "signature": [D.IN, D.OUT],
                     }
                     for func_id, source in enumerate(
                         [

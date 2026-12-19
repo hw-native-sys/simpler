@@ -234,33 +234,6 @@ def clear_compile_cache() -> None:
     gc.collect()
 
 
-# Goldens are torch reference implementations built from per-tile Python loops —
-# thousands of small slice, matmul and reduce calls per case. torch defaults its
-# intra-op pool to the core count, so on a many-core host every one of those
-# calls pays a fork/join across hundreds of threads to move a few KiB. Measured
-# on a 320-core box with qwen3_14b_decode's 40-layer golden (3584 slice ops per
-# layer): 6.35 s per layer at 320 threads against 1.05 s at 4 and 1.07 s at 8,
-# so the pool costs 5-8x more than the work. The curve is flat from 4 to 16 and
-# turns back up below 4, hence the cap below.
-#
-# Results are unaffected: the same fixture golden-computed at 320 and at 8
-# threads is bit-identical across `out`, `k_cache` and `v_cache`.
-def _class_wants_sdma(cls) -> bool:
-    """True when the SceneTestCase requests a Worker-global SDMA workspace.
-
-    ``@pytest.mark.sdma`` owns test selection and ordering. Its optional
-    ``worker_workspace=False`` argument keeps those marker semantics while the
-    test uses a platform-provisioned communication-domain workspace.
-
-    Read from ``cls.pytestmark`` rather than a pytest item so the standalone
-    ``python test_x.py`` path sees the same declaration the pytest path does.
-    """
-    for marker in getattr(cls, "pytestmark", ()):
-        if getattr(marker, "name", None) == "sdma":
-            return bool(getattr(marker, "kwargs", {}).get("worker_workspace", True))
-    return False
-
-
 def _case_runtime_capacity(cls, case, platform):
     """Canonical Worker capacities, including only the rings the target consumes."""
     options = case.get("config", {}).get("runtime_env", {})
@@ -319,6 +292,17 @@ def _standalone_worker_groups(selected_by_cls):
     return groups
 
 
+# Goldens are torch reference implementations built from per-tile Python loops —
+# thousands of small slice, matmul and reduce calls per case. torch defaults its
+# intra-op pool to the core count, so on a many-core host every one of those
+# calls pays a fork/join across hundreds of threads to move a few KiB. Measured
+# on a 320-core box with qwen3_14b_decode's 40-layer golden (3584 slice ops per
+# layer): 6.35 s per layer at 320 threads against 1.05 s at 4 and 1.07 s at 8,
+# so the pool costs 5-8x more than the work. The curve is flat from 4 to 16 and
+# turns back up below 4, hence the cap below.
+#
+# Results are unaffected: the same fixture golden-computed at 320 and at 8
+# threads is bit-identical across `out`, `k_cache` and `v_cache`.
 _GOLDEN_MAX_THREADS = 8
 
 
@@ -2121,10 +2105,10 @@ class SceneTestCase:
     # ------------------------------------------------------------------
 
     @classmethod
-    def compile_chip_callable(cls, platform):
-        """Compile CALLABLE -> ChipCallable (L2). Session-cached."""
+    def compile_chip_callable(cls, platform, *, cache_only=False):
+        """Compile the L2 callable or require an existing disk artifact."""
         cache_key = (cls.__module__, cls.__qualname__, platform, cls._st_runtime, _pto_isa_compile_cache_token())
-        return compile_chip_callable_spec(cls.CALLABLE, platform, cls._st_runtime, cache_key)
+        return compile_chip_callable_spec(cls.CALLABLE, platform, cls._st_runtime, cache_key, cache_only=cache_only)
 
     @classmethod
     def _compile_l3_chip_callable(cls, platform, entry):
@@ -2163,7 +2147,6 @@ class SceneTestCase:
             device_id=device_id,
             platform=platform,
             runtime=cls._st_runtime,
-            enable_sdma=_class_wants_sdma(cls),
         )
         w.init(runtime_env=runtime_env)
         return w
@@ -3257,7 +3240,6 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         num_sub_workers=max_subs,
         platform=args.platform,
         runtime=first_cls._st_runtime,
-        enable_sdma=any(_class_wants_sdma(c) for c in group),
         collect_across_runs=collect_across_runs,
     )
     # Prepare sub callables per-class to avoid name collisions.

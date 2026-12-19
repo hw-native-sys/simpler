@@ -31,7 +31,7 @@ For the `Worker` API underneath the framework, see
 [`prefetch_async_demo/`](prefetch_async_demo/) and its [HBG counterpart](../host_build_graph/prefetch_async_demo/)
 share the same kernel and orchestration. The simulator supplies inert SDMA
 scratch. Each block checks the workspace and copies 128 FP32 elements.
-The examples run on `a5sim` because A5 onboard only supplies domain workspaces.
+On A5 hardware, the Worker provisions its local SDMA workspace at initialization.
 
 ## Asynchronous completion and cross-card transfer
 

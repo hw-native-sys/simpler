@@ -55,7 +55,7 @@ def compile_error_case(platform):
 @pytest.mark.manual
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime("host_build_graph")
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @pytest.mark.parametrize(
     "ranks",
     [pytest.param(2, marks=pytest.mark.device_count(2)), pytest.param(4, marks=pytest.mark.device_count(4))],

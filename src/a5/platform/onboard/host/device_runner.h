@@ -256,11 +256,11 @@ private:
     // (protected) from `DeviceRunnerBase`.
 
     int acquire_acl_init_reference();
+    int acquire_acl_device(int device_id);
     int capture_owned_context(int device_id);
     int finalize_unbound() override;
 
     rtContext_t owned_context_{nullptr};
-    bool rts_device_ref_{false};
     bool acl_device_ref_{false};
     bool acl_init_ref_{false};
     std::mutex acl_init_mutex_;

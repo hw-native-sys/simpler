@@ -94,7 +94,7 @@ def test_compile_cache_keys_include_module(monkeypatch):
     monkeypatch.setattr(
         scene_test_module,
         "compile_chip_callable_spec",
-        lambda spec, platform, runtime, cache_key: captured.append(cache_key),
+        lambda spec, platform, runtime, cache_key, *, cache_only=False: captured.append(cache_key),
     )
 
     first = type("TestScene", (SceneTestCase,), {"__module__": "tests.first", "_st_runtime": "a5", "CALLABLE": {}})
