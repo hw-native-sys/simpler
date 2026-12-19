@@ -11,13 +11,21 @@
 
 #include <dlfcn.h>
 
-// SDK substitutes exercise preload accounting without owning a device.
-extern "C" int rtDeviceReset(int) { return 0; }
-extern "C" int aclrtResetDevice(int device) { return rtDeviceReset(device); }
 namespace {
+int reset_calls = 0;
 bool delegate_free = false;
 thread_local bool inside_free = false;
 }  // namespace
+
+// SDK substitutes exercise preload accounting without owning a device.
+extern "C" int aclInit(const char *) { return 0; }
+extern "C" int aclrtSetDevice(int device) { return device == 7 ? 0 : -1; }
+extern "C" int sdk_reset_call_count() { return reset_calls; }
+extern "C" int rtDeviceReset(int) {
+    ++reset_calls;
+    return 0;
+}
+extern "C" int aclrtResetDevice(int device) { return rtDeviceReset(device); }
 extern "C" void set_delegated_free(int enabled) { delegate_free = enabled != 0; }
 extern "C" int rtFree(void *ptr) {
     if (!delegate_free || inside_free) return 0;

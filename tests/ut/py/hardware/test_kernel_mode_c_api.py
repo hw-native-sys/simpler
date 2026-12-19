@@ -78,16 +78,24 @@ def _build_kernel_close_faults(output):
     return output
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="LD_PRELOAD interposition requires Linux")
-@pytest.mark.parametrize("delegated", [False, True])
-def test_close_fault_shim_tracks_owner_operations(kernel_close_faults, tmp_path, delegated):
-    """An SDK may re-enter interposed RT operations internally."""
-    fake = tmp_path / "fake_rts.so"
+@pytest.fixture(scope="module")
+def fake_rts(tmp_path_factory):
+    return _build_fake_rts(tmp_path_factory.mktemp("kernel-fake-rts"))
+
+
+def _build_fake_rts(directory: Path, *, missing: str | None = None) -> Path:
+    fake = directory / "fake_rts.so"
+    flags = []
+    if missing is not None:
+        exports = directory / "exports.map"
+        exports.write_text(f"{{ local: {missing}; }};\n")
+        flags.append(f"-Wl,--version-script={exports}")
     subprocess.run(
         [
             "c++",
             "-shared",
             "-fPIC",
+            *flags,
             str((Path(__file__).resolve().parents[1] / "support") / "kernel_close_fake_rts.cpp"),
             "-ldl",
             "-o",
@@ -95,6 +103,78 @@ def test_close_fault_shim_tracks_owner_operations(kernel_close_faults, tmp_path,
         ],
         check=True,
     )
+    return fake
+
+
+def _run_fault_shim_probe(code: str, *preloads: Path) -> None:
+    env = dict(os.environ, LD_PRELOAD=os.pathsep.join(map(str, preloads)))
+    code = f"from {_PROBE_MODULE} import _require_assertions_enabled\n_require_assertions_enabled()\n{code}"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=_PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"Fault shim exited with {result.returncode}\n{result.stdout}{result.stderr}")
+
+
+def test_close_fault_shim_rejects_python_optimize(monkeypatch):
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    with pytest.raises(AssertionError, match="__debug__=True"):
+        _run_fault_shim_probe("assert False")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="LD_PRELOAD interposition requires Linux")
+def test_close_fault_shim_binds_local_acl(kernel_close_faults, fake_rts):
+    """The Worker loads its runtime and the ACL dependency with RTLD_LOCAL."""
+    local = f"""
+import ctypes
+sdk = ctypes.CDLL({str(fake_rts)!r}, mode=ctypes.RTLD_LOCAL)
+shim = ctypes.CDLL(None)
+shim.bind_test_acl.argtypes = [ctypes.c_void_p]
+assert shim.bind_test_acl(sdk._handle) == 0
+assert shim.aclInit(None) == 0
+assert shim.aclrtSetDevice(7) == 0
+assert shim.aclrtResetDevice(7) == 0
+assert shim.reset_call_count() == 1
+assert sdk.sdk_reset_call_count() == 1
+"""
+    _run_fault_shim_probe(local, kernel_close_faults)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="LD_PRELOAD interposition requires Linux")
+@pytest.mark.parametrize("missing", ["aclInit", "aclrtSetDevice", "aclrtResetDevice", "rtDeviceReset"])
+def test_close_fault_shim_rejects_incomplete_sdk(kernel_close_faults, tmp_path, missing):
+    sdk = _build_fake_rts(tmp_path, missing=missing)
+    code = f"""
+import ctypes
+sdk = ctypes.CDLL({str(sdk)!r}, mode=ctypes.RTLD_LOCAL)
+shim = ctypes.CDLL(None)
+shim.bind_test_acl.argtypes = [ctypes.c_void_p]
+assert shim.bind_test_acl(sdk._handle) == -1
+"""
+    _run_fault_shim_probe(code, kernel_close_faults)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="LD_PRELOAD interposition requires Linux")
+def test_close_fault_shim_rejects_unbound_reset(kernel_close_faults):
+    code = """
+import ctypes
+shim = ctypes.CDLL(None)
+assert shim.aclrtResetDevice(7) == -4323
+assert shim.rtDeviceReset(7) == -4323
+"""
+    _run_fault_shim_probe(code, kernel_close_faults)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="LD_PRELOAD interposition requires Linux")
+@pytest.mark.parametrize("delegated", [False, True])
+def test_close_fault_shim_tracks_owner_operations(kernel_close_faults, fake_rts, tmp_path, delegated):
+    """An SDK may re-enter interposed RT operations internally."""
     owner = tmp_path / "fake_owner.so"
     subprocess.run(
         [
@@ -107,8 +187,6 @@ def test_close_fault_shim_tracks_owner_operations(kernel_close_faults, tmp_path,
         ],
         check=True,
     )
-    env = dict(os.environ)
-    env["LD_PRELOAD"] = f"{kernel_close_faults}:{fake}"
     entry = "aclrtResetDevice" if delegated else "rtDeviceReset"
     code = f"""
 import ctypes
@@ -116,15 +194,19 @@ lib = ctypes.CDLL(None)
 lib.set_delegated_free({int(delegated)})
 lib.arm_acl_guard()
 assert lib.rtDeviceReset(0) == -4322
+assert lib.sdk_reset_call_count() == 0
 assert lib.acl_call_count(5) == 1
 lib.disarm_acl_guard()
 assert lib.rtDeviceReset(0) == 0
+assert lib.sdk_reset_call_count() == 1
 assert lib.acl_call_count(5) == 1
 lib.arm_reset_failures(1)
 assert lib.{entry}(0) == -4321
 assert lib.reset_call_count() == 1
+assert lib.sdk_reset_call_count() == 1
 assert lib.{entry}(0) == 0
 assert lib.reset_call_count() == 2, lib.reset_call_count()
+assert lib.sdk_reset_call_count() == 2
 for kind, destroy in ((2, lib.aclrtDestroyEvent), (4, lib.rtFree)):
     destroy.argtypes = [ctypes.c_void_p]
     lib.arm_destroy_failure_after(kind, 0)
@@ -172,8 +254,7 @@ assert lib.aclmdlRICaptureGetInfo(0x1000, ctypes.byref(status), ctypes.byref(mod
 assert status.value == 0 and model.value is None
 assert lib.capture_query_failure_hits() == 1
 """
-    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
+    _run_fault_shim_probe(code, kernel_close_faults, fake_rts)
 
 
 @pytest.fixture(scope="module")
