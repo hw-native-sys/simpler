@@ -2119,6 +2119,64 @@ Tensor make_tensor_view(
     return result;
 }
 
+// Integer indices consume an axis. Slices and implicit full axes keep the parent's
+// element strides. All selected coordinates lie inside the validated source view.
+Tensor index_tensor(const Tensor &src, nb::handle key) {
+    Tensor out{};
+    out.buffer = src.buffer;
+    out.dtype = src.dtype;
+    const bool tuple = PyTuple_Check(key.ptr());
+    const Py_ssize_t count = tuple ? PyTuple_GET_SIZE(key.ptr()) : 1;
+    uint32_t axis = 0;
+    uint64_t offset = 0;
+    auto keep_axis = [&] {
+        out.shapes[out.ndims] = src.shapes[axis];
+        out.strides[out.ndims++] = src.strides[axis++];
+    };
+    bool ellipsis = false;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject *item = tuple ? PyTuple_GET_ITEM(key.ptr(), i) : key.ptr();
+        if (item == Py_Ellipsis) {
+            if (ellipsis) throw nb::index_error("Tensor index accepts only one ellipsis");
+            ellipsis = true;
+            const Py_ssize_t end = static_cast<Py_ssize_t>(src.ndims) - (count - i - 1);
+            while (axis < end)
+                keep_axis();
+            continue;
+        }
+        if (axis >= src.ndims) throw nb::index_error("too many indices for Tensor");
+        const Py_ssize_t size = src.shapes[axis];
+        const uint32_t stride = src.strides[axis];
+        Py_ssize_t start;
+        if (PySlice_Check(item)) {
+            Py_ssize_t stop, step;
+            if (PySlice_Unpack(item, &start, &stop, &step) < 0) throw nb::python_error();
+            if (step < 0) throw nb::value_error("Tensor slice step must be positive");
+            const auto length = PySlice_AdjustIndices(size, &start, &stop, step);
+            if (length == 0) throw nb::value_error("Tensor cannot represent an empty slice");
+            if (static_cast<uint64_t>(step) > UINT32_MAX / stride)
+                throw nb::value_error("Tensor slice stride does not fit in uint32");
+            out.shapes[out.ndims] = static_cast<uint32_t>(length);
+            out.strides[out.ndims++] = stride * static_cast<uint32_t>(step);
+        } else {
+            if (PyBool_Check(item) || !PyIndex_Check(item))
+                throw nb::type_error("Tensor indices must be integers, slices or an ellipsis");
+            start = PyNumber_AsSsize_t(item, PyExc_IndexError);
+            if (start == -1 && PyErr_Occurred()) throw nb::python_error();
+            if (start < 0) start += size;
+            if (start < 0 || start >= size) throw nb::index_error("Tensor index out of range");
+        }
+        offset += static_cast<uint64_t>(start) * stride;
+        ++axis;
+    }
+    while (axis < src.ndims)
+        keep_axis();
+    if (out.ndims == 0) throw nb::index_error("Tensor indexing must retain at least one dimension");
+    out.byte_offset = src.byte_offset + offset * get_element_size(src.dtype);
+    validate_tensor(out);
+    return out;
+}
+
 // The leading `ndims` entries of a wire shapes[] / strides[] array as a Python tuple. The trailing
 // entries are unused padding, so exposing them would invent dimensions the tensor does not have.
 nb::tuple dims_tuple(const uint32_t *dims, uint32_t ndims) {
@@ -2919,6 +2977,10 @@ NB_MODULE(_task_interface, m) {
             "A validated view of a Buffer. Construction copies its descriptor without accessing storage."
         )
 
+        .def(
+            "__getitem__", &index_tensor, nb::arg("key"),
+            "Return a view over the same Buffer using integer indices, positive-step slices and ellipsis."
+        )
         .def_ro("buffer", &Tensor::buffer)
         .def_ro("byte_offset", &Tensor::byte_offset)
         .def_ro("ndims", &Tensor::ndims)
