@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -877,4 +878,277 @@ TEST(HbgGraphAsyncSubmit, ConcurrentShutdownClosesAdmissionAndJoinsWorkers) {
     second.get();
     EXPECT_FALSE(pool.prewarm());
     EXPECT_EQ(recorder_recording(), nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, OwnerWaitReturnsWhenItsJobsDrainWhileAnotherOwnerIsActive) {
+    // Declaration order guarantees reverse-order unwinding unblocks parked workers first,
+    // joins async waiter futures next, shuts down the pool before destroying captured state.
+    GraphTaskArgs args;
+    int owner_a = 0;
+    int owner_b = 0;
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    int a_entered = 0;
+    int b_entered = 0;
+    bool release_a = false;
+    bool release_b1 = false;
+    bool release_b2 = false;
+    std::atomic<int> a_completed{0};
+    std::atomic<int> b_completed{0};
+    std::promise<void> wait_b_started;
+    std::promise<void> wait_all_started;
+
+    GraphAsyncRecordingState pool;
+    std::future<void> wait_b;
+    std::future<void> wait_all;
+    struct ReleaseGuard {
+        std::mutex &mutex;
+        std::condition_variable &cv;
+        bool &release_a;
+        bool &release_b1;
+        bool &release_b2;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                release_a = true;
+                release_b1 = true;
+                release_b2 = true;
+            }
+            cv.notify_all();
+        }
+    } guard{gate_mutex, gate_cv, release_a, release_b1, release_b2};
+
+    ASSERT_TRUE(pool.prewarm());
+
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(pool.start(
+            args,
+            [&](const GraphTaskArgs &) {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                ++a_entered;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&]() {
+                    return release_a;
+                });
+                a_completed.fetch_add(1, std::memory_order_acq_rel);
+            },
+            &owner_a
+        ));
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, kHandshakeTimeout, [&]() {
+            return a_entered == 2;
+        }));
+    }
+
+    const std::array<bool *, 2> b_gates = {&release_b1, &release_b2};
+    for (bool *gate : b_gates) {
+        ASSERT_TRUE(pool.start(
+            args,
+            [&, gate](const GraphTaskArgs &) {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                ++b_entered;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&]() {
+                    return *gate;
+                });
+                b_completed.fetch_add(1, std::memory_order_acq_rel);
+                gate_cv.notify_all();
+            },
+            &owner_b
+        ));
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, kHandshakeTimeout, [&]() {
+            return b_entered == 2;
+        }));
+    }
+
+    wait_b = std::async(std::launch::async, [&]() {
+        wait_b_started.set_value();
+        pool.wait(&owner_b);
+    });
+    ASSERT_EQ(wait_b_started.get_future().wait_for(kHandshakeTimeout), std::future_status::ready);
+
+    // Completing the first owner_b job leaves owner_b pending; releasing the second drains
+    // owner_b while owner_a still keeps the pool active.
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release_b1 = true;
+    }
+    gate_cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, kHandshakeTimeout, [&]() {
+            return b_completed.load(std::memory_order_acquire) == 1;
+        }));
+        release_b2 = true;
+    }
+    gate_cv.notify_all();
+
+    EXPECT_EQ(wait_b.wait_for(kHandshakeTimeout), std::future_status::ready)
+        << "wait(owner_b) must wake as soon as owner_b drains, even while owner_a is still active";
+    EXPECT_EQ(b_completed.load(std::memory_order_acquire), 2);
+    EXPECT_EQ(a_completed.load(std::memory_order_acquire), 0);
+
+    wait_all = std::async(std::launch::async, [&]() {
+        wait_all_started.set_value();
+        pool.wait(nullptr);
+    });
+    ASSERT_EQ(wait_all_started.get_future().wait_for(kHandshakeTimeout), std::future_status::ready);
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release_a = true;
+    }
+    gate_cv.notify_all();
+
+    EXPECT_EQ(wait_all.wait_for(kHandshakeTimeout), std::future_status::ready)
+        << "wait(nullptr) must wake once the remaining owner_a jobs finish";
+    pool.wait(&owner_a);
+    EXPECT_EQ(a_completed.load(std::memory_order_acquire), 2);
+}
+
+TEST(HbgGraphAsyncSubmit, BurstSubmitDrainAndConcurrentShutdown) {
+    GraphTaskArgs args;
+    constexpr size_t kOwnerCount = 6;
+    constexpr int kJobsPerOwner = 2;
+    constexpr int kNullOwnerJobs = 4;
+    static_assert(kOwnerCount * kJobsPerOwner + kNullOwnerJobs <= MAX_RECORDED_GRAPHS_PER_RUN);
+
+    std::array<int, kOwnerCount> owners{};
+    {
+        std::array<std::atomic<int>, kOwnerCount> owner_done{};
+        std::atomic<int> null_done{0};
+        GraphAsyncRecordingState pool;
+        ASSERT_TRUE(pool.prewarm());
+        for (int round = 0; round < 6; ++round) {
+            SCOPED_TRACE(round);
+            for (auto &counter : owner_done)
+                counter.store(0, std::memory_order_relaxed);
+            null_done.store(0, std::memory_order_relaxed);
+
+            for (int j = 0; j < kJobsPerOwner; ++j) {
+                for (size_t o = 0; o < kOwnerCount; ++o) {
+                    ASSERT_TRUE(pool.start(
+                        args,
+                        [&owner_done, o](const GraphTaskArgs &) {
+                            owner_done[o].fetch_add(1, std::memory_order_acq_rel);
+                        },
+                        &owners[o]
+                    ));
+                }
+            }
+            for (int j = 0; j < kNullOwnerJobs; ++j) {
+                ASSERT_TRUE(pool.start(args, [&null_done](const GraphTaskArgs &) {
+                    null_done.fetch_add(1, std::memory_order_acq_rel);
+                }));
+            }
+
+            // Drain owners in non-submission order to exercise middle and tail removals.
+            for (size_t o = 1; o < kOwnerCount; o += 2) {
+                pool.wait(&owners[o]);
+                EXPECT_EQ(owner_done[o].load(std::memory_order_acquire), kJobsPerOwner);
+            }
+            for (size_t o = 0; o < kOwnerCount; o += 2) {
+                pool.wait(&owners[o]);
+                EXPECT_EQ(owner_done[o].load(std::memory_order_acquire), kJobsPerOwner);
+            }
+            pool.wait(nullptr);
+            EXPECT_EQ(null_done.load(std::memory_order_acquire), kNullOwnerJobs);
+        }
+    }
+
+    // Concurrent shutdown while all max workers are parked on active jobs and extra jobs sit queued.
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    int parked_entered = 0;
+    bool release_parked = false;
+    std::atomic<int> shutdown_phase_done{0};
+
+    GraphAsyncRecordingState shutdown_pool;
+    std::array<std::future<void>, 3> closers;
+    struct ReleaseGuard {
+        std::mutex &mutex;
+        std::condition_variable &cv;
+        bool &release;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } guard{gate_mutex, gate_cv, release_parked};
+
+    ASSERT_TRUE(shutdown_pool.prewarm());
+
+    constexpr int kParkedJobs = static_cast<int>(MAX_RECORDED_GRAPHS_PER_RUN);
+    constexpr int kExtraJobs = 4;
+    for (int i = 0; i < kParkedJobs; ++i) {
+        ASSERT_TRUE(shutdown_pool.start(
+            args,
+            [&](const GraphTaskArgs &) {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                ++parked_entered;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&]() {
+                    return release_parked;
+                });
+                shutdown_phase_done.fetch_add(1, std::memory_order_acq_rel);
+            },
+            &owners[0]
+        ));
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, kHandshakeTimeout, [&]() {
+            return parked_entered == kParkedJobs;
+        }));
+    }
+    // Every worker slot is occupied, so these submissions are guaranteed to stay queued until release.
+    for (int i = 0; i < kExtraJobs; ++i) {
+        ASSERT_TRUE(shutdown_pool.start(
+            args,
+            [&](const GraphTaskArgs &) {
+                shutdown_phase_done.fetch_add(1, std::memory_order_acq_rel);
+            },
+            i % 2 == 0 ? &owners[1] : nullptr
+        ));
+    }
+
+    // prewarm() must stay idempotent even after start() has grown the pool past kPrewarmedWorkerCount.
+    ASSERT_TRUE(shutdown_pool.prewarm());
+
+    for (auto &closer : closers) {
+        closer = std::async(std::launch::async, [&]() {
+            shutdown_pool.shutdown();
+        });
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + kHandshakeTimeout;
+    bool admission_closed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!shutdown_pool.prewarm()) {
+            admission_closed = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(admission_closed);
+    EXPECT_FALSE(shutdown_pool.start(args, [](const GraphTaskArgs &) {}, &owners[2]));
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release_parked = true;
+    }
+    gate_cv.notify_all();
+
+    for (auto &closer : closers) {
+        ASSERT_EQ(closer.wait_for(kHandshakeTimeout), std::future_status::ready);
+        closer.get();
+    }
+    EXPECT_EQ(shutdown_phase_done.load(std::memory_order_acquire), kParkedJobs + kExtraJobs);
 }

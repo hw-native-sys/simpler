@@ -42,9 +42,9 @@
  *     entry it would read.
  */
 
-#include <optional>
 #include <pthread.h>
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <cstdio>
@@ -52,8 +52,8 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -83,10 +83,10 @@ public:
             if (!create_worker_locked()) break;
         }
         const size_t target = workers_.size();
-        cv_.wait(lock, [&]() {
+        wait_cv_.wait(lock, [&]() {
             return ready_workers_ >= target || stopping_;
         });
-        return !stopping_ && !storage_failed_ && target == kPrewarmedWorkerCount;
+        return !stopping_ && !storage_failed_ && target >= kPrewarmedWorkerCount;
     }
 
     // `args` is the in-flight entry's own boundary and is only forwarded, never copied:
@@ -107,7 +107,7 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         if (stopping_ || job_count_ == kJobCapacity) return false;
         try {
-            if (owner != nullptr) ++pending_by_owner_[owner];
+            add_owner_locked(owner);
         } catch (...) {
             return false;
         }
@@ -124,16 +124,15 @@ public:
         if (workers_.empty()) {
             job_tail_ = (job_tail_ + kJobCapacity - 1) % kJobCapacity;
             PendingJob &rollback = jobs_[job_tail_];
-            rollback.function = {};
+            rollback.function.swap(next);
             rollback.args = nullptr;
-            finish_owner_locked(rollback.owner);
+            (void)finish_owner_locked(rollback.owner);
             rollback.owner = nullptr;
             job_count_--;
             return false;
         }
         lock.unlock();
-        // Workers and owner-specific waiters share this condition variable.
-        cv_.notify_all();
+        worker_cv_.notify_one();
         // graph_begin() has already installed the keyed in-flight entry and
         // submitted the zero-heap outer shell. Enqueuing the private job is
         // therefore the last dependency of the caller; graph_prepare() and the
@@ -152,8 +151,8 @@ public:
     void wait(const void *owner = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (is_worker_thread_locked(std::this_thread::get_id())) return;
-        cv_.wait(lock, [&]() {
-            if (owner != nullptr) return pending_by_owner_.find(owner) == pending_by_owner_.end();
+        wait_cv_.wait(lock, [&]() {
+            if (owner != nullptr) return !has_pending_owner_locked(owner);
             return job_count_ == 0 && active_jobs_ == 0;
         });
     }
@@ -198,6 +197,12 @@ private:
     static constexpr size_t kPrewarmedWorkerCount = 8;
     static constexpr size_t kMaxWorkerCount = MAX_RECORDED_GRAPHS_PER_RUN;
     static constexpr size_t kJobCapacity = MAX_RECORDED_GRAPHS_PER_RUN;
+    static constexpr size_t kInitialOwnerCapacity = 4;
+
+    struct OwnerPending {
+        const void *owner{nullptr};
+        size_t count{0};
+    };
 
     struct PendingJob {
         std::function<void(const GraphTaskArgs &)> function;
@@ -206,10 +211,39 @@ private:
         const void *owner{nullptr};
     };
 
-    void finish_owner_locked(const void *owner) {
+    void add_owner_locked(const void *owner) {
         if (owner == nullptr) return;
-        auto it = pending_by_owner_.find(owner);
-        if (--it->second == 0) pending_by_owner_.erase(it);
+        for (OwnerPending &entry : pending_by_owner_) {
+            if (entry.owner == owner) {
+                ++entry.count;
+                return;
+            }
+        }
+        if (pending_by_owner_.capacity() == 0) {
+            pending_by_owner_.reserve(kInitialOwnerCapacity);
+        }
+        pending_by_owner_.push_back({owner, 1});
+    }
+
+    bool has_pending_owner_locked(const void *owner) const {
+        for (const OwnerPending &entry : pending_by_owner_) {
+            if (entry.owner == owner) return true;
+        }
+        return false;
+    }
+
+    bool finish_owner_locked(const void *owner) {
+        if (owner == nullptr) return false;
+        for (size_t i = 0; i < pending_by_owner_.size(); ++i) {
+            if (pending_by_owner_[i].owner != owner) continue;
+            if (--pending_by_owner_[i].count != 0) return false;
+            if (i + 1 != pending_by_owner_.size()) {
+                pending_by_owner_[i] = pending_by_owner_.back();
+            }
+            pending_by_owner_.pop_back();
+            return true;
+        }
+        return false;
     }
 
     bool is_worker_thread_locked(std::thread::id id) const {
@@ -251,20 +285,17 @@ private:
         } catch (...) {
             // The ready handshake must complete even when TLS cannot bind.
         }
-        if (!storage_ready) {
-            std::scoped_lock lock(mutex_);
-            storage_failed_ = true;
-        }
         {
             std::scoped_lock lock(mutex_);
+            if (!storage_ready) storage_failed_ = true;
             ready_workers_++;
         }
-        cv_.notify_all();
+        wait_cv_.notify_all();
         for (;;) {
             PendingJob current;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&]() {
+                worker_cv_.wait(lock, [&]() {
                     return job_count_ != 0 || stopping_;
                 });
                 if (stopping_ && job_count_ == 0) return;
@@ -281,12 +312,15 @@ private:
             }
             current.function(*current.args);
             current.function = {};
+            bool notify_waiters = false;
             {
                 std::scoped_lock lock(mutex_);
                 active_jobs_--;
-                finish_owner_locked(current.owner);
+                const bool owner_drained = finish_owner_locked(current.owner);
+                const bool pool_idle = job_count_ == 0 && active_jobs_ == 0;
+                notify_waiters = owner_drained || pool_idle;
             }
-            cv_.notify_all();
+            if (notify_waiters) wait_cv_.notify_all();
         }
     }
 
@@ -304,41 +338,49 @@ public:
                 std::terminate();
             }
             if (stopping_) {
-                cv_.wait(lock, [&] {
+                wait_cv_.wait(lock, [&] {
                     return stopped_;
                 });
                 return;
             }
             stopping_ = true;
-            cv_.notify_all();
-            cv_.wait(lock, [&] {
-                return job_count_ == 0 && active_jobs_ == 0;
-            });
+            wait_cv_.notify_all();
+            if (job_count_ != 0 || active_jobs_ != 0) {
+                worker_cv_.notify_all();
+                wait_cv_.wait(lock, [&] {
+                    return job_count_ == 0 && active_jobs_ == 0;
+                });
+            }
             // The handles leave workers_ under the lock and are joined without it.
             // Joining while holding mutex_ deadlocks: a worker reacquires it inside
-            // cv_.wait to observe stopping_ and return. Emptying workers_ here is also
+            // worker_cv_.wait to observe stopping_ and return. Emptying workers_ here is also
             // what keeps worker_cpu_ns() off a handle mid-join, since it samples under
             // this same mutex and so sees an empty pool for the rest of teardown.
             draining.swap(workers_);
         }
-        cv_.notify_all();
+        worker_cv_.notify_all();
         for (std::thread &worker : draining) {
             if (worker.joinable()) worker.join();
         }
         {
             std::scoped_lock lock(mutex_);
             stopped_ = true;
+            // Notify while holding mutex_ so a concurrent closer waking on stopped_
+            // cannot destroy wait_cv_ before pthread_cond_broadcast returns.
+            wait_cv_.notify_all();
         }
-        cv_.notify_all();
     }
 
 private:
     bool stopped_{false};
     std::vector<std::thread> workers_;
     std::mutex mutex_;
-    std::condition_variable cv_;
+    // Workers wait on worker_cv_; prewarm(), wait(), and shutdown() wait on wait_cv_.
+    std::condition_variable worker_cv_;
+    std::condition_variable wait_cv_;
     std::array<PendingJob, kJobCapacity> jobs_;
-    std::unordered_map<const void *, size_t> pending_by_owner_;
+    // Retained capacity avoids heap allocation under mutex_ on steady-state jobs.
+    std::vector<OwnerPending> pending_by_owner_;
     size_t job_head_{0};
     size_t job_tail_{0};
     size_t job_count_{0};
@@ -362,7 +404,7 @@ GraphAsyncRecordingState &graph_recorder_pool();
  * Park the prewarmed workers and stand each one's recording storage up.
  *
  * Called from callable registration. Idempotent across callables: the second and later
- * registrations find the pool already at kPrewarmedWorkerCount and return immediately,
+ * registrations find the pool already at least at kPrewarmedWorkerCount and return immediately,
  * which is what keeps callable registration from multiplying workers.
  *
  * @return false when a worker could not be created or could not stand its storage up.
