@@ -23,6 +23,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 from unittest.mock import patch
@@ -800,6 +801,100 @@ def test_materialize_args_scopes_the_returned_map_to_this_calls_tensors():
     # h1 is still live in the registry's own history (map-once), but this call's args never
     # referenced it, so it must not appear in this call's returned map.
     assert resolved2 == [(h2.base, int(AddressSpace.DEVICE), int(TensorTransfer.NONE))]
+
+
+def test_materialize_args_revalidates_each_generation_at_the_same_address():
+    oid = mint_owner_instance_id()
+    reg = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=oid))
+    first = wrap_device_malloc(0x1000, 256, oid, buffer_id=1)
+    replacement = wrap_device_malloc(0x1000, 256, oid, buffer_id=1, generation=2)
+    conflict = wrap_device_malloc(0x3000, 256, oid, buffer_id=1, generation=2)
+
+    def bind(buffer):
+        args = TaskArgs()
+        args.add_tensor(first.tensor((4,), DataType.FLOAT32))
+        args.add_tensor(buffer.tensor((1,), DataType.FLOAT32))
+        return reg.materialize_args(args)
+
+    try:
+        original = bind(first)
+        assert bind(replacement) == original
+        assert reg.require(first.identity) is not reg.require(replacement.identity)
+        with pytest.raises(ValueError, match="different descriptor"):
+            bind(conflict)
+        reg.unregister(replacement.identity)
+        with pytest.raises(KeyError):
+            reg.require(replacement.identity)
+        assert bind(replacement) == original
+    finally:
+        reg.close()
+
+
+def test_materialize_args_uses_the_current_mapping():
+    oid = mint_owner_instance_id()
+    reg = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=oid))
+    first = wrap_device_malloc(0x1000, 256, oid, buffer_id=1)
+    second = wrap_device_malloc(0x2000, 256, oid, buffer_id=2)
+    args = TaskArgs()
+    args.add_tensor(first.tensor((4,), DataType.FLOAT32))
+    args.add_tensor(second.tensor((4,), DataType.FLOAT32))
+    original = reg.materialize_args(args)
+    current = reg._by_identity[first.identity]
+    reg._by_identity[first.identity] = replace(current, base=0x3000)
+
+    resolved = reg.materialize_args(args)
+
+    assert resolved == [(0x3000, int(AddressSpace.DEVICE), int(TensorTransfer.NONE)), original[1]]
+    reg.close()
+
+
+def test_concurrent_first_import_shares_one_live_mapping_until_unregister(monkeypatch):
+    reg = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
+    lock = reg._lock
+    mapping = threading.Event()
+    contended = threading.Event()
+    resolve = buffer_mod._RESOLVERS[AdapterProfile.HOST_SHM_MAP]
+    bases = []
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                contended.set()
+                lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def map_shared(desc):
+        base, shm = resolve(desc)
+        bases.append(base)
+        if len(bases) == 1:
+            mapping.set()
+            assert contended.wait(5), "second import did not contend before publication"
+        return base, shm
+
+    monkeypatch.setattr(reg, "_lock", ObservedLock())
+    monkeypatch.setitem(buffer_mod._RESOLVERS, AdapterProfile.HOST_SHM_MAP, map_shared)
+    host = create_host_shared_buffer(64, mint_owner_instance_id(), buffer_id=1)
+    try:
+        args = TaskArgs()
+        for offset in (0, 16):
+            args.add_tensor(host.tensor((4,), DataType.FLOAT32, byte_offset=offset), transfer=TensorTransfer.H2D)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(reg.materialize_args, args)
+            assert mapping.wait(5)
+            second = reg.materialize_args(args)
+            assert first.result(timeout=5) == second == reg.materialize_args(args)
+        assert bases == [reg.require(host.identity).base]
+        assert [entry[0] for entry in second] == [bases[0]] * 2
+
+        reg.unregister(host.identity)
+        remapped = reg.materialize_args(args)
+        assert len(bases) == 2 and bases[1] == reg.require(host.identity).base
+        assert [entry[0] for entry in remapped] == [bases[1]] * 2
+    finally:
+        reg.close()
+        host.close()
 
 
 def test_materialize_remote_sidecar_rejected():

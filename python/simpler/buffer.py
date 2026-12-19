@@ -1381,6 +1381,7 @@ class ImportRegistry:
 
     def __init__(self, context: ImportContext) -> None:
         self._by_identity: dict[CanonicalIdentity, ImportedBuffer] = {}
+        self._lock = threading.Lock()
         self._context = context
         self.host_mappings: HostMappingRegistry | None = None
         self._shared_backings: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
@@ -1404,6 +1405,10 @@ class ImportRegistry:
         mapping of the whole backing and adds its offset. Other descriptors use the selected
         resolver. Materialization requires a local address, so it refuses addressless mechanisms.
         """
+        with self._lock:
+            return self._materialize_locked(desc)
+
+    def _materialize_locked(self, desc: BufferDescriptor) -> ImportedBuffer:
         key = desc.identity
         cached = self._by_identity.get(key)
         if cached is not None:
@@ -1477,22 +1482,23 @@ class ImportRegistry:
     def materialize_args(self, args) -> list[tuple[int, int, int]]:
         """Resolve each invocation argument without changing canonical backing identity."""
         resolved = []
-        for i in range(args.tensor_count()):
-            tensor = args.tensor(i)
-            transfer = args.transfer(i)
-            if transfer == TensorTransfer.MAP:
-                if self.host_mappings is None:
-                    raise ValueError("MAP requires a prepared device endpoint")
-                base, space = self.host_mappings.resolve(tensor)
-                resolved.append((base, space, int(TensorTransfer.NONE)))
-            else:
-                if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
-                    host_base = self.host_mappings.resolve_host_fd(tensor)
-                    if host_base is not None:
-                        resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
-                        continue
-                imported = self.materialize(tensor.buffer)
-                resolved.append((imported.base, int(imported.address_space), int(transfer)))
+        with self._lock:
+            for i in range(args.tensor_count()):
+                tensor = args.tensor(i)
+                transfer = args.transfer(i)
+                if transfer == TensorTransfer.MAP:
+                    if self.host_mappings is None:
+                        raise ValueError("MAP requires a prepared device endpoint")
+                    base, space = self.host_mappings.resolve(tensor)
+                    resolved.append((base, space, int(TensorTransfer.NONE)))
+                else:
+                    if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+                        host_base = self.host_mappings.resolve_host_fd(tensor)
+                        if host_base is not None:
+                            resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
+                            continue
+                    imported = self._materialize_locked(tensor.buffer)
+                    resolved.append((imported.base, int(imported.address_space), int(transfer)))
         return resolved
 
     def mapped_args_from_blob(self, blob_ptr: int, capacity: int) -> MappedArgs:
@@ -1530,7 +1536,8 @@ class ImportRegistry:
         selecting a different operation adapter.
         """
 
-        imported = self._by_identity.get(identity)
+        with self._lock:
+            imported = self._by_identity.get(identity)
         if imported is None:
             raise KeyError(f"ImportRegistry: no buffer registered for {identity}")
         if need is None:
@@ -1560,6 +1567,10 @@ class ImportRegistry:
         before that point is a mapping nothing can reach to retry — so the raise leaves the entry
         in place for this registry's own ``close()`` to attempt again.
         """
+        with self._lock:
+            self._unregister_locked(identity)
+
+    def _unregister_locked(self, identity: CanonicalIdentity) -> None:
         if self.host_mappings is not None:
             self.host_mappings.check_unregistered(identity)
         imported = self._by_identity.get(identity)
@@ -1586,13 +1597,14 @@ class ImportRegistry:
         error is raised once the sweep is done, so a caller still learns the endpoint leaked rather
         than seeing a silent success.
         """
-        if self.host_mappings is not None:
-            self.host_mappings.require_closed()
         errors: list[BaseException] = []
-        for identity in list(self._by_identity):
-            try:
-                self.unregister(identity)
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
+        with self._lock:
+            if self.host_mappings is not None:
+                self.host_mappings.require_closed()
+            for identity in list(self._by_identity):
+                try:
+                    self._unregister_locked(identity)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
         if errors:
             raise errors[0]

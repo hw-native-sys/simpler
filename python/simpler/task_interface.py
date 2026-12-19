@@ -141,13 +141,8 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
     """Check callable-side host access before descriptors become address-only PODs."""
     if not args._has_host_control():
         return
-    for i in range(args.tensor_count()):
+    for i in args._host_control_slots():
         buffer = args.tensor(i).buffer
-        if buffer.address_space != AddressSpace.HOST or args.transfer(i) not in (
-            TensorTransfer.NONE,
-            TensorTransfer.MAP,
-        ):
-            continue
         direction = target.sig(i) if target is not None and i < target.sig_count else None
         needed = {
             ArgDirection.IN: AccessMode.READ,

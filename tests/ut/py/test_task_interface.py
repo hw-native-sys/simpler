@@ -858,6 +858,19 @@ class TestTaskArgs:
         assert args.tensor_count() == 0
         assert len(args) == 1
 
+    def test_dispatch_slots_preserve_mixed_argument_indices(self):
+        args = TaskArgs()
+        host = _fork_ref(0x2000, (4,), DataType.INT32)
+        args.add_tensor(host, transfer=TensorTransfer.H2D)
+        args.add_tensor(host, transfer=TensorTransfer.NONE)
+        args.add_tensor(_remote_arg_tensor((4,), 4, address_space=AddressSpace.DEVICE))
+        args.add_tensor(host, transfer=TensorTransfer.MAP)
+        assert args._host_control_slots() == [1, 3]
+        assert args._device_reference_slots() == [2]
+        args.clear()
+        assert args._host_control_slots() == []
+        assert args._device_reference_slots() == []
+
     def test_replay_snapshot_is_independent_of_builder(self):
         backing = wrap_device_malloc(0x1000, 32, mint_owner_instance_id(), next(_REF_BID), "L2")
         view = backing.tensor((3,), DataType.INT32, strides=(2,), byte_offset=4)
