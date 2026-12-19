@@ -113,8 +113,7 @@ struct OrchestratorState {
 #endif
 
     // === GM HEAP (for output buffers) ===
-    void *gm_heap_base;     // Base address of GM heap
-    uint64_t gm_heap_size;  // Total size of GM heap (all rings)
+    void *gm_heap_base;  // Base address of GM heap
 
     // === FATAL ERROR ===
     // Fatal error flag (single-thread access by orchestrator, no atomic needed)

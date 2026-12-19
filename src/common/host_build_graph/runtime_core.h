@@ -47,15 +47,6 @@ struct AICoreCompletionMailbox;
 // Runtime Context
 // =============================================================================
 
-/**
- * Runtime execution mode
- */
-enum RuntimeMode {
-    MODE_EXECUTE = 0,    // Execute tasks on workers
-    MODE_SIMULATE = 1,   // Simulate task execution with cycle counting
-    MODE_GRAPH_ONLY = 2  // Build graph only, no execution
-};
-
 // Both are host-owned and reached only through the orchestration context, which
 // no device code sees.
 struct OrchOps;
@@ -116,9 +107,9 @@ struct RuntimeArenaLayout {
 /**
  * Runtime context
  *
- * A2A3/WSE publish this context with their full runtime arena. A5 uses a
- * host-local instance during orchestration; its device starts from the compact
- * task image and the independent resident scheduler bootstrap.
+ * A2/A3 and WSE publish this context with their full runtime arena.
+ * A5 uses OrchContext on the host and starts the device from a compact
+ * task image with a separate resident scheduler bootstrap.
  */
 struct RuntimeContext {
     // Components
@@ -128,11 +119,6 @@ struct RuntimeContext {
     SchedulerState *scheduler;
     AICoreCompletionMailbox *aicore_mailbox;
 
-    // Mode
-    RuntimeMode mode;
-
-    // Statistics
-    int64_t total_cycles;
     // Hidden alloc tasks the host orchestrator completed inline, published here by
     // rt_orchestration_done. The device-side executor folds this into its
     // completed_tasks_ progress counter so shutdown/profiling totals stay closed.
@@ -179,26 +165,9 @@ RuntimeArenaLayout runtime_reserve_layout(DeviceArena &arena, uint64_t task_capa
 RuntimeArenaLayout
 runtime_reserve_layout(DeviceArena &arena, uint64_t task_capacity, const ReadyQueueCapacities &ready_queue_capacities);
 
-/**
- * Phase 2 — write the data half of the runtime arena: standalone fields,
- * memset'd arena regions, sub-structure initializers, and SM-side device
- * pointers. The arena must already be committed (or attached); writes go
- * into arena.base() + sub-region offsets.
- *
- * `sm_dev_base` is a device address; we only store it (never dereference).
- * Safe to run on a host arena that owns a host mirror of the runtime image —
- * the resulting buffer is rtMemcpy-ready.
- *
- * Returns the RuntimeContext* that sits at layout.off_runtime within the arena.
- * Caller must follow up with runtime_wire_arena_pointers; the AICore-side count
- * fields are left untouched and must be filled by the AICPU at boot. Initializes
- * the scheduler only: the orchestrator is a host-owned object that the host-orch
- * path (run_host_orchestration) stands up on its own OrchContext, which no part
- * of this image reaches.
- */
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t sm_size
-);
+// Construct the copied header in a committed arena. The scheduler and
+// shared-memory handle are initialized on the device after pointer binding.
+RuntimeContext *runtime_init_data_from_layout(DeviceArena &arena, const RuntimeArenaLayout &layout);
 
 /**
  * Phase 3 — wire the arena-internal pointer fields that exist on both sides
@@ -229,11 +198,6 @@ void graph_record_wait_impl(OrchContext *ctx);
  * cleanup).
  */
 void runtime_destroy(RuntimeContext *rt, DeviceArena &arena);
-
-/**
- * Set execution mode
- */
-void runtime_set_mode(RuntimeContext *rt, RuntimeMode mode);
 
 // =============================================================================
 // Orchestration API (called by orchestration function)

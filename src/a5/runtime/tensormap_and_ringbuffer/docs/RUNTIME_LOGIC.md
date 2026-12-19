@@ -419,7 +419,7 @@ Key members:
 - `tensor_map`, `tensor_pool`: dependency tracking
 - `scope_tasks[]`, `scope_begins[]`, `scope_stack_top`: scope nesting stack (flat buffer partitioned by level)
 - `scheduler`: pointer to scheduler state (for Orch-side wiring helpers and ready queue access)
-- `gm_heap_base`, `gm_heap_size`: GM heap for output buffers
+- `gm_heap_base` points to the output heap. Each ring allocator holds its own capacity.
 - `wait_reach[CHIP_MAX_RING_DEPTH]`, `submit_seq`: per-slot frozen WAIT-ancestor bitmap plus its global submission sequence (`WaitReachEntry`, 16 B per slot), backing the step-5.5 bounded reduction. Orchestrator-private runtime-arena storage, never read by scheduler threads. Costs `16 B x window_size` per ring — **1 MiB** at the default 4 rings x 16384 slots, and linear in `runtime_env.ring_task_window` if a ring is enlarged.
 
 ### 7.2 Task Submission Flow (`OrchestratorState::submit_task`)
@@ -806,19 +806,24 @@ Built by the scheduler from `TaskDescriptor`:
 
 | Flag | Set by | Waited by | Purpose |
 | ---- | ------ | --------- | ------- |
-| `runtime_init_ready_` | Orchestrator thread | Scheduler threads | Runtime and SM handle initialized |
-| `orchestrator_done_` | Orchestrator thread | Scheduler threads when `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1` | Orchestration terminated; no further tasks can be submitted |
+| `runtime_init_ready_` | Orchestrator thread | Scheduler threads | Per-run reset and binding finished, or startup failed |
+| `orchestrator_done_` | Orchestrator thread | Scheduler threads when `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1` | Orchestration ended and no more tasks can be submitted |
 
 Profiling-subsystem init (`dump_args` / `pmu` / `dep_gen` / `chip_swimlane`) runs
 once in `SchedulerContext::init()` on the single-threaded cold path, before any
 scheduler/orchestrator thread starts — so it needs no cross-thread init
 handshake.
 
-Startup sequence:
+The device constructs the Runtime and its shared-memory handle once per
+arena instance. Each execution starts with the following steps.
 
-1. Orchestrator thread: create SM handle + runtime → set `runtime_init_ready_`
-2. Scheduler threads: wait for `runtime_init_ready_` → enter main loop
-3. Orchestrator thread: configure orchestrator-scheduler pointers → call orchestration function → set `orchestrator_done_`
+1. The Orchestrator resets the resident instance, binds the execution's
+   operations and core counts, and publishes `runtime_init_ready_`.
+2. Scheduler threads wait for this signal before using the instance. On a
+   startup error the Orchestrator also signals them, leaving a null runtime
+   so they skip dispatch and retire their cores.
+3. The Orchestrator runs the orchestration function and signals
+   `orchestrator_done_` when submission ends, including on a fatal error.
 
 With `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1`, scheduler threads still wait for
 `runtime_init_ready_` first, then additionally wait for `orchestrator_done_`

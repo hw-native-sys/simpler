@@ -262,13 +262,13 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
 
     std::memset(runtime_arena.base(), 0xA5, runtime_arena.total_size());
     std::vector<char> gm(static_cast<size_t>(total_heap));
-    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, sm, gm.data());
     ASSERT_NE(rt, nullptr);
 
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->tail.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->entries[0].seq.load(), 0);
-    EXPECT_EQ(rt->gm_heap_size, total_heap);
+    EXPECT_EQ(rt->orchestrator.gm_heap_base, gm.data());
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         EXPECT_EQ(layout.sizing.task_window_sizes[r], ws[r]);
         EXPECT_EQ(layout.sizing.heap_sizes[r], heaps[r]);
@@ -279,14 +279,14 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
         EXPECT_EQ(rt->scheduler.ring_sched_states[r].dep_pool.capacity, dep_caps[r]);
     }
     auto *original = rt;
-    rt->total_cycles = 99;
+    rt->pending_scope_mode = ScopeMode::MANUAL;
     rt->aicore_mailbox->head.store(7);
     rt->aicore_mailbox->tail.store(7);
     rt->aicore_mailbox->entries[0].seq.store(7);
-    rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    rt = runtime_init_instance(runtime_arena, layout, sm, gm.data());
     ASSERT_EQ(rt, original);
-    EXPECT_EQ(rt->total_cycles, 0);
-    EXPECT_EQ(rt->gm_heap_size, total_heap);
+    EXPECT_EQ(rt->pending_scope_mode, ScopeMode::AUTO);
+    EXPECT_EQ(rt->orchestrator.gm_heap_base, gm.data());
     EXPECT_EQ(rt->aicore_mailbox->head.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->tail.load(), 0);
     EXPECT_EQ(rt->aicore_mailbox->entries[0].seq.load(), 0);
@@ -303,7 +303,7 @@ TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
 
     char sm = 0;
     char gm = 0;
-    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
+    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, &sm, &gm), nullptr);
 
     OrchestratorState orch{};
     EXPECT_FALSE(orch.init_data_from_layout(layout.offsets.orch, runtime_arena, &sm, &gm, heaps, ws));

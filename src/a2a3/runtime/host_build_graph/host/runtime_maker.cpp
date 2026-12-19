@@ -857,7 +857,6 @@ int32_t run_host_orchestration(
     orch_bind_ops(&orch_ctx);
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
-    rt->mode = MODE_EXECUTE;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
     // arguments and runtime outputs are DEVICE tensors and cannot be read here.
     const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
@@ -1517,21 +1516,9 @@ extern "C" int bind_callable_to_runtime_impl(
     }
 
     const BindPhaseMark runtime_init_phase = bind_phase_begin();
-    // No SM base: the scheduler and sm_handle are device-written now, so nothing
-    // here stores one.
-    RuntimeContext *rt =
-        runtime_init_data_from_layout(host_arena, layout, MODE_EXECUTE, /*sm_dev_base=*/nullptr, sm_size);
-    if (rt == nullptr) {
-        LOG_ERROR("runtime_init_data_from_layout failed");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
+    RuntimeContext *rt = runtime_init_data_from_layout(host_arena, layout);
     rt->inline_completed_tasks = orch_rt.inline_completed_tasks;
     runtime_wire_arena_pointers(host_arena, layout, rt);
-    // Stash the layout inside the RuntimeContext image so the AICPU can recover
-    // every arena-internal offset after the copy. The runtime arena's device base
-    // does NOT travel — it is on the host Runtime (set_prebuilt_arena below),
-    // since the AICPU needs that pointer before it can dereference the image.
-    rt->prebuilt_layout = layout;
     record_bind_phase(HostPhaseKind::BindRuntimeInit, runtime_init_phase);
 
     if (plan->heap_bytes > heap_capacity) {

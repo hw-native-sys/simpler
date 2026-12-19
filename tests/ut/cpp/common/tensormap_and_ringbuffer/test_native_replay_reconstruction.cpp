@@ -154,7 +154,7 @@ TEST_F(NativeReplayReconstruction, ReplaysResetExecutionStateAfterSuccessfulAndA
             EXPECT_FALSE(runtime_reset_for_reuse(runtime, shared_base));
             runtime->gm_heap = user_heap.data();
             EXPECT_EQ(runtime->sm_handle->header->orch_error_code.load(), 9);
-            EXPECT_EQ(runtime->total_cycles, 99u);
+            EXPECT_EQ(runtime->pending_scope_mode, ScopeMode::MANUAL);
         }
         const uint64_t ticket = round == 0 ? 0 : 17;
         ASSERT_TRUE(runtime_reset_for_reuse(runtime, shared_base));
@@ -167,7 +167,6 @@ TEST_F(NativeReplayReconstruction, ReplaysResetExecutionStateAfterSuccessfulAndA
             EXPECT_EQ(queue->pop(), &next);
         }
         EXPECT_EQ(runtime->pending_scope_mode, ScopeMode::AUTO);
-        EXPECT_EQ(runtime->total_cycles, 0u);
         EXPECT_EQ(runtime->sm_handle->header->orch_error_code.load(), 0);
         EXPECT_EQ(runtime->sm_handle->header->sched_error_code.load(), 0);
         for (int ring = 0; ring < CHIP_MAX_RING_DEPTH; ++ring) {
@@ -180,7 +179,6 @@ TEST_F(NativeReplayReconstruction, ReplaysResetExecutionStateAfterSuccessfulAndA
         }));
 
         runtime->pending_scope_mode = ScopeMode::MANUAL;
-        runtime->total_cycles = 99;
         runtime->aicore_mailbox->head.store(17);
         runtime->aicore_mailbox->tail.store(12);
         runtime->sm_handle->header->orch_error_code.store(9);

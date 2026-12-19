@@ -1008,7 +1008,7 @@ TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUn
     auto *instance = fake_.instance;
     ASSERT_NE(instance, nullptr);
     ASSERT_TRUE(runtime_reset_for_reuse(instance, sm));
-    instance->total_cycles = 99;
+    instance->pending_scope_mode = ScopeMode::MANUAL;
     const auto bytes = fake_.runtime_arena->total_size();
     const std::vector<uint8_t> active(base, base + bytes);
 
@@ -1029,7 +1029,7 @@ TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUn
     EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(fake_.device_memset_count, 0);
     EXPECT_EQ(fake_.device_malloc_count, 0);
-    EXPECT_EQ(instance->total_cycles, 99u);
+    EXPECT_EQ(instance->pending_scope_mode, ScopeMode::MANUAL);
     EXPECT_EQ(std::memcmp(base, active.data(), bytes), 0);
 
     Runtime staged;

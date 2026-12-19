@@ -47,15 +47,6 @@
 // =============================================================================
 
 /**
- * Runtime execution mode
- */
-enum RuntimeMode {
-    MODE_EXECUTE = 0,    // Execute tasks on workers
-    MODE_SIMULATE = 1,   // Simulate task execution with cycle counting
-    MODE_GRAPH_ONLY = 2  // Build graph only, no execution
-};
-
-/**
  * Function-pointer ops table for runtime operations.
  *
  * The orchestration .so calls runtime functions through this table
@@ -160,16 +151,8 @@ struct RuntimeContext {
     SchedulerState scheduler;
     AICoreCompletionMailbox *aicore_mailbox;
 
-    // GM Heap for output buffers
+    // The bound heap must match the orchestrator's backing at reset.
     void *gm_heap;
-    uint64_t gm_heap_size;
-    bool gm_heap_owned;  // True if we allocated it
-
-    // Mode
-    RuntimeMode mode;
-
-    // Statistics
-    int64_t total_cycles;
 
     // Immutable geometry for per-execution reset.
     RuntimeArenaLayout prebuilt_layout;
@@ -196,7 +179,7 @@ RuntimeArenaLayout runtime_reserve_layout(
 // The instance is constructed once and expires with its arena.
 int runtime_create_instance(const RuntimeInstanceArgs &args);
 RuntimeContext *runtime_init_instance(
-    DeviceArenaView arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
+    DeviceArenaView arena, const RuntimeArenaLayout &layout, void *sm_dev_base, void *gm_heap_dev_base
 );
 
 // With exclusive access, check the selected backing and restart this invocation.
@@ -204,11 +187,6 @@ bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base);
 
 // Device-local ops and core counts are supplied by each execution.
 void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count);
-
-/**
- * Set execution mode
- */
-void runtime_set_mode(RuntimeContext *rt, RuntimeMode mode);
 
 // =============================================================================
 // Orchestration API (called by orchestration function)
