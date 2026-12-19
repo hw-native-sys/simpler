@@ -861,6 +861,12 @@ int32_t SchedulerContext::try_early_dispatch(
     //     regular ready_queues) strictly precedes early — there is no real ready task
     //     to delay only when every normal queue is drained.
     if (pmu_active || !tracker.has_any_free_slot()) return 0;
+    if (sched_->early_sync_start_queue.size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::MIX)].size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::AIC)].size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::AIV)].size() == 0) {
+        return 0;
+    }
     for (int s = 0; s < NUM_RESOURCE_SHAPES; s++) {
         if (sched_->ready_sync_queues[s].size() > 0 || sched_->ready_queues[s].size() > 0) return 0;
     }
