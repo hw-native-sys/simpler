@@ -226,6 +226,14 @@ int finalize_run(void *ctx, void *runtime, int) {
     return g_finalize_rc[slot];
 }
 
+int finalize_with_transient_failure(void *ctx, void *storage, int delivery) {
+    const int rc = finalize_run(ctx, storage, delivery);
+    const uint64_t tag = rc ? kNativeRunContextMagic : 0;
+    std::memcpy(storage, &tag, sizeof(tag));
+    g_finalize_rc[slot_of(storage)] = 0;
+    return rc;
+}
+
 int supports_successor(void *) { return g_supports_successor ? 1 : 0; }
 
 int validate_context(void *) {
@@ -341,7 +349,7 @@ ChipStorageTaskArgs device_args() {
 }
 
 template <typename Finish>
-void expect_last_use_notification(ChipRun &run, Finish finish) {
+void expect_last_use_notification(ChipRun &run, Finish finish, const char *failure = nullptr) {
 #if defined(__linux__) && defined(__GLIBCXX__)
     {
         std::lock_guard<std::mutex> lock(resource_wait_entry_mu);
@@ -389,14 +397,25 @@ void expect_last_use_notification(ChipRun &run, Finish finish) {
     EXPECT_EQ(notifications, 1);
     resource_wait_condition.store(nullptr, std::memory_order_release);
     EXPECT_TRUE(entered);
-    EXPECT_TRUE(completed);
-    EXPECT_EQ(wait_error, nullptr);
+    if (failure) {
+        EXPECT_FALSE(completed);
+        ASSERT_NE(wait_error, nullptr);
+        try {
+            std::rethrow_exception(wait_error);
+        } catch (const std::runtime_error &error) {
+            EXPECT_NE(std::string(error.what()).find(failure), std::string::npos) << error.what();
+        }
+    } else {
+        EXPECT_TRUE(completed);
+        EXPECT_EQ(wait_error, nullptr);
+    }
     // Real wait rc0 is a notification/spurious wake, never deadline expiry.
     // The predicate loop remains responsible for accepting only checked release.
     EXPECT_EQ(resource_wait_return.load(std::memory_order_acquire), 0);
 #else
     finish();
-    EXPECT_TRUE(run.wait_until(ChipRun::Clock::now()));
+    if (failure) EXPECT_THROW(run.wait_until(ChipRun::Clock::now()), std::runtime_error);
+    else EXPECT_TRUE(run.wait_until(ChipRun::Clock::now()));
 #endif
 }
 
@@ -3352,4 +3371,470 @@ TEST(ChipRunLaneTest, LatePreparationAuthorizationCannotReviveAbandonedRun) {
     EXPECT_FALSE(run.launched());
     lane.close();
     worker.finalize();
+}
+
+TEST(ChipRunLaneTest, SurvivingHandleAfterRefusedLaneDestructionDoesNotDereferenceNullWorker) {
+    ChipWorker worker;
+    prime_worker(worker);
+    auto lane = std::make_unique<ChipRunLane>(worker);
+    ChipRun run = submit(*lane, 101, 0);
+    ASSERT_TRUE(run.launched());
+
+    int context = 0;
+    worker.device_ctx_ = &context;
+    worker.validate_execution_context_fn_ = validate_context;
+    g_context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+
+    lane.reset();
+
+    EXPECT_TRUE(run.done());
+    try {
+        (void)run.wait_until(ChipRun::Deadline::max());
+        FAIL() << "expected poisoned error from detached surviving handle";
+    } catch (const std::runtime_error &err) {
+        EXPECT_NE(std::string(err.what()).find("poisoned"), std::string::npos);
+        EXPECT_NE(std::string(err.what()).find("-1003"), std::string::npos);
+    }
+
+    g_context_rc = 0;
+    worker.cleanup_native_runs_noexcept();
+    worker.device_ctx_ = nullptr;
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CallerOwnedSurvivingHandleWakesAndRefusesAfterLaneDestruction) {
+    enum class Exit { Destroy, Detach, PoisonThenDetach };
+    for (auto mode : {Exit::Destroy, Exit::Detach, Exit::PoisonThenDetach}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        ChipWorker worker;
+        prime_capture_worker(worker);
+        ChipRun model;
+        worker.submit_caller_owned_run(1, device_args(), CallConfig{}, reinterpret_cast<void *>(1), model);
+        if (mode == Exit::PoisonThenDetach) {
+            g_launch_rc[0] = -71;
+            (void)worker.run_lane_->submit(
+                1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, ChipRunOwner::FrameworkObserver
+            );
+            g_launch_rc[0] = 0;
+            ASSERT_TRUE(worker.run_lane_->poisoned());
+        }
+        const char *failure = mode == Exit::Destroy ? "caller-owned" : mode == Exit::Detach ? "detached" : "-71";
+        expect_last_use_notification(
+            model,
+            [&] {
+                if (mode != Exit::Destroy) worker.run_lane_->detach_after_failed_teardown(nullptr);
+                worker.run_lane_.reset();
+            },
+            failure
+        );
+        EXPECT_THROW(model.wait_until(ChipRun::Clock::now()), std::runtime_error);
+        EXPECT_FALSE(model.done());
+        EXPECT_TRUE(model.owner_recovery_required());
+        EXPECT_THROW(model.finalize_after_last_use(), std::runtime_error);
+        int ctx = 0;
+        worker.device_ctx_ = &ctx;
+        worker.cleanup_native_runs_noexcept();
+        worker.device_ctx_ = nullptr;
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, CallerStreamSubmitRollsBackAfterPredecessorFailure) {
+    for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
+        for (int depth : {1, 2}) {
+            SCOPED_TRACE(static_cast<int>(owner));
+            SCOPED_TRACE(depth);
+            ChipWorker worker;
+            prime_capture_worker(worker, depth);
+            ChipRun first =
+                worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
+            ASSERT_TRUE(first.launched());
+            g_completion_wait_rc = -42;
+            try {
+                (void)worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
+                FAIL() << "expected refusal before caller-stream launch";
+            } catch (const RunPreparationRefused &error) {
+                EXPECT_NE(std::string(error.what()).find("-42"), std::string::npos);
+            }
+            const auto retained = owner == ChipRunOwner::FrameworkObserver ? 1u : 0u;
+            EXPECT_TRUE(worker.run_lane_->poisoned());
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "prepare0"), 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "prepare1"), depth - 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), depth - 1);
+            EXPECT_EQ(worker.native_runs_.size(), retained);
+            EXPECT_EQ(g_span_borrows.size(), retained);
+
+            g_completion_wait_rc = 0;
+            worker.run_lane_->close(false);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), depth - 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch1"), 0);
+            EXPECT_TRUE(g_span_borrows.empty());
+            EXPECT_TRUE(worker.native_runs_.empty());
+            worker.finalize();
+        }
+    }
+}
+
+TEST(ChipRunLaneTest, CallerStreamRollbackRetainsBorrowUntilCheckedRetry) {
+    for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
+        SCOPED_TRACE(static_cast<int>(owner));
+        ChipWorker worker;
+        prime_capture_worker(worker, 2);
+        ChipRun first = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
+        ASSERT_TRUE(first.launched());
+        g_completion_wait_rc = -42;
+        worker.finalize_run_fn_ = finalize_with_transient_failure;
+        g_finalize_rc[1] = -99;
+        try {
+            (void)worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
+            FAIL() << "expected failure when rollback leaves a live preparation";
+        } catch (const RunPreparationRefused &) {
+            FAIL() << "a live preparation still owns the inputs";
+        } catch (const std::runtime_error &err) {
+            EXPECT_NE(std::string(err.what()).find("-42"), std::string::npos);
+            EXPECT_NE(std::string(err.what()).find("-99"), std::string::npos);
+        }
+        EXPECT_TRUE(worker.run_lane_->poisoned());
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 1);
+        EXPECT_EQ(g_span_borrows.size(), owner == ChipRunOwner::FrameworkObserver ? 2u : 1u);
+        g_completion_wait_rc = 0;
+        worker.run_lane_->close(false);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 2);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch1"), 0);
+        EXPECT_TRUE(g_span_borrows.empty());
+        EXPECT_TRUE(worker.native_runs_.empty());
+        try {
+            (void)first.wait_until(ChipRun::Deadline::max());
+            FAIL() << "predecessor completion error was lost";
+        } catch (const std::runtime_error &err) {
+            EXPECT_NE(std::string(err.what()).find("-42"), std::string::npos);
+        }
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, CallerStreamSubmitKeepsLaunchJoinedDuringFailingDrain) {
+    for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
+        SCOPED_TRACE(static_cast<int>(owner));
+        ChipWorker worker;
+        prime_capture_worker(worker, 2);
+        ChipRun first = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
+        ASSERT_TRUE(first.launched());
+        bool can_join = false;
+        worker.device_ctx_ = &can_join;
+        worker.supports_joined_native_launch_fn_ = [](void *ctx) {
+            return std::exchange(*static_cast<bool *>(ctx), true) ? 1 : 0;
+        };
+        g_completion_wait_rc = -42;
+        ChipRun second;
+        EXPECT_NO_THROW(
+            second = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1))
+        );
+        g_completion_wait_rc = 0;
+        worker.device_ctx_ = nullptr;
+        EXPECT_TRUE(second.launched());
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch1"), 1);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 0);
+        worker.run_lane_->close(false);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 1);
+        EXPECT_THROW((void)second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, WaitUntilClampsLargeFiniteCallerBudgetWithoutIntOverflow) {
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    int context = 0;
+    worker.device_ctx_ = &context;
+    static std::vector<int32_t> observed_timeouts;
+    static std::atomic<uint64_t> credit_generation{1};
+    observed_timeouts.clear();
+    credit_generation.store(1, std::memory_order_release);
+    worker.credit_generation_fn_ = [](void *) {
+        return credit_generation.load(std::memory_order_acquire);
+    };
+    worker.credit_wait_fn_ = [](void *, uint64_t, int32_t timeout_ms) {
+        observed_timeouts.push_back(timeout_ms);
+        credit_generation.fetch_add(1, std::memory_order_acq_rel);
+        g_launch_rc[0] = 0;
+        g_complete[0] = true;
+        return 0;
+    };
+
+    g_launch_rc[0] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    {
+        ChipRunLane lane(worker);
+        ChipRun run = submit(lane, 101, 0);
+        ASSERT_FALSE(run.launched());
+        const auto huge_deadline = ChipRun::Clock::now() + std::chrono::milliseconds((int64_t{1} << 32) + 500);
+        ASSERT_TRUE(run.wait_until(huge_deadline));
+        ASSERT_EQ(observed_timeouts.size(), 1u);
+        EXPECT_GT(observed_timeouts.front(), 500);
+    }
+
+    worker.device_ctx_ = nullptr;
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CallerStreamPartialLaunchMissingProofStaysPoisonedNotPreparedRefusal) {
+    // Subcase A: default Lane owner launch failure poisons lane and does not wrap as RunPreparationRefused.
+    {
+        ChipWorker worker;
+        prime_capture_worker(worker, 1);
+        g_launch_rc[0] = -6;
+        g_poll_rc[0] = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+        try {
+            (void)worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
+            FAIL() << "expected a terminal launch error";
+        } catch (const RunPreparationRefused &) {
+            FAIL() << "missing no-submission proof must not wrap launch error as RunPreparationRefused";
+        } catch (const std::runtime_error &err) {
+            EXPECT_NE(std::string(err.what()).find("-6"), std::string::npos);
+        }
+        EXPECT_TRUE(worker.run_lane_->poisoned());
+        EXPECT_THROW(worker.run_lane_->close(), std::runtime_error);
+        worker.finalize();
+    }
+
+    // Subcase B: FrameworkObserver caller_stream launch failure keeps carrier live in fifo for close(false) recovery.
+    {
+        ChipWorker worker;
+        prime_capture_worker(worker, 1);
+        g_launch_rc[0] = -6;
+        g_finalize_rc[0] = -99;
+        try {
+            (void)worker.run_lane_->submit(
+                1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1), nullptr,
+                ChipRunOwner::FrameworkObserver
+            );
+            FAIL() << "expected a terminal launch error";
+        } catch (const RunPreparationRefused &) {
+            FAIL() << "FrameworkObserver partial launch must not retire or wrap as RunPreparationRefused";
+        } catch (const std::runtime_error &err) {
+            EXPECT_NE(std::string(err.what()).find("-6"), std::string::npos);
+        }
+        EXPECT_TRUE(worker.run_lane_->poisoned());
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 0);
+        EXPECT_EQ(worker.native_runs_.size(), 1u);
+
+        g_launch_rc[0] = 0;
+        g_finalize_rc[0] = 0;
+        worker.run_lane_->close(false);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+        EXPECT_TRUE(worker.native_runs_.empty());
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, FrameworkHandlesSurviveLaneDestructionWithoutNullWorkerDereference) {
+    // Subcase A: retire_framework(false) after close finalized a framework run without transferring it.
+    {
+        ChipWorker worker;
+        prime_worker(worker, 1);
+        enable_framework_transfer(worker);
+        auto lane = std::make_unique<ChipRunLane>(worker);
+        auto run = submit_framework(*lane);
+        g_complete[0] = true;
+        lane.reset();
+        EXPECT_FALSE(run.framework_transferred());
+        EXPECT_THROW((void)run.retire_framework(false), std::runtime_error);
+        worker.finalize();
+    }
+
+    // Subcase B: wait_until() on an already-transferred framework handle after lane destruction.
+    {
+        ChipWorker worker;
+        prime_worker(worker, 1);
+        enable_framework_transfer(worker);
+        auto lane = std::make_unique<ChipRunLane>(worker);
+        auto run = submit_framework(*lane);
+        g_complete[0] = true;
+        ASSERT_TRUE(run.retire_framework(false));
+        ASSERT_TRUE(run.framework_transferred());
+        lane.reset();
+        EXPECT_NO_THROW(run.prepare_front());
+        EXPECT_NO_THROW(run.activate());
+        EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, ConcurrentCloseRefusesAdmissionWhileClosingCreditGate) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker, 1);
+    int context = 0;
+    worker->device_ctx_ = &context;
+
+    static std::promise<void> *g_gate_entered = nullptr;
+    static std::shared_future<void> *g_release_gate = nullptr;
+    static std::atomic<bool> g_gate_signaled{false};
+    std::promise<void> gate_entered;
+    auto entered = gate_entered.get_future();
+    std::promise<void> release_gate;
+    auto release = release_gate.get_future().share();
+    g_gate_entered = &gate_entered;
+    g_release_gate = &release;
+    g_gate_signaled.store(false, std::memory_order_release);
+    worker->credit_cancel_fn_ = [](void *) {
+        if (g_gate_entered != nullptr && !g_gate_signaled.exchange(true, std::memory_order_acq_rel)) {
+            g_gate_entered->set_value();
+        }
+        if (g_release_gate != nullptr) g_release_gate->wait();
+    };
+    worker->run_lane_ = std::make_unique<ChipRunLane>(*worker);
+
+    std::atomic<bool> close_threw{false};
+    std::thread closer([&] {
+        try {
+            worker->run_lane_->close();
+        } catch (const std::runtime_error &) {
+            close_threw.store(true, std::memory_order_release);
+        }
+    });
+    struct CloserGuard {
+        std::promise<void> *release_promise{nullptr};
+        bool released{false};
+        std::thread *thread{nullptr};
+        ~CloserGuard() {
+            if (release_promise != nullptr && !released) release_promise->set_value();
+            if (thread != nullptr && thread->joinable()) thread->join();
+            g_gate_entered = nullptr;
+            g_release_gate = nullptr;
+        }
+    } closer_guard{&release_gate, false, &closer};
+    ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    ChipRun model;
+    EXPECT_THROW(
+        worker->submit_caller_owned_run(1, device_args(), CallConfig{}, reinterpret_cast<void *>(1), model),
+        std::runtime_error
+    );
+    EXPECT_THROW((void)submit(*worker->run_lane_, 101, 0), RunPreparationRefused);
+    EXPECT_THROW(
+        (void)worker->run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr), std::runtime_error
+    );
+    release_gate.set_value();
+    closer_guard.released = true;
+    closer.join();
+
+    EXPECT_FALSE(close_threw.load(std::memory_order_acquire));
+    EXPECT_THROW((void)submit(*worker->run_lane_, 102, 1), RunPreparationRefused);
+    worker->credit_cancel_fn_ = nullptr;
+    worker->device_ctx_ = nullptr;
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, CallerStreamSubmitKeepsRunThatEndedDuringCreditWait) {
+    ChipWorker worker;
+    prime_capture_worker(worker, 1);
+    ChipRun pending;
+    worker.device_ctx_ = &pending;
+    worker.credit_generation_fn_ = [](void *) -> uint64_t {
+        return 1;
+    };
+    worker.credit_wait_fn_ = [](void *ctx, uint64_t, int32_t) {
+        auto &run = *static_cast<ChipRun *>(ctx);
+        g_launch_rc[0] = 0;
+        g_complete[0] = true;
+        EXPECT_TRUE(run.done());
+        EXPECT_TRUE(run.execution_ended());
+        return 0;
+    };
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+    g_launch_rc[0] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+
+    ChipRun run =
+        worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1), &pending);
+    EXPECT_TRUE(run.launched());
+    EXPECT_TRUE(run.execution_ended());
+    EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+    worker.run_lane_->close();
+    worker.device_ctx_ = nullptr;
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CloseDuringCreditWaitKeepsAnAlreadyLaunchedSubmission) {
+    enum class Order { Launched, SubmitFirst, DrainFirst, RetryRollback };
+    for (auto order : {Order::Launched, Order::SubmitFirst, Order::DrainFirst, Order::RetryRollback}) {
+        SCOPED_TRACE(static_cast<int>(order));
+        struct Gate {
+            Order order;
+            ChipRunLane *lane;
+            ChipRun pending;
+            std::promise<void> parked;
+            std::promise<void> closing;
+            std::promise<void> returned;
+        } gate{};
+        gate.order = order;
+        ChipWorker worker;
+        prime_capture_worker(worker, 1);
+        worker.device_ctx_ = &gate;
+        worker.credit_generation_fn_ = [](void *) -> uint64_t {
+            return 1;
+        };
+        worker.credit_wait_fn_ = [](void *ctx, uint64_t, int32_t) {
+            auto &g = *static_cast<Gate *>(ctx);
+            if (g.order == Order::Launched || g.order == Order::SubmitFirst) g_launch_rc[0] = 0;
+            if (g.order == Order::Launched) g.pending.activate();
+            g.parked.set_value();
+            EXPECT_EQ(g.closing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            return 0;
+        };
+        worker.credit_cancel_fn_ = [](void *ctx) {
+            auto &g = *static_cast<Gate *>(ctx);
+            // Drain while the submitter is still outside the lane mutex.
+            if (g.order == Order::DrainFirst) EXPECT_NO_THROW(g.lane->drain());
+            if (g.order == Order::RetryRollback) EXPECT_THROW(g.lane->drain(), std::runtime_error);
+            g.closing.set_value();
+            EXPECT_EQ(g.returned.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        };
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        gate.lane = worker.run_lane_.get();
+        if (order == Order::RetryRollback) {
+            g_finalize_rc[0] = -99;
+            worker.finalize_run_fn_ = finalize_with_transient_failure;
+        }
+        g_launch_rc[0] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+        auto submitted = std::async(std::launch::async, [&] {
+            ChipRun handle;
+            auto submit_stream = [&] {
+                return worker.run_lane_->submit(
+                    1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1), &gate.pending
+                );
+            };
+            if (order == Order::Launched) {
+                EXPECT_NO_THROW(handle = submit_stream());
+            } else if (order == Order::RetryRollback) {
+                try {
+                    (void)submit_stream();
+                    ADD_FAILURE() << "rollback failure was lost";
+                } catch (const std::runtime_error &err) {
+                    EXPECT_NE(std::string(err.what()).find("closing"), std::string::npos);
+                    EXPECT_NE(std::string(err.what()).find("-99"), std::string::npos);
+                }
+            } else {
+                EXPECT_THROW((void)submit_stream(), RunPreparationRefused);
+            }
+            gate.returned.set_value();
+            return handle;
+        });
+        EXPECT_EQ(gate.parked.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        worker.run_lane_->close(order != Order::RetryRollback);
+        auto handle = submitted.get();
+        worker.device_ctx_ = nullptr;
+        const bool launch = order == Order::Launched;
+        EXPECT_EQ(gate.pending.launched(), launch);
+        if (launch) {
+            EXPECT_TRUE(handle.launched());
+            EXPECT_TRUE(handle.wait_until(ChipRun::Clock::now()));
+        } else {
+            EXPECT_FALSE(gate.pending.owner_recovery_required());
+            EXPECT_TRUE(g_span_borrows.empty());
+        }
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), order == Order::RetryRollback ? 2 : 1);
+        EXPECT_TRUE(worker.native_runs_.empty());
+        worker.finalize();
+    }
 }
