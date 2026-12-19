@@ -115,6 +115,7 @@ bool DmaTrace::write(std::ostream &out) const {
         if (e.phase == DmaPhase::Submit) {
             const auto &t = e.transfer;
             out << ",\"slot\":" << e.event.slot;
+            if (t.tag_id != DmaUntagged) out << ",\"tag_id\":" << t.tag_id;
             if (e.src_core == GLOBAL_MEMORY) out << ",\"src_gm_domain_id\":" << gm_domain_id;
             else out << ",\"src_core\":" << e.src_core << ",\"src_device_id\":" << e.src_device;
             out << ",\"dst_core\":" << e.dst_core << ",\"dst_device_id\":" << e.dst_device;

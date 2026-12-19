@@ -864,7 +864,11 @@ static void execute_pe(WseRun *run) {
                 wse::BarrierKind::KERNEL, wse::BarrierEventPhase::BEGIN, worker, plan.ref, work.block, 0, ordinal,
                 work.thread_num
             );
-            wse_invoke_pe_kernel(run->application_base, core, pe, plan.ref, work.block, plan.entry, args);
+            {
+                wse::CollectiveWork collective;
+                context.collective = &collective;
+                wse_invoke_pe_kernel(run->application_base, core, pe, plan.ref, work.block, plan.entry, args);
+            }
             run->barrier_event(
                 wse::BarrierKind::KERNEL, wse::BarrierEventPhase::END, worker, plan.ref, work.block, 0, ordinal,
                 work.thread_num

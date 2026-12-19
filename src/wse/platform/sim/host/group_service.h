@@ -54,7 +54,8 @@ private:
     void collect_dead_members(uint32_t index = UINT32_MAX) noexcept;
     void unlock() noexcept;
     void wake() noexcept;
-    void wait(uint32_t id, uint64_t epoch, const struct timespec &deadline, const Key &key);
+    void
+    wait(uint32_t id, uint64_t epoch, const struct timespec &deadline, const Key &key, uint32_t source = UINT32_MAX);
     void fail(Slot &, const char *) noexcept;
     Slot &slot(uint32_t index) const;
     uint32_t resource(uint32_t device, uint32_t id) const;
@@ -95,6 +96,7 @@ private:
     uint32_t rank(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
     void sync(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
     void depart(uint64_t task, uint32_t group_mask, uint32_t core, uint32_t pe);
+    void descriptor_ready(uint64_t task, uint32_t id, uint32_t rank, uint64_t epoch, bool publish);
     void trace(
         uint64_t task, const char *phase, const Binding &binding, uint64_t epoch, uint32_t rank, uint64_t stamp,
         const char *error = nullptr

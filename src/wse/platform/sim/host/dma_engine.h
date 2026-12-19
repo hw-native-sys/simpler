@@ -41,6 +41,8 @@ public:
     void unbind() noexcept;
 
 private:
+    MemoryWindow sram_window(uint32_t device, uint32_t core) const;
+    DmaEvent push(uint32_t pe, const DmaPush &request, const DmaRoutes &routes);
     DmaEvent submit(uint32_t pe, const DmaTransfer &transfer);
     bool completed(DmaEvent event) const;
     void wait(DmaEvent event);

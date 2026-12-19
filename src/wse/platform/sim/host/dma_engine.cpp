@@ -75,8 +75,52 @@ DmaPort DmaEngine::port() {
         },
         [](void *self, DmaEvent event) {
             static_cast<DmaEngine *>(self)->release(event);
+        },
+        [](void *self, uint32_t device, uint32_t core) {
+            return static_cast<DmaEngine *>(self)->sram_window(device, core);
+        },
+        [](void *self, uint32_t pe, const DmaPush &request, const DmaRoutes &routes) {
+            return static_cast<DmaEngine *>(self)->push(pe, request, routes);
         }
     };
+}
+
+MemoryWindow DmaEngine::sram_window(uint32_t device, uint32_t core) const {
+    if (device / domain_width_ == windows_[core_].device_id / domain_width_)
+        for (const auto &w : windows_)
+            if (w.device_id == device && w.owner % cores_ == core) return {w.base, w.bytes};
+    throw std::out_of_range("unmapped WSE collective endpoint");
+}
+
+DmaEvent DmaEngine::push(uint32_t pe, const DmaPush &q, const DmaRoutes &routes) {
+    const DmaReceiver *match = nullptr;
+    for (size_t i = 0; i < routes.count; ++i) {
+        const auto &candidate = routes.entries[i];
+        if (candidate.group_id == q.group_id && candidate.device == q.device && candidate.core == q.core) {
+            match = &candidate;
+            break;
+        }
+    }
+    if (!match) throw std::invalid_argument("unmapped WSE DMA group receiver");
+    const auto &target = *match;
+    const uint64_t origin = target.origin ? *target.origin : 0;
+    const auto index = target.lookup(q.tag_id);
+    const auto local = windows_[core_];
+    const auto remote = sram_window(q.device, q.core);
+    const auto offset = q.inbox ? target.scratch.offset : target.tags[index].dst_offset;
+    const auto size = q.inbox ? target.scratch.bytes : target.capacities[index];
+    if (origin > remote.bytes || offset > remote.bytes - origin || !q.bytes)
+        throw std::out_of_range("invalid WSE DMA receiver window");
+    const auto base = origin + offset;
+    if (base > remote.bytes || size > remote.bytes - base || q.displacement > size || q.bytes > size - q.displacement ||
+        !fits({local.base, local.bytes}, q.src, 1, q.bytes, 0))
+        throw std::out_of_range("WSE DMA push exceeds source or tagged destination");
+    const auto dst = remote.base + base + q.displacement;
+    if (remote.base == local.base) {
+        std::memmove(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(q.src), q.bytes);
+        return {};
+    }
+    return submit(pe, {dst, q.src, 1, q.bytes, q.bytes, q.bytes, 0, 0, q.tag_id});
 }
 
 void DmaEngine::bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer) {
