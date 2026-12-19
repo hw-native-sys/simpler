@@ -130,6 +130,7 @@ def layout(capacity):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
@@ -168,10 +169,10 @@ class Binding:
             plan.fence()
             for slot, consumers in enumerate(DOWN_GROUPS):
                 plan.expert(self, 48, consumers, slot=slot, peers=self.publish_peers[slot])
-        return plan.register(worker, {entry: program.core for entry in program.entries})
+        return plan.register(self, worker, {entry: program.core for entry in program.entries})
 
     def launch(self, orch, submission, config, *, dependencies=()):
-        return submission.launch(orch, config, dependencies)
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         result = {}
@@ -380,6 +381,7 @@ def prepare(  # noqa: PLR0912
     for metadata_endpoint, record in zip(metadata, records, strict=True):
         _upload(worker, metadata_endpoint, struct.pack("<" + "Q" * len(record), *record))
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),

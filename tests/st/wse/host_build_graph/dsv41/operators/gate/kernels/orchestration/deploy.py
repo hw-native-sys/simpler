@@ -97,6 +97,7 @@ def layout(capacity, external_rows):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
@@ -129,10 +130,10 @@ class Binding:
         plan.fence()
         plan.gather(self.dispatch)
         plan.expert(self, 43, range(120), writes=(0, 3))
-        return plan.register(worker, {entry: program.core for entry in program.entries})
+        return plan.register(self, worker, {entry: program.core for entry in program.entries})
 
     def launch(self, orch, submission, config, *, dependencies=()):
-        return submission.launch(orch, config, dependencies)
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         return dict(
@@ -268,6 +269,7 @@ def prepare(  # noqa: PLR0912
         local_barriers=True,
     )
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),

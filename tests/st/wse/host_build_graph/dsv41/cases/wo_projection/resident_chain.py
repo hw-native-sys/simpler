@@ -100,7 +100,8 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
         pto = None
         programs = {}
         for name, module in (("wo_input", input_program), ("wo_projection", wo_program), ("hc_ffn", hc_program)):
-            programs[name] = module.build(platform, build_dir=work / "build" / name, pto_isa_root=pto).register(worker)
+            program = module.build(platform, build_dir=work / "build" / name, pto_isa_root=pto)
+            programs[name] = program if name == "wo_input" else program.register(worker)
         worker.init()
         assert ARENAS["wo_input"] + WI.ARENA <= ARENAS["wo_projection"]
         assert ARENAS["wo_projection"] + WO.ARENA <= ARENAS["hc_ffn"]
@@ -131,7 +132,8 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                 pto_isa_root=pto,
                 device_ids=device_ids,
             )
-            first_run = first.launch(programs["wo_input"], config=configs["wo_input"])
+            submission = first.register(worker, programs["wo_input"])
+            first_run = first.launch(submission, config=configs["wo_input"])
             resident = first.resident_outputs(first_run)
             assert len(resident["codes"]["endpoints"]) == len(resident["scales"]["endpoints"]) == 64
             # The first round exercises an already completed RunHandle. The
@@ -150,6 +152,7 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
                 device_ids=device_ids,
             )
             first_run.wait(timeout=600)
+            worker.unregister(submission.handle)
             packed = _collect(first, first_run, {"codes": ("u1", (8, 4096)), "scales": ("u1", (8, 128))})
             expected_packed = input_golden.reference(original)
             for name in ("codes", "scales"):

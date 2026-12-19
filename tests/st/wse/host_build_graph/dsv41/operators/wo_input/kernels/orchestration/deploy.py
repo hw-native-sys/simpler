@@ -44,7 +44,8 @@ class Deployment:
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
-    dependencies: tuple = ()
+    input_dependencies: tuple = ()
+    deferred_input: bool = False
     gather: object = None
 
     def register(self, worker, program):
@@ -66,7 +67,7 @@ class Deployment:
                             )
                         )
                 chip.add(phase, blocks, writes=(0, 2), groups=8)
-        return plan.register(worker, {27: program.core, 28: program.core})
+        return plan.register(self, worker, {27: program.core, 28: program.core})
 
     def output_bindings(self):
         return {
@@ -92,8 +93,10 @@ class Deployment:
             for name, records in self.outputs.items()
         }
 
-    def launch_into(self, orch, submission, config):
-        return submission.launch(orch, config, self.dependencies)
+    def launch_into(self, orch, submission, config, *, dependencies=()):
+        if self.deferred_input and not dependencies:
+            raise ValueError("WO Input requires fresh producer dependencies")
+        return submission.launch(self, orch, config, dependencies)
 
     def launch(self, submission, *, config=None):
         return self.worker.submit(
@@ -263,7 +266,7 @@ def prepare(  # noqa: PLR0912
         outputs,
         cursor,
         tuple(device_ids),
-        dependencies=tuple(dependencies),
+        input_dependencies=tuple(dependencies),
     )
     if edges:
         result.transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)

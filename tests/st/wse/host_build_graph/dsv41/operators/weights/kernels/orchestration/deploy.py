@@ -102,7 +102,7 @@ class Deployment:
                         )
                     )
                 plan.chips[child].add(kernel, blocks, writes=(0, 2), groups=4)
-        return plan.register(worker, {kernel: program.core})
+        return plan.register(self, worker, {kernel: program.core})
 
     @property
     def weight(self):
@@ -149,12 +149,12 @@ class Deployment:
         )
 
     def launch_into(self, orch, submission, config=None, *, dependencies=(), producer_dependencies=()):
-        ready = (*producer_dependencies, *dependencies, *self.input_dependencies)
-        if any(not isinstance(handle, TaskHandle) for handle in ready):
+        ready = (*producer_dependencies, *dependencies)
+        if any(not isinstance(handle, TaskHandle) for handle in (*ready, *self.input_dependencies)):
             raise TypeError("weights dependencies must be actual native TaskHandles")
         if self.deferred_input and not producer_dependencies:
             raise ValueError("weights producer stage requires explicit producer TaskHandles")
-        return submission.launch(orch, config or CallConfig(), ready)
+        return submission.launch(self, orch, config or CallConfig(), ready)
 
     def launch(self, submission, *, config=None):
         return self.worker.submit(lambda orch, _args, _config: self.launch_into(orch, submission, config))

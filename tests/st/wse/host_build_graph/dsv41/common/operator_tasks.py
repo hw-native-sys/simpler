@@ -78,10 +78,12 @@ class Device:
             raise ValueError("invalid native operator stage")
         if groups and len({core for core, _, _ in blocks}) != count:
             raise ValueError("a Group task needs distinct Cores")
+        if any(type(i) is not int or not 0 <= i < nt for i in writes) or len(set(writes)) != len(writes):
+            raise ValueError("invalid writable operand indices")
         mask = sum(1 << index for index in writes)
         rows = []
         for core, tensors, scalars in blocks:
-            if len(tensors) != nt or len(scalars) != ns or not 0 <= core < 30:
+            if len(tensors) != nt or len(scalars) != ns or type(core) is not int or not 0 <= core < 30:
                 raise ValueError("inconsistent Block signature or placement")
             keys = []
             for index, tensor in enumerate(tensors):
@@ -100,6 +102,9 @@ class Device:
             identity, _, shape, strides, dtype = key
             if len(shape) != 1 or strides != (1,) or dtype != DataType.UINT8.value:
                 raise ValueError("operator requires contiguous byte operands")
+            # Native Operand.length == 0 denotes an unsliced parent.
+            if not 0 < shape[0] <= 0xFFFFFFFF:
+                raise ValueError("operator requires a nonempty uint32 byte span")
             by_buffer.setdefault(identity, []).append(key)
         for keys in by_buffer.values():
             spans, end, writable = [], 0, False
@@ -119,6 +124,8 @@ class Device:
             return
         first = spans[0]
         start = first[1]
+        if end - start > 0xFFFFFFFF:
+            raise ValueError("folded operand exceeds uint32 byte span")
         parent = Tensor(self.tensors[first].buffer, start, (end - start,), (1,), DataType.UINT8)
         owner = _key(parent)
         for key in spans:
@@ -140,7 +147,11 @@ class Device:
                 indices[key] = args.tensor_count()
                 args.add_tensor(self.tensors[key], TensorArgType.INOUT if write else TensorArgType.INPUT)
             if width > len(keys):
-                pad = next(t for k, t in self.tensors.items() if k not in self.writes)
+                # Even an unused INOUT slot must not grant a duplicate write.
+                # Blocks never reference padding. Use a read-only alias.
+                pad = next((t for k, t in self.tensors.items() if k not in self.writes), None)
+                if pad is None:
+                    raise ValueError("uneven operator layout needs a read-only padding operand")
                 for _ in range(width - len(keys)):
                     args.add_tensor(pad, TensorArgType.INPUT)
         lines, stages = [], []
@@ -164,11 +175,27 @@ class Device:
 
 @dataclass
 class Submission:
+    """A callable and its tensor blueprints belong to exactly one binding."""
+
+    owner: object
     handle: object
     arguments: dict
-    retain: list
+    retain: tuple
+    retired: bool = False
 
-    def launch(self, orch, config, dependencies=()):
+    def validate(self, owner, orch):
+        if self.retired or owner is not self.owner or orch._worker is not owner.worker:
+            raise ValueError("operator needs a live submission from the same Binding and Worker")
+
+    def launch(self, owner, orch, config, dependencies=()):
+        self.validate(owner, orch)
+        # A resident producer supplied at prepare time belongs to one Run only.
+        # Subsequent launches must supply a fresh producer through launch_into.
+        prepared = getattr(owner, "input_dependencies", ())
+        if prepared:
+            dependencies = (*dependencies, *prepared)
+            owner.input_dependencies = ()
+            owner.deferred_input = True
         for binding in self.retain:
             binding.bind(orch)
         args = [invocation_args(a, dependencies) for a in self.arguments.values()]
@@ -248,10 +275,14 @@ class Pipeline:
             for child, batch in group.items():
                 self.chips[child].add(COPY, [(core, (src, dst), (1,)) for src, dst, core in batch], writes=(1,))
 
-    def register(self, worker, kernels):
+    def register(self, owner, worker, kernels):
+        if owner.worker is not worker:
+            raise ValueError("cannot register a Binding with a different Worker")
         platform, pto_isa_root = self.program.platform, self.program.pto_isa_root
         ids = _kernel_ids(kernels, self.exchange_ids, fenced=self.fenced, copy=self.copy)
         active = {i: chip for i, chip in enumerate(self.chips) if chip.tensors}
+        if not active:
+            raise ValueError("operator needs at least one active Device")
         for chip in active.values():
             chip.fold_views()
         inputs = max(len(c.tensors) - len(c.writes) for c in active.values())
@@ -311,4 +342,4 @@ class Pipeline:
             binary=binary,
             children=list(children.items()),
         )
-        return Submission(worker.register(target), arguments, self.retain)
+        return Submission(owner, worker.register(target), arguments, tuple(self.retain))

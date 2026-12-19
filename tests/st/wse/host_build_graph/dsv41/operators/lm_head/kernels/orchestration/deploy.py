@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange import (
     native as exchange,
 )
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
+from tests.st.wse.host_build_graph.dsv41.common.operator_tasks import Submission
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
@@ -31,6 +32,7 @@ CORES = 120
 
 @dataclass
 class Binding:
+    worker: object
     arguments: tuple
     fields: dict
     peers: object
@@ -38,11 +40,14 @@ class Binding:
     placement: tuple
     next_global_offset: int
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        self.peers.bind(orch)
-        ready = dependencies
-        arguments = [host_binding.invocation_args(blueprint, ready) for blueprint in self.arguments]
-        return (orch.submit_next_level_group(handles[30], arguments, config, workers=list(range(4))),)
+    def register(self, worker, program):
+        if worker is not self.worker:
+            raise ValueError("cannot register a Binding with a different Worker")
+        handle = program.register(worker, [30])[30]
+        return Submission(self, handle, dict(enumerate(self.arguments)), (self.peers,))
+
+    def launch(self, orch, submission, config, *, dependencies=()):
+        return submission.launch(self, orch, config, dependencies)
 
 
 def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x70000000, placement=None):
@@ -154,6 +159,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             args.add_scalar(word)
         arguments.append(args)
     return Binding(
+        worker,
         tuple(arguments),
         fields,
         peers,

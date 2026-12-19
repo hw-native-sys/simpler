@@ -46,6 +46,7 @@ PIPE_NAMES = ("x", "wk", "partial", "gamma", "sine", "cosine", "ht", "rope", "ou
 
 @dataclass
 class Binding:
+    worker: object
     arguments: object
     fields: dict
     peers: object
@@ -107,12 +108,12 @@ class Binding:
         if self.writeback is not None and self.writeback.counts:
             plan.fence()
             plan.transfer(self.writeback)
-        return plan.register(worker, {kernel: program.cores[int(self.pipeline)]})
+        return plan.register(self, worker, {kernel: program.cores[int(self.pipeline)]})
 
     def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("K latent stage readiness requires actual producer TaskHandle dependencies")
-        return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
+        return submission.launch(self, orch, config, dependencies)
 
 
 def pipeline_field_sizes(inputs, *, member, owner, rows):
@@ -436,6 +437,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
     ):
         args.add_scalar(scalar)
     return Binding(
+        worker,
         args,
         fields,
         peers,

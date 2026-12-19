@@ -72,14 +72,14 @@ def run_case(
             with pytest.raises((ValueError, RuntimeError, IndexError)):
                 memory.get_base_addr(coreid=30)
 
-        handles = compiled.register(worker, [30])
+        submission = None
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         binding = None
 
         def run(inputs):
-            nonlocal binding
+            nonlocal binding, submission
             if binding is None:
                 binding = program.prepare(worker, inputs, placement=placement, device_ids=device_ids)
                 if placement is not None:
@@ -89,7 +89,8 @@ def run_case(
                         program.prepare(worker, resident, device_ids=device_ids)
                     binding = program.prepare(worker, resident, placement=placement, device_ids=device_ids)
                     assert all(binding.fields[r, "w"] is weights[r] for r in weights)
-            worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config)).wait(timeout=3600)
+                submission = binding.register(worker, compiled)
+            worker.submit(lambda orch, _args, _config: binding.launch(orch, submission, config)).wait(timeout=3600)
             values = {1072: [], 1088: []}
             for rank, width in enumerate(binding.widths):
                 child, core, device = binding.placement[rank]
@@ -103,5 +104,5 @@ def run_case(
 
         application.example(case, run, compare, repetitions=repetitions)
         if placement is not None:
-            check_launches(config, handles[30], placement, [30] * repetitions)
+            check_launches(config, submission.handle, placement, [30] * repetitions)
         return dict(case=case, repetitions=repetitions, owners=120, participants_per_device=[30] * 4)
