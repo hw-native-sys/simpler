@@ -3668,7 +3668,7 @@ TEST_F(NativeAdmissionTest, AutomaticRegistrationDoesNotRetryFailedProgramInitia
 
 TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable) {
     Runner runner;
-    for (int32_t invalid : {-1, 3, 99}) {
+    for (int32_t invalid : {-1, 4, 99}) {
         Attempt bad(runner, 0, 10 + static_cast<uint64_t>(invalid & 0xff));
         bad.config.calendar_pgo_mode = invalid;
         EXPECT_EQ(bad.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
@@ -3715,6 +3715,12 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
             EXPECT_TRUE(omitted.empty());
         }
 
+        Attempt frozen_omitted(runner, 0, 14);
+        frozen_omitted.config.clear_outer_calendar_hash();
+        frozen_omitted.config.calendar_pgo_mode = CallConfig::kCalendarPgoFrozen;
+        EXPECT_EQ(frozen_omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(frozen_omitted.empty());
+
         Attempt explicit_zero(runner, 0, 12);
         explicit_zero.config.set_outer_calendar_hash(0u);
         EXPECT_EQ(
@@ -3735,8 +3741,28 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
             ),
             0
         );
+
+        Attempt worker_disabled_frozen(pgo_off_runner, 0, 15);
+        worker_disabled_frozen.config.calendar_pgo_mode = CallConfig::kCalendarPgoFrozen;
+        worker_disabled_frozen.config.set_outer_calendar_hash(7u);
+        EXPECT_EQ(worker_disabled_frozen.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(worker_disabled_frozen.empty());
     } else {
         EXPECT_EQ(simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor), 0);
+
+        Attempt unsupported_frozen(runner, 0, 16);
+        unsupported_frozen.config.calendar_pgo_mode = CallConfig::kCalendarPgoFrozen;
+        unsupported_frozen.config.set_outer_calendar_hash(7u);
+        EXPECT_EQ(unsupported_frozen.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(unsupported_frozen.empty());
+        EXPECT_EQ(
+            simpler_run(
+                &runner, unsupported_frozen.storage, 1, &unsupported_frozen.args, &unsupported_frozen.config,
+                &unsupported_frozen.descriptor
+            ),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+        EXPECT_TRUE(unsupported_frozen.empty());
     }
     EXPECT_EQ(runner.reservations(), 0u);
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);

@@ -103,12 +103,27 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
             for bucket in (0, 7, (1 << 64) - 1):
                 cfg.outer_calendar_hash = bucket
                 l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
+
+        frozen_missing_hash = CallConfig()
+        frozen_missing_hash.calendar_pgo_mode = "frozen"
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            l2._validate_outer_calendar_hash_for_chip_submit(state_default, frozen_missing_hash)
+        frozen_cfg = CallConfig()
+        frozen_cfg.calendar_pgo_mode = "frozen"
+        frozen_cfg.outer_calendar_hash = 7
+        l2._validate_outer_calendar_hash_for_chip_submit(state_default, frozen_cfg)
+        with pytest.raises(ValueError, match="calendar_pgo_mode='frozen' requires"):
+            l2._validate_outer_calendar_hash_for_chip_submit(state_no_pgo, frozen_cfg)
     finally:
         l2._lifecycle = _Lifecycle.NEW
         l2._chip_worker = None
         l2.close()
 
-    # Worker-level disable_pgo=True and non-A5/non-HBG targets do not require outer_calendar_hash.
+    # Worker-level disable_pgo=True and non-A5/non-HBG targets do not require outer_calendar_hash,
+    # and fail closed when calendar_pgo_mode='frozen' is requested.
+    frozen_cfg = CallConfig()
+    frozen_cfg.calendar_pgo_mode = "frozen"
+    frozen_cfg.outer_calendar_hash = 7
     for platform, runtime, disable_pgo in (
         ("a5sim", "host_build_graph", True),
         ("a5sim", "tensormap_and_ringbuffer", False),
@@ -120,6 +135,8 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
             handle = other.register(target)
             state = other._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
             other._validate_outer_calendar_hash_for_chip_submit(state, CallConfig())
+            with pytest.raises(ValueError, match="calendar_pgo_mode='frozen' requires"):
+                other._validate_outer_calendar_hash_for_chip_submit(state, frozen_cfg)
         finally:
             other.close()
 

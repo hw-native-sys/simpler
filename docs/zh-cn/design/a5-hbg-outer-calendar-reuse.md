@@ -72,7 +72,7 @@ L3 调用方在每次向下提交芯片任务前决定桶号并透传到对应�
 远端协议、编解码和布局测试同步更新。
 
 **漏传校验规则**：当提交目标为 **A5（含 `a5sim`）`host_build_graph` 的 `ChipCallable`**，
-且 Worker 与该 Callable 均未设置 `disable_pgo=True` 时，三种模式都必须显式设置 `outer_calendar_hash`。
+且 Worker 与该 Callable 均未设置 `disable_pgo=True` 时，所有模式都必须显式设置 `outer_calendar_hash`。
 漏传在绑定目标 Callable 的提交入口直接报错拒绝（不在无目标上下文的 `CallConfig::validate()` 中拦截 A2/A3、WSE、TMR 或 L3 Python 编排入口）。
 `SceneTestCase` 优先使用用例配置中的 `outer_calendar_hash`。未指定时，有名称的用例使用名称的 UTF-8 字节生成 8 字节 BLAKE2b 摘要，按小端解释为桶号。无名称时使用 `0`。
 同一用例内若多次调用的任务拓扑不同，提交方仍需按拓扑分别设置桶号。
@@ -105,6 +105,7 @@ A5 与 WSE 的手写 Orch、PyPTO 生成器、示例、测试与基准脚本一�
 | `default` | 先查缓存，未命中则训练并写入 | 先查缓存，未命中则训练并写入 |
 | `graph_only` | 先查缓存，未命中则写入静态计划 | 先查缓存，未命中则训练并写入 |
 | `disabled` | 先查缓存，未命中则写入静态计划 | 先查缓存，未命中则写入静态计划 |
+| `frozen` | 要求 PGO 开启、显式 `outer_calendar_hash`、单普通阶段、`dump_args=0` 且 `chip_swimlane<=1`，仅复用已发布顶层计划并记录 `FROZEN_HIT`；未命中或不满足条件时失败退出 | 不支持子 Graph（存在子 Graph 时失败退出） |
 
 例如，第一次用 `disabled` 提交时，两层都未命中，绑定时就会把两份静态计划写入缓存。
 第二次用相同的桶号和 Graph Config 提交，只要条目仍在缓存中，即使切换到 `default`，

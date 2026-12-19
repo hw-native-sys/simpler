@@ -1398,6 +1398,15 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             with pytest.raises(TypeError, match="outer_calendar_hash"):
                 cfg.outer_calendar_hash = bad_type
 
+        cfg.calendar_pgo_mode = "frozen"
+        assert cfg.calendar_pgo_mode == 3
+        assert "calendar_pgo_mode=3" in repr(cfg)
+        cfg.calendar_pgo_mode = 3
+        assert cfg.calendar_pgo_mode == 3
+        for invalid_mode in (True, False, -1, 4, "unknown"):
+            with pytest.raises(ValueError, match="calendar_pgo_mode"):
+                cfg.calendar_pgo_mode = invalid_mode
+
     @pytest.mark.parametrize(
         ("flags", "tag", "transfer", "address_space"),
         [

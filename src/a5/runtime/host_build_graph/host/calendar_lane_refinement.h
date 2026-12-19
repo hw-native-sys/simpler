@@ -12,6 +12,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <utility>
@@ -104,16 +106,27 @@ inline bool refine_sampled_vector_lanes(
         uint32_t row;
         uint64_t ready_at;
     };
+    const bool large_graph = placement.rows.size() > 4096;
+    const size_t trial_limit = large_graph ? 16 : 128;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    const auto budget_spent = [&] {
+        return large_graph && std::chrono::steady_clock::now() >= deadline;
+    };
     using Pair = std::pair<uint32_t, uint32_t>;
     std::map<Pair, std::vector<Slot>> sources;
     std::map<uint32_t, std::vector<Slot>> successors;
+    static_assert(PLATFORM_MAX_BLOCKDIM * lane_count <= PLATFORM_MAX_CORES);
+    std::vector<std::bitset<PLATFORM_MAX_CORES>> task_lanes(tasks.size());
     for (uint32_t worker = clusters; worker < workers; ++worker) {
+        if (budget_spent()) return false;
         const uint32_t start = placement.indices[worker];
         const uint32_t end = placement.indices[worker + 1];
         for (uint32_t row = start; row < end; ++row) {
-            if (prefix[row] == UINT64_MAX) continue;
             const uint32_t task = task_at(placement, row);
             if (task >= tasks.size()) return false;
+            // A lane may already own this task beyond its measured prefix.
+            task_lanes[task].set(worker);
+            if (prefix[row] == UINT64_MAX) continue;
             successors[task].push_back({worker, row, prefix[row]});
             if (row + 1 == end || !movable(task) || placement.rows[row].local_join != CALENDAR_NO_JOIN) continue;
             const uint32_t successor = task_at(placement, row + 1);
@@ -127,27 +140,35 @@ inline bool refine_sampled_vector_lanes(
             sources[{task, successor}].push_back({worker, row, std::max(prefix[row], ready[task])});
         }
     }
-    if (sources.empty() ||
+    if (sources.empty() || budget_spent() ||
         !evaluate_calendar_protocol(phase, clusters, placement, measured, events, &result.baseline_cycles, true))
         return false;
     result.selected_cycles = result.baseline_cycles;
     uint64_t best_gain = 0;
-    uint32_t trials = 0;
-    constexpr uint32_t trial_limit = 128;
     constexpr uint32_t missing = UINT32_MAX;
+    struct MoveProposal {
+        uint64_t gain{0};
+        uint32_t moved{0};
+        Pair pair;
+        std::vector<uint32_t> removed;
+        std::vector<uint32_t> inserted;
+        std::vector<uint32_t> insert_at;
+    };
+    const auto better = [](const MoveProposal &a, const MoveProposal &b) {
+        return a.gain != b.gain ? a.gain > b.gain : a.pair < b.pair;
+    };
+    // The weakest retained proposal is at the front. Retain at most one
+    // trial budget's worth of proposals, then score them by decreasing gain.
+    std::vector<MoveProposal> proposals;
+    proposals.reserve(std::min(sources.size(), trial_limit));
     for (auto &[pair, occupied] : sources) {
-        if (trials >= trial_limit) break;
+        if (budget_spent()) break;
         const auto [task, consumer] = pair;
         std::vector<Slot> vacant;
-        for (const auto &slot : successors[consumer]) {
-            bool already_present = false;
-            for (uint32_t i = placement.indices[slot.worker]; i < placement.indices[slot.worker + 1]; ++i)
-                if (task_at(placement, i) == task) {
-                    already_present = true;
-                    break;
-                }
-            if (!already_present) vacant.push_back({slot.worker, slot.row, std::max(slot.ready_at, ready[task])});
-        }
+        for (const auto &slot : successors[consumer])
+            if (!task_lanes[task].test(slot.worker))
+                vacant.push_back({slot.worker, slot.row, std::max(slot.ready_at, ready[task])});
+        if (vacant.empty()) continue;
         // Moving to a lane that is already available at the input release
         // time does not help if the original lane is also available then.
         std::sort(occupied.begin(), occupied.end(), [](const Slot &a, const Slot &b) {
@@ -156,25 +177,42 @@ inline bool refine_sampled_vector_lanes(
         std::sort(vacant.begin(), vacant.end(), [](const Slot &a, const Slot &b) {
             return std::pair{a.ready_at, a.worker} < std::pair{b.ready_at, b.worker};
         });
-        std::vector<uint32_t> removed(workers, missing), inserted(workers, missing), insert_at(workers, missing);
-        uint32_t moved = 0;
-        uint64_t gain = 0;
+        MoveProposal prop;
+        prop.pair = pair;
+        prop.removed.assign(workers, missing);
+        prop.inserted.assign(workers, missing);
+        prop.insert_at.assign(workers, missing);
         size_t j = 0;
         for (const auto &source : occupied) {
-            if (removed[source.worker] != missing) continue;
-            while (j < vacant.size() && inserted[vacant[j].worker] != missing)
+            if (prop.removed[source.worker] != missing) continue;
+            while (j < vacant.size() && prop.inserted[vacant[j].worker] != missing)
                 ++j;
             if (j == vacant.size() || source.ready_at <= vacant[j].ready_at) break;
             const auto improvement = source.ready_at - vacant[j].ready_at;
-            gain += std::min(improvement, UINT64_MAX - gain);
-            removed[source.worker] = source.row;
-            inserted[vacant[j].worker] = source.row;
-            insert_at[vacant[j].worker] = vacant[j].row;
+            prop.gain += std::min(improvement, UINT64_MAX - prop.gain);
+            prop.removed[source.worker] = source.row;
+            prop.inserted[vacant[j].worker] = source.row;
+            prop.insert_at[vacant[j].worker] = vacant[j].row;
             ++j;
-            ++moved;
+            ++prop.moved;
         }
-        if (moved == 0) continue;
-        ++trials;
+        if (prop.moved == 0) continue;
+        if (proposals.size() == trial_limit) {
+            if (!better(prop, proposals.front())) continue;
+            std::pop_heap(proposals.begin(), proposals.end(), better);
+            proposals.pop_back();
+        }
+        proposals.push_back(std::move(prop));
+        std::push_heap(proposals.begin(), proposals.end(), better);
+    }
+    std::sort_heap(proposals.begin(), proposals.end(), better);
+    for (const auto &prop : proposals) {
+        if (budget_spent()) break;
+        const auto &removed = prop.removed;
+        const auto &inserted = prop.inserted;
+        const auto &insert_at = prop.insert_at;
+        const uint32_t moved = prop.moved;
+        const uint64_t gain = prop.gain;
         PlacementState state;
         state.workers.resize(workers);
         state.joins = placement.joins;
@@ -194,7 +232,7 @@ inline bool refine_sampled_vector_lanes(
         }
         CalendarPlan candidate;
         uint64_t predicted = 0;
-        if (!pack(state, tasks, static_cast<uint32_t>(placement.rows.size()), &candidate) ||
+        if (!pack(state, tasks, static_cast<uint32_t>(placement.rows.size()), &candidate) || budget_spent() ||
             !evaluate_calendar_protocol(phase, clusters, candidate, measured, events, &predicted, true) ||
             predicted > result.selected_cycles || (predicted == result.selected_cycles && gain <= best_gain))
             continue;

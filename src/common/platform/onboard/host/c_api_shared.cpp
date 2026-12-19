@@ -1950,6 +1950,15 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (config->calendar_pgo_mode == CallConfig::kCalendarPgoFrozen &&
+        (!simpler_callable_calendar_pgo_opt_out_supported() || runner->is_calendar_pgo_disabled(callable_id))) {
+        LOG_ERROR(
+            "simpler_prepare_run: CallConfig.calendar_pgo_mode=frozen requires A5 host_build_graph Calendar PGO to be "
+            "enabled (callable_id=%d)",
+            callable_id
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
         !runner->is_calendar_pgo_disabled(callable_id)) {
         LOG_ERROR(

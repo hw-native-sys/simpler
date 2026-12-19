@@ -38,6 +38,7 @@ class WorkspaceRun;
 static_assert(static_cast<int32_t>(CalendarPgoMode::Default) == CallConfig::kCalendarPgoDefault);
 static_assert(static_cast<int32_t>(CalendarPgoMode::GraphOnly) == CallConfig::kCalendarPgoGraphOnly);
 static_assert(static_cast<int32_t>(CalendarPgoMode::Disabled) == CallConfig::kCalendarPgoDisabled);
+static_assert(static_cast<int32_t>(CalendarPgoMode::Frozen) == CallConfig::kCalendarPgoFrozen);
 
 template <typename Runner>
 struct NativeRunContext {

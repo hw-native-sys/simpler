@@ -76,7 +76,7 @@ Encoding rules:
 SLR3 v10 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
-`2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
+`2 = disabled`, `3 = frozen`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
 in `{0, 1}` plus `outer_calendar_hash`, which must be `0` when unset). A ring size
 of zero leaves the size unspecified; positive sizes are expressed in MiB.
 

@@ -113,9 +113,9 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_dump_args = 0;
     int32_t enable_pmu = 0;  // 0 = disabled; >0 = enabled, value selects event type
     int32_t enable_dep_gen = 0;
-    int32_t enable_scope_stats = 0;             // writes <output_prefix>/scope_stats/scope_stats.jsonl
-    int32_t core_swimlane_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
-    int32_t calendar_pgo_mode = 0;              // Train on cache miss: 0 = both, 1 = Graphs only, 2 = neither
+    int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
+    int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
+    int32_t calendar_pgo_mode = 0;  // 0 = default, 1 = graph_only, 2 = disabled, 3 = frozen (replay warmed outer plan)
     int32_t has_outer_calendar_hash = 0;        // 0 = unset, 1 = explicit outer_calendar_hash provided
     int32_t outer_calendar_hash_reserved_ = 0;  // Local mailbox alignment word, required to be zero.
     uint64_t outer_calendar_hash = 0;  // Top-level A5 HBG calendar bucket key when has_outer_calendar_hash == 1
@@ -144,6 +144,7 @@ struct alignas(uint64_t) CallConfig {
     static constexpr int32_t kCalendarPgoDefault = 0;
     static constexpr int32_t kCalendarPgoGraphOnly = 1;
     static constexpr int32_t kCalendarPgoDisabled = 2;
+    static constexpr int32_t kCalendarPgoFrozen = 3;
 
     static void validate_core_swimlane_ring_size_mib(int32_t value) {
         if (value < 0 || value > kMaxCoreSwimlaneRingSizeMiB) {
@@ -154,9 +155,9 @@ struct alignas(uint64_t) CallConfig {
     }
 
     static void validate_calendar_pgo_mode(int32_t value) {
-        if (value < kCalendarPgoDefault || value > kCalendarPgoDisabled) {
+        if (value < kCalendarPgoDefault || value > kCalendarPgoFrozen) {
             throw std::invalid_argument(
-                "CallConfig: calendar_pgo_mode must be 0 (default), 1 (graph_only), or 2 (disabled)"
+                "CallConfig: calendar_pgo_mode must be 0 (default), 1 (graph_only), 2 (disabled), or 3 (frozen)"
             );
         }
     }

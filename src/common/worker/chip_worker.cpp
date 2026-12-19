@@ -1417,14 +1417,20 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     require_ccu_run_admission();
     try {
         config.validate();
-        if (calendar_pgo_supported_ && !calendar_pgo_disabled_ && !config.outer_calendar_hash_set()) {
-            const auto found = callable_artifacts_.find(callable_id);
-            if (found != callable_artifacts_.end() && !found->second.calendar_pgo_disabled) {
-                throw std::invalid_argument(
-                    "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is "
-                    "enabled"
-                );
-            }
+        const auto found = callable_artifacts_.find(callable_id);
+        const bool callable_pgo_disabled = found != callable_artifacts_.end() && found->second.calendar_pgo_disabled;
+        if (config.calendar_pgo_mode == CallConfig::kCalendarPgoFrozen &&
+            (!calendar_pgo_supported_ || calendar_pgo_disabled_ || callable_pgo_disabled)) {
+            throw std::invalid_argument(
+                "CallConfig.calendar_pgo_mode='frozen' requires A5 host_build_graph Calendar PGO to be enabled"
+            );
+        }
+        if (calendar_pgo_supported_ && !calendar_pgo_disabled_ && !config.outer_calendar_hash_set() &&
+            found != callable_artifacts_.end() && !callable_pgo_disabled) {
+            throw std::invalid_argument(
+                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is "
+                "enabled"
+            );
         }
     } catch (const std::invalid_argument &e) {
         throw RunPreparationRefused(e.what());
