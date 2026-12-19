@@ -53,7 +53,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows
+    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows, bool split_window
 ) {
     static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -223,17 +223,19 @@ void sparse_attn_partial_matmul(
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
     gather_stats();
-    // Each lane rounds weights relative to the peak through its own rank, including the sink.
+    // SWA splits one 128-key tile over all lanes. With compressed KV each lane ends a tile.
+    constexpr unsigned kRanks = 5;
+    const unsigned tile_end = split_window ? kRanks - 1 : groups[pe].lane.rank();
     alignas(128) float peak[kHeads] = {};
     alignas(128) float final_peak[kHeads] = {};
     gmHeadStats sink_mem(sink);
     HeadStats maximum;
     TLOAD(maximum, sink_mem);
-    for (unsigned rank = 0; rank < 5; ++rank) {
+    for (unsigned rank = 0; rank < kRanks; ++rank) {
         HeadStats values;
         load_rank_stats(values, rank);
         TMAX(maximum, maximum, values);
-        if (rank == groups[pe].lane.rank()) {
+        if (rank == tile_end) {
             gmHeadStats prefix_mem(peak);
             TSTORE(prefix_mem, maximum);
         }

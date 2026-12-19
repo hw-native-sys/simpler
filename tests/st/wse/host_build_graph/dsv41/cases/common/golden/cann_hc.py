@@ -13,9 +13,14 @@ Project with the WSE TileOp weight encoding, which rounds to nearest HF32
 with ties away from zero.
 """
 
+from pathlib import Path
+
 import numpy as np
 
+from .attention import read_bf16
 from .numerics import bf16, rms_norm
+
+RMS_NORM_EPS = 1e-20
 
 
 def hf32(fn):
@@ -27,17 +32,16 @@ def hf32(fn):
     return np.copysign(rounded * step, fn).astype("<f4")
 
 
-def _hc_pre(x, pre, fn, scale, bias, *, norm_eps, hc_eps, reciprocal_rms):
+def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
+    """Return the BF16 pre-mix and FP32 coefficients from HcPreV2."""
     flat = bf16(x).reshape(len(x), -1)
     weight = hf32(fn).reshape(len(fn), -1)
     # Accumulate the long dot without host FP32 BLAS reduction-order error.
     # The mHC coefficient epilogue still consumes one FP32 projection result.
     mix = (flat.astype(np.float64) @ weight.astype(np.float64).T).astype(np.float32)
-    rms = np.sqrt(np.mean(flat * flat, axis=1, keepdims=True) + np.float32(norm_eps))
-    if reciprocal_rms:
-        mix *= np.float32(1) / rms
-    else:
-        mix /= rms
+    mean_square = np.mean(flat * flat, axis=1, keepdims=True)
+    rstd = np.float32(1) / np.sqrt(mean_square + np.float32(norm_eps))
+    mix *= rstd
     streams = x.shape[1]
     keys = (streams, 2 * streams)
     pre_logits, post_logits, comb_logits = np.split(mix, keys, axis=1)
@@ -45,13 +49,18 @@ def _hc_pre(x, pre, fn, scale, bias, *, norm_eps, hc_eps, reciprocal_rms):
     y = bf16(np.sum(x * np.asarray(pre, dtype=np.float32)[:, :, None], axis=1))
     eps = np.float32(hc_eps)
 
+    def exp(values):
+        # FP32 SIMD exp varies across hosts. Round once before the FP32
+        # sigmoid and Sinkhorn updates so MXFP8 inputs stay reproducible.
+        return np.exp(values.astype(np.float64)).astype(np.float32)
+
     def sigmoid(values):
-        return np.float32(1) / (np.float32(1) + np.exp(-values))
+        return np.float32(1) / (np.float32(1) + exp(-values))
 
     next_pre = sigmoid(pre_logits * scale[0] + pre_bias) + eps
     post = np.float32(2) * sigmoid(post_logits * scale[1] + post_bias)
     comb = (comb_logits * scale[2] + comb_bias).reshape(len(x), streams, streams)
-    comb = np.exp(comb - comb.max(axis=-1, keepdims=True))
+    comb = exp(comb - comb.max(axis=-1, keepdims=True))
     comb = comb / comb.sum(axis=-1, keepdims=True) + eps
     comb /= comb.sum(axis=-2, keepdims=True) + eps
     for _ in range(19):
@@ -61,14 +70,9 @@ def _hc_pre(x, pre, fn, scale, bias, *, norm_eps, hc_eps, reciprocal_rms):
     return dict(y=y, coefficients=coeff)
 
 
-def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
-    """Return the BF16 pre-mix and FP32 coefficients from Recipes HcPreV2."""
-    return _hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps, reciprocal_rms=True)
-
-
 def hc_pre_rms(x, pre, fn, gamma, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
-    """Pinned HcPreV2 followed by the layer's RMSNorm."""
-    result = _hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps, reciprocal_rms=False)
+    """Pinned HcPreV2 followed by the layer's existing RMSNorm reference."""
+    result = hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps)
     return dict(result, norm=rms_norm(result["y"], gamma, norm_eps))
 
 
@@ -94,3 +98,19 @@ def hc_post(x, residual, coeff, *, fused_updates=False):
         return bf16(mixed)
     mixed = np.sum(residual[:, :, None, :] * comb[..., None], axis=1)
     return bf16(mixed + x[:, None, :] * post[..., None])
+
+
+def ffn_reference(x, attention, coeff, root, *, norm_eps, hc_eps):
+    z = hc_post(attention, x, coeff, fused_updates=True)
+    pre = Path(root) / "ffn-hc-950"
+    reference = hc_pre_rms(
+        z,
+        coeff[:, :4],
+        np.fromfile(pre / "fn.bin", "<f4").reshape(24, 4, 5120),
+        read_bf16(Path(root) / "norm-a3-D105/gamma.bin", 5120),
+        np.fromfile(pre / "scales.bin", "<f4"),
+        np.fromfile(pre / "base.bin", "<f4"),
+        norm_eps=norm_eps,
+        hc_eps=hc_eps,
+    )
+    return z, reference

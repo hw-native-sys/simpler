@@ -13,8 +13,6 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS
-
 from .numerics import F4, bf16, decode_fp8, mx_decode, mx_quantize
 from .projection import grouped_wo_logical, panel_dot, project_kv
 from .quant import quantize
@@ -95,7 +93,7 @@ def c1_reuse_attention(q, window, visible, sink, pool, table, selected):
 
 
 def recipes_attention_rows(query, pools, sink):
-    """Accumulate online softmax in rank order, starting with the sink."""
+    """Accumulate online softmax in logical 128-key tiles, starting with the sink."""
     peak = sink[:, None].copy()
     denominator = np.ones_like(peak)
     accumulated = np.zeros_like(query)
@@ -109,8 +107,9 @@ def recipes_attention_rows(query, pools, sink):
             partial = fragments.sum(axis=-1, dtype=np.float64).astype(np.float32)
             scores = np.add.accumulate(partial, axis=-1)[..., -1] * scale
             next_peak = np.maximum(peak, scores.max(axis=1, keepdims=True))
-            correction = np.exp(peak - next_peak)
-            probability = np.exp(scores - next_peak)
+            # A one-ULP error in FP32 exp can change a BF16 probability at a midpoint.
+            correction = np.exp((peak - next_peak).astype(np.float64)).astype(np.float32)
+            probability = np.exp((scores - next_peak).astype(np.float64)).astype(np.float32)
             denominator = denominator * correction + probability.sum(axis=1, keepdims=True)
             accumulated = accumulated * correction + bf16(probability) @ values
             peak = next_peak
@@ -124,11 +123,8 @@ def attend(q, window, visible, sink, pool=None, table=None, selected=None):
     result = np.empty_like(q)
     for t in range(8):
         idx = visible[t]
-        if pool is None:
-            # Split window slots before dropping padding to preserve each lane's prefix peak.
-            pools = [win[part[part >= 0]] for part in np.array_split(idx, len(FA_GROUPS[0]))]
-        else:
-            pools = [win[idx[idx >= 0]]]
+        pools = [win[idx[idx >= 0]]]
+        if pool is not None:
             ids = selected[t]
             packed = pool[128 * table[ids // 128] + ids % 128]
             codes = packed[:, :256]
@@ -139,20 +135,29 @@ def attend(q, window, visible, sink, pool=None, table=None, selected=None):
     return result
 
 
-def wo(config, fa, cos, sin):
+def wo_inputs(config, fa, cos, sin):
     root = Path(config["capture_root"])
     x = rotate(fa, cos, -sin).reshape(8, 8, 4096)
     wa = np.fromfile(root / "D99/w_nz.bin", "u1").reshape(8, 32, 4096, 32)
     sa = np.fromfile(root / "D99/w_scale.bin", "u1").reshape(8, 64, 1024, 2)
     wb = np.fromfile(root / "D102/w_nz.bin", "u1").reshape(160, 8192, 32)
     sb = np.fromfile(root / "D102/w_scale.bin", "u1").reshape(128, 5120, 2)
-    return grouped_wo(mx_decode(*quantize(x, "ocp_e4m3")), wa, sa, wb, sb, widths=(128,) * 8)
+    decoded = mx_decode(*quantize(x, "ocp_e4m3"))
+    return decoded, *_logical_wo_weights(wa, sa, wb, sb)
 
 
-def grouped_wo(x, wa, sa, wb, sb, *, widths=None):
+def wo(config, fa, cos, sin):
+    return grouped_wo_logical(*wo_inputs(config, fa, cos, sin))
+
+
+def _logical_wo_weights(wa, sa, wb, sb):
     """Adapt NZ captures to the logical grouped WO reference."""
     wa = wa.transpose(0, 1, 3, 2).reshape(8, 1024, 4096)
     sa = sa.transpose(0, 2, 1, 3).reshape(8, 1024, 128)
     wb = wb.transpose(0, 2, 1).reshape(5120, 8192)
     sb = sb.transpose(1, 0, 2).reshape(5120, 256)
-    return grouped_wo_logical(x, wa, sa, wb, sb, widths=widths)
+    return wa, sa, wb, sb
+
+
+def grouped_wo(x, wa, sa, wb, sb, *, widths=None):
+    return grouped_wo_logical(x, *_logical_wo_weights(wa, sa, wb, sb), widths=widths)

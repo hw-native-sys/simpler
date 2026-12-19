@@ -10,7 +10,7 @@
 """Replay the pinned Recipes production operators for qa_norm."""
 
 # Activate the Recipes NPU environment and set the absolute checkout/output paths.
-# CASE is one of fixed_batch, random, or boundary. Choose a new RECIPES_OUT for each case.
+# CASE is one of fixed_batch, random, boundary, or low_rms. Choose a new RECIPES_OUT for each case.
 # cd "$RECIPES_REPO"  # commit 2239704f489094605cf6db9bf9d5837841754c1c
 # ASCEND_RT_VISIBLE_DEVICES=7 PYTHONPATH="$GOLDEN_REPO:$RECIPES_REPO${PYTHONPATH:+:$PYTHONPATH}" \
 #   python -m tests.st.wse.host_build_graph.dsv41.cases.qa_norm.recipes "$CASE" \
@@ -58,7 +58,7 @@ class Recipes:
 
     def rms(self, values, gamma):
         torch = self.torch
-        layer = self.model.DeepseekV41RMSNorm(len(gamma), 1e-6).to("npu:0")
+        layer = self.model.DeepseekV41RMSNorm(len(gamma), golden.RMS_NORM_EPS).to("npu:0")
         layer.weight = torch.nn.Parameter(self.tensor(gamma, torch.bfloat16), requires_grad=False)
         return layer(values)
 

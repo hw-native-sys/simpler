@@ -28,7 +28,7 @@ weights and normalization parameters generated with seed 41080. The
 [shared fixtures](../common/golden/generated_inputs.py) supply the two projections,
 RoPE angles, KV normalization weights and initial window. All CPU stages consume
 CPU results. QA normalization uses ordered K64 projection sums for the QR bytes.
-The standalone HC and QA RMS epsilon is `1e-6` and the window RMS epsilon is `1e-20`.
+Standalone HC uses an RMS epsilon of `1e-6`. QA and window normalization use `1e-20`.
 
 ## Resident outputs
 

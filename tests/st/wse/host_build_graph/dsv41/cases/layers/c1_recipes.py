@@ -21,7 +21,7 @@ import json
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -29,14 +29,19 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.cases.c1_reindex_fa import recipes as reindex
 from tests.st.wse.host_build_graph.dsv41.cases.c1_retrieval import recipes as retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import decode, sylvester
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import recipes as ffn
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import recipes as hc
 from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import recipes as qkv
 from tests.st.wse.host_build_graph.dsv41.cases.wo_projection import golden as wo
 
+from ..gate.recipes import production_dispatch
+from ..wo_projection.recipes import attn_post
+
 
 class Recipes(qkv.Recipes):
+    rms_norm_eps = RMS_NORM_EPS
     rms = hc.Recipes.rms
     hc_pre = hc.Recipes.hc_pre
 
@@ -220,32 +225,31 @@ def execute(engine, inputs):
     return layer_math.layer_outputs(inputs, data)
 
 
+def replay_dispatch(engine, inputs, ids, hidden):
+    """Replay the production dispatcher and FFN with the fixture's external rank requests."""
+    requests = [[tuple(key) for key in route] for route in inputs.options["slot_rows"]]
+    remote = engine.tensor(inputs.tensors["ep"].data, engine.torch.bfloat16)
+    fields = production_dispatch(engine, hidden, ids, remote, requests)
+    shards = [(fields[f"slot{slot}_codes"], fields[f"slot{slot}_scales"]) for slot in range(4)]
+    operands = dict(
+        options={"seed": inputs.options.get("expert_seed", 41112)}, expert_weights=inputs.expert_weights, shards=shards
+    )
+    loaded = ffn.load_experts(operands, *ffn.production_config(len(hidden), rms_norm_eps=engine.rms_norm_eps))
+    outputs = ffn.replay(operands, *loaded)
+    mapping = [fields[f"slot{slot}_rows"].tolist() for slot in range(4)]
+    experts = [outputs[slot][2] if route else np.empty((0, 5120), "f4") for slot, route in enumerate(mapping)]
+    return fields, mapping, experts
+
+
 def output_projection(engine, fa, cos, sin):
     """Run the pinned model's inverse RoPE and output projection for the layer."""
-    from module.quantization.utils.quant_utils import reshape_mx_scale
-
     torch = engine.torch
     weights = wo.logical_inputs(wo.make_inputs("fixed_batch"))
-    context = SimpleNamespace(
-        attention_type="c1a",
-        partial_slice=[448, 512],
-        num_groups_per_rank=8,
-        mm_quant_mode="w8a8mxfloat8",
-        oproj_tp_size=1,
-        attn_tp_size=1,
-        low_latency_tp=False,
-        wo_a=SimpleNamespace(
-            weight=engine.tensor(weights["wa"].transpose(0, 2, 1)).view(torch.float8_e4m3fn),
-            weight_scale=reshape_mx_scale(engine.tensor(weights["sa"])).transpose(1, 2).contiguous(),
-        ),
-        wo_b=lambda hidden: engine.linear(hidden, weights["wb"], weights["sb"]),
-    )
-    context.apply_rope = MethodType(engine.model.Attention.apply_rope, context)
     cos, sin = (
         engine.tensor(np.repeat(angle, 2, axis=-1).reshape(len(fa), 1, 1, -1), torch.bfloat16) for angle in (cos, sin)
     )
     metadata = {"cos_sin": {"comp": (cos, sin), "comp_neg_sin": -sin}}
-    return engine.model.Attention.attn_post(context, engine.tensor(fa, torch.bfloat16), metadata)
+    return attn_post(engine, engine.tensor(fa, torch.bfloat16), weights, attention_type="c1a", metadata=metadata)
 
 
 def expert_results(engine, inputs, shared, mapping):

@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import qr_fixture
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, rms_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
@@ -26,7 +27,7 @@ class Tolerance(NamedTuple):
 
 QKV_BF16 = Tolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/qkv_proj_rope.py:compare_qkv_output")
 TAIL_BF16 = QKV_BF16._replace(max_error_ratio=0)
-CASES = ("fixed_batch", "random", "boundary")
+CASES = ("fixed_batch", "random", "boundary", "low_rms")
 
 
 def measure(actual, expected, tolerance=None):
@@ -71,7 +72,7 @@ def measure(actual, expected, tolerance=None):
 
 
 def compute(qa, gamma):
-    return rms_norm(qa, gamma)
+    return rms_norm(qa, gamma, eps=RMS_NORM_EPS)
 
 
 def mx(values):
@@ -79,6 +80,8 @@ def mx(values):
 
 
 def regression_inputs(case):
+    if case == "low_rms":
+        return np.full((8, 1280), 2.0**-12, dtype="<f4"), np.ones(1280, dtype="<f4")
     if case == "boundary":
         # Unit QA makes QR equal to Gamma, exposing the MX32 conversion boundaries.
         groups = np.zeros((40, 32), dtype="<f4")

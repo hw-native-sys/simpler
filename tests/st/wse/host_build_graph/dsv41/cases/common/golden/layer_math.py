@@ -10,7 +10,6 @@
 """End-to-end CPU evaluation. Source weights, EP itinerary and incoming cache are logical inputs."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,8 +18,9 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
 
+from . import engram
 from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
-from .cann_hc import hf32
+from .cann_hc import RMS_NORM_EPS, hf32
 from .expert_projection import decoded_weight, expert_outputs
 from .experts import route_capacity
 from .gate import gate_reference, select_from_logits
@@ -30,7 +30,6 @@ from .index_search import dequant, main_cache_encoding, position_scores
 from .mix import attention_coefficients, hc_results
 from .numerics import bf16, mx_decode, mx_quantize, rms_norm, round_fp64_to_bf16
 from .quant import quantize
-from .weights_reference import from_bf16
 
 
 class LayerTolerance(NamedTuple):
@@ -57,7 +56,7 @@ def front(config, operands):
         qa += encoded[:, k] @ w[:, k].T
     qa = bf16(qa)
     qr_gamma = operands[1]
-    qr = norm(qa, qr_gamma)
+    qr = rms_norm(qa, qr_gamma, eps=RMS_NORM_EPS)
     return x, mix, qa, qr
 
 
@@ -160,40 +159,34 @@ def evaluate(inputs):
         np.fromfile(cache_dir / "slots.bin", "<u4"),
     )
     outputs = {"window": window}
-    if family == "swa":
-        visible, sink = inputs.sliding
-        pool = None
-        table = None
-        ids = None
+    visible = inputs.attention["visible"]
+    table = inputs.attention["table"]
+    sink = inputs.attention["sink"]
+    if family in ("c2_full", "c1_full"):
+        updated = source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
+        outputs.update(updated)
+        pool = updated["pool"]
+        # For these signed short histories the entire visible set fits the 512 slots.
+        ids = [np.arange((cfg["index_start"] + t + 1) // cfg["index_ratio"], dtype="<i4") for t in range(8)]
     else:
-        visible = inputs.attention["visible"]
-        table = inputs.attention["table"]
-        sink = inputs.attention["sink"]
-        if family in ("c2_full", "c1_full"):
-            updated = source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
-            outputs.update(updated)
-            pool = updated["pool"]
-            # For these signed short histories the entire visible set fits the 512 slots.
-            ids = [np.arange((cfg["index_start"] + t + 1) // cfg["index_ratio"], dtype="<i4") for t in range(8)]
+        pool = inputs.incoming["pool"]
+        if layer == 24:
+            candidates = inputs.incoming["candidates"]
+            lengths = inputs.incoming["lengths"]
+            ids = [
+                np.array(
+                    sorted(
+                        i
+                        for block in candidates[t, : lengths[t]]
+                        for i in range(int(block) * 8, min(int(block) * 8 + 8, cfg["index_start"] + t + 1))
+                    ),
+                    dtype="<i4",
+                )
+                for t in range(8)
+            ]
         else:
-            pool = inputs.incoming["pool"]
-            if layer == 24:
-                candidates = inputs.incoming["candidates"]
-                lengths = inputs.incoming["lengths"]
-                ids = [
-                    np.array(
-                        sorted(
-                            i
-                            for block in candidates[t, : lengths[t]]
-                            for i in range(int(block) * 8, min(int(block) * 8 + 8, cfg["index_start"] + t + 1))
-                        ),
-                        dtype="<i4",
-                    )
-                    for t in range(8)
-                ]
-            else:
-                ids = inputs.incoming["ids"]
-        outputs["ids"] = ids
+            ids = inputs.incoming["ids"]
+    outputs["ids"] = ids
     fa = attend(q, window, visible, sink, pool, table, ids)
     attention, _ = wo(cfg, fa, cs, sn)
     coeff = mix["coefficients"]
@@ -513,7 +506,7 @@ def evaluate_recipes(inputs, *, wse_mhc=False):
     mix = _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias)
     encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
     qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
-    qr = rms_norm(qa, inputs.front[1], eps=1e-20)
+    qr = rms_norm(qa, inputs.front[1], eps=RMS_NORM_EPS)
     q, kv, cs, sn = _recipes_window_projection(cfg, qr, mix["norm"])
     window = _recipes_update_window(
         kv,
@@ -765,26 +758,7 @@ def check_layer_precision(
 
 def layer_reference(inp, *, wse_mhc=False):
     layer = inp.options["layer"]
-    engram_y = None
-    if getattr(inp, "engram", None) is not None:
-        from . import engram as engram_golden  # noqa: PLC0415
-
-        operands, qr_gamma = inp.front
-        x = operands[0]
-        x = np.asarray(x if isinstance(x, np.ndarray) else getattr(x, "data", x))
-        if x.dtype.kind == "u" and x.dtype.itemsize == 2:
-            x = from_bf16(x)
-        mask = np.asarray(inp.engram["image_mask"])
-        if mask.shape != (engram_golden.TOKENS,) or mask.dtype != np.bool_:
-            raise ValueError("Expected boolean image mask [8]")
-        if mask.all():
-            residual = bf16(x)
-            engram_y = engram_golden.residual_shards(residual)
-        else:
-            engram_y = engram_golden.reference(dict(inp.engram, x=x))["y"]
-            shards = engram_y.reshape(engram_golden.OWNERS, *x.shape[:2], engram_golden.SHARD)
-            residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
-        inp = replace(inp, front=((residual, *operands[1:]), qr_gamma))
+    inp, engram_y = engram.apply_to_layer(inp)
     if layer in (20, 24):
         result = evaluate_recipes(inp, wse_mhc=wse_mhc)
     else:

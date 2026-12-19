@@ -17,6 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import acti
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
 
 from . import mhc
+from .numerics import mx_quantize
 from .quant import quantize
 
 
@@ -46,7 +47,7 @@ def slot_rows():
     ]
 
 
-def sample(options):
+def sample(options, *, round_up_ep=False):
     common = {
         "projection": str(generated("projection")),
         "rotation": str(generated("rotation")),
@@ -107,7 +108,7 @@ def sample(options):
         (operands, mhc.qr_fixture(seed)[0]),
         mhc.ffn_inputs(seed, options.get("tie_case", False))[-2:],
         weights,
-        quantize(source, "ocp_e4m3"),
+        mx_quantize(source) if round_up_ep else quantize(source, "ocp_e4m3"),
         index,
         sliding,
         attention,

@@ -50,15 +50,15 @@ root-only arithmetic never skips the next rendezvous. No cross-Device payload tr
 ## Entry selection and precision
 
 The standalone program binds child ID 1. Chained calls bind ID 134.
-Both entries use online softmax. For each head, rank i takes the maximum
-of the sink and the scores on ranks 0 through i. It rounds the exponentials
-relative to that peak to BF16 before PV. Each rank rescales its FP32 mass
-and PV result to the final peak. The root divides the merged numerator
-by the denominator, which counts the sink once.
+Both entries use online softmax. A logical tile contains up to 128 keys.
+For each head, its peak includes the sink and all keys through the end of
+that tile. Each rank rounds exponentials relative to its tile peak to BF16
+before PV, then rescales its FP32 mass and PV result to the final peak.
+The root divides the merged numerator by the denominator, counting the sink once.
 
-[SWA](../swa/tensor-shapes.md) and dense attention split the 128 window
-slots across five ranks before masking padding. With compressed KV, rank 0
-owns the window and ranks 1–4 each own up to 128 selected records.
+[SWA](../swa/tensor-shapes.md) and dense attention split a single tile over
+five ranks. All five use the same peak. With compressed KV, rank 0 owns the
+window and ranks 1–4 each own a separate tile of up to 128 selected records.
 
 The standalone check assembles all 16 roots into `[8,64,512]` and compares
 against an independent CPU online softmax. `rounding_sink` must match exactly.
