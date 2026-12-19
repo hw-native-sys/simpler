@@ -870,6 +870,121 @@ TEST_F(HbgHeapPlannerTest, OutOfOrderGraphBuffersFallBackToPass2AndRejectOverlap
     g_entry.task.packed_buffer_end = buf_end;
     HeapPlanStats overlap_stats{};
     EXPECT_FALSE(plan(overlap_stats));
+
+    // The same overlapping layout must also be rejected before raw fallback under a tight host budget.
+    begin_graph(orch.sm_header);
+    auto g_tight = submit(CoreTaskArgs{});
+    void *tight_base = nullptr;
+    void *tight_end = nullptr;
+    ASSERT_TRUE(
+        orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &tight_base, &tight_end)
+    );
+    auto &g_tight_entry = entry(g_tight.task_id());
+    g_tight_entry.slot.task_kind = TaskKind::GRAPH;
+    g_tight_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(tight_base);
+    g_tight_entry.task.graph_execution_bytes = kBufferBytes;
+    g_tight_entry.task.packed_buffer_base = tight_base;
+    g_tight_entry.task.packed_buffer_end = tight_end;
+    HeapPlanOptions tight_opts{};
+    tight_opts.max_host_bytes = 8;
+    HeapPlanStats tight_overlap_stats{};
+    EXPECT_FALSE(plan(tight_overlap_stats, tight_opts));
+    EXPECT_FALSE(tight_overlap_stats.fell_back_to_raw);
+
+    // Disjoint Graph execution and packed output ranges under the same tight host budget still fall back to raw.
+    begin_graph(orch.sm_header);
+    auto g_disjoint = submit(CoreTaskArgs{});
+    void *disjoint_exec_base = nullptr;
+    void *disjoint_exec_end = nullptr;
+    void *disjoint_out_base = nullptr;
+    void *disjoint_out_end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        static_cast<int32_t>(kBufferBytes), &disjoint_exec_base, &disjoint_exec_end
+    ));
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        static_cast<int32_t>(kBufferBytes), &disjoint_out_base, &disjoint_out_end
+    ));
+    auto &g_disjoint_entry = entry(g_disjoint.task_id());
+    g_disjoint_entry.slot.task_kind = TaskKind::GRAPH;
+    g_disjoint_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(disjoint_exec_base);
+    g_disjoint_entry.task.graph_execution_bytes = kBufferBytes;
+    g_disjoint_entry.task.packed_buffer_base = disjoint_out_base;
+    g_disjoint_entry.task.packed_buffer_end = disjoint_out_end;
+    HeapPlanStats tight_disjoint_stats{};
+    EXPECT_TRUE(plan(tight_disjoint_stats, tight_opts));
+    EXPECT_TRUE(tight_disjoint_stats.fell_back_to_raw);
+    EXPECT_EQ(tight_disjoint_stats.planned_heap_bytes, tight_disjoint_stats.raw_heap_bytes);
+
+    // Out-of-order descending Graph output ranges switch deduplication to the map path while
+    // preserving duplicate-base validation (matching end + execution storage).
+    auto setup_descending_graphs = [&](bool duplicate_mismatched_end, bool duplicate_without_exec) {
+        begin_graph(orch.sm_header);
+        auto g_hi = submit(CoreTaskArgs{});
+        auto g_lo = submit(CoreTaskArgs{});
+        auto g_dup = submit(CoreTaskArgs{});
+        void *lo_out_base = nullptr;
+        void *lo_out_end = nullptr;
+        void *hi_out_base = nullptr;
+        void *hi_out_end = nullptr;
+        void *exec0_base = nullptr;
+        void *exec0_end = nullptr;
+        void *exec1_base = nullptr;
+        void *exec1_end = nullptr;
+        void *exec2_base = nullptr;
+        void *exec2_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &lo_out_base, &lo_out_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &hi_out_base, &hi_out_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec0_base, &exec0_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec1_base, &exec1_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec2_base, &exec2_end)
+        );
+
+        auto &hi = entry(g_hi.task_id());
+        hi.slot.task_kind = TaskKind::GRAPH;
+        hi.task.graph_execution_address = reinterpret_cast<uint64_t>(exec0_base);
+        hi.task.graph_execution_bytes = kBufferBytes;
+        hi.task.packed_buffer_base = hi_out_base;
+        hi.task.packed_buffer_end = hi_out_end;
+
+        auto &lo = entry(g_lo.task_id());
+        lo.slot.task_kind = TaskKind::GRAPH;
+        lo.task.graph_execution_address = reinterpret_cast<uint64_t>(exec1_base);
+        lo.task.graph_execution_bytes = kBufferBytes;
+        lo.task.packed_buffer_base = lo_out_base;
+        lo.task.packed_buffer_end = lo_out_end;
+
+        auto &dup = entry(g_dup.task_id());
+        dup.slot.task_kind = TaskKind::GRAPH;
+        dup.task.graph_execution_address = duplicate_without_exec ? 0 : reinterpret_cast<uint64_t>(exec2_base);
+        dup.task.graph_execution_bytes = duplicate_without_exec ? 0 : kBufferBytes;
+        dup.task.packed_buffer_base = lo_out_base;
+        dup.task.packed_buffer_end =
+            duplicate_mismatched_end ?
+                reinterpret_cast<void *>(reinterpret_cast<uint64_t>(lo_out_base) + kBufferBytes) :
+                lo_out_end;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(false, false));
+    HeapPlanStats desc_ok_stats{};
+    EXPECT_TRUE(plan(desc_ok_stats));
+    EXPECT_EQ(desc_ok_stats.buffer_count, 5u);
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(true, false));
+    HeapPlanStats desc_bad_end_stats{};
+    EXPECT_FALSE(plan(desc_bad_end_stats));
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(false, true));
+    HeapPlanStats desc_no_exec_stats{};
+    EXPECT_FALSE(plan(desc_no_exec_stats));
 }
 
 TEST_F(HbgHeapPlannerTest, GraphShellsShareOutputsAndKeepSeparateExecutionState) {

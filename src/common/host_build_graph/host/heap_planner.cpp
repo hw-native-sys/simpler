@@ -1165,9 +1165,17 @@ bool plan_and_rewrite_host_heap(
     const auto push_tail_out = [&](const FlatHeapBuffer &buf) -> bool {
         return push_monotonic(tail_out_buffers, tail_out_sorted, prev_tail_out_vaddr, prev_tail_out_end, buf);
     };
+    std::map<uint64_t, uint64_t> graph_output_range_map;
+    bool graph_output_ranges_use_map = false;
     const auto record_graph_output_range = [&](uint64_t base, uint64_t end, bool has_execution_storage,
                                                bool &is_new) -> bool {
         is_new = false;
+        if (graph_output_ranges_use_map) {
+            const auto [it, inserted] = graph_output_range_map.try_emplace(base, end);
+            if (!inserted) return it->second == end && has_execution_storage;
+            is_new = true;
+            return true;
+        }
         if (graph_output_ranges.empty()) {
             graph_output_ranges.push_back({base, end});
             is_new = true;
@@ -1180,16 +1188,14 @@ bool plan_and_rewrite_host_heap(
             is_new = true;
             return true;
         }
-        const auto it = std::lower_bound(
-            graph_output_ranges.begin(), graph_output_ranges.end(), base,
-            [](const GraphOutputRange &range, uint64_t value) {
-                return range.base < value;
-            }
-        );
-        if (it != graph_output_ranges.end() && it->base == base) {
-            return it->end == end && has_execution_storage;
+        // First out-of-order range: migrate the strictly ascending prefix to a map so
+        // lower-address ranges stay O(log N) instead of shifting higher vector entries.
+        for (const auto &range : graph_output_ranges) {
+            graph_output_range_map.emplace_hint(graph_output_range_map.end(), range.base, range.end);
         }
-        graph_output_ranges.insert(it, {base, end});
+        graph_output_ranges_use_map = true;
+        const auto [it, inserted] = graph_output_range_map.try_emplace(base, end);
+        if (!inserted) return it->second == end && has_execution_storage;
         is_new = true;
         return true;
     };
@@ -1657,6 +1663,14 @@ bool plan_and_rewrite_host_heap(
     host_bytes += static_cast<uint64_t>(nbufs) * (sizeof(HeapBuffer) + sizeof(BufferLifetime));
     if (options.max_host_bytes > 0 && host_bytes > options.max_host_bytes) {
         spec_guard.rollback();
+        if (!already_sorted) {
+            std::sort(buffers.begin(), buffers.end(), [](const FlatHeapBuffer &a, const FlatHeapBuffer &b) {
+                return a.vaddr < b.vaddr;
+            });
+            for (size_t b = 1; b < nbufs; ++b) {
+                if (buffers[b - 1].vaddr + buffers[b - 1].vsize > buffers[b].vaddr) return false;
+            }
+        }
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
             stats->buffer_count = static_cast<uint32_t>(nbufs);
