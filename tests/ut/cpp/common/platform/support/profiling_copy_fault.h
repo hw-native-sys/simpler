@@ -42,4 +42,7 @@ void arm(const Plan &plan);
 void reset();
 Counts counts();
 
+// The predicate runs under the copy lock and can inspect the mock device memory.
+bool wait_for_copy(const std::function<bool(const Counts &)> &ready);
+
 }  // namespace copy_fault

@@ -97,6 +97,7 @@ publishes `core_swimlane/core_swimlane.bin` in the execution directory. The
 file contains the raw samples, per-core lengths and types, clock frequencies,
 completeness information, the recording key and the device execution sequence.
 The A5 sampler uses glitch filter level 10 for both ordinary and retained capture.
+Use Host and AICPU binaries from the same build so their snapshot layouts match.
 
 Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
@@ -104,7 +105,7 @@ Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to req
 for the worker. Zero (the default) selects 4 MiB on first use and inherits
 the chosen size on subsequent runs. Explicit sizes are whole MiB from 1 to
 4095, subject to available device memory. Set a larger size before the first
-capture if the samples on its busiest sub-core exceed the default capacity.
+capture if the busiest sub-core can overwrite unread samples between host copies.
 Requesting a different explicit size on a later enabled run returns an error.
 Use a new worker to change the size.
 
@@ -159,19 +160,33 @@ and retirement of all participating cores. A failed graph also takes its termina
 snapshot once all participating cores have retired. The saved range lies between
 these cursors and includes any idle time between tasks on the same core.
 
-The host copies the selected range asynchronously. An output slot remains reserved
-through copy and publication, and both GM allocations remain live until session
-teardown. During fault recovery the runner stops and joins the host writer
-before attempting a device reset. The capture service keeps its GM and channel references
-until the runner confirms that reset, then discards them without device calls.
-A continuous capture records run retirement separately from producer
-stop, and gives each participating core's start and end cursors. A counter wrap,
-overrun or ambiguous ring boundary can make a core's range incomplete. Before the first
-kernel, the collector places a reserved trace word just behind each participating
-core's start cursor, outside the tail that an early wrap can skip.
-After copying the range, the host reads that word again. If it changed, or if
-the selected range itself includes the word, the host discards that core's
-bytes and marks its capture incomplete (`capture_error=3`).
+TMR and HBG copy samples during execution. Each sub-core offers its entire unread
+interval when it reaches one eighth of the ring or wraps. One host reader per
+ring set stages samples until publication. Allow space for both staged and final
+data. A short run can have zero accepted batches (`live_batch_count`).
+
+If the runtime cannot start the reader thread or bind it to the device context,
+an ordinary worker falls back to reading at retirement if the device remains
+healthy. In this mode, size each ring for the busiest core's entire run plus
+guard space.
+
+The GM write pointer (`L0_WPTR`) determines the copy range. On A5 the reader
+assumes the observed wrap point is 32 bytes past the programmed ring length.
+Samples lost before reaching GM can leave the sample counter ahead of the
+write pointer. The reader copies only the GM bytes and never pads this gap.
+At publication the host rejects a stream if it can prove that more bytes were
+copied than generated between accepted cursors or at retirement.
+
+The host verifies the guard word after each live copy. The device checks it again
+before advancing the read cursor. Retained capture also verifies the tail guard
+because the sampler is still running.
+Per-core `capture_error` reports invalid ranges or inconsistent counts (2), guard
+failures (3) or unrecovered staging errors (4). An ordinary run can recover a
+verified tail after the sampler stops and still report `host_staging_errno`.
+
+The retained writer can publish the previous run while the next executes.
+The slot remains reserved through publication. Fault recovery joins readers and
+the writer before reset and keeps GM and channel references until reset succeeds.
 On a level-3 worker with local chip children, call `worker.flush_diagnostics()`
 before reading retained files. For a level-2 worker with retained collection,
 read the files after `worker.close()` returns. An ordinary worker stops its
@@ -227,9 +242,9 @@ If some sampled cores lack a clock frequency, the converter exports the cores
 it can time and reports the remaining core IDs. If every sampled core lacks a
 frequency, conversion fails.
 
-Capture copies data only after execution and is intended for small kernels.
-Long runs can overwrite the ring and lose samples. Inspect the trace completeness
-metadata. A core with an invalid range or unknown type is
+A delayed checkpoint or copy can let the sampler overwrite unread bytes.
+Counter rollover or ambiguous wrap boundaries can also invalidate a range.
+Inspect the completeness metadata. A core with an invalid range or unknown type is
 marked incomplete if its samples cannot be exported. If device readback fails
 after the collector has read the per-core status, the incomplete capture
 identifies the streams it already copied. An unconfirmed sampler stop requires

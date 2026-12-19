@@ -22,11 +22,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "call_config.h"
@@ -274,7 +278,7 @@ bool L0CaptureSession::copied_snapshots(size_t core, L0CoreRegSnapshot &start, L
     return true;
 }
 
-bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
+bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range, const L0Cursor *consumed) const {
     if (range == nullptr || core >= configured_snapshots_.size() || core >= terminal_snapshots_.size()) return false;
     const auto &start = configured_snapshots_[core];
     const auto &end = terminal_snapshots_[core];
@@ -286,8 +290,10 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
         return false;
     }
     if (unavailable) return true;
-    if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
-        *range = l0_continuous_ring_range(start, end, ring_size_.length(), ring_size_.capacity());
+    if (consumed != nullptr) {
+        *range = l0_gm_ring_range(consumed->wptr, end.wptr, ring_size_.length(), ring_size_.capacity());
+    } else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+        *range = l0_gm_ring_range(start.initial_wptr, end.wptr, ring_size_.length(), ring_size_.capacity());
     } else {
         *range = l0_plan_ring_range(
             start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, ring_size_.length(),
@@ -360,6 +366,7 @@ int L0CaptureCollector::collect_device_slot(
     continuous_ = continuous;
     aic_frequency_hz_ = channels.aic_frequency_hz();
     aiv_frequency_hz_ = channels.aiv_frequency_hz();
+    pause_live_drain();
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
         output_dir_ = simpler::dfx::execution_directory(output_prefix, execution_sequence);
@@ -372,8 +379,10 @@ int L0CaptureCollector::collect_device_slot(
         device_io_failed_.store(true);
         if (rc == 0) rc = PTO_RUNTIME_ERR_INVALID_STATE;
     }
+    // Clear offers and acknowledgments before releasing the slot for reuse.
+    if (!device_io_failed() && !live_.empty() && reset_shm(abandon) != 0) device_io_failed_.store(true);
     clear_output();
-    return rc;
+    return device_io_failed() && rc == 0 ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
 }
 
 bool L0CaptureCollector::terminal_observed(const L0BufferState &state) const {
@@ -381,7 +390,7 @@ bool L0CaptureCollector::terminal_observed(const L0BufferState &state) const {
 }
 
 int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon) {
-    int rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_);
+    int rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_, abandon);
     if (rc != 0) return rc;
     if (reinterpret_cast<const L0DataHeader *>(shm_host_.get())->config.execution_sequence != execution_sequence_) {
         LOG_ERROR("Core Swimlane slot terminal belongs to a different execution");
@@ -422,6 +431,8 @@ int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon
 }
 
 void L0CaptureCollector::clear_output() {
+    for (auto &prefix : live_)
+        prefix = {};
     outputs_.clear();
     output_dir_.clear();
     output_failed_ = false;
@@ -437,6 +448,8 @@ void L0CaptureCollector::finalize_capture(bool abandon_device_resources) {
 }
 
 int L0CaptureCollector::release_capture(bool abandon_device_resources) {
+    stop_live_drain();
+    live_.clear();
     const bool abandon =
         abandon_device_resources || terminal_pending_ || device_io_failed() || session_.device_io_failed();
     int rc = session_.reset(abandon);
@@ -449,7 +462,10 @@ int L0CaptureCollector::release_capture(bool abandon_device_resources) {
     return rc;
 }
 
-int L0CaptureCollector::copy_to_device(volatile void *destination, const void *source, size_t bytes) {
+int L0CaptureCollector::copy_to_device(
+    volatile void *destination, const void *source, size_t bytes, const std::atomic<bool> *abandon
+) {
+    if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (device_io_failed()) return -1;
     const int rc = profiling_copy_to_device(destination, source, bytes);
     if (rc != 0) {
@@ -459,7 +475,10 @@ int L0CaptureCollector::copy_to_device(volatile void *destination, const void *s
     return rc;
 }
 
-int L0CaptureCollector::copy_from_device(volatile void *destination, const volatile void *source, size_t bytes) {
+int L0CaptureCollector::copy_from_device(
+    volatile void *destination, const volatile void *source, size_t bytes, const std::atomic<bool> *abandon
+) {
+    if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (device_io_failed()) return -1;
     const int rc = profiling_copy_from_device(destination, source, bytes);
     if (rc != 0) {
@@ -469,23 +488,321 @@ int L0CaptureCollector::copy_from_device(volatile void *destination, const volat
     return rc;
 }
 
-int L0CaptureCollector::reset_shm() {
+int L0CaptureCollector::reset_shm(const std::atomic<bool> *abandon) {
     const auto num_cores = static_cast<uint32_t>(session_.buffers().size());
     std::memset(shm_host_.get(), 0, shm_size_);
     auto *header = reinterpret_cast<L0DataHeader *>(shm_host_.get());
     header->config = session_.config_args(reinterpret_cast<uint64_t>(shm_dev_));
     for (uint32_t core = 0; core < num_cores; ++core)
         l0_dfx_state(shm_host_.get(), core)->physical_core_id = core;
-    return copy_to_device(shm_dev_, shm_host_.get(), shm_size_);
+    return copy_to_device(shm_dev_, shm_host_.get(), shm_size_, abandon);
+}
+
+int L0CaptureCollector::initialize_live_drain(
+    const std::function<int()> &bind_thread, const std::atomic<bool> *abandon,
+    const std::function<void()> &on_device_failure
+) {
+    if (drain_thread_.joinable() || !session_.active() || !bind_thread || device_io_failed())
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    drain_state_.store(DrainState::Idle);
+    live_.resize(session_.buffers().size());
+    std::promise<int> bound;
+    auto result = bound.get_future();
+    auto reader = [this, bind_thread, abandon, on_device_failure, bound = std::move(bound)]() mutable {
+        int rc = PTO_RUNTIME_ERR_INTERNAL;
+        try {
+            rc = bind_thread();
+        } catch (...) {
+            LOG_ERROR("%s", "Core Swimlane live reader could not bind the device context");
+        }
+        bound.set_value(rc);
+        if (rc != 0) return;
+        std::unique_lock<std::mutex> lock(drain_mutex_);
+        for (;;) {
+            drain_changed_.wait(lock, [this] {
+                return drain_state_.load() != DrainState::Idle;
+            });
+            if (drain_state_.load() == DrainState::Stopping) return;
+            // A short run can retire before the reader wakes up.
+            if (drain_state_.load() == DrainState::Active) {
+                lock.unlock();
+                try {
+                    drain_live(abandon);
+                } catch (const std::exception &error) {
+                    LOG_ERROR("Core Swimlane live copy failed: %s", error.what());
+                    output_failed_ = true;
+                } catch (...) {
+                    output_failed_ = true;
+                }
+                if (device_io_failed() && on_device_failure) on_device_failure();
+                lock.lock();
+                if (drain_state_.load() == DrainState::Stopping) return;
+                // A new run can resume a free slot after drain_live saw Pausing
+                // but before this thread reacquired the lock.
+                if (drain_state_.load() == DrainState::Active && !output_failed_ && !device_io_failed() &&
+                    !(abandon && abandon->load()))
+                    continue;
+            }
+            drain_state_.store(DrainState::Idle);
+            drain_changed_.notify_all();
+        }
+    };
+    try {
+        drain_thread_ = std::thread(std::move(reader));
+    } catch (const std::system_error &error) {
+        LOG_WARN("Core Swimlane live reader could not start: %s", error.what());
+        live_.clear();
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const int rc = result.get();
+    if (rc != 0) {
+        stop_live_drain();
+        live_.clear();
+    }
+    return rc;
+}
+
+void L0CaptureCollector::resume_live_drain() {
+    std::lock_guard<std::mutex> lock(drain_mutex_);
+    if (!drain_thread_.joinable() || drain_state_.load() == DrainState::Stopping) return;
+    if (drain_state_.load() == DrainState::Active) return;
+    drain_state_.store(DrainState::Active);
+    drain_changed_.notify_one();
+}
+
+void L0CaptureCollector::request_live_drain_pause() {
+    std::lock_guard<std::mutex> lock(drain_mutex_);
+    if (drain_state_.load() == DrainState::Active) drain_state_.store(DrainState::Pausing);
+}
+
+void L0CaptureCollector::pause_live_drain() {
+    // Publication owns the slot until credit return. No run can resume it.
+    request_live_drain_pause();
+    std::unique_lock<std::mutex> lock(drain_mutex_);
+    if (!drain_thread_.joinable()) return;
+    drain_changed_.wait(lock, [this] {
+        return drain_state_.load() == DrainState::Idle;
+    });
+}
+
+void L0CaptureCollector::stop_live_drain() {
+    if (!drain_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(drain_mutex_);
+        drain_state_.store(DrainState::Stopping);
+        drain_changed_.notify_all();
+    }
+    drain_thread_.join();
+}
+
+static bool same_cursor(const L0Cursor &a, const L0Cursor &b) {
+    return a.wptr == b.wptr && a.before == b.before && a.after == b.after;
+}
+
+void L0CaptureCollector::drain_live(const std::atomic<bool> *abandon) {
+    const auto stopping = [&] {
+        return drain_state_.load() != DrainState::Active || (abandon && abandon->load()) || device_io_failed();
+    };
+    std::vector<uint8_t> bytes;
+    // Retirement pauses the reader before reusing this host shadow.
+    auto *observed = l0_dfx_state(shm_host_.get(), 0);
+    bool warned = false;
+    const auto *states = l0_device_offset(shm_dev_, sizeof(L0DataHeader));
+    while (!stopping()) {
+        try {
+            if (copy_from_device(observed, states, live_.size() * sizeof(L0BufferState), abandon) != 0) return;
+        } catch (...) {
+            // A free retained slot can be polling without a run. No offer was
+            // consumed, so retry without charging a future run for this failure.
+            if (!warned) LOG_WARN("%s", "Core Swimlane status poll threw a host exception, retrying");
+            warned = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        bool progressed = false;
+        for (uint32_t core = 0; core < live_.size() && !stopping(); ++core) {
+            const uint32_t sequence = observed[core].offered;
+            auto &prefix = live_[core];
+            if (sequence == prefix.sequence || prefix.error != L0_DFX_CAPTURE_OK) continue;
+            if (copy_offer(core, sequence, bytes, abandon) != 0) {
+                if ((abandon && abandon->load()) || device_io_failed()) return;
+                if (prefix.error == L0_DFX_CAPTURE_OK) prefix.error = L0_DFX_CAPTURE_RANGE_ERROR;
+            }
+            progressed = true;
+        }
+        // Idle polls read one status table (6.75 KiB for 108 cores). Sleep for 5% of the
+        // 1 ms checkpoint interval to leave time for copies and ACKs before the next check.
+        if (!progressed) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+// Generated bytes may be lost before reaching GM. Their excess over copied
+// bytes can grow, but a decrease beyond the counter brackets proves overcopy.
+void L0CaptureCollector::CounterBounds::observe(const L0Cursor &cursor, uint64_t copied) {
+    // Keep all bounds relative to the cycle of the current before read.
+    // Observing the same accepted cursor twice must not count a wrap twice.
+    constexpr int64_t modulus = int64_t{1} << 32;
+    if (cursor.before < last_before) min_excess -= modulus;
+    last_before = cursor.before;
+    const auto delta = static_cast<int64_t>(copied);
+    const int64_t upper = cursor.after + (cursor.after < cursor.before ? modulus : 0);
+    min_excess = std::max(min_excess, cursor.before - delta);
+    if (min_excess > upper - delta) overcopied = true;
+}
+
+int L0CaptureCollector::copy_offer(
+    uint32_t core, uint32_t sequence, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon
+) {
+    auto &prefix = live_[core];
+    if (sequence == 0 || sequence != prefix.sequence + 1) return PTO_RUNTIME_ERR_INVALID_STATE;
+    // The first DMA observed publication. The second reads the descriptor after
+    // publication; the producer keeps it immutable until this reader acknowledges it.
+    const size_t offset = sizeof(L0DataHeader) + core * sizeof(L0BufferState);
+    L0BufferState offer{};
+    if (const int rc = copy_from_device(&offer, l0_device_offset(shm_dev_, offset), sizeof(offer), abandon); rc != 0)
+        return rc;
+    if (offer.offered != sequence || offer.accepted != prefix.sequence ||
+        (prefix.sequence && !same_cursor(offer.begin, prefix.end)))
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    const auto size = session_.ring_size();
+    const auto range = l0_gm_ring_range(offer.begin.wptr, offer.end.wptr, size.length(), size.capacity());
+    if (!l0_copy_due(range, size.length())) return PTO_RUNTIME_ERR_INVALID_STATE;
+    // The device has committed begin. Its acceptance of end can still race retirement.
+    prefix.counts.observe(offer.begin, prefix.bytes);
+    if (const int rc = read_range(core, range, bytes, abandon); rc != 0) return rc;
+    bool intact = false;
+    if (const int rc = verify_guard(core, range, intact, abandon); rc != 0) return rc;
+    if (!intact) {
+        prefix.error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    if (!prefix.file) {
+        // Device chooses the slot. Its recording directory is unknown until END.
+        errno = 0;
+        prefix.file.reset(std::tmpfile());
+        if (prefix.file) std::setbuf(prefix.file.get(), nullptr);
+    }
+    if (prefix.file) errno = 0;
+    if (!prefix.file || std::fwrite(bytes.data(), 1, bytes.size(), prefix.file.get()) != bytes.size()) {
+        prefix.staging_errno = errno ? errno : EIO;
+        prefix.error = L0_DFX_CAPTURE_HOST_IO_ERROR;
+        LOG_WARN("Core Swimlane core=%u prefix staging failed: errno=%d", core, prefix.staging_errno);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (!prefix.sequence) prefix.first = offer.begin;
+    prefix.begin = offer.begin;
+    prefix.end = offer.end;
+    prefix.sequence = sequence;
+    prefix.bytes += range.bytes;
+    prefix.last_bytes = range.bytes;
+    auto *ack = const_cast<volatile void *>(l0_device_offset(shm_dev_, offset + offsetof(L0BufferState, acknowledged)));
+    return copy_to_device(ack, &sequence, sizeof(sequence), abandon);
+}
+
+int L0CaptureCollector::read_range(
+    uint32_t core, const L0RingRange &range, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon
+) {
+    bytes.resize(range.bytes);
+    const auto *ring = session_.buffers()[core];
+    if (range.first_bytes != 0) {
+        const int rc = copy_from_device(bytes.data(), l0_device_offset(ring, range.start), range.first_bytes, abandon);
+        if (rc != 0) return rc;
+    }
+    if (range.second_bytes != 0)
+        return copy_from_device(bytes.data() + range.first_bytes, ring, range.second_bytes, abandon);
+    return 0;
+}
+
+int L0CaptureCollector::verify_guard(
+    uint32_t core, const L0RingRange &range, bool &intact, const std::atomic<bool> *abandon
+) {
+    intact = false;
+    const uint32_t guard = l0_readback_guard_offset(range.start, session_.ring_size().length());
+    if (guard == UINT32_MAX || range.contains(guard)) return 0;
+    uint32_t observed = 0;
+    const int rc =
+        copy_from_device(&observed, l0_device_offset(session_.buffers()[core], guard), sizeof(observed), abandon);
+    intact = rc == 0 && observed == L0_DFX_READBACK_GUARD;
+    return rc;
+}
+
+// Append exactly the prefix accepted by the device. The last host copy can race
+// retirement and remain unaccepted; the terminal range then includes those bytes.
+static bool append_prefix(std::FILE *file, uint64_t bytes, std::ostream &output) {
+    if (!bytes) return true;
+    if (!file) return false;
+    std::clearerr(file);
+    if (std::fseek(file, 0, SEEK_SET) != 0) return false;
+    std::array<char, 64 * 1024> buffer;
+    while (bytes) {
+        const size_t count = std::min<uint64_t>(bytes, buffer.size());
+        if (std::fread(buffer.data(), 1, count, file) != count || !output.write(buffer.data(), count)) return false;
+        bytes -= count;
+    }
+    return true;
 }
 
 int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon) {
     std::vector<uint8_t> bytes;
     for (uint32_t core = 0; core < outputs_.size(); ++core) {
         auto *state = l0_dfx_state(shm_host_.get(), core);
+        L0CoreRegSnapshot start;
+        L0CoreEndSnapshot end;
+        if (!session_.copied_snapshots(core, start, end)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const L0Cursor anchor = l0_committed_cursor(*state, start);
         L0RingRange range{};
-        if (!session_.terminal_range(core, &range) || !terminal_observed(*state) ||
-            state->capture_error != L0_DFX_CAPTURE_OK) {
+        const bool verified =
+            terminal_observed(*state) && session_.terminal_range(core, &range, state->accepted ? &anchor : nullptr);
+        if ((state->accepted != 0 || range.bytes != 0) && state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
+            output_failed_ = true;
+            LOG_WARN("Core Swimlane data missing for physical core %u: unknown core type", core);
+            continue;
+        }
+        uint64_t accepted_bytes = 0;
+        if (state->accepted) {
+            if (live_.empty()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            auto &prefix = live_[core];
+            if (!same_cursor(prefix.first, l0_cursor(start))) return PTO_RUNTIME_ERR_INVALID_STATE;
+            if (state->accepted == prefix.sequence && same_cursor(anchor, prefix.end)) {
+                accepted_bytes = prefix.bytes;
+            } else if (prefix.sequence > 0 && state->accepted == prefix.sequence - 1 &&
+                       same_cursor(anchor, prefix.begin)) {
+                accepted_bytes = prefix.bytes - prefix.last_bytes;
+            } else {
+                state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+                output_failed_ = true;
+                continue;
+            }
+        }
+        if (state->accepted || (verified && start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED)) {
+            // With no accepted batch, check the original window even if the
+            // reader never started or the device retired before accepting the offer.
+            auto counts = state->accepted ? live_[core].counts : CounterBounds{};
+            counts.observe(anchor, accepted_bytes);
+            if (verified) counts.observe(l0_cursor(end), accepted_bytes + range.bytes);
+            if (counts.overcopied) {
+                state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+                output_failed_ = true;
+                LOG_WARN("Core Swimlane byte count mismatch on physical core %u", core);
+                continue;
+            }
+        }
+        if (accepted_bytes != 0) {
+            if (!append_prefix(live_[core].file.get(), accepted_bytes, output)) {
+                output.setstate(std::ios::badbit);
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            outputs_[core].bytes = accepted_bytes;
+        }
+        if (!live_.empty() && state->capture_error == L0_DFX_CAPTURE_OK) {
+            const auto online_error = live_[core].error;
+            // A stopped sampler can prove the entire tail from the last accepted
+            // cursor. A failed staging write never acknowledged the next batch.
+            const bool recoverable =
+                online_error == L0_DFX_CAPTURE_READBACK_UNVERIFIED || online_error == L0_DFX_CAPTURE_HOST_IO_ERROR;
+            if (continuous_ || !verified || !recoverable) state->capture_error = online_error;
+        }
+        if (!verified || state->capture_error != L0_DFX_CAPTURE_OK) {
             output_failed_ = true;
             LOG_WARN(
                 "Core Swimlane data missing for physical core %u: stopped=%u capture_error=%u", core,
@@ -493,46 +810,22 @@ int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::at
             );
             continue;
         }
-        if (range.bytes != 0 && state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
-            output_failed_ = true;
-            LOG_WARN("Core Swimlane data missing for physical core %u: unknown core type", core);
-            continue;
-        }
-        bytes.resize(range.bytes);
-        const auto *ring = session_.buffers()[core];
         if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (range.first_bytes != 0) {
-            const int rc = copy_from_device(bytes.data(), l0_device_offset(ring, range.start), range.first_bytes);
-            if (rc != 0) return rc;
-        }
-        if (range.second_bytes != 0) {
-            if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
-            const int rc =
-                copy_from_device(bytes.data() + range.first_bytes, l0_device_offset(ring, 0), range.second_bytes);
-            if (rc != 0) return rc;
-        }
+        if (const int rc = read_range(core, range, bytes, abandon); rc != 0) return rc;
+        bool intact = true;
         if (continuous_ && state->core_type != L0_DFX_CORE_TYPE_UNKNOWN) {
-            // This slot cannot be reused until publication. If the producer
-            // revisited the captured bytes, it crossed the guard in the gap.
-            const uint32_t guard = l0_readback_guard_offset(range.start, session_.ring_size().length());
-            uint32_t observed = 0;
-            if (guard != UINT32_MAX && guard >= range.second_bytes &&
-                (guard < range.start || guard - range.start >= range.first_bytes)) {
-                if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
-                const int rc = copy_from_device(&observed, l0_device_offset(ring, guard), sizeof(observed));
-                if (rc != 0) return rc;
-            }
-            if (observed != L0_DFX_READBACK_GUARD) {
-                state->capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
-                output_failed_ = true;
-                continue;
-            }
+            if (const int rc = verify_guard(core, range, intact, abandon); rc != 0) return rc;
+        }
+        if (!intact) {
+            state->capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+            output_failed_ = true;
+            continue;
         }
         if (range.bytes != 0) {
             output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(range.bytes));
             if (!output) return PTO_RUNTIME_ERR_INTERNAL;
         }
-        outputs_[core] = {range.bytes, true};
+        outputs_[core] = {accepted_bytes + range.bytes, true};
     }
     return 0;
 }
@@ -558,7 +851,10 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
         if (core != 0) manifest << ",\n";
         manifest << "    {\"physical_core_id\": " << core << ", \"raw_bytes\": " << outputs_[core].bytes
                  << ", \"core_type\": " << state->core_type << ", \"producer_stopped\": " << state->producer_stopped
-                 << ", \"run_retired\": " << state->run_retired << ", \"capture_error\": " << state->capture_error;
+                 << ", \"live_batch_count\": " << state->accepted << ", \"run_retired\": " << state->run_retired
+                 << ", \"capture_error\": " << state->capture_error;
+        if (!live_.empty() && live_[core].staging_errno)
+            manifest << ", \"host_staging_errno\": " << live_[core].staging_errno;
         L0CoreRegSnapshot start;
         L0CoreEndSnapshot end;
         if (continuous_ && session_.copied_snapshots(core, start, end)) {

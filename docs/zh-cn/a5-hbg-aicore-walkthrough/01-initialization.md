@@ -16,7 +16,7 @@ AICPU 接收各分区的报告，检查拓扑和寄存器归属。所有报告�
 
 ## EXIT 与清退
 
-未开启 `args_dump` 和 chip swimlane 时，AICPU 直接等待本分区核的退核应答。监控器检查核报错、Graph 准备错误和运行进度。每次异步登记或结算都会重新计算无进展时间。并行清理 URMA 队列前，先收到全部本地应答的分区继续监视执行进度，直到所有分区到齐或故障清退到期。
+`args_dump`、chip swimlane 和 Core Swimlane 增量拷贝均关闭时，AICPU 直接等待本分区核的退核应答。监控器检查核报错、Graph 准备错误和运行进度。每次异步登记或结算都会重新计算无进展时间。并行清理 URMA 队列前，先收到全部本地应答的分区继续监视执行进度，直到所有分区到齐或故障清退到期。
 
 无论是否开启监督，进入 `Start` 的核都从 `START` 推算本代 `EXIT`（`launch_signal | AICORE_LIFECYCLE_EXIT_BIT`）。只有在启动前收到 `EXIT` 的核才回写观察到的值。两条路径都会清零 `aicore_done` 和 `aicpu_ready`，将握手标记、工作时间端点和 `retired_lifecycle` 一起刷回 GM，然后等待 `post_close_release`。非日历及 TMR 路径继续走逐核 `COND` nonce 握手。
 

@@ -61,6 +61,7 @@ public:
     bool poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
 private:
+    friend class L0ReaderTestPeer;
     enum class Phase { Free, Queued, Writing };
     struct Slot {
         std::optional<L0CaptureCollector> collector;
@@ -73,7 +74,8 @@ private:
 
     int reserve_slots(L0RingSize size);
 
-    void stop_writer(std::unique_lock<std::mutex> &lock);
+    void pause_idle_readers();
+    void stop_workers(std::unique_lock<std::mutex> &lock);
     void release_backing(bool abandon = false);
     void discard_backing();
     void clear_session();

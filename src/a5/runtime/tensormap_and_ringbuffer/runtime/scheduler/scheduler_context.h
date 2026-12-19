@@ -116,6 +116,7 @@ public:
     int32_t shutdown(int32_t thread_idx);
 
     bool snapshot_retired_l0_cores(const Runtime &runtime) const;
+    void checkpoint_l0_partition(int32_t thread_idx) const;
 
     // Claim each core independently; requests for unpublished cores stay pending.
     int32_t retire_cores(const int32_t *core_ids, int32_t core_num);
@@ -248,11 +249,8 @@ private:
     std::atomic<bool> handshake_failed_{false};
 
 #if SIMPLER_DFX
-    // Physical core ids keyed by logical worker id. Populated by
-    // handshake_all_cores() and handed to pmu_aicpu_init() so the platform
-    // can resolve per-core PMU MMIO bases. Only needed when SIMPLER_DFX=1
-    // — without it, PMU is compiled out and core_exec_states_ already
-    // carries the field.
+    // Dispatch timestamps occupy the last 16 bytes of the 64-byte CoreExecState.
+    // The handshake stores physical IDs separately for PMU and L0.
     uint32_t physical_core_ids_[RUNTIME_MAX_WORKER]{};
 #endif
 
@@ -262,6 +260,14 @@ private:
     // =========================================================================
     // Core management (scheduler_cold_path.cpp)
     // =========================================================================
+
+    uint32_t physical_core_id(int32_t worker) const {
+#if SIMPLER_DFX
+        return physical_core_ids_[worker];
+#else
+        return core_exec_states_[worker].physical_core_id;
+#endif
+    }
 
     // Assign discovered cores (cluster = 1 AIC + 2 AIV) round-robin across scheduler threads.
     bool assign_cores_to_threads();

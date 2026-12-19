@@ -26,7 +26,7 @@ CntNotify DONE 与后续其他 STARS Wait 均须保持本页的 epoch、MIX/sync
 
 1. Host 绑定日历镜像、Call、依赖计数和本轮生命周期 CntNotify。每个 AIC/AIV 在上报物理身份前采样生命周期字。有 MIX 时，AIV0 先完成本簇 SSBUF 信号初始化。
 2. AICPU 收齐并校验报告，准备就绪后由 leader 向生命周期 CntNotify 的 SET 地址写入下一偶数代 START。各核观察到新代后按各自日历执行，逐行满足依赖和会合条件。
-3. 已进入 `Start` 的核在全部工作与屏障正常完成后直接由 `START` 推导本代 `EXIT`，自清 `aicore_done`/`aicpu_ready` 并将非零工作时间窗口（空闲核 `{0, 0}`）与 `Handshake::retired_lifecycle` 合并单次刷回，随即等待 `post_close_release`；`Retire` 早退核将观察到的 `EXIT` 与清零握手标记一同刷回并等待 `post_close_release`。未开启 `args_dump` 与 chip swimlane 时，AICPU 跳过监督轮询，同步监视 `lane_error`、Graph 准备错与进度 watchdog，仅在故障或超时时按需广播 `EXIT`（`args_dump`/swimlane 仍由 supervisor 监督后发 `EXIT`，非日历与 TMR 走 COND nonce）。分区收齐应答或到达截止时间后，逐核仅对已匹配核释放 `post_close_release`，仅当握手标记非零时由 AICPU 兜底清零；缺失窗口或应答时保留仍可能被使用的 backing。
+3. 已进入 `Start` 的核在全部工作与屏障正常完成后直接由 `START` 推导本代 `EXIT`，自清 `aicore_done`/`aicpu_ready` 并将非零工作时间窗口（空闲核 `{0, 0}`）与 `Handshake::retired_lifecycle` 合并单次刷回，随即等待 `post_close_release`；`Retire` 早退核将观察到的 `EXIT` 与清零握手标记一同刷回并等待 `post_close_release`。`args_dump`、chip swimlane 和 Core Swimlane 增量拷贝均关闭时，AICPU 跳过监督轮询，同步监视 `lane_error`、Graph 准备错与进度 watchdog，仅在故障或超时时按需广播 `EXIT`（`args_dump`/swimlane 仍由 supervisor 监督后发 `EXIT`，非日历与 TMR 走 COND nonce）。分区收齐应答或到达截止时间后，逐核仅对已匹配核释放 `post_close_release`，仅当握手标记非零时由 AICPU 兜底清零；缺失窗口或应答时保留仍可能被使用的 backing。
 
 [现行启动与失败清退](../../a5-hbg-aicore-walkthrough/01-initialization.md)
 

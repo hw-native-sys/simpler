@@ -12,16 +12,20 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "capture_file.h"
 #include "common/l0_profiling.h"
 #include "host/l0_capture_collector.h"
+#include "reader_test_peer.h"
 #include "runtime_status/error_codes.h"
 #include "common/platform/support/profiling_copy_fault.h"
 
@@ -131,7 +135,7 @@ protected:
                 start[i].initial_wptr = 0;
                 start[i].initial_samp_wrt = 0;
                 end[i].wptr = produced;
-                end[i].samp_wrt = produced;
+                end[i].samp_wrt_before = end[i].samp_wrt = produced;
                 end[i].reserved = L0_DFX_STATUS_STAGED;
                 auto *state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), i);
                 state->producer_stopped = stopped;
@@ -147,10 +151,12 @@ protected:
     int initialize(uint64_t /*sequence*/, int core_count = 1, L0RingSize size = {}) {
         const int rc = collector.reserve_slot(
             0, core_count, size,
-            [this](size_t bytes, void *&pointer) {
-                pointer = std::malloc(bytes);
-                if (pointer != nullptr) allocations.push_back(pointer);
-                return pointer ? 0 : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+            [this](size_t bytes, void *&pointer) -> int {
+                // The fixture accesses device storage as an over-aligned L0DataHeader and L0BufferState.
+                if (posix_memalign(&pointer, alignof(L0DataHeader), bytes) != 0)
+                    return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+                allocations.push_back(pointer);
+                return 0;
             },
             [this](void *pointer) {
                 ++frees;
@@ -345,6 +351,120 @@ TEST_F(L0CollectorLifecycle, OccupiedCaptureDestinationIsPreserved) {
     EXPECT_EQ(result, "existing capture");
 }
 
+// The device fixture publishes one immutable offer. It can either accept the
+// Host acknowledgment before retirement or leave its final descriptor outstanding.
+enum class LiveCopyOutcome { RetiredBeforeAck, Accepted, OverwrittenRetained, OverwrittenStopped, Canceled };
+class L0LiveCopy : public L0CollectorLifecycle,
+                   public testing::WithParamInterface<LiveCopyOutcome> {};
+
+TEST_P(L0LiveCopy, ReconcilesPrefixAndWrappedTailAtRetirement) {
+    constexpr uint32_t len = 1u << 20;
+    constexpr uint32_t batch = len / 2;
+    constexpr uint32_t offset = len / 4;
+    const bool accept_last = GetParam() == LiveCopyOutcome::Accepted;
+    const bool retained = GetParam() == LiveCopyOutcome::OverwrittenRetained;
+    const bool overwrite = retained || GetParam() == LiveCopyOutcome::OverwrittenStopped;
+    const bool cancel = GetParam() == LiveCopyOutcome::Canceled;
+    ASSERT_EQ(initialize(identity, 1, {1}), 0);
+    L0BufferState *state = nullptr;
+    char *ring = nullptr;
+    L0CoreEndSnapshot *terminal = nullptr;
+    ASSERT_EQ(
+        write_device_slot(
+            identity,
+            [&](L0ConfigArgs &args) {
+                if (retained) args.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+                ring = reinterpret_cast<char *>(*reinterpret_cast<uint64_t *>(args.gm_addr_table));
+                auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots);
+                start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+                start.initial_wptr = start.initial_samp_wrt = start.initial_samp_wrt_after = offset;
+                terminal = reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
+                state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0);
+                state->core_type = L0_DFX_CORE_TYPE_AIC;
+                state->begin = {offset, offset, offset};
+                state->end = {offset + batch, offset + batch, offset + batch};
+                std::memset(ring + offset, 'A', batch);
+                *reinterpret_cast<uint32_t *>(ring + offset - 4) = L0_DFX_READBACK_GUARD;
+                state->offered = 1;
+                return 0;
+            }
+        ),
+        0
+    );
+    std::promise<void> observed;
+    bool signalled = false;
+    std::atomic<bool> abandon{false};
+    int reads_after_cancel = 0;
+    copy_fault::Plan plan;
+    plan.after_from_device = [&](const void *src, size_t) {
+        if (abandon.load()) ++reads_after_cancel;
+        if (cancel && src == ring + offset) {
+            abandon.store(true);
+            observed.set_value();
+            signalled = true;
+        }
+        if (overwrite && src == ring + offset) {
+            *reinterpret_cast<uint32_t *>(ring + offset - 4) = 0;
+        }
+        if (!signalled &&
+            ((overwrite && src == ring + offset - 4) || (!overwrite && src == state && state->acknowledged == 1))) {
+            signalled = true;
+            observed.set_value();
+        }
+    };
+    copy_fault::arm(plan);
+    ASSERT_EQ(
+        collector.initialize_live_drain(
+            [] {
+                return 0;
+            },
+            &abandon
+        ),
+        0
+    );
+    collector.resume_live_drain();
+    EXPECT_EQ(observed.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    collector.stop_live_drain();
+    if (cancel) {
+        EXPECT_EQ(reads_after_cancel, 0);
+        EXPECT_EQ(state->acknowledged, 0u);
+        return;
+    }
+    ASSERT_EQ(state->acknowledged, overwrite ? 0u : 1u);
+    const uint32_t tail_size = accept_last ? batch + 32 + 16 : 16;
+    if (accept_last) state->accepted = 1;
+    // The long tail overwrites the first 16 bytes of the accepted prefix.
+    const uint32_t first = std::min(tail_size, len + 32 - offset - batch);
+    std::memset(ring + offset + batch, 'T', first);
+    std::memset(ring, 'T', tail_size - first);
+    terminal->wptr = (offset + batch + tail_size) % (len + 32);
+    terminal->samp_wrt_before = terminal->samp_wrt = offset + batch + tail_size;
+    terminal->reserved = L0_DFX_STATUS_STAGED;
+    state->producer_stopped = !retained;
+    state->run_retired = retained;
+    const int rc = collector.collect_device_slot(identity, 1, path.string(), channels, retained, nullptr);
+    EXPECT_EQ(rc == 0, !retained);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin", true);
+    if (retained) {
+        EXPECT_TRUE(capture.payload.empty());
+        EXPECT_NE(capture.metadata.find("\"capture_error\": 3"), std::string::npos);
+        EXPECT_NE(capture.metadata.find("\"capture_complete\": false"), std::string::npos);
+        return;
+    }
+    ASSERT_EQ(capture.payload.size(), batch + tail_size);
+    EXPECT_EQ(capture.payload, std::string(batch, 'A') + std::string(tail_size, 'T'));
+    EXPECT_NE(
+        capture.metadata.find(accept_last ? "\"live_batch_count\": 1" : "\"live_batch_count\": 0"), std::string::npos
+    );
+}
+INSTANTIATE_TEST_SUITE_P(
+    AcknowledgmentRace, L0LiveCopy,
+    testing::Values(
+        LiveCopyOutcome::RetiredBeforeAck, LiveCopyOutcome::Accepted, LiveCopyOutcome::OverwrittenRetained,
+        LiveCopyOutcome::OverwrittenStopped, LiveCopyOutcome::Canceled
+    )
+);
+
 TEST_F(L0CollectorLifecycle, OrdinaryCopyStartsAtTheMeasuredHandshakeCursor) {
     ASSERT_EQ(prepare_terminal(true, 32), 0);
     const std::string payload = "task-window-data";
@@ -417,6 +537,117 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
     EXPECT_EQ(capture.payload, expected);
     EXPECT_EQ(frees, 0u);
 }
+
+TEST_F(L0CollectorLifecycle, CancellationDuringWrappedTailStopsTheSecondTransfer) {
+    ASSERT_EQ(prepare_terminal(true, 32), 0);
+    char *ring = nullptr;
+    const uint32_t offset = L0RingSize{}.length() - 16;
+    ASSERT_EQ(
+        write_device_slot(
+            identity,
+            [&](L0ConfigArgs &args) {
+                ring = reinterpret_cast<char *>(*reinterpret_cast<const uint64_t *>(args.gm_addr_table));
+                reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots)->initial_wptr = offset;
+                reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots)->wptr = 16;
+                return 0;
+            }
+        ),
+        0
+    );
+    std::atomic<bool> abandon{false};
+    bool second_transfer = false;
+    copy_fault::Plan copies{};
+    copies.after_from_device = [&](const void *source, size_t) {
+        if (source == ring + offset) abandon.store(true);
+        if (source == ring) second_transfer = true;
+    };
+    copy_fault::arm(copies);
+    EXPECT_NE(collect_slot(identity, &abandon), 0);
+    EXPECT_TRUE(abandon.load());
+    EXPECT_FALSE(second_transfer);
+}
+
+enum class StagingTail { VerifiedStopped, InvalidStopped, Retained };
+class L0StagingFailure : public L0CollectorLifecycle,
+                         public testing::WithParamInterface<StagingTail> {};
+
+TEST_P(L0StagingFailure, RecoversOnlyVerifiedStoppedTailAfterSecondBatchWriteFails) {
+    const bool retained = GetParam() == StagingTail::Retained;
+    const bool recover = GetParam() == StagingTail::VerifiedStopped;
+    constexpr uint32_t batch = (1u << 20) / 8;
+    ASSERT_EQ(prepare_terminal(!retained, 2 * batch, 1, {1}), 0);
+    auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(slot.snapshots);
+    start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+    auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(slot.end_snapshots);
+    if (GetParam() == StagingTail::InvalidStopped) end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
+    auto *ring = reinterpret_cast<char *>(*reinterpret_cast<const uint64_t *>(slot.gm_addr_table));
+    std::memset(ring, 'A', batch);
+    std::memset(ring + batch, 'B', batch);
+    *reinterpret_cast<uint32_t *>(ring + l0_readback_guard_offset(0, slot.buffer_len)) = L0_DFX_READBACK_GUARD;
+    auto *state = l0_dfx_state(reinterpret_cast<void *>(slot.dfx_shm), 0);
+    state->begin = {0, 0, 0};
+    state->end = {batch, batch, batch};
+    state->offered = 1;
+
+    ASSERT_EQ(
+        collector.initialize_live_drain(
+            [] {
+                return 0;
+            },
+            nullptr
+        ),
+        0
+    );
+    // Only this reader's stream becomes read-only, after it has staged batch A.
+    const auto staging = path / "prefix";
+    auto &file = L0ReaderTestPeer::staging_file(collector);
+    file.reset(std::fopen(staging.c_str(), "w+b"));
+    ASSERT_NE(file, nullptr);
+    std::promise<void> attempted;
+    copy_fault::Plan copies{};
+    copies.after_from_device = [&](const void *source, size_t) {
+        if (source == state && state->acknowledged == 1 && state->offered == 1) {
+            file.reset();
+            file.reset(std::fopen(staging.c_str(), "rb"));
+            EXPECT_NE(file, nullptr);
+            state->begin = state->end;
+            state->end = {2 * batch, 2 * batch, 2 * batch};
+            *reinterpret_cast<uint32_t *>(ring + batch - 4) = L0_DFX_READBACK_GUARD;
+            state->accepted = 1;
+            state->offered = 2;
+        } else if (source == ring + batch - 4) {
+            attempted.set_value();
+        }
+    };
+    copy_fault::arm(copies);
+    collector.resume_live_drain();
+    EXPECT_EQ(attempted.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    collector.stop_live_drain();
+    copy_fault::reset();
+    ASSERT_NE(file, nullptr);
+    ASSERT_NE(std::ferror(file.get()), 0);
+    ASSERT_EQ(state->acknowledged, 1u);
+    state->run_retired = retained;
+    const int rc = collector.collect_device_slot(identity, 1, path.string(), channels, retained, nullptr);
+    EXPECT_EQ(rc == 0, recover);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin", true);
+    const std::string prefix(batch, 'A');
+    ASSERT_EQ(capture.payload.size(), recover ? 2 * batch : batch);
+    EXPECT_EQ(capture.payload, recover ? prefix + std::string(batch, 'B') : prefix);
+    EXPECT_NE(
+        capture.metadata.find(recover ? "\n  \"capture_complete\": true" : "\n  \"capture_complete\": false"),
+        std::string::npos
+    );
+    EXPECT_NE(capture.metadata.find(recover ? "\"capture_error\": 0" : "\"capture_error\": 4"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\"host_staging_errno\": "), std::string::npos);
+    EXPECT_EQ(capture.metadata.find("\"host_staging_errno\": 0"), std::string::npos);
+    EXPECT_FALSE(collector.device_io_failed());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SecondBatch, L0StagingFailure,
+    testing::Values(StagingTail::VerifiedStopped, StagingTail::InvalidStopped, StagingTail::Retained)
+);
 
 TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndStopsDeviceIo) {
     ASSERT_EQ(prepare_terminal(true, 32, 3), 0);
@@ -496,6 +727,20 @@ TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
     EXPECT_NE(capture.metadata.find(R"("physical_core_id": 2, "raw_bytes": 0, "core_type": 0)"), std::string::npos);
     EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
     EXPECT_FALSE(collector.device_io_failed());
+}
+
+TEST_F(L0CollectorLifecycle, UnconfirmedStopOnSecondParticipantPreventsCompleteCaptureAndReuse) {
+    ASSERT_EQ(prepare_terminal(true, 32, 2), 0);
+    auto *state = l0_dfx_state(reinterpret_cast<void *>(slot.dfx_shm), 1);
+    state->producer_stopped = 0;
+    state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+    ASSERT_NE(collect_slot(identity), 0);
+    EXPECT_TRUE(collector.device_io_failed());
+    EXPECT_NE(initialize(++identity, 2), 0);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 0u);
+    EXPECT_NE(capture.metadata.find("\"capture_error\": 2, \"capture_complete\": false"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
