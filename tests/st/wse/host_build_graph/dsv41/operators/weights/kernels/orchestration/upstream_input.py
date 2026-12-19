@@ -9,7 +9,7 @@
 
 """Native normalized-X descriptors corresponding to the original public source."""
 
-from .....common.host_binding import resident_dependencies
+from .....common.host_binding import LayerStage, resident_dependencies
 from .....common.peer_binding import Region
 from .....common.tensor_transfer import Endpoint
 
@@ -23,6 +23,8 @@ def validate_source(worker, source):
             raise ValueError("weights producer_stage is exclusive with a completion handle")
         dependencies = ()
     else:
+        if isinstance(source.get("completion"), LayerStage):
+            raise TypeError("weights must declare a deferred layer producer via producer_stage")
         # Reuse the common real Run/Task completion contract before querying any child.
         dependencies = resident_dependencies(
             {

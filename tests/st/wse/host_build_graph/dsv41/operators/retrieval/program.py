@@ -24,6 +24,7 @@ from ...common.exchange import native as exchange
 class Program:
     scan: object
     exchange: object
+    core: object
 
     def register(self, worker, deployment):
         scan = worker.register(self.scan)
@@ -60,5 +61,8 @@ def build_program(work_dir, *, pto_isa_root=None):
     )
     return Program(
         scan,
-        exchange.build(build_dir=str(work_dir / "exchange"), pto_isa_root=str(pto_isa_root) if pto_isa_root else None),
+        core=core,
+        exchange=exchange.build(
+            build_dir=str(work_dir / "exchange"), pto_isa_root=str(pto_isa_root) if pto_isa_root else None
+        ),
     )

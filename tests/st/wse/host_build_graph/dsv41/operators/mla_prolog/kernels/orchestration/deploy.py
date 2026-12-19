@@ -46,7 +46,7 @@ class Binding:
         return self.submission.launch(orch, config, (*self.front.dependencies, *dependencies))
 
 
-def _submission(worker, program, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, query_mode):  # noqa: PLR0913
+def _pipeline(program, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, query_mode):  # noqa: PLR0913
     plan = Pipeline(front.device_ids, program)
     plan.transfer(front.resident_transfer)
     plan.retain.extend((front.peers, qkv.peers))
@@ -90,7 +90,7 @@ def _submission(worker, program, front, qa, qkv, cache, hidden, qr_input, gather
     plan.fence()
     plan.gather(gathered)
     plan.gather(cache.replicas)
-    return plan.register(worker, {mode: program.kernels[mode] for mode in (1, 14, 18, 20, query_mode)})
+    return plan, {mode: program.kernels[mode] for mode in (1, 14, 18, 20, query_mode)}
 
 
 def norm_source(norm, ready):
@@ -177,7 +177,7 @@ def gather_window_q(worker, query, memories, *, device_ids, workspace_offset, gl
     )
 
 
-def deploy(
+def deploy(  # noqa: PLR0913
     worker,
     inputs,
     *,
@@ -189,6 +189,7 @@ def deploy(
     window_rms_epsilon=1e-20,
     qa_cores=None,
     kv_cores=None,
+    graph=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     operands = inputs["front"]
@@ -353,9 +354,14 @@ def deploy(
             qr_scales=qkv.input_endpoints["qr_scales"],
         )
     )
-    submission = _submission(
-        worker, built, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, 137 if compensated else 17
+    plan, kernels = _pipeline(
+        built, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, 137 if compensated else 17
     )
+    if graph is None:
+        submission = plan.register(worker, kernels)
+    else:
+        graph.append("front", plan, kernels, dependencies=front.dependencies)
+        submission = None
     return Binding(front, qa, qkv, cache, submission, query, outputs, compensated, cursor)
 
 

@@ -131,6 +131,7 @@ class Plan:
     consumptions: tuple
     next_global_offset: int
     domain: object = None
+    reads_peers: bool = False
 
     def bind(self, orch):
         if self.domain is not None:
@@ -294,5 +295,9 @@ def prepare(
         slots = snapshots[key]
         consumptions.setdefault(target.child, []).append((slots[target.child], target.tensor(), target.core))
     return Plan(
-        _groups(publications), _groups(consumptions), cursor, None if publication is None else publication.domain
+        _groups(publications),
+        _groups(consumptions),
+        cursor,
+        None if publication is None else publication.domain,
+        reads_peers=any(edge.source.child != edge.target.child for edge in edges),
     )

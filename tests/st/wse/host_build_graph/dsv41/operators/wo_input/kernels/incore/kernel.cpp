@@ -76,8 +76,9 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<float *>(arena + layout::ROTATION), arena + layout::PACKET
         );
     else {
-        const unsigned local_group = rank / 32;
-        auto barrier = wse::init_group(args, local_group * 4 + pe);
+        // Both eight-rank cohorts perform the same collective rounds. Share the
+        // per-PE barrier while retaining independent packet tables and ranks.
+        auto barrier = wse::init_group(args, pe);
         auto *tensor = reinterpret_cast<Tensor *>(args[1]);
         auto *table = reinterpret_cast<const peer::Endpoint *>(
             reinterpret_cast<const uint8_t *>(tensor->buffer.addr) + tensor->start_offset

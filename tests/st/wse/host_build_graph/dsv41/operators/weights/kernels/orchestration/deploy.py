@@ -81,6 +81,10 @@ class Deployment:
     deferred_input: bool = False
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         if self.transfers is not None:
             plan.gather(self.transfers)
@@ -102,7 +106,7 @@ class Deployment:
                         )
                     )
                 plan.chips[child].add(kernel, blocks, writes=(0, 2), groups=4)
-        return plan.register(worker, {kernel: program.core})
+        return plan, {kernel: program.core}
 
     @property
     def weight(self):

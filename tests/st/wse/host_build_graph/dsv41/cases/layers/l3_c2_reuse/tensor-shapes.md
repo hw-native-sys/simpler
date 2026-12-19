@@ -4,6 +4,12 @@ The contract comes from original wse-kernel-lib revision
 `7ac79f42060231d9b320d50587ae83337497b235`, matching
 `examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md` and `application.py`.
 
+A single grouped NEXT_LEVEL node runs the layer on four Devices. It covers
+MLA, selection delivery, KV fetch, sparse attention and the output stages.
+The consumer waits once for its own Run. A resident L2 producer must
+complete before L3 binds its pool and selection, and L3 starts its GM
+allocations above the producer's live storage.
+
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
 Device IDs come from the selected ordered Device list. Dense Q/W and

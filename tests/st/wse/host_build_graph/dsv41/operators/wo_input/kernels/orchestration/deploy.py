@@ -48,6 +48,10 @@ class Deployment:
     gather: object = None
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         plan.transfer(self.transfers)
         plan.gather(self.gather)
@@ -65,8 +69,8 @@ class Deployment:
                                 (phase, rank, self.device_ids[child]),
                             )
                         )
-                chip.add(phase, blocks, writes=(0, 2), groups=8)
-        return plan.register(worker, {27: program.core, 28: program.core})
+                chip.add(phase, blocks, writes=(0, 2), groups=4 if phase == 28 else 0)
+        return plan, {27: program.core, 28: program.core}
 
     def output_bindings(self):
         return {

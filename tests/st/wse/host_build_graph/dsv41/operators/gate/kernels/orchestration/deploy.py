@@ -114,6 +114,10 @@ class Binding:
         return self.metadata[0].address.base + self.metadata[0].nbytes + 256 - self.arenas[0].address.base
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
 
         plan.transfer(self.relocation)
@@ -129,7 +133,7 @@ class Binding:
         plan.fence()
         plan.gather(self.dispatch)
         plan.expert(self, 43, range(120), writes=(0, 3))
-        return plan.register(worker, {entry: program.core for entry in program.entries})
+        return plan, {entry: program.core for entry in program.entries}
 
     def launch(self, orch, submission, config, *, dependencies=()):
         return submission.launch(orch, config, dependencies)

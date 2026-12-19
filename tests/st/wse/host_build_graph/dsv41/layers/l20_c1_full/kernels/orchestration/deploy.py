@@ -9,7 +9,6 @@
 
 """Original L20 compressor, LI publication, retrieval, attention and output sequence."""
 
-from functools import partial
 from types import SimpleNamespace
 
 from .....common import host_binding, tensor_transfer
@@ -29,12 +28,10 @@ from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
 from ...index_inputs import make_inputs
+from .layout import CACHE_FIELDS, validate_frames
 
 CORES = 120
 MIB = 1024 * 1024
-CACHE_OFFSETS = dict(
-    split_k=50 * MIB, split_s=60 * MIB, combined_k=61 * MIB, split_pages=70 * MIB, combined_pages=70 * MIB + 4096
-)
 
 
 def require_die(worker, device_ids=(0, 1, 2, 3)):
@@ -44,7 +41,7 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
 def gen_cand_pool(binding, candidate_blocks, *, live):
     """Gather one complete candidate header onto each scan Core."""
     memories = require_die(binding.worker, binding.device_ids)
-    offset = binding.offset("cand_pool", 48 * MIB)
+    offset = binding.offset("cand_pool")
     pool, regions, receivers = {}, [], {}
     nbytes = CAND_POOL * 4
     for group in query_groups(3):
@@ -73,8 +70,7 @@ def gen_cand_pool(binding, candidate_blocks, *, live):
         global_offset=binding.next_global_offset,
         kernel_id=120,
     )
-    handles = binding.built["retrieve"].exchange.register(binding.worker, plan.counts)
-    binding.enqueue("gen_cand_pool", partial(plan.launch, handles=handles), tuple(handles.values()))
+    binding.graph.exchange("gen_cand_pool", plan)
     binding.stages["gen_cand_pool"] = plan
     binding.next_global_offset = plan.next_global_offset
     return pool
@@ -105,13 +101,10 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
         ),
         mode=RetrievalMode.C1,
         device_ids=binding.device_ids,
-        workspace_offset=binding.offset("retrieve", 42 * MIB),
+        workspace_offset=binding.offset("retrieve"),
         global_offset=binding.next_global_offset,
     )
-    handles = binding.built["retrieve"].register(binding.worker, selected)
-    binding.enqueue(
-        "retrieve", partial(selected.launch, handles=handles), (handles["scan"], *handles["exchange"].values())
-    )
+    binding.graph.append("retrieve", *selected.native_tasks(binding.built["retrieve"]))
     binding.stages["retrieve"] = selected
     binding.next_global_offset = selected.next_global_offset
     live = []
@@ -145,12 +138,11 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
         ),
         selected.outputs["selection_fa"],
         device_ids=binding.device_ids,
-        workspace_offset=binding.offset("attention", 40 * MIB),
+        workspace_offset=binding.offset("attention"),
         extra_live=live,
         global_offset=binding.next_global_offset,
     )
-    handles = binding.built["indexed_attention"].register(binding.worker, attended)
-    binding.enqueue("indexed_attention", partial(attended.launch, handles=handles), (handles.handle,))
+    binding.graph.append("indexed_attention", *binding.built["indexed_attention"].native_tasks(attended))
     binding.next_global_offset = attended.next_global_offset
     binding.stages["indexed_attention"] = attended
     return selected, attended.output_endpoints
@@ -183,12 +175,13 @@ def deploy(  # noqa: PLR0913
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets,
     )
-    with binding.single_run():
-        _prepare_layer(binding, inputs, cache_offsets, main_page_offset)
+    validate_frames(binding, inputs, cache_offsets, main_page_offset)
+    with binding.single_run(native=True):
+        _prepare_layer(binding, inputs)
     return binding
 
 
-def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
+def _prepare_layer(binding, inputs):
     worker, built, device_ids = binding.worker, binding.built, binding.device_ids
     pto_isa_root = binding.pto_isa_root
     opts = inputs["options"]
@@ -202,6 +195,7 @@ def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
+    metadata_start = binding.next_global_offset
     cache = input_window(binding, dict(inputs, compensated_wq_b=True))
     sparse = dict(
         inputs["attention"],
@@ -213,31 +207,20 @@ def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
     )
     owners = tuple(range(8))
     placement = {r: (0, r) for r in owners}
-    selected_cache_offsets = {name: binding.offset(name, default) for name, default in CACHE_OFFSETS.items()}
-    if cache_offsets is not None:
-        if set(cache_offsets) != set(CACHE_OFFSETS):
-            raise ValueError("cache offsets must retain every original index-cache field")
-        selected_cache_offsets.update(cache_offsets)
-    selected_page_offset = (
-        binding.offset("main_pages", 70 * MIB + 8192) if main_page_offset is None else main_page_offset
-    )
-    if any(
-        type(value) is not int or value < 0 or value % 512
-        for value in (*selected_cache_offsets.values(), selected_page_offset)
-    ):
-        raise ValueError("cache bases must be nonnegative 512-byte SRAM offsets")
     pool_offset = sparse.get("pool_offset")
     if pool_offset is None:
         pool_offset = binding.next_global_offset
     if type(pool_offset) is not int or pool_offset < 0:
         raise ValueError("L20 pool_offset must be a nonnegative GM byte offset")
+    if pool_offset < binding.next_global_offset and pool_offset + sparse["pool"].nbytes > metadata_start:
+        raise ValueError("L20 pool overlaps the live MLA descriptor tables")
     main = bind_main_cache(
         worker,
         sparse["pool"],
         sparse["table"],
         owners=owners,
         offset=pool_offset,
-        page_offset=selected_page_offset,
+        page_offset=binding.offset("main_pages"),
         device_ids=device_ids,
         owner_placement=placement,
     )
@@ -248,7 +231,7 @@ def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
         split,
         combined,
         owners=owners,
-        offsets=selected_cache_offsets,
+        offsets={name: binding.offset(name) for name in CACHE_FIELDS},
         history=(keys, scales),
         device_ids=device_ids,
         owner_placement=placement,
@@ -266,13 +249,14 @@ def _prepare_layer(binding, inputs, cache_offsets, main_page_offset):
         worker,
         projected,
         device_ids=device_ids,
-        arena_offset=binding.offset("compressor", 32 * MIB),
+        arena_offset=binding.offset("compressor"),
         global_offset=binding.next_global_offset,
         build_dir=binding.build_dir / "compressor_input",
         pto_isa_root=pto_isa_root,
     )
-    entries = compressed.register(worker, built["compressor"])
-    binding.enqueue("compressor", partial(compressed.launch_into, submission=entries), tuple(e.handle for e in entries))
+    if len(compressed.options["batches"]) != 1 or compressed.options["collect"]:
+        raise ValueError("layer compression requires one resident batch")
+    binding.graph.append("compressor", *compressed.native_tasks(built["compressor"], 0), fence=True)
     binding.stages["compressor"] = compressed
     binding.next_global_offset = compressed.binding.next_global_offset
     if compressed.transfers is not None:

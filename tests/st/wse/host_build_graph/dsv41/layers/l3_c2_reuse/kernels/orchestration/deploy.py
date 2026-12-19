@@ -9,8 +9,6 @@
 
 """L3 private MLA/window with the real L2 selection and main cache."""
 
-from functools import partial
-
 import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
@@ -52,6 +50,7 @@ def deploy(
         if not np.array_equal(native["table"], incoming["table"]):
             raise ValueError("L3 resident pool page table differs from the golden-bound predecessor")
         native["completion"].wait(timeout=1200)
+        global_offset = max(global_offset, native["storage"].next_global_offset)
         if native["selection_run_id"] != native["pool_run_id"]:
             raise ValueError("L3 selection and main cache originate from different L2 runs")
     elif not incoming.get("provenance"):
@@ -66,7 +65,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
     )
-    with binding.single_run():
+    with binding.single_run(native=True):
         _prepare_layer(binding, inputs, native, incoming)
     return binding
 
@@ -103,8 +102,7 @@ def _prepare_layer(binding, inputs, native, incoming):
     )
     binding.stages["reuse"] = attention
     binding.next_global_offset = attention.next_global_offset
-    handles = built["reuse"].register(worker, attention)
-    binding.enqueue("reuse", partial(attention.launch, handles=handles), (handles.handle,))
+    binding.graph.append("reuse", *built["reuse"].native_tasks(attention))
     endpoints = attention.output_endpoints
     output_ffn(binding, dict(inputs, front=front, attention=endpoints))
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))

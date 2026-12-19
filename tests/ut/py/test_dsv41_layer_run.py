@@ -15,9 +15,15 @@ from unittest.mock import Mock
 import pytest
 from simpler.task_interface import TaskArgs
 
-from tests.st.wse.host_build_graph.dsv41.common.operator_tasks import Submission
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import LayerStage
+from tests.st.wse.host_build_graph.dsv41.common.operator_tasks import FENCE, LayerPipeline, Pipeline, Submission
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.kernels.orchestration.deploy import create_binding
+from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full.kernels.orchestration.layout import validate_frames
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
+from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration.deploy import (
+    Deployment as C1Deployment,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration.upstream_input import validate_source
 
 
 @pytest.mark.parametrize("failure", [None, "prepare", "launch", "wait"])
@@ -107,3 +113,59 @@ def test_multilayer_combine_does_not_overlap_ffn():
         stage = offsets[layer]
         assert stage["gate"] + layout.gate_frame_bytes(capacity, 2) <= stage["ffn"]
         assert stage["ffn"] + layout.ffn_frame_bytes(capacity) <= stage["combine"]
+
+
+def test_native_layer_peer_read_and_branch_offsets():
+    graph = LayerPipeline(range(4), Mock())
+    for kernel in (1, 2):
+        plan = Pipeline(graph.devices, graph.program)
+        plan.reads_peers = kernel == 2
+        plan.fork()
+        for chip in plan.chips:
+            chip.add(kernel, [(0, (), ())], writes=())
+        plan.other()
+        for chip in plan.chips:
+            chip.add(kernel, [(1, (), ())], writes=())
+        plan.join()
+        graph.append(str(kernel), plan, {kernel: Mock()})
+    for chip in graph.chips:
+        assert [header[0] for header, _ in chip.stages] == [1, 1, FENCE, 2, 2]
+        assert chip.branches == [(0, 1, 2), (3, 4, 5)]
+    assert graph.ranges["2"] == ((3, 5),) * 4
+
+
+def test_native_layer_reserves_domain_group():
+    graph = LayerPipeline(range(4), Mock())
+    plan = Pipeline(graph.devices, graph.program)
+    plan.chips[0].add(1, [(core, (), ()) for core in range(16)], writes=(), groups=8)
+    with pytest.raises(ValueError, match="domain fence"):
+        graph.append("invalid", plan, {1: Mock()})
+
+
+@pytest.mark.parametrize("offsets, pages", [({"ffn": 0}, None), ({}, 0), ({}, None)])
+def test_l20_reservations_before_upload(tmp_path, offsets, pages):
+    worker = Mock()
+    binding = create_binding(worker, built={}, build_dir=tmp_path, stage_offsets=offsets)
+    inputs = dict(
+        options=dict(slot_rows=[range(1)] * 3),
+        ep_mx=[range(2)],
+        index=dict(history=([0], [0])),
+        attention=dict(table=[0, 1]),
+    )
+    with pytest.raises(ValueError, match="overlap") if offsets or pages is not None else nullcontext():
+        validate_frames(binding, inputs, None, pages)
+    assert not worker.method_calls
+
+
+def test_weights_reject_deferred_completion():
+    with pytest.raises(TypeError, match="producer_stage"):
+        validate_source(Mock(), dict(shape=[8, 5120], dtype="bf16", completion=LayerStage(0)))
+
+
+def test_c1_registration_interruption():
+    worker = Mock()
+    deployment = Mock(options={"batches": [1, 2]})
+    deployment._register_batch.side_effect = [Mock(handle=123), KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        C1Deployment.register(deployment, worker, Mock())
+    worker.unregister.assert_called_once_with(123)

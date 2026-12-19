@@ -28,8 +28,7 @@ from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 def check_layer_dispatch(request, monkeypatch):
     """Count the real layer invocation independently of predecessor generation."""
     layer = Path(request.node.path).parent.name
-    expected = {"l20_c1_full": 14, "l3_c2_reuse": 7}.get(layer)
-    if expected is None:
+    if layer not in {"l20_c1_full", "l3_c2_reuse"}:
         return
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
     from simpler.worker import RunHandle, Worker  # noqa: PLC0415
@@ -48,6 +47,8 @@ def check_layer_dispatch(request, monkeypatch):
             @functools.wraps(original)
             def counted(*args, **kwargs):
                 counts[name] += 1
+                if name == "submit_next_level_group":
+                    assert tuple(kwargs["workers"]) == (0, 1, 2, 3)
                 return original(*args, **kwargs)
 
             patch.setattr(cls, name, counted)
@@ -58,7 +59,7 @@ def check_layer_dispatch(request, monkeypatch):
             observe(Orchestrator, "submit_next_level_group")
             observe(RunHandle, "wait")
             result = deploy(*args, **kwargs)
-        assert counts == dict(submit=1, submit_next_level=0, submit_next_level_group=expected, wait=1)
+        assert counts == dict(submit=1, submit_next_level=0, submit_next_level_group=1, wait=1)
         return result
 
     monkeypatch.setattr(program, "deploy", measured)

@@ -59,6 +59,10 @@ class Program:
     platform: str = "wsesim"
 
     def register(self, worker, deployment):
+        plan, kernels = self.native_tasks(deployment)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, deployment):
         plan = Pipeline(deployment.device_ids, self)
         if deployment.selection is not None:
             if not self.gather:
@@ -75,7 +79,7 @@ class Program:
                 consumers.append((core, _operands(attention, index, ATTENTION_FIELDS), (lane, group)))
             chip.add(56, reads, writes=(2, 3))
             chip.add(134, consumers, writes=(0,), groups=4, group_width=5)
-        return plan.register(worker, {56: self.fetch, 134: self.attention})
+        return plan, {56: self.fetch, 134: self.attention}
 
 
 def build_program(work_dir, *, pto_isa_root=None, gather=False):

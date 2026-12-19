@@ -85,8 +85,10 @@ class Device:
             rows.append((core, keys, scalars))
         self.stages.append(((kernel, count, nt, ns, mask, groups, group_width), rows))
 
-    def fold_views(self):
-        # One Chip argument per writable interval. Keep disjoint spans separate even on the same Core.
+    def fold_views(self, *, compact=False):
+        # Standalone arguments describe individual intervals. For a layer, use
+        # one carrier per backing buffer to fit the Chip ABI. Native Blocks
+        # still receive the exact subviews, never the intervening bytes.
         by_buffer = {}
         for key in self.tensors:
             identity, _, shape, strides, dtype = key
@@ -97,7 +99,9 @@ class Device:
             spans, end, writable = [], 0, False
             for key in sorted(keys, key=lambda k: (k[1], -k[2][0])):
                 start, size = key[1], key[2][0]
-                if not spans or start > end or (start == end and not (key in self.writes and writable)):
+                if not spans or (
+                    not compact and (start > end or (start == end and not (key in self.writes and writable)))
+                ):
                     if spans:
                         self._fold(spans, end, writable)
                     spans, end, writable = [], start, False
@@ -190,12 +194,15 @@ def _compile_layout(platform, source):
 
 
 class Pipeline:
+    compact_views = False
+
     def __init__(self, devices, program):
         self.program = program
         self.devices = tuple(devices)
         self.chips = [Device() for _ in self.devices]
         self.retain = []
         self.exchange_ids = set()
+        self.reads_peers = False
         self.copy = False
         self.fenced = False
 
@@ -206,7 +213,8 @@ class Pipeline:
         self._middles = [len(chip.stages) for chip in self.chips]
 
     def join(self):
-        for chip, start, middle in zip(self.chips, self._starts, self._middles, strict=True):
+        for i, chip in enumerate(self.chips):
+            start, middle = self._starts[i], self._middles[i]
             chip.branches.append((start, middle, len(chip.stages)))
 
     def expert(self, binding, entry, members, *, slot=0, peers=None, writes=(0,)):
@@ -256,6 +264,7 @@ class Pipeline:
         if plan.publications:
             raise ValueError("operator transfer needs direct domain SRAM")
         self.retain.append(plan)
+        self.reads_peers |= plan.reads_peers
         for group in plan.consumptions:
             self.copy = True
             for child, batch in group.items():
@@ -265,7 +274,7 @@ class Pipeline:
         platform, pto_isa_root = self.program.platform, self.program.pto_isa_root
         active = {i: chip for i, chip in enumerate(self.chips) if chip.tensors}
         for chip in active.values():
-            chip.fold_views()
+            chip.fold_views(compact=self.compact_views)
         inputs = max(len(c.tensors) - len(c.writes) for c in active.values())
         outputs = max(len(c.writes) for c in active.values())
         signature = [D.IN] * inputs + [D.INOUT] * outputs + [D.SCALAR] * (1 + len(active))
@@ -321,3 +330,46 @@ class Pipeline:
             children=list(children.items()),
         )
         return Submission(worker.register(target), arguments, self.retain)
+
+
+class LayerPipeline(Pipeline):
+    """Compose prepared operator tasks before registering the single native entry."""
+
+    compact_views = True
+
+    def __init__(self, devices, program):
+        super().__init__(devices, program)
+        self.kernels = {}
+        self.ranges = {}
+        self.dependencies = []
+        self.producer = None
+
+    def append(self, name, plan, kernels, *, dependencies=(), fence=False):
+        if self.devices != plan.devices or name in self.ranges or self.kernels.keys() & kernels.keys():
+            raise ValueError(f"incompatible native layer stage: {name}")
+        # Domain Group 7 is jointly admitted for the lifetime of this graph.
+        if any(header[5] == 8 for chip in plan.chips for header, _ in chip.stages):
+            raise ValueError(f"{name} cannot reuse the domain fence Group for local work")
+        if fence or (self.ranges and plan.reads_peers):
+            self.fence()
+        self.dependencies.extend(dependencies)
+        self.kernels.update(kernels)
+        self.retain.extend(plan.retain)
+        self.copy |= plan.copy
+        self.fenced |= plan.fenced
+        self.exchange_ids.update(plan.exchange_ids)
+        spans = []
+        for chip, source in zip(self.chips, plan.chips):
+            start = len(chip.stages)
+            chip.stages.extend(source.stages)
+            chip.branches.extend(tuple(i + start for i in branch) for branch in source.branches)
+            chip.tensors.update(source.tensors)
+            chip.writes.update(source.writes)
+            spans.append((start, len(chip.stages)))
+        self.ranges[name] = tuple(spans)
+        self.producer = LayerStage(len(self.ranges) - 1)
+
+    def exchange(self, name, gather):
+        plan = Pipeline(self.devices, self.program)
+        plan.gather(gather)
+        self.append(name, plan, {}, fence=True)

@@ -177,6 +177,10 @@ class Binding:
         return self.inputs["plan"].li_receivers
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         devices = tuple(next(device for c, _, device in self.placement if c == child) for child in range(4))
         plan = Pipeline(devices, program)
         kernel = self.inputs.get("kernel_id", 0)
@@ -198,7 +202,7 @@ class Binding:
         if len(self.gathers) > 3:
             plan.fence()
             plan.gather(self.gathers[3])
-        return plan.register(worker, {kernel: program.cores[0]})
+        return plan, {kernel: program.cores[0]}
 
     def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:

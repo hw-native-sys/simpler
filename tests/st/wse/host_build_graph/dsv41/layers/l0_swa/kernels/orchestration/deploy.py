@@ -23,6 +23,7 @@ from simpler.task_interface import CallConfig
 from .....common import host_binding
 from .....common.deployment import EXPERT_UP, FA_GROUPS, core_lists, require_die
 from .....common.host_binding import resident_dependencies
+from .....common.operator_tasks import LayerPipeline
 from .....common.tensor_transfer import Endpoint
 from .....operators.engram import program as engram
 from .....operators.engram.kernels.orchestration import layout as engram_layout
@@ -75,6 +76,19 @@ class Binding:
 
     plan: list = field(default_factory=list)
     cleanup: object = None
+    graph: object = None
+    task_ranges: dict = field(default_factory=dict)
+
+    def finish_graph(self):
+        graph = self.graph
+        self.graph = None
+        self.task_ranges = graph.ranges
+        submission = graph.register(self.worker, graph.kernels)
+
+        def launch(orch, config, *, dependencies):
+            return submission.launch(orch, config, (*graph.dependencies, *dependencies))
+
+        self.enqueue("layer", launch, (submission.handle,))
 
     def offset(self, name, default=None):
         value = self.stage_offsets.get(name, default)
@@ -110,17 +124,22 @@ class Binding:
                 stage.tasks = ()
 
     @contextmanager
-    def single_run(self):
+    def single_run(self, *, native=False):
         """Retain registered callables through submission, cancellation and the final fence."""
         if self.cleanup is not None:
             raise RuntimeError("nested layer run")
         with ExitStack() as cleanup:
             self.cleanup = cleanup
             try:
+                if native:
+                    self.graph = LayerPipeline(self.device_ids, self.built["front"])
                 yield
+                if self.graph is not None:
+                    self.finish_graph()
                 if self.plan:
                     self.complete(self.worker.submit(self._launch))
             finally:
+                self.graph = None
                 self.plan.clear()
                 self.cleanup = None
 
@@ -139,6 +158,8 @@ class Binding:
 
     @property
     def completion(self):
+        if self.graph is not None:
+            return self.graph.producer
         return self.plan[-1][0] if self.plan else self.runs[-1]
 
 
@@ -257,6 +278,7 @@ def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1
         binding.worker,
         inputs,
         built=binding.built["front"],
+        graph=binding.graph,
         device_ids=binding.device_ids,
         workspace_offset=binding.offset("front"),
         global_offset=binding.next_global_offset,
@@ -272,9 +294,11 @@ def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1
             memories = require_die(binding.worker, binding.device_ids)
             _validate_residual(binding, inputs, memories, tuple(front.outputs["x"].values()), attention_frames)
     except BaseException:
-        binding.worker.unregister(front.submission.handle)
+        if front.submission is not None:
+            binding.worker.unregister(front.submission.handle)
         raise
-    binding.enqueue("front", front.launch, (front.submission.handle,))
+    if front.submission is not None:
+        binding.enqueue("front", front.launch, (front.submission.handle,))
     binding.stages["front"] = front
     binding.next_global_offset = front.next_global_offset
     return front
@@ -297,6 +321,9 @@ def _prepare(binding, module, name, inputs):
     )
     binding.stages[name] = stage
     binding.next_global_offset = stage.next_global_offset
+    if binding.graph is not None:
+        binding.graph.append(name, *stage.native_tasks(binding.built[name]), fence=name == "wo_input")
+        return stage.resident_outputs(binding.completion)
     submission = stage.register(binding.worker, binding.built[name])
     binding.enqueue(name, partial(stage.launch_into, submission=submission), (submission.handle,))
     return stage.resident_outputs(binding.completion)
@@ -336,8 +363,11 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     )
     binding.stages["gate"] = routed
     binding.next_global_offset = routed.next_global_offset
-    handles = routed.register(binding.worker, binding.built["gate"])
-    binding.enqueue("gate", partial(routed.launch, submission=handles), (handles.handle,))
+    if binding.graph is not None:
+        binding.graph.append("gate", *routed.native_tasks(binding.built["gate"]))
+    else:
+        handles = routed.register(binding.worker, binding.built["gate"])
+        binding.enqueue("gate", partial(routed.launch, submission=handles), (handles.handle,))
     publish_layer_output = inputs.get("publish_layer_output", False)
     outputs = ffn.prepare(
         binding.worker,
@@ -355,10 +385,15 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     )
     binding.stages["ffn"] = outputs
     binding.next_global_offset = outputs.next_global_offset
-    handles = outputs.register(binding.worker, binding.built["ffn"])
-    binding.enqueue("ffn", partial(outputs.launch, submission=handles), (handles.handle,))
+    if binding.graph is not None:
+        binding.graph.append("ffn", *outputs.native_tasks(binding.built["ffn"]))
+    else:
+        handles = outputs.register(binding.worker, binding.built["ffn"])
+        binding.enqueue("ffn", partial(outputs.launch, submission=handles), (handles.handle,))
     binding.outputs.update(outputs.resident_outputs())
     if publish_layer_output:
+        if binding.graph is not None:
+            binding.finish_graph()
         combined = ffn.prepare_combine(
             binding.worker,
             outputs.combine_inputs(),

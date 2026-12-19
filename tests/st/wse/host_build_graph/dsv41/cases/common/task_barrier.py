@@ -91,9 +91,10 @@ def check_compressor(path, entry, devices, placement, *, batches, collect):
     _ordered(stages)
 
 
-def _sequence(path, devices, phases):
+def _sequence(path, devices, phases, *, groups=None, local_only=False):
     """Match ordered full cohorts while allowing parallel publication batches between them."""
-    groups = _groups(path)
+    if groups is None:
+        groups = _groups(path)
     remaining = iter(sorted(groups.items()))
     matched = defaultdict(list)
     global_stages = []
@@ -121,13 +122,14 @@ def _sequence(path, devices, phases):
     if global_stages[-1][0] == "attention":
         # Fetch and attention share one dispatch with Device-local TaskId edges.
         global_stages.pop()
-    _ordered(global_stages)
+    if not local_only:
+        _ordered(global_stages)
     for local in matched.values():
         _ordered(local)
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
-def check_projection(path, devices, *, resident=False, with_k=False, li=False, scan=False, retrieve=False):
+def check_projection(path, devices, *, resident=False, with_k=False, li=False, scan=False, retrieve=False, groups=None):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return None
     full = _members(devices, range(20 if li else 30))
@@ -147,7 +149,7 @@ def check_projection(path, devices, *, resident=False, with_k=False, li=False, s
         phases.append(("scan weights", full))
     if retrieve:
         phases.append(("scan", full))
-    return _sequence(path, devices, phases)
+    return _sequence(path, devices, phases, groups=groups, local_only=groups is not None)
 
 
 def _key(path, devices, compressed):
@@ -171,6 +173,65 @@ def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
     _ordered(stages)
 
 
+def check_native_graph(binding):
+    """Cross-check the Host node against the four actual Chip graphs."""
+    if not binding.config.enable_chip_swimlane or not binding.capture_prefix:
+        return {}
+    root = Path(binding.capture_prefix + "-layer")
+    identities = [json.loads(p.read_bytes()) for p in dispatch_files(root, "dispatch_identity.json")]
+    assert len(identities) == len(binding.device_ids) == 4
+    assert len({(row["run_id"], row["task_slot"], row["callable_digest"]) for row in identities}) == 1
+    assert {row["group_index"] for row in identities} == set(range(4))
+    assert all(row["group_size"] == 4 for row in identities)
+    counts = {}
+    for path in dispatch_files(root, "chip_swimlane_records.json"):
+        child = json.loads(path.with_name("dispatch_identity.json").read_bytes())["group_index"]
+        tasks = json.loads(path.read_bytes())["tasks"]
+        assert child not in counts
+        counts[child] = len(tasks)
+        assert len(tasks) == binding.task_ranges["ffn"][child][1]
+        for name, spans in binding.task_ranges.items():
+            first, end = spans[child]
+            if first < end and first:
+                assert first - 1 in tasks[first]["waits"], (name, child)
+    assert set(counts) == set(range(4))
+    return dict(next_level=1, dispatches=len(identities), native_tasks=sum(counts.values()), per_child=counts)
+
+
+def _native_groups(binding):
+    """Use per-Device task ranges because only child zero computes K."""
+    path = Path(binding.capture_prefix + "-layer")
+    stages = defaultdict(lambda: defaultdict(list))
+    for (_, _, task), records in _groups(path).items():
+        for record in records:
+            child = record[0]["group_index"]
+            for name, rows in binding.task_ranges.items():
+                first, end = rows[child]
+                if first <= task < end:
+                    stages[name][task - first].append(record)
+                    break
+    # A gap between stages is a domain fence. Check global visibility
+    # there, while allowing local TaskId chains to progress independently.
+    ends = (0,) * len(binding.device_ids)
+    latest = 0
+    for name, spans in binding.task_ranges.items():
+        starts = tuple(first for first, _ in spans)
+        begin, end = _bounds([r for group in stages[name].values() for r in group])
+        if starts != ends:
+            assert starts == tuple(i + 1 for i in ends)
+            assert latest <= begin, f"{name} began before the domain fence completed its producers"
+        latest = max(latest, end)
+        ends = tuple(last for _, last in spans)
+    for child in range(4):
+        order = []
+        for name in binding.task_ranges:
+            records = [r for g in stages[name].values() for r in g if r[0]["group_index"] == child]
+            if records:
+                order.append((name, _bounds(records)))
+        _ordered(order)
+    return stages
+
+
 def check_layer(binding, layer, *, combine=False):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1" or not binding.capture_prefix:
         return
@@ -179,10 +240,17 @@ def check_layer(binding, layer, *, combine=False):
     dense = _members(devices, range(20))
     attention = _members(devices, [core for core in range(30) if core % 3 != 2])
 
+    native = _native_groups(binding) if binding.task_ranges else {}
+
     def stage(name, members):
+        if name in binding.task_ranges:
+            groups = native[name]
+            candidates = [groups[max(groups)]] if name == "ffn" else groups.values()
+            assert any(_covers(group, members) for group in candidates), name
+            return name, _bounds([r for group in groups.values() for r in group])
         return _stage(Path(f"{binding.capture_prefix}-{name}"), members, terminal=name in ("ffn", "combine"))
 
-    if layer in (2, 14, 20, 24):
+    if layer in (2, 14, 24):
         projection = check_projection(
             Path(binding.capture_prefix + "-index_project"), devices, resident=True, with_k=layer == 20
         )
@@ -200,17 +268,21 @@ def check_layer(binding, layer, *, combine=False):
             ]
         )
     fetch_attention = (("fetch", attention), ("attention", attention))
+    if layer == 3:
+        _sequence(Path(binding.capture_prefix + "-layer"), devices, fetch_attention, groups=native["reuse"])
     if layer == 20:
-        _ordered(
-            [
-                stage("compressor", dense),
-                projection,
-                delivery,
-                stage("retrieve", full),
-                stage("gen_cand_pool", full),
-                _sequence(Path(binding.capture_prefix + "-indexed_attention"), devices, fetch_attention),
-            ]
-        )
+        path = Path(binding.capture_prefix + "-layer")
+        projection = {
+            (index, task): group
+            for index, name in enumerate(("q", "weights", "k"))
+            for task, group in native[name].items()
+        }
+        check_projection(path, devices, resident=True, with_k=True, groups=projection)
+        stage("compressor", dense)
+        stage("scan_inputs", full)
+        stage("retrieve", full)
+        stage("gen_cand_pool", full)
+        _sequence(path, devices, fetch_attention, groups=native["indexed_attention"])
     if layer == 24:
         scan = _sequence(Path(binding.capture_prefix + "-reindex"), devices, (("scan", full), *fetch_attention))
         _ordered([projection, delivery, scan])

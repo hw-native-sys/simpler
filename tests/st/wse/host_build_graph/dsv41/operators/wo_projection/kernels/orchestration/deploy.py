@@ -45,6 +45,10 @@ class Deployment:
     dependencies: tuple = ()
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         plan.transfer(self.transfers)
         plan.retain.extend(self.bindings)
@@ -61,7 +65,7 @@ class Deployment:
                     tensors = (arena, self.tables[rank], self.transport[child])
                     blocks.append((core, tensors, (phase, rank, self.device_ids[child])))
                 chip.add(phase, blocks, writes=(0, 2), groups=4)
-        return plan.register(worker, dict.fromkeys(phases, program.core))
+        return plan, dict.fromkeys(phases, program.core)
 
     def output_bindings(self):
         return {

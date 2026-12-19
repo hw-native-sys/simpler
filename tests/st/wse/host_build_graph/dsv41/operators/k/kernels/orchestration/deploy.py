@@ -86,6 +86,10 @@ class Binding:
         return {name: self.fields[rank, name] for name in POST_NAMES}
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         if self.delivery is not None:
             plan.gather(self.delivery)
@@ -107,7 +111,7 @@ class Binding:
         if self.writeback is not None and self.writeback.counts:
             plan.fence()
             plan.transfer(self.writeback)
-        return plan.register(worker, {kernel: program.cores[int(self.pipeline)]})
+        return plan, {kernel: program.cores[int(self.pipeline)]}
 
     def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:

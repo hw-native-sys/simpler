@@ -46,6 +46,14 @@ def project(binding, operands):
         build_dir=binding.build_dir / "index_project",
         pto_isa_root=binding.pto_isa_root,
     )
+    if binding.graph is not None:
+        graph = binding.graph
+        graph.append("q", *index.q_binding.native_tasks(built.q))
+        graph.append("weights", *index.weight_binding.native_tasks(built.weights))
+        graph.append("k", *index.k_binding.native_tasks(built.k))
+        binding.stages["index_project"] = index
+        binding.next_global_offset = index.next_global_offset
+        return index
     registration = index.register(
         built,
         build_dir=binding.build_dir / "index_transport",

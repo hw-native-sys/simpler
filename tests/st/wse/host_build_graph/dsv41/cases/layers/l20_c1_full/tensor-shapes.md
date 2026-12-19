@@ -4,6 +4,14 @@ The kernel-lib contract is `7ac79f42060231d9b320d50587ae83337497b235`. The L25 f
 
 ## Current 120-core deployment
 
+The basic layer uses one Run, one grouped NEXT_LEVEL node across all four
+Devices and one completion wait. The optional multi-layer Combine follows
+the layer node in that same Run. Q, Weights and K reuse the standalone
+native stages. K only projects on child zero, so the task ranges recorded
+for later stages can differ by child. Group 7 synchronizes peer reads.
+The two scan tokens use independent summary tables and share the four
+per-PE local barriers because they execute the same collective rounds.
+
 L20 produces the main KV, split and combined index K, per-query candidate blocks, valid counts, and this layer's TopID. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
 Compressor Task 81 passes the full normalized row to K and writes shared home GM according to the main KV page table. K pipeline Task 132 preserves the 68 B record and writes index replicas through a dependent native transfer to all eight owners. Each Q head consists of a 64 B codeword and a 4 B scale; each query has 32 scaled BF16 weights (64 B in total). The retrieval scan writes both root-core headers and delivers ten local selection copies per query.

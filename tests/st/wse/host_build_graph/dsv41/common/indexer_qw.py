@@ -680,8 +680,11 @@ def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=N
         scan_offset=binding.offset("scan", 39 * 1024**2),
         q_receivers=q_receivers,
     )
-    handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
-    binding.enqueue(name, partial(plan.launch, handles=handles), tuple(handles.values()))
+    if binding.graph is not None:
+        binding.graph.exchange(name, plan)
+    else:
+        handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
+        binding.enqueue(name, partial(plan.launch, handles=handles), tuple(handles.values()))
     binding.stages[name] = plan
     binding.next_global_offset = plan.next_global_offset
     return scan

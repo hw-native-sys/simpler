@@ -28,7 +28,7 @@ from ...common.layer_outputs import (
 )
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.native_validation import verify_full_scan
-from ...common.task_barrier import check_layer
+from ...common.task_barrier import check_layer, check_native_graph
 from . import application, golden
 
 
@@ -126,6 +126,7 @@ def run_with_worker(
         checks=checks,
         source_outputs=sorted(actual),
         runs=len(binding.runs),
+        graph=check_native_graph(binding),
         next_global_offset=binding.next_global_offset,
     )
     (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")

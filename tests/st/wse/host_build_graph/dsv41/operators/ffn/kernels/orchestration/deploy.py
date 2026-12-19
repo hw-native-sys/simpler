@@ -149,6 +149,10 @@ class Binding:
         return self.metadata[0].address.base + self.metadata[0].nbytes + 256 - self.arenas[0].address.base
 
     def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
 
         if self.relocation is not None:
@@ -168,7 +172,7 @@ class Binding:
             plan.fence()
             for slot, consumers in enumerate(DOWN_GROUPS):
                 plan.expert(self, 48, consumers, slot=slot, peers=self.publish_peers[slot])
-        return plan.register(worker, {entry: program.core for entry in program.entries})
+        return plan, {entry: program.core for entry in program.entries}
 
     def launch(self, orch, submission, config, *, dependencies=()):
         return submission.launch(orch, config, dependencies)

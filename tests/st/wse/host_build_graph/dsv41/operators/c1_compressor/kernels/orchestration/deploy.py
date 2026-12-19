@@ -137,6 +137,10 @@ class Deployment:
     metadata: dict = field(default_factory=dict)
 
     def _register_batch(self, worker, program, batch):
+        plan, kernels = self.native_tasks(program, batch)
+        return plan.register(worker, kernels)
+
+    def native_tasks(self, program, batch):
         plan = Pipeline(self.device_ids, program)
         transfer = self.metadata["batch_transfers"][batch]
         if transfer is not None:
@@ -163,14 +167,14 @@ class Deployment:
                     tensors = (arena, peers.endpoints[child], transport[child], auxiliary[child])
                     blocks.append((placement[rank][1], tensors, (rank, self.device_ids[child], phase, *opts)))
                 chip.add(0, blocks, writes=(0, 2, 3), groups=4)
-        return plan.register(worker, {0: program.core})
+        return plan, {0: program.core}
 
     def register(self, worker, program):
         submissions = []
         try:
             for batch in range(len(self.options["batches"])):
                 submissions.append(self._register_batch(worker, program, batch))
-        except Exception:
+        except BaseException:
             for entry in reversed(submissions):
                 worker.unregister(entry.handle)
             raise
