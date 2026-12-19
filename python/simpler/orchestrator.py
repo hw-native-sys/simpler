@@ -353,6 +353,11 @@ class Orchestrator:
     def declare_comm_domains(self, handles: Sequence[CommDomainHandle]) -> None:
         """Declare the complete implicit memory-access contract for this run.
 
+        The caller must protect local storage through copyback and order
+        conflicting window accesses across ranks. This declaration neither
+        snapshots data nor waits for remote readers. A retained mapping
+        keeps the window address valid while borrowed.
+
         All leaf tasks must restrict implicit communication (including scalar
         context pointers) to these domains. Every other memory access must be
         described by its actual TaskArgs tensor and access tag. This assertion
@@ -360,8 +365,10 @@ class Orchestrator:
         It does not remove tensor dependencies or authorize concurrent reuse of
         a domain. Repeated declarations accumulate until submission closes.
 
-        Only owned, retained Device domains without auxiliary workspaces are
-        supported. Runs without this declaration retain conservative ordering.
+        Only owned, retained Device or local Host domains without auxiliary
+        workspaces are supported. Early enqueue also requires native owner
+        records for the context and all windows. Undeclared runs retain
+        conservative ordering.
         """
         _check_domain_initializer_context(self._worker, "declare_comm_domains")
         if self._worker is None:

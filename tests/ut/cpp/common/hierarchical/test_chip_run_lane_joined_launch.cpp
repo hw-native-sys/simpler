@@ -39,6 +39,7 @@
 #include "call_config.h"
 #include "host/auto_admission.h"
 #include "host/caller_device_buffers.h"
+#include "platform_comm/comm_context.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
 #include "task_args.h"
@@ -1917,6 +1918,43 @@ protected:
         };
     }
     void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
+    void allocate_host(bool retained, uint32_t workspace = 0, const std::vector<uint32_t> &ranks = {0, 1}) {
+        worker.comm_alloc_host_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
+                                                       uint32_t, const char *, uint64_t *ctx, uint64_t *base,
+                                                       size_t *size, const CommWorkspaceConfig *) {
+            *ctx = 0x10000;
+            *base = 0x12000;
+            *size = 4096;
+            return 0;
+        };
+        worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t capacity,
+                                                     size_t *count) {
+            *count = 3;
+            if (spans == nullptr && capacity == 0) return 0;
+            if (capacity < 3) return -1;
+            spans[0] = {0x10000, sizeof(CommContext)};
+            spans[1] = {0x12000, 4096};
+            spans[2] = {0x2000, 4096};  // The only tensor in device_args() points into the peer window.
+            return 0;
+        };
+        worker.comm_defer_domain_release_vote_fn_ = [](void *, uint64_t, size_t, uint32_t) -> int {
+            return COMM_DOMAIN_ADMISSION_STOPPED;
+        };
+        worker.comm_alloc_domain_windows(session, 12, ranks, 0, 4096, workspace, nullptr, "host", nullptr, retained);
+    }
+    void expect_serial_host_runs(size_t ranks = 2) {
+        enable_run_borrows();
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0, true, host_args());
+        ChipRun second = submit(lane, 102, 1, false, host_args());
+        second.activate();
+        EXPECT_FALSE(second.launched());
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_TRUE(second.launched());
+        lane.close();
+        EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 12, ranks, 0));
+    }
     void grant() {
         const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
         ASSERT_TRUE(owners.register_domain_owner(session, 11, spans, 2));
@@ -1945,6 +1983,90 @@ TEST_F(ChipWorkerDomainOwnersTest, JoinedRunsBorrowContextEvenWithoutDeviceTenso
     lane.close();
     EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
     EXPECT_EQ(g_domain_release_calls, 1);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, JoinedRunsHoldBothHostAndDeviceDomainsPassedAsScalars) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 2);
+    allocate();
+    allocate_host(true);
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipStorageTaskArgs args{};
+    args.add_scalar(uint64_t{0x8000});
+    args.add_scalar(uint64_t{0x10000});
+    ChipRun first = submit(lane, 101, 0, true, args);
+    ChipRun second = submit(lane, 102, 1, false, args);
+    ASSERT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    second.activate();
+    ASSERT_TRUE(second.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 12, 2, 0), CommTeardownDeferred);
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 12, 2, 0), CommTeardownDeferred);
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), CommTeardownDeferred);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    g_complete[1] = true;
+    EXPECT_TRUE(second.done());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 12, 2, 0));
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 2);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, HostReleaseAfterPreparationInvalidatesTheJoinedGeneration) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 2);
+    allocate_host(true);
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 12, 2, 0), CommTeardownDeferred);
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    EXPECT_TRUE(second.launched());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 12, 2, 0));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, CancelledSuccessorLeavesThePredecessorsHostLoanIntact) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 2);
+    allocate_host(true);
+    enable_run_borrows();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    int32_t cancel = 1;
+    second.bind_peer_cancel(&cancel);
+    second.activate();
+    EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(first.done());
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 12, 2, 0), CommTeardownDeferred);
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    lane.close();
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 12, 2, 0));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, TemporaryHostDomainKeepsSerialLaunch) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 2);
+    allocate_host(false);
+    expect_serial_host_runs();
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, HostWorkspaceKeepsSerialLaunch) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 2);
+    allocate_host(true, comm_workspace_bit(CommWorkspaceKind::URMA));
+    expect_serial_host_runs();
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, MissingHostPeerMappingKeepsSerialLaunch) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 3);
+    allocate_host(true, 0, {0, 1, 2});
+    expect_serial_host_runs(3);
 }
 
 TEST_F(ChipWorkerDomainOwnersTest, LatePredecessorErrorDoesNotReleaseAnUnrelatedJoinedConsumersLoan) {
@@ -2093,36 +2215,18 @@ TEST_F(ChipWorkerDomainOwnersTest, AllocationEnrollsBackendAttestedViews) {
 }
 
 TEST_F(ChipWorkerDomainOwnersTest, PeerOnlyRunHoldsHostDomainUntilCompletion) {
-    worker.comm_alloc_host_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
-                                                   uint32_t, const char *, uint64_t *ctx, uint64_t *base, size_t *size,
-                                                   const CommWorkspaceConfig *) {
-        *ctx = 0x8000;
-        *base = 0xA000;
-        *size = 4096;
-        return 0;
-    };
-    worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t capacity,
-                                                 size_t *count) {
-        *count = 3;
-        if (spans == nullptr && capacity == 0) return 0;
-        if (capacity < 3) return -1;
-        spans[0] = {0x8000, 128};
-        spans[1] = {0xA000, 4096};
-        spans[2] = {0x2000, 4096};  // The only tensor in device_args() points into the peer window.
-        return 0;
-    };
-    worker.comm_alloc_domain_windows(session, 11, {0, 1}, 0, 4096, 0, nullptr, "host");
+    allocate_host(false);
     enable_run_borrows();
     ChipRunLane lane(worker);
     ChipRun run = submit(lane, 101, 0, true, device_args());
     ASSERT_TRUE(run.launched());
     ASSERT_FALSE(run.done());
-    EXPECT_FALSE(owners.begin_domain_release(session, 11));
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 2, 0), std::runtime_error);
+    EXPECT_FALSE(owners.begin_domain_release(session, 12));
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 12, 2, 0), std::runtime_error);
     EXPECT_EQ(g_domain_release_calls, 0);
     g_complete[0] = true;
     ASSERT_TRUE(run.wait_until(ChipRun::Deadline::max()));
-    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 2, 0));
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 12, 2, 0));
     EXPECT_EQ(g_domain_release_calls, 1);
     lane.close();
 }

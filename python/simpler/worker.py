@@ -397,7 +397,6 @@ from .worker_chip_orch_comm import (
 )
 from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
-from .workspace_config import RdmaConfig
 
 _native_mailbox_load_i32 = _mailbox_load_i32
 _native_mailbox_store_i32 = _mailbox_store_i32
@@ -947,16 +946,16 @@ _DOMAIN_REQ_HEADER = struct.Struct("<QIIQI92x")
 _MPI_DOMAIN_REQUEST = struct.Struct("<8s32s32s")
 # fields: allocation_id (u64), rank_count (u32), domain_rank (u32),
 #         window_size (u64), buffer_count (u32), workspace_mask (u32),
-#         84-byte CommWorkspaceConfig at offset 32, padding (4 bytes)
+#         84-byte CommWorkspaceConfig at offset 32, command-specific word (u32)
 assert _DOMAIN_REQ_HEADER.size == 120
 _DOMAIN_WORKSPACE_CONFIG_OFFSET = 32
 _DOMAIN_WORKSPACE_CONFIG = struct.Struct("<IIIII64s")
 _DOMAIN_WORKSPACE_MASK_OFFSET = struct.calcsize("<QIIQI")
-# CTRL_RELEASE_DOMAIN uses the final 4-byte padding slot in _DOMAIN_REQ_HEADER
-# (bytes 116..119, zero-initialized on request pack) to report chip-level
-# physical reclamation outcome back to L3 even when marker cleanup raises.
-_DOMAIN_RELEASE_STATUS_OFFSET = 116
-assert _DOMAIN_RELEASE_STATUS_OFFSET + 4 == _DOMAIN_REQ_HEADER.size
+# Allocation and release use separate requests. The final word carries the
+# local Host retention flag on allocation and the reclamation status on release.
+_DOMAIN_RETAIN_HOST_OFFSET = _DOMAIN_WORKSPACE_CONFIG_OFFSET + _DOMAIN_WORKSPACE_CONFIG.size
+_DOMAIN_RELEASE_STATUS_OFFSET = _DOMAIN_REQ_HEADER.size - 4
+assert _DOMAIN_RETAIN_HOST_OFFSET == _DOMAIN_RELEASE_STATUS_OFFSET
 _DOMAIN_RELEASE_STATUS_UNCONFIRMED = 0
 _DOMAIN_RELEASE_STATUS_RECLAIMED = 1
 _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
@@ -2952,10 +2951,10 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
     reply_shm_name = _read_shm_name(buf, _OFF_ARGS + _CTRL_SHM_NAME_BYTES)
 
-    _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle)
+    _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle, mailbox=True)
 
 
-def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle):
+def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle, *, mailbox=False):
     req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
@@ -2980,6 +2979,9 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
         host_shm_name = ""
         if len(req_buf) >= tail_offset + _CTRL_SHM_NAME_BYTES:
             host_shm_name = _read_shm_name(req_buf, tail_offset)
+        retain_host = struct.unpack_from("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET)[0]
+        if retain_host and (retain_host != 1 or not mailbox or not host_shm_name or workspace_mask):
+            raise ValueError("invalid native Host domain retention request")
     finally:
         req_buf.release()
         req_shm.close()
@@ -3006,6 +3008,7 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
             _buffer_field_addr(reply_buf, _OFF_DOMAIN_REPLY_COMMITTED),
             workspace_mask=workspace_mask,
             **({"host_shm_name": host_shm_name} if host_shm_name else {}),
+            **({"retain_after_run": True} if retain_host else {}),
             urma_jetties_per_aiv=urma_jetties,
             urma_sq_depth=urma_sq_depth,
             ccu_mode=ccu_mode,
@@ -12466,20 +12469,7 @@ class Worker:
                 return handle
             try:
                 if self.level == 3 and not mixed:
-                    handle = self._allocate_domain(
-                        name=name,
-                        workers=config.members,
-                        window_size=config.window_size,
-                        buffers=config.specs(),
-                        workspace_mask=config.workspace_mask(),
-                        **(
-                            {"memory_source": config.memory_source} if config.memory_source == AddressSpace.HOST else {}
-                        ),
-                        urma_jetties_per_aiv=config.urma_config().jetties_per_aiv,
-                        urma_sq_depth=config.urma_config().sq_depth,
-                        ccu_mode=("ms", "sched").index(config.ccu_config().mode),
-                        rdma_config=config.rdma_config(),
-                    )
+                    handle = self._allocate_domain(name=name, config=config)
                     handle.retain_after_run = config.retain_after_run
                     ranks = (
                         {spec.worker_id: spec.global_device_ranks[0] for spec in self._mpi_direct_worker_specs}
@@ -12634,6 +12624,13 @@ class Worker:
                     with handle._request_lock:
                         handle._request_owner = None
 
+    def _can_declare_domain(self, config: DomainConfig) -> bool:
+        if not config.retain_after_run or config.workspace_engines:
+            return False
+        if config.memory_source == AddressSpace.HOST:
+            return not any(self._is_remote_chip(member) for member in config.members)
+        return config.memory_source == AddressSpace.DEVICE
+
     def _declare_comm_domains(self, handles) -> None:
         resources = self._building_run_resources
         if self.level != 3 or _callback_frame_for(self) is None or resources is None:
@@ -12644,13 +12641,8 @@ class Worker:
                 raise ValueError("declared communication domain must belong to this Worker")
             handle._require_ready()
             config = handle._config
-            if (
-                not handle.retain_after_run
-                or config is None
-                or config.memory_source != AddressSpace.DEVICE
-                or config.workspace_engines
-            ):
-                raise ValueError("declaration requires retained Device domains without auxiliary workspaces")
+            if not handle.retain_after_run or config is None or not self._can_declare_domain(config):
+                raise ValueError("declaration requires retained Device or local Host domains without workspaces")
         for handle in handles:
             self._use_domain(handle)
         if resources.declared_comm_domains is None:
@@ -13115,16 +13107,17 @@ class Worker:
         self,
         *,
         name: str,
-        workers: tuple[int, ...],
-        window_size: int,
-        buffers: list[CommBufferSpec],
-        workspace_mask: int = 0,
-        memory_source: AddressSpace = AddressSpace.DEVICE,
-        urma_jetties_per_aiv: int = 1,
-        urma_sq_depth: int = 0,
-        ccu_mode: int = 1,
-        rdma_config: RdmaConfig = RdmaConfig(),
+        config: DomainConfig,
     ) -> CommDomainHandle:
+        workers: tuple[int, ...] = config.members
+        window_size = config.window_size
+        buffers = config.specs()
+        workspace_mask = config.workspace_mask()
+        memory_source = config.memory_source
+        retain_host = memory_source == AddressSpace.HOST and self._can_declare_domain(config)
+        urma_config = config.urma_config()
+        ccu_mode = ("ms", "sched").index(config.ccu_config().mode)
+        rdma_config = config.rdma_config()
         # Admission is the run() lease that the driving orchestrator holds;
         # validation checks resource presence rather than the public lifecycle,
         # so an allocation admitted before concurrent close still drains.
@@ -13200,8 +13193,8 @@ class Worker:
                     _DOMAIN_WORKSPACE_CONFIG.pack_into(
                         req_buf,
                         _DOMAIN_WORKSPACE_CONFIG_OFFSET,
-                        urma_jetties_per_aiv,
-                        urma_sq_depth,
+                        urma_config.jetties_per_aiv,
+                        urma_config.sq_depth,
                         ccu_mode,
                         rdma_config.qp_num,
                         rdma_config.base_port or 0,
@@ -13213,6 +13206,7 @@ class Worker:
                     rank_ids_off = nbytes_off + buffer_count * 8
                     struct.pack_into(f"<{len(workers)}I", req_buf, rank_ids_off, *[base_ranks[w] for w in workers])
                     if chip_idx in host_names:
+                        struct.pack_into("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET, retain_host)
                         host_name_offset = rank_ids_off + len(workers) * 4
                         struct.pack_into("32s", req_buf, host_name_offset, host_names[chip_idx].encode("ascii"))
                     reply = staged_shms.create(reply_size)
@@ -17740,6 +17734,22 @@ class Worker:
         completion_callback: Callable[[BaseException | None], None] | None = None,
     ) -> RunHandle:
         """Submit one task (L2) or one DAG (L3+) and return its completion handle.
+
+        **Caller obligations across asynchronous runs**
+
+        1. Keep inputs stable and output storage exclusive through copyback,
+           including aliases and Host destinations. Before reusing a slot,
+           wait for the previous handle's ``result()`` and any external copies,
+           or give the next run a separate slot.
+        2. Order conflicting accesses across ranks, including CPU writes to
+           Host windows. Local completion cannot prove a peer has stopped
+           reading. Share immutable data, use separate windows, or synchronize
+           all users before overwriting a window.
+
+        Simpler orders work on each chip and keeps borrowed mappings alive.
+        A retained mapping does not protect its contents from other writers.
+        A hierarchical successor's graph callback may run even while
+        ``success_predecessor`` holds its device execution.
 
         Dispatch:
           - L2: ``callable`` is a ``CallableHandle`` returned by

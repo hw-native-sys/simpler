@@ -202,6 +202,26 @@ std::string format_device_address(uint64_t addr) {
     return os.str();
 }
 
+// Joined runs can name any peer through a scalar context. Registration verifies
+// that the views are distinct, but a backend may map only the local Host window.
+bool covers_host_domain(
+    const std::vector<CommAllocationSpan> &views, size_t ranks, uint64_t context, uint64_t local_base,
+    size_t window_size
+) {
+    if (views.size() != ranks + 1) return false;
+    bool has_context = false;
+    bool has_local = false;
+    for (const auto &view : views) {
+        if (view.addr == context) {
+            has_context = view.bytes >= sizeof(CommContext);
+        } else {
+            if (view.bytes < window_size) return false;
+            if (view.addr == local_base) has_local = true;
+        }
+    }
+    return has_context && has_local;
+}
+
 std::vector<uint8_t> read_binary_file(const std::string &path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
@@ -3189,7 +3209,7 @@ uint64_t ChipWorker::comm_derive_context(
 std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
     size_t window_size, uint32_t workspace_mask, uint64_t *ownership_flag, const std::string &host_shm_name,
-    const CommWorkspaceConfig *workspace_config
+    const CommWorkspaceConfig *workspace_config, bool retain_after_run
 ) {
     require_comm_cleanup_confirmed();
     if (comm_alloc_domain_windows_fn_ == nullptr) {
@@ -3302,7 +3322,11 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
             // The backend still owns this allocation and session close will reclaim it.
             throw std::runtime_error("comm allocation owner registration failed with code " + std::to_string(query_rc));
         }
-        if (host_shm_name.empty() && workspace_mask == 0) {
+        const bool joinable =
+            host_shm_name.empty() ||
+            (retain_after_run && actual_window_size >= window_size &&
+             covers_host_domain(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
+        if (workspace_mask == 0 && joinable) {
             std::vector<CallerDeviceSpan> spans;
             spans.reserve(count);
             for (const auto &view : views)

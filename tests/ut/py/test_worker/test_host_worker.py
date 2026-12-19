@@ -44,6 +44,7 @@ from simpler.callable_identity import (
     compute_callable_hashid,
     hashid_to_digest,
 )
+from simpler.comm_domain import DomainConfig
 from simpler.task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -6854,7 +6855,7 @@ class TestRunHandle:
         assert worker._building_run_resources is None
 
         with pytest.raises(RuntimeError, match="graph is being built"):
-            worker._allocate_domain(name="d", workers=(0,), window_size=4096, buffers=[])
+            worker._allocate_domain(name="d", config=DomainConfig.capture((0,), 4096, (), False, ()))
 
 
 # ---------------------------------------------------------------------------
@@ -7680,7 +7681,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
         monkeypatch.setattr(worker, "_dispatch_control_domain", partial_failure)
         with pytest.raises(RuntimeError, match="rank 1 failed"):
-            worker._allocate_domain(name="d", workers=members, window_size=64, buffers=[], workspace_mask=2)
+            worker._allocate_domain(
+                name="d", config=DomainConfig.capture(members, 64, (), False, (), workspace_engines=("urma",))
+            )
 
         handle = resources.live_domains["d"]
         assert handle.workers == owners
@@ -7852,7 +7855,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         monkeypatch.setattr(worker, "_dispatch_control_domain", reject_without_ownership)
 
         with pytest.raises(RuntimeError, match="no rank committed"):
-            worker._allocate_domain(name="d", workers=(0, 1, 2), window_size=64, buffers=[])
+            worker._allocate_domain(name="d", config=DomainConfig.capture((0, 1, 2), 64, (), False, ()))
 
         assert "d" not in resources.live_domains
         assert "d" not in worker._live_domains
@@ -7862,7 +7865,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         assert orch is not None
         assert orch.active_fences == (set() if acknowledged else set(attempted))
         with pytest.raises(RuntimeError, match="no rank committed" if acknowledged else "admission stopped"):
-            worker._allocate_domain(name="retry", workers=(0, 1, 2), window_size=64, buffers=[])
+            worker._allocate_domain(name="retry", config=DomainConfig.capture((0, 1, 2), 64, (), False, ()))
         assert len(attempted) == (2 if acknowledged else 1)
 
     def test_domain_fanout_launches_later_ranks_after_a_start_boundary_interrupt(self, monkeypatch):
@@ -8403,7 +8406,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 if operation == "comm_init":
                     real_ensure_comm_base()
                 elif operation == "domain_alloc":
-                    worker._allocate_domain(name="d", workers=(0,), window_size=64, buffers=[])
+                    worker._allocate_domain(name="d", config=DomainConfig.capture((0,), 64, (), False, ()))
                 else:
                     worker._release_domain_claimed(handle)
 
@@ -8488,7 +8491,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 if operation == "comm_init":
                     real_ensure_comm_base()
                 elif operation == "domain_alloc":
-                    worker._allocate_domain(name="d", workers=(0,), window_size=64, buffers=[])
+                    worker._allocate_domain(name="d", config=DomainConfig.capture((0,), 64, (), False, ()))
                 else:
                     worker._release_domain_claimed(handle)
 
@@ -8725,7 +8728,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 if operation == "comm_init":
                     worker._ensure_comm_base()
                 elif operation == "domain_alloc":
-                    worker._allocate_domain(name="d", workers=(0,), window_size=64, buffers=[])
+                    worker._allocate_domain(name="d", config=DomainConfig.capture((0,), 64, (), False, ()))
                 else:
                     worker._release_domain_claimed(handle)
 
@@ -9156,7 +9159,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         monkeypatch.setattr(worker_mod.os, "close", interrupt_first_close)
         try:
             with pytest.raises(KeyboardInterrupt):
-                worker._allocate_domain(name="d", workers=(0,), window_size=64, buffers=[])
+                worker._allocate_domain(name="d", config=DomainConfig.capture((0,), 64, (), False, ()))
 
             handle = resources.live_domains["d"]
             assert worker._live_domains["d"] is handle

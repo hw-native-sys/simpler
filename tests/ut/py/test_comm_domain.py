@@ -1591,6 +1591,52 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
 
 
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@pytest.mark.parametrize(("retained", "engines"), [(False, ()), (True, ()), (True, ("urma",))])
+def test_native_host_retention_control(domain_worker, native_host_memory, monkeypatch, retained, engines):
+    worker, members = domain_worker
+    monkeypatch.setitem(worker._config, "platform", "a5")
+    monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
+    owners = {}
+    observed = []
+
+    def allocate(_comm, _allocation_id, _ranks, rank, size, _commit, *, host_shm_name, retain_after_run=False, **_kw):
+        owners[rank] = native_host_memory(name=host_shm_name, size=size)
+        observed.append(retain_after_run)
+        base = 0x100000 * (rank + 1)
+        return base + size, base, size
+
+    chip = SimpleNamespace(comm_alloc_domain_windows=allocate, comm_query_domain_fabric_handle=lambda *_: b"")
+
+    def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
+        if op == "release":
+            for owner in owners.values():
+                owner.close()
+                owner.unlink()
+            owners.clear()
+            return
+        for target in workers:
+            with memoryview(bytearray(worker_mod.mailbox_size(1))) as mailbox:
+                struct.pack_into(
+                    "<32s32s",
+                    mailbox,
+                    worker_mod._OFF_ARGS,
+                    request_shms[target].name.encode("ascii"),
+                    reply_shms[target].name.encode("ascii"),
+                )
+                worker_mod._handle_ctrl_alloc_domain(chip, mailbox, base_comm_handle=1)
+
+    monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
+    request = _request(
+        sorted(members), retain_after_run=retained, memory_source=AddressSpace.HOST, workspace_engines=engines
+    )
+    worker.run(lambda orch, *_: orch.allocate_domain(**request))
+    if retained:
+        worker.live_domains[request["name"]].release()
+    assert observed == [retained and not engines] * len(members)
+    assert not owners
+
+
 @pytest.mark.parametrize(
     ("domain_worker", "platform", "engines"),
     [(3, "a5", ()), (3, "a2a3", ()), (3, "a2a3", ("sdma",)), ("external-l3", "a2a3", ())],

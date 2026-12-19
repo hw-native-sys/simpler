@@ -37,7 +37,7 @@ What is checked, for exactly the runs each case submitted:
   attributed an SDK stream failure names its observing call; propagated lane failure is
              distinguished from kernel attribution — with the join for *that exact
              pair* asserted, so the case cannot pass under serial submission.
-  refused    a Host-source communication domain retains serial launch.
+  refused    a temporary Host-source communication domain retains serial launch.
   control    conflicting chip swimlane settings keep the two launches serial.
 
 **No device stream waits on the markers.** Recording an event is not a wait, so they add no
@@ -1246,10 +1246,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
 
     @pytest.mark.platforms(["a5"])
     def test_a_host_domain_refuses_the_join(self, st_platform, st_worker):
-        """Host windows keep both dispatches on the serial path while the domain is live.
-
-        Only Device domains with fully borrowed backing and no auxiliary workspace qualify for a join.
-        """
+        """Temporary Host windows keep both dispatches on the serial path while the domain is live."""
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
         handle = type(self)._st_chip_handles["vector"]
@@ -1319,7 +1316,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
         records: list[dict] = []
         _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
         assert not _established_pairs(records, case_runs, pid), (
-            f"a joined launch was established while a Host domain was live: {records}"
+            f"a joined launch was established while a temporary Host domain was live: {records}"
         )
 
 

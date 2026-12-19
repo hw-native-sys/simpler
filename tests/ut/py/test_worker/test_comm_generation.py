@@ -16,6 +16,7 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
+from simpler.comm_domain import DomainConfig
 from simpler.comm_generation import CommGeneration
 
 
@@ -146,7 +147,7 @@ def test_worker_stops_admission_after_any_rank_failure(monkeypatch, operation):
         bootstrap = Mock()
         monkeypatch.setattr(worker, "_ensure_comm_base", bootstrap)
         with pytest.raises(RuntimeError, match="admission stopped") as admission:
-            worker._allocate_domain(name="next", workers=(0,), window_size=4096, buffers=[])
+            worker._allocate_domain(name="next", config=DomainConfig.capture((0,), 4096, (), False, ()))
         assert admission.value.__cause__ is failed.value
         bootstrap.assert_not_called()
     finally:
@@ -202,15 +203,15 @@ def test_confirmed_abort_clears_only_its_allocation_failure(monkeypatch, sticky,
             assert handle.name not in worker._live_domains
         assert worker._comm_domain_alloc_errors[8] is other
         with pytest.raises(RuntimeError, match="admission stopped"):
-            worker._allocate_domain(name="next", workers=(0,), window_size=4096, buffers=[])
+            worker._allocate_domain(name="next", config=DomainConfig.capture((0,), 4096, (), False, ()))
         worker._comm_domain_alloc_errors.pop(8)
         if sticky or abort_fails:
             with pytest.raises(RuntimeError, match="admission stopped"):
-                worker._allocate_domain(name="next", workers=(0,), window_size=4096, buffers=[])
+                worker._allocate_domain(name="next", config=DomainConfig.capture((0,), 4096, (), False, ()))
             bootstrap.assert_not_called()
         else:
             with pytest.raises(ValueError, match="bootstrap reached"):
-                worker._allocate_domain(name="next", workers=(0,), window_size=4096, buffers=[])
+                worker._allocate_domain(name="next", config=DomainConfig.capture((0,), 4096, (), False, ()))
     finally:
         request.close()
         request.unlink()
@@ -258,10 +259,10 @@ def test_bootstrap_failure_stops_domain_admission(monkeypatch):
     monkeypatch.setattr(worker_module, "_validate_domain_allocation", lambda *args: None)
     try:
         with pytest.raises(RuntimeError, match="_ensure_comm_base") as failed:
-            worker._allocate_domain(name="first", workers=(0,), window_size=4096, buffers=[])
+            worker._allocate_domain(name="first", config=DomainConfig.capture((0,), 4096, (), False, ()))
         assert worker._comm_domain_error is failed.value
         with pytest.raises(RuntimeError, match="admission stopped"):
-            worker._allocate_domain(name="next", workers=(0,), window_size=4096, buffers=[])
+            worker._allocate_domain(name="next", config=DomainConfig.capture((0,), 4096, (), False, ()))
         bootstrap.assert_called_once()
     finally:
         worker._worker = None

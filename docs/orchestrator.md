@@ -119,6 +119,12 @@ necessarily completed. Graph-construction errors therefore remain synchronous;
 device or endpoint errors are attached to the handle and raised by `wait()` or
 `result()`.
 
+**Before submitting overlapping runs**, follow the
+[two caller obligations for asynchronous runs](comm-domain.md#caller-responsibilities-for-asynchronous-runs).
+Protect local storage through copyback and order conflicting accesses across
+ranks. A local device finishing its work cannot establish that a peer has
+finished reading its window.
+
 `RunHandle.done` polls the matching native run fence. `wait(timeout)` supports
 bounded waits without cancelling or corrupting the run, and repeated waits
 replay the same terminal result. The handle keeps its `Worker`, callback
