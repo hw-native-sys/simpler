@@ -27,6 +27,8 @@ MAX_REPORT_BYTES = 32 * 1024
 MAX_FAILURES = 8
 MAX_FAILURE_BYTES = 512
 REPORT_TIMEOUT_S = 1.0
+# The supervisor can wait 5 s each after SIGTERM and SIGKILL, then publish reports.
+SUPERVISOR_EXIT_GRACE_S = 12.0
 
 
 def cleanup_failure(operation: str, error: BaseException) -> str:

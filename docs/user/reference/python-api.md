@@ -46,7 +46,22 @@ The recognized placement and configuration keys are:
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `remote_heap_ring_size` | L4 | remote-session heap ring size |
-| `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). On a fatal L2 failure, this bounds how long the supervisor waits for cleanup reports. |
+| `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
+
+On physical A2/A3, a fatal close can spend 50 seconds waiting for SDMA
+and another 50 seconds draining the device before reset. Local parents and
+the Direct MPI supervisor allow 30 more seconds for reset, probe and reporting
+(130 seconds total with default settings). The first two intervals use the
+effective op timeout (rounded up to milliseconds, plus 5 seconds, with a
+10-second minimum) and the stream sync timeout. If the
+[timeout ordering](../../troubleshooting/local-timeout-defaults.md) is invalid,
+both intervals revert to their defaults.
+
+Local mailbox parents allow at least 60 seconds. Direct MPI uses the longer
+of the cleanup budget and `remote_session_timeout_s`. An A2/A3 rank that
+must close immediately after a fatal command notifies the supervisor before
+starting device teardown. The supervisor stops waiting when all ranks have
+reported. The budget limits the wait for reports and cannot guarantee recovery.
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
 else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`.

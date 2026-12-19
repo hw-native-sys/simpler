@@ -9,20 +9,93 @@
 
 import base64
 import json
+import struct
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from simpler import mpi_direct_runtime as runtime_mod
+from simpler import remote_l3_protocol as wire
+from simpler.callable_identity import CallableHandle
 from simpler.mpi_direct_cleanup import (
     MpiDirectCleanupLedger,
     MpiDirectCleanupReport,
     _CleanupReceiver,
     _RankCleanupReporter,
+    _RankFailureDrain,
 )
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV
-from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
+
+
+def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
+    host = "127.0.0.1"
+    topology = MpiDirectTopology.from_dict(
+        build_l3_mpi_topology(host, [(host, 0)], platform="a2a3", comm_profile="a3-fabric-v1")
+    )
+    ledger = MpiDirectCleanupLedger(topology, "job", 42)
+    digest = bytes(32)
+    handle = CallableHandle("sha256:" + digest.hex(), "CHIP_CALLABLE", "LOCAL_CHIP")
+    # One TASK with the default CallConfig and empty arguments.
+    payload = digest + bytes(struct.calcsize("<9iQI")) + bytes(struct.calcsize("<4I"))
+    task = wire.encode_frame(wire.FrameHeader(wire.FrameType.TASK, 42, 0, 1), payload)
+    status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
+    incoming = iter([(status, task)])
+
+    def receive(_mpi, _world, _source, tag=None):
+        return next(incoming) if tag is None else None
+
+    monkeypatch.setattr(runtime_mod, "_receive_frame", receive)
+    error = RuntimeError("fatal device error")
+    run = SimpleNamespace(
+        _run_id=1,
+        _terminal=True,
+        _finalization_abandoned=False,
+        _finalization_error=error,
+        wait=Mock(side_effect=error),
+    )
+    worker = Mock(
+        level=2,
+        _mpi_staging_grant=1,
+        _chip_worker=SimpleNamespace(_run_slot_grant=1),
+        _global_node_domains={},
+        _mpi_native_contexts={},
+        _buffer_exports={},
+    )
+    worker._submit_cancellable_l2.return_value = run, Mock()
+    worker._chip_run_for.return_value = SimpleNamespace(_owner_recovery_required=False)
+    with _CleanupReceiver(host, "token", ledger, coordinate_failure=True) as receiver:
+        root, chip = [_RankCleanupReporter(host, receiver.port, "token", r) for r in ledger.snapshot().values()]
+        controller = _RankFailureDrain(root)
+        controller.start(watch_deadline=time.monotonic() + 5)
+
+        def close_device():
+            # The controller must stop timing the outstanding command even if reset blocks.
+            assert receiver.wait_for_failure(0)
+            assert controller.requested.wait(2)
+            assert ledger.snapshot()[1].cleanup == "unknown"
+
+        worker._close_framework.side_effect = close_device
+        try:
+            with pytest.raises(RuntimeError, match="fatal device error"):
+                runtime_mod._run_executor(
+                    SimpleNamespace(Exception=OSError, BYTE=object()),
+                    Mock(),
+                    topology,
+                    42,
+                    topology.executors[0],
+                    worker,
+                    chip,
+                    failure=_RankFailureDrain(chip),
+                    startup_state=({}, {(wire.CallableKind.CHIP_CALLABLE, digest): handle}, None),
+                )
+        finally:
+            controller.close()
+        worker._close_framework.assert_called_once()
+        assert receiver.failure and "fatal device error" in receiver.failure
+        assert ledger.snapshot()[1].cleanup == "succeeded"
 
 
 @pytest.mark.parametrize("resources_remain", [False, True])

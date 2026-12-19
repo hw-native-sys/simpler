@@ -66,10 +66,10 @@ def _prepare_fault_kernels(platform):
 
 
 def _check_prefetch(worker, handle):
-    # The kernel skips the copy on a null workspace and waits for SDMA before copying.
+    # Failed prefetch leaves the uploaded sentinel untouched, even on reused device memory.
     src, out = torch.load(PREFETCH_INPUTS, weights_only=True)
     tensors = TaskArgsBuilder(TensorArg("src", src), TensorArg("out", out))
-    args, _ = _build_l2_ref_args(tensors, [D.IN, D.OUT], worker)
+    args, _ = _build_l2_ref_args(tensors, [D.IN, D.INOUT], worker)
     worker.run(handle, args, CallConfig())
     assert torch.equal(tensors.src, tensors.out)
 

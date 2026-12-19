@@ -70,6 +70,13 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     }
     PrefetchAsyncContext ctx(sdma_workspace);
     comm::AsyncEvent evt = TPREFETCH_ASYNC(in_global, ctx);
+#if !defined(__CPU_SIM)
+    // Wait also accepts an empty event. Only simulation may skip the transfer.
+    if (!evt.valid()) {
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
+#endif
     if (!evt.Wait(ctx.session)) {
         pipe_barrier(PIPE_ALL);
         return;

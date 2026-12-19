@@ -194,7 +194,10 @@ def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatc
             monkeypatch.setattr(mpi_direct_supervisor, "_terminate_job", terminate)
             started = time.monotonic()
             proc: Any = SimpleNamespace(poll=lambda: None)
-            assert mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.1) == 1
+            assert (
+                mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.01, failure_timeout_s=0.1)
+                == 1
+            )
             if missing_peer:
                 assert time.monotonic() - started >= 0.1
         finally:

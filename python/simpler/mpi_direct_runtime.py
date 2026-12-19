@@ -33,7 +33,13 @@ from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
 from .buffer_export import _ExternalExportsActive
 from .mpi_direct_bootstrap import receive_startup
-from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
+from .mpi_direct_cleanup import (
+    SUPERVISOR_EXIT_GRACE_S,
+    MpiDirectCleanupReport,
+    _RankCleanupReporter,
+    _RankFailureDrain,
+    cleanup_failure,
+)
 from .mpi_direct_protocol import (
     MPI_DIRECT_STARTUP_TOKEN_ENV,
     MpiDirectTag,
@@ -75,6 +81,7 @@ class _CommandLoopOptions(TypedDict, total=False):
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
     run_task: Callable[..., None]
+    before_fatal_close: Callable[[BaseException], None]
 
 
 def _launcher_rank() -> int:
@@ -1198,6 +1205,22 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
+
+    def request_failure(exc: BaseException) -> None:
+        # A scheduler transport error can reach the nested L3's heartbeat
+        # reader first. External jobs still need to notify the supervisor.
+        health_error = channel._health_error
+        external_nested = parent_progress is not None and parent_progress.external_controller
+        if (
+            failure is not None
+            and (spec.level == 2 or parent_progress is not None)
+            and not failure.requested.is_set()
+            and isinstance(exc, Exception)
+            and not isinstance(exc, MPI.Exception)
+            and (health_error is None or external_nested)
+        ):
+            failure.request(health_error if health_error is not None else exc)
+
     try:
         if spec.level == 3:
             worker._retired_forwarded_exports = {}
@@ -1212,6 +1235,9 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
         if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
+            if spec.platform == "a2a3" and failure is not None:
+                # The SDMA handoff alone can outlast the controller's command deadline.
+                kwargs["before_fatal_close"] = request_failure
             if _supports_l2_staging(topology, spec):
                 manifest["staging_grant"] = worker._mpi_staging_grant  # noqa: SLF001
                 kwargs["poll_staging"] = True
@@ -1220,19 +1246,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc
-        # A scheduler transport error can reach the nested L3's heartbeat
-        # reader first. External jobs still need to notify the supervisor.
-        health_error = channel._health_error
-        external_nested = parent_progress is not None and parent_progress.external_controller
-        if (
-            failure is not None
-            and (spec.level == 2 or parent_progress is not None)
-            and not failure.requested.is_set()
-            and isinstance(exc, Exception)
-            and not isinstance(exc, MPI.Exception)
-            and (health_error is None or external_nested)
-        ):
-            failure.request(health_error if health_error is not None else exc)
+        request_failure(exc)
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
@@ -1650,7 +1664,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
         if failure is not None:
             if failure.requested.is_set():
                 # Keep the rank alive until the supervisor receives all close results or its budget expires.
-                threading.Event().wait(topology.session_timeout_s + 12.0)
+                threading.Event().wait(report_settings["failure_timeout_s"] + SUPERVISOR_EXIT_GRACE_S)
                 os._exit(1)
             failure.close()
         if intercomm is not None:
