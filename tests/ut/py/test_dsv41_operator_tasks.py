@@ -9,6 +9,7 @@
 
 """Contracts for the DSv4.1 native operator planner."""
 
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -72,10 +73,11 @@ def test_empty_operand_cannot_alias_parent(view):
 
 def test_partial_registration_rollback():
     worker = Mock()
-    owner = SimpleNamespace(worker=worker, q_binding=Mock(), weight_binding=Mock(), k_binding=Mock())
+    owner = indexer_qw.Binding(**{field.name: Mock() for field in fields(indexer_qw.Binding)})
+    owner.worker = worker
     owner.k_binding.register.side_effect = RuntimeError("K unavailable")
     with pytest.raises(RuntimeError, match="K unavailable"):
-        indexer_qw.Binding.register(owner, Mock(), build_dir=None)
+        owner.register(Mock(), build_dir=None)
     assert worker.unregister.call_args_list == [
         call(owner.weight_binding.register.return_value.handle),
         call(owner.q_binding.register.return_value.handle),

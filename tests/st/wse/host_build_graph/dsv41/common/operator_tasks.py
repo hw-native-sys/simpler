@@ -225,6 +225,8 @@ class Pipeline:
 
     def expert(self, binding, entry, members, *, slot=0, peers=None, writes=(0,)):
         if peers is not None:
+            if any(slot is not None for slot in peers.publications):
+                raise ValueError("FFN expert peers require direct SRAM access")
             self.retain.append(peers)
         for child, chip in enumerate(self.chips):
             blocks = []
