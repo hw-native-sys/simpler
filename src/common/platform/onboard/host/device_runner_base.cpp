@@ -62,7 +62,6 @@
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
 #include "host/run_resource_growth.h"
-#include "host/run_resource_trim.h"
 #include "host/runtime_image_storage.h"
 #include "host_log.h"
 #include "platform_comm/comm.h"
@@ -702,6 +701,7 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
     // rather than a corrupted runner that cleanup then walks.
     try {
         RunResourceStaging staged = build_run_resources(granted);
+        if (!auto_admission_.replace_grant(granted)) return false;
         commit_run_resources(granted, std::move(staged));
     } catch (...) {
         LOG_ERROR(
@@ -958,11 +958,7 @@ void DeviceRunnerBase::record_workspace_claim(void *base, bool was_region_backin
     AutoAdmissionState::record_claim({base, workspace_prepare_state().run, was_region_backing});
 }
 
-void DeviceRunnerBase::rollback_workspace_claims() {
-    ::rollback_workspace_claims(workspace_, [](void *base) {
-        LOG_ERROR("workspace rollback: the ledger no longer holds %p, which this transaction claimed", base);
-    });
-}
+void DeviceRunnerBase::rollback_workspace_claims() { RunResourceGrowth(workspace_, auto_admission_).rollback_claims(); }
 
 void DeviceRunnerBase::commit_workspace_claims() { AutoAdmissionState::commit_claims(); }
 
@@ -977,112 +973,38 @@ static uint32_t bank_for_region(const RegionBanks &banks, std::size_t region_ind
     }
 }
 
-// Snapshot occupied slots and banks once at the start of each trim,
-// whether requested directly or triggered by allocation pressure.
-class DeviceRunnerBase::RunResourceEndpointView final : public RunResourceEndpoint {
-public:
-    explicit RunResourceEndpointView(DeviceRunnerBase *runner) :
-        runner_(runner) {}
-
-    std::size_t begin_trim() override {
-        runner_->workspace_.detach_idle_execution_inputs();
-        rows_.assign(runner_->granted_run_resource_sets_, {});
-        std::lock_guard<std::mutex> lk(runner_->native_run_mu_);
-        for (const auto &reservation : runner_->native_run_reservations_) {
-            if (reservation.owner == nullptr) continue;
-            rows_[reservation.pipeline_slot].slot_reserved = true;
-            rows_[reservation.arena_bank].bank_reserved = true;
+void DeviceRunnerBase::reclaim_after_refusal(uint32_t requesting_slot) {
+    workspace_.detach_idle_execution_inputs();
+    // An outstanding lease may outlive a decrease in the admission limit.
+    std::vector<bool> reserved(temporary_storage_.size());
+    {
+        // As in reuse_staging, reservations and slot publications stay
+        // stable while the ledger checks for outstanding readers.
+        std::scoped_lock lock(native_run_mu_, prepared_storage_mutex_);
+        for (const auto &reservation : native_run_reservations_) {
+            if (reservation.owner) reserved[reservation.pipeline_slot] = true;
         }
-        return rows_.size();
+        auto_admission_.trim_idle_staging(requesting_slot, reserved, [this](uint32_t slot) {
+            auto &storage = *temporary_storage_[slot];
+            if (!storage.base || storage.run_leases.load(std::memory_order_relaxed) != 0) return false;
+            if (!workspace_.detach_idle_staging(slot, storage.base, storage.capacity)) return false;
+            if (auto *cost = run_resource_costs_.find(slot)) *cost = RunResourceCost{};
+            return true;
+        });
     }
-
-    bool slot_reserved(uint32_t slot) const override { return rows_[slot].slot_reserved; }
-
-    bool bank_reserved(uint32_t bank) const override { return rows_[bank].bank_reserved; }
-
-    bool plan_live(uint32_t slot) const override {
-        return runner_->auto_admission_.plan(slot).phase != AutoAdmissionState::Phase::None;
-    }
-
-    void *staging_backing(uint32_t slot) const override {
-        return slot < runner_->temporary_storage_.size() ? runner_->temporary_storage_[slot]->base : nullptr;
-    }
-
-    void release_staging_backing(uint32_t slot) override { runner_->set_retained_temp_buffer(slot, nullptr, 0); }
-
-    std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) override {
-        constexpr std::size_t kRegionCount = static_cast<std::size_t>(WorkspaceManager::ArenaRegion::kCount);
-        if (out == nullptr || capacity < kRegionCount) return 0;
-        if (slot >= rows_.size() || runner_->arena_banks_[slot] == nullptr) return 0;
-        ArenaBank &bank = *runner_->arena_banks_[slot];
-        auto region_gave_up = [](void *ctx, std::size_t region_index, ArenaRegionDisposition what, void *base) {
-            auto *a = static_cast<ArenaRegionAnnounce *>(ctx);
-            a->runner->note_arena_region_disposition(bank_for_region(a->banks, region_index), what, base);
-        };
-        rows_[slot].announce = {runner_, RegionBanks{slot, slot, slot}};
-        void *announce_ctx = &rows_[slot].announce;
-        out[0] = ArenaRegionRequest{
-            &bank.gm_heap->arena, &bank.gm_heap->cached_size, 0, "gm_heap", nullptr, nullptr, region_gave_up,
-            announce_ctx
-        };
-        out[1] = ArenaRegionRequest{
-            &bank.gm_sm->arena, &bank.gm_sm->cached_size, 0, "gm_sm", nullptr, nullptr, region_gave_up, announce_ctx
-        };
-        out[2] = ArenaRegionRequest{
-            &bank.runtime_pool->arena,
-            &bank.runtime_pool->cached_size,
-            0,
-            "runtime_pool",
-            nullptr,
-            nullptr,
-            region_gave_up,
-            announce_ctx
-        };
-        return kRegionCount;
-    }
-
-    void withdraw_run_resource_proof(uint32_t slot) override { runner_->clear_run_resource_proof(slot); }
-
-    int reclaim_obsolete() override { return runner_->reclaim_workspace_obsolete(); }
-
-private:
-    struct TrimRow {
-        bool slot_reserved{false};
-        bool bank_reserved{false};
-        ArenaRegionAnnounce announce{};
-    };
-
-    DeviceRunnerBase *runner_;
-    std::vector<TrimRow> rows_;
-};
+    (void)reclaim_workspace_obsolete();
+}
 
 int DeviceRunnerBase::claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase) {
     if (!auto_admission_.enabled()) return 0;
-    RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view)
+    return RunResourceGrowth(workspace_, auto_admission_)
         .claim_permission(pipeline_slot, workspace_prepare_state().run, phase);
 }
 
 int DeviceRunnerBase::report_growth_refusal(
     uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
 ) {
-    RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view)
-        .report_refusal(pipeline_slot, phase, shortfall, outcome);
-}
-
-std::size_t DeviceRunnerBase::trim_idle_run_resources(uint32_t requesting_slot) {
-    if (!auto_admission_.enabled() || !workspace_.enabled()) return 0;
-    RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view).trim_idle_sets(requesting_slot);
-}
-
-GrowthAttempt DeviceRunnerBase::grow_with_one_retry(
-    uint32_t requesting_slot, bool rollback_before_retry, GrowthAttempt (*attempt)(void *ctx), void *ctx
-) {
-    RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view)
-        .attempt_with_one_retry(requesting_slot, rollback_before_retry, attempt, ctx);
+    return RunResourceGrowth(workspace_, auto_admission_).report_refusal(pipeline_slot, phase, shortfall, outcome);
 }
 
 void DeviceRunnerBase::set_prepare_plan(uint32_t slot, std::shared_ptr<void> plan) {
@@ -1497,55 +1419,36 @@ int DeviceRunnerBase::grow_staging(
     // without this gate the earliest allocation of all would bypass it.
     const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Staging);
     if (permission != 0) return permission;
-    // The retry sequence is the growth coordinator's; what belongs here is the
-    // attempt itself and how to read its refusal. A degraded ledger publishes
-    // nothing further, so it is reported as such and neither retried nor waited
-    // on.
-    struct StagingAttempt {
-        DeviceRunnerBase *runner;
-        WorkspaceManager::RegionKey region;
-        std::size_t bytes;
-        uint32_t slot;
-        bool may_yield_retained{true};
-        void *grown{nullptr};
-        WorkspaceManager::AcquireRefusal why{WorkspaceManager::AcquireRefusal::None};
-
-        GrowthAttempt allocate() {
-            grown = runner->workspace_.acquire(region, workspace_prepare_state().run, bytes, &why, /*exact=*/true);
-            return grown != nullptr ? GrowthAttempt::Served : classify_growth_refusal(why);
+    WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+    void *grown = nullptr;
+    const auto allocate = [&] {
+        grown = workspace_.acquire(region, workspace_prepare_state().run, bytes, &why, /*exact=*/true);
+        return grown ? GrowthAttempt::Served : classify_growth_refusal(why);
+    };
+    bool may_yield_retained = true;
+    const GrowthAttempt outcome = grow_with_one_retry(pipeline_slot, /*rollback_before_retry=*/false, [&] {
+        const auto result = allocate();
+        if (!may_yield_retained || result != GrowthAttempt::Refused) return result;
+        may_yield_retained = false;
+        {
+            std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+            auto &old = *temporary_storage_[pipeline_slot];
+            if (old.run_leases.load(std::memory_order_relaxed) != 0) return result;
+            const auto rc = workspace_.release_idle_staging(pipeline_slot, old.base, old.capacity);
+            if (!rc.has_value()) return result;
+            clear_run_resource_proof(pipeline_slot);
+            if (*rc != 0) return GrowthAttempt::Degraded;
         }
-    } attempt{this, region, bytes, pipeline_slot};
-    const GrowthAttempt outcome = grow_with_one_retry(
-        pipeline_slot, /*rollback_before_retry=*/false,
-        [](void *ctx) {
-            auto *a = static_cast<StagingAttempt *>(ctx);
-            const auto outcome = a->allocate();
-            if (!a->may_yield_retained || outcome != GrowthAttempt::Refused) return outcome;
-            a->may_yield_retained = false;
-            {
-                std::lock_guard<std::mutex> lock(a->runner->prepared_storage_mutex_);
-                auto &old = *a->runner->temporary_storage_[a->slot];
-                if (old.run_leases.load(std::memory_order_relaxed) != 0) return outcome;
-                const auto rc = a->runner->workspace_.release_idle_staging(a->slot, old.base, old.capacity);
-                if (!rc.has_value()) return outcome;
-                // The slot no longer owns the staging that established its admission proof.
-                a->runner->clear_run_resource_proof(a->slot);
-                if (*rc != 0) return GrowthAttempt::Degraded;
-            }
-            // Try the bytes just returned before automatic admission trims other slots.
-            // Fixed grants collect remaining unused staging before their single retry.
-            return a->runner->auto_admission_.enabled() ? a->allocate() : GrowthAttempt::SpaceReturned;
-        },
-        &attempt
-    );
-    if (attempt.grown == nullptr) {
-        if (outcome == GrowthAttempt::Degraded) attempt.why = WorkspaceManager::AcquireRefusal::Degraded;
+        // Automatic admission tries the local bytes before trimming another slot.
+        return auto_admission_.enabled() ? allocate() : GrowthAttempt::SpaceReturned;
+    });
+    if (grown == nullptr) {
+        if (outcome == GrowthAttempt::Degraded) why = WorkspaceManager::AcquireRefusal::Degraded;
         LOG_ERROR(
-            "workspace refused %zu staging bytes for slot %u: %s", bytes, pipeline_slot,
-            workspace_refusal_text(attempt.why)
+            "workspace refused %zu staging bytes for slot %u: %s", bytes, pipeline_slot, workspace_refusal_text(why)
         );
         const bool manual_quota = !auto_admission_.enabled() && outcome == GrowthAttempt::Refused &&
-                                  attempt.why == WorkspaceManager::AcquireRefusal::OverQuota;
+                                  why == WorkspaceManager::AcquireRefusal::OverQuota;
         const int refusal = report_growth_refusal(pipeline_slot, AutoAdmissionState::Phase::Staging, bytes, outcome);
         if (refusal == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE &&
             auto_admission_.proven_cost(pipeline_slot).held_retained_staging &&
@@ -1554,7 +1457,7 @@ int DeviceRunnerBase::grow_staging(
         if (refusal != 0) return refusal;
         return manual_quota ? SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE : PTO_RUNTIME_ERR_INTERNAL;
     }
-    *addr_out = attempt.grown;
+    *addr_out = grown;
     return 0;
 }
 
@@ -2165,24 +2068,15 @@ int DeviceRunnerBase::setup_static_arena(
             const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Committing);
             if (permission != 0) return permission;
         }
-        struct PoolAttempt {
-            DeviceRunnerBase *runner;
-            size_t bytes;
-            ScratchPool::Lease *lease;
-        } pool_attempt{this, gm_heap_size, &pool_lease};
-        const auto stage_pool = [](void *ctx) -> GrowthAttempt {
-            auto *a = static_cast<PoolAttempt *>(ctx);
+        const auto growth = grow_with_one_retry(pipeline_slot, /*rollback_before_retry=*/true, [&] {
             if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
             ScratchPool::Lease lease;
-            const int rc = a->runner->heap_pool_->acquire(a->bytes, &lease);
-            if (rc == 0) {
-                *a->lease = lease;
+            if (heap_pool_->acquire(gm_heap_size, &lease) == 0) {
+                pool_lease = lease;
                 return GrowthAttempt::Served;
             }
             return classify_growth_refusal(workspace_prepare_state().last_refusal);
-        };
-        const GrowthAttempt growth =
-            grow_with_one_retry(pipeline_slot, /*rollback_before_retry=*/true, stage_pool, &pool_attempt);
+        });
         if (growth != GrowthAttempt::Served) {
             const bool manual_quota =
                 !auto_admission_.enabled() && growth == GrowthAttempt::Refused &&
@@ -2326,30 +2220,14 @@ int DeviceRunnerBase::setup_static_arena(
             claim_growth_permission(workspace_prepare_state().pipeline_slot, AutoAdmissionState::Phase::Committing);
         if (permission != 0) return permission;
     }
-    if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
-    // One region at a time, each named to the ledger, because the allocation
-    // callbacks carry no region of their own and a capacity hit calls none at
-    // all. The transaction itself is unchanged: it still stages every region
-    // and publishes only when all of them succeeded. The retry sequence around
-    // it is the growth coordinator's, and the attempt hands back what it staged
-    // before that sequence trims, because a block this transaction abandoned is
-    // not recoverable while the claim still holds it.
-    struct ArenaAttempt {
-        ArenaRegionRequest *requests;
-        std::size_t count;
-        BankArenaSetupOutcome outcome{};
-    } attempt{requests, kRegionCount};
-    const auto stage_bank = [](void *ctx) {
-        auto *a = static_cast<ArenaAttempt *>(ctx);
-        if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
-        a->outcome = run_bank_arena_setup(a->requests, a->count);
-        if (a->outcome.rc == 0) return GrowthAttempt::Served;
-        return classify_growth_refusal(workspace_prepare_state().last_refusal);
-    };
-    GrowthAttempt growth = grow_with_one_retry(
-        workspace_prepare_state().pipeline_slot, /*rollback_before_retry=*/true, stage_bank, &attempt
-    );
-    BankArenaSetupOutcome outcome = attempt.outcome;
+    BankArenaSetupOutcome outcome{};
+    const auto growth =
+        grow_with_one_retry(workspace_prepare_state().pipeline_slot, /*rollback_before_retry=*/true, [&] {
+            if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
+            outcome = run_bank_arena_setup(requests, kRegionCount);
+            if (outcome.rc == 0) return GrowthAttempt::Served;
+            return classify_growth_refusal(workspace_prepare_state().last_refusal);
+        });
     regions_committed = outcome.rc == 0;
     // A new arena, SM or heap binding requires a fresh device construction.
     if (outcome.transaction.changed_regions != 0) image_bank.runtime_pool->instance_owner.reset();

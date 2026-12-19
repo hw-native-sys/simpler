@@ -476,15 +476,18 @@ public:
             if (block.region.domain == Domain::ExecutionInput && idle_backing_locked(block)) block.current = false;
     }
 
-    // The slot relinquishes its idle backing before the device release.
-    // nullopt means that the block still has a consumer or belongs to another region.
+    // The slot must stop naming the block before it can become reclaimable.
+    // Defer the device release until the caller has dropped its slot locks.
+    bool detach_idle_staging(uint32_t slot, void *&base, size_t &capacity) {
+        std::scoped_lock lk(mu_);
+        return detach_idle_staging_locked(slot, base, capacity) != nullptr;
+    }
+
+    // The requester can return its own bytes before retrying locally.
     std::optional<int> release_idle_staging(uint32_t slot, void *&base, size_t &capacity) {
         std::scoped_lock lk(mu_);
-        Block *block = find_locked(base);
-        if (!block || !(block->region == staging_region(slot)) || !idle_backing_locked(*block)) return std::nullopt;
-        base = nullptr;
-        capacity = 0;
-        block->current = false;
+        Block *block = detach_idle_staging_locked(slot, base, capacity);
+        if (!block) return std::nullopt;
         const int rc = apply_release_locked(*block);
         compact_locked();
         return rc;
@@ -570,25 +573,6 @@ public:
         std::scoped_lock lk(mu_);
         const Block *b = find_locked(base);
         return b != nullptr && idle_backing_locked(*b);
-    }
-
-    /**
-     * Give up the published claim on idle backing so a reclaim can free it.
-     *
-     * Decided and detached under one lock, so a block another request takes as
-     * its region's backing in between is refused rather than detached out from
-     * under that request. Nothing is freed here: the block becomes an obsolete
-     * generation, and the device release happens in `reclaim_obsolete` — after
-     * the caller has cleared whatever still names the address.
-     *
-     * @return the capacity detached, or 0 when `base` is not idle backing here
-     */
-    uint64_t detach_idle_backing(void *base) {
-        std::scoped_lock lk(mu_);
-        Block *b = find_locked(base);
-        if (b == nullptr || !idle_backing_locked(*b)) return 0;
-        b->current = false;
-        return b->bytes;
     }
 
     /** A saved graph still reads the tensor addresses across prepare attempts. */
@@ -1058,6 +1042,15 @@ private:
             if (b.base == base && !b.released) return &b;
         }
         return nullptr;
+    }
+
+    Block *detach_idle_staging_locked(uint32_t slot, void *&base, size_t &capacity) {
+        Block *block = find_locked(base);
+        if (!block || !(block->region == staging_region(slot)) || !idle_backing_locked(*block)) return nullptr;
+        base = nullptr;
+        capacity = 0;
+        block->current = false;
+        return block;
     }
 
     static bool add_ref(Block &b, const Run &run) {

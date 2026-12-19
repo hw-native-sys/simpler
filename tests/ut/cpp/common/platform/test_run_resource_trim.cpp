@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 
+#include "host/arena_replacement_transaction.h"
 #include "host/run_resource_growth.h"
 #include "runtime_c_api.h"
 
@@ -103,41 +104,22 @@ private:
     std::uintptr_t next_{0x200000};
 };
 
-/**
- * One endpoint's run-resource sets, driven through the production coordinator.
- *
- * `RunResourceGrowth` is the same object the onboard runner constructs, from
- * the same translation unit the onboard host runtime links
- * (`shared/host/run_resource_growth.cpp`), and this class implements the same
- * `RunResourceEndpoint` the runner's own view implements. So every decision
- * exercised below — which sets are trimmable, in what order they are detached,
- * how many attempts a refusal is allowed, whether a plan parks or fails, and
- * which holders it may wait for — is production code, not a copy of it.
- *
- * What stays on this side is what the runner alone can answer: which slots and
- * banks live runs hold, and the two allocation attempts themselves. The ledger,
- * the arenas, the replacement transaction, the claim rollback and the admission
- * state are all the production implementations.
- *
- * Not covered here: the runner's own member lookups, whose translation unit
- * needs the device SDK and is not linkable in this suite.
- */
-class Endpoint final : public RunResourceEndpoint {
+// The bounded device backend drives the production admission, ledger,
+// arena transaction and staging trim under allocation pressure.
+class Endpoint {
     AutoAdmissionState::ClaimScope prepare_claims_;
 
 public:
     Endpoint(std::size_t sets, std::uint64_t capacity, bool sizes_itself = true, std::size_t base_align = 1) :
         backend(capacity),
-        sets_(sets),
         base_align_(base_align) {
         AutoAdmissionState::claims().clear();
         ledger.configure(backend.ops());
         // An endpoint a caller configured never asks, which is what leaves the
         // admission state holding nothing and every decision below inert.
         if (sizes_itself) admission.configure(sets);
-        staging_.assign(sets, nullptr);
+        staging_.resize(sets);
         reserved_slot_.assign(sets, false);
-        reserved_bank_.assign(sets, false);
         announces_.resize(sets);
         banks_.reserve(sets);
         for (std::size_t i = 0; i < sets; ++i) {
@@ -146,43 +128,16 @@ public:
         }
     }
 
-    // ------------------------------------------------- RunResourceEndpoint
-
     std::size_t trim_passes{0};
-    std::size_t begin_trim() override {
+    void reclaim_after_refusal(uint32_t requesting_slot) {
         ++trim_passes;
-        return sets_;
-    }
-    bool slot_reserved(uint32_t slot) const override { return reserved_slot_[slot]; }
-    bool bank_reserved(uint32_t slot) const override { return reserved_bank_[slot]; }
-    bool plan_live(uint32_t slot) const override { return admission.plan(slot).phase != Phase::None; }
-    void *staging_backing(uint32_t slot) const override { return staging_[slot]; }
-    void release_staging_backing(uint32_t slot) override { staging_[slot] = nullptr; }
-    void withdraw_run_resource_proof(uint32_t slot) override { admission.clear_proven(slot); }
-    int reclaim_obsolete() override { return ledger.reclaim_obsolete(); }
-
-    std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) override {
-        if (out == nullptr || capacity < kRegionCount) return 0;
-        const std::size_t zero[kRegionCount] = {0, 0, 0};
-        const std::array<ArenaRegionRequest, kRegionCount> built = bank_requests(slot, zero);
-        for (std::size_t i = 0; i < kRegionCount; ++i) {
-            out[i] = built[i];
-        }
-        return kRegionCount;
+        trim(requesting_slot);
+        ledger.reclaim_obsolete();
     }
 
-    // ---------------------------------------------------------- bookkeeping
-
-    void *staging(std::size_t slot) const { return staging_[slot]; }
-
-    void reserve(std::size_t slot, std::size_t bank) {
-        reserved_slot_[slot] = true;
-        reserved_bank_[bank] = true;
-    }
-    void release_reservation(std::size_t slot, std::size_t bank) {
-        reserved_slot_[slot] = false;
-        reserved_bank_[bank] = false;
-    }
+    void *staging(std::size_t slot) const { return staging_[slot].base; }
+    void reserve(std::size_t slot) { reserved_slot_[slot] = true; }
+    void release_reservation(std::size_t slot) { reserved_slot_[slot] = false; }
 
     /** The one fact a holder needs before it is worth waiting for. */
     void report_launched(const WorkspaceManager::Run &run) {
@@ -203,29 +158,29 @@ public:
     /** `DeviceRunnerBase::acquire_retained_temp`'s managed branch. */
     int grow_staging(std::size_t slot, const WorkspaceManager::Run &run, std::size_t bytes) {
         const uint32_t s = static_cast<uint32_t>(slot);
-        RunResourceGrowth growth(ledger, admission, *this);
+        RunResourceGrowth growth(ledger, admission);
         const int permission = growth.claim_permission(s, run, Phase::Staging);
         if (permission != 0) return permission;
         plan_run_ = run;
         plan_region_ = WorkspaceManager::staging_region(s);
-        StagingAttempt attempt{this, plan_region_, bytes};
+        void *grown = nullptr;
         const GrowthAttempt outcome = growth.attempt_with_one_retry(
-            s, /*rollback_before_retry=*/false,
-            [](void *ctx) {
-                auto *a = static_cast<StagingAttempt *>(ctx);
+            /*rollback_before_retry=*/false,
+            [&] {
                 WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
-                a->grown = a->owner->ledger.acquire(a->region, a->owner->plan_run_, a->bytes, &why);
-                if (a->grown != nullptr) return GrowthAttempt::Served;
-                return classify_growth_refusal(why);
+                grown = ledger.acquire(plan_region_, plan_run_, bytes, &why);
+                return grown ? GrowthAttempt::Served : classify_growth_refusal(why);
             },
-            &attempt
+            [&] {
+                reclaim_after_refusal(s);
+            }
         );
-        if (attempt.grown == nullptr) {
+        if (grown == nullptr) {
             const int refusal = growth.report_refusal(s, Phase::Staging, bytes, outcome);
             return refusal != 0 ? refusal : PTO_RUNTIME_ERR_INTERNAL;
         }
-        staging_[slot] = attempt.grown;
-        ledger.note_published(plan_region_, attempt.grown);
+        staging_[slot] = {grown, bytes};
+        ledger.note_published(plan_region_, grown);
         admission.note_input_staging_held(s);
         return 0;
     }
@@ -237,7 +192,7 @@ public:
         std::size_t slot, std::size_t bank, const WorkspaceManager::Run &run, const std::size_t (&sizes)[kRegionCount]
     ) {
         const uint32_t s = static_cast<uint32_t>(slot);
-        RunResourceGrowth growth(ledger, admission, *this);
+        RunResourceGrowth growth(ledger, admission);
         std::array<ArenaRegionRequest, kRegionCount> requests = bank_requests(bank, sizes);
         bool needs_growth = false;
         for (std::size_t i = 0; i < kRegionCount; ++i) {
@@ -248,19 +203,18 @@ public:
             if (permission != 0) return permission;
         }
         plan_run_ = run;
-        ArenaAttempt attempt{this, requests.data(), bank};
         const GrowthAttempt outcome = growth.attempt_with_one_retry(
-            s, /*rollback_before_retry=*/true,
-            [](void *ctx) {
-                auto *a = static_cast<ArenaAttempt *>(ctx);
-                a->owner->last_refusal_ = WorkspaceManager::AcquireRefusal::None;
-                a->outcome = run_bank_arena_setup(a->requests, kRegionCount, a->owner->base_align_);
-                if (a->outcome.rc == 0) return GrowthAttempt::Served;
-                return classify_growth_refusal(a->owner->last_refusal_);
+            /*rollback_before_retry=*/true,
+            [&] {
+                last_refusal_ = WorkspaceManager::AcquireRefusal::None;
+                const auto result = run_bank_arena_setup(requests.data(), kRegionCount, base_align_);
+                return result.rc == 0 ? GrowthAttempt::Served : classify_growth_refusal(last_refusal_);
             },
-            &attempt
+            [&] {
+                reclaim_after_refusal(s);
+            }
         );
-        if (attempt.outcome.rc != 0) {
+        if (outcome != GrowthAttempt::Served) {
             const int refusal = growth.report_refusal(s, Phase::Committing, sizes[kHeap], outcome);
             return refusal != 0 ? refusal : PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -311,11 +265,14 @@ public:
     }
 
     std::size_t trim(uint32_t requesting_slot) {
-        return RunResourceGrowth(ledger, admission, *this).trim_idle_sets(requesting_slot);
+        return admission.trim_idle_staging(requesting_slot, reserved_slot_, [this](uint32_t slot) {
+            auto &storage = staging_[slot];
+            return ledger.detach_idle_staging(slot, storage.base, storage.capacity);
+        });
     }
 
     bool still_blocked(std::size_t slot, Phase phase) {
-        return RunResourceGrowth(ledger, admission, *this).still_blocked(static_cast<uint32_t>(slot), phase);
+        return RunResourceGrowth(ledger, admission).still_blocked(static_cast<uint32_t>(slot), phase);
     }
 
     /** The committed backing of one region, as the ledger knows it. */
@@ -345,20 +302,6 @@ private:
         DeviceArena gm_sm;
         DeviceArena runtime_pool;
         std::size_t cached[kRegionCount]{0, 0, 0};
-    };
-
-    struct StagingAttempt {
-        Endpoint *owner;
-        WorkspaceManager::RegionKey region;
-        std::size_t bytes;
-        void *grown{nullptr};
-    };
-
-    struct ArenaAttempt {
-        Endpoint *owner;
-        ArenaRegionRequest *requests;
-        std::size_t bank;
-        BankArenaSetupOutcome outcome{};
     };
 
     // `DeviceRunnerBase::acquire_arena_backing`: the region is named by the
@@ -422,11 +365,13 @@ private:
         return requests;
     }
 
-    std::size_t sets_;
     std::size_t base_align_;
-    std::vector<void *> staging_;
+    struct Staging {
+        void *base{nullptr};
+        size_t capacity{0};
+    };
+    std::vector<Staging> staging_;
     std::vector<bool> reserved_slot_;
-    std::vector<bool> reserved_bank_;
     std::vector<std::unique_ptr<Bank>> banks_;
     struct BankAnnounce {
         Endpoint *endpoint;
@@ -439,85 +384,54 @@ private:
     WorkspaceManager::AcquireRefusal last_refusal_{WorkspaceManager::AcquireRefusal::None};
 };
 
-// A set whose arena nothing can reach is detached, the proof that rested on it
-// is withdrawn, and only then is the storage freed. Without this the request
-// below fails beside bytes it could have had: `reclaim_obsolete` keeps a set's
-// idle current backing on purpose, so no reclamation would ever offer them.
-TEST(RunResourceGrowthTrim, AnIdleSetsArenaIsGivenBackSoTheNextRequestFits) {
+TEST(RunResourceGrowthTrim, IdleStagingFundsArenaGrowthWithoutUnpublishingAnotherRegion) {
     auto run = std::make_shared<WorkspaceRun>();
     auto peer = std::make_shared<WorkspaceRun>();
-    auto third = std::make_shared<WorkspaceRun>();
-    auto fourth = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-
-    // Slot 2 ran once and finished: 30 bytes of cached arena, no consumer left.
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
+    ASSERT_EQ(e.commit_arena(2, 0, run, twenty), 0);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
-
-    // Slot 0 is executing and holds 20.
-    e.reserve(0, 0);
-    ASSERT_EQ(e.commit_arena(0, 0, peer, twenty), 0);
-    e.note_proven(0);
-    e.report_launched(peer);
-
-    ASSERT_EQ(e.backend.free_bytes(), 10u);
-    void *idle = e.region_backing(2, kHeap);
+    void *const idle = e.staging(2);
+    void *const backing = e.region_backing(0, kHeap);
     ASSERT_NE(idle, nullptr);
-    EXPECT_TRUE(e.ledger.idle_backing(idle));
-    EXPECT_EQ(e.ledger.reclaim_obsolete(), 0);
-    EXPECT_TRUE(e.backend.released.empty()) << "a reclaim alone never takes a set's current backing";
+    ASSERT_NE(backing, nullptr);
+    ASSERT_EQ(e.backend.free_bytes(), 10u);
 
-    // Slot 1 asks for 40, which neither fits in the 10 that is free nor can be
-    // reclaimed. The trim converts slot 2's 30, and the one retry succeeds.
-    e.reserve(1, 1);
     const std::size_t forty[kRegionCount] = {40, 0, 0};
-    EXPECT_EQ(e.commit_arena(1, 1, third, forty), 0);
-    EXPECT_EQ(e.backend.refusals, 1) << "one refusal, then one retry that fitted";
+    ASSERT_EQ(e.commit_arena(1, 1, peer, forty), 0);
+    EXPECT_EQ(e.backend.refusals, 1);
     EXPECT_EQ(e.backend.free_bytes(), 0u);
     EXPECT_FALSE(e.ledger.owns(idle));
-    EXPECT_FALSE(e.admission.proven(2)) << "the set was admitted on resources it no longer holds";
-    void *candidate = e.region_backing(1, kHeap);
-    e.retire(third);
-    e.release_reservation(1, 1);
-    EXPECT_EQ(e.ledger.reclaim_obsolete(), 0);
-    EXPECT_TRUE(e.ledger.owns(candidate)) << "published generation remains current after its consumer retires";
-    const auto region = WorkspaceManager::arena_region(1, WorkspaceManager::ArenaRegion::GmHeap);
-    EXPECT_EQ(e.ledger.acquire(region, fourth, 40), candidate)
-        << "retry belongs to bank 1, not the last bank inspected by trim";
+    EXPECT_FALSE(e.admission.proven(2));
+    EXPECT_EQ(e.region_backing(0, kHeap), backing);
+    EXPECT_TRUE(e.ledger.owns(backing));
 }
 
-// The 40-needed / 30-idle / 20-held sequence, where the trim alone is not
-// enough: the plan parks on a named launched consumer, that consumer retires,
-// and the re-activation succeeds. The `20 < 45` comparison never happens,
-// because free capacity is never queried.
+// Returning 30 bytes of idle staging is insufficient until the launched
+// consumer retires and returns its 20 bytes.
 TEST(RunResourceGrowthWait, ARefusedPlanWaitsForALaunchedHolderAndThenFits) {
     auto run = std::make_shared<WorkspaceRun>();
     auto peer = std::make_shared<WorkspaceRun>();
     auto third = std::make_shared<WorkspaceRun>();
     auto fourth = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    const std::size_t twenty[kRegionCount] = {20, 0, 0};
 
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
+    e.release_reservation(2);
 
-    e.reserve(0, 0);
-    ASSERT_EQ(e.commit_arena(0, 0, peer, twenty), 0);
+    e.reserve(0);
+    ASSERT_EQ(e.grow_staging(0, peer, 20), 0);
     e.note_proven(0);
     e.report_launched(peer);
     ASSERT_EQ(e.backend.free_bytes(), 10u);
 
     // 45 does not fit in 10, nor in the 40 the trim of slot 2 produces.
-    e.reserve(1, 1);
+    e.reserve(1);
     const std::size_t forty_five[kRegionCount] = {45, 0, 0};
     EXPECT_EQ(e.commit_arena(1, 1, third, forty_five), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     EXPECT_EQ(e.admission.pending_wait_set(1, Phase::Committing).size(), 1u)
@@ -527,7 +441,7 @@ TEST(RunResourceGrowthWait, ARefusedPlanWaitsForALaunchedHolderAndThenFits) {
 
     // Slot 0 finishes. Its references drop, which is what the wait was for.
     e.retire(peer);
-    e.release_reservation(0, 0);
+    e.release_reservation(0);
     EXPECT_FALSE(e.still_blocked(1, Phase::Committing));
 
     // One re-activation, paid for by one real retirement: the holder's set is
@@ -550,19 +464,20 @@ TEST(RunResourceGrowthTrim, AnIdleStagingBlockIsDetachedBeforeItIsFreed) {
     detached = nullptr;
     e.backend.before_release = [](void *base) {
         if (base != detached) return;
+        EXPECT_FALSE(observed->admission.proven(2));
         EXPECT_EQ(observed->staging(2), nullptr) << "the slot still named the block the platform is taking back";
     };
 
-    e.reserve(2, 2);
+    e.reserve(2);
     ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     EXPECT_EQ(e.trim_passes, 0u);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
+    e.release_reservation(2);
     detached = e.staging(2);
     ASSERT_NE(detached, nullptr);
 
-    e.reserve(1, 1);
+    e.reserve(1);
     ASSERT_EQ(e.grow_staging(1, peer, 40), 0);
     EXPECT_EQ(e.trim_passes, 1u);
     EXPECT_EQ(e.staging(2), nullptr);
@@ -579,17 +494,17 @@ TEST(RunResourceGrowthWait, AStagingRefusalWaitsForALaunchedHolderAndThenFits) {
     auto peer = std::make_shared<WorkspaceRun>();
     auto third = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.grow_staging(0, run, 25), 0);
     e.note_proven(0);
     e.report_launched(run);
 
-    e.reserve(1, 1);
+    e.reserve(1);
     EXPECT_EQ(e.grow_staging(1, peer, 30), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     EXPECT_EQ(e.admission.pending_wait_set(1, Phase::Staging).size(), 1u);
 
     e.retire(run);
-    e.release_reservation(0, 0);
+    e.release_reservation(0);
     ASSERT_FALSE(e.still_blocked(1, Phase::Staging));
     EXPECT_EQ(e.grow_staging(1, third, 30), 0);
     EXPECT_FALSE(e.admission.proven(0));
@@ -604,7 +519,7 @@ TEST(RunResourceGrowthWait, AHolderOnAnotherSetIsFoundThoughItsRegionKeysDiffer)
     auto peer = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
     e.note_proven(0);
     e.report_launched(run);
@@ -615,7 +530,7 @@ TEST(RunResourceGrowthWait, AHolderOnAnotherSetIsFoundThoughItsRegionKeysDiffer)
     ASSERT_EQ(holders.size(), 1u);
     EXPECT_EQ(holders[0], run);
 
-    e.reserve(1, 1);
+    e.reserve(1);
     const std::size_t thirty[kRegionCount] = {30, 0, 0};
     EXPECT_EQ(e.commit_arena(1, 1, peer, thirty), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT)
         << "the predecessor is the named releaser";
@@ -630,7 +545,7 @@ TEST(RunResourceGrowthWait, APreparedButUnlaunchedHolderIsNotSomethingToWaitFor)
     auto peer = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
     e.note_proven(0);
     // No Launched fact: this run has committed its resources and nothing else.
@@ -638,7 +553,7 @@ TEST(RunResourceGrowthWait, APreparedButUnlaunchedHolderIsNotSomethingToWaitFor)
     const auto holders = e.ledger.eligible_holders();
     EXPECT_TRUE(holders.empty());
 
-    e.reserve(1, 1);
+    e.reserve(1);
     const std::size_t thirty[kRegionCount] = {30, 0, 0};
     EXPECT_EQ(e.commit_arena(1, 1, peer, thirty), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
 }
@@ -647,7 +562,7 @@ TEST(RunResourceGrowthWait, TheAskingRunIsNeverItsOwnHolder) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
     e.report_launched(run);
 
@@ -659,7 +574,7 @@ TEST(RunResourceGrowthWait, ARetiredHolderIsAlreadyDischarged) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
     e.retire(run);
 
@@ -676,18 +591,18 @@ TEST(RunResourceGrowthWait, AnExhaustedWaitSetFailsRatherThanWaitingAgain) {
     auto third = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
     const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
     e.note_proven(0);
     e.report_launched(run);
 
-    e.reserve(1, 1);
+    e.reserve(1);
     const std::size_t too_much[kRegionCount] = {40, 0, 0};
     ASSERT_EQ(e.commit_arena(1, 1, peer, too_much), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     ASSERT_EQ(e.admission.pending_wait_set(1, Phase::Committing).size(), 1u);
 
     e.retire(run);
-    e.release_reservation(0, 0);
+    e.release_reservation(0);
     ASSERT_FALSE(e.still_blocked(1, Phase::Committing));
     // One byte more than the whole device: the retry refuses and the captured
     // set has nothing left to spend.
@@ -702,18 +617,18 @@ TEST(RunResourceGrowthWait, AnExhaustedWaitSetFailsRatherThanWaitingAgain) {
 TEST(RunResourceGrowthTrim, QuarantinedBackingIsNeitherAHolderNorTrimmable) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/40);
-    const std::size_t twenty[kRegionCount] = {20, 0, 0};
-    e.reserve(0, 0);
-    ASSERT_EQ(e.commit_arena(0, 0, run, twenty), 0);
+    e.reserve(0);
+    ASSERT_EQ(e.grow_staging(0, run, 20), 0);
     e.note_proven(0);
     e.report_launched(run);
-    void *held = e.region_backing(0, kHeap);
-    e.release_reservation(0, 0);
+    void *held = e.staging(0);
+    e.release_reservation(0);
     e.ledger.note_run_fact(run, WorkspaceManager::RunFact::ContextDestroyed);
 
     EXPECT_EQ(e.ledger.block_state(held), WorkspaceManager::BlockState::Quarantined);
     EXPECT_FALSE(e.ledger.idle_backing(held));
-    EXPECT_EQ(e.ledger.detach_idle_backing(held), 0u);
+    size_t capacity = 20;
+    EXPECT_FALSE(e.ledger.detach_idle_staging(0, held, capacity));
     const auto holders = e.ledger.eligible_holders();
     EXPECT_TRUE(holders.empty());
 
@@ -726,20 +641,20 @@ TEST(RunResourceGrowthTrim, QuarantinedBackingIsNeitherAHolderNorTrimmable) {
 TEST(RunResourceGrowthTrim, ReleaseUnconfirmedBackingIsNotTrimmedAgain) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
+    e.release_reservation(2);
 
-    void *idle = e.region_backing(2, kHeap);
+    void *idle = e.staging(2);
     e.backend.fail_release_of = idle;
     ASSERT_EQ(e.trim(1), 1u);
     EXPECT_NE(e.ledger.reclaim_obsolete(), 0);
     EXPECT_EQ(e.ledger.block_state(idle), WorkspaceManager::BlockState::ReleaseUnconfirmed);
     EXPECT_FALSE(e.ledger.idle_backing(idle));
-    EXPECT_EQ(e.ledger.detach_idle_backing(idle), 0u);
+    size_t capacity = 30;
+    EXPECT_FALSE(e.ledger.detach_idle_staging(2, idle, capacity));
 }
 
 // A failed free degrades the ledger, and a degraded ledger publishes nothing
@@ -750,22 +665,21 @@ TEST(RunResourceGrowthWait, ADegradedLedgerFailsInsteadOfWaiting) {
     auto peer = std::make_shared<WorkspaceRun>();
     auto third = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
     const std::size_t ten[kRegionCount] = {10, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
+    e.release_reservation(2);
 
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, peer, ten), 0);
     e.note_proven(0);
     e.report_launched(peer);
 
     // The one block the trim can take is the one whose free will fail.
-    e.backend.fail_release_of = e.region_backing(2, kHeap);
-    e.reserve(1, 1);
+    e.backend.fail_release_of = e.staging(2);
+    e.reserve(1);
     const std::size_t too_much[kRegionCount] = {40, 0, 0};
     EXPECT_EQ(e.commit_arena(1, 1, third, too_much), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_TRUE(e.admission.pending_wait_set(1, Phase::Committing).empty())
@@ -777,13 +691,12 @@ TEST(RunResourceGrowthWait, ADegradedLedgerFailsInsteadOfWaiting) {
 TEST(RunResourceGrowthTrim, StillMappedBackingIsExcluded) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.note_proven(2);
     e.retire(run);
-    e.release_reservation(2, 2);
-    void *idle = e.region_backing(2, kHeap);
+    e.release_reservation(2);
+    void *idle = e.staging(2);
     ASSERT_TRUE(e.ledger.note_mapping_unregister_failed(idle));
 
     EXPECT_FALSE(e.ledger.idle_backing(idle));
@@ -796,13 +709,12 @@ TEST(RunResourceGrowthTrim, StillMappedBackingIsExcluded) {
 TEST(RunResourceGrowthTrim, AReservedSetIsNeverTrimmedHoweverIdleItsBlocksLook) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.note_proven(2);
     e.retire(run);  // references dropped, but the reservation is still held
 
-    void *idle = e.region_backing(2, kHeap);
+    void *idle = e.staging(2);
     EXPECT_TRUE(e.ledger.idle_backing(idle)) << "the ledger sees no consumer";
     EXPECT_EQ(e.trim(1), 0u) << "its owner still holds it";
     EXPECT_TRUE(e.ledger.owns(idle));
@@ -813,75 +725,44 @@ TEST(RunResourceGrowthTrim, AReservedSetIsNeverTrimmedHoweverIdleItsBlocksLook) 
 TEST(RunResourceGrowthTrim, TheRequestingSetIsExcludedFromItsOwnTrim) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    ASSERT_EQ(e.commit_arena(1, 1, run, thirty), 0);
+    ASSERT_EQ(e.grow_staging(1, run, 30), 0);
     e.note_proven(1);
     e.retire(run);
 
-    void *own = e.region_backing(1, kHeap);
+    void *own = e.staging(1);
     EXPECT_EQ(e.trim(1), 0u);
     EXPECT_TRUE(e.ledger.owns(own));
     EXPECT_TRUE(e.admission.proven(1));
 }
 
-// A set a saved plan would resume into keeps its storage, and — because the
-// bank that plan was committing into cannot be named from a slot holding no
-// reservation — so does every other bank. Its own slot's staging is still the
-// plan's and is excluded on its own terms.
-TEST(RunResourceGrowthTrim, AParkedPlanWithdrawsTheArenaTrimForEveryBank) {
-    auto run = std::make_shared<WorkspaceRun>();
-    auto peer = std::make_shared<WorkspaceRun>();
+TEST(RunResourceGrowthTrim, AParkedPlanKeepsOnlyItsOwnStaging) {
     Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
-    e.note_proven(2);
-    e.retire(run);
-    e.release_reservation(2, 2);
+    for (uint32_t slot : {2u, 3u}) {
+        auto run = std::make_shared<WorkspaceRun>();
+        ASSERT_EQ(e.grow_staging(slot, run, 30), 0);
+        e.note_proven(slot);
+        e.retire(run);
+    }
 
-    // Slot 3 holds a plan and no reservation: a parked one.
-    e.admission.begin_plan(3, peer, Phase::Committing);
-    ASSERT_TRUE(e.admission.plan(3).phase != Phase::None);
-
-    void *idle = e.region_backing(2, kHeap);
-    EXPECT_TRUE(e.ledger.idle_backing(idle));
-    EXPECT_EQ(e.trim(1), 0u) << "the parked plan's bank cannot be identified, so no bank is taken";
-    EXPECT_TRUE(e.ledger.owns(idle));
+    auto parked = std::make_shared<WorkspaceRun>();
+    e.admission.begin_plan(3, parked, Phase::Committing);
+    void *const kept = e.staging(3);
+    ASSERT_TRUE(e.ledger.idle_backing(kept));
+    EXPECT_EQ(e.trim(1), 1u);
+    EXPECT_EQ(e.staging(3), kept);
+    EXPECT_TRUE(e.admission.proven(3));
+    EXPECT_EQ(e.staging(2), nullptr);
+    EXPECT_FALSE(e.admission.proven(2));
 }
 
-// A bank another run reserved is excluded even when this set's own slot is
-// free, which is what keeps a shared arena — every slot resolving to one bank —
-// out of the trim entirely while any run is live.
-TEST(RunResourceGrowthTrim, ABankAnotherRunReservedIsExcludedFromThisSetsTrim) {
-    auto run = std::make_shared<WorkspaceRun>();
-    Endpoint e(4, /*capacity=*/60);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    // Bank 0 commits under slot 0, then slot 1's run takes bank 0 too — the
-    // shape a runtime whose arena is shared produces.
-    e.reserve(0, 0);
-    ASSERT_EQ(e.commit_arena(0, 0, run, thirty), 0);
-    e.note_proven(0);
-    e.retire(run);
-    e.release_reservation(0, 0);
-    e.reserve(1, 0);
-
-    void *shared = e.region_backing(0, kHeap);
-    EXPECT_TRUE(e.ledger.idle_backing(shared));
-    EXPECT_EQ(e.trim(2), 0u) << "slot 0 is free, but its bank is not";
-    EXPECT_TRUE(e.ledger.owns(shared));
-}
-
-// All or nothing per bank: the transaction publishes its regions together, so a
-// bank one live consumer still reaches is not an idle set and no part of it is
-// given back.
 TEST(RunResourceGrowthTrim, ABankWithOneLiveRegionKeepsEveryRegion) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/90);
     const std::size_t two_regions[kRegionCount] = {20, 20, 0};
-    e.reserve(2, 2);
+    e.reserve(2);
     ASSERT_EQ(e.commit_arena(2, 2, run, two_regions), 0);
     e.note_proven(2);
-    e.release_reservation(2, 2);
+    e.release_reservation(2);
     // Only the heap's consumer went away.
     void *heap = e.region_backing(2, kHeap);
     void *sm = e.region_backing(2, 1);
@@ -915,7 +796,7 @@ TEST(RunResourceGrowthTrim, ARefusedTransactionLeavesNoClaimCharged) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/50);
     const std::size_t two_regions[kRegionCount] = {20, 40, 0};
-    e.reserve(1, 1);
+    e.reserve(1);
     // The heap stages 20, then the shared-memory region's 40 cannot be served:
     // the transaction holds both peaks at once and publishes neither.
     EXPECT_NE(e.commit_arena(1, 1, run, two_regions), 0);
@@ -935,15 +816,14 @@ TEST(RunResourceGrowthTrim, AnEndpointThatDoesNotSizeItselfIsNeitherTrimmedNorRe
     auto run = std::make_shared<WorkspaceRun>();
     auto peer = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/60, /*sizes_itself=*/false);
-    const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(2, 2);
-    ASSERT_EQ(e.commit_arena(2, 2, run, thirty), 0);
+    e.reserve(2);
+    ASSERT_EQ(e.grow_staging(2, run, 30), 0);
     e.retire(run);
-    e.release_reservation(2, 2);
-    void *idle = e.region_backing(2, kHeap);
+    e.release_reservation(2);
+    void *idle = e.staging(2);
     ASSERT_TRUE(e.ledger.idle_backing(idle));
 
-    e.reserve(1, 1);
+    e.reserve(1);
     const std::size_t forty[kRegionCount] = {40, 0, 0};
     const int before = e.backend.acquire_calls;
     EXPECT_NE(e.commit_arena(1, 1, peer, forty), 0);
@@ -957,7 +837,7 @@ TEST(RunResourceGrowthTrim, AnEndpointThatDoesNotSizeItselfIsNeitherTrimmedNorRe
 TEST(RunResourceGrowthTrim, ARefusalCostsTwoAttemptsAndNoMore) {
     auto run = std::make_shared<WorkspaceRun>();
     Endpoint e(4, /*capacity=*/10);
-    e.reserve(0, 0);
+    e.reserve(0);
     const int before = e.backend.acquire_calls;
     EXPECT_EQ(e.grow_staging(0, run, 40), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(e.backend.acquire_calls - before, 2);
@@ -974,12 +854,12 @@ TEST(RunResourceGrowthTrim, ProductionAlignmentIsChargedAsRawBackingBytes) {
     constexpr size_t heap_charge = 30 + alignment - 1;
     Endpoint e(4, heap_charge + alignment - 1, true, alignment);
     const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     ASSERT_EQ(e.commit_arena(0, 0, run, thirty), 0);
     e.note_proven(0);
     EXPECT_EQ(e.ledger.reserved_bytes(), heap_charge);
     const std::size_t one[kRegionCount] = {1, 0, 0};
-    e.reserve(1, 1);
+    e.reserve(1);
     EXPECT_EQ(e.commit_arena(1, 1, peer, one), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(e.backend.free_bytes(), alignment - 1);
     EXPECT_EQ(e.backend.refusals, 2) << "one payload byte still requires a full aligned backing request";
@@ -992,27 +872,25 @@ TEST(RunResourceGrowthWait, OnlyCapacityRefusalsMayRetryOrWaitForAConsumer) {
     EXPECT_EQ(classify_growth_refusal(Refusal::OverQuota), GrowthAttempt::Refused);
     EXPECT_EQ(classify_growth_refusal(Refusal::BackendFailed), GrowthAttempt::Refused);
     Endpoint e(4, 100);
-    e.reserve(1, 1);
+    e.reserve(1);
     ASSERT_EQ(e.grow_staging(1, run, 30), 0);
     e.note_proven(1);
     e.report_launched(run);
     e.admission.begin_plan(0, peer, Phase::Committing);
-    RunResourceGrowth growth(e.ledger, e.admission, e);
+    RunResourceGrowth growth(e.ledger, e.admission);
     for (Refusal why : {Refusal::None, Refusal::NotServing, Refusal::Overflow, Refusal::Degraded}) {
-        struct Attempt {
-            GrowthAttempt outcome;
-            int calls{0};
-        } attempt{classify_growth_refusal(why)};
+        int calls = 0;
         auto result = growth.attempt_with_one_retry(
-            0, true,
-            [](void *ctx) {
-                auto &a = *static_cast<Attempt *>(ctx);
-                ++a.calls;
-                return a.outcome;
+            true,
+            [&] {
+                ++calls;
+                return classify_growth_refusal(why);
             },
-            &attempt
+            [] {
+                ADD_FAILURE() << "non-capacity refusal triggered reclamation";
+            }
         );
-        EXPECT_EQ(attempt.calls, 1);
+        EXPECT_EQ(calls, 1);
         EXPECT_EQ(growth.report_refusal(0, Phase::Committing, 10, result), 0);
     }
 }
@@ -1022,13 +900,13 @@ TEST(RunResourceGrowthTrim, AReferenceFailureCannotRollBackAlreadyPublishedBacki
     auto peer = std::make_shared<WorkspaceRun>();
     Endpoint e(4, 100);
     const std::size_t thirty[kRegionCount] = {30, 0, 0};
-    e.reserve(0, 0);
+    e.reserve(0);
     e.refuse_reference = true;
     EXPECT_EQ(e.commit_arena(0, 0, run, thirty), PTO_RUNTIME_ERR_INTERNAL);
     void *const published = e.region_backing(0, kHeap);
     ASSERT_NE(published, nullptr);
     EXPECT_TRUE(AutoAdmissionState::claims().empty());
-    RunResourceGrowth(e.ledger, e.admission, e).rollback_claims();
+    RunResourceGrowth(e.ledger, e.admission).rollback_claims();
     e.retire(run);
     ASSERT_EQ(e.ledger.reclaim_obsolete(), 0);
     EXPECT_TRUE(e.ledger.owns(published));

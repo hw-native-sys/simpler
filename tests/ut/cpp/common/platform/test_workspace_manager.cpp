@@ -948,7 +948,7 @@ TEST(WorkspaceManagerLifecycle, PreparedBackingSurvivesRunRetirementAndBlocksReu
         auto sweep = m.begin_terminal_sweep();
         EXPECT_TRUE(sweep.must_keep(first));
     }
-    EXPECT_EQ(m.detach_idle_backing(first), 0U);
+    EXPECT_FALSE(m.idle_backing(first));
     void *next = m.acquire(region, peer, 4096);
     ASSERT_NE(next, nullptr);
     EXPECT_NE(next, first);
@@ -1414,14 +1414,21 @@ TEST(WorkspaceManagerDefault, IdleBackingIsDetachableWhereAnObsoleteGenerationIs
     FakeBackend backend;
     WorkspaceManager m;
     ASSERT_TRUE(m.configure(backend.ops()));
-    const WorkspaceManager::RegionKey region = WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap);
+    const WorkspaceManager::RegionKey region = WorkspaceManager::staging_region(0);
 
     void *warm = nullptr;
     ASSERT_NO_FATAL_FAILURE(publish_and_retire(m, region, kOneMiB, &warm));
     EXPECT_TRUE(m.idle_backing(warm));
     EXPECT_FALSE(m.has_reclaimable()) << "published, so no reclaim reaches it";
 
-    EXPECT_EQ(m.detach_idle_backing(warm), kOneMiB);
+    void *publication = warm;
+    size_t capacity = kOneMiB;
+    EXPECT_FALSE(m.detach_idle_staging(1, publication, capacity));
+    EXPECT_EQ(publication, warm);
+    EXPECT_EQ(capacity, kOneMiB);
+    EXPECT_TRUE(m.detach_idle_staging(0, publication, capacity));
+    EXPECT_EQ(publication, nullptr);
+    EXPECT_EQ(capacity, 0u);
     EXPECT_FALSE(m.idle_backing(warm)) << "it publishes nothing now";
     EXPECT_TRUE(m.has_reclaimable());
     EXPECT_EQ(m.reclaim_obsolete(), 0);
@@ -1443,7 +1450,9 @@ TEST(WorkspaceManagerDefault, ReferencedBackingIsRefusedByTheDetach) {
     ASSERT_NE(block, nullptr);
     m.note_published(region, block);
     EXPECT_FALSE(m.idle_backing(block));
-    EXPECT_EQ(m.detach_idle_backing(block), 0u);
+    size_t capacity = kOneMiB;
+    EXPECT_FALSE(m.detach_idle_staging(0, block, capacity));
+    EXPECT_EQ(capacity, kOneMiB);
     EXPECT_TRUE(m.owns(block));
     EXPECT_EQ(m.reclaim_obsolete(), 0);
     EXPECT_TRUE(backend.released.empty());
@@ -1503,7 +1512,8 @@ TEST(WorkspaceManagerDefault, TheContextsOwnBackingIsNeverIdleBackingToTrim) {
     ASSERT_NE(backing, nullptr);
     m.note_published(region, backing);
     EXPECT_FALSE(m.idle_backing(backing));
-    EXPECT_EQ(m.detach_idle_backing(backing), 0u);
+    size_t capacity = kOneMiB;
+    EXPECT_FALSE(m.detach_idle_staging(0, backing, capacity));
 
     // A run holds it, then retires: now it is a set's storage, and idle.
     ASSERT_TRUE(m.reference(backing, run));

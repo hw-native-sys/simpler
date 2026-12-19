@@ -354,27 +354,25 @@ before assigning a successor lease or waking an admission waiter.
 
 Growing device storage is serialized by one permission per endpoint, so two
 plans never hold their old and new blocks at once — which is also what makes an
-allocation refusal attributable to one shortfall. A prepare that cannot take
-what it needs performs two steps before its one further attempt:
+allocation refusal attributable to one shortfall. Under automatic admission, a
+prepare that cannot grow returns its abandoned claims and takes these steps
+before one retry.
 
-- it **reclaims** the generations a region has replaced, and
-- it **trims** every run-resource set nothing can reach — a set cached by an
-  earlier run, with no consumer left, whose storage no reclamation would ever
-  offer, because a region's current block is kept warm on purpose. The asking
-  set is excluded by name; a set a live run reserved, one whose arena bank
-  another run reserved — which is every set on a runtime whose arena is shared
-  — and one a saved plan would resume into are excluded by what holds them;
-  quarantined, release-unconfirmed and still-mapped storage is excluded because
-  its bytes cannot come back at all. A trimmed set stops naming its storage and
-  loses its proof *before* the release, so no freed address stays published and
-  the admitted capacity falls with the resources it rested on.
+- It detaches idle execution inputs and unused Host tensor staging. It skips
+  the requesting slot, reserved slots and parked plans. The ledger checks for
+  outstanding consumers and detaches each eligible block under one lock.
+  The slot withdraws its staging address and admission proof before release.
+- It reclaims obsolete generations whose consumers have finished. A slot
+  cannot retire a current arena region. Heap, shared memory and image banks
+  are selected independently and can be shared across slots. Their owners
+  handle replacement and final release.
 
 If a launched run on the endpoint has a finish this endpoint will reach, a
 prepare that still cannot be served is **stood down rather than failed**: its
 saved plan, its input staging and its growth permission are kept, the caller's
 orchestration callback is not invoked again, and it is retried when one of the
-consumers it named at that moment finishes — at which point that consumer's set
-is itself trimmable. The holders are the endpoint's launched runs whatever
+consumers it named at that moment finishes. Its staging can then be reclaimed
+when no reader remains. The holders are the endpoint's launched runs whatever
 regions they hold, because every managed block is charged against one device
 allocator: a predecessor occupying another set holds that set's region keys and
 never the candidate's, and a set being offered for the first time has no prior
