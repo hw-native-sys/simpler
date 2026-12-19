@@ -223,6 +223,11 @@ inline int32_t percounter_post_handshake_init(
             return -1;
         }
     }
+    if (!skip_barrier_validation && calendar->direct_side_table_offset != 0 &&
+        !validate_and_reset_calendar_direct_side_table(control, *calendar, 0, 1)) {
+        LOG_ERROR("A5 HBG calendar: invalid direct-run side table");
+        return -1;
+    }
     if (control->graph_invocation_count == 0 && !skip_assembly_validation)
         percounter_reset_calendar_notifications(*calendar);
     wmb();

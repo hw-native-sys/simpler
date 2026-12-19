@@ -16,26 +16,14 @@
 
 namespace simpler::percounter {
 
-bool evaluate_calendar_protocol(
-    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
-    const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared
-) {
-    using namespace range_calendar_detail;
-    // Verify the source placement before constructing its executable rows.
-    calendar_detail::Shape shape;
-    if (prediction == nullptr || !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
-        !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
-        return false;
-    PreparedOrdinaryCalendar fallback;
-    if (prepared == nullptr) prepared = plan.prepared.get();
-    if (prepared == nullptr) {
-        if (!prepare_ordinary_calendar(phase, plan, clusters, fallback)) return false;
-        prepared = &fallback;
-    }
-    const auto &layout = prepared->layout;
+namespace {
 
-    std::vector<CalendarRowProtocol> rows(plan.rows.size());
+bool build_calendar_row_protocols(
+    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan,
+    const range_calendar_detail::PreparedOrdinaryCalendar &prepared, std::vector<CalendarRowProtocol> &rows
+) {
+    const auto &layout = prepared.layout;
+    rows.assign(plan.rows.size(), {});
     const bool plain_run = std::none_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
         return task.may_defer || task.timing_slot != TASK_TIMING_SLOT_NONE;
     });
@@ -47,7 +35,7 @@ bool evaluate_calendar_protocol(
         uint32_t window_end = plan.indices[worker];
         bool call_prepared = false;
         for (uint32_t i = plan.indices[worker]; i < end; ++i) {
-            const auto row = prepared->row(i);
+            const auto row = prepared.row(i);
             // prepare_successor binds a single call. Its encoded suffix is
             // ignored, and its own exit may prepare another single call.
             if (i >= window_end && !call_prepared) window_end = i + calendar_window_length(row);
@@ -79,7 +67,7 @@ bool evaluate_calendar_protocol(
                 (packed >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
             );
             if (i + 1 == window_end) continue;
-            const auto next = prepared->row(i + 1);
+            const auto next = prepared.row(i + 1);
             if (i >= window_end && calendar_can_prepare_successor(kind))
                 call_prepared = !calendar_resume_window(kind, cube, next);
             if (kind != CalendarBarrierKind::Mix) continue;
@@ -94,9 +82,59 @@ bool evaluate_calendar_protocol(
                                          (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }
     }
+    return true;
+}
+
+}  // namespace
+
+bool evaluate_calendar_protocol(
+    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
+    const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared
+) {
+    using namespace range_calendar_detail;
+    // Verify the source placement before constructing its executable rows.
+    calendar_detail::Shape shape;
+    if (prediction == nullptr || !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
+        !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
+        return false;
+    PreparedOrdinaryCalendar fallback;
+    if (prepared == nullptr) prepared = plan.prepared.get();
+    if (prepared == nullptr) {
+        if (!prepare_ordinary_calendar(phase, plan, clusters, fallback)) return false;
+        prepared = &fallback;
+    }
+    std::vector<CalendarRowProtocol> rows;
+    if (!build_calendar_row_protocols(phase, clusters, plan, *prepared, rows)) return false;
+    const auto &layout = prepared->layout;
     const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};
     return calendar_detail::replay_calendar_events(
         phase.tasks, clusters, plan, costs, shape, events, *prediction, allow_fused_fanins, &executable
+    );
+}
+
+bool evaluate_calendar_dual_pass_lp(
+    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
+    const CalendarEventCosts &events, CalendarDualPassLpMetrics *metrics, bool allow_fused_fanins,
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared, const std::vector<bool> *direct_interior_rows
+) {
+    using namespace range_calendar_detail;
+    calendar_detail::Shape shape;
+    if (metrics == nullptr || !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
+        !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
+        return false;
+    PreparedOrdinaryCalendar fallback;
+    if (prepared == nullptr) prepared = plan.prepared.get();
+    if (prepared == nullptr) {
+        if (!prepare_ordinary_calendar(phase, plan, clusters, fallback)) return false;
+        prepared = &fallback;
+    }
+    std::vector<CalendarRowProtocol> rows;
+    if (!build_calendar_row_protocols(phase, clusters, plan, *prepared, rows)) return false;
+    const auto &layout = prepared->layout;
+    const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows, direct_interior_rows};
+    return calendar_detail::replay_calendar_dual_pass_lp(
+        phase.tasks, clusters, plan, costs, shape, events, allow_fused_fanins, &executable, *metrics
     );
 }
 

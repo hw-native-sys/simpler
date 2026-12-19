@@ -295,6 +295,66 @@ static inline int32_t rt_available_aiv_count() {
     return ctx->ops->available_aiv_count(ctx);
 }
 
+/**
+ * Pin logical block i of task_id onto physical cluster (cluster_base + i)
+ * [or pure-AIV lane (2 * cluster_base + i) for standalone Vector tasks].
+ */
+static inline void rt_set_task_cluster_pin(int64_t task_id, uint16_t cluster_base) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->set_task_cluster_pin == nullptr) {
+        ctx->ops->report_fatal(
+            ctx, SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_pin",
+            "runtime does not support cluster-pinned placement"
+        );
+        return;
+    }
+    ctx->ops->set_task_cluster_pin(ctx, task_id, cluster_base);
+}
+
+/**
+ * Declare an exclusive cross-phase on-chip L1/UB cluster lease from producer_task_id
+ * to consumer_task_id on the exact same pinned physical clusters. Fails closed on
+ * any placement, clobber, or Graph-boundary violation.
+ */
+static inline void rt_set_task_cluster_lease(int64_t consumer_task_id, int64_t producer_task_id, uint8_t space_mask) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->set_task_cluster_lease == nullptr) {
+        ctx->ops->report_fatal(
+            ctx, SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+            "runtime does not support cross-phase cluster leases"
+        );
+        return;
+    }
+    ctx->ops->set_task_cluster_lease(ctx, consumer_task_id, producer_task_id, space_mask);
+}
+
+// Register a compiled per-role direct-call chain covering task_ids[0..count-1].
+#define SIMPLER_DIRECT_RUN_ROLE_STATUS_V1 1
+#define SIMPLER_DIRECT_RUN_ROLE_SHAPE_V1 1
+#define SIMPLER_DIRECT_RUN_ROLE_PREFETCH_ANCHOR_V1 1
+#define SIMPLER_DIRECT_RUN_BOUNDED_STACK_V1 1
+#define SIMPLER_DIRECT_RUN_FOLLOWER_OR_V1 1
+
+static inline void rt_register_direct_run_chain(
+    uint32_t entry_func_id, uint16_t role, uint32_t run_flags, const int64_t *task_ids, uint16_t count
+) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx == nullptr || ctx->ops == nullptr || ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->register_direct_run_chain == nullptr) return;
+    ctx->ops->register_direct_run_chain(ctx, entry_func_id, role, run_flags, task_ids, count);
+}
+
+// Associate a compiler-emitted role-program shape and prefetch JSON record with entry_fid.
+static inline void
+rt_set_direct_run_role_shape_v1(uint32_t entry_fid, uint32_t role_program, const char *json, uint32_t bytes) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx == nullptr || ctx->ops == nullptr || ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->set_direct_run_role_shape_v1 == nullptr) return;
+    ctx->ops->set_direct_run_role_shape_v1(ctx, entry_fid, role_program, json, bytes);
+}
+
 static inline bool rt_is_fatal() {
     OrchContext *ctx = current_orch_context();
     return ctx->ops->is_fatal(ctx);

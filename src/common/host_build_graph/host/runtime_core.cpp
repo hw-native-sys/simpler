@@ -26,6 +26,7 @@
 #include <stdlib.h>
 
 #include "common/unified_log.h"
+#include "host_build_graph/host/graph_submit.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "host_build_graph/runtime_status.h"
@@ -212,9 +213,183 @@ static const OrchOps s_orch_ops = {
 #endif
     .graph_record_start = graph_record_start_impl,
     .graph_record_wait = graph_record_wait_impl,
-    .retain_graph_config_id = [](OrchContext *ctx) {
-        return ctx->retain_graph_config_id;
-    },
+    .retain_graph_config_id =
+        [](OrchContext *ctx) {
+            return ctx->retain_graph_config_id;
+        },
+    .set_task_cluster_pin =
+        [](OrchContext *ctx, int64_t task_id, uint16_t cluster_base) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_pin",
+                    "cluster pinning is not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_pin",
+                    "cluster pinning is not supported on this backend"
+                );
+                return;
+            }
+            if (task_id < 0 || task_id > INT32_MAX) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_pin", "invalid task_id=%" PRId64, task_id
+                );
+                return;
+            }
+            auto &aff = ctx->orchestrator->cluster_affinities;
+            const auto tid = static_cast<int32_t>(task_id);
+            if (!aff.empty() && aff.back().task_id == tid) {
+                aff.back().fixed_cluster = true;
+                aff.back().cluster_base = cluster_base;
+                return;
+            }
+            for (auto &entry : aff) {
+                if (entry.task_id == tid) {
+                    entry.fixed_cluster = true;
+                    entry.cluster_base = cluster_base;
+                    return;
+                }
+            }
+            TaskClusterAffinity entry{};
+            entry.task_id = tid;
+            entry.cluster_base = cluster_base;
+            entry.fixed_cluster = true;
+            aff.push_back(entry);
+        },
+    .set_task_cluster_lease =
+        [](OrchContext *ctx, int64_t consumer_task_id, int64_t producer_task_id, uint8_t space_mask) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+                    "cluster leases are not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+                    "cluster leases are not supported on this backend"
+                );
+                return;
+            }
+            if (consumer_task_id < 0 || consumer_task_id > INT32_MAX || producer_task_id < 0 ||
+                producer_task_id >= consumer_task_id ||
+                (space_mask & (SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB)) == 0 ||
+                (space_mask & ~SIMPLER_CLUSTER_LEASE_MASK_VALID) != 0) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+                    "invalid lease consumer=%" PRId64 " producer=%" PRId64 " mask=0x%x", consumer_task_id,
+                    producer_task_id, static_cast<unsigned>(space_mask)
+                );
+                return;
+            }
+            auto &aff = ctx->orchestrator->cluster_affinities;
+            const auto cid = static_cast<int32_t>(consumer_task_id);
+            const auto pid = static_cast<int32_t>(producer_task_id);
+            const auto update_lease = [&](TaskClusterAffinity &entry) {
+                if (entry.lease_producer >= 0 && entry.lease_producer != pid) {
+                    ctx->orchestrator->report_fatal(
+                        SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+                        "conflicting lease producers for task %d (%d vs %d)", cid, entry.lease_producer, pid
+                    );
+                    return;
+                }
+                entry.lease_producer = pid;
+                entry.lease_space_mask |= space_mask;
+            };
+            if (!aff.empty() && aff.back().task_id == cid) {
+                update_lease(aff.back());
+                return;
+            }
+            for (auto &entry : aff) {
+                if (entry.task_id == cid) {
+                    update_lease(entry);
+                    return;
+                }
+            }
+            TaskClusterAffinity entry{};
+            entry.task_id = cid;
+            entry.lease_producer = pid;
+            entry.lease_space_mask = space_mask;
+            aff.push_back(entry);
+        },
+    .register_direct_run_chain =
+        [](OrchContext *ctx, uint32_t entry_func_id, uint16_t role, uint32_t run_flags, const int64_t *task_ids,
+           uint16_t count) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain",
+                    "DirectRun chain registration is not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain",
+                    "DirectRun chain registration is not supported on this backend"
+                );
+                return;
+            }
+            if (task_ids == nullptr || count < 2) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain", "invalid chain task list (count=%u)",
+                    static_cast<unsigned>(count)
+                );
+                return;
+            }
+            DirectRunChainRegistration reg{};
+            reg.entry_func_id = entry_func_id;
+            reg.role = role;
+            reg.run_flags = run_flags;
+            reg.task_ids.reserve(count);
+            for (uint16_t i = 0; i < count; ++i) {
+                if (task_ids[i] < 0 || task_ids[i] > INT32_MAX) {
+                    ctx->orchestrator->report_fatal(
+                        SIMPLER_ERROR_INVALID_ARGS, "rt_register_direct_run_chain", "invalid task_id=%" PRId64,
+                        task_ids[i]
+                    );
+                    return;
+                }
+                reg.task_ids.push_back(static_cast<int32_t>(task_ids[i]));
+            }
+            ctx->orchestrator->direct_run_chains.push_back(std::move(reg));
+        },
+    .set_direct_run_role_shape_v1 =
+        [](OrchContext *ctx, uint32_t entry_func_id, uint32_t role_program, const char *json, uint32_t bytes) {
+            if (ctx == nullptr || ctx->orchestrator == nullptr || ctx->orchestrator->is_fatal()) return;
+            if (active_graph_recording(ctx->orchestrator) != nullptr) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "DirectRun role shape registration is not supported inside a Graph recording"
+                );
+                return;
+            }
+            if (!ctx->orchestrator->supports_cluster_affinity) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "DirectRun role shape registration is not supported on this backend"
+                );
+                return;
+            }
+            if (json == nullptr || bytes == 0 || bytes > (1U << 20)) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_direct_run_role_shape_v1",
+                    "invalid role shape JSON payload (bytes=%u)", bytes
+                );
+                return;
+            }
+            DirectRunRoleShapeV1 shape{};
+            shape.entry_func_id = entry_func_id;
+            shape.role_program = role_program;
+            shape.json.assign(json, bytes);
+            ctx->orchestrator->direct_run_role_shapes.push_back(std::move(shape));
+        },
 };
 
 // =============================================================================
