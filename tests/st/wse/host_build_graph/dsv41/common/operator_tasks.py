@@ -34,7 +34,7 @@ def _kernel_ids(kernels, gathers, *, fenced, copy):
         raise ValueError("kernel IDs must be uint32")
     ids = {k: k for k in kernels}
     # Reserve every caller ID first. A standalone operator may give its
-    # compute and gather the same ID because they used separate callables.
+    # compute and gather the same ID in separate namespaces.
     occupied = set(kernels).union(gathers)
     free = (k for k in range(1 << 32) if k not in occupied)
     for k in sorted(gathers):
@@ -194,12 +194,15 @@ class Submission:
         prepared = getattr(owner, "input_dependencies", ())
         if prepared:
             dependencies = (*dependencies, *prepared)
-            owner.input_dependencies = ()
-            owner.deferred_input = True
         for binding in self.retain:
             binding.bind(orch)
         args = [invocation_args(a, dependencies) for a in self.arguments.values()]
-        return (orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments)),)
+        handle = orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments))
+        # Failed preparation leaves the producer available for a same-Run retry.
+        if prepared:
+            owner.input_dependencies = ()
+            owner.deferred_input = True
+        return (handle,)
 
 
 @lru_cache(maxsize=32)

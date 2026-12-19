@@ -18,6 +18,38 @@ from simpler_setup.tools.wse.barrier_records import associate, dispatch, endpoin
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 
+def _slot(row):
+    return row["owner_instance_id"], row["run_id"], row["task_slot"]
+
+
+def check_expected_epochs(headers, rounds, expected, calls):
+    """Use dispatch headers as the inventory, including slots with no recorded barriers."""
+    observed = {_slot(header): [] for header in headers}
+    assert len(observed) == calls, "missing or unexpected operator dispatch"
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] == "group" and first["group_id"] == 7 and first["group_device_count"] > 1:
+            observed[_slot(first)].append((first["task_id"], first["epoch"]))
+    for slot, events in observed.items():
+        epochs = [epoch for _, epoch in sorted(events)]
+        assert epochs == list(range(1, expected + 1)), (slot, "unexpected domain fence epochs", epochs, expected)
+
+
+def check_operator_trace(path, digest, expected, calls):
+    folders = [
+        file.parent
+        for file in dispatch_files(path, "dispatch_identity.json")
+        if json.loads(file.read_bytes())["callable_digest"] == digest
+    ]
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    kernels, rounds = associate(rows, issues)
+    assert not issues and kernels, (path, issues)
+    check_expected_epochs(headers.values(), rounds, expected, calls)
+    check_domain_fences(kernels, rounds)
+
+
 def check_domain_fences(kernels, rounds):
     """Compare local TaskIds only within their own dispatch. K can skip three children."""
     local = defaultdict(list)

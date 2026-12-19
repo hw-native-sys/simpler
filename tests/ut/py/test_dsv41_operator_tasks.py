@@ -16,8 +16,10 @@ from unittest.mock import Mock, call
 import pytest
 from simpler.buffer import mint_owner_instance_id, wrap_device_malloc
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_expected_epochs
 from tests.st.wse.host_build_graph.dsv41.common import indexer_qw
 from tests.st.wse.host_build_graph.dsv41.common import operator_tasks as tasks
+from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import Binding as QueryBinding
 
 
 @pytest.mark.parametrize("compute,gather", [(130, 120), (150, 120), (151, 151), (0, 0), (0xFFFFFFFF, 0xFFFFFFFF)])
@@ -120,15 +122,54 @@ def test_padding_has_no_write_alias(view):
     assert [args.tensor(i).byte_offset for i in range(4)] == [64, 64, 128, 64]
 
 
-def test_invocation_consumes_prepared_dependencies_once(monkeypatch):
+@pytest.mark.parametrize("failure", ["bind", "args", "submit"])
+def test_query_consumes_producer_only_after_submission(monkeypatch, failure):
     first, second = object(), object()
-    owner = SimpleNamespace(worker=object(), input_dependencies=(first,))
+    owner = QueryBinding(**{field.name: Mock() for field in fields(QueryBinding)})
+    owner.input_dependencies = (first,)
+    owner.deferred_input = False
     orch = Mock(_worker=owner.worker)
+    peer = Mock()
     blueprint = object()
-    invoke = Mock(side_effect=[object(), object()])
+    invoke = Mock()
     monkeypatch.setattr(tasks, "invocation_args", invoke)
-    submission = tasks.Submission(owner, object(), {0: blueprint}, ())
-    submission.launch(owner, orch, None)
+    submission = tasks.Submission(owner, object(), {0: blueprint}, (peer,))
+    failing = {"bind": peer.bind, "args": invoke, "submit": orch.submit_next_level_group}[failure]
+    failing.side_effect = RuntimeError("unavailable")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        owner.launch(orch, submission, None)
+    assert owner.input_dependencies == (first,) and not owner.deferred_input
+    failing.side_effect = None
+    invoke.reset_mock()
+    owner.launch(orch, submission, None)
     assert owner.input_dependencies == () and owner.deferred_input
-    submission.launch(owner, orch, None, (second,))
+    assert not hasattr(owner, "inputs") and not hasattr(owner, "qr_source")
+    with pytest.raises(ValueError, match="producer"):
+        owner.launch(orch, submission, None)
+    owner.launch(orch, submission, None, dependencies=(second,))
     assert invoke.call_args_list == [call(blueprint, (first,)), call(blueprint, (second,))]
+
+
+@pytest.mark.parametrize("remaining", [(), (1,), (2,), (2, 1)])
+def test_missing_or_reordered_domain_fence(remaining):
+    first = dict(owner_instance_id="worker", run_id=1, task_slot=0)
+    second = dict(first, run_id=2)
+
+    def rounds(header, epochs):
+        return [
+            {"arrivals": {0: dict(header, kind="group", group_id=7, group_device_count=4, task_id=i, epoch=epoch)}}
+            for i, epoch in enumerate(epochs)
+        ]
+
+    complete = rounds(first, (1, 2))
+    check_expected_epochs([first], complete, 2, 1)
+    with pytest.raises(AssertionError, match="unexpected domain fence epochs"):
+        check_expected_epochs([first, second], complete + rounds(second, remaining), 2, 2)
+
+
+def test_local_group_seven_needs_no_domain_fence():
+    header = dict(owner_instance_id="worker", run_id=1, task_slot=0)
+    local = dict(header, kind="group", group_id=7, group_device_count=1)
+    check_expected_epochs([header], [{"arrivals": {0: local}}], 0, 1)
+    with pytest.raises(AssertionError, match="operator dispatch"):
+        check_expected_epochs([], [], 0, 1)
