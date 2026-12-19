@@ -32,6 +32,7 @@ from ....window_qkv import program as window_qkv
 
 @dataclass
 class Binding:
+    worker: object
     front: object
     qa: object
     qkv: object
@@ -41,9 +42,11 @@ class Binding:
     outputs: dict
     compensated: bool
     next_global_offset: int
+    input_dependencies: tuple = ()
+    deferred_input: bool = False
 
     def launch(self, orch, config, *, dependencies=()):
-        return self.submission.launch(orch, config, (*self.front.dependencies, *dependencies))
+        return self.submission.launch(self, orch, config, dependencies)
 
 
 def _pipeline(program, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, query_mode):  # noqa: PLR0913
@@ -357,12 +360,13 @@ def deploy(  # noqa: PLR0913
     plan, kernels = _pipeline(
         built, front, qa, qkv, cache, hidden, qr_input, gathered, metadata, 137 if compensated else 17
     )
+    binding = Binding(worker, front, qa, qkv, cache, None, query, outputs, compensated, cursor)
     if graph is None:
-        submission = plan.register(worker, kernels)
+        binding.input_dependencies = front.dependencies
+        binding.submission = plan.register(binding, worker, kernels)
     else:
         graph.append("front", plan, kernels, dependencies=front.dependencies)
-        submission = None
-    return Binding(front, qa, qkv, cache, submission, query, outputs, compensated, cursor)
+    return binding
 
 
 def prepare_resident(worker, inputs, **kwargs):

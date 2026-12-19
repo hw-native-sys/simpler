@@ -18,6 +18,8 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
+from .task_barrier import check_domain_fences
+
 PEER = struct.Struct("<QQQIIII")
 
 
@@ -57,15 +59,16 @@ def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
 
 def _check_groups(path, folders, rows, devices, fences):
     records, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
-    _, rounds = associate(records, issues)
+    kernels, rounds = associate(records, issues)
     assert not issues, issues
+    check_domain_fences(kernels, rounds)
     children = set()
     domains = 0
     for barrier in rounds:
         first = barrier["arrivals"][0]
         if first["kind"] != "group":
             continue
-        if first["group_id"] == 7:
+        if first["group_id"] == 7 and first["group_device_count"] > 1:
             domains += 1
             assert barrier["complete"] and len(barrier["arrivals"]) == len(devices)
             for rank, device in enumerate(devices):

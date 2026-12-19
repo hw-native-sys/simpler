@@ -10,6 +10,7 @@
 """Compose independent Indexer projections and supply local scan inputs."""
 
 import hashlib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -299,6 +300,7 @@ def _task_dependencies(values, name):
 
 @dataclass
 class Registrations:
+    owner: object
     worker: object
     q: object
     weights: object
@@ -320,9 +322,15 @@ class Registrations:
             raise RuntimeError("LI registration lease is already retired")
         if not isinstance(completion, RunHandle):
             raise TypeError("LI retirement requires the real Worker RunHandle")
+        if completion._worker is not self.worker:
+            raise ValueError("LI retirement requires a RunHandle from the same Worker")
         completion.wait()
-        for handle in reversed(self.owned):
-            self.worker.unregister(handle)
+        for submission in (self.q, self.weights, self.k):
+            if submission is not None:
+                submission.retired = True
+        while self.owned:
+            self.worker.unregister(self.owned[-1])
+            self.owned.pop()
         self.retired = True
 
 
@@ -352,21 +360,21 @@ class Binding:
         )
 
     def register(self, built, *, build_dir, pto_isa_root=None):
-        owned = []
+        # Keep rolling back earlier handles even if one unregister raises.
+        with ExitStack() as rollback:
+            owned = []
 
-        def keep(value):
-            owned.append(value.handle)
-            return value
+            def keep(value):
+                rollback.callback(self.worker.unregister, value.handle)
+                owned.append(value.handle)
+                return value
 
-        try:
             q = keep(self.q_binding.register(self.worker, built.q))
             weights = keep(self.weight_binding.register(self.worker, built.weights))
             k = keep(self.k_binding.register(self.worker, built.k)) if self.k_binding is not None else None
-        except BaseException:
-            for handle in reversed(owned):
-                self.worker.unregister(handle)
-            raise
-        return Registrations(self.worker, q, weights, k, owned)
+            lease = Registrations(self, self.worker, q, weights, k, owned)
+            rollback.pop_all()
+            return lease
 
     def launch_into(
         self,
@@ -380,8 +388,13 @@ class Binding:
         k_dependencies=(),
     ):
         """Append Q, Weights and K with their own real producer dependencies."""
-        if registration.worker is not self.worker or registration.retired:
-            raise ValueError("LI needs a live registration lease owned by the same Worker")
+        if registration.owner is not self or registration.worker is not self.worker or registration.retired:
+            raise ValueError("LI needs a live registration lease owned by the same Binding and Worker")
+        # Check every child before Q can touch SRAM, including mixed leases.
+        registration.q.validate(self.q_binding, orch)
+        registration.weights.validate(self.weight_binding, orch)
+        if self.k_binding is not None:
+            registration.k.validate(self.k_binding, orch)
         config = config or CallConfig()
         dependencies = _task_dependencies(dependencies, "dependencies")
         qr_dependencies = _task_dependencies(qr_dependencies, "qr_dependencies")
@@ -433,8 +446,8 @@ def prepare(  # noqa: PLR0912, PLR0913
     ids = roles | inputs.get("kernel_ids", {})
     if (
         set(ids) != set(roles)
-        or len(set(ids.values())) != len(roles)
         or any(type(v) is not int or not 0 <= v <= 0xFFFFFFFF for v in ids.values())
+        or len(set(ids.values())) != len(roles)
     ):
         raise ValueError("Indexer kernel role IDs must be distinct nonnegative integers")
     q_inputs = q_arguments(inputs, ids)

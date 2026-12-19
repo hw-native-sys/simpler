@@ -24,8 +24,26 @@ from .exchange import native
 from .host_binding import LayerStage, invocation_args
 
 ROOT = Path(__file__).parent
-FENCE = 150
-COPY = 151
+FENCE = "fence"
+COPY = "copy"
+
+
+def _kernel_ids(kernels, gathers, *, fenced, copy):
+    """Resolve symbolic stage keys once for both the C++ layout and child table."""
+    if any(type(k) is not int or not 0 <= k <= 0xFFFFFFFF for k in (*kernels, *gathers)):
+        raise ValueError("kernel IDs must be uint32")
+    ids = {k: k for k in kernels}
+    # Reserve every caller ID first. A standalone operator may give its
+    # compute and gather the same ID because they used separate callables.
+    occupied = set(kernels).union(gathers)
+    free = (k for k in range(1 << 32) if k not in occupied)
+    for k in sorted(gathers):
+        ids["gather", k] = next(free) if k in kernels else k
+    if fenced:
+        ids[FENCE] = next(free)
+    if copy:
+        ids[COPY] = next(free)
+    return ids
 
 
 def _key(tensor):
@@ -70,10 +88,12 @@ class Device:
             raise ValueError("attention requires four five-Core groups")
         if groups and len({core for core, _, _ in blocks}) != count:
             raise ValueError("a Group task needs distinct Cores")
+        if any(type(i) is not int or not 0 <= i < nt for i in writes) or len(set(writes)) != len(writes):
+            raise ValueError("invalid writable operand indices")
         mask = sum(1 << index for index in writes)
         rows = []
         for core, tensors, scalars in blocks:
-            if len(tensors) != nt or len(scalars) != ns or not 0 <= core < 30:
+            if len(tensors) != nt or len(scalars) != ns or type(core) is not int or not 0 <= core < 30:
                 raise ValueError("inconsistent Block signature or placement")
             keys = []
             for index, tensor in enumerate(tensors):
@@ -94,6 +114,9 @@ class Device:
             identity, _, shape, strides, dtype = key
             if len(shape) != 1 or strides != (1,) or dtype != DataType.UINT8.value:
                 continue  # Typed and multidimensional arguments retain their native ABI.
+            # Native Operand.length == 0 denotes an unsliced parent.
+            if not 0 < shape[0] <= 0xFFFFFFFF:
+                raise ValueError("operator requires a nonempty uint32 byte span")
             by_buffer.setdefault(identity, []).append(key)
         for keys in by_buffer.values():
             spans, end, writable = [], 0, False
@@ -115,6 +138,8 @@ class Device:
             return
         first = spans[0]
         start = first[1]
+        if end - start > 0xFFFFFFFF:
+            raise ValueError("folded operand exceeds uint32 byte span")
         parent = Tensor(self.tensors[first].buffer, start, (end - start,), (1,), DataType.UINT8)
         owner = _key(parent)
         for key in spans:
@@ -126,7 +151,7 @@ class Device:
         if writable:
             self.writes.add(owner)
 
-    def lower(self, child, inputs, outputs):
+    def lower(self, child, inputs, outputs, ids):
         # All Devices share one signature. Only referenced indices enter native Blocks.
         args = TaskArgs()
         indices = {}
@@ -136,7 +161,11 @@ class Device:
                 indices[key] = args.tensor_count()
                 args.add_tensor(self.tensors[key], TensorArgType.INOUT if write else TensorArgType.INPUT)
             if width > len(keys):
-                pad = next(t for k, t in self.tensors.items() if k not in self.writes)
+                # Even an unused INOUT slot must not grant a duplicate write.
+                # Blocks never reference padding. Use a read-only alias.
+                pad = next((t for k, t in self.tensors.items() if k not in self.writes), None)
+                if pad is None:
+                    raise ValueError("uneven operator layout needs a read-only padding operand")
                 for _ in range(width - len(keys)):
                     args.add_tensor(pad, TensorArgType.INPUT)
         lines, stages = [], []
@@ -158,18 +187,38 @@ class Device:
                     refs = "{" + ",".join(refs) + "}"
                     lines.append(f"{{{int(core)}, {refs}, {_values(scalars)}}},")
                 lines.append("};")
-            stages.append(_values((*header, *edges.get(number, (number, 0))))[:-1] + ", " + name + "},")
+            stages.append(
+                _values((ids[header[0]], *header[1:], *edges.get(number, (number, 0))))[:-1] + ", " + name + "},"
+            )
         lines.extend([f"static constexpr Stage stages_{child}[] = {{", *stages, "};"])
         return args, lines
 
 
 @dataclass
 class Submission:
+    """A callable and its tensor blueprints belong to exactly one binding."""
+
+    owner: object
     handle: object
     arguments: dict
-    retain: list
+    retain: tuple
+    retired: bool = False
 
-    def launch(self, orch, config, dependencies=()):
+    def validate(self, owner, orch):
+        if self.retired or owner is not self.owner or orch._worker is not owner.worker:
+            raise ValueError("operator needs a live submission from the same Binding and Worker")
+
+    def launch(self, owner, orch, config, dependencies=()):
+        self.validate(owner, orch)
+        # A resident producer supplied at prepare time belongs to one Run only.
+        # Subsequent launches must supply a fresh producer through launch_into.
+        prepared = getattr(owner, "input_dependencies", ())
+        if getattr(owner, "deferred_input", False) and not dependencies:
+            raise ValueError("operator requires fresh producer dependencies")
+        if prepared:
+            dependencies = (*dependencies, *prepared)
+            owner.input_dependencies = ()
+            owner.deferred_input = True
         for binding in self.retain:
             binding.bind(orch)
         tasks = []
@@ -178,7 +227,7 @@ class Submission:
             for task in resolved:
                 if not any(task is prior for prior in tasks):
                     tasks.append(task)
-        args = [invocation_args(a, tasks) for a in self.arguments.values()]
+        args = [invocation_args(a, tuple(tasks)) for a in self.arguments.values()]
         return (orch.submit_next_level_group(self.handle, args, config, workers=list(self.arguments)),)
 
 
@@ -219,6 +268,8 @@ class Pipeline:
 
     def expert(self, binding, entry, members, *, slot=0, peers=None, writes=(0,)):
         if peers is not None:
+            if any(slot is not None for slot in peers.publications):
+                raise ValueError("FFN expert peers require direct SRAM access")
             self.retain.append(peers)
         for child, chip in enumerate(self.chips):
             blocks = []
@@ -252,7 +303,7 @@ class Pipeline:
             self.exchange_ids.add(plan.kernel_id)
             for child, batch in group.items():
                 self.chips[child].add(
-                    plan.kernel_id,
+                    ("gather", plan.kernel_id),
                     [(core, args, (1, self.devices[child], int(plan.local_barriers), 0)) for *args, core in batch],
                     writes=(1,),
                     groups=4 if plan.local_barriers else 0,
@@ -270,9 +321,14 @@ class Pipeline:
             for child, batch in group.items():
                 self.chips[child].add(COPY, [(core, (src, dst), (1,)) for src, dst, core in batch], writes=(1,))
 
-    def register(self, worker, kernels):
+    def register(self, owner, worker, kernels):
+        if owner.worker is not worker:
+            raise ValueError("cannot register a Binding with a different Worker")
         platform, pto_isa_root = self.program.platform, self.program.pto_isa_root
+        ids = _kernel_ids(kernels, self.exchange_ids, fenced=self.fenced, copy=self.copy)
         active = {i: chip for i, chip in enumerate(self.chips) if chip.tensors}
+        if not active:
+            raise ValueError("operator needs at least one active Device")
         for chip in active.values():
             chip.fold_views(compact=self.compact_views)
         inputs = max(len(c.tensors) - len(c.writes) for c in active.values())
@@ -283,7 +339,7 @@ class Pipeline:
         arguments = {}
         lines = ['#include "operator_tasks.h"', "using namespace dsv41;"]
         for child, chip in active.items():
-            args, constants = chip.lower(child, inputs, outputs)
+            args, constants = chip.lower(child, inputs, outputs, ids)
             for scalar in (child, *(self.devices[i] for i in active)):
                 args.add_scalar(scalar)
             arguments[child] = args
@@ -305,7 +361,7 @@ class Pipeline:
         with tempfile.TemporaryDirectory() as directory:
             binary = _compile_layout(platform, source)
             if self.fenced:
-                children[FENCE] = CoreCallable.build(
+                children[ids[FENCE]] = CoreCallable.build(
                     signature=[],
                     binary=compiler.compile_incore(
                         str(ROOT / "domain_fence.cpp"),
@@ -317,10 +373,13 @@ class Pipeline:
                 )
             if self.exchange_ids:
                 gather = native.build_core(platform, build_dir=directory, pto_isa_root=pto_isa_root)
-                children.update(dict.fromkeys(self.exchange_ids, gather))
+                for k in sorted(self.exchange_ids):
+                    children[ids["gather", k]] = gather
             if self.copy:
-                children[COPY] = tensor_transfer.build_core(platform, build_dir=directory, pto_isa_root=pto_isa_root)
-        if len(children) != len(kernels) + self.fenced + len(self.exchange_ids) + self.copy:
+                children[ids[COPY]] = tensor_transfer.build_core(
+                    platform, build_dir=directory, pto_isa_root=pto_isa_root
+                )
+        if len(children) != len(ids):
             raise ValueError("operator kernel ID collision")
         target = ChipCallable.build(
             signature=signature,
@@ -329,7 +388,7 @@ class Pipeline:
             binary=binary,
             children=list(children.items()),
         )
-        return Submission(worker.register(target), arguments, self.retain)
+        return Submission(owner, worker.register(target), arguments, tuple(self.retain))
 
 
 class LayerPipeline(Pipeline):

@@ -46,6 +46,7 @@ PIPE_NAMES = ("x", "wk", "partial", "gamma", "sine", "cosine", "ht", "rope", "ou
 
 @dataclass
 class Binding:
+    worker: object
     arguments: object
     fields: dict
     peers: object
@@ -87,7 +88,7 @@ class Binding:
 
     def register(self, worker, program):
         plan, kernels = self.native_tasks(program)
-        return plan.register(worker, kernels)
+        return plan.register(self, worker, kernels)
 
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
@@ -116,7 +117,7 @@ class Binding:
     def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("K latent stage readiness requires actual producer TaskHandle dependencies")
-        return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
+        return submission.launch(self, orch, config, dependencies)
 
 
 def pipeline_field_sizes(inputs, *, member, owner, rows):
@@ -440,6 +441,7 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
     ):
         args.add_scalar(scalar)
     return Binding(
+        worker,
         args,
         fields,
         peers,

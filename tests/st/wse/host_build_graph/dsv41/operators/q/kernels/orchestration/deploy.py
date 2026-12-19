@@ -160,6 +160,7 @@ NATIVE_FIELDS = (
 
 @dataclass
 class Binding:
+    worker: object
     arguments: tuple
     fields: dict
     gathers: tuple
@@ -178,7 +179,7 @@ class Binding:
 
     def register(self, worker, program):
         plan, kernels = self.native_tasks(program)
-        return plan.register(worker, kernels)
+        return plan.register(self, worker, kernels)
 
     def native_tasks(self, program):
         devices = tuple(next(device for c, _, device in self.placement if c == child) for child in range(4))
@@ -207,7 +208,7 @@ class Binding:
     def launch(self, orch, submission, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("QR declared producer stage requires actual TaskHandle dependencies")
-        return submission.launch(orch, config, (*dependencies, *self.input_dependencies))
+        return submission.launch(self, orch, config, dependencies)
 
 
 def _placement(inputs):
@@ -402,6 +403,7 @@ def prepare(  # noqa: PLR0912
     dependencies = tuple(handle for handle in ready if isinstance(handle, TaskHandle))
     deferred = any(type(handle) is int for handle in ready)
     return Binding(
+        worker,
         tuple(arguments),
         fields,
         tuple(gathers),

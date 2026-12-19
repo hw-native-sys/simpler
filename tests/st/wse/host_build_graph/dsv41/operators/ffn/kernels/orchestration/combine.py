@@ -10,6 +10,7 @@
 """Original resident expert combine binding for eighty hidden-column owners."""
 
 import struct
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,10 +37,13 @@ class Binding:
     next_global_offset: int
 
     def register(self, worker, program):
-        return dict(
-            core=program.register(worker, range(1, 31)),
-            exchange=program.exchange.register(worker, self.transfers.counts),
-        )
+        with ExitStack() as rollback:
+            core = program.register(worker, range(1, 31))
+            for handle in core.values():
+                rollback.callback(worker.unregister, handle)
+            exchange = program.exchange.register(worker, self.transfers.counts)
+            rollback.pop_all()
+        return dict(core=core, exchange=exchange)
 
     def launch(self, orch, handles, config, *, dependencies=()):
         ready = self.transfers.launch(orch, handles["exchange"], config, dependencies=dependencies)

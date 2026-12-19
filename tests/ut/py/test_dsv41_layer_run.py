@@ -10,10 +10,11 @@
 """Layer graph construction, completion and registration ownership."""
 
 from contextlib import nullcontext
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from simpler.task_interface import TaskArgs
+from simpler.worker import ExecutionContextRefused
 
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import LayerStage
@@ -25,6 +26,8 @@ from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchest
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration.deploy import (
     Deployment as C1Deployment,
 )
+from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn_program
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.combine import Binding as CombineBinding
 from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.deploy import (
     _resident_inputs,
 )
@@ -50,7 +53,7 @@ def test_layer_run(tmp_path, failure):
 
     def submit(build):
         build(object(), None, None)
-        return Mock(wait=lambda timeout: fail("wait"))
+        return Mock(finalized=True, wait=lambda timeout: fail("wait"))
 
     def source(orch, *, config, dependencies):
         assert not dependencies
@@ -88,7 +91,9 @@ def test_timeout_drains_before_unregister(tmp_path):
         events.append(timeout)
         if timeout is not None:
             raise TimeoutError
+        worker.submit.return_value.finalized = True
 
+    worker.submit.return_value.finalized = False
     worker.submit.return_value.wait.side_effect = wait
     with pytest.raises(TimeoutError), layer.single_run():
         layer.enqueue("source", Mock(), (17,))
@@ -99,11 +104,12 @@ def test_reuse_prepared_submission():
     worker = Mock()
     blueprint = TaskArgs()
     blueprint.add_scalar(41)
-    submission = Submission(worker.register(object()), {0: blueprint}, [])
+    owner = Mock(worker=worker, input_dependencies=(), deferred_input=False)
+    submission = Submission(owner, worker.register(object()), {0: blueprint}, ())
     invocations = []
     for _ in range(2):
-        orch = Mock()
-        assert submission.launch(orch, None) == (orch.submit_next_level_group.return_value,)
+        orch = Mock(_worker=worker)
+        assert submission.launch(owner, orch, None) == (orch.submit_next_level_group.return_value,)
         args = orch.submit_next_level_group.call_args.args[1]
         orch.submit_next_level_group.assert_called_once_with(submission.handle, args, None, workers=[0])
         assert args[0].scalar(0) == 41
@@ -213,3 +219,65 @@ def test_ffn_input_gather_only_relocates_displaced_rows():
     assert fields["input_q"][1] is displaced
     assert len(regions) == sum(map(len, EXPERT_UP)) + 1
     assert spans[1][-1] == (1, offsets["input_q"], offsets["input_q"], sizes["input_q"])
+
+
+@pytest.mark.parametrize("initial", [TimeoutError, KeyboardInterrupt])
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("second", [None, KeyboardInterrupt, ExecutionContextRefused])
+def test_interrupted_wait_preserves_unretired_registration(tmp_path, direct, second, initial):
+    worker = Mock()
+    layer = create_binding(worker, built={}, build_dir=tmp_path)
+    run = worker.submit.return_value
+    run.finalized = False
+
+    def wait(timeout=None):
+        if timeout is not None:
+            raise initial()
+        worker.unregister.assert_not_called()
+        if second:
+            raise second("retry")
+        run.finalized = True
+
+    run.wait.side_effect = wait
+    with pytest.raises(initial):
+        if direct:
+            layer.complete(run, registrations=(11,))
+        else:
+            with layer.single_run():
+                layer.enqueue("front", Mock(), (11,))
+    assert run.wait.call_count == 2
+    if second:
+        worker.unregister.assert_not_called()
+    else:
+        worker.unregister.assert_called_once_with(11)
+
+
+def test_context_refusal_keeps_registration(tmp_path):
+    worker = Mock()
+    layer = create_binding(worker, built={}, build_dir=tmp_path)
+    run = worker.submit.return_value
+    run.finalized = False
+    run.wait.side_effect = ExecutionContextRefused("wrong context")
+    with pytest.raises(ExecutionContextRefused), layer.single_run():
+        layer.enqueue("front", Mock(), (11,))
+    worker.unregister.assert_not_called()
+
+
+def test_combine_exchange_failure_unwinds_core():
+    worker = Mock()
+    program = Mock()
+    program.register.return_value = {1: 11, 2: 12}
+    program.exchange.register.side_effect = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        CombineBinding.register(Mock(), worker, program)
+    assert worker.unregister.call_args_list == [call(12), call(11)]
+
+
+def test_combine_core_partial_rollback(monkeypatch):
+    worker = Mock()
+    worker.register.side_effect = [11, 12, RuntimeError("unavailable")]
+    monkeypatch.setattr(ffn_program.ChipCallable, "build", Mock())
+    program = ffn_program.CombineProgram(Mock(), b"", Mock(), (136,))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        program.register(worker, [1, 2, 3])
+    assert worker.unregister.call_args_list == [call(12), call(11)]

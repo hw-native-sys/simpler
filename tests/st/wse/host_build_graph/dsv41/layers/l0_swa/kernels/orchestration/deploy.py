@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import CallConfig
+from simpler.worker import ExecutionContextRefused
 
 from .....common import host_binding
 from .....common.deployment import EXPERT_UP, FA_GROUPS, core_lists, require_die
@@ -83,10 +84,10 @@ class Binding:
         graph = self.graph
         self.graph = None
         self.task_ranges = graph.ranges
-        submission = graph.register(self.worker, graph.kernels)
+        submission = graph.register(self, self.worker, graph.kernels)
 
         def launch(orch, config, *, dependencies):
-            return submission.launch(orch, config, (*graph.dependencies, *dependencies))
+            return submission.launch(self, orch, config, (*graph.dependencies, *dependencies))
 
         self.enqueue("layer", launch, (submission.handle,))
 
@@ -150,9 +151,21 @@ class Binding:
                 cleanup.callback(self.worker.unregister, handle)
             try:
                 run.wait(timeout=1200)
-            except TimeoutError:
-                # A timeout does not release native users of the registration.
-                run.wait()
+            except BaseException as error:
+                # An interruption may leave native users live. Retry outside
+                # refused contexts only, preserving the original exception.
+                try:
+                    if not run.finalized and not isinstance(error, ExecutionContextRefused):
+                        run.wait()
+                except BaseException as retry_error:
+                    raise error from retry_error
+                finally:
+                    if not run.finalized:
+                        # Without a terminal fence, leave both sets of
+                        # registrations owned by the Worker until teardown.
+                        cleanup.pop_all()
+                        if self.cleanup is not None:
+                            self.cleanup.pop_all()
                 raise
         return run
 

@@ -60,7 +60,7 @@ class Program:
 
     def register(self, worker, deployment):
         plan, kernels = self.native_tasks(deployment)
-        return plan.register(worker, kernels)
+        return plan.register(deployment, worker, kernels)
 
     def native_tasks(self, deployment):
         plan = Pipeline(deployment.device_ids, self)
@@ -107,6 +107,7 @@ FIELDS = ("role", "selection", "records", "count", "pages", "pool")
 
 @dataclass
 class Deployment:
+    worker: object
     fetch_args: tuple
     cores: list
     attention: object
@@ -124,7 +125,7 @@ class Deployment:
         return self.attention.output_endpoints
 
     def launch(self, orch, handles, config, *, dependencies=()):
-        return handles.launch(orch, config, dependencies)[0]
+        return handles.launch(self, orch, config, dependencies)[0]
 
 
 def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
@@ -449,7 +450,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
         task.add_scalar(page_count)
         task.add_scalar(slots)
     attention = bind_chained(worker, bindings, workspaces=workspaces, device_ids=devices, scope_owners=physical)
-    fetch = Deployment(tuple(tasks), cores, attention, devices, endpoints, next_offset)
+    fetch = Deployment(worker, tuple(tasks), cores, attention, devices, endpoints, next_offset)
     if gather:
         _gather_selection(worker, fetch, selection_sources, headers, memories, physical, workspace_offset)
     return fetch

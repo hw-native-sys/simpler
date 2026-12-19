@@ -138,7 +138,7 @@ class Deployment:
 
     def _register_batch(self, worker, program, batch):
         plan, kernels = self.native_tasks(program, batch)
-        return plan.register(worker, kernels)
+        return plan.register(self, worker, kernels)
 
     def native_tasks(self, program, batch):
         plan = Pipeline(self.device_ids, program)
@@ -258,7 +258,15 @@ class Deployment:
 
     def _submit_batch(self, orch, submission, config, batch, dependencies=()):
         binding = self.metadata["batch_bindings"][batch]
-        return submission[batch].launch(orch, config, (*binding["dependencies"], *dependencies))
+        entry = submission[batch]
+        entry.validate(self, orch)
+        if binding.get("deferred_input") and not dependencies:
+            raise ValueError("C1 batch requires fresh producer dependencies")
+        prepared = binding["dependencies"]
+        if prepared:
+            binding["dependencies"] = ()
+            binding["deferred_input"] = True
+        return entry.launch(self, orch, config, (*prepared, *dependencies))
 
     def launch_batch(self, entry, batch=0, *, config=None, consumers=()):
         # The completed consumer invocation acknowledges reuse of the arena.

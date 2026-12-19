@@ -97,6 +97,7 @@ def layout(capacity, external_rows):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
@@ -115,7 +116,7 @@ class Binding:
 
     def register(self, worker, program):
         plan, kernels = self.native_tasks(program)
-        return plan.register(worker, kernels)
+        return plan.register(self, worker, kernels)
 
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
@@ -136,7 +137,7 @@ class Binding:
         return plan, {entry: program.core for entry in program.entries}
 
     def launch(self, orch, submission, config, *, dependencies=()):
-        return submission.launch(orch, config, dependencies)
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         return dict(
@@ -272,6 +273,7 @@ def prepare(  # noqa: PLR0912
         local_barriers=True,
     )
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),

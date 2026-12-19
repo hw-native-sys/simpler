@@ -14,8 +14,32 @@ import os
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
+from simpler_setup.tools.wse.barrier_records import associate, dispatch, endpoint, kernel_key, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
+
+
+def check_domain_fences(kernels, rounds):
+    """Compare local TaskIds only within their own dispatch. K can skip three children."""
+    local = defaultdict(list)
+    for begin, end in kernels.values():
+        local[dispatch(begin)].append((begin["task_id"], begin["monotonic_ns"], end["monotonic_ns"]))
+    epochs = defaultdict(list)
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] != "group" or first["group_id"] != 7 or first["group_device_count"] == 1:
+            continue
+        assert barrier["complete"] and len(barrier["arrivals"]) == first["group_size"]
+        epochs[barrier["key"][:-1]].append(first["epoch"])
+        for member in barrier["arrivals"].values():
+            assert (member["core_id"], member["pe_id"], member["block_idx"]) == (0, 0, 0)
+            begin, end = kernels[kernel_key(member)]
+            for task, start, finish in local[dispatch(member)]:
+                if task < member["task_id"]:
+                    assert finish <= begin["monotonic_ns"], "representative overtook a local producer"
+                elif task > member["task_id"]:
+                    assert start >= end["monotonic_ns"], "consumer started before local fence returned"
+    for sequence in epochs.values():
+        assert sorted(sequence) == list(range(1, len(sequence) + 1))
 
 
 def _groups(path, *, digests=None):
@@ -28,8 +52,9 @@ def _groups(path, *, digests=None):
     rows, headers, issues = read_records(
         path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
     )
-    kernels, _ = associate(rows, issues)
+    kernels, rounds = associate(rows, issues)
     assert not issues and kernels, (path, issues)
+    check_domain_fences(kernels, rounds)
     assert len({header["owner_instance_id"] for header in headers.values()}) == 1
     groups = defaultdict(list)
     for begin, end in kernels.values():

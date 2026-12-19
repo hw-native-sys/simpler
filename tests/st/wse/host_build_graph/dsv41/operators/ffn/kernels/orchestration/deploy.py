@@ -19,7 +19,7 @@ from .....common import host_binding
 from .....common.deployment import EXPERT_UP, balanced_expert_placement, pack_core_list, require_die
 from .....common.exchange import native
 from .....common.operator_tasks import Pipeline
-from .....common.peer_binding import Region
+from .....common.peer_binding import Region, prepare_peers
 from .....common.tensor_transfer import Endpoint
 
 DOWN_GROUPS = tuple((root,) + tuple(block for block in range(80) if block != root) for root in (0, 30, 60)) + (
@@ -131,13 +131,12 @@ def layout(capacity):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
     metadata: tuple
     fields: dict
-    gathers: tuple
-    publications: tuple
     gather_peers: tuple
     publish_peers: tuple
     inputs: object
@@ -150,7 +149,7 @@ class Binding:
 
     def register(self, worker, program):
         plan, kernels = self.native_tasks(program)
-        return plan.register(worker, kernels)
+        return plan.register(self, worker, kernels)
 
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
@@ -186,7 +185,7 @@ class Binding:
         return plan, {entry: program.core for entry in program.entries}
 
     def launch(self, orch, submission, config, *, dependencies=()):
-        return submission.launch(orch, config, dependencies)
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         result = {}
@@ -313,8 +312,6 @@ def prepare(  # noqa: PLR0912
         _resident_inputs(resident, fields, offsets, sizes, count_regions, count_spans)
     gather_peers = []
     publish_peers = []
-    gathers = []
-    publications = []
     for slot, (producers, original_consumers, width) in enumerate(
         zip(EXPERT_UP, DOWN_GROUPS, DOWN_WIDTHS, strict=True)
     ):
@@ -364,21 +361,20 @@ def prepare(  # noqa: PLR0912
                 _upload(worker, fields[f"{slot}_w"][rank], weight)
                 _upload(worker, fields[f"{slot}_ws"][rank], scale.tobytes())
         sources = [arenas[rank].slice(offsets["hq"], offsets["hs"] + 3 * cap - offsets["hq"]) for rank in members]
-        peers, publication = native.prepare_publication(
+        peers = prepare_peers(
             worker,
             sources,
             memories,
             consumer_devices=device_ids,
             global_offset=cursor,
             device_ids=device_ids,
-            source_indices=range(len(producers)),
+            consumer_devices_by_source=[device_ids if i < len(producers) else () for i in range(len(sources))],
         )
-        cursor = publication.next_global_offset
+        cursor = peers.next_global_offset
         gather_peers.append(peers)
-        gathers.append(publication)
         if not keep:
             sources = [fields[f"{slot}_local"][rank] for rank in consumers]
-            peers, publication = native.prepare_publication(
+            peers = prepare_peers(
                 worker,
                 sources,
                 memories,
@@ -386,9 +382,8 @@ def prepare(  # noqa: PLR0912
                 global_offset=cursor,
                 device_ids=device_ids,
             )
-            cursor = publication.next_global_offset
+            cursor = peers.next_global_offset
             publish_peers.append(peers)
-            publications.append(publication)
     counts = native.prepare_regions(
         worker,
         count_regions,
@@ -401,13 +396,12 @@ def prepare(  # noqa: PLR0912
     for metadata_endpoint, record in zip(metadata, records, strict=True):
         _upload(worker, metadata_endpoint, struct.pack("<" + "Q" * len(record), *record))
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),
         tuple(metadata),
         fields,
-        tuple(gathers),
-        tuple(publications),
         tuple(gather_peers),
         tuple(publish_peers),
         counts,

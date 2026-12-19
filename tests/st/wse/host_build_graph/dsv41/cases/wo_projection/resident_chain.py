@@ -193,7 +193,7 @@ def run_resident_chain(work, *, platform="wsesim", chip_level=0, device_ids=(0, 
             third_run.wait(timeout=600)
             for entry in (first_entry, second_entry, third_entry):
                 worker.unregister(entry.handle)
-            assert second.dependencies == third.dependencies == ()
+            assert second.input_dependencies == third.input_dependencies == ()
             output = _collect(
                 third,
                 third_run,
