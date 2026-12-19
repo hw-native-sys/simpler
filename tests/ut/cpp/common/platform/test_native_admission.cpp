@@ -4671,6 +4671,55 @@ TEST_F(NativeAdmissionTest, UnscopedArenaSetupKeepsContextRegionBackingsDistinct
     EXPECT_EQ(control().successful_allocations - before, 3u);
 }
 
+TEST_F(NativeAdmissionTest, StagingPressurePreservesSharedRegionsWhenTheImageIsPerSlot) {
+    Runner runner;
+    // A mixed contract places only the image on the pipeline slot's bank.
+    const RegionBanks banks{0, 0, 2};
+    {
+        DeviceRunnerBase::PrepareWorkspaceScope scope(2, runner.begin_workspace(2));
+        ASSERT_EQ(runner.setup_static_arena(banks, 2 * kUnit, 2 * kUnit, 2 * kUnit), 0);
+        runner.note_run_resources_proven(2);
+    }
+    runner.note_workspace_run_fact(runner.direct_runs[2], Fact::NoDeviceSubmission);
+    runner.retire(2);
+    void *const heap = runner.arena_region_backing(banks.heap, 0);
+    void *const sm = runner.arena_region_backing(banks.sm, 1);
+    ASSERT_NE(heap, nullptr);
+    ASSERT_NE(sm, nullptr);
+
+    // The next prepare reserves its image before acquiring tensor staging.
+    int owner = 0;
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 2, banks.image, true));
+    EXPECT_LT(runner.admissible_run_resource_sets(), 3u);
+    EXPECT_FALSE(runner.set_run_resource_grant(1));
+    control().ceiling = control().bytes;
+    EXPECT_EQ(staging(runner, 2, kUnit), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(runner.arena_region_backing(banks.heap, 0), heap);
+    EXPECT_EQ(runner.arena_region_backing(banks.sm, 1), sm);
+    runner.rollback_run_plan(2);
+    runner.release_native_run_reservation(&owner);
+    runner.release_native_run_observation(&owner);
+}
+
+TEST_F(NativeAdmissionTest, StagingRetryPreservesTheSharedArena) {
+    Runner runner;
+    runner.use_inout_argument();
+    Attempt first(runner, 0, 1);
+    ASSERT_EQ(first.prepare(), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+    void *const image = runner.arena_region_backing(first.descriptor.arena_bank, 2);
+    ASSERT_NE(image, nullptr);
+    ASSERT_NE(runner.retained_temp_addr(0), 0u);
+
+    Attempt next(runner, 1, 2, 2 * kUnit);
+    control().fail_allocation = control().allocations + 1;
+    ASSERT_EQ(next.prepare(), 0);
+    EXPECT_GT(control().allocations, control().fail_allocation);
+    EXPECT_EQ(runner.retained_temp_addr(0), 0u);
+    EXPECT_EQ(runner.arena_region_backing(next.descriptor.arena_bank, 2), image);
+    EXPECT_TRUE(runner.arena_referenced(next.descriptor.arena_bank, 2));
+}
+
 TEST_F(NativeAdmissionTest, PerRegionBanksCommitEachRegionToItsOwnBank) {
     Runner runner;
     DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
@@ -6731,6 +6780,85 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     Attempt attempt(runner, 0, 94000);
     ASSERT_EQ(attempt.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, AdmissionAndStorageKeepThePreviousGrantOnFailure) {
+    struct GrantRunner : Runner {
+        GrantRunner() :
+            Runner(true, AdmissionMode::FixedGrant) {}
+        using Runner::auto_admission_;
+        // The arch tables are the last ordinary resource built before admission.
+        ArchRunResourceStaging build_arch_run_resources(size_t) override {
+            refuse_host_allocation_after = fail_after;
+            return {};
+        }
+        size_t fail_after{std::numeric_limits<size_t>::max()};
+    } runner;
+    ASSERT_TRUE(runner.set_run_resource_grant(2));
+    runner.enable_automatic_admission();
+    auto &admission = runner.auto_admission_;
+    RunResourceCost cost;
+    cost.heap_bytes = kUnit;
+    admission.note_proven(1, cost);
+    // Fail each admission allocation in turn, including the last one.
+    for (size_t i = 0; i < 3; ++i) {
+        runner.fail_after = i;
+        const bool replaced = runner.set_run_resource_grant(3);
+        refuse_host_allocation_after = std::numeric_limits<size_t>::max();
+        ASSERT_FALSE(replaced);
+        EXPECT_EQ(runner.run_resource_grant(), 2u);
+        EXPECT_EQ(admission.slots(), 2u);
+        EXPECT_EQ(admission.proven_cost(1).heap_bytes, kUnit);
+    }
+    runner.fail_after = std::numeric_limits<size_t>::max();
+    ASSERT_TRUE(runner.set_run_resource_grant(3));
+    EXPECT_EQ(admission.slots(), 3u);
+    EXPECT_FALSE(admission.proven(1));
+    auto run = std::make_shared<WorkspaceRun>();
+    admission.begin_plan(2, run, AutoAdmissionState::Phase::Staging);
+    EXPECT_FALSE(runner.set_run_resource_grant(1));
+    EXPECT_EQ(admission.plan(2).run, run);
+    admission.end_plan(2);
+    ASSERT_TRUE(runner.set_run_resource_grant(1));
+    EXPECT_EQ(admission.slots(), 1u);
+    EXPECT_EQ(runner.run_resource_grant(), 1u);
+}
+
+TEST_F(NativeAdmissionTest, StagingPressureReclaimsASlotAddedAfterAdmission) {
+    if (primary_entry_points() == nullptr) GTEST_SKIP() << "TMR commits its arena at initialization";
+    ColdKernelRunner runner(AdmissionMode::FixedGrant);
+    ASSERT_EQ(simpler_set_run_resource_grant_ctx(&runner, 2), 0);
+    control().loader_start_rc = 0;
+    const auto env = test_runtime_env();
+    const uint8_t binary = 1;
+    ASSERT_EQ(
+        simpler_init(
+            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
+            &binary, 1, &env, nullptr, 0
+        ),
+        0
+    );
+    ASSERT_EQ(simpler_enable_automatic_admission_ctx(&runner), 0);
+    ASSERT_EQ(simpler_set_run_resource_grant_ctx(&runner, 3), 0);
+    runner.use_inout_argument();
+    // Warm slot zero's per-slot metadata outside the staging budget.
+    Attempt warm(runner, 0, 94000, kUnit);
+    ASSERT_EQ(warm.prepare(), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, warm.storage), 0);
+    Attempt added(runner, 2, 94001, kUnit);
+    ASSERT_EQ(added.prepare(), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, added.storage), 0);
+    EXPECT_TRUE(runner.admission_proven_cost(2).any());
+    ASSERT_NE(runner.retained_temp_addr(2), 0u);
+    ASSERT_EQ(runner.retained_temp_addr(0), 0u);
+
+    // The larger allocation fits exactly after returning slot two's staging.
+    control().ceiling = control().bytes + kUnit;
+    Attempt next(runner, 0, 94002, 2 * kUnit);
+    ASSERT_EQ(next.prepare(), 0);
+    EXPECT_EQ(runner.retained_temp_addr(2), 0u);
+    EXPECT_FALSE(runner.admission_proven_cost(2).any());
+    EXPECT_NE(runner.retained_temp_addr(0), 0u);
 }
 
 TEST_F(NativeAdmissionTest, KernelSizingRefusalPrecedesAllocationAndAllowsInitRetry) {

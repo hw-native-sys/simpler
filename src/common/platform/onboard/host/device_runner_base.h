@@ -812,38 +812,6 @@ public:
     }
 
     /**
-     * Return the storage of every run-resource set nothing can reach, so a
-     * refused growth can ask again against what they held.
-     *
-     * The step between a refusal and its one retry. `reclaim_obsolete` alone
-     * releases only generations a region has *replaced*, and deliberately keeps
-     * a set's idle current backing so the next same-sized run reuses it — so
-     * without this a request fails beside storage it could have had: a set
-     * cached by an earlier run, with no consumer left, that no reclamation will
-     * ever offer.
-     *
-     * The decision is `RunResourceGrowth::trim_idle_sets`, which this reaches
-     * through `RunResourceEndpointView`; what this adds is the runner's own
-     * state — which slots and banks live runs hold, where each slot's staging
-     * is, and what each bank's regions are.
-     *
-     * @return sets whose storage was detached
-     */
-    std::size_t trim_idle_run_resources(uint32_t requesting_slot);
-
-    /**
-     * One growth attempt, then the trim and the reclaim, then exactly one more.
-     *
-     * `attempt` is the caller's own allocation — a staging acquire or a whole
-     * bank's staged transaction — reported as served, refused, or refused by a
-     * degraded ledger. `rollback_before_retry` is for an attempt that stages
-     * storage it must hand back before the trim can see it.
-     */
-    GrowthAttempt grow_with_one_retry(
-        uint32_t requesting_slot, bool rollback_before_retry, GrowthAttempt (*attempt)(void *ctx), void *ctx
-    );
-
-    /**
      * Record that a run on this slot completed its resource commit.
      *
      * The slot becomes an admission target and the context's growth permission
@@ -2324,14 +2292,15 @@ protected:
         RegionBanks banks;
     };
 
-    /**
-     * This runner's answers to the questions a growth under pressure asks.
-     *
-     * Defined in the implementation: it holds only lookups into members this
-     * class already owns, and the policy built on them belongs to
-     * `RunResourceGrowth`, which is reachable without the device SDK.
-     */
-    class RunResourceEndpointView;
+    void reclaim_after_refusal(uint32_t requesting_slot);
+
+    template <typename Attempt>
+    GrowthAttempt grow_with_one_retry(uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt) {
+        return RunResourceGrowth(workspace_, auto_admission_)
+            .attempt_with_one_retry(rollback_before_retry, attempt, [this, requesting_slot] {
+                reclaim_after_refusal(requesting_slot);
+            });
+    }
 
     /**
      * Record that a bank region has given up the block at `base`.

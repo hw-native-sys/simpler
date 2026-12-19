@@ -138,6 +138,25 @@ public:
         enabled_ = true;
     }
 
+    // An idle context can replace its grant before the first run. Each
+    // proof belongs to the storage installed with that grant.
+    bool replace_grant(size_t granted) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return true;
+        if (token_owner_ != kNoOwner || std::any_of(plans_.begin(), plans_.end(), [](const SlotPlan &plan) {
+                return plan.phase != Phase::None || plan.wait_owner != nullptr;
+            }))
+            return false;
+
+        std::vector<SlotPlan> plans(granted);
+        std::vector<bool> proven(granted);
+        std::vector<RunResourceCost> costs(granted);
+        plans_.swap(plans);
+        proven_.swap(proven);
+        proven_cost_.swap(costs);
+        return true;
+    }
+
     // Fixed grants need the same attempt ownership without growth or admission proofs.
     void ensure_plan_slots(size_t granted) {
         std::scoped_lock lk(mu_);
@@ -183,9 +202,23 @@ public:
      */
     void clear_proven(uint32_t slot) {
         std::scoped_lock lk(mu_);
-        if (slot >= proven_.size()) return;
-        proven_[slot] = false;
-        proven_cost_[slot] = RunResourceCost{};
+        clear_proven_locked(slot);
+    }
+
+    // The caller guards reservations and publications. Keep the plan and
+    // proof stable while detach checks the workspace for remaining readers.
+    // As in consume_finished_holder, admission precedes the ledger lock.
+    template <typename Detach>
+    std::size_t trim_idle_staging(uint32_t requester, const std::vector<bool> &reserved, Detach detach) {
+        std::scoped_lock lk(mu_);
+        std::size_t count = 0;
+        for (uint32_t slot = 0; slot < reserved.size() && slot < plans_.size(); ++slot) {
+            if (slot == requester || reserved[slot] || plans_[slot].phase != Phase::None) continue;
+            if (!detach(slot)) continue;
+            clear_proven_locked(slot);
+            ++count;
+        }
+        return count;
     }
 
     bool proven(uint32_t slot) const {
@@ -484,6 +517,12 @@ private:
             if (!contains(plan.consumed, holder)) return true;
         }
         return false;
+    }
+
+    void clear_proven_locked(uint32_t slot) {
+        if (slot >= proven_.size()) return;
+        proven_[slot] = false;
+        proven_cost_[slot] = RunResourceCost{};
     }
 
     uint32_t proven_prefix_locked() const {

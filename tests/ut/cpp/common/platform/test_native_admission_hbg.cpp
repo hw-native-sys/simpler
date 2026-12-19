@@ -514,7 +514,7 @@ TEST_F(NativeAdmissionTest, CallbackExceptionUnwindsOuterOwnershipAndAllowsTheNe
     EXPECT_EQ(outer_runner.workspace_live_consumers(), 1u);
 }
 
-TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingItsIdleBank) {
+TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerAcrossStagingPressure) {
     Runner runner;
     runner.use_inout_argument();
     Attempt warmup(runner, 2, 10);
@@ -528,7 +528,8 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
     Attempt outer(runner, 1, 20, 2 * kUnit);
     Attempt warm_consumer(runner, 2, 30);
     bool entered = false;
-    ASSERT_NE(runner.retained_temp_addr(2), 0u);
+    const auto warm_staging = runner.retained_temp_addr(2);
+    ASSERT_NE(warm_staging, 0u);
     callback_hook = [&] {
         entered = true;
         const auto allocations = control().allocations;
@@ -547,16 +548,26 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
         EXPECT_EQ(runner.pooled_heap(2), idle_heap);
         EXPECT_EQ(runner.arena_region_backing(warmup.descriptor.arena_bank, 2), idle_image);
         if (rc == 0) EXPECT_EQ(simpler_finalize_run(&runner, warm_consumer.storage), 0);
-        // Exercise pressure reclamation while the outer run reserves bank zero.
-        EXPECT_GT(runner.trim_idle_run_resources(outer.descriptor.pipeline_slot), 0u);
+        EXPECT_EQ(runner.retained_temp_addr(2), warm_staging);
     };
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(entered);
     EXPECT_EQ(runner.arena_region_backing(2, 0), nullptr);
     EXPECT_EQ(runner.arena_region_backing(outer.descriptor.arena_bank, 2), idle_image);
-    EXPECT_EQ(runner.retained_temp_addr(2), 0u);
+    EXPECT_EQ(runner.retained_temp_addr(2), warm_staging);
     EXPECT_TRUE(runner.arena_referenced(outer.descriptor.arena_bank, 2));
     ASSERT_EQ(simpler_finalize_run(&runner, outer.storage), 0);
+
+    // Force a staging refusal to withdraw the rejected contender's
+    // cached address. The next prepare on that slot must bind fresh storage.
+    Attempt larger(runner, 3, 40, 4 * kUnit);
+    control().fail_allocation = control().allocations + 1;
+    ASSERT_EQ(larger.prepare(), 0);
+    EXPECT_GT(control().allocations, control().fail_allocation);
+    EXPECT_EQ(runner.retained_temp_addr(2), 0u);
+    EXPECT_EQ(runner.pooled_heap(2), idle_heap);
+    EXPECT_EQ(runner.arena_region_backing(larger.descriptor.arena_bank, 2), idle_image);
+    ASSERT_EQ(simpler_finalize_run(&runner, larger.storage), 0);
     ASSERT_EQ(warm_consumer.prepare(), 0);
     EXPECT_NE(runner.retained_temp_addr(2), 0u);
     EXPECT_TRUE(runner.arena_referenced(warm_consumer.descriptor.arena_bank, 2));

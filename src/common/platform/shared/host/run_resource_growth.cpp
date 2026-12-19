@@ -11,17 +11,8 @@
 
 #include "host/run_resource_growth.h"
 
-#include <vector>
-
 #include "common/unified_log.h"
 #include "runtime_c_api.h"
-
-namespace {
-
-/** Regions one arena bank publishes. */
-constexpr std::size_t kBankRegionCount = static_cast<std::size_t>(WorkspaceManager::ArenaRegion::kCount);
-
-}  // namespace
 
 int RunResourceGrowth::claim_permission(
     uint32_t slot, const WorkspaceManager::Run &run, AutoAdmissionState::Phase phase
@@ -58,96 +49,17 @@ bool RunResourceGrowth::still_blocked(uint32_t slot, AutoAdmissionState::Phase p
 }
 
 void RunResourceGrowth::rollback_claims() {
-    ::rollback_workspace_claims(ledger_, [](void *base) {
-        LOG_ERROR("workspace rollback: the ledger no longer holds %p, which this transaction claimed", base);
-    });
-}
-
-std::size_t RunResourceGrowth::trim_idle_sets(uint32_t requesting_slot) {
-    const std::size_t granted = endpoint_.begin_trim();
-    if (granted == 0) return 0;
-
-    // A parked plan has given its attempt's references back and released its
-    // reservation, yet its saved plan still describes the bank it was
-    // committing into — and which bank that is cannot be read from a slot that
-    // holds no reservation. One such plan therefore withdraws the arena trim
-    // for every bank. The staging trim stays per slot, where the plan's own
-    // slot is what excludes it.
-    bool arena_trim_available = true;
-    for (std::size_t slot = 0; slot < granted; ++slot) {
-        const uint32_t id = static_cast<uint32_t>(slot);
-        if (endpoint_.plan_live(id) && !endpoint_.slot_reserved(id)) arena_trim_available = false;
-    }
-
-    std::vector<TrimmableRunResourceSet> rows(granted);
-    std::vector<std::array<ArenaRegionRequest, kBankRegionCount>> requests(granted);
-    for (std::size_t slot = 0; slot < granted; ++slot) {
-        const uint32_t id = static_cast<uint32_t>(slot);
-        TrimmableRunResourceSet &row = rows[slot];
-        row.slot = id;
-        // Busy is decided by what holds a set, never by what its blocks look
-        // like: a live run's set is unreferenced in the window between its
-        // facts, and the asking set must keep everything it already had.
-        row.busy = id == requesting_slot || endpoint_.slot_reserved(id) || endpoint_.plan_live(id);
-        if (row.busy) continue;
-        row.staging = endpoint_.staging_backing(id);
-        if (!arena_trim_available || endpoint_.bank_reserved(id)) continue;
-        const std::size_t region_count = endpoint_.arena_release_requests(id, requests[slot].data(), kBankRegionCount);
-        if (region_count == 0) continue;
-        row.arena = requests[slot].data();
-        row.arena_count = region_count;
-    }
-
-    RunResourceEndpoint &endpoint = endpoint_;
-    const RunResourceTrimOutcome outcome = trim_idle_run_resource_sets(
-        ledger_, rows.data(), rows.size(),
-        [&endpoint](uint32_t slot) {
-            // The slot stops naming the block before anything frees it, so no
-            // released address stays published. Its contents are not needed: a
-            // staging block is written by the run that grows it, and the next
-            // run on this slot grows its own from nothing.
-            endpoint.release_staging_backing(slot);
-        },
-        [&endpoint](uint32_t slot) {
-            // The proof was that a run's resources could be held here, and they
-            // no longer are. A set offered on the strength of storage that has
-            // been given back would admit a run with nothing behind it.
-            endpoint.withdraw_run_resource_proof(slot);
+    if (!AutoAdmissionState::has_claim_scope()) return;
+    // Only the failed transaction's claims go back. The run may still need
+    // its input staging to resume a parked plan, and previously published
+    // arena regions keep their ownership across the failed attempt.
+    auto &claims = AutoAdmissionState::claims();
+    for (auto it = claims.rbegin(); it != claims.rend(); ++it) {
+        if (!ledger_.release_ref(it->base, it->run, !it->was_region_backing)) {
+            LOG_ERROR("workspace rollback: the ledger no longer holds %p, which this transaction claimed", it->base);
         }
-    );
-    if (outcome.sets_trimmed != 0) {
-        LOG_INFO(
-            "run resources: slot %u took back %zu idle set(s) — %zu staging block(s) and %zu arena region(s), %llu "
-            "bytes — before asking again",
-            requesting_slot, outcome.sets_trimmed, outcome.staging_blocks, outcome.arena_regions,
-            static_cast<unsigned long long>(outcome.bytes_detached)
-        );
     }
-    return outcome.sets_trimmed;
-}
-
-GrowthAttempt RunResourceGrowth::attempt_with_one_retry(
-    uint32_t requesting_slot, bool rollback_before_retry, GrowthAttempt (*attempt)(void *ctx), void *ctx
-) {
-    if (attempt == nullptr) return GrowthAttempt::Degraded;
-    GrowthAttempt outcome = attempt(ctx);
-    if (outcome != GrowthAttempt::Refused && outcome != GrowthAttempt::SpaceReturned) return outcome;
-    if (!admission_.enabled()) {
-        // Fixed grants may relinquish unused split staging. Their arena and configured sets remain published.
-        size_t freed_bytes = 0;
-        if (ledger_.reclaim_unused_staging(freed_bytes) != 0) return GrowthAttempt::Degraded;
-        if (freed_bytes == 0 && outcome != GrowthAttempt::SpaceReturned) return outcome;
-        if (rollback_before_retry) rollback_claims();
-        return attempt(ctx);
-    }
-    // Give back what this attempt claimed, take back the sets nothing can
-    // reach, reclaim what this endpoint has provably finished with — which
-    // includes both the blocks the rollback just made recoverable and the sets
-    // the trim detached — and ask exactly once more.
-    if (rollback_before_retry) rollback_claims();
-    (void)trim_idle_sets(requesting_slot);
-    (void)endpoint_.reclaim_obsolete();
-    return attempt(ctx);
+    claims.clear();
 }
 
 int RunResourceGrowth::report_refusal(

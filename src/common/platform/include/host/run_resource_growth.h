@@ -15,61 +15,7 @@
 #include <cstdint>
 
 #include "host/auto_admission.h"
-#include "host/run_resource_trim.h"
 #include "host/workspace_manager.h"
-
-/**
- * What a growth under pressure needs to know about its endpoint.
- *
- * The device runner owns every one of these and decides none of them: each is a
- * fact it can report — which sets a live run holds, where a slot's staging is,
- * what a bank's regions are — while the decisions built on them live in
- * `RunResourceGrowth`. That split is the point: the runner's own translation
- * unit needs the device SDK and is therefore not reachable by a unit test, so
- * the decisions sit on this side of the boundary where they can be driven
- * directly, and the runner keeps only the answers nothing else can give.
- */
-class RunResourceEndpoint {
-public:
-    virtual ~RunResourceEndpoint() = default;
-
-    /** Release idle scratch, snapshot current reservations and return the number of sets to inspect. */
-    virtual std::size_t begin_trim() = 0;
-
-    /** Whether a live run holds this set's slot. */
-    virtual bool slot_reserved(uint32_t slot) const = 0;
-
-    /**
-     * Whether a live run holds this set's arena bank.
-     *
-     * Asked separately from the slot because a runtime whose arena is shared
-     * resolves every slot to one bank: a run in another slot is then what makes
-     * this bank unavailable, and the slot's own occupancy says nothing about it.
-     */
-    virtual bool bank_reserved(uint32_t slot) const = 0;
-
-    /** Whether a saved plan would resume into this set. */
-    virtual bool plan_live(uint32_t slot) const = 0;
-
-    /** The slot's current input-staging backing, or null when it has none. */
-    virtual void *staging_backing(uint32_t slot) const = 0;
-
-    /** Stop naming the slot's staging backing. Called before any release. */
-    virtual void release_staging_backing(uint32_t slot) = 0;
-
-    /**
-     * Fill this set's arena region requests, each asking for zero bytes.
-     *
-     * @return regions written, or 0 when this set has no arena of its own
-     */
-    virtual std::size_t arena_release_requests(uint32_t slot, ArenaRegionRequest *out, std::size_t capacity) = 0;
-
-    /** Withdraw the proof that a run's resources can be held in this set. */
-    virtual void withdraw_run_resource_proof(uint32_t slot) = 0;
-
-    /** Release every obsolete generation whose consumers are finished. */
-    virtual int reclaim_obsolete() = 0;
-};
 
 /** What one growth attempt produced. */
 enum class GrowthAttempt : uint8_t {
@@ -95,24 +41,12 @@ inline GrowthAttempt classify_growth_refusal(WorkspaceManager::AcquireRefusal wh
     return GrowthAttempt::Failed;
 }
 
-/**
- * The decisions a growth under allocator pressure makes, in one place.
- *
- * Three of them, and they are separate because they answer to different owners:
- * who may grow (one permission per endpoint), what a refused plan may wait for
- * (an immutable set of launched consumer identities), and what storage is safe
- * to take back before asking again (every set nothing can reach).
- *
- * Holds references and no state of its own, so a caller constructs one around a
- * call rather than keeping one: the state is the ledger's, the admission
- * state's and the endpoint's.
- */
+/** The ledger tracks consumers. Admission owns the growth token and parked plans. */
 class RunResourceGrowth {
 public:
-    RunResourceGrowth(WorkspaceManager &ledger, AutoAdmissionState &admission, RunResourceEndpoint &endpoint) :
+    RunResourceGrowth(WorkspaceManager &ledger, AutoAdmissionState &admission) :
         ledger_(ledger),
-        admission_(admission),
-        endpoint_(endpoint) {}
+        admission_(admission) {}
 
     /**
      * Open or re-enter this slot's plan and take the endpoint's growth
@@ -128,28 +62,24 @@ public:
     /** Give back every reference this thread's abandoned transaction took. */
     void rollback_claims();
 
-    /**
-     * Return the storage of every run-resource set nothing can reach.
-     *
-     * @return sets whose storage was detached
-     */
-    std::size_t trim_idle_sets(uint32_t requesting_slot);
-
-    /**
-     * One growth attempt, then the trim and the reclaim, then exactly one more.
-     *
-     * The whole retry policy: a refusal is answered by returning storage the
-     * endpoint provably does not need and asking again once — never by a loop,
-     * and never at all when the ledger is degraded, because nothing it
-     * publishes can change.
-     *
-     * `rollback_before_retry` is for a caller whose attempt stages storage it
-     * must hand back before the trim can see it; a single-allocation attempt
-     * that already left nothing behind passes false.
-     */
-    GrowthAttempt attempt_with_one_retry(
-        uint32_t requesting_slot, bool rollback_before_retry, GrowthAttempt (*attempt)(void *ctx), void *ctx
-    );
+    // A refused transaction returns its staged claims before automatic
+    // admission reclaims idle staging and obsolete workspace generations.
+    template <typename Attempt, typename Reclaim>
+    GrowthAttempt attempt_with_one_retry(bool rollback_before_retry, Attempt attempt, Reclaim reclaim) {
+        const GrowthAttempt outcome = attempt();
+        if (outcome != GrowthAttempt::Refused && outcome != GrowthAttempt::SpaceReturned) return outcome;
+        if (admission_.enabled()) {
+            if (rollback_before_retry) rollback_claims();
+            reclaim();
+        } else {
+            // Fixed grants may relinquish unused split staging.
+            std::size_t freed_bytes = 0;
+            if (ledger_.reclaim_unused_staging(freed_bytes) != 0) return GrowthAttempt::Degraded;
+            if (freed_bytes == 0 && outcome != GrowthAttempt::SpaceReturned) return outcome;
+            if (rollback_before_retry) rollback_claims();
+        }
+        return attempt();
+    }
 
     /**
      * Turn a refused growth into a bounded wait on named consumers, into a
@@ -170,5 +100,4 @@ public:
 private:
     WorkspaceManager &ledger_;
     AutoAdmissionState &admission_;
-    RunResourceEndpoint &endpoint_;
 };
