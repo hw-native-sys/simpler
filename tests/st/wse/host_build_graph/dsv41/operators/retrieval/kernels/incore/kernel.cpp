@@ -26,7 +26,7 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     const unsigned start = meta[0], ratio = meta[1], pages = meta[2], padded = meta[3], local_k = meta[4],
                    local_b = meta[5], token = meta[6], stripe = meta[7], capacity = meta[9];
     const unsigned pe = get_pe_id(), device = meta[10];
-    const bool publish_fa = meta[11];
+    const bool cutoff_last = meta[11];
     auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, args[9] + pe);
     const auto *keys = scan_tensor<peer::Endpoint>(args[5]);
@@ -54,9 +54,8 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
         reinterpret_cast<int32_t *>(arena + received_offset(padded, capacity, local_k, local_b)),
         reinterpret_cast<int32_t *>(arena + selected_offset(padded, capacity, local_k, local_b)),
         reinterpret_cast<int32_t *>(arena + block_output_offset(padded, capacity, local_k, local_b)), key_group,
-        scale_group, lane, block, !publish_fa, cand_pool
+        scale_group, lane, block, cutoff_last, cand_pool
     );
-    if (!publish_fa) return;
     const uint64_t root_address =
         meta[16] + selected_offset(padded, capacity, local_k, local_b) - summary_offset(padded, capacity);
     const uint64_t output = stripe ? received_offset(padded, capacity, local_k, local_b) :

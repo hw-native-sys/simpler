@@ -28,8 +28,11 @@ Linked Q binds either a local 2176-byte record with zero stride or an
 eight-row view with a 2176-byte token stride. The local weight row
 contains 32 scaled BF16 values.
 
-`RetrievalMode.C2` runs Top-K with `cutoff_last=true` and retains the
-selection on each query root, including in `ratio_one_history_16401`.
+`RetrievalMode.C2` runs Top-K with `cutoff_last=true`, including in
+`ratio_one_history_16401`. After the root's four PEs finish writing the
+selection, all 15 Cores of the query participate in a Gather within the scan
+entry. The first ten stripes each receive an identical local I32[1, 513]
+`selection_fa` header. The original header is also exported from the root.
 The [scan placement](../common/tensor-shapes.md#retrieval-scan-and-selection)
 follows the query endpoints when projection and retrieval run together.
 When requested, `scan_scores` exposes BF16 [max(16, padded),8] per stripe.
@@ -43,6 +46,7 @@ The following device final-state views are for `fixed_batch`. Shapes include the
 | Final-state tensor | Observed shape per owner | dtype | Physical owner |
 | ------------------ | ------------------------ | ----- | -------------- |
 | `selected_positions` | `[1, 2052]` | u8 | 0,3,30,33,60,63,90,93 |
+| `selection_fa` | `[1, 513]` | i32 | Columns 0, 1, 3 and 4 of each reticle |
 | `scan_weights` | `[1, 32]` | bf16 | 0–119 |
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/retrieval/kernels/orchestration/deploy.py)

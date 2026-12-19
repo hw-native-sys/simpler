@@ -53,9 +53,11 @@ at logical positions starting at `index_start // 2`. The writeback copies
 The default quantization uses adjacent RoPE then MXFP4 RNE. Any nonempty
 history must use the same `index_cache_basis`.
 
-Retrieval starts after every cache write has completed. The eight selection
-roots finish before 80 FA owners receive the 2052-byte headers and start
-attention. See [task completion](../../common/tensor-shapes.md#task-completion).
+Retrieval starts after every cache write has completed. The Scan entry
+copies each root's 2052-byte header to ten local `selection_fa` endpoints on
+the same reticle. Attention binds those endpoints directly and reads the
+compressed KV by page table. The root headers provide the selections for L3.
+See [task completion](../../common/tensor-shapes.md#task-completion).
 
 ## L14 `with_engram`
 
