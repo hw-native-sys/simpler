@@ -121,7 +121,7 @@ extern "C" {
  * =========================================================================== */
 int register_callable_impl(const ChipCallable *callable, const HostApi *api, CallableArtifacts *out);
 // Runtimes with a persistent instance construct it once the worker owns its storage.
-int runtime_initialize_worker(const HostApi *, const RuntimeEnv *) __attribute__((weak));
+int runtime_initialize_worker(const HostApi *, const WorkerLayout *) __attribute__((weak));
 /**
  * Perform the device write a run's bind prepared.
  *
@@ -807,7 +807,8 @@ int simpler_init(
 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
-    if (const int status = validate_program_init_capacity(env); status != 0) return status;
+    WorkerLayoutPtr layout;
+    if (const int status = resolve_program_layout(env, layout); status != 0) return status;
 
     SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
 
@@ -851,7 +852,7 @@ int simpler_init(
         runner->set_executors(std::move(aicpu_vec), std::move(aicore_vec));
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
-            rc = runtime_initialize_worker(&api, &env);
+            rc = runtime_initialize_worker(&api, layout.get());
         }
         if (rc != 0) return rc;
     } catch (...) {
@@ -860,7 +861,7 @@ int simpler_init(
     // No CANN dlog on sim. ChipWorker bound this module's logger to the
     // process-owned state before calling simpler_init.
 
-    runner->complete_program_init(env);
+    runner->complete_program_init(std::move(layout));
     return 0;
 }
 
@@ -1231,11 +1232,7 @@ int simpler_prepare_run(
 
         {
             STRACE("chip.run.bind");
-            const RuntimeEnv &env = runner->runtime_env();
-            rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
-                env.ring_dep_pool
-            );
+            rc = runner->bind_callable_to_runtime(*state->runtime, callable_id, &state->host_api, args);
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
         // The bind prepared this run's device image into staging the slot owns;

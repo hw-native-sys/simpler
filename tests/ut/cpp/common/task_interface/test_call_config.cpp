@@ -43,7 +43,6 @@ TEST(RuntimeEnv, DefaultsAreUnset) {
         EXPECT_EQ(env.ring_heap[r], 0u);
         EXPECT_EQ(env.ring_dep_pool[r], 0u);
     }
-    EXPECT_FALSE(env.any());
     EXPECT_NO_THROW(env.validate());
 }
 
@@ -136,7 +135,6 @@ TEST(RuntimeEnv, ValidRingSizesPass) {
     env.ring_task_window[2] = 1024;
     env.ring_heap[2] = 1536 * 1024 * 1024ull;
     env.ring_dep_pool[2] = 1024;
-    EXPECT_TRUE(env.any());
     EXPECT_NO_THROW(env.validate());
 }
 

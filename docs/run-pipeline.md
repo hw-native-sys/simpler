@@ -89,7 +89,9 @@ heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
 of equal capacity.
 
 TMR declares its GM heap, shared-memory rings and runtime arena as scratch.
-The worker creates the initial instance before accepting calls. An
+The worker resolves all ring capacities and relative arena offsets once at
+initialization, before it creates the first instance. Program and Kernel binds
+use that layout to acquire storage for the selected bank. An
 independent model may need a separate instance. For each new allocation the
 host passes the layout and addresses through a single RTS control command.
 The AICPU initializes the arena and shared memory in place. Every invocation

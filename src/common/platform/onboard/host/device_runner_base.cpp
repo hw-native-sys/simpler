@@ -3617,8 +3617,7 @@ uint64_t DeviceRunnerBase::callable_hash(int32_t callable_id) const {
 // runner instead of returning them across the c_api boundary.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    const uint64_t *ring_dep_pool
+    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 );
 
 int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const void *args) const {
@@ -3647,8 +3646,7 @@ static void bind_runtime_input_cache_proofs(RuntimeType &runtime, const std::vec
 }
 
 int DeviceRunnerBase::bind_callable_to_runtime(
-    Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args, const uint64_t *ring_task_window,
-    const uint64_t *ring_heap, const uint64_t *ring_dep_pool
+    Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args
 ) {
     // Clear before anything else, including before the registry lookup: an id
     // that is gone is exactly the case where the reference still standing names
@@ -3692,7 +3690,7 @@ int DeviceRunnerBase::bind_callable_to_runtime(
     return bind_callable_to_runtime_impl(
         &runtime, api, reinterpret_cast<const ChipStorageTaskArgs *>(orch_args), state.host_orch_func_ptr,
         state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
-        ring_task_window, ring_heap, ring_dep_pool
+        worker_layout_.get()
     );
 }
 

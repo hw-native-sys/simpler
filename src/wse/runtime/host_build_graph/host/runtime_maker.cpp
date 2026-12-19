@@ -59,6 +59,7 @@
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
+#include "host_build_graph/host/worker_capacity.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
 #include "../../../../common/runtime_status/error_log.h"
@@ -92,9 +93,6 @@ static_assert(
     "host-side C API codes must stay below the negation of every latched device code"
 );
 
-// Kernel-mode contract declaration; WSE validates but does not support kernel mode.
-static constexpr uint32_t kKernelPipelineDepth = 2;
-
 extern "C" const PipelineContract *get_pipeline_contract(void) {
     // Host orchestration materializes this run's own graph into the image it
     // uploads, so every device-resident region carries per-run content.
@@ -119,20 +117,6 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
         },
     };
     return &contract;
-}
-
-extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
-    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
-    // The graph and its heap are sized by each bind's host orchestration.
-    // Init declares their bank topology, without claiming a fixed capacity.
-    //
-    // The bank topology is the program declaration's; the depth is not. A
-    // kernel context's capacity is `kKernelPipelineDepth` whatever the program
-    // path supports, so the two move independently.
-    *out = *get_pipeline_contract();
-    out->pipeline_depth = kKernelPipelineDepth;
-    return 0;
 }
 
 extern "C" int concurrent_native_prepare_supported_impl(void) {
@@ -305,54 +289,37 @@ record_bind_phase(HostPhaseKind kind, const BindPhaseMark &mark, const char *att
     );
 }
 
-// Bind can receive packed arrays. Copy the first entry without assuming alignment.
-static uint64_t read_ring_override(const uint64_t *base) {
-    if (base == nullptr) {
-        return 0;
-    }
-    uint64_t value;
-    std::memcpy(&value, base, sizeof(value));
-    return value;
-}
+struct WorkerLayout {
+    uint64_t task_capacity{};
+};
 
-static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
-    const uint64_t override_value = read_ring_override(ring_task_window);
-    *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
-
-    // A sub-task encodes its parent in a fixed-width field. A larger table
-    // could silently truncate the parent id.
-    if (*task_capacity < 1 || *task_capacity > static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM)) {
-        LOG_ERROR(
-            "ring_task_window=%" PRIu64 " must be in [1, %d]: a modular task's local id has to fit the parent field "
-            "of the sub-task ids it mints",
-            *task_capacity, TaskId::GLOBAL_TASK_MAX_NUM
-        );
-        return false;
-    }
-    // A slot state reaches its payload and descriptor through a 32-bit
-    // self-relative delta, so every pair of addresses in the shared-memory
-    // image must be within INT32_MAX of each other.
-    const uint64_t sm_bytes = sm_layout::segment_offsets(*task_capacity).end;
-    if (sm_bytes > static_cast<uint64_t>(INT32_MAX)) {
-        LOG_ERROR(
-            "ring_task_window=%" PRIu64 " needs a %" PRIu64 "-byte shared memory image, past the %d-byte limit "
-            "a slot state's self-relative payload/descriptor delta can span",
-            *task_capacity, sm_bytes, INT32_MAX
-        );
-        return false;
-    }
-
-    return true;
-}
-
-extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
-    uint64_t task_capacity;
-    if (runtime_env == nullptr || !resolve_graph_task_capacity(runtime_env->ring_task_window, &task_capacity)) {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-    if (read_ring_override(runtime_env->ring_heap) != 0) {
+static bool resolve_graph_layout(const RuntimeEnv &env, WorkerLayout &layout) {
+    if (env.ring_heap[0] != 0) {
         LOG_WARN("%s", "WSE ignores ring_heap and sizes its graph heap after orchestration");
     }
+    return simpler::hbg::resolve_graph_task_capacity(env.ring_task_window[0], &layout.task_capacity);
+}
+
+// WSE validates the Kernel topology without supporting Kernel execution.
+static PipelineContract graph_kernel_contract() {
+    PipelineContract contract = *get_pipeline_contract();
+    contract.pipeline_depth = 2;
+    return contract;
+}
+
+int resolve_worker_layout_impl(const RuntimeEnv &env, WorkerLayoutPtr &layout, PipelineContract *kernel_contract) {
+    auto candidate = std::make_shared<WorkerLayout>();
+    if (!resolve_graph_layout(env, *candidate)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (kernel_contract) *kernel_contract = graph_kernel_contract();
+    layout = std::move(candidate);
+    return 0;
+}
+
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    WorkerLayout layout;
+    if (!runtime_env || !resolve_graph_layout(*runtime_env, layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *out = graph_kernel_contract();
     return 0;
 }
 
@@ -1397,11 +1364,11 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 // Returns zero on success; publication and output delivery are separate operations.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window,
-    [[maybe_unused]] const uint64_t *ring_heap, [[maybe_unused]] const uint64_t *ring_dep_pool,
+    const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
     uint32_t device_id
 ) {
+    if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1455,10 +1422,7 @@ extern "C" int bind_callable_to_runtime_impl(
         }
     });
 
-    uint64_t task_capacity = 0;
-    if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
+    const uint64_t task_capacity = worker_layout->task_capacity;
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
     ChipStorageTaskArgs device_args;

@@ -4901,7 +4901,8 @@ TEST_F(NativeAdmissionTest, ShippedArenaTopologiesAreServiceable) {
     EXPECT_EQ(heap->resource_class, hbg ? PTO_PIPELINE_POOLED_SCRATCH : PTO_PIPELINE_SCRATCH);
     EXPECT_EQ(pipeline_resource_banks_for_slot(*program, 1).image, 0u);
     PipelineContract kernel{};
-    ASSERT_EQ(build_kernel_pipeline_contract_impl(&runner.runtime_env(), &kernel), 0);
+    const auto env = test_runtime_env();
+    ASSERT_EQ(build_kernel_pipeline_contract_impl(&env, &kernel), 0);
     EXPECT_TRUE(is_valid_pipeline_contract(&kernel, SIMPLER_MODE_KERNEL));
     EXPECT_TRUE(has_serviceable_arena_topology(kernel));
     EXPECT_EQ(kernel.resource_count, hbg ? 4u : 6u);
@@ -6684,6 +6685,7 @@ TEST_F(NativeAdmissionTest, ProgramRefusesCallerOwnedPreparation) {
 
 class ColdKernelRunner : public PmuCaptureRunner {
 public:
+    const WorkerLayout *layout() const { return worker_layout_.get(); }
     void set_test_signature(std::vector<ArgDirection> signature) { callables_.at(1).signature = std::move(signature); }
     int reserve_metadata(uint32_t slot, size_t bytes) {
         Runtime runtime;
@@ -6692,6 +6694,8 @@ public:
     explicit ColdKernelRunner(AdmissionMode mode = AdmissionMode::Automatic) :
         PmuCaptureRunner(mode) {
         device_id_ = -1;
+        worker_layout_.reset();
+        kernel_contract_ = {};
         // Real Kernel init registers its binary; the PMU fixture's token is not one.
         aicore_bin_handle_ = nullptr;
     }
@@ -6761,6 +6765,7 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     ASSERT_NO_THROW(env.validate());
     const auto allocations = control().allocations;
     EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.layout(), nullptr);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(control().stream_create_calls, 0u);
     EXPECT_EQ(runner.device_id(), -1);
@@ -6769,9 +6774,11 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     env = test_runtime_env();
     env.ring_task_window[0] = 8;
     ASSERT_EQ(initialize(), 0);
+    const auto *layout = runner.layout();
+    ASSERT_NE(layout, nullptr);
     env.ring_task_window[0] = 0;
     EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_EQ(runner.runtime_env().ring_task_window[0], 8u);
+    EXPECT_EQ(runner.layout(), layout);
     if (primary_entry_points() == nullptr) {
         EXPECT_EQ(runner.bank_region_size(0, 0), test_heap_capacity() * RUNTIME_ENV_RING_COUNT);
     } else {
@@ -6779,6 +6786,7 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     }
     Attempt attempt(runner, 0, 94000);
     ASSERT_EQ(attempt.prepare(), 0);
+    EXPECT_EQ(runner.layout(), layout);
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 }
 
@@ -6881,6 +6889,7 @@ TEST_F(NativeAdmissionTest, KernelSizingRefusalPrecedesAllocationAndAllowsInitRe
     const auto allocations = control().allocations;
     const auto uploads = control().uploads.size();
     EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.layout(), nullptr);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(control().uploads.size(), uploads);
     EXPECT_EQ(runner.device_id(), -1);
@@ -6891,10 +6900,12 @@ TEST_F(NativeAdmissionTest, KernelSizingRefusalPrecedesAllocationAndAllowsInitRe
     env.ring_heap[0] = 2 * kUnit;
     ASSERT_EQ(initialize(), 0);
     env.ring_heap[0] = 0;
-    EXPECT_EQ(runner.runtime_env().ring_heap[0], 2 * kUnit);
+    const auto *layout = runner.layout();
+    ASSERT_NE(layout, nullptr);
     const auto *heap = find_pipeline_resource(runner.kernel_contract(), PTO_PIPELINE_GM_HEAP);
     ASSERT_NE(heap, nullptr);
     EXPECT_EQ(heap->bytes_per_copy, 5 * kUnit);
+    EXPECT_EQ(runner.bank_region_size(0, 0), heap->bytes_per_copy);
     ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
     for (const bool caller_owned : {false, true}) {
         SCOPED_TRACE(caller_owned);
@@ -6902,6 +6913,7 @@ TEST_F(NativeAdmissionTest, KernelSizingRefusalPrecedesAllocationAndAllowsInitRe
         use_caller_preparation(attempt);
         attempt.caller_owned = caller_owned;
         ASSERT_EQ(attempt.prepare(), 0);
+        EXPECT_EQ(runner.layout(), layout);
         EXPECT_EQ(runner.bank_region_size(0, 0), 5 * kUnit);
         ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
         EXPECT_TRUE(attempt.empty());
@@ -7093,6 +7105,8 @@ TEST_F(NativeAdmissionTest, KernelRuntimeAllocationFailureRetainsEarlierGrantedB
     constexpr uint32_t grant = 3;
     control().fail_allocation = 2;
     EXPECT_EQ(initialize_cold_kernel_runner(runner, grant), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.layout(), nullptr);
+    EXPECT_EQ(runner.kernel_contract().resource_count, 0u);
     EXPECT_EQ(runner.kernel_execution_state().phase(), KernelContextPhase::Poisoned);
     for (uint32_t slot = 0; slot < grant; ++slot) {
         EXPECT_EQ(runner.result_region(slot).device_ptr, nullptr);

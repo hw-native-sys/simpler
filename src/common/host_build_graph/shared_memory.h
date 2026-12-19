@@ -238,7 +238,7 @@ struct SharedMemoryHandle {
     // === Static helpers ===
 
     // Bytes an SM image spans when dimensioned for `max_tasks` slots — the count
-    // the bind resolved from runtime_env.ring_task_window.
+    // the worker resolved from runtime_env.ring_task_window.
     static uint64_t calculate_size(uint64_t max_tasks);
 
     // UT convenience: reserve wrapper + sm_base on `arena`, commit, and init using

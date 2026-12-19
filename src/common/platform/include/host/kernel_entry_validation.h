@@ -46,10 +46,10 @@ inline int validate_worker_capacity(const RuntimeEnv &env) noexcept {
     }
 }
 
-inline int validate_program_init_capacity(const RuntimeEnv &env) noexcept {
+inline int resolve_program_layout(const RuntimeEnv &env, WorkerLayoutPtr &layout) noexcept {
     if (const int status = validate_worker_capacity(env); status != 0) return status;
     try {
-        return validate_program_runtime_env_impl(&env);
+        return resolve_worker_layout_impl(env, layout, nullptr);
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }

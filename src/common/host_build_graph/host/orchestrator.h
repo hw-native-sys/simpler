@@ -153,7 +153,7 @@ struct OrchestratorState final {
     // scheduler. sm_base is the base of the mirror this orchestrator writes; it
     // is dereferenced, so a host-orch pass passes its host mirror rather than a
     // device address. `max_tasks` is the slot count that mirror is dimensioned
-    // for — the bind's resolved ring_task_window — and the cap alloc() enforces.
+    // for — the worker's resolved ring_task_window — and the cap alloc() enforces.
     //
     // Returns false when an allocation fails; the caller then has no hazard map
     // and must not orchestrate.

@@ -566,7 +566,8 @@ int simpler_init(
 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
-    if (const int status = validate_program_init_capacity(env); status != 0) return status;
+    WorkerLayoutPtr layout;
+    if (const int status = resolve_program_layout(env, layout); status != 0) return status;
 
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
 
@@ -617,7 +618,7 @@ int simpler_init(
         LOG_ERROR("WSE fixed memory initialization failed: %s", error.what());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    runner->complete_program_init(env);
+    runner->complete_program_init(std::move(layout));
     return 0;
 }
 
@@ -949,11 +950,7 @@ int simpler_prepare_run(
 
         {
             STRACE("chip.run.bind");
-            const RuntimeEnv &env = runner->runtime_env();
-            rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
-                env.ring_dep_pool
-            );
+            rc = runner->bind_callable_to_runtime(*state->runtime, callable_id, &state->host_api, args);
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
         // The bind prepared this run's device image into staging the slot owns;

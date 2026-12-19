@@ -43,8 +43,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <string>
 
 #include "../common/runtime_status.h"
 #include "../runtime/runtime_core.h"
@@ -59,7 +57,7 @@
 #include "common/unified_log.h"
 #include "host/platform_compile_info.h"
 #include "host/kernel_pipeline_contract.h"
-#include "worker/pipeline_contract.h"
+#include "tensormap_and_ringbuffer/host/worker_layout.h"
 #include "host/raii_scope_guard.h"
 #include "common/host_api.h"
 #include "utils/device_arena.h"
@@ -67,8 +65,6 @@
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
 #include "prepare_callable_common.h"
-
-static_assert(RUNTIME_ENV_RING_COUNT == CHIP_MAX_RING_DEPTH, "RuntimeEnv ring count must match the runtime ring depth");
 
 // This file returns both kinds of negative status — a latched device code
 // negated, and PTO_RUNTIME_ERR_* for a host-side failure — so a caller can
@@ -81,25 +77,6 @@ static_assert(
         PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
     "host-side C API codes must stay below the negation of every latched device code"
 );
-
-extern "C" const PipelineContract *get_pipeline_contract(void) {
-    // Runs deliver separate arguments. AICPU stream ordering lets them
-    // share the worker's heap, shared memory and runtime arena.
-    static const PipelineContract contract = {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
-        6,
-        UINT32_MAX,
-        {
-            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, 0},
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, 0},
-            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, 0},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, 0},
-            {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
-            {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
-        },
-    };
-    return &contract;
-}
 
 extern "C" int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_CONCURRENT; }
 
@@ -143,80 +120,6 @@ static int64_t _now_ms() {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
-}
-
-static bool is_power_of_2_u64(uint64_t value) { return value != 0 && (value & (value - 1)) == 0; }
-
-template <typename T>
-static std::string format_ring_array(const T (&values)[CHIP_MAX_RING_DEPTH]) {
-    std::string out = "[";
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
-        if (r != 0) {
-            out += ", ";
-        }
-        out += std::to_string(values[r]);
-    }
-    out += "]";
-    return out;
-}
-
-// Bind can receive packed arrays. Copy each entry without assuming alignment.
-// Null arrays and zero entries select the compiled defaults.
-static uint64_t read_ring_override(const uint64_t *base, int idx) {
-    if (base == nullptr) {
-        return 0;
-    }
-    uint64_t value;
-    std::memcpy(&value, base + idx, sizeof(value));
-    return value;
-}
-
-// Worker capacities are already expanded to one entry per ring.
-static bool resolve_ring_config(
-    const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool,
-    uint64_t eff_task_window_sizes[CHIP_MAX_RING_DEPTH], uint64_t eff_heap_sizes[CHIP_MAX_RING_DEPTH],
-    int32_t eff_dep_pool_capacities[CHIP_MAX_RING_DEPTH]
-) {
-    uint64_t dep_pool_values[CHIP_MAX_RING_DEPTH];
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        eff_task_window_sizes[r] = CHIP_TASK_WINDOW_SIZE;
-        eff_heap_sizes[r] = CHIP_HEAP_SIZE;
-        dep_pool_values[r] = CHIP_DEP_LIST_POOL_SIZE;
-    }
-
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        const uint64_t task_window_override = read_ring_override(ring_task_window, r);
-        const uint64_t heap_override = read_ring_override(ring_heap, r);
-        const uint64_t dep_pool_override = read_ring_override(ring_dep_pool, r);
-        if (task_window_override != 0) {
-            eff_task_window_sizes[r] = task_window_override;
-        }
-        if (heap_override != 0) {
-            eff_heap_sizes[r] = heap_override;
-        }
-        if (dep_pool_override != 0) {
-            dep_pool_values[r] = dep_pool_override;
-        }
-
-        if (eff_task_window_sizes[r] < 4 || eff_task_window_sizes[r] > static_cast<uint64_t>(INT32_MAX) ||
-            !is_power_of_2_u64(eff_task_window_sizes[r])) {
-            LOG_ERROR(
-                "ring_task_window[%d]=%" PRIu64 " must be a power of 2 in [4, INT32_MAX]", r, eff_task_window_sizes[r]
-            );
-            return false;
-        }
-        if (eff_heap_sizes[r] < 1024) {
-            LOG_ERROR("ring_heap[%d]=%" PRIu64 " must be >= 1024", r, eff_heap_sizes[r]);
-            return false;
-        }
-        if (dep_pool_values[r] < 4 || dep_pool_values[r] > static_cast<uint64_t>(INT32_MAX)) {
-            LOG_ERROR("ring_dep_pool[%d]=%" PRIu64 " must be in [4, INT32_MAX]", r, dep_pool_values[r]);
-            return false;
-        }
-        eff_dep_pool_capacities[r] = static_cast<int32_t>(dep_pool_values[r]);
-    }
-
-    return true;
 }
 
 /**
@@ -292,117 +195,10 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     return 0;
 }
 
-extern "C" int
-prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const uint64_t *, const uint64_t *) {
+extern "C" int prepared_run_config_compatible_impl(const HostApi *api) {
     // The worker fixes ring capacities. Binding a successor leaves an
     // initialized arena untouched until its ordered device entry.
     return api != nullptr;
-}
-
-struct WorkerArenaLayout {
-    uint64_t total_heap;
-    uint64_t sm_size;
-    RuntimeArenaLayout runtime;
-};
-
-static bool resolve_arena_layout(
-    const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool, WorkerArenaLayout *out
-) {
-    ArenaSizingKey sizing;
-    if (!resolve_ring_config(
-            ring_task_window, ring_heap, ring_dep_pool, sizing.task_window_sizes, sizing.heap_sizes,
-            sizing.dep_pool_capacities
-        )) {
-        return false;
-    }
-    const std::string task_window_log = format_ring_array(sizing.task_window_sizes);
-    const std::string heap_log = format_ring_array(sizing.heap_sizes);
-    const std::string dep_pool_log = format_ring_array(sizing.dep_pool_capacities);
-    LOG_INFO(
-        "Ring buffer sizes: task_window=%s heap=%s dep_pool=%s", task_window_log.c_str(), heap_log.c_str(),
-        dep_pool_log.c_str()
-    );
-
-    out->total_heap = 0;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        if (sizing.heap_sizes[r] > std::numeric_limits<uint64_t>::max() - out->total_heap) {
-            LOG_ERROR("Total ring heap size overflows uint64_t");
-            return false;
-        }
-        out->total_heap += sizing.heap_sizes[r];
-    }
-    out->sm_size = SharedMemoryHandle::calculate_size_per_ring(sizing.task_window_sizes);
-
-    uint64_t total_window = 0;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        total_window += sizing.task_window_sizes[r];
-    }
-    // OrchestratorLayout stores the sum in int32_t and asserts before narrowing.
-    if (total_window > static_cast<uint64_t>(INT32_MAX)) {
-        LOG_ERROR("Total task window %" PRIu64 " exceeds the int32 layout bound", total_window);
-        return false;
-    }
-
-    // A region's committed span is forward-aligned to the arena's base alignment,
-    // so a size within that much of SIZE_MAX cannot be committed.
-    // Layout has a fixed number of regions; window/dep counts are int32-bounded.
-    // Their reserve-only size arithmetic requires the platform's 64-bit size_t.
-    static_assert(sizeof(size_t) == sizeof(uint64_t));
-    constexpr size_t max_usable = std::numeric_limits<size_t>::max() - (DeviceArena::kDefaultBaseAlign - 1);
-    if (out->total_heap > max_usable || out->sm_size > max_usable) {
-        LOG_ERROR("Heap or shared-memory size leaves no room for base alignment");
-        return false;
-    }
-
-    DeviceArena sizing_arena;
-    out->runtime =
-        runtime_reserve_layout(sizing_arena, sizing.task_window_sizes, sizing.heap_sizes, sizing.dep_pool_capacities);
-    if (out->runtime.offsets.arena_size > max_usable) {
-        LOG_ERROR("Runtime arena size leaves no room for base alignment");
-        return false;
-    }
-    return true;
-}
-
-static bool resolve_worker_arena_layout(const RuntimeEnv *runtime_env, WorkerArenaLayout *layout) {
-    return runtime_env != nullptr &&
-           resolve_arena_layout(
-               runtime_env->ring_task_window, runtime_env->ring_heap, runtime_env->ring_dep_pool, layout
-           );
-}
-
-extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
-    WorkerArenaLayout layout;
-    return resolve_worker_arena_layout(runtime_env, &layout) ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-}
-
-extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
-    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    WorkerArenaLayout layout;
-    if (!resolve_worker_arena_layout(runtime_env, &layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-
-    // TASK_ARGS covers this runtime's current per-run host argument storage and
-    // nothing else. A full device publication needs more than this — banked
-    // launch state and device KernelArgs, handshake and domain control, a
-    // graph's stable update slot with its versions and staging, and resident
-    // profiling metadata — each of which is accounted for where it is
-    // established. These six entries are not a complete capacity manifest.
-    const PipelineContract candidate = {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
-        6,
-        get_pipeline_contract()->pipeline_depth,
-        {
-            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, sizeof(ChipStorageTaskArgs)},
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, layout.total_heap},
-            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, layout.sm_size},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, layout.runtime.offsets.arena_size},
-            {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
-            {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
-        }
-    };
-    if (!is_valid_tmr_kernel_pipeline_contract(&candidate)) return PTO_RUNTIME_ERR_INTERNAL;
-    *out = candidate;
-    return 0;
 }
 
 // Device tensors pass through. Each nonempty host tensor borrows a slice
@@ -463,19 +259,7 @@ static void apply_orch_sched_env_flags(Runtime *runtime) {
     );
 }
 
-static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const RuntimeArenaLayout &layout) {
-    static_assert(CHIP_MAX_RING_DEPTH == SCOPE_STATS_MAX_RING_DEPTH);
-    simpler::dfx::scope_stats_runs::Capacities caps;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        caps.task_window[r] = static_cast<int32_t>(layout.sizing.task_window_sizes[r]);
-        caps.heap[r] = layout.sizing.heap_sizes[r];
-        caps.dep_pool[r] = layout.sizing.dep_pool_capacities[r];
-    }
-    caps.tensormap = layout.offsets.orch.tensor_map.pool_size;
-    return caps;
-}
-
-static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const WorkerArenaLayout &layout) {
+static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const WorkerLayout &layout) {
     STRACE("chip.run.bind.prebuilt");
     int64_t t_setup_start = _now_ms();
     if (const int rc = api->setup_static_arena(layout.total_heap, layout.sm_size, layout.runtime.offsets.arena_size);
@@ -519,15 +303,14 @@ static int bind_runtime_arena(Runtime *runtime, const HostApi *api, const Worker
     if (runtime) {
         runtime->set_gm_sm_ptr(gm_sm);
         runtime->set_prebuilt_arena(runtime_arena_dev, layout.runtime.offsets.off_runtime);
-        runtime->scope_stats_capacity_.values = scope_stats_capacities(layout.runtime);
+        runtime->scope_stats_capacity_.values = layout.scope_stats;
     }
     return 0;
 }
 
-extern "C" int runtime_initialize_worker(const HostApi *api, const RuntimeEnv *env) {
-    WorkerArenaLayout layout;
-    if (!resolve_worker_arena_layout(env, &layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return bind_runtime_arena(nullptr, api, layout);
+extern "C" int runtime_initialize_worker(const HostApi *api, const WorkerLayout *layout) {
+    if (api == nullptr || layout == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return bind_runtime_arena(nullptr, api, *layout);
 }
 
 // The simulator shares the runtime implementation with the device.
@@ -545,14 +328,14 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    const uint64_t *ring_dep_pool
+    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 ) {
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     runtime->scope_stats_capacity_ = {};
+    if (layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (api == nullptr) {
         LOG_ERROR("HostApi pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -578,11 +361,6 @@ extern "C" int bind_callable_to_runtime_impl(
 
     int64_t t_total_start = _now_ms();
 
-    WorkerArenaLayout layout;
-    if (!resolve_arena_layout(ring_task_window, ring_heap, ring_dep_pool, &layout)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
     RetainedTempBump bump;
     const size_t required_temp_bytes = packed_temp_bytes(orch_args);
     if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
@@ -601,7 +379,7 @@ extern "C" int bind_callable_to_runtime_impl(
     apply_orch_sched_env_flags(runtime);
 
     int64_t t_prebuilt_start = _now_ms();
-    if (const int rc = bind_runtime_arena(runtime, api, layout); rc != 0) return rc;
+    if (const int rc = bind_runtime_arena(runtime, api, *layout); rc != 0) return rc;
     runtime->set_orch_args(device_args);
     if (required_temp_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
     int64_t t_prebuilt_end = _now_ms();

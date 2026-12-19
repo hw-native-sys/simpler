@@ -62,7 +62,7 @@ inline bool is_valid_pipeline_contract(const PipelineContract *contract, uint32_
             resource.kind != PTO_PIPELINE_RUNTIME_IMAGE) {
             return false;
         }
-        // Images are sized by orchestration; pooled heap capacity is configured at bind time.
+        // Orchestration sizes images. Worker initialization sets the pooled heap capacity.
         // Fixed scratch has a config-derived size before kernel init; handles
         // never carry bytes, and a reported region's size is chosen when its
         // pool acquires it. Program declarations remain topology-only.
