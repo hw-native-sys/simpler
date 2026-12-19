@@ -23,7 +23,7 @@ _CAPACITY_PROBES = ("capture_capacity", "capture_capacity_pressure")
 
 
 def _build_inputs(build, platform, probe, runtime):
-    from tests.st.a2a3.kernel_capture import _capture_capacity, test_hbg_capture, test_kernel_capture  # noqa: PLC0415
+    from tests.st.common.kernel_capture import _capture_capacity, test_hbg_capture, test_kernel_capture  # noqa: PLC0415
 
     if probe in (*_CAPACITY_PROBES, "tmr_program_packet"):
         return _capture_capacity.build_probe(build, platform, runtime, probe)
@@ -41,7 +41,7 @@ def probe_inputs(build, platform, probe, runtime="host_build_graph"):
     return _build_inputs(build, platform, probe, runtime)
 
 
-def prepare(output, platform):
+def prepare(output, platform, *, selected=None):
     inputs = {}
     for runtime, probes in (
         ("host_build_graph", (*_CAPACITY_PROBES, *_HBG_VARIANTS)),
@@ -49,6 +49,8 @@ def prepare(output, platform):
     ):
         inputs[runtime] = {}
         for probe in probes:
+            if selected is not None and probe not in selected:
+                continue
             build = output / runtime / probe
             command, identity = _build_inputs(build, platform, probe, runtime)
             inputs[runtime][probe] = {"command": command, "identity": identity}

@@ -19,6 +19,10 @@ on:
         required: false
         default: false
         type: boolean
+      capture_changes:
+        description: Changed paths for a native capture-only PR.
+        type: string
+        default: ''
       manual_mode:
         description: exclude for Per-PR, include for the Daily full sweep.
         required: false
@@ -50,6 +54,7 @@ jobs:
       DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
       CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
+      SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
@@ -81,14 +86,24 @@ jobs:
           system-site-packages: "true"
           source-cann: "true"
 
+      - name: Run affected native capture tests (a2a3)
+        if: inputs.capture_changes != ''
+        env:
+          CAPTURE_CHANGES: ${{ inputs.capture_changes }}
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          .venv/bin/python -m tests.st.common.kernel_capture.run_ci --platform a2a3
+
       - name: Run graphviz availability check (a2a3)
-        if: inputs.include_dfx_smokes
+        if: inputs.capture_changes == '' && inputs.include_dfx_smokes
         run: |
           if ! command -v dot >/dev/null 2>&1; then
             echo "::warning::graphviz 'dot' not found on PATH; deps_viewer tool smoke will skip. Install graphviz on this self-hosted runner to restore coverage."
           fi
 
       - name: Compile scene-test kernels (a2a3)
+        if: inputs.capture_changes == ''
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
@@ -97,7 +112,7 @@ jobs:
             --manual "$MANUAL_MODE"
 
       - name: Compile Qwen standalone kernels (a2a3)
-        if: inputs.manual_mode != 'exclude'
+        if: inputs.capture_changes == '' && inputs.manual_mode != 'exclude'
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -123,8 +138,7 @@ jobs:
       # Each names `examples tests/st`, so a case cannot fall between them by
       # living under a path one of them does not walk.
       - name: Run pytest scene tests (a2a3)
-        env:
-          SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
+        if: inputs.capture_changes == ''
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
@@ -132,7 +146,7 @@ jobs:
             --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
-        if: inputs.manual_mode != 'only'
+        if: inputs.capture_changes == '' && inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault' --exclude-level 4"
@@ -140,21 +154,21 @@ jobs:
             --run ".venv/bin/python -m pytest $SDMA_TESTS --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma --junitxml outputs/default-ci/sdma.xml"
 
       - name: Run SDMA fault-recovery tests (a2a3)
-        if: inputs.manual_mode != 'only'
+        if: inputs.capture_changes == '' && inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 1 \
             --run ".venv/bin/python -m pytest examples tests/st -m sdma_fault --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma_fault --junitxml outputs/default-ci/sdma_fault.xml"
 
       - name: Run DFX smokes (a2a3)
-        if: inputs.include_dfx_smokes
+        if: inputs.capture_changes == '' && inputs.include_dfx_smokes
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a2a3
           client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
 
       - name: Verify default environment coverage (a2a3)
-        if: always()
+        if: always() && inputs.capture_changes == ''
         run: |
           .venv/bin/python -m simpler_setup.tools.feature_coverage_report \
             --root outputs/default-ci --environment default --platform a2a3 --manual "$MANUAL_MODE"

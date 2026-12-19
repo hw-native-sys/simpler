@@ -12,8 +12,8 @@ import re
 
 import pytest
 
-from tests.st.a2a3.kernel_capture._capture_capacity import probe_output, run_probe, write_input_identities
-from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
+from tests.st.common.kernel_capture._capture_capacity import probe_output, run_probe, write_input_identities
+from tests.st.common.kernel_capture.prepare_probes import probe_inputs
 
 pytestmark = [
     pytest.mark.device_count(1),

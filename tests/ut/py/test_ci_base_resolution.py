@@ -173,6 +173,7 @@ def test_missing_remote_does_not_silently_skip_checks(tmp_path, fork_history, wo
             "a5_changed": "true",
             "wse_changed": "true",
             "st_affected": "true",
+            "capture_changes": "",
             "ut_affected": "true",
             "ut_arches": "a2a3,a5,wse",
             "ut_hardware_a2a3": "true",

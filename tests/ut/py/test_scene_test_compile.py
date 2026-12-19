@@ -261,7 +261,7 @@ def test_main_runs_pytest_collection_only(monkeypatch):
 
 
 def test_prepared_capture_probes_reuse_runtime_specific_commands_and_identities(tmp_path, monkeypatch):
-    from tests.st.a2a3.kernel_capture import prepare_probes  # noqa: PLC0415
+    from tests.st.common.kernel_capture import prepare_probes  # noqa: PLC0415
 
     def build(build_dir, platform, probe, runtime):
         return [str(build_dir / probe), runtime], {"runtime": runtime}

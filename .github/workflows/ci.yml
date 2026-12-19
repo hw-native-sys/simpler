@@ -52,7 +52,7 @@ jobs:
 
   st-sim-a2a3:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-sim-a2a3.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
@@ -62,7 +62,7 @@ jobs:
 
   st-sim-a5:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-sim-a5.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
@@ -111,7 +111,7 @@ jobs:
 
   st-framework-a2a3:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-framework.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
@@ -120,7 +120,7 @@ jobs:
 
   st-framework-a5:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-framework.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
@@ -132,6 +132,7 @@ jobs:
     if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
     uses: ./.github/workflows/_st-npu-a2a3.yml
     with:
+      capture_changes: ${{ needs.detect-changes.outputs.capture_changes }}
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
       runs_on: '["self-hosted","a2a3"]'
 
@@ -140,15 +141,16 @@ jobs:
     if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
     uses: ./.github/workflows/_st-npu-a5.yml
     with:
+      capture_changes: ${{ needs.detect-changes.outputs.capture_changes }}
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
       runs_on: '["self-hosted","a5"]'
       include_dfx_smokes: false
 
   # Qwen golden checks and DeepSeek smokes stay manual and run in a separate
-  # model job, parallel with st-onboard-a2a3. Both jobs use the same gates.
+  # model job, parallel with st-onboard-a2a3. Capture-only PRs skip the model jobs.
   st-model-onboard-a2a3:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-model-a2a3.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}
@@ -156,7 +158,7 @@ jobs:
 
   st-model-onboard-a5:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
+    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
     uses: ./.github/workflows/_st-model-a5.yml
     with:
       ref: ${{ needs.detect-changes.outputs.checkout_sha }}

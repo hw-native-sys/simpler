@@ -43,6 +43,7 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     assert framework["needs"] == ["detect-changes", "pre-commit"]
     assert framework["if"] == (
         "needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'"
+        " && needs.detect-changes.outputs.capture_changes == ''"
     )
     assert framework["uses"] == "./.github/workflows/_st-framework.yml"
     assert framework["with"]["platform"] == "a5"
@@ -84,6 +85,7 @@ def test_a5_test_scope_and_pinned_checkout_are_preserved():
         assert suite["concurrency"]["queue"] == "max"
     assert "include_cann_examples" not in jobs["ut-a5"]["with"]
     assert jobs["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
+    assert "capture_changes" not in jobs["st-onboard-a5"]["with"]
     assert jobs["a5-result"]["needs"] == ["prepare", "ut-a5", "st-onboard-a5"]
     assert jobs["prepare"]["if"] == "false && github.ref == 'refs/heads/main'"
     assert jobs["a5-result"]["if"] == "always() && needs.prepare.result != 'skipped'"

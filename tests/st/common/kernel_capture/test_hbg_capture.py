@@ -33,7 +33,7 @@ from simpler_setup.tools.dfx_output import execution_directories, single_executi
 
 if __name__ != "__main__":
     # Pytest uses prepared inputs. The standalone CLI calls build_probe directly.
-    from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
+    from tests.st.common.kernel_capture.prepare_probes import probe_inputs
 
 _ROOT = Path(__file__).resolve().parents[4]
 _NATIVE = Path(__file__).with_name("native")
@@ -42,7 +42,7 @@ pytestmark = [
     pytest.mark.runtime_product("kernel"),
     pytest.mark.execution_mode("capture_replay"),
     pytest.mark.requires_hardware,
-    pytest.mark.platforms(["a2a3"]),
+    pytest.mark.platforms(["a2a3", "a5"]),
     pytest.mark.runtime("host_build_graph"),
 ]
 
@@ -58,6 +58,7 @@ def build_probe(
 ):
     build.mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
+    platform_native = _ROOT / "tests/st" / platform / "kernel_capture/native"
     kernel = compiler.compile_incore(
         str(_NATIVE / ("hbg_inout_step.cpp" if retained_models and not shared_heap else "hbg_step.cpp")),
         core_type="aiv",
@@ -68,7 +69,7 @@ def build_probe(
     orch = compiler.compile_orchestration(
         runtime_name,
         str(_NATIVE / ("args_dump_orchestration.cpp" if args_dump else "hbg_orchestration.cpp")),
-        extra_include_dirs=[str(_NATIVE / platform)],
+        extra_include_dirs=[str(platform_native)],
         build_dir=str(build),
     )
     child = CoreCallable.build(
@@ -105,9 +106,10 @@ def build_probe(
             if retained_models
             else [
                 str(_NATIVE / "capture_submit_fault.cpp"),
-                str(_NATIVE / {"a2a3": "capture_recovery_a2a3.cpp", "a5": "capture_recovery_a5.cpp"}[platform]),
+                str(platform_native / "capture_recovery.cpp"),
             ]
         ),
+        f"-I{_NATIVE}",
         f"-I{_ROOT / 'src/common/worker'}",
         f"-I{_ROOT / 'src/common/task_interface'}",
         f"-I{_ROOT / 'src/common'}",
@@ -147,7 +149,6 @@ def hbg_capture_probe(tmp_path_factory, request):
     return build, binaries
 
 
-@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.manual(["a2a3", "a5"])
 def test_hbg_retained_models_keep_persistent_inout(tmp_path, request):
     binaries, _ = probe_inputs(tmp_path, request.config.getoption("--platform"), "retained")
@@ -172,7 +173,6 @@ def test_hbg_retained_models_keep_persistent_inout(tmp_path, request):
     assert "stage=same-pipeline-slot rc=0" in result.stdout
 
 
-@pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_replay_fixed_heap_after_oversize_refusal(tmp_path, request):
     binaries, _ = probe_inputs(tmp_path, request.config.getoption("--platform"), "heap")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
@@ -251,7 +251,6 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
     assert "stage=finalize-after-destroy rc=0" in stdout
 
 
-@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -278,7 +277,6 @@ def test_hbg_model_replays_with_original_run(hbg_capture_probe, request, scenari
     _check_model_lifecycle(hbg_capture_probe, request, scenario)
 
 
-@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -362,7 +360,6 @@ if __name__ == "__main__":
 @pytest.mark.parametrize(
     "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
 )
-@pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     from simpler_setup.tools.pmu_samples import read_pmu_samples  # noqa: PLC0415
 
@@ -413,17 +410,11 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
 @pytest.mark.parametrize(
     "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
 )
-@pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
-    _check_retained_swimlane(tmp_path, request, replay, level=4)
+    check_retained_swimlane(tmp_path, request, replay, level=4)
 
 
-@pytest.mark.platforms(["a5"])
-def test_hbg_l2_retained_window_reads_multiple_rows_per_worker(tmp_path, request):
-    _check_retained_swimlane(tmp_path, request, replay=1, level=2)
-
-
-def _check_retained_swimlane(tmp_path, request, replay, level):
+def check_retained_swimlane(tmp_path, request, replay, level):
     platform = request.config.getoption("--platform")
     binaries, _ = probe_inputs(tmp_path, platform, "retained")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
@@ -669,7 +660,6 @@ def hbg_args_dump_probe(tmp_path_factory, request):
 
 @pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.parametrize("replays", [0, 3])
-@pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_args_dump_capture_exports_task_time_values(hbg_args_dump_probe, tmp_path, request, replays):
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     run_args_dump_probe(hbg_args_dump_probe, device, tmp_path / "dump", replays)
@@ -726,7 +716,6 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
         assert list((output / leaf).rglob("deps.json")) == [output / leaf / "deps.json"]
 
 
-@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.parametrize("replay", [False, True], ids=["zero-replays", "eager-and-replayed"])
 def test_hbg_mixed_dfx_tracks_device_executions(hbg_args_dump_probe, tmp_path, request, replay):

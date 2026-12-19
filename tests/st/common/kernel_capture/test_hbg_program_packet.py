@@ -12,8 +12,8 @@ import os
 
 import pytest
 
-from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
-from tests.st.a2a3.kernel_capture.test_hbg_capture import _run_capture_probe
+from tests.st.common.kernel_capture.prepare_probes import probe_inputs
+from tests.st.common.kernel_capture.test_hbg_capture import _run_capture_probe
 
 pytestmark = [
     pytest.mark.requires_hardware,

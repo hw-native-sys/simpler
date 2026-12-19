@@ -22,7 +22,7 @@ from simpler_setup.tools.dfx_output import execution_directories
 
 
 def _validator() -> Callable[[Path, int], None]:
-    path = Path(__file__).resolve().parents[4] / "tests/st/a2a3/kernel_capture/test_hbg_capture.py"
+    path = Path(__file__).resolve().parents[4] / "tests/st/common/kernel_capture/test_hbg_capture.py"
     function = next(
         node
         for node in ast.parse(path.read_text()).body

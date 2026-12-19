@@ -657,7 +657,7 @@ def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypa
     ],
 )
 def test_native_capture_tests_request_isolated_resource_jobs(module_name, function_name):
-    module = import_module(f"tests.st.a2a3.kernel_capture.{module_name}")
+    module = import_module(f"tests.st.common.kernel_capture.{module_name}")
     function = getattr(module, function_name)
     markers = [*module.pytestmark, *getattr(function, "pytestmark", [])]
     item = _Item(f"{module_name}.py::{function_name}", markers=markers)

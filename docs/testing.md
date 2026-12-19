@@ -135,8 +135,12 @@ tests/
     setup/             # Compilation toolchain (KernelCompiler, RuntimeBuilder, etc.)
     conftest.py        # ST-specific sys.path setup
     test_worker_api.py # L3 distributed worker tests
+    common/
+      kernel_capture/  # Shared A2/A3 and A5 native capture tests and drivers
     a2a3/              # @scene_test classes organized by {arch}/{runtime}/{name}/
+      kernel_capture/  # A2/A3 graph header and capture recovery implementation
     a5/
+      kernel_capture/  # A5 graph header, capture recovery and A5-only tests
 
 examples/              # Small examples (sim + onboard)
   a2a3/

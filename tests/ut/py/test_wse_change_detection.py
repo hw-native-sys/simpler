@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Replay the canonical change detector, with independent sibling architectures."""
 
+import json
 import os
 import re
 import subprocess
@@ -62,22 +63,26 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         ("tests/support/a5/host_build_graph/spmd/kernels/record_slot_0.cpp", (False, True, False), (True, True)),
         ("src/a2a3/platform/sim/host/device_runner.cpp", (True, False, False), (True, True)),
         *[
-            (f"tests/st/a2a3/kernel_capture/{path}", (True, True, False), (True, False))
-            for path in (
-                "test_hbg_capture.py",
-                "test_capture_capacity.py",
-                "_capture_capacity.py",
-                "native/capture_capacity_observer.cpp",
-                "native/hbg_step.cpp",
-            )
-        ],
-        *[
             (f"tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/{path}", (True, True, False), (True, False))
             for path in ("notify.py", "notify_gate.cpp", "process.py")
         ],
         ("tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/control.py", (True, False, False), (True, False)),
-        ("tests/st/a2a3/kernel_capture/native/capture_recovery_a5.cpp", (False, True, False), (True, False)),
-        ("tests/st/a2a3/kernel_capture/native/capture_recovery_a2a3.cpp", (True, False, False), (True, False)),
+        ("tests/st/a5/kernel_capture_extra/test_scene.py", (False, True, False), (True, False)),
+        (
+            "tests/st/a5/kernel_capture/native/capture_graph.h\nsrc/a5/runtime.cpp",
+            (False, True, False),
+            (True, True),
+        ),
+        (
+            "tests/st/common/kernel_capture/test_hbg_capture.py\n.github/workflows/_st-npu-a5.yml",
+            (True, True, True),
+            (True, True),
+        ),
+        (
+            "tests/st/common/kernel_capture/native/hbg_step.cpp\ntests/st/wse/test_scene.py",
+            (True, True, True),
+            (True, False),
+        ),
         ("simpler_setup/kernel_compiler.py", (True, True, True), (True, True)),
         (_WSE_TOOL, (False, False, True), (True, True)),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", (True, True, True), (True, True)),
@@ -103,16 +108,16 @@ def _detect(tmp_path, files=None, *, base_sha=None):
 )
 def test_architecture_flags_from_actual_detector(tmp_path, files, arches, categories):
     flags, stdout = _detect(tmp_path, files)
+    assert flags["capture_changes"] == ""
     assert tuple(flags[arch + "_changed"] == "true" for arch in ("a2a3", "a5", "wse")) == arches
     assert tuple(flags[category + "_affected"] == "true" for category in ("st", "ut")) == categories
     selected = _selected_jobs(flags)
     a2a3, a5, wse = arches
     st, ut = categories
     assert ("ut" in selected) == ut
-    assert ("st-onboard-a2a3" in selected) == (a2a3 and st)
-    assert ("st-onboard-a5" in selected) == (a5 and st)
-    assert ("st-framework-a5" in selected) == (a5 and st)
-    assert ("st-sim-a5" in selected) == (a5 and st)
+    for arch, affected in (("a2a3", a2a3), ("a5", a5)):
+        for suite in ("onboard", "framework", "sim", "model-onboard"):
+            assert (f"st-{suite}-{arch}" in selected) == (affected and st)
     assert ("st-sim-wse" in selected) == (wse and st)
     if files:
         for arch, affected in zip(("a2a3", "a5", "wse"), arches, strict=True):
@@ -124,6 +129,41 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
                 assert f"Files affecting {arch}:" not in stdout
     if not files:
         assert flags["st_affected"] == flags["ut_affected"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("paths", "platforms"),
+    [
+        *[
+            ([f"tests/st/common/kernel_capture/{path}"], {"a2a3", "a5"})
+            for path in (
+                "prepare_probes.py",
+                "test_hbg_capture.py",
+                "test_capture_capacity.py",
+                "_capture_capacity.py",
+                "native/capture_capacity_observer.cpp",
+                "native/hbg_step.cpp",
+            )
+        ],
+        *[
+            ([f"tests/st/{platform}/kernel_capture/native/{file}"], {platform})
+            for platform in ("a2a3", "a5")
+            for file in ("capture_graph.h", "capture_recovery.cpp")
+        ],
+        (["tests/st/a5/kernel_capture/test_hbg_retained_window.py"], {"a5"}),
+        (
+            [
+                "tests/st/common/kernel_capture/test_program_packet.py",
+                "tests/st/a5/kernel_capture/native/capture_graph.h",
+            ],
+            {"a2a3", "a5"},
+        ),
+    ],
+)
+def test_capture_changes_select_only_affected_onboard_jobs(tmp_path, paths, platforms):
+    flags, _ = _detect(tmp_path, "\n".join([*paths, "docs/ci.md"]))
+    assert json.loads(flags["capture_changes"]) == paths
+    assert _selected_jobs(flags) == {"detect-changes", "pre-commit"} | {f"st-onboard-{arch}" for arch in platforms}
 
 
 def test_workflow_consumers_use_declared_outputs():
@@ -302,28 +342,41 @@ def test_a5_prepared_hardware_task_uses_four_allocated_cards_without_rebuilding(
     assert "--device 4,5,6,7 -n 4" in singles and "requires_hardware and not device_count" in singles
 
 
-def test_rename_from_hardware_to_cpu_preserves_both_architectures(tmp_path):
+def _detect_rename(tmp_path, source, destination):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
     git("init", "--quiet")
     git("config", "user.email", "ci@example.invalid")
     git("config", "user.name", "CI")
-    old = tmp_path / "tests/ut/py/a5/hardware/test_case.py"
+    old = tmp_path / source
     old.parent.mkdir(parents=True)
     old.write_text("def test_case(): pass\n")
     git("add", "tests")
-    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "hardware test")
+    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "add test")
     base_sha = git("rev-parse", "HEAD")
-    new = tmp_path / "tests/ut/py/wse/test_case.py"
+    new = tmp_path / destination
     new.parent.mkdir(parents=True)
     old.rename(new)
     git("add", "--all")
-    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "move to simulator")
+    git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "move test")
     flags, _ = _detect(tmp_path, base_sha=base_sha)
+    return flags
+
+
+def test_rename_from_hardware_to_cpu_preserves_both_architectures(tmp_path):
+    flags = _detect_rename(tmp_path, "tests/ut/py/a5/hardware/test_case.py", "tests/ut/py/wse/test_case.py")
     assert flags["ut_arches"] == "a5,wse"
     assert flags["ut_hardware_a5"] == "true"
     assert flags["ut_hardware_a2a3"] == "false"
+
+
+def test_capture_rename_routes_deleted_and_added_paths(tmp_path):
+    source = "tests/st/a2a3/kernel_capture/test_case.py"
+    destination = "tests/st/a5/kernel_capture/test_case.py"
+    flags = _detect_rename(tmp_path, source, destination)
+    assert set(json.loads(flags["capture_changes"])) == {source, destination}
+    assert _selected_jobs(flags) == {"detect-changes", "pre-commit", "st-onboard-a2a3", "st-onboard-a5"}
 
 
 @pytest.mark.parametrize(
