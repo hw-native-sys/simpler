@@ -367,6 +367,7 @@ public:
      * host/caller_device_buffers.h. A run's arguments may name only what a caller minted, so this
      * runner's own regions keep going through `allocate_tensor` and stay unrecorded.
      */
+    int allocate_caller_buffer(size_t bytes, DevicePagePolicy page_policy, void **out);
     void *allocate_caller_buffer(size_t bytes);
     int free_caller_buffer(void *dev_ptr);
 

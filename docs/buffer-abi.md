@@ -335,7 +335,7 @@ Device list. Applications that support both kinds of Device can use
 | ------- | ---------------- | --------------- |
 | Shared Host staging | `host = worker.create_buffer(nbytes)` | The caller uses `worker.release_buffer(host)` after its users finish. |
 | Orchestration intermediate | `tmp = orch.alloc(shape, dtype)` inside the orchestration function | The runtime reclaims the HeapRing allocation after the scope and its consumers finish. |
-| Dynamically allocated device buffer | `buf = memory.malloc(nbytes)` | The caller uses `memory.free(buf)` on the selected Device. |
+| Dynamically allocated device buffer | `buf = memory.malloc(nbytes)` (or pass `page_policy=DevicePagePolicy.HUGE_ONLY` on onboard A5) | The caller uses `memory.free(buf)` on the selected Device. |
 | Fixed WSE window | `addr = memory.get_base_addr(coreid=2)` or `memory.get_base_addr(memory="global")` | The Worker owns the window until close. Use a byte offset to locate the application object. |
 
 `worker.copy_to` and `worker.copy_from` use the registered owner and bounds.
@@ -511,7 +511,7 @@ gates, or keys on it.
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
-| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `memory.malloc` or `orch.alloc_child_tensor` |
+| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `memory.malloc` or `orch.alloc_child_tensor` (supports `page_policy=DevicePagePolicy.HUGE_ONLY` on onboard A5 for positive non-exportable buffers, backed by 2 MiB pages without 4 KiB fallback; `nbytes` remains the logical view bound) |
 | `REMOTE_SIDECAR` | (P2) resolved via the remote transport | empty | an arg to a remote L3; the descriptor rides in the sidecar |
 
 **The body rule is enforced, not advisory.** `backend_kind` is what selects how a

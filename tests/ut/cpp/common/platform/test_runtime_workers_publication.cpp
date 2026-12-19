@@ -85,6 +85,12 @@ protected:
 };
 }  // namespace
 
+extern "C" aclError aclrtPointerGetAttributes(const void *, aclrtPtrAttributes *attributes) {
+    if (attributes == nullptr) return -1;
+    *attributes = {};
+    attributes->pageSize = static_cast<uint32_t>(DEVICE_HUGE_PAGE_BYTES);
+    return ACL_SUCCESS;
+}
 extern "C" rtError_t rtMalloc(void **ptr, uint64_t bytes, uint32_t, uint16_t) {
     if (rts.alloc_rc != 0) return rts.alloc_rc;
     *ptr = std::malloc(bytes);

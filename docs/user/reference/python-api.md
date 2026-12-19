@@ -17,7 +17,7 @@ stays cheap and does not require the `_task_interface` extension.
 from simpler import Worker, trace     # or: from simpler.worker import Worker
 from simpler.task_interface import (
     ArgDirection, CallConfig, ChipCallable, CoreCallable,
-    DataType, TaskArgs, TaskHandle, Tensor, TensorArgType,
+    DataType, DevicePagePolicy, TaskArgs, TaskHandle, Tensor, TensorArgType,
 )
 from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ```
@@ -259,7 +259,7 @@ The selected device determines which operations are available.
 
 | Selected memory | Obtaining storage | Lifetime |
 | --------------- | ----------------- | -------- |
-| `DynamicDeviceMemory` (A2/A3, A5) | `buf = memory.malloc(nbytes)` | The caller releases the buffer with `memory.free(buf)` on the same Worker and rank. |
+| `DynamicDeviceMemory` (A2/A3, A5) | `buf = memory.malloc(nbytes)` (keyword-only `exportable=False`, `page_policy=DevicePagePolicy.DEFAULT`) | The caller releases the buffer with `memory.free(buf)` on the same Worker and rank. `DevicePagePolicy.HUGE_ONLY` requires onboard A5, `nbytes > 0`, and `exportable=False` (no Direct MPI / remote nodes, no `a5sim`/`a2a3`/`wse`); it enforces 2 MiB HBM pages without falling back to 4 KiB pages. |
 | `FixedDeviceMemory` (WSE) | `base = memory.get_base_addr(coreid=2)` for Core 2 local application SRAM or `base = memory.get_base_addr(memory="global")` for GM | Worker initialization creates the windows. Use `base + byte_offset` within a window. Worker close ends the view's lifetime. |
 
 Use `worker.copy_to` and `worker.copy_from` with either kind of memory.
@@ -451,7 +451,7 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
-| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. |
+| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False, page_policy=DevicePagePolicy.DEFAULT) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. `DevicePagePolicy.HUGE_ONLY` requires onboard A5, positive byte count, and `exportable=False`. |
 | `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable allocation to a trusted consumer and confirm retirement |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 

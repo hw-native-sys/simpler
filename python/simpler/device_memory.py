@@ -14,6 +14,8 @@ import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .task_interface import DevicePagePolicy
+
 if TYPE_CHECKING:
     from .buffer import Buffer, FixedMemoryAddress
     from .worker import Worker
@@ -26,9 +28,22 @@ class DynamicDeviceMemory:
     _worker: Worker
     _worker_id: int
 
-    def malloc(self, nbytes: int, *, exportable: bool = False) -> Buffer:
-        """Allocate a nonnegative byte count. Exportable storage requires a supporting onboard platform."""
-        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable)
+    def malloc(
+        self,
+        nbytes: int,
+        *,
+        exportable: bool = False,
+        page_policy: DevicePagePolicy = DevicePagePolicy.DEFAULT,
+    ) -> Buffer:
+        """Allocate a nonnegative byte count with an explicit page policy.
+
+        ``exportable=True`` requires a supporting onboard platform.
+        ``DevicePagePolicy.HUGE_ONLY`` requires onboard A5, a positive byte count,
+        and ``exportable=False``; it never falls back to 4 KiB pages.
+        """
+        return self._worker._malloc_device_buffer(
+            self._worker_id, nbytes, exportable=exportable, page_policy=page_policy
+        )
 
     def free(self, handle: Buffer) -> None:
         """Release a buffer on its owning chip after its users and export leases retire.

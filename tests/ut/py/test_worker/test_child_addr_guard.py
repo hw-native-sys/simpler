@@ -22,12 +22,13 @@ and CommDomain carved buffers.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import simpler.orchestrator as orch_mod
-from _task_interface import DataType, TensorArgType
+from _task_interface import DataType, DevicePagePolicy, TensorArgType
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -504,7 +505,7 @@ class TestChildDeviceMemoryOps:
         native.malloc.assert_not_called()
 
         handle = orch.alloc_child_tensor(1, (3, 5), DataType.FLOAT32)
-        native.malloc.assert_called_once_with(1, 60)
+        native.malloc.assert_called_once_with(1, 60, page_policy=DevicePagePolicy.DEFAULT)
         assert handle.nbytes == 60 and _is_live(worker, 0x1000, 1)
         orch.free(handle)
         native.free.assert_called_once_with(1, 0x1000)
@@ -515,6 +516,99 @@ class TestChildDeviceMemoryOps:
         o = Orchestrator(MagicMock(), None)
         with pytest.raises(RuntimeError, match="requires a Worker context"):
             o.free(_dev_handle(0x1000))
+
+
+class TestDevicePagePolicyValidation:
+    def test_huge_only_rejects_invalid_inputs_before_burning_identity(self):
+        worker, native = _l3_ready(0x1000)
+        worker._config["platform"] = "a5"
+        memory = worker.device_memory(worker_id=0)
+        orch = Orchestrator(MagicMock(), worker)
+
+        with patch.object(worker, "_burn_buffer_identity", wraps=worker._burn_buffer_identity) as burn:
+            with pytest.raises(ValueError, match="positive byte count"):
+                memory.malloc(0, page_policy=DevicePagePolicy.HUGE_ONLY)
+            with pytest.raises(ValueError, match="positive byte count"):
+                orch.alloc_child_tensor(0, (0,), DataType.UINT8, page_policy=DevicePagePolicy.HUGE_ONLY)
+            with pytest.raises(ValueError, match="exportable=True"):
+                memory.malloc(4096, exportable=True, page_policy=DevicePagePolicy.HUGE_ONLY)
+            with pytest.raises(TypeError, match="DevicePagePolicy"):
+                memory.malloc(4096, page_policy=1)  # type: ignore[arg-type]
+
+        burn.assert_not_called()
+        native.malloc.assert_not_called()
+
+    @pytest.mark.parametrize("platform", ["a5sim", "a2a3", "a2a3sim", "wse", "wsesim", ""])
+    def test_huge_only_rejects_unsupported_platforms_without_prefix_matching(self, platform):
+        worker, native = _l3_ready(0x1000)
+        worker._config["platform"] = platform
+
+        with (
+            patch.object(worker, "_burn_buffer_identity", wraps=worker._burn_buffer_identity) as burn,
+            pytest.raises(NotImplementedError, match="onboard platform 'a5'"),
+        ):
+            worker.device_memory(worker_id=0).malloc(4096, page_policy=DevicePagePolicy.HUGE_ONLY)
+
+        burn.assert_not_called()
+        native.malloc.assert_not_called()
+
+    def test_huge_only_rejects_direct_mpi_remote_chip_before_burning_identity(self):
+        worker, native = _l3_ready(0x1000)
+        worker._config["platform"] = "a5"
+        worker._mpi_direct_worker_ids = {0}
+
+        with (
+            patch.object(worker, "_burn_buffer_identity", wraps=worker._burn_buffer_identity) as burn,
+            pytest.raises(NotImplementedError, match="Direct MPI"),
+        ):
+            worker.device_memory(worker_id=0).malloc(4096, page_policy=DevicePagePolicy.HUGE_ONLY)
+
+        burn.assert_not_called()
+        native.malloc.assert_not_called()
+
+    def test_default_zero_bytes_remains_allowed_and_huge_only_forwards_on_a5(self):
+        worker, native = _l3_ready(0x1000)
+        worker._config["platform"] = "a5"
+        memory = worker.device_memory(worker_id=0)
+
+        zero_buf = memory.malloc(0)
+        assert zero_buf.nbytes == 0
+        huge_buf = memory.malloc(512 * 1024, page_policy=DevicePagePolicy.HUGE_ONLY)
+        assert huge_buf.nbytes == 512 * 1024
+        assert native.malloc.call_args_list == [
+            call(0, 0, page_policy=DevicePagePolicy.DEFAULT),
+            call(0, 512 * 1024, page_policy=DevicePagePolicy.HUGE_ONLY),
+        ]
+
+    @pytest.mark.parametrize("level", [2, 3])
+    def test_huge_only_alignment_overflow_boundaries_consistent_across_l2_and_l3(self, level):
+        size_max = ctypes.c_size_t(-1).value
+        max_huge = size_max - (2 * 1024 * 1024 - 1)
+        if level == 2:
+            worker = Worker(level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=0)
+            native = MagicMock()
+            native.malloc.return_value = 0x2000
+            worker._chip_worker = native
+            worker._lifecycle = _Lifecycle.READY
+            memory = worker.device_memory()
+            expected_call = call(max_huge, page_policy=DevicePagePolicy.HUGE_ONLY)
+        else:
+            worker, native = _l3_ready(0x2000)
+            worker._config["platform"] = "a5"
+            memory = worker.device_memory(worker_id=0)
+            expected_call = call(0, max_huge, page_policy=DevicePagePolicy.HUGE_ONLY)
+
+        with patch.object(worker, "_burn_buffer_identity", wraps=worker._burn_buffer_identity) as burn:
+            for invalid_size in (max_huge + 1, size_max):
+                with pytest.raises(ValueError, match="page-aligned range"):
+                    memory.malloc(invalid_size, page_policy=DevicePagePolicy.HUGE_ONLY)
+            burn.assert_not_called()
+            native.malloc.assert_not_called()
+
+            boundary_buf = memory.malloc(max_huge, page_policy=DevicePagePolicy.HUGE_ONLY)
+            assert boundary_buf.nbytes == max_huge
+            burn.assert_called_once()
+            native.malloc.assert_called_once_with(*expected_call.args, **expected_call.kwargs)
 
 
 # ----------------------------------------------------------------------------

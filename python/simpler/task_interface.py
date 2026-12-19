@@ -85,6 +85,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     CoreSwimlaneCaptureFailed,
     DataType,
     DeviceMemoryInfo,
+    DevicePagePolicy,
     ExecutionContextRefused,
     ProvenanceTable,
     RunPreparationRefused,
@@ -242,6 +243,7 @@ __all__ = [
     "COMM_CONTEXT_ABI",
     "DataType",
     "DeviceMemoryInfo",
+    "DevicePagePolicy",
     "ExecutionContextRefused",
     "CoreSwimlaneCaptureFailed",
     "CommMarkerCleanupError",
@@ -2445,9 +2447,9 @@ class ChipWorker:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
         return self._impl.get_fixed_memory_window(core_id, device_id)
 
-    def malloc(self, size):
-        """Allocate memory. Returns a pointer (uint64)."""
-        return int(self._impl.malloc(int(size)))
+    def malloc(self, size, *, page_policy: DevicePagePolicy = DevicePagePolicy.DEFAULT):
+        """Allocate caller-owned device memory with an explicit page policy. Returns a pointer (uint64)."""
+        return int(self._impl.malloc(int(size), page_policy=page_policy))
 
     def free(self, ptr):
         """Free memory allocated by ``malloc()``."""

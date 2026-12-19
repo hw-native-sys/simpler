@@ -21,9 +21,11 @@
  *   - lifecycle:    create_device_context, destroy_device_context,
  *                   simpler_init, finalize_device
  *   - sizing:       get_runtime_size, get_runtime_alignment
- *   - device-mem:   device_malloc_ctx, device_free_ctx,
- *                   committed_device_memory_ctx, device_memory_info_ctx,
- *                   copy_to_device_ctx, copy_from_device_ctx
+ *   - device-mem:   device_allocate_caller_buffer_ctx, device_free_ctx,
+ *                   device_free_caller_buffer_ctx,
+ *                   committed_device_memory_ctx,
+ *                   device_memory_info_ctx, copy_to_device_ctx,
+ *                   copy_from_device_ctx
  *   - prepared run: simpler_register_callable, simpler_prepare_run,
  *                   simpler_launch_run, simpler_launch_run_joined,
  *                   simpler_poll_run, simpler_wait_run,
@@ -53,6 +55,10 @@
  *   - registration: simpler_register_callable_v2
  *   - calendar:     simpler_a5_calendar_host_contract_version
  *
+ * External compatibility API — exported by host_runtime.so for callers outside
+ * ChipWorker; not resolved by ChipWorker::init():
+ *   - device-mem:   device_malloc_ctx
+ *
  * Native-run storage: caller allocates at least get_runtime_size() bytes with
  * get_runtime_alignment() alignment, zero-initializes it before first use, and
  * keeps its address stable from prepare through finalize. After finalize the
@@ -69,6 +75,7 @@
 #include <stdint.h>
 
 #include "device_memory_info.h"
+#include "device_page_policy.h"
 #include "../runtime_status/error_codes.h"
 #include "../platform/include/common/calendar_start_gate.h"
 
@@ -541,11 +548,26 @@ size_t get_runtime_size(void);
 size_t get_runtime_alignment(void);
 
 /**
- * Allocate device memory in the given device context, on a caller's request.
+ * Allocate caller-owned device memory in the given device context with an explicit page policy.
  *
  * The allocation is recorded as the caller's, which is what lets a run's arguments name it and what
  * makes `device_free_caller_buffer_ctx` able to refuse a release a run still needs. Memory the
  * context allocates for itself does not come through here and is not nameable by a run.
+ *
+ * `page_policy` carries a `DevicePagePolicy` enumerator value. On success, `*out` holds the
+ * allocation and this returns 0. On any error, `*out` is set to NULL (when `out` is non-null).
+ * Returns PTO_RUNTIME_ERR_INVALID_ARGUMENT for null `ctx`/`out`, unknown `page_policy`, or
+ * `HUGE_ONLY` with `logical_bytes == 0` (or size-alignment overflow); PTO_RUNTIME_ERR_UNSUPPORTED
+ * when the backend does not support the requested policy (including all WSE allocations); or
+ * PTO_RUNTIME_ERR_INTERNAL / the underlying platform status on allocation or verification failure.
+ * `HUGE_ONLY` never falls back to 4 KiB pages.
+ */
+int device_allocate_caller_buffer_ctx(DeviceContextHandle ctx, size_t logical_bytes, uint32_t page_policy, void **out);
+
+/**
+ * Compatibility wrapper around `device_allocate_caller_buffer_ctx(ctx, size, DEFAULT, &ptr)`.
+ *
+ * Returns the allocated pointer on success, or NULL on failure.
  */
 void *device_malloc_ctx(DeviceContextHandle ctx, size_t size);
 /** Return zero after releasing storage and its metadata; nonzero leaves the allocation retained. */

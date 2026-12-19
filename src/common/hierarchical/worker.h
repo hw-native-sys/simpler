@@ -236,10 +236,10 @@ public:
     // Device memory on a next-level worker. The Worker is the sole owner of buffer lifecycle; the
     // Python Orchestrator's malloc/free/copy are thin wrappers that route back here. Each resolves
     // the target worker thread and forwards to its control-plane op (CTRL_MALLOC / FREE / COPY).
-    uint64_t malloc(int worker_id, size_t size) {
+    uint64_t malloc(int worker_id, size_t size, DevicePagePolicy page_policy = DevicePagePolicy::DEFAULT) {
         auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (!wt) throw std::runtime_error("Worker::malloc: invalid worker_id");
-        return wt->control_malloc(size);
+        return wt->control_malloc(size, page_policy);
     }
     void free(int worker_id, uint64_t ptr) {
         auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);

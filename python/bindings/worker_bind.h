@@ -716,11 +716,11 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def(
             "malloc",
-            [](Worker &self, int worker_id, size_t size) {
-                return self.malloc(worker_id, size);
+            [](Worker &self, int worker_id, size_t size, DevicePagePolicy page_policy) {
+                return self.malloc(worker_id, size, page_policy);
             },
-            nb::arg("worker_id"), nb::arg("size"), nb::call_guard<nb::gil_scoped_release>(),
-            "Allocate device memory on next-level worker."
+            nb::arg("worker_id"), nb::arg("size"), nb::kw_only(), nb::arg("page_policy") = DevicePagePolicy::DEFAULT,
+            nb::call_guard<nb::gil_scoped_release>(), "Allocate device memory on next-level worker."
         )
         .def(
             "free",

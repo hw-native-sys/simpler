@@ -37,6 +37,12 @@ CaptureAnswer capture;
 }  // namespace launch_entry_args_test
 using namespace launch_entry_args_test;
 
+extern "C" aclError aclrtPointerGetAttributes(const void *, aclrtPtrAttributes *attributes) {
+    if (attributes == nullptr) return -1;
+    *attributes = {};
+    attributes->pageSize = static_cast<uint32_t>(DEVICE_HUGE_PAGE_BYTES);
+    return ACL_SUCCESS;
+}
 extern "C" rtError_t rtMalloc(void **ptr, uint64_t bytes, uint32_t, uint16_t) {
     *ptr = std::malloc(bytes);
     if (*ptr == nullptr) return -1;

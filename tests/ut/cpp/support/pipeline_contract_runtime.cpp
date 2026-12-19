@@ -33,6 +33,11 @@ DeviceContextHandle create_device_context(void) {
 
 void destroy_device_context(DeviceContextHandle ctx) {}
 
+int device_allocate_caller_buffer_ctx(DeviceContextHandle, size_t, uint32_t, void **out) {
+    if (out != nullptr) *out = nullptr;
+    return PTO_RUNTIME_ERR_UNSUPPORTED;
+}
+
 void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) { return nullptr; }
 
 void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr) {}

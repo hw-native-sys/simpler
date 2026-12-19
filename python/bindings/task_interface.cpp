@@ -2696,6 +2696,18 @@ NB_MODULE(_task_interface, m) {
         .value("WRITE", AccessMode::WRITE)
         .value("READWRITE", AccessMode::READWRITE);
 
+    nb::enum_<DevicePagePolicy>(m, "DevicePagePolicy")
+        .value("DEFAULT", DevicePagePolicy::DEFAULT)
+        .value("HUGE_ONLY", DevicePagePolicy::HUGE_ONLY);
+
+    m.def(
+        "_validate_device_page_policy_request",
+        [](size_t logical_bytes, DevicePagePolicy page_policy) {
+            return validate_device_page_policy_request(logical_bytes, page_policy);
+        },
+        nb::arg("logical_bytes"), nb::arg("page_policy")
+    );
+
     nb::enum_<BackendKind>(m, "BackendKind", nb::is_arithmetic())
         .value("FORK_SHM", BackendKind::FORK_SHM)
         .value("POSIX_SHM", BackendKind::POSIX_SHM)
@@ -4891,7 +4903,18 @@ NB_MODULE(_task_interface, m) {
                 }
             }
         )
-        .def("malloc", &ChipWorker::malloc, nb::arg("size"))
+        .def(
+            "malloc",
+            [](ChipWorker &self, size_t size, DevicePagePolicy page_policy) {
+                try {
+                    return self.malloc(size, page_policy);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("size"), nb::kw_only(), nb::arg("page_policy") = DevicePagePolicy::DEFAULT
+        )
         .def("free", &ChipWorker::free, nb::arg("ptr"))
         .def("copy_to", &ChipWorker::copy_to, nb::arg("dst"), nb::arg("src"), nb::arg("size"))
         .def("copy_from", &ChipWorker::copy_from, nb::arg("dst"), nb::arg("src"), nb::arg("size"))

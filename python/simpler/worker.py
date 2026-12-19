@@ -118,6 +118,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
+    _validate_device_page_policy_request,
     _worker_host_counter_map_supported,
     _worker_host_mapped_region_ack_cleanup_error,
     _worker_host_mapped_region_import_onboard,
@@ -359,6 +360,7 @@ from .task_interface import (
     CommTeardownDeferred,
     DataType,
     DeviceMemoryInfo,
+    DevicePagePolicy,
     ExecutionContextRefused,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
@@ -978,10 +980,15 @@ _DOMAIN_REPLY_REJECTED = 2
 
 # Control args layout (reuses task mailbox fields when state == _CONTROL_*):
 #   offset  8 (_OFF_CALLABLE):  uint64  sub-command
-#   offset 16:                  uint64  arg0 (size for malloc/register; ptr for free; region id)
+#   offset 16:                  ControlMallocRequest (16 B) for CTRL_MALLOC; uint64 arg0 for others
 #   offset 40:                  uint64  result (returned ptr from malloc)
 _CTRL_OFF_ARG0 = 16
 _CTRL_OFF_RESULT = 40
+_CTRL_MALLOC_REQUEST = struct.Struct("<QII")
+_CTRL_MALLOC_PAGE_POLICIES = {
+    DevicePagePolicy.DEFAULT.value: DevicePagePolicy.DEFAULT,
+    DevicePagePolicy.HUGE_ONLY.value: DevicePagePolicy.HUGE_ONLY,
+}
 _DEVICE_MEMORY_INFO = struct.Struct("<QQ")
 # Mirrors worker_manager.h::DfxFlushReport — session_id, watermark_epoch,
 # published, failed. Fixed width so it rides the existing control result slot.
@@ -3714,8 +3721,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     else:
                         raise ValueError("invalid WSE GM grant operation")
             elif sub_cmd == _CTRL_MALLOC:
-                size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
-                ptr = cw.malloc(size)
+                size, policy_raw, reserved = _CTRL_MALLOC_REQUEST.unpack_from(buf, _CTRL_OFF_ARG0)
+                if reserved != 0:
+                    raise ValueError(f"CTRL_MALLOC reserved field must be zero, got {reserved}")
+                page_policy = _CTRL_MALLOC_PAGE_POLICIES.get(policy_raw)
+                if page_policy is None:
+                    raise ValueError(f"CTRL_MALLOC unknown page_policy: {policy_raw}")
+                ptr = cw.malloc(size, page_policy=page_policy)
                 struct.pack_into("Q", buf, _CTRL_OFF_RESULT, ptr)
             elif sub_cmd == _CTRL_FREE:
                 ptr = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
@@ -16292,8 +16304,27 @@ class Worker:
                     self._fixed_allocations.pop(buffer.identity)
                     buffer.closed = True
 
+    @staticmethod
+    def _validate_malloc_page_policy(nbytes: int, *, exportable: bool, page_policy: DevicePagePolicy) -> None:
+        if not isinstance(page_policy, DevicePagePolicy):
+            raise TypeError("page_policy must be a DevicePagePolicy")
+        if page_policy != DevicePagePolicy.HUGE_ONLY:
+            return
+        if nbytes == 0:
+            raise ValueError("DevicePagePolicy.HUGE_ONLY requires a positive byte count")
+        if exportable:
+            raise ValueError("DevicePagePolicy.HUGE_ONLY cannot be combined with exportable=True")
+        if not _validate_device_page_policy_request(nbytes, page_policy):
+            raise ValueError("DevicePagePolicy.HUGE_ONLY byte count exceeds 2 MiB page-aligned range")
+
     def _malloc_device_buffer(
-        self, worker_id: int, nbytes: int, *, exportable: bool, require_fabric: bool = False
+        self,
+        worker_id: int,
+        nbytes: int,
+        *,
+        exportable: bool,
+        page_policy: DevicePagePolicy = DevicePagePolicy.DEFAULT,
+        require_fabric: bool = False,
     ) -> Buffer:
         if isinstance(nbytes, bool):
             raise TypeError("nbytes must be an integer byte count")
@@ -16302,11 +16333,22 @@ class Worker:
             raise ValueError("nbytes must be nonnegative")
         if nbytes > _MAX_DEVICE_BYTES:
             raise OverflowError("nbytes exceeds the device allocation byte-count range")
+        self._validate_malloc_page_policy(nbytes, exportable=exportable, page_policy=page_policy)
         api = "device_memory().malloc"
         with self._operation_lease(api), self._device_control_admission(api):
             self._check_device_memory_rank(worker_id)
             if self._has_fixed_memory_windows(worker_id):
                 raise NotImplementedError("chip uses fixed memory windows; use the selected memory's get_base_addr()")
+            if page_policy == DevicePagePolicy.HUGE_ONLY:
+                if self._is_remote_chip(worker_id):
+                    raise NotImplementedError(
+                        "DevicePagePolicy.HUGE_ONLY is not supported on Direct MPI / remote nodes"
+                    )
+                platform = str(self._config.get("platform", ""))
+                if platform != "a5":
+                    raise NotImplementedError(
+                        f"DevicePagePolicy.HUGE_ONLY is only supported on onboard platform 'a5', got {platform!r}"
+                    )
             identity = self._burn_buffer_identity()
             with self._child_prov_worker_lock(worker_id):
                 if self._is_remote_chip(worker_id):
@@ -16315,10 +16357,10 @@ class Worker:
                     ptr = self._allocate_exportable(identity, nbytes, worker_id, require_fabric)
                 elif self.level == 2:
                     assert self._chip_worker is not None
-                    ptr = int(self._chip_worker.malloc(nbytes))
+                    ptr = int(self._chip_worker.malloc(nbytes, page_policy=page_policy))
                 else:
                     assert self._worker is not None
-                    ptr = int(self._worker.malloc(worker_id, nbytes))
+                    ptr = int(self._worker.malloc(worker_id, nbytes, page_policy=page_policy))
                 handle = wrap_device_malloc(
                     ptr,
                     nbytes,

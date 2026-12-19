@@ -466,9 +466,22 @@ int SimDeviceRunnerBase::prepare_launch_shape(Runtime &runtime, const CallConfig
 
 void *SimDeviceRunnerBase::allocate_tensor(size_t bytes) { return mem_alloc_.alloc(bytes); }
 
-void *SimDeviceRunnerBase::allocate_caller_buffer(size_t bytes) {
-    void *ptr = allocate_tensor(bytes);
-    if (ptr == nullptr) return nullptr;
+int SimDeviceRunnerBase::allocate_caller_buffer(size_t bytes, DevicePagePolicy page_policy, void **out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (!is_valid_device_page_policy(static_cast<uint32_t>(page_policy))) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (page_policy == DevicePagePolicy::HUGE_ONLY && bytes == 0) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    int status = 0;
+    void *ptr = mem_alloc_.alloc(bytes, page_policy, &status);
+    if (status != 0) {
+        if (ptr != nullptr) free_tensor(ptr);
+        return status;
+    }
+    if (ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         caller_device_buffers_.record(ptr, bytes);
     } catch (...) {
@@ -476,9 +489,15 @@ void *SimDeviceRunnerBase::allocate_caller_buffer(size_t bytes) {
         // allocation the caller's, so without it there is nothing to hand back.
         free_tensor(ptr);
         LOG_ERROR("allocate_caller_buffer: could not record %zu bytes as a caller allocation; rolled it back", bytes);
-        return nullptr;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
-    return ptr;
+    *out = ptr;
+    return 0;
+}
+
+void *SimDeviceRunnerBase::allocate_caller_buffer(size_t bytes) {
+    void *ptr = nullptr;
+    return allocate_caller_buffer(bytes, DevicePagePolicy::DEFAULT, &ptr) == 0 ? ptr : nullptr;
 }
 
 int SimDeviceRunnerBase::free_caller_buffer(void *dev_ptr) {

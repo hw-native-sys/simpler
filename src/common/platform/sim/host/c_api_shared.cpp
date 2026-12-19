@@ -592,13 +592,25 @@ size_t get_runtime_size(void) { return sizeof(SimNativeRunContext); }
 
 size_t get_runtime_alignment(void) { return alignof(SimNativeRunContext); }
 
-void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) {
-    if (ctx == NULL) return NULL;
+int device_allocate_caller_buffer_ctx(DeviceContextHandle ctx, size_t logical_bytes, uint32_t page_policy, void **out) {
+    if (out == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *out = NULL;
+    if (ctx == NULL || !is_valid_device_page_policy(page_policy)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->allocate_caller_buffer(size);
+        return static_cast<SimDeviceRunnerBase *>(ctx)->allocate_caller_buffer(
+            logical_bytes, static_cast<DevicePagePolicy>(page_policy), out
+        );
     } catch (...) {
-        return NULL;
+        *out = NULL;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) {
+    void *ptr = NULL;
+    return device_allocate_caller_buffer_ctx(ctx, size, static_cast<uint32_t>(DevicePagePolicy::DEFAULT), &ptr) == 0 ?
+               ptr :
+               NULL;
 }
 
 void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr) {

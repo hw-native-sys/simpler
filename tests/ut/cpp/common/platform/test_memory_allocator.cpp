@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "host/memory_allocator.h"
+#include "runtime_status/error_codes.h"
 
 namespace {
 
@@ -123,6 +124,71 @@ TEST(MemoryAllocatorTest, DestructorFreesLiveAllocationsWithoutLeak) {
     // A fresh allocator after one with live allocs went out of scope is clean.
     MemoryAllocator b;
     EXPECT_EQ(b.committed_bytes(), 0u);
+}
+
+TEST(MemoryAllocatorTest, SimRejectsHugeOnlyAndInvalidPolicy) {
+    MemoryAllocator a;
+    int status = 0;
+    EXPECT_EQ(a.alloc(512 * 1024, DevicePagePolicy::HUGE_ONLY, &status), nullptr);
+    EXPECT_EQ(status, PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(a.alloc(0, DevicePagePolicy::HUGE_ONLY, &status), nullptr);
+    EXPECT_EQ(status, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(a.alloc(SIZE_MAX, DevicePagePolicy::HUGE_ONLY, &status), nullptr);
+    EXPECT_EQ(status, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(a.alloc(64, static_cast<DevicePagePolicy>(99), &status), nullptr);
+    EXPECT_EQ(status, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(a.committed_bytes(), 0u);
+    EXPECT_EQ(a.get_allocation_count(), 0u);
+}
+
+TEST(MemoryAllocatorTest, SimDefaultAllocationFailureReportsInternalError) {
+    MemoryAllocator a;
+    int status = 0;
+    EXPECT_EQ(a.alloc(SIZE_MAX, DevicePagePolicy::DEFAULT, &status), nullptr);
+    EXPECT_EQ(status, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(a.committed_bytes(), 0u);
+    EXPECT_EQ(a.get_allocation_count(), 0u);
+}
+
+TEST(MemoryAllocatorTest, LogicalAndPhysicalBytesAreTrackedSeparately) {
+    MemoryAllocator a;
+    unsigned char *raw_a = static_cast<unsigned char *>(std::malloc(128));
+    unsigned char *raw_b = static_cast<unsigned char *>(std::malloc(128));
+    ASSERT_NE(raw_a, nullptr);
+    ASSERT_NE(raw_b, nullptr);
+    auto release = [](void *, void *base) -> int {
+        std::free(base);
+        return 0;
+    };
+    ASSERT_TRUE(a.adopt(raw_a, 40, DEVICE_HUGE_PAGE_BYTES, release, nullptr));
+    ASSERT_TRUE(a.adopt(raw_b, 24, DEVICE_HUGE_PAGE_BYTES, release, nullptr));
+    EXPECT_EQ(a.committed_bytes(), 2u * DEVICE_HUGE_PAGE_BYTES);
+
+    void *base = nullptr;
+    size_t logical = 0;
+    EXPECT_TRUE(a.owning_allocation(raw_a + 39, &base, &logical));
+    EXPECT_EQ(base, raw_a);
+    EXPECT_EQ(logical, 40u);
+    EXPECT_FALSE(a.owning_allocation(raw_a + 40, &base, &logical));
+    EXPECT_TRUE(a.owning_allocation(raw_b + 23, &base, &logical));
+    EXPECT_EQ(base, raw_b);
+    EXPECT_EQ(logical, 24u);
+    EXPECT_FALSE(a.owning_allocation(raw_b + 24, &base, &logical));
+    EXPECT_FALSE(a.owning_allocation(raw_b + 127, &base, &logical));
+
+    size_t seen_logical = 0;
+    EXPECT_EQ(
+        a.finalize_except(
+            [](void *, size_t bytes, void *ctx) {
+                *static_cast<size_t *>(ctx) += bytes;
+                return MemoryAllocator::SweepAction::FreeIt;
+            },
+            nullptr, &seen_logical
+        ),
+        0
+    );
+    EXPECT_EQ(seen_logical, 64u);
+    EXPECT_EQ(a.committed_bytes(), 0u);
 }
 
 }  // namespace

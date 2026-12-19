@@ -55,6 +55,7 @@ from .task_interface import (
     CommDomainRef,
     DataType,
     DeviceMemoryInfo,
+    DevicePagePolicy,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
     RemoteAddressSpace,
@@ -1123,9 +1124,19 @@ class Orchestrator:
             return self._o.device_memory_info(int(worker_id))
 
     def alloc_child_tensor(
-        self, worker_id: int, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
+        self,
+        worker_id: int,
+        shapes: tuple[int, ...],
+        dtype: DataType,
+        *,
+        exportable: bool = False,
+        page_policy: DevicePagePolicy = DevicePagePolicy.DEFAULT,
     ) -> Buffer:
-        """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
+        """Allocate a caller-owned device buffer for a tensor on a next-level chip.
+
+        ``DevicePagePolicy.HUGE_ONLY`` requires onboard A5, a positive byte count,
+        and ``exportable=False``; it never falls back to 4 KiB pages.
+        """
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
         rank = int(worker_id)
@@ -1136,7 +1147,7 @@ class Orchestrator:
                 raise ValueError("tensor dimensions must be nonnegative")
             nbytes *= dim
         self._worker._check_chip_worker_id(rank)
-        return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable)
+        return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable, page_policy=page_policy)
 
     def export_child_buffer(self, buffer: Buffer) -> BufferExport:
         """Lease a shareable child allocation to a trusted consumer."""

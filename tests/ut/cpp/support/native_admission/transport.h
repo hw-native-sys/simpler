@@ -43,6 +43,10 @@ struct Control {
     int allocation_failure_rc{-12};
     size_t failed_allocation_bytes{0};
     bool allocation_failure_with_storage{false};
+    std::vector<uint32_t> rt_malloc_types;
+    int pointer_attr_rc{0};
+    uint32_t pointer_attr_page_size{2u * 1024u * 1024u};
+    size_t pointer_attr_calls{0};
     std::vector<std::pair<void *, size_t>> allocated_device_blocks;
     int host_alloc_rc{0};
     bool host_alloc_failure_with_storage{false};

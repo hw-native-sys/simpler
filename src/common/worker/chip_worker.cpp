@@ -350,7 +350,8 @@ void ChipWorker::init(
             create_context = module->required<decltype(create_context)>("create_device_context");
         }
         destroy_device_context_fn_ = module->required<DestroyDeviceContextFn>("destroy_device_context");
-        device_malloc_ctx_fn_ = module->required<DeviceMallocCtxFn>("device_malloc_ctx");
+        device_allocate_caller_buffer_ctx_fn_ =
+            module->required<DeviceAllocateCallerBufferCtxFn>("device_allocate_caller_buffer_ctx");
         device_free_ctx_fn_ = module->required<DeviceFreeCtxFn>("device_free_ctx");
         device_free_caller_buffer_ctx_fn_ =
             module->required<DeviceFreeCallerBufferCtxFn>("device_free_caller_buffer_ctx");
@@ -1030,7 +1031,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     quiesce_host_uses_fn_ = nullptr;
     simpler_init_fn_ = nullptr;
     destroy_device_context_fn_ = nullptr;
-    device_malloc_ctx_fn_ = nullptr;
+    device_allocate_caller_buffer_ctx_fn_ = nullptr;
     device_free_ctx_fn_ = nullptr;
     device_free_caller_buffer_ctx_fn_ = nullptr;
     device_borrow_caller_buffers_ctx_fn_ = nullptr;
@@ -2979,16 +2980,29 @@ void ChipWorker::unmap_host_ddr(uint64_t host) {
     host_ddr_mappings_.erase(it);
 }
 
-uint64_t ChipWorker::malloc(size_t size) {
+uint64_t ChipWorker::malloc(size_t size, DevicePagePolicy page_policy) {
     if (!initialized_) {
         throw std::runtime_error("ChipWorker not initialized; call init() first");
     }
     validate_execution_context();
+    if (!is_valid_device_page_policy(static_cast<uint32_t>(page_policy))) {
+        throw std::invalid_argument("invalid DevicePagePolicy");
+    }
+    if (page_policy == DevicePagePolicy::HUGE_ONLY && size == 0) {
+        throw std::invalid_argument("DevicePagePolicy.HUGE_ONLY requires a positive byte count");
+    }
     if (has_fixed_memory_windows())
         throw UnsupportedRuntimeOperation("fixed-memory platform: use get_base_addr() instead of malloc()");
-    void *ptr = device_malloc_ctx_fn_(device_ctx_, size);
-    if (ptr == nullptr) {
-        throw std::runtime_error("malloc failed");
+    void *ptr = nullptr;
+    const int rc = device_allocate_caller_buffer_ctx_fn_(device_ctx_, size, static_cast<uint32_t>(page_policy), &ptr);
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) {
+        throw std::invalid_argument("malloc rejected invalid argument");
+    }
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
+        throw UnsupportedRuntimeOperation("device page policy is not supported on this platform");
+    }
+    if (rc != 0 || ptr == nullptr) {
+        throw std::runtime_error("malloc failed (status " + std::to_string(rc) + ")");
     }
     return reinterpret_cast<uint64_t>(ptr);
 }

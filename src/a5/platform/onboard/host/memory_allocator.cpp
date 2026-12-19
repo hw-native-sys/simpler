@@ -17,17 +17,21 @@
 
 #include "host/memory_allocator.h"
 
+#include <acl/acl.h>
 #include <runtime/rt.h>
 
 #include "host/acl_error_log.h"
 #include "common/unified_log.h"
+#include "runtime_status/error_codes.h"
 
 MemoryAllocator::~MemoryAllocator() { finalize(); }
 
-void *MemoryAllocator::alloc(size_t size, int *status) {
+void *MemoryAllocator::alloc(size_t size, int *status) { return alloc(size, DevicePagePolicy::DEFAULT, status); }
+
+void *MemoryAllocator::alloc(size_t size, DevicePagePolicy page_policy, int *status) {
     auto reservation = begin_reservation();
     int rc = 0;
-    void *ptr = reservation.commit_alloc(size, &rc);
+    void *ptr = reservation.commit_alloc(size, page_policy, &rc);
     if (status != nullptr) *status = rc;
     return rc == 0 || status != nullptr ? ptr : nullptr;
 }
@@ -51,7 +55,7 @@ int MemoryAllocator::free(void *ptr) {
         return rc;
     }
 
-    committed_bytes_ -= it->second;
+    committed_bytes_ -= it->second.physical_bytes;
     ptr_size_map_.erase(it);
     return 0;
 }
@@ -73,25 +77,65 @@ int MemoryAllocator::finalize() {
 }
 
 void *MemoryAllocator::Reservation::commit_alloc(size_t size, int *status) {
-    if (status != nullptr) *status = -1;
+    return commit_alloc(size, DevicePagePolicy::DEFAULT, status);
+}
+
+void *MemoryAllocator::Reservation::commit_alloc(size_t size, DevicePagePolicy page_policy, int *status) {
+    if (status != nullptr) *status = PTO_RUNTIME_ERR_INTERNAL;
     if (!valid()) {
         LOG_ERROR("commit_alloc without a valid reservation (size=%zu)", size);
         return nullptr;
     }
+    size_t physical_bytes = size;
+    if (!validate_device_page_policy_request(size, page_policy, &physical_bytes)) {
+        LOG_ERROR(
+            "commit_alloc rejected invalid request (size=%zu, page_policy=%u)", size, static_cast<uint32_t>(page_policy)
+        );
+        if (status != nullptr) *status = PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        return nullptr;
+    }
+    const bool huge_only = page_policy == DevicePagePolicy::HUGE_ONLY;
+    uint32_t mem_type = RT_MEMORY_HBM;
+    if (huge_only) {
+        mem_type |= RT_MEMORY_POLICY_HUGE_PAGE_ONLY;
+    }
     void *ptr = nullptr;
-    int rc = rtMalloc(&ptr, size, RT_MEMORY_HBM, 0);
+    int rc = rtMalloc(&ptr, size, mem_type, 0);
     if (status != nullptr) *status = rc;
     if (rc != 0) {
-        LOG_ERROR("rtMalloc failed: %d (size=%zu)", rc, size);
+        LOG_ERROR("rtMalloc failed: %d (size=%zu, page_policy=%u)", rc, size, static_cast<uint32_t>(page_policy));
         ACL_LOG_ERROR_DETAIL(rc);
     }
     if (ptr == nullptr) return nullptr;
     // Under the lock this reservation has held since it was taken, into the
     // node it created then: no allocation, no rehash, nothing left to fail.
     node_.key() = ptr;
-    node_.mapped() = size;
+    node_.mapped() = AllocationRecord{size, physical_bytes};
     owner_->ptr_size_map_.insert(std::move(node_));
-    owner_->committed_bytes_ += size;
+    owner_->committed_bytes_ += physical_bytes;
+    if (rc == 0 && huge_only) {
+        aclrtPtrAttributes attrs{};
+        const aclError attr_rc = aclrtPointerGetAttributes(ptr, &attrs);
+        if (attr_rc != ACL_SUCCESS || attrs.pageSize != DEVICE_HUGE_PAGE_BYTES) {
+            LOG_ERROR(
+                "HUGE_ONLY verification failed for %p (size=%zu, attr_rc=%d, pageSize=%u, expected=%zu)", ptr, size,
+                static_cast<int>(attr_rc), attrs.pageSize, DEVICE_HUGE_PAGE_BYTES
+            );
+            const int free_rc = rtFree(ptr);
+            if (free_rc == 0) {
+                owner_->committed_bytes_ -= physical_bytes;
+                owner_->ptr_size_map_.erase(ptr);
+            } else {
+                // Keep the allocation tracked so finalize() retries freeing it.
+                LOG_ERROR("rtFree failed while rolling back rejected HUGE_ONLY allocation %p: %d", ptr, free_rc);
+                ACL_LOG_ERROR_DETAIL(free_rc);
+            }
+            if (status != nullptr) {
+                *status = attr_rc != ACL_SUCCESS ? static_cast<int>(attr_rc) : PTO_RUNTIME_ERR_INTERNAL;
+            }
+            return nullptr;
+        }
+    }
     return rc == 0 || status != nullptr ? ptr : nullptr;
 }
 
@@ -103,10 +147,11 @@ int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn rec
         std::scoped_lock<std::mutex> lk(mu_);
         if (int rc = sweep_adopted_locked(classify, record, ctx)) return rc;
         for (const auto &kv : ptr_size_map_) {
-            const SweepAction acted = classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second, ctx);
+            const SweepAction acted =
+                classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second.logical_bytes, ctx);
             int rc = 0;
             if (acted == SweepAction::KeepIt) {
-                relinquished_bytes_ += kv.second;
+                relinquished_bytes_ += kv.second.physical_bytes;
             } else {
                 rc = rtFree(kv.first);
                 if (rc != 0) {

@@ -544,7 +544,9 @@ ChipWorker.init(device_id, bins)                       # Python wrapper
     dlsym(handle, simpler_host_log_bind_state)(state)
     dlsym every required export declared in runtime_c_api.h, including:
            create_device_context, destroy_device_context, simpler_init,
-           get_runtime_size, get_runtime_alignment, simpler_register_callable,
+           get_runtime_size, get_runtime_alignment,
+           device_allocate_caller_buffer_ctx, device_free_caller_buffer_ctx,
+           simpler_register_callable,
            simpler_prepare_run, simpler_launch_run, simpler_poll_run,
            simpler_wait_run, simpler_finalize_run, simpler_run,
            simpler_unregister_callable, get_pipeline_contract,
@@ -553,6 +555,8 @@ ChipWorker.init(device_id, bins)                       # Python wrapper
            finalize_device, simpler_kernel_mode_supported,
            simpler_kernel_mode_init, simpler_kernel_mode_prepare_callable,
            simpler_kernel_mode_launch
+           (device_malloc_ctx is an external compatibility export, not resolved
+            by ChipWorker::init())
     dlsym optional versioned registration entry; absence is a capability
            verdict, not a stale build:
            simpler_register_callable_v2
