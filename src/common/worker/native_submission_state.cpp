@@ -357,7 +357,8 @@ bool NativeSubmissionState::retire_framework(bool wait_for_own_completion, ChipR
         [&](ChipRun &run) {
             try {
                 const bool retired = run.retire_framework(wait_for_own_completion, deadline);
-                if (run.framework_transferred()) submission.note_framework_transfer();
+                // A successful retirement proves transfer. A timeout must not take the lane lock again.
+                if (retired) submission.note_framework_transfer();
                 return retired;
             } catch (...) {
                 if (run.framework_transferred()) submission.note_framework_transfer();
