@@ -1193,6 +1193,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     *,
     cleanup_errors: list[BaseException] | None = None,
     run_task: Callable[..., None] | None = None,
+    before_fatal_close: Callable[[BaseException], None] | None = None,
     cancellation: SessionCancellation | None = None,
     forward_mapped_host: bool = False,
     task_scope: Callable[[TaskArgs], contextlib.AbstractContextManager[Any]] | None = None,
@@ -2340,6 +2341,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             task_admission_closed = True
                             terminate_endpoint = False
                         else:
+                            if before_fatal_close is not None:
+                                before_fatal_close(exc)
                             inner_worker._close_framework()  # noqa: SLF001
                     elif inline_backings or stage.views:
                         release = partial(_close_inline_backings, inline_backings, release_inline_buffer)

@@ -364,39 +364,6 @@ int WseHostRunner::ensure_device_initialized() {
     return ensure_binaries_loaded();
 }
 
-int WseHostRunner::ensure_dma_workspace_provisioned() {
-    if (dma_workspace_handle_ != nullptr) {
-        return 0;
-    }
-    const uint32_t required_mask = dma_workspace_supported_mask();
-    if (required_mask == 0) {
-        return 0;
-    }
-    if ((required_mask & (required_mask - 1)) != 0) {
-        LOG_ERROR(
-            "dma workspace: mask=0x%x names %d engines; one handle owns one provider", required_mask,
-            __builtin_popcount(required_mask)
-        );
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    }
-
-    for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
-        dma_workspace_addr_[kind] = 0;
-    }
-
-    int rc =
-        dma_workspace_provision(required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_);
-    if (rc != 0) {
-        LOG_ERROR("dma workspace: mask=0x%x failed: %d", required_mask, rc);
-        for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
-            dma_workspace_addr_[kind] = 0;
-        }
-        dma_workspace_handle_ = nullptr;
-        return rc;
-    }
-    return 0;
-}
-
 void *WseHostRunner::allocate_tensor(size_t bytes) { return mem_alloc_.alloc(bytes); }
 
 bool WseHostRunner::borrow_caller_buffers(uint64_t identity, const CallerDeviceBuffers::Span *spans, size_t count) {

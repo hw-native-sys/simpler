@@ -29,6 +29,7 @@ regression that reintroduces an unbounded spin fails the suite promptly
 instead of hanging CI.
 """
 
+import contextlib
 import math
 import os
 import struct
@@ -1421,7 +1422,7 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_release_all_buffers", consume_pre_child_budget)
         captured: dict = {}
 
-        def capture_reap(groups, deadline, report_pids=None, reports=None, l0_deadline=None):
+        def capture_reap(groups, deadline, report_pids=None, reports=None, l0_deadline=None, child_deadlines=None):
             captured["remaining"] = deadline - clock.monotonic()
             assert l0_deadline is not None
             captured["l0_remaining"] = l0_deadline - clock.monotonic()
@@ -1431,6 +1432,29 @@ class TestLevel2Lifecycle:
             w._teardown_ready_tree()
         assert captured["remaining"] == pytest.approx(1.0)
         assert captured["l0_remaining"] == pytest.approx(worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S)
+
+    def test_a2a3_chip_can_report_after_handoff_and_drain(self, monkeypatch):
+        clock = _install_manual_worker_clock(monkeypatch)
+        monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
+        monkeypatch.delenv("SIMPLER_SCHEDULER_TIMEOUT_MS", raising=False)
+        monkeypatch.setenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", "75000000")
+        monkeypatch.setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", "80000")
+        worker = Worker(level=3, platform="a2a3", device_ids=[0], l2_transport="mailbox")
+        shm = SharedMemory(create=True, size=worker_mod.MAILBOX_FRAME_SIZE)
+        worker._chip_shms.append(shm)
+        worker._record_chip_pid(8001)
+        # The child inherited the original timeouts at launch.
+        monkeypatch.delenv("SIMPLER_OP_EXECUTE_TIMEOUT_US")
+        monkeypatch.delenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS")
+        monkeypatch.setattr(worker_mod.os, "waitpid", lambda pid, flags: (pid if clock.now >= 170 else 0, 0))
+        try:
+            worker._reclaim_child_groups(None)
+            assert clock.now == 170
+            assert 8001 in worker._teardown_reports
+        finally:
+            shm.close()
+            with contextlib.suppress(FileNotFoundError):
+                shm.unlink()
 
     def test_only_a5_l0_child_can_finish_after_ordinary_reap_deadline(self, monkeypatch):
         clock = _install_manual_worker_clock(monkeypatch)

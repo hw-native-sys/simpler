@@ -6,7 +6,7 @@
 
 Tests are dispatched through a **test dispatcher** (`conftest.py::_dispatch_test_phases` and `scene_test.py::_dispatch_test_phases_standalone`) that pipelines work along two complementary axes:
 
-1. **Resource reuse** — the L2 pool reuses a worker while the runtime, device, SDMA setting and capacity match. A change of capacity requires a fresh worker.
+1. **Resource reuse** — the L2 pool reuses a worker while the runtime, device and capacity match. A change of capacity requires a fresh worker.
 2. **Parallelism** — when `--device` names more than one id, independent work is spread across subprocesses so N devices do N-way work.
 
 Pytest follows the hierarchy below. Standalone (`python test_*.py`) uses the
@@ -217,7 +217,7 @@ pytest --resource-child --runtime <rt> --level 2 --device 8-11 -n 4 --dist loadf
 one device from `--device 8-11` (`gw0` gets 8, `gw1` gets 9, and so on).
 The function-scoped `st_worker` fixture draws from the session-scoped
 `_l2_worker_pool`. It can reuse the device's `ChipWorker` across classes
-when the runtime, SDMA setting and capacity match. `--dist loadfile` keeps
+when the runtime and capacity match. `--dist loadfile` keeps
 all cases from one test file on the same worker.
 
 An explicit `-p no:xdist` or `-n 0` is authoritative for the L2 children

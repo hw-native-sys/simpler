@@ -1,5 +1,10 @@
 # Containing A2/A3 SDMA stream teardown after an AICore fault
 
+> This investigation records the earlier opt-in design. Since #3610, every
+> A2/A3 Worker that owns an onboard program context provisions SDMA at init.
+> See [workspace ownership](../comm-domain.md#sdma-workspace-and-peer-access)
+> and [Worker timeouts](../user/reference/python-api.md) for current behavior.
+
 **Date**: 2026-07-21 (containment revised 2026-07-22)
 **Verdict**: contained by making SDMA an explicit per-Worker opt-in
 (`enable_sdma`), so only a Worker that asks for SDMA carries the slow-teardown

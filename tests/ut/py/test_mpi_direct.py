@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -1413,9 +1414,60 @@ def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu
         worker.close()
 
 
+@pytest.mark.parametrize(
+    ("scheduler_ms", "op_us", "sync_ms", "session_s", "expected"),
+    [
+        (None, "45000000", "50000", 30, 130),
+        (None, "75000001", "80000", 30, 190.001),
+        ("2000", "3000000", "6000", 30, 46),
+        ("2000", "3000000", "6000", 200, 200),
+        (None, "invalid", "2147483648", 30, 130),
+        # Invalid ordering discards all overrides on the device.
+        (None, "3000000", "6000", 30, 130),
+        ("3000", "3000000", "6000", 30, 130),
+        ("2000", "6000000", "6000", 30, 130),
+        ("2000", "3000000", "3500", 30, 130),
+        ("2000", "3000000", "3501", 30, 43.501),
+        ("2000", str(2**64 - 1), "6000", 30, 130),
+        ("invalid", "3000000", "6000", 30, 130),
+        ("2000", "\u00a03000000", "6000", 30, 130),
+    ],
+)
+def test_supervisor_reserves_device_cleanup_time(
+    supervisor_setup, monkeypatch, scheduler_ms, op_us, sync_ms, session_s, expected
+):
+    path, _ = supervisor_setup
+    data = _topology_dict()
+    data["session_timeout_s"] = session_s
+    for spec in data["executor_ranks"]:
+        spec.update(platform="a2a3", comm_profile="a3-fabric-v1")
+    Path(path).write_text(json.dumps(data), encoding="utf-8")
+    if scheduler_ms is None:
+        monkeypatch.delenv("SIMPLER_SCHEDULER_TIMEOUT_MS", raising=False)
+    else:
+        monkeypatch.setenv("SIMPLER_SCHEDULER_TIMEOUT_MS", scheduler_ms)
+    monkeypatch.setenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", op_us)
+    monkeypatch.setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", sync_ms)
+    wait = Mock(return_value=1)
+    monkeypatch.setattr(supervisor_mod, "_wait_for_runtime_failure", wait)
+    assert supervisor_mod.run_supervisor(path, "controller.py", launcher_family="mpich") == 1
+    command = supervisor_mod.subprocess.Popen.call_args.args[0]
+    manifest = json.loads(base64.urlsafe_b64decode(command[command.index("--manifest-json") + 1]))
+    if scheduler_ms is not None:
+        assert command[command.index("SIMPLER_SCHEDULER_TIMEOUT_MS") + 1] == scheduler_ms
+    assert command[command.index("SIMPLER_OP_EXECUTE_TIMEOUT_US") + 1] == op_us
+    assert command[command.index("SIMPLER_STREAM_SYNC_TIMEOUT_MS") + 1] == sync_ms
+    assert manifest["session_timeout_s"] == session_s
+    assert manifest["cleanup_report"]["failure_timeout_s"] == pytest.approx(expected)
+    assert wait.call_args.args[3:] == (session_s, None, pytest.approx(expected))
+
+
 @pytest.mark.parametrize("admitted", [False, True])
-def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted):
-    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0]}, "127.0.0.1")
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a5"])
+def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, platform, monkeypatch):
+    monkeypatch.delenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", raising=False)
+    monkeypatch.delenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", raising=False)
+    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0], "platform": platform}, "127.0.0.1")
     reaped = threading.Event()
     control_closed = threading.Event()
     waits: list[float | None] = []
@@ -1427,6 +1479,7 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted):
         return 1
 
     launch._admission_started = admitted
+    launch._failure_timeout_s = launch.topology.failure_cleanup_timeout_s
     launch._proc = Mock(poll=lambda: 1 if reaped.is_set() else None, wait=wait)
     launch._control = Mock(close=control_closed.set)
     launch.close(startup_abort=True)
@@ -1436,7 +1489,10 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted):
     timeout = waits[0]
     if admitted:
         assert timeout is not None
-        assert 0 < timeout <= launch.topology.session_timeout_s
+        if platform == "a2a3":
+            assert timeout > 100  # 50 s SDMA handoff and up to 50 s device drain before reset
+        else:
+            assert 0 < timeout <= launch.topology.session_timeout_s
     else:
         assert timeout is None
 

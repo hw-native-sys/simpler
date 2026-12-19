@@ -47,7 +47,6 @@
 #include "common/kernel_args.h"
 #include "common/device_phase.h"
 #include "common/chip_swimlane_profiling.h"
-#include "common/dma_workspace.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
 #include "platform_comm/comm.h"
@@ -309,7 +308,6 @@ public:
         aicore_kernel_binary_ = std::move(aicore_kernel_binary);
     }
 
-    int ensure_dma_workspace_provisioned();
     int device_id() const { return device_id_; }
 
     /**
@@ -452,9 +450,6 @@ protected:
     // owned for the rest of the runner's lifetime.
     std::vector<uint8_t> aicpu_so_binary_;
     std::vector<uint8_t> aicore_kernel_binary_;
-
-    void *dma_workspace_handle_{nullptr};
-    uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
 
     MemoryAllocator mem_alloc_;
     // The fixed application windows this context exposes to callers, and which runs still hold them

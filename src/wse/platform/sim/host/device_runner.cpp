@@ -16,7 +16,6 @@
 #include "calendar_sync_records.h"
 #include "host_build_graph/host/calendar_sync_layout.h"
 #include "swimlane_records.h"
-#include "common/dma_workspace.h"
 #include "cpu_sim_context.h"
 #include "host/raii_scope_guard.h"
 #include "host/sim_thread_start_gate.h"
@@ -688,15 +687,6 @@ int DeviceRunner::finalize() {
         bank->cached_gm_heap_size = 0;
         bank->cached_gm_sm_size = 0;
         bank->cached_runtime_arena_size = 0;
-    }
-
-    if (dma_workspace_handle_ != nullptr) {
-        const int rc = dma_workspace_release(dma_workspace_handle_);
-        if (rc != 0) return rc;
-        dma_workspace_handle_ = nullptr;
-    }
-    for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
-        dma_workspace_addr_[kind] = 0;
     }
 
     clear_fixed_memory();

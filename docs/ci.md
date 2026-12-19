@@ -524,7 +524,13 @@ benefit — device bin-packing for L3, xdist fanout for L2, and a shared
 `ChipWorker` per `(runtime, device)`:
 
 ```bash
-# Recommended CI invocation — a2a3 isolates SDMA and excludes network1 and the RDMA demo
+# Prepare SDMA demos and fault inputs before reserving devices.
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --require-pto-isa
+python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
+    -m sdma_fault --platform a2a3 --require-pto-isa
+
+# Run each selection in a separate device task.
 pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5 -x
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4 -x
