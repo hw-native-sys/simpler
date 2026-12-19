@@ -1974,15 +1974,19 @@ size_t RemoteL3Endpoint::available_staging_transport() {
     return WorkerEndpoint::available_request_transport();
 }
 
-bool RemoteL3Endpoint::activate_progress(RunId run_id) {
+bool RemoteL3Endpoint::activate_dispatch(RunId run_id, uint64_t dispatch_id) {
     std::lock_guard<std::mutex> lock(command_mu_);
     if (progress_stop_requested_) return false;
     if (staged_tasks_.empty() || staged_tasks_.front().run_id != run_id || control_active_ || pending_lease_reply_)
         return false;
     auto &front = staged_tasks_.front();
     using Phase = StagedTask::Phase;
+    if (dispatch_id && dispatch_id != front.dispatch.dispatch_id) return false;
     if (front.cancelled || front.phase == Phase::AWAITING_ACK || front.phase == Phase::QUEUED) return false;
     if (pending_task_.occupied) {
+        // A Run-wide acceptance fence would include our own successors.
+        // Use this endpoint's actual predecessor launch receipt instead.
+        if (pending_task_.run_id == run_id && !pending_task_.launch_reported) return false;
         auto &staged = front;
         if (staged.phase == Phase::PREPARED) {
             const remote_l3::FrameHeader header{

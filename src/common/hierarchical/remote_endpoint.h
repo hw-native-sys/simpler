@@ -267,7 +267,8 @@ public:
     const char *task_publication_blocker() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
-    bool activate_progress(RunId run_id) override;
+    bool activate_progress(RunId run_id) override { return activate_dispatch(run_id, 0); }
+    bool activate_dispatch(RunId run_id, uint64_t token) override;
     size_t available_staging_transport() override;
     void request_progress_stop() noexcept override;
     void report_progress_error(const std::string &reason) noexcept override;

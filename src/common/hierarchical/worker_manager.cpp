@@ -10,6 +10,7 @@
  */
 
 #include "worker_manager.h"
+#include "remote_wire.h"
 #include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
@@ -533,11 +534,10 @@ void WorkerThread::start(
     execution_inflight_.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lane_lk(lane_mu_);
-        // One active lane plus one staged lane per further run the endpoint may
-        // hold, which is exactly the capacity it just published.
+        // One active lane plus one staged lane per additional dispatch.
         lanes_.assign(endpoint_->caps().max_inflight_tasks, LaneState{});
         execution_ended_dispatch_ids_.assign(endpoint_->caps().max_inflight_tasks + MAILBOX_REQUEST_FRAMES, 0);
-        activation_scratch_.assign(endpoint_->caps().max_inflight_tasks, INVALID_RUN_ID);
+        activation_scratch_.resize(endpoint_->caps().max_inflight_tasks);
     }
 }
 
@@ -716,6 +716,7 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
             (expected_run_id != INVALID_RUN_ID && dispatch_lane.run_id != expected_run_id)) {
             return SubmitDispatchResult::STAGED_IDENTITY_CHANGED;
         }
+        dispatch_lane.task_slot = d.task_slot;
         dispatch_lane.dispatch_id = d.dispatch_id;
     }
     ++next_dispatch_id_;
@@ -910,6 +911,45 @@ bool WorkerThread::can_stage() const {
     return endpoint_->available_staging_transport() > 0;
 }
 
+bool WorkerThread::can_stage_in_run(const TaskSlotState &next, uint32_t depth) const {
+    if (caps().kind != WorkerEndpointKind::REMOTE_L2 || execution_inflight_.load() >= depth || !can_stage())
+        return false;
+    // Only plain CHIP tasks with locally checkable Host ranges may overlap.
+    // A remote handle or domain context can alias data outside this DAG.
+    auto ranges_for = [this](const TaskSlotState &task, std::vector<remote_l3::HostStagingRange> &ranges) {
+        if (task.is_group() || !task.remote_sidecar.empty() || task.remote_sidecar.stage_bytes) return false;
+        // Compare pinned sender addresses even when the wire uses an FD.
+        // MAP has no such local alias and stays on the ordinary lane.
+        ranges =
+            remote_l3::plan_host_staging(task.task_args, task.remote_sidecar, false, caps().supports_host_none, false);
+        return ranges.size() == static_cast<size_t>(task.task_args.tensor_count()) &&
+               std::all_of(ranges.begin(), ranges.end(), [](const auto &r) {
+                   return r.size != 0;
+               });
+    };
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    if (!lane(LaneKind::ACTIVE).occupied) return false;
+    try {
+        std::vector<remote_l3::HostStagingRange> candidate, previous;
+        if (!ranges_for(next, candidate)) return false;
+        for (const auto &entry : lanes_) {
+            if (!entry.occupied) continue;
+            const auto *task = ring_->slot_state(entry.task_slot);
+            if (!task || task->run_id != next.run_id || !ranges_for(*task, previous)) return false;
+            for (const auto &a : previous) {
+                for (const auto &b : candidate) {
+                    if ((a.writes || b.writes) && a.address < b.address + b.size && b.address < a.address + a.size)
+                        return false;
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception &) {
+        // Ordinary publication reports malformed task arguments.
+        return false;
+    }
+}
+
 bool WorkerThread::can_dispatch() const {
     // The ordinary lane's own gate, and the reason it exists: `idle()` answers
     // only for the lane, so the publication caller that does not consult
@@ -971,7 +1011,7 @@ int32_t WorkerThread::worker_id() const { return caps().worker_id; }
 // WorkerThread — Scheduler-owned endpoint progress
 // =============================================================================
 
-void WorkerThread::progress() {
+bool WorkerThread::progress() {
     if (shutdown_.load(std::memory_order_acquire)) {
         // A child finishing a control handler may overwrite an earlier stop
         // state, so the request remains level-triggered until terminalization.
@@ -982,8 +1022,8 @@ void WorkerThread::progress() {
     // Each authorized successor keeps its staged lane while the head runs.
     // Publish activations oldest first using the scratch space sized to the
     // endpoint grant at startup. Only the scheduler progress thread uses it.
-    std::vector<RunId> &activate = activation_scratch_;
-    std::fill(activate.begin(), activate.end(), INVALID_RUN_ID);
+    auto &activate = activation_scratch_;
+    std::fill(activate.begin(), activate.end(), Activation{});
     {
         std::lock_guard<std::mutex> admission_lk(admission_mu_);
         if (!shutdown_.load(std::memory_order_acquire)) {
@@ -993,18 +1033,19 @@ void WorkerThread::progress() {
                     const LaneState &dispatch_lane = lanes_[index];
                     if (dispatch_lane.occupied && dispatch_lane.activation_requested &&
                         !dispatch_lane.activation_handed_off) {
-                        activate[index] = dispatch_lane.run_id;
+                        activate[index] = {dispatch_lane.run_id, dispatch_lane.dispatch_id};
                     }
                 }
             }
             for (size_t index = 0; index < activate.size(); ++index) {
-                if (activate[index] == INVALID_RUN_ID) continue;
+                const auto [run_id, token] = activate[index];
+                if (run_id == INVALID_RUN_ID) continue;
                 try {
-                    if (endpoint_->activate_progress(activate[index])) {
+                    if (endpoint_->activate_dispatch(run_id, token)) {
                         changed = true;
                         std::lock_guard<std::mutex> lane_lk(lane_mu_);
                         LaneState &dispatch_lane = lanes_[index];
-                        if (dispatch_lane.occupied && dispatch_lane.run_id == activate[index]) {
+                        if (dispatch_lane.occupied && dispatch_lane.dispatch_id == token) {
                             dispatch_lane.activation_handed_off = true;
                         }
                     }
@@ -1037,6 +1078,7 @@ void WorkerThread::progress() {
     } catch (...) {
         fail_progress_driver("observation progress failed with unknown exception");
     }
+    return changed;
 }
 
 std::optional<WorkerEndpointProgress>
@@ -1999,11 +2041,13 @@ void WorkerManager::stop() {
     sub_threads_.clear();
 }
 
-void WorkerManager::progress() {
+bool WorkerManager::progress() {
+    bool changed = false;
     for (auto &worker : next_level_threads_)
-        worker->progress();
+        changed |= worker->progress();
     for (auto &worker : sub_threads_)
         worker->progress();
+    return changed;
 }
 
 void WorkerThread::request_peer_cancel(RunId run_id) {
