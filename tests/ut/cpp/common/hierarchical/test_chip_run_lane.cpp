@@ -850,7 +850,7 @@ TEST(ChipRunLaneTest, WaitUntilFinishesFrontBeforeLaunchingPreparedSuccessor) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
+TEST(ChipRunLaneTest, OnlyAnUnboundedSuccessorWaitFinishesItsObservedPredecessor) {
     ChipWorker worker;
     prime_worker(worker);
     worker.observes_shared_streams_fn_ = [](void *, void *) {
@@ -864,7 +864,13 @@ TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
     EXPECT_FALSE(second.done());
     EXPECT_FALSE(second.launched());
     g_complete[1] = true;
-    EXPECT_TRUE(second.wait_until(ChipRun::Clock::now() + std::chrono::seconds(1)));
+    const auto start = ChipRun::Clock::now();
+    EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+    const auto elapsed = ChipRun::Clock::now() - start;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+    EXPECT_FALSE(second.launched());
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
     EXPECT_EQ(
         g_events, (std::vector<std::string>{
                       "prepare0", "launch0", "prepare1", "wait0", "finalize0", "launch1", "wait1", "finalize1"
@@ -873,6 +879,55 @@ TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
     EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
     lane.close();
     worker.finalize();
+}
+
+TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
+    for (bool observe : {false, true}) {
+        for (int terminal_rc : {0, 507015, static_cast<int>(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION)}) {
+            ChipWorker worker;
+            prime_worker(worker);
+            ChipRunLane lane(worker);
+            ChipRun first = submit(lane, 101, 0);
+            ChipRun second = submit(lane, 102, 1);
+            if (observe) {
+                ASSERT_FALSE(first.progress_observation());
+                g_observation_rc = 507047;
+            } else {
+                g_poll_rc[0] = terminal_rc ? SIMPLER_NATIVE_RUN_POLL_ERROR : -908;
+            }
+
+            g_wait_rc[0] = terminal_rc;
+
+            // Neither kind of poll failure proves last use. Only the predecessor's
+            // observer may enter the unbounded native wait during a timed retry.
+            const auto start = ChipRun::Clock::now();
+            EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+            const auto elapsed = ChipRun::Clock::now() - start;
+            EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+            EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+            EXPECT_TRUE(first.lane_poisoned());
+            // Neither status query may turn a deferred poll error into a device wait.
+            EXPECT_FALSE(first.done());
+            EXPECT_FALSE(second.done());
+            EXPECT_FALSE(second.launched());
+            EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+            try {
+                (void)first.wait_until(ChipRun::Deadline::max());
+                ADD_FAILURE() << "expected the original predecessor error";
+            } catch (const std::runtime_error &error) {
+                const char *terminal = terminal_rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION ?
+                                           "Core Swimlane capture publication failed" :
+                                           (terminal_rc ? "507015" : "-908");
+                EXPECT_NE(std::string(error.what()).find(observe ? "507047" : terminal), std::string::npos);
+            }
+            EXPECT_TRUE(first.done());
+            EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+            EXPECT_THROW(lane.close(), std::runtime_error);
+            worker.finalize();
+        }
+    }
 }
 
 TEST(ChipRunLaneTest, CooperativeObservationExpiryPoisonsWithoutClaimingPhysicalEnd) {
@@ -1093,15 +1148,17 @@ TEST(ChipRunLaneTest, DirectGenerationDoesNotConsumeTheFirstPipelineLease) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
+TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) {
     ChipWorker worker;
     prime_worker(worker);
     ChipRunLane lane(worker);
     ChipRun run = lane.submit(1, ChipStorageTaskArgs{}, CallConfig{});
+    ChipRun successor = lane.submit(2, ChipStorageTaskArgs{}, CallConfig{});
     {
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = false;
     }
+    g_complete[1] = true;  // The successor can progress once the owner unlocks.
     auto waiter = std::async(std::launch::async, [&] {
         return run.wait_until(ChipRun::Deadline::max());
     });
@@ -1116,7 +1173,16 @@ TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
         EXPECT_EQ(run.runtime_buffer_addr(), 0u);
         return run.done();
     });
+    auto bounded = std::async(std::launch::async, [&] {
+        const auto start = ChipRun::Clock::now();
+        const bool done = successor.wait_until(start + std::chrono::milliseconds(20));
+        const auto elapsed = ChipRun::Clock::now() - start;
+        EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+        EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+        return done;
+    });
     const auto polled = poller.wait_for(std::chrono::seconds(5));
+    const auto waited = bounded.wait_for(std::chrono::seconds(5));
     {
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = true;
@@ -1126,8 +1192,13 @@ TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
     EXPECT_TRUE(entered);
     EXPECT_EQ(polled, std::future_status::ready);
     EXPECT_FALSE(poller.get());
+    EXPECT_EQ(waited, std::future_status::ready);
+    EXPECT_FALSE(bounded.get());
     EXPECT_TRUE(waiter.get());
+    // Retry with a fresh finite budget once the first observer has released the lane.
+    EXPECT_TRUE(successor.wait_until(ChipRun::Clock::now() + std::chrono::seconds(3)));
     EXPECT_TRUE(run.done());
+    EXPECT_TRUE(successor.wait_until(ChipRun::Deadline::max()));
 }
 
 TEST(ChipRunLaneTest, DirectCapacityTwoPreparesSuccessorAndBackpressuresThird) {
@@ -2255,7 +2326,96 @@ std::shared_ptr<NativeSubmissionState>
 capture_origin(const std::shared_ptr<ChipWorker> &worker, const CallArgumentSnapshot &values) {
     return worker->prepare_chip_submission(1, values, CallConfig{}, reinterpret_cast<void *>(1));
 }
+
+class JoinedFrameworkRetirementTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        prime_capture_worker(*worker);
+        enable_framework_transfer(*worker);
+        worker->observe_framework_submissions_fn_ = [](void *, int *observed) {
+            *observed = 1;
+            return 0;
+        };
+        worker->supports_joined_native_launch_fn_ = supports_successor;
+        first = worker->submit_chip_run(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
+        second = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+        second->claim_framework();
+        second->submit();
+        ASSERT_EQ(g_events, (std::vector<std::string>{"prepare0", "stream_launch0", "prepare1", "stream_launch1"}));
+        ASSERT_EQ(g_span_borrows.size(), 2u);
+    }
+
+    void TearDown() override { worker->finalize(); }
+
+    std::shared_ptr<ChipWorker> worker = std::make_shared<ChipWorker>();
+    ChipRun first;
+    std::shared_ptr<NativeSubmissionState> second;
+};
 }  // namespace
+
+TEST_F(JoinedFrameworkRetirementTest, FiniteRetirementDefersTheFirstPredecessorPollFailure) {
+    g_polled_slots.clear();
+    g_poll_rc[0] = -908;
+    const auto deadline = ChipRun::Clock::now() + std::chrono::milliseconds(20);
+    EXPECT_FALSE(second->retire_framework(true, deadline));
+    EXPECT_GE(ChipRun::Clock::now(), deadline);
+    EXPECT_EQ(g_polled_slots, (std::vector<uint32_t>{0}));
+    EXPECT_FALSE(second->framework_transferred());
+    EXPECT_EQ(g_span_borrows.size(), 2u);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 0);
+
+    try {
+        first.wait_until(ChipRun::Deadline::max());
+        ADD_FAILURE() << "predecessor poll error was lost";
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("-908"), std::string::npos);
+    }
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 1);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+    g_complete[1] = true;
+    EXPECT_TRUE(second->retire_framework(true, ChipRun::Clock::now() + std::chrono::seconds(1)));
+    EXPECT_TRUE(second->framework_transferred());
+    EXPECT_TRUE(g_span_borrows.empty());
+}
+
+TEST_F(JoinedFrameworkRetirementTest, FiniteRetirementReturnsWhilePredecessorHoldsLane) {
+    g_complete[0] = true;
+    {
+        std::lock_guard<std::mutex> lock(g_wait_mu);
+        g_release_wait = false;
+    }
+    auto observer = std::async(std::launch::async, [&] {
+        return first.wait_until(ChipRun::Deadline::max());
+    });
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(g_wait_mu);
+        entered = g_wait_cv.wait_for(lock, std::chrono::seconds(5), [] {
+            return g_wait_entered;
+        });
+    }
+    auto retirement = std::async(std::launch::async, [&] {
+        const auto deadline = ChipRun::Clock::now() + std::chrono::milliseconds(20);
+        const bool retired = second->retire_framework(true, deadline);
+        EXPECT_GE(ChipRun::Clock::now(), deadline);
+        return retired;
+    });
+    const auto status = retirement.wait_for(std::chrono::seconds(1));
+    {
+        std::lock_guard<std::mutex> lock(g_wait_mu);
+        g_release_wait = true;
+    }
+    g_wait_cv.notify_all();
+    EXPECT_TRUE(entered);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(retirement.get());
+    EXPECT_TRUE(observer.get());
+    EXPECT_FALSE(second->framework_transferred());
+    g_complete[1] = true;
+    EXPECT_TRUE(second->retire_framework(false, ChipRun::Clock::now()));
+    EXPECT_TRUE(second->framework_transferred());
+    EXPECT_TRUE(g_span_borrows.empty());
+}
 
 TEST(ChipRunLaneTest, SharedOriginFrameworkClaimUsesTheSameQueueAndPhysicalTransfer) {
     auto worker = std::make_shared<ChipWorker>();

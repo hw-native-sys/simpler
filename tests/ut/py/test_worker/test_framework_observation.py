@@ -628,6 +628,43 @@ def test_interrupted_framework_waiter_does_not_clear_another_election(transferre
             handle._wait_in_progress = False
 
 
+def test_framework_wait_expiry_keeps_ownership_without_querying_the_lane(transferred, monkeypatch):
+    chip, handle, native, _, _, _ = transferred
+    native.submit()
+    chip.state.completes = False
+
+    def blocked_recovery_query(_):
+        pytest.fail("the predecessor still holds the lane after the wait expires")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(native), "_owner_recovery_required", property(blocked_recovery_query))
+        with pytest.raises(TimeoutError, match="framework submission wait timed out"):
+            handle._wait_framework(timeout=0)
+    assert not handle.safe_to_release and native.run in chip.live
+    chip.state.completes = True
+    native.recovery_required = False
+    handle._wait_framework(timeout=1)
+    assert handle.safe_to_release and not chip.live
+
+
+def test_framework_wait_expiry_preserves_a_prior_native_error(transferred):
+    chip, handle, native, _, _, _ = transferred
+    native.submit()
+    chip.state.error = RuntimeError("native observation failed")
+    with pytest.raises(RuntimeError, match="native observation failed"):
+        handle._wait_framework(timeout=1)
+    chip.state.error = None
+    chip.state.completes = False
+    with pytest.raises(RuntimeError, match="native observation failed"):
+        handle._wait_framework(timeout=0)
+    assert not handle.safe_to_release
+    chip.state.completes = True
+    native.recovery_required = False
+    with pytest.raises(RuntimeError, match="native observation failed"):
+        handle._wait_framework(timeout=1)
+    assert handle.safe_to_release and not chip.live
+
+
 def test_framework_context_refusal_can_retry_without_caching_run_error(transferred, monkeypatch):
     _, handle, native, state, _, _ = transferred
     native.submit()
@@ -873,3 +910,41 @@ def test_close_journal_retries_keep_selected_framework_error(transferred, monkey
     assert finalize_calls == 3
     assert chip.impl.finalized and chip.worker._close_completion._outcome.cleanup_complete
     assert state.observes == state.transfers == 1
+
+
+def test_mixed_close_rotates_framework_successor_before_failed_predecessor(transferred, monkeypatch):
+    chip, successor, native, state, _, _ = transferred
+    predecessor = chip.worker.submit(chip.callable, caller_stream=123)
+    earlier = chip.runs[-1]
+    native.submit()
+    now = [0.0]
+    visits = []
+    retire = native._retire_framework
+    wait = earlier.wait
+
+    class SuccessorFirst(set):
+        def __iter__(self):
+            return (h for h in (successor, predecessor) if h in self)
+
+    def retire_successor(block, timeout):
+        visits.append("successor")
+        if earlier in chip.live:
+            now[0] += timeout
+            return False
+        state.complete = True
+        return retire(block, timeout)
+
+    def fail_predecessor(timeout):
+        visits.append("predecessor")
+        wait(timeout)
+        raise RuntimeError("device error 507015")
+
+    monkeypatch.setattr(worker_module, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(chip.worker, "_accepted_run_handles", SuccessorFirst(chip.worker._accepted_run_handles))
+    monkeypatch.setattr(native, "_retire_framework", retire_successor)
+    monkeypatch.setattr(earlier, "wait", fail_predecessor)
+    with pytest.raises(RuntimeError, match="507015"):
+        chip.worker.close()
+    assert visits == ["successor", "predecessor", "successor"]
+    assert state.transfers == state.observes == 1
+    assert not chip.live and chip.impl.finalized

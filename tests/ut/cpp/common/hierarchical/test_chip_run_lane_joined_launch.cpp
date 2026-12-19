@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -863,6 +864,43 @@ TEST(ChipRunLaneJoinedLaunchTest, ASwimlaneRunBesideADisagreeingChannelDeclines)
     g_complete[0] = true;
     EXPECT_TRUE(first.done());
     EXPECT_TRUE(second.launched());
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, BoundedWaitKeepsDeclinedSuccessorLiveUntilPredecessorObservationFinishes) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.observes_shared_streams_fn_ = [](void *, void *) {
+        return 1;
+    };
+    worker.progress_run_observation_fn_ = [](void *, void *runtime, int *complete) {
+        *complete = g_complete[slot_of(runtime)];
+        return 0;
+    };
+    ChipRunLane lane(worker);
+    const CallConfig config = swimlane_config(1);
+    g_joined_rc = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+
+    ChipRun first = submit(lane, 301, 0, true, host_args(), config);
+    ChipRun second = submit(lane, 302, 1, false, host_args(), config);
+    second.activate();
+    ASSERT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0"}));
+    ASSERT_FALSE(second.launched());
+    ASSERT_FALSE(first.progress_observation());
+    g_complete[0] = true;
+    ASSERT_FALSE(second.done());
+    ASSERT_FALSE(second.launched());
+
+    const auto start = ChipRun::Clock::now();
+    EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+    const auto elapsed = ChipRun::Clock::now() - start;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+    EXPECT_EQ(second.credit_deadline_for_test(), ChipRun::Deadline{});
+    EXPECT_FALSE(second.launched());
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
     lane.close();
     worker.finalize();
 }
