@@ -366,9 +366,10 @@ class Orchestrator:
         a domain. Repeated declarations accumulate until submission closes.
 
         Only owned, retained Device or local Host domains without auxiliary
-        workspaces are supported. Early enqueue also requires native owner
-        records for the context and all windows. Undeclared runs retain
-        conservative ordering.
+        workspaces are supported. Native early enqueue requires owner records
+        for the context and all windows. Eligible adjacent A5 local L3 runs
+        can activate in device order without this declaration. The caller
+        remains responsible for cross-run data safety.
         """
         _check_domain_initializer_context(self._worker, "declare_comm_domains")
         if self._worker is None:
@@ -1238,8 +1239,10 @@ class Orchestrator:
     def _close_run_submission(self, run_id: int) -> None:
         self._o._close_run_submission(run_id)
 
-    def _seal_run_resources(self, run_id: int, domain_allocation_ids: list[int], complete: bool) -> None:
-        self._o._seal_run_resources(run_id, domain_allocation_ids, complete)
+    def _seal_run_resources(
+        self, run_id: int, domain_allocation_ids: list[int], complete: bool, *, runtime_resources_retained: bool = False
+    ) -> None:
+        self._o._seal_run_resources(run_id, domain_allocation_ids, complete, runtime_resources_retained)
 
     def _fail_run_submission(self, run_id: int, message: str = "") -> None:
         self._o._fail_run_submission(run_id, message)

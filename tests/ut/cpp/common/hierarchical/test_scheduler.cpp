@@ -3051,6 +3051,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     virtual std::vector<uint32_t> endpoint_capacities() const { return {endpoint0_capacity(), 2}; }
     virtual uint32_t granted_sets() const { return 2; }
     virtual bool supports_cohort_prepare() const { return false; }
+    virtual bool early_launch_enabled() const { return false; }
 
     void SetUp() override {
         allocator.init(/*heap_bytes=*/1ULL << 20);
@@ -3072,6 +3073,10 @@ struct ProgressSchedulerFixture : public ::testing::Test {
             },
             [this](WorkerDispatch dispatch) {
                 orchestrator.mark_task_accepted(dispatch.task_slot);
+            },
+            [this](WorkerDispatch dispatch) {
+                auto *slot = allocator.slot_state(dispatch.task_slot);
+                if (slot != nullptr) orchestrator.notify_run_staged(slot->run_id);
             }
         );
         ready_next.reset(manager.next_level_worker_ids());
@@ -3098,6 +3103,11 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         scheduler_config.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
             return orchestrator.can_stage_run_on_worker(run_id, worker_id);
         };
+        if (early_launch_enabled()) {
+            scheduler_config.early_launch_runs_cb = [this] {
+                return orchestrator.early_launch_run_ids();
+            };
+        }
         scheduler_config.on_consumed_cb = [this](TaskSlot task_slot) {
             orchestrator.on_consumed(task_slot);
         };
@@ -3606,6 +3616,127 @@ TEST_F(ProgressSchedulerFixture, GroupSubmitReportsNoSingleWorkerAndNoSingleInde
         captured_host_span_attrs(simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Submit)),
         expected.str()
     );
+}
+
+struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {
+    bool early_launch_enabled() const override { return true; }
+
+    RunId submit_pair(const std::vector<uint64_t> &declared_domains, int32_t peer) {
+        const RunId run = orchestrator.begin_run();
+        for (int32_t chip : {0, peer})
+            orchestrator.submit_next_level(C(1), TaskArgs{}, config, chip);
+        orchestrator.seal_run_resources(
+            run, declared_domains, !declared_domains.empty(), /*runtime_resources_retained=*/true
+        );
+        orchestrator.close_run_submission(run);
+        return run;
+    }
+
+    void prepare_successor(
+        const std::vector<uint64_t> &first_domains, const std::vector<uint64_t> &second_domains, int32_t first_peer = 1
+    ) {
+        first = submit_pair(first_domains, first_peer);
+        for (auto *endpoint : {endpoint0, endpoints[first_peer]})
+            ASSERT_TRUE(endpoint->wait_submitted(1));
+        second = submit_pair(second_domains, 1);
+        ASSERT_TRUE(endpoint0->wait_submitted(2));
+        ASSERT_TRUE(endpoint1->wait_submitted(first_peer == 1 ? 2 : 1));
+        ASSERT_TRUE(endpoint0->submitted().back().prepare_only);
+        ASSERT_TRUE(endpoint1->submitted().back().prepare_only);
+        for (auto *endpoint : {endpoint0, endpoints[first_peer]})
+            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+        orchestrator.wait_run_accepted(first);
+    }
+
+    void stage_chip(int32_t chip) {
+        auto *endpoint = endpoints[chip];
+        endpoint->emit_staged(endpoint->submitted().back(), MailboxPreparationDisposition::NATIVE_PREPARED);
+        auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!worker->native_staged(second) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        ASSERT_TRUE(worker->native_staged(second));
+    }
+
+    void finish_first(int32_t peer) {
+        for (auto *endpoint : {endpoint0, endpoints[peer]})
+            endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().front());
+    }
+
+    void drain() {
+        for (auto *endpoint : {endpoint0, endpoint1}) {
+            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().back());
+            endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().back());
+        }
+        for (RunId run : {first, second}) {
+            ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+            orchestrator.release_run(run);
+        }
+    }
+
+    void activate_and_drain() {
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        ASSERT_TRUE(orchestrator.run_activation_authorized(second));
+        for (auto *endpoint : {endpoint0, endpoint1}) {
+            ASSERT_TRUE(endpoint->wait_activated(second));
+            EXPECT_TRUE(endpoint->activation_while_older_run_outstanding(second));
+        }
+        EXPECT_FALSE(orchestrator.run_done(first));
+        finish_first(1);
+        drain();
+    }
+
+    void check_shared_domain() {
+        orchestrator.set_comm_execution_fence(71, true);
+        ASSERT_NO_FATAL_FAILURE(prepare_successor({}, {}));
+        ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+        EXPECT_FALSE(orchestrator.run_activation_authorized(second));
+        EXPECT_EQ(endpoint0->activation_attempts(second), 0u);
+        activate_and_drain();
+    }
+
+    RunId first{INVALID_RUN_ID};
+    RunId second{INVALID_RUN_ID};
+};
+
+struct ThreeChipEarlyLaunchProgressSchedulerFixture : public EarlyLaunchProgressSchedulerFixture {
+    std::vector<uint32_t> endpoint_capacities() const override { return {2, 2, 2}; }
+};
+
+TEST_F(EarlyLaunchProgressSchedulerFixture, UndeclaredSharedDomainRequiresBothNativePreparations) {
+    check_shared_domain();
+}
+
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, SameChipSubsetIgnoresIdleChip) {
+    check_shared_domain();
+    EXPECT_TRUE(endpoints[2]->submitted().empty());
+}
+
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, DifferentChipSubsetsWaitForFifoPromotion) {
+    orchestrator.set_comm_execution_fence(71, true);
+    ASSERT_NO_FATAL_FAILURE(prepare_successor({}, {}, /*first_peer=*/2));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+    EXPECT_FALSE(orchestrator.run_activation_authorized(second));
+    EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+    finish_first(2);
+    for (auto *endpoint : {endpoint0, endpoint1}) {
+        ASSERT_TRUE(endpoint->wait_activated(second));
+        EXPECT_FALSE(endpoint->activation_while_older_run_outstanding(second));
+    }
+    drain();
+}
+
+TEST_F(EarlyLaunchProgressSchedulerFixture, DeclaredDisjointDomainsAuthorizeBeforeNativePreparation) {
+    orchestrator.set_comm_execution_fence(71, true);
+    orchestrator.set_comm_execution_fence(72, true);
+    ASSERT_NO_FATAL_FAILURE(prepare_successor({71}, {72}));
+    // The run has permission, but each chip must prepare its own frame before activation.
+    EXPECT_TRUE(orchestrator.run_activation_authorized(second));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    EXPECT_TRUE(endpoint0->wait_activated(second));
+    EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+    activate_and_drain();
 }
 
 TEST_F(ProgressSchedulerFixture, SuccessorStagesButActivatesOnlyAfterFifoPromotion) {

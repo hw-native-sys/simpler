@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A5 HBG can enqueue an independent Host peer read behind a gated Device peer read."""
+"""A5 HBG queues independent and same-domain peer reads behind gated predecessors."""
 
 import struct
 from contextlib import suppress
@@ -31,13 +31,30 @@ def _gate_failure_budgets():
         yield
 
 
-def _payload(slot, rank):
-    return struct.pack("<f", 1 + 2 * slot + rank) * _COUNT
+def _payload(source, rank):
+    return struct.pack("<f", (3 if source == "host" else 1) + rank) * _COUNT
+
+
+def _cleanup(worker, gates, runs, domains, owned_outputs):
+    for gate in gates:
+        with suppress(Exception):
+            gate.release()
+    for run in runs:
+        with suppress(Exception):
+            run.wait(30.0)
+    if all(run.finalized for run in runs):
+        for domain in domains.values():
+            if not domain.released:
+                domain.release()
+        for index, output in enumerate(owned_outputs):
+            worker.device_memory(worker_id=index % 2).free(output)
+        for gate in gates:
+            gate.close()
 
 
 @scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
 class TestRetainedHostJoinHbg(SceneTestCase):
-    """Releasing a queued Host domain must preserve both peer windows until retirement."""
+    """Both ranks enqueue the next read while the predecessor still owns its windows."""
 
     CALLABLE = {
         "callables": [
@@ -64,38 +81,49 @@ class TestRetainedHostJoinHbg(SceneTestCase):
     }
     CASES = [
         {
-            "name": "retained_host_join",
+            "name": name,
             "platforms": ["a5"],
             "config": {"device_count": 2, "num_sub_workers": 0},
-            "params": {},
+            "params": {"inputs": inputs},
         }
+        for name, inputs in (
+            ("retained_host_join", ("device", "host")),
+            ("same_device_join", ("device", "device")),
+            ("same_host_join", ("host", "host")),
+        )
     ]
 
     def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
         config = self._build_config(case["config"])
-        domains, gates, outputs, runs = [], [], [], []
+        inputs = case["params"]["inputs"]
+        shared = inputs[0] == inputs[1]
+        sources = ("device", "host") if "host" in inputs else ("device",)
+        domains, gates, outputs, runs = {}, [], [], []
         scratch = worker.create_buffer(_NBYTES)
 
         def initialize(orch, *_):
-            for slot, source in enumerate((AddressSpace.DEVICE, AddressSpace.HOST)):
+            for source in sources:
+                # Both default submissions write distinct slots of the same Device domain.
+                names = ("payload", "out_0", "out_1") if shared and source == "device" else ("payload",)
                 domain = orch.allocate_domain(
-                    name=f"peer_{slot}",
+                    name=f"peer_{source}",
                     members=_RANKS,
-                    window_size=_NBYTES,
-                    buffers=[CommBufferSpec("payload", "float32", _COUNT, _NBYTES)],
-                    memory_source=source,
+                    window_size=len(names) * _NBYTES,
+                    buffers=[CommBufferSpec(name, "float32", _COUNT, _NBYTES) for name in names],
+                    memory_source=AddressSpace.HOST if source == "host" else AddressSpace.DEVICE,
                     retain_after_run=True,
                 )
-                domains.append(domain)
+                domains[source] = domain
                 for rank in _RANKS:
-                    if source == AddressSpace.HOST:
-                        domain.member(rank).buffers["payload"].shm.buf[:_NBYTES] = _payload(slot, rank)
+                    if source == "host":
+                        domain.member(rank).buffers["payload"].shm.buf[:_NBYTES] = _payload(source, rank)
                     else:
-                        orch.copy_to_domain(domain, rank, _payload(slot, rank), buffer="payload")
+                        orch.copy_to_domain(domain, rank, _payload(source, rank), buffer="payload")
 
         def submit(orch, slot, *, warmup=False):
-            domain = orch.get_domain(domains[slot].name)
-            orch.declare_comm_domains([domain])
+            domain = orch.get_domain(domains[inputs[slot]].name)
+            if not shared:
+                orch.declare_comm_domains([domain])
             for rank in _RANKS:
                 index = 2 * slot + rank
                 payload = domain.member(rank).buffers["payload"]
@@ -108,10 +136,14 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                 orch.submit_next_level(compiled_callables["peer_read"], args, config, worker=rank)
 
         try:
-            for rank in _RANKS * 2:
-                gates.append(DeviceGate(worker, rank))
-                outputs.append(worker.device_memory(worker_id=rank).malloc(_NBYTES))
             worker.run(initialize)
+            for slot in range(2):
+                for rank in _RANKS:
+                    gates.append(DeviceGate(worker, rank))
+                    if shared:
+                        outputs.append(domains["device"].member(rank).buffers[f"out_{slot}"])
+                    else:
+                        outputs.append(worker.device_memory(worker_id=rank).malloc(_NBYTES))
             worker.run(lambda orch, *_: submit(orch, 0, warmup=True))
             scratch.shm.buf[:_NBYTES] = bytes(_NBYTES)
             for output in outputs:
@@ -122,38 +154,28 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             runs.append(worker.submit(lambda orch, *_: submit(orch, 1)))
             _wait_for_joined_successor(worker, runs[0]._run_id, runs[1]._run_id)
             assert all(gate.entry_count() == 0 for gate in gates[2:])
-            host = domains[1]
-            mappings = [host.member(rank).buffers["payload"].shm for rank in _RANKS]
-            host.release()
-            assert host.released and not host.freed
-            for mapping in mappings:
-                with pytest.raises(BufferError, match="closing"):
-                    _ = mapping.buf
+            host = domains.get("host")
+            mappings = []
+            if host is not None:
+                mappings = [host.member(rank).buffers["payload"].shm for rank in _RANKS]
+                host.release()
+                assert host.released and not host.freed
+                for mapping in mappings:
+                    with pytest.raises(BufferError, match="closing"):
+                        _ = mapping.buf
             for gate in gates:
                 gate.wait_entered()
                 gate.release()
             for run in runs:
                 run.wait(30.0)
-            assert host.freed and all(mapping.buf is None for mapping in mappings)
+            if host is not None:
+                assert host.freed and all(mapping.buf is None for mapping in mappings)
             for index, output in enumerate(outputs):
                 slot, rank = divmod(index, 2)
                 worker.copy_from(scratch, output)
-                assert bytes(scratch.shm.buf[:_NBYTES]) == _payload(slot, 1 - rank), (slot, rank)
+                assert bytes(scratch.shm.buf[:_NBYTES]) == _payload(inputs[slot], 1 - rank), (slot, rank)
         finally:
-            for gate in gates:
-                with suppress(Exception):
-                    gate.release()
-            for run in runs:
-                with suppress(Exception):
-                    run.wait(30.0)
-            if all(run.finalized for run in runs):
-                for domain in domains:
-                    if not domain.released:
-                        domain.release()
-                for index, output in enumerate(outputs):
-                    worker.device_memory(worker_id=index % 2).free(output)
-                for gate in gates:
-                    gate.close()
+            _cleanup(worker, gates, runs, domains, [] if shared else outputs)
             scratch.close()
 
 

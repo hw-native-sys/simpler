@@ -938,6 +938,7 @@ public:
     // still needs its conservative terminal fallback.
     void complete_unpublished(WorkerDispatch d, const std::string &error_message);
     bool has_staged_run(RunId run_id) const;
+    bool native_staged(RunId run_id) const;
     void cancel_staged_run(RunId run_id);
     bool authorize_preparation(RunId run_id);
     bool authorize_held_enqueue(RunId run_id);

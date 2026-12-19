@@ -878,6 +878,13 @@ bool WorkerThread::authorize_held_enqueue(RunId run_id) { return endpoint_->auth
 
 void WorkerThread::cancel_staged_run(RunId run_id) { endpoint_->cancel_staged_progress(run_id); }
 
+bool WorkerThread::native_staged(RunId run_id) const {
+    std::lock_guard<std::mutex> lock(lane_mu_);
+    const size_t index = staged_lane_of_locked(run_id);
+    return index < lanes_.size() && lanes_[index].dispatch_id != 0 &&
+           lanes_[index].preparation_disposition == MailboxPreparationDisposition::NATIVE_PREPARED;
+}
+
 bool WorkerThread::has_staged_run(RunId run_id) const {
     std::lock_guard<std::mutex> lane_lk(lane_mu_);
     return staged_lane_of_locked(run_id) < lanes_.size();

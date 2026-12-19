@@ -12624,7 +12624,7 @@ class Worker:
                     with handle._request_lock:
                         handle._request_owner = None
 
-    def _can_declare_domain(self, config: DomainConfig) -> bool:
+    def _supports_early_domain_use(self, config: DomainConfig) -> bool:
         if not config.retain_after_run or config.workspace_engines:
             return False
         if config.memory_source == AddressSpace.HOST:
@@ -12641,7 +12641,7 @@ class Worker:
                 raise ValueError("declared communication domain must belong to this Worker")
             handle._require_ready()
             config = handle._config
-            if not handle.retain_after_run or config is None or not self._can_declare_domain(config):
+            if not handle.retain_after_run or config is None or not self._supports_early_domain_use(config):
                 raise ValueError("declaration requires retained Device or local Host domains without workspaces")
         for handle in handles:
             self._use_domain(handle)
@@ -12653,9 +12653,10 @@ class Worker:
         orch = self._orch
         assert orch is not None
         declared = resources.declared_comm_domains
+        local_only = not (resources.requires_ordered_cleanup or resources.live_global_domains or resources.ccu_domains)
         complete = (
-            declared is not None
-            and not (resources.requires_ordered_cleanup or resources.live_global_domains or resources.ccu_domains)
+            local_only
+            and declared is not None
             and all(
                 declared.get(handle.allocation_id) is handle
                 and not handle.released
@@ -12663,7 +12664,26 @@ class Worker:
                 for handle in resources.live_domains.values()
             )
         )
-        orch._seal_run_resources(run_id, list(declared or ()), complete)
+        # Scalar contexts can refer to any backing in the native admission snapshot.
+        held = resources.retained_domain_uses
+        runtime_resources_retained = (
+            local_only
+            and self.level == 3
+            and self._config.get("platform") == "a5"
+            and all(held.get(handle.allocation_id) is handle for handle in resources.live_domains.values())
+            and all(
+                self._live_domains.get(handle.name) is handle
+                and handle.retain_after_run
+                and not handle.released
+                and not handle.freed
+                and handle._config is not None
+                and self._supports_early_domain_use(handle._config)
+                for handle in held.values()
+            )
+        )
+        orch._seal_run_resources(
+            run_id, list(declared or ()), complete, runtime_resources_retained=runtime_resources_retained
+        )
 
     def _set_comm_execution_fence(self, allocation_id: int, active: bool) -> None:
         orch = self._orch
@@ -13114,7 +13134,7 @@ class Worker:
         buffers = config.specs()
         workspace_mask = config.workspace_mask()
         memory_source = config.memory_source
-        retain_host = memory_source == AddressSpace.HOST and self._can_declare_domain(config)
+        retain_host = memory_source == AddressSpace.HOST and self._supports_early_domain_use(config)
         urma_config = config.urma_config()
         ccu_mode = ("ms", "sched").index(config.ccu_config().mode)
         rdma_config = config.rdma_config()
@@ -17785,7 +17805,10 @@ class Worker:
         Compatible runs may enqueue early when the backend can order them.
         Device execution remains ordered one whole operator at a time. A run
         must not depend on a later Python graph callback entering while admission
-        is full. Completion and cleanup stay attached to each handle.
+        is full. On A5, eligible adjacent local L3 runs can use a shared
+        retained domain without ``declare_comm_domains()``. Each chip orders
+        the successor behind its own preceding operation. Completion, SDK
+        error observation and cleanup stay attached to each handle.
 
         For a hierarchical run, ``success_predecessor`` explicitly requires a
         prior handle from this Worker to finish successfully before device
@@ -17795,9 +17818,13 @@ class Worker:
         its predecessor, including when handles are waited in reverse order.
 
         The synchronous ``completion_callback(error)`` runs once before publishing
-        the final result or authorizing a successor. It runs on the thread
-        resolving the handle (possibly close) and receives the preceding error
-        or None after cleanup. A ``RunReclamationUnconfirmed`` callback outcome
+        the final result. Only a successor with ``success_predecessor`` set to
+        this handle waits for that callback before device activation. If the
+        callback copies data back, an automatically activated run may already
+        be using the same storage. Use separate slots or an explicit dependency.
+        The callback runs on the thread resolving the handle (possibly close)
+        and receives the preceding error or None after cleanup.
+        A ``RunReclamationUnconfirmed`` callback outcome
         means the caller must keep run resources until whole-worker teardown
         succeeds. Its cause records the run error, and ``result()`` still
         reports the underlying run outcome. The callback must return without waiting
