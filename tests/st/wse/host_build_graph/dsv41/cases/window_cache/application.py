@@ -25,7 +25,7 @@ def example(case, run, compare):
 
 
 def deploy(worker, inputs, **kwargs):
-    return program.deploy(worker, inputs, **kwargs)
+    return program.prepare(worker, inputs, **kwargs)
 
 
 def build_spec(**kwargs):

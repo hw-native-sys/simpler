@@ -7,16 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-RESIDUAL = 0
-ATTENTION = 4096
-COEFF = 5120
-FN = 5888
-SCALE = 38656
-BIAS = 38720
-GAMMA = 38848
-Z = 49088
-WORK = 53184
-STATISTICS = 55232
-FFN_COEFF = 56256
-NORM = 57024
-ARENA = 58048
+FN = 0
+SCALE = 32768
+BIAS = 32832
+GAMMA = 32960
+Z = 33088
+WORK = 37184
+STATISTICS = 39232
+FFN_COEFF = 40256
+NORM = 41024
+TABLE = 42048
+INPUTS = 45248

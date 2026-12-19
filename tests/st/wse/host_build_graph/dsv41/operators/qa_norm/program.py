@@ -10,19 +10,42 @@
 
 from pathlib import Path
 
+import numpy as np
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.deployment import CORE_LIST_WORDS
-from .kernels.orchestration.deploy import deploy, launch, prepare_resident
+from ...common.host_binding import encode_bf16, preparation
+from .kernels.orchestration import deploy as deployment
+from .kernels.orchestration.deploy import arguments
 from .kernels.orchestration.layout import OWNERS
 
-__all__ = ["build", "build_core", "register", "deploy", "launch", "prepare_resident"]
 KERNEL_ID = 14
 CORES_PER_DEVICE = OWNERS // 4
-TENSOR_SIGNATURE = (D.IN, D.INOUT)
+
+
+def prepare(
+    worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, token_count=8, publish_bf16=True, upstream=None
+):
+    encoded = {}
+    for name, shape in (("qa", (8, 1280)), ("gamma", (1280,))):
+        value = inputs[name]
+        if name == "qa" and isinstance(value, dict):
+            encoded[name] = value
+        else:
+            if np.shape(value) != shape:
+                raise ValueError(f"QA {name} requires {shape}")
+            encoded[name] = encode_bf16(value)
+    with preparation(worker, batch, upstream) as active:
+        return deployment.prepare(
+            active, encoded, device_ids=device_ids, cores=cores, token_count=token_count, publish_bf16=publish_bf16
+        )
+
+
+def signature():
+    return [D.INOUT] * 20 + [D.IN] * 20 + [D.SCALAR] * (3 + CORE_LIST_WORDS)
 
 
 def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -30,7 +53,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[*TENSOR_SIGNATURE, D.SCALAR, D.SCALAR],
+        signature=[D.IN, D.INOUT] + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -41,26 +64,64 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     )
 
 
-def build(platform="wsesim", *, counts=(CORES_PER_DEVICE,), build_dir=None, pto_isa_root=None):
-    """Share one compiled producer across the requested per-Device Core counts."""
-    counts = tuple(counts)
-    if not counts or any(type(count) is not int or not 1 <= count <= CORES_PER_DEVICE for count in counts):
-        raise ValueError("QA normalization requires 1 to 20 owners per participating Device")
-    child = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    return [(KERNEL_ID, build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))]
+
+
+def build(platform="wsesim", *, counts=None, build_dir=None, pto_isa_root=None):
+    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    orchestration = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    return {
-        count: ChipCallable.build(
-            signature=list(TENSOR_SIGNATURE * count) + [D.SCALAR] * (3 + CORE_LIST_WORDS),
-            func_name="aicpu_orchestration_entry",
-            config_name="aicpu_orchestration_config",
-            binary=orchestration,
-            children=[(KERNEL_ID, child)],
-        )
-        for count in sorted(set(counts))
-    }
+    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    compiled = ChipCallable.build(
+        signature=signature(),
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=binary,
+        children=compiled_children,
+    )
+    if counts is not None:
+        if not counts or any(type(count) is not int or not 1 <= count <= 20 for count in counts):
+            raise ValueError("QA normalization requires one to twenty owners per Device")
+        return {count: compiled for count in set(counts)}
+    return compiled
 
 
-def register(worker, platform="wsesim", *, counts=(CORES_PER_DEVICE,), build_dir=None, pto_isa_root=None):
-    programs = build(platform, counts=counts, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    return {count: worker.register(callable) for count, callable in programs.items()}
+def invoke(orch, handle, binding, config, *, dependencies=()):
+    """Dispatch prepared native operands inside the caller's Host graph."""
+    if isinstance(handle, dict):
+        missing = sorted({len(row) for row in binding["cores"]} - set(handle))
+        if missing:
+            raise KeyError(f"missing QA normalization handles for Core counts {missing}")
+        handle = next(iter(handle.values()))
+    calls = []
+    for child in range(4):
+        args = arguments(binding, child)
+        for dependency in dependencies:
+            args.add_dep(dependency)
+        calls.append(args)
+    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
+
+
+def launch(worker, handle, binding, config):
+    return binding["batch"].launch(worker, lambda orch, _args, _config: invoke(orch, handle, binding, config))
+
+
+def register(worker, platform="wsesim", **kwargs):
+    compiled = build(platform, **kwargs)
+    if isinstance(compiled, dict):
+        handle = worker.register(next(iter(compiled.values())))
+        return {count: handle for count in compiled}
+    return worker.register(compiled)
+
+
+__all__ = [
+    "invoke",
+    "prepare",
+    "arguments",
+    "signature",
+    "build_core",
+    "children",
+    "build",
+    "launch",
+    "register",
+]

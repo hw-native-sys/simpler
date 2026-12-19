@@ -12,13 +12,13 @@
 #include <cstdint>
 namespace sparse_attn_layout {
 constexpr uint64_t META = 0;
-constexpr uint64_t QUERY = 128;
-constexpr uint64_t LOCAL_STAT = QUERY + 128 * 512 * 2;
+constexpr uint64_t QUERY = 64;
+constexpr uint64_t LOCAL_STAT = QUERY + 64 * 512 * 2;
 constexpr uint64_t ALL_STATS = LOCAL_STAT + 128;
 constexpr uint64_t PARTIAL_O = ALL_STATS + 5 * 32 * 4;
-constexpr uint64_t GATHERED_O = PARTIAL_O + 64 * 512 * 4;
+constexpr uint64_t KV_BLOCK = PARTIAL_O + 64 * 512 * 4;
+constexpr uint64_t GATHERED_O = KV_BLOCK + 128 * 512 * 2;
 constexpr uint64_t OUTPUT = GATHERED_O + 20 * 512 * 4;
-constexpr uint64_t KV_BLOCK = OUTPUT + 32 * 512 * 2;
-constexpr uint64_t WORKSPACE_BYTES = KV_BLOCK + 128 * 512 * 2;
+constexpr uint64_t WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2;
 constexpr unsigned FIELDS = 11;
 }  // namespace sparse_attn_layout

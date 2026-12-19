@@ -12,63 +12,153 @@
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable
+from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import tensor_transfer
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.exchange import native as exchange
+from ...common.host_binding import encode_bf16, preparation
 from ..hc_qa import program as hc_qa
 from ..qa_norm import program as qa_norm
 from ..window_cache import program as window_cache
 from ..window_qkv import program as window_qkv
-from .kernels.orchestration.deploy import deploy, launch, norm_source, prepare_resident, qr_source
+from .kernels.orchestration import deploy as deployment
+from .kernels.orchestration.deploy import norm_source, output_bindings, qr_source
 
-__all__ = ["build", "register", "deploy", "launch", "prepare_resident", "norm_source", "qr_source"]
+
+def prepare(worker, inputs, *, batch=None, **kwargs):
+    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    operands, gamma = inputs["front"]
+    front = dict(zip(hc_qa.deployment.OPERANDS, operands, strict=True))
+    front.update(inputs.get("resident") or {})
+    front = hc_qa.encode_inputs(front)
+    _, deps = hc_qa.bind_resident_inputs(front)
+    options = inputs["options"]
+    q, kv, rotation = window_qkv.capture_projection_inputs(options)
+    qkv = window_qkv.encode_inputs(dict(q, **kv, rotation=rotation))
+    capture = options.get("rotated_cache_by_layer", {}).get(str(options.get("layer")), options["cache_capture"])
+    cache = window_cache.cache_inputs(dict(options, cache_capture=capture))
+    cache["gamma"] = window_cache.cache_gamma(options).reshape(512)
+    fields = dict(
+        hc=front,
+        qa_gamma=encode_bf16(gamma),
+        qkv=qkv,
+        cache=cache,
+        compensated_wq_b=inputs.get("compensated_wq_b", False),
+        dependencies=deps,
+    )
+    with preparation(worker, batch) as active:
+        binding = deployment.prepare(active, fields, **kwargs)
+    if batch is None:
+        for replica in binding["outputs"]["rotation"]["endpoints"]:
+            replica.retain_initialized(binding["cleanup"])
+    return binding
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    root = None if build_dir is None else Path(build_dir)
-    if root is not None:
-        root.mkdir(parents=True, exist_ok=True)
+def arguments(binding, child):
+    args = binding["bindings"].arguments()[child]
+    for dependency in binding.get("dependencies", ()):
+        args.add_dep(dependency)
+    return args
 
-    def directory(name):
-        if root is None:
-            return None
-        result = root / name
-        result.mkdir(parents=True, exist_ok=True)
-        return str(result)
 
-    qa = qa_norm.build_core(platform, build_dir=directory("qa_norm"), pto_isa_root=pto_isa_root)
-    qkv = window_qkv.build(platform, build_dir=directory("window_qkv"), pto_isa_root=pto_isa_root)
-    kv = qkv[18]
-    arguments = [*(qa_norm.TENSOR_SIGNATURE * qa_norm.CORES_PER_DEVICE)]
-    arguments.extend(kv.sig(i) for i in range(kv.sig_count - kv.scalar_count))
+def binding_header(binding, build_dir):
+    """Emit direct native argument reconstruction for this prepared invocation."""
+    root = Path(build_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    header = binding["bindings"].generate(root, namespace="dsv41::mla_prolog::bindings")
+    output = root / "mla_bindings.h"
+    output.write_text(
+        header.read_text()
+        + "\nnamespace dsv41::mla_prolog::bindings { inline constexpr unsigned SignatureSize = "
+        + str(len(binding["bindings"].signature()))
+        + "; }\n"
+    )
+    return output
+
+
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    root = Path(__file__).parent / "kernels"
+    compiler = KernelCompiler(platform)
+    children = []
+    for name, program in (("hc", hc_qa), ("qa", qa_norm), ("qkv", window_qkv), ("cache", window_cache)):
+        directory = None if build_dir is None else str(Path(build_dir) / name)
+        children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root)
+    for kernel_id, source, signature in (
+        (229, "hidden.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
+        (226, "qr.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
+        (216, "query.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
+    ):
+        children.append(
+            (
+                kernel_id,
+                CoreCallable.build(
+                    signature=signature,
+                    binary=compiler.compile_incore(
+                        str(root / "incore" / source),
+                        core_type="",
+                        extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+                        build_dir=build_dir,
+                        pto_isa_root=pto_isa_root,
+                    ),
+                ),
+            )
+        )
+    return children
+
+
+def build(binding, platform="wsesim", *, build_dir, pto_isa_root=None):
+    binding_header(binding, build_dir)
+    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    parallel = ChipCallable.build(
-        signature=arguments + [D.SCALAR] * (1 + 2 * CORE_LIST_WORDS),
+    binary = KernelCompiler(platform).compile_orchestration(
+        "host_build_graph",
+        str(source),
+        extra_include_dirs=[str(Path(build_dir))],
+        build_dir=build_dir,
+    )
+    return ChipCallable.build(
+        signature=binding["bindings"].signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
-        binary=KernelCompiler(platform).compile_orchestration(
-            "host_build_graph", str(source), build_dir=directory("parallel")
-        ),
-        children=[(qa_norm.KERNEL_ID, qa), (kv.child_func_id(0), kv.child(0))],
+        binary=binary,
+        children=compiled_children,
     )
-    return dict(
-        hc_qa=hc_qa.build(platform, build_dir=directory("hc_qa"), pto_isa_root=pto_isa_root),
-        parallel=parallel,
-        window_qkv=qkv,
-        window_cache=window_cache.build(platform, build_dir=directory("window_cache"), pto_isa_root=pto_isa_root),
-        exchange=exchange.build(platform, build_dir=directory("exchange"), pto_isa_root=pto_isa_root),
-        transfers=tensor_transfer.build(platform, build_dir=directory("transfers"), pto_isa_root=pto_isa_root),
-    )
+
+
+def invoke(orch, handle, binding, config, *, dependencies=()):
+    """Dispatch prepared native operands inside the caller's Host graph."""
+    calls = []
+    for child in range(4):
+        args = arguments(binding, child)
+        for dependency in dependencies:
+            args.add_dep(dependency)
+        calls.append(args)
+    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
+
+
+def launch(worker, handle, binding, config):
+    return binding["batch"].launch(worker, lambda orch, _args, _config: invoke(orch, handle, binding, config))
 
 
 def register(worker, built):
-    return dict(
-        hc_qa=worker.register(built["hc_qa"]),
-        parallel=worker.register(built["parallel"]),
-        window_qkv={mode: worker.register(value) for mode, value in built["window_qkv"].items()},
-        window_cache=worker.register(built["window_cache"]),
-    )
+    return worker.register(built)
+
+
+def deploy(worker, inputs, *, rms_epsilon=1e-6, **kwargs):
+    return prepare(worker, inputs, rms_epsilon=rms_epsilon, **kwargs)
+
+
+__all__ = [
+    "invoke",
+    "prepare",
+    "arguments",
+    "binding_header",
+    "children",
+    "build",
+    "output_bindings",
+    "launch",
+    "register",
+    "deploy",
+    "norm_source",
+    "qr_source",
+]

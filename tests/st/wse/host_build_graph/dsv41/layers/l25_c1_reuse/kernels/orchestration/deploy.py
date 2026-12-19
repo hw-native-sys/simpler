@@ -13,6 +13,7 @@ from simpler.worker import RunHandle
 
 from .....common.deployment import require_die as require_native_die
 from .....common.sparse_attn.fetch import fetch_attention
+from ....fixed_frames import reserve_c1
 from ....l0_swa.program import create_binding, input_window, output_ffn
 
 CORES = 120
@@ -80,6 +81,7 @@ def deploy(  # noqa: PLR0912, PLR0913
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
+    reserve_c1(binding, inputs, 25)
     cache = input_window(binding, dict(inputs, compensated_wq_b=True), window_rms_epsilon=1e-6)
     opts = inputs["options"]
     sparse = dict(

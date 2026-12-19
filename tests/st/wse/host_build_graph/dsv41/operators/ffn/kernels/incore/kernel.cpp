@@ -232,8 +232,6 @@ struct Origin {
 static_assert(sizeof(Origin) == 8);
 struct Expert {
     const Origin *origins;
-    const peer::Group *gather_group;
-    unsigned lane;
     const uint64_t *count;
     F8 *q;
     E8 *s;
@@ -241,22 +239,7 @@ struct Expert {
     E8 *ws;
     BF *local;
     BF *output;
-    const uint32_t *prefix;
-    const peer::Group *publish_group;
-    const uint32_t *qp;
-    const uint32_t *sp;
 };
-static void gather_hidden(const Expert *experts, unsigned pe, const uint8_t *hq, const uint8_t *hs) {
-    for (unsigned slot = 0; slot < 4; ++slot) {
-        const auto &e = experts[slot];
-        if (!e.gather_group) continue;
-        const auto &lane = *e.gather_group;
-        // Producer-only members still enter both collective barriers.
-        const unsigned rows = e.local ? *e.count : 0;
-        exchange::gather_rows(lane, pe, rows, e.qp, hq, reinterpret_cast<uint8_t *>(e.q), -1);
-        exchange::gather_rows(lane, pe, rows, e.sp, hs, reinterpret_cast<uint8_t *>(e.s), -1);
-    }
-}
 
 template <class W, unsigned Width, unsigned P = 0>
 __attribute__((always_inline)) static inline void
@@ -331,103 +314,129 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
     if (seen != (1u << tokens) - 1) __builtin_trap();
 }
 
-static void publish_rows(const Expert *experts, unsigned pe, unsigned capacity) {
-    for (unsigned slot = 0; slot < 4; ++slot) {
-        const auto &e = experts[slot];
-        if (!e.publish_group) continue;
-        const unsigned rows = *e.count;
-        const auto &lane = *e.publish_group;
-        exchange::gather_rows(
-            lane, pe, rows, e.prefix, reinterpret_cast<uint8_t *>(e.local), reinterpret_cast<uint8_t *>(e.output), 0
-        );
-        if (e.lane == 0 && rows + pe < capacity) {
-            using ZeroTile = VecTileM16<BF, 16, 16>;
-            ZeroTile zero;
-            TEXPANDS(zero, static_cast<BF>(0.f));
-            for (unsigned r = rows + pe; r < capacity; r += 4) {
-                for (unsigned column = 0; column < 5120; column += ZeroTile::Rows * ZeroTile::Cols) {
-                    global_tensor<BF, RowMajor<ZeroTile::Rows, ZeroTile::Cols>> dst(e.output + r * 5120 + column);
-                    TSTORE(dst, zero);
-                }
+static void publish_rows(const Expert &e, unsigned pe, unsigned capacity, unsigned width, const peer::Endpoint *table) {
+    const unsigned rows = *e.count;
+    exchange::gather_rows(
+        pe, rows, 5120 / width, exchange::UniformColumns{width * 2},
+        [&](unsigned i, uint64_t) {
+            return reinterpret_cast<const uint8_t *>(table[i].sram);
+        },
+        reinterpret_cast<uint8_t *>(e.output)
+    );
+    if (rows + pe < capacity) {
+        using ZeroTile = VecTileM16<BF, 16, 16>;
+        ZeroTile zero;
+        TEXPANDS(zero, static_cast<BF>(0.f));
+        for (unsigned r = rows + pe; r < capacity; r += 4) {
+            for (unsigned column = 0; column < 5120; column += ZeroTile::Rows * ZeroTile::Cols) {
+                global_tensor<BF, RowMajor<ZeroTile::Rows, ZeroTile::Cols>> dst(e.output + r * 5120 + column);
+                TSTORE(dst, zero);
             }
         }
     }
 }
 }  // namespace down
 
-namespace {
-template <class T>
-T *pointer(int64_t argument) {
-    const auto &tensor = *reinterpret_cast<const Tensor *>(argument);
-    return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
-}
-}  // namespace
+#include "../orchestration/layout.h"
+
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
-    auto *arena = pointer<uint8_t>(args[0]);
-    const auto *offset = pointer<uint64_t>(args[1]);
-    const auto *endpoints = pointer<peer::Endpoint>(args[2]);
-    const unsigned entry = args[4], device = args[5], selected = args[6], capacity = args[7], pe = get_pe_id();
+    const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
+    auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
+    const auto &layout = *reinterpret_cast<const dsv41::ffn::Layout *>(a);
+    const unsigned capacity = args[1], slot = args[3] >> 8, pe = get_pe_id();
+    using namespace expert120;
+    auto table = [&](unsigned offset) {
+        return reinterpret_cast<const peer::Endpoint *>(a + offset);
+    };
     operator_linx::invoke(args, [&] {
-        if (entry == 144) {
-            auto barrier = wse::init_group(args, pe);
-            barrier.sync();
-            return;
+        auto phase = wse::init_group(args, args[4]);
+        pipe_sync();
+        phase.sync();
+        uint8_t *inputs[4]{};
+        const uint64_t *counts[4]{};
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &d = layout.slots[i];
+            if (!d.local && slot != i + 1) continue;
+            auto *input = a + d.input;
+            if (d.source) {
+                const auto &source = *table(d.source);
+                auto *src = reinterpret_cast<uint8_t *>(source.sram);
+                if (!d.input) input = src;
+                else {
+                    const unsigned length = (slot == i + 1 ? capacity * 5280 : 0) + 8 + (d.packed ? capacity * 8 : 0);
+                    exchange::gather_input(pe, source, input, length);
+                }
+            }
+            inputs[i] = input;
+            counts[i] = reinterpret_cast<const uint64_t *>(input + (slot == i + 1 ? capacity * 5280 : 0));
         }
-        if (entry == 44) {
+        pipe_sync();
+        wse::init_block_group(args).sync();
+        if (slot) {
+            auto *q = inputs[slot - 1];
             up::project_activate_quantize<Compensated>(
-                reinterpret_cast<expert120::F8 *>(arena + offset[0]),
-                reinterpret_cast<expert120::E8 *>(arena + offset[1]), arena + offset[2],
-                reinterpret_cast<expert120::E8 *>(arena + offset[3]), arena + offset[4],
-                reinterpret_cast<expert120::E8 *>(arena + offset[5]),
-                reinterpret_cast<expert120::F8 *>(arena + offset[6]),
-                reinterpret_cast<expert120::E8 *>(arena + offset[7]), pe, offset[9],
-                reinterpret_cast<const uint64_t *>(arena + offset[8])
+                reinterpret_cast<F8 *>(q), reinterpret_cast<E8 *>(q + capacity * 5120), a + layout.gate_w,
+                reinterpret_cast<E8 *>(a + layout.gate_s), a + layout.up_w, reinterpret_cast<E8 *>(a + layout.up_s),
+                reinterpret_cast<F8 *>(a + layout.hidden),
+                reinterpret_cast<E8 *>(a + layout.hidden + capacity * (slot == 4 ? 64 : 96)), pe, slot, counts[slot - 1]
             );
-            return;
         }
+        pipe_sync();
+        phase.sync();
         down::Expert experts[4]{};
-        bool pack_for_combine = false;
-        for (unsigned slot = 0; slot < 4; ++slot) {
-            const auto *record = offset + 10 + 10 * slot;
-            if (offset[72 + slot]) {
-                experts[slot].origins = reinterpret_cast<const down::Origin *>(arena + offset[72 + slot]);
-                pack_for_combine = true;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &d = layout.slots[i];
+            if (!d.local) continue;
+            auto &e = experts[i];
+            e.count = counts[i];
+            const unsigned rows = *e.count, width = i == 3 ? 64 : 96;
+            if (rows > capacity) __builtin_trap();
+            if (d.packed) e.origins = reinterpret_cast<const down::Origin *>(e.count + 1);
+            e.q = reinterpret_cast<F8 *>(a + d.q);
+            e.s = reinterpret_cast<E8 *>(a + d.s);
+            e.w = a + d.w;
+            e.ws = reinterpret_cast<E8 *>(a + d.ws);
+            e.local = reinterpret_cast<BF *>(a + d.local);
+            const auto *peers = table(d.hidden_peers);
+            auto gather = [&](unsigned offset, unsigned bytes, uint8_t *dst) {
+                exchange::gather_rows(
+                    pe, rows, 2304 / width, exchange::UniformColumns{bytes},
+                    [&](unsigned r, uint64_t) {
+                        return reinterpret_cast<const uint8_t *>(peers[r].sram) + offset;
+                    },
+                    dst
+                );
+            };
+            gather(0, width, a + d.q);
+            gather(capacity * width, width / 32, a + d.s);
+            if (d.source && i != 3) {
+                peer::zero_bytes(e.q + rows * 2304, (capacity - rows) * 2304, pe);
+                peer::zero_bytes(e.s + rows * 72, (capacity - rows) * 72, pe);
             }
-            experts[slot].count = reinterpret_cast<const uint64_t *>(arena + record[0]);
-            experts[slot].q = reinterpret_cast<expert120::F8 *>(arena + record[1]);
-            experts[slot].s = reinterpret_cast<expert120::E8 *>(arena + record[2]);
-            experts[slot].w = arena + record[3];
-            experts[slot].ws = reinterpret_cast<expert120::E8 *>(arena + record[4]);
-            experts[slot].local = record[5] ? reinterpret_cast<expert120::BF *>(arena + record[5]) : nullptr;
-            experts[slot].output = record[6] ? reinterpret_cast<expert120::BF *>(arena + record[6]) : nullptr;
-            experts[slot].lane = record[7];
-            experts[slot].prefix = reinterpret_cast<const uint32_t *>(arena + record[8]);
-            experts[slot].qp = reinterpret_cast<const uint32_t *>(arena + record[9]);
-            experts[slot].sp = reinterpret_cast<const uint32_t *>(arena + offset[59 + slot]);
         }
-        if (entry == 47) {
-            down::project_entry(experts, pe, capacity);
-            if (pack_for_combine) {
-                wse::init_block_group(args).sync();
-                if (experts[pe].origins) down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
+        pipe_sync();
+        phase.sync();
+        down::project_entry(experts, pe, capacity);
+        pipe_sync();
+        phase.sync();
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &d = layout.slots[i];
+            if (!d.output) continue;
+            experts[i].output = reinterpret_cast<BF *>(a + d.output);
+            down::publish_rows(
+                experts[i], pe, d.source && i != 3 ? capacity : 0, i == 3 ? 128 : 64, table(d.published)
+            );
+        }
+        pipe_sync();
+        phase.sync();
+        if (args[2]) {
+            if (experts[pe].local) {
+                experts[pe].output = reinterpret_cast<BF *>(a + layout.slots[pe].packed);
+                down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
             }
-        } else if (entry == 46 || entry == 48) {
-            auto barrier = wse::init_group(args, pe);
-            const auto *record = offset + 10 + 10 * selected;
-            auto *reference = entry == 46 ? arena + offset[6] : reinterpret_cast<uint8_t *>(experts[selected].local);
-            const auto extent =
-                entry == 46 ? offset[7] + 3 * capacity - offset[6] : uint64_t(capacity) * (selected == 3 ? 256 : 128);
-            const unsigned rank = offset[(entry == 46 ? 51 : 55) + selected],
-                           members = offset[(entry == 46 ? 63 : 67) + selected];
-            auto lane = peer::mixed_group(reference, extent, rank, members, endpoints, device, &barrier);
-            if (entry == 46) {
-                experts[selected].gather_group = &lane;
-                down::gather_hidden(experts, pe, arena + offset[6], arena + offset[7]);
-            } else {
-                experts[selected].publish_group = &lane;
-                down::publish_rows(experts, pe, capacity);
-            }
-        } else __builtin_trap();
+            pipe_sync();
+            phase.sync();
+        }
     });
 }

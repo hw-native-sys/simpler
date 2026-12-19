@@ -49,7 +49,7 @@ inline void normalize_top6(float *logits, int32_t *ids, float *weights) {
 
 // ===== Bucket radix-select scratch =====
 //
-// The 4 PEs share in-core GM. hist needs 256 bins + 1 padding element (see source topk_tiled.md) +
+// The 4 PEs share local SRAM. hist needs 256 bins + 1 padding element (see source topk_tiled.md) +
 // the suffix_cumsum zero boundary, for a total of 512 int32 elements.
 constexpr unsigned kLane = 32;
 constexpr unsigned kHistBins = 256;
@@ -57,13 +57,12 @@ constexpr unsigned kNCols = 384;  // 12 cells of 32 lanes
 constexpr unsigned kTopK = 6;
 
 struct RadixScratch {
-    alignas(512) int32_t hist[kHistBins * 2];     // 256 bin + 256 padding
-    alignas(128) int32_t control[4][32];          // Threshold broadcast from PE0 to all 4 PEs
-    alignas(512) uint16_t keys[kNCols];           // FP16 sorting keys
-    alignas(512) int32_t indices[kNCols];         // Original indices
-    alignas(512) int32_t selected_index[kNCols];  // Output (compact may select >6; sort and take the first 6)
-    alignas(512) float selected_score[kTopK];     // Output
-    int32_t slots;                                // Used by compact
+    alignas(64) int32_t hist[kHistBins * 2];     // 256 bin + 256 padding
+    alignas(64) int32_t control[4][32];          // Threshold broadcast from PE0 to all 4 PEs
+    alignas(64) uint16_t keys[kNCols];           // FP16 sorting keys
+    alignas(64) int32_t indices[kNCols];         // Original indices
+    alignas(64) int32_t selected_index[kNCols];  // Output (compact may select >6; sort and take the first 6)
+    int32_t slots;                               // Used by compact
 };
 
 using C32 = VecTileM32<int32_t, kLane, 1>;

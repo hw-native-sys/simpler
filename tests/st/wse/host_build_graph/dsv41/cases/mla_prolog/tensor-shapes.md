@@ -21,6 +21,13 @@ Pass `--enable-chip-swimlane 2` to check per-PE dispatch and parallel QA/KV plac
 | `duplicate_window_slots` | Tokens 0 and 7 both target slot 17. Token 7 supplies the final record. |
 | `swapped_cores` | Permuted QA and KV placements on the first Device with unchanged logical ranks |
 
+The separate `test_changed_input_rebind` rotates the residual and mixing inputs by one token.
+It prepares the same SRAM layout on the original Worker, reuses the compiled handle,
+and checks all 17 outputs against the CPU reference and a fresh Worker.
+Every invocation checks the captured dependencies. KV projection and cache preparation
+remain independent of QA and query computation. The full-die gathers can wait for
+both branches because they reuse the same Cores.
+
 ## Inputs and reference
 
 [golden.py](golden.py) starts from BF16 residuals `[8, 4, 5120]`, FP32 mixing inputs,
@@ -32,8 +39,8 @@ The standalone HC and QA RMS epsilon is `1e-6` and the window RMS epsilon is `1e
 
 ## Resident outputs
 
-The [deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py) starts
-QA normalization and KV projection at the same tick on disjoint groups of 20 and
+The [deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py) schedules
+the QA and KV branches independently after hidden delivery on disjoint groups of 20 and
 10 Cores per Device. Logical rank `r` selects Device index `r % 4` and entry
 `r // 4` in that Device's ordered Core list. The final two outputs use the
 [FA owner groups](../../common/topology.py) directly.

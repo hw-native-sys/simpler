@@ -53,7 +53,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows
+    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows, bool dynamic_selection
 ) {
     static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -150,8 +150,14 @@ void sparse_attn_partial_matmul(
         if (paged && slot < count && position < 0) __builtin_trap();
         const bool valid = slot < count && (mode == 2 || position >= 0);
         if (!valid) {
-            for (int dim = 0; dim < HeadDim; ++dim)
-                dst[dim] = dtype(0.0f);
+            if (dynamic_selection) {
+                BFWindow zeros;
+                TEXPANDS(zeros, 0.0f);
+                for (int dim = 0; dim < HeadDim; dim += 32) {
+                    gmBFWindow dest(dst + dim);
+                    TSTORE(dest, zeros);
+                }
+            }
         } else {
             uint64_t row = mode == 2 ? slot : position;
             if (paged) {

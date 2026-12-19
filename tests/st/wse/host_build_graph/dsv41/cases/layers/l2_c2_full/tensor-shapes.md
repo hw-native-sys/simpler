@@ -1,8 +1,9 @@
 # l2_c2_full
 
-The contract comes from original wse-kernel-lib revision
-`7ac79f42060231d9b320d50587ae83337497b235`, matching
-`examples/dsv41/layers/l2_c2_full/tensor-shapes.md` and `application.py`.
+The default Gate score producers store `selected` and `weights` for token `r`
+on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+
+See [the Simpler case](application.py) and [its CPU reference](golden.py).
 
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical

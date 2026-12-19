@@ -9,16 +9,95 @@
 
 """Observe original named layer outputs and apply the original layer comparison.
 
-Endpoint enumeration adapts models/dsv41/layers/dispatch.py::observe_outputs.
 The comparison is extracted unchanged from the native L0 case's original
 application comparison adapter; no device payload is calculated here.
 """
 
-import numpy as np
+from collections import defaultdict
+from unittest.mock import patch
 
-from ...common.deployment import EXPERT_UP, LI_GROUPS
-from ...common.host_binding import same_span
+import numpy as np
+from simpler.orchestrator import Orchestrator
+
+from ...common.deployment import EXPERT_UP, FA_GROUPS, LI_GROUPS
+from ...common.fixed_global_regions import native_span
+from ...common.host_binding import same_span, tensor_endpoint
+from ...operators.ffn import program as ffn_program
+from ...operators.gate import program as gate_program
+from ...operators.sparse_attn.kernels.orchestration.layout import FIELDS
+from ..ffn import audit as ffn_audit
+from ..gate import audit as gate_audit
+from ..hc_ffn import audit as hc_audit
+from ..mla_prolog import audit as mla_audit
+from ..wo_input import audit as input_audit
+from ..wo_projection import audit as projection_audit
 from .native_validation import read
+from .resource_audit import check_lifetimes
+
+
+def deploy_checked(deploy, worker, inputs, **kwargs):
+    """Check the actual grouped front and tail calls after their final reader."""
+    submit = Orchestrator.submit_next_level_group
+    calls = []
+
+    def observe(orch, handle, args, config, *, workers, **options):
+        if config.output_prefix.endswith(("-front", "-output_ffn")):
+            assert list(workers) == list(range(4)) and len(args) == 4
+            calls.append((config.output_prefix, tuple(args)))
+        return submit(orch, handle, args, config, workers=workers, **options)
+
+    with patch.object(Orchestrator, "submit_next_level_group", observe):
+        binding = deploy(worker, inputs, **kwargs)
+    layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
+    assert len(calls) == 2 * len(layers)
+    for index, layer in enumerate(layers):
+        (first, front), (last, tail) = calls[2 * index : 2 * index + 2]
+        assert first == layer.capture_prefix + "-front"
+        assert last == layer.capture_prefix + "-output_ffn"
+        _audit_layer(layer, front, tail)
+    return binding
+
+
+def _audit_layer(binding, front_calls, tail_calls):
+    stages = binding.stages
+    front = stages["front"]
+    mla_audit.audit(front, front_calls)
+    mla_audit.verify_tables(front)
+    if "attention" in stages:
+        attention = stages["attention"]
+    else:
+        fetch = next(stages[key] for key in ("reuse", "indexed_attention", "c1_reuse_fa") if key in stages)
+        attention = fetch.attention
+    for child, task in enumerate(attention.task_args_by_device):
+        for local in range(20):
+            core = FA_GROUPS[4 * child + local // 5][local % 5] % 30
+            for name in ("query", "window"):
+                source = front.outputs[name][30 * child + core]
+                tensor = task.tensor(local * len(FIELDS) + FIELDS.index(name))
+                assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
+                assert native_span(tensor) == (source.address.base, source.nbytes)
+    packed = stages["wo_input"]
+    for ep, operand in zip(attention.output_endpoints, packed["attention"], strict=True):
+        assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)
+        assert (operand.child, operand.core, operand.device) == (ep.child, ep.core, ep.device_id)
+    records = binding.bindings.records
+    input_audit.audit(packed, tail_calls, records["wo_input"])
+    projection_audit.check(binding.worker, stages["wo_projection"], tail_calls, producer=packed, records=records["wo"])
+    for name, audit in (("hc_ffn", hc_audit), ("gate", gate_audit), ("ffn", ffn_audit)):
+        audit.audit(stages[name], tail_calls, records[name])
+
+
+def verify_retained(specs):
+    """All exported shards remain live together until the final observation."""
+    regions = defaultdict(list)
+    for name, spec in specs.items():
+        if name.endswith("compressed_pool"):
+            continue
+        for rank, endpoint in enumerate(spec["endpoints"]):
+            key = endpoint.device_id, endpoint.core
+            regions[key].append((f"{name}[{rank}]", endpoint.address.base, endpoint.nbytes, 0, 1))
+    for group in regions.values():
+        check_lifetimes(group)
 
 
 class ReferencedShards(dict):
@@ -72,7 +151,8 @@ def validate_c1_layout(name, record, value, dtype, physical):
 
 def tail_fields(binding, expected):
     """Enumerate actual terminal SRAM views in original logical output order."""
-    gate, ffn = binding.stages["gate"], binding.stages["ffn"]
+    gate = gate_program.output_bindings(binding.worker, binding.stages["gate"], observe_dispatch=True)
+    ffn = ffn_program.resident_outputs(binding.stages["ffn"])
     specs = {}
     for name, value in expected.items():
         dtype = value.dtype.str
@@ -84,37 +164,41 @@ def tail_fields(binding, expected):
             endpoints = tuple(binding.outputs["window"])
             owners = sorted(binding.stages["front"].outputs["window"])
         elif name in ("selected", "weights"):
-            offset, length = (0, 24) if name == "selected" else (24, 24)
-            endpoints = tuple(e.slice(offset, length) for e in gate.fields["selection"][:8])
+            endpoints = gate[name]
             owners = list(range(8))
+            routed = binding.stages["gate"]
+            for score, ep in enumerate(endpoints):
+                rank = routed["scores"][score]
+                assert (ep.child, ep.core) == divmod(routed["owners"][rank], 30)
+                selection = routed["plans"][rank].endpoint("selection")
+                assert same_span(ep, selection.slice(0 if name == "selected" else 24, 24))
         elif name.startswith("slot"):
             slot = int(name[4])
-            root = EXPERT_UP[slot][0]
             suffix = name[6:]
             if suffix == "result":
-                endpoints = tuple(ffn.resident_outputs()[name])
-                owners = [root]
+                endpoints = ffn[name]
+                owners = [EXPERT_UP[slot][0]]
                 dtype = "bf16"
-            elif suffix == "count":
-                owners = list(EXPERT_UP[slot])
-                endpoints = tuple(gate.fields["count"][r] for r in owners)
-            elif suffix in ("expert_input_q", "expert_input_s"):
-                owners = list(EXPERT_UP[slot])
-                endpoints = tuple(gate.fields[suffix.removeprefix("expert_")][r] for r in owners)
-            elif suffix == "map":
-                owners = [root]
-                endpoints = (gate.fields["map"][root],)
             else:
-                field, row = suffix.rsplit("_", 1)
-                if field not in ("index", "weight"):
-                    raise ValueError(f"unknown source routing observation {name}")
-                offset = 8 * int(row) + (4 if field == "weight" else 0)
-                owners = [root]
-                endpoints = (gate.fields["pair"][root].slice(offset, 4),)
+                endpoints = gate[name]
+                members = EXPERT_UP[slot]
+                owners = list(members) if suffix in ("count", "expert_input_q", "expert_input_s") else [members[0]]
         else:
             continue
         if len(owners) != len(endpoints) or len(owners) != len(value):
             raise ValueError(f"source terminal owner count differs for {name}")
+        # Export the verified Core window identity for independently allocated role frames.
+        if name.startswith("slot") or name in ("selected", "weights"):
+            endpoints = tuple(
+                tensor_endpoint(
+                    ep.tensor(),
+                    binding.worker.device_memory(worker_id=ep.child),
+                    child=ep.child,
+                    core=ep.core,
+                    device_id=ep.device_id,
+                )
+                for ep in endpoints
+            )
         specs[name] = dict(owners=owners, endpoints=endpoints, storage_dtype=dtype)
     return specs
 
@@ -130,6 +214,7 @@ def collect(worker, binding, expected, *, specs=None):
         raise ValueError(
             f"source output mapping differs: missing={set(expected) - set(specs)}, extra={set(specs) - set(expected)}"
         )
+    verify_retained(specs)
     actual = {}
     for name, value in expected.items():
         spec = specs[name]

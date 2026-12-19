@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native mixed SRAM/GM collective metadata; caller owns arenas and lifetimes.
+"""Native SRAM and mixed SRAM/GM collective metadata; caller owns arenas and lifetimes.
 
 This backend binding has no source kernel-lib counterpart. Sources are ordered
 physical endpoints. Producer completion precedes collective consumption and all
@@ -17,12 +17,103 @@ consumer completions precede reuse, as explicit caller task dependencies.
 import os
 import struct
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 
 from simpler.buffer import FixedMemoryAddress
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType
+from simpler.wse import SramBinding, SramOperand
 
-ENDPOINT_BYTES = 40
+_ENDPOINT = struct.Struct("<QQQIIII")
+ENDPOINT_BYTES = _ENDPOINT.size
+
+
+def _encode_endpoint(base, nbytes, device, core, *, published=0, visible=True):
+    return _ENDPOINT.pack(base, published, nbytes, device, core, int(visible), 0)
+
+
+@dataclass(frozen=True)
+class SramPeerBinding:
+    endpoints: tuple[Tensor, ...]
+
+
+def _location(view):
+    return f"Device {view.device} Core {view.core} [{view.offset}, {view.offset + view.span})"
+
+
+def _retain_operands(binding, name, role, operands):
+    if isinstance(operands, (Mapping, Set, str, bytes)):
+        raise ValueError(f"{name} requires ordered {role} views")
+    views = tuple(operands)
+    if not views:
+        raise ValueError(f"{name} requires at least one {role}")
+    for index, view in enumerate(views):
+        if not isinstance(view, SramOperand):
+            raise TypeError(f"{name} {role}[{index}] requires an SRAM operand")
+        if not view.contiguous:
+            raise ValueError(f"{name} {role}[{index}] {_location(view)} must be contiguous")
+        try:
+            binding.retain(view)
+        except ValueError as exc:
+            raise ValueError(f"{name} {role}[{index}] {_location(view)}: {exc}") from exc
+    return views
+
+
+def _check_visibility(memory, sources, target_label):
+    for index, source in enumerate(sources):
+        try:
+            window = memory.get_base_addr(memory="local", deviceid=source.device, coreid=source.core)
+        except ValueError as exc:
+            raise ValueError(f"{target_label} cannot see source[{index}] {_location(source)}") from exc
+        if (
+            window.identity != source.window.identity
+            or window.base != source.window.base
+            or source.offset + source.nbytes > window.nbytes
+        ):
+            raise ValueError(f"{target_label} has a different SRAM window for source[{index}] {_location(source)}")
+
+
+def prepare_sram_peers(
+    binding: SramBinding, *, name: str, sources: Iterable[SramOperand], targets: Iterable[SramOperand]
+) -> SramPeerBinding:
+    """Register one complete, rank-ordered Endpoint table per consumer in the active SRAM batch.
+
+    The caller declares live inputs and runtime writes and orders production,
+    indirect reads and reuse. Registration only inspects the source metadata.
+    """
+    sources = _retain_operands(binding, name, "source", sources)
+    targets = _retain_operands(binding, name, "target", targets)
+    payload = b"".join(_encode_endpoint(src.base, src.nbytes, src.device, src.core) for src in sources)
+    local_sources = defaultdict(list)
+    for index, source in enumerate(sources):
+        local_sources[source.window.identity].append((index, source))
+
+    checked = set()
+    tables = []
+    for index, target in enumerate(targets):
+        label = f"{name} target[{index}] {_location(target)}"
+        address = target.address
+        if address is None or DataType(target.tensor.dtype) != DataType.UINT8:
+            raise ValueError(f"{label} requires a writable UINT8 target")
+        if target.base % 8 or target.nbytes < len(payload):
+            raise ValueError(f"{label} requires 8-byte alignment and at least {len(payload)} bytes")
+        end = target.offset + len(payload)
+        for rank, source in local_sources[target.window.identity]:
+            if target.offset < source.offset + source.nbytes and source.offset < end:
+                raise ValueError(f"{label} table prefix overlaps source[{rank}] {_location(source)}")
+        # All Cores of one child share its native mapping.
+        if target.child not in checked:
+            _check_visibility(binding.worker.device_memory(worker_id=target.child), sources, label)
+            checked.add(target.child)
+        if tuple(target.tensor.shapes) == (len(payload),):
+            tables.append(target)
+        else:
+            prefix = address.tensor((len(payload),), DataType.UINT8)
+            tables.append(binding.view(prefix, address=address, child=target.child, core=target.core))
+
+    for table in tables:
+        binding.write(table, payload)
+    return SramPeerBinding(tuple(table.tensor for table in tables))
 
 
 def _upload(worker, address, payload, temporary_buffers=None):
@@ -237,15 +328,13 @@ def prepare_peers(
     views = []
     for child, memory in enumerate(memories):
         payload = b"".join(
-            struct.pack(
-                "<QQQIIII",
+            _encode_endpoint(
                 source.address.base,
-                0 if publication is None or publication[child] is None else publication[child].base,
                 source.nbytes,
                 source.device_id,
                 source.core,
-                int(visible[child][source_index]),
-                0,
+                published=0 if publication is None or publication[child] is None else publication[child].base,
+                visible=visible[child][source_index],
             )
             for source_index, (source, publication) in enumerate(zip(sources, publications, strict=True))
         )

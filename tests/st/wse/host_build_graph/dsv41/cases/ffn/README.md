@@ -9,7 +9,7 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/ffn \
 ```
 
 The [tensor contract](tensor-shapes.md) covers the four expert slots,
-the ordered H gathers and the four synchronization points. The standalone
+the ordered H gathers and their synchronization. The standalone
 cases check H codes and E8M0 scales with the Recipes MXFP8 SwiGLU rules.
 Final BF16 outputs use the PyPTO-Lib expert comparison
 `ratio_reldiff(diff_thd=2e-3, pct_thd=0.01)`. Padding is exact. Cases include

@@ -9,7 +9,10 @@
 
 """Encode the BF16 RoPE coefficients used by DSv4.1 in the FP32 device ABI."""
 
+from dataclasses import dataclass, field
+
 import numpy as np
+from simpler.wse import SramBinding, SramOperand
 
 from .host_binding import bf16_bytes
 
@@ -17,3 +20,32 @@ from .host_binding import bf16_bytes
 def bf16_rotation(angles):
     bits = np.frombuffer(bf16_bytes(angles), dtype="<u2").astype("<u4")
     return (bits << 16).view("<f4").reshape(angles.shape)
+
+
+@dataclass(frozen=True)
+class RotationReplica:
+    """Keep immutable coefficient bytes tied to the exact registered view."""
+
+    batch: SramBinding
+    view: SramOperand
+    coefficients: bytes
+    _live: bool = field(default=False, init=False, compare=False)
+
+    def __post_init__(self):
+        self.batch.write(self.view, self.coefficients)
+
+    def retain_initialized(self, cleanup):
+        """Called only after the producer's initialization context exits successfully."""
+        cleanup.callback(object.__setattr__, self, "_live", False)
+        object.__setattr__(self, "_live", True)
+
+    def source(self, batch, coefficients):
+        if self.coefficients != coefficients:
+            raise ValueError("stale rotation replica")
+        if self.batch.worker is not batch.worker:
+            raise ValueError("rotation replica belongs to another Worker")
+        if self.batch is batch:
+            return self.view
+        if not self._live:
+            raise ValueError("rotation replica has no live initialized producer")
+        return self.view.tensor

@@ -9,11 +9,11 @@
 """Native SRAM field offsets from the original deployment allocations."""
 
 FIELDS = {
-    "qa": (0, 20480),
-    "gamma": (20480, 256),
-    "qr": (20736, 256),
-    "qr_codes": (20992, 128),
-    "qr_scales": (21120, 4),
+    "gamma": (0, 256),
+    "qr": (448, 256),
+    "qr_codes": (256, 128),
+    "qr_scales": (384, 4),
 }
-ARENA_BYTES = 21184
+CODES_BYTES = sum(FIELDS["qr_scales"])
+ARENA_BYTES = sum(FIELDS["qr"])
 OWNERS = 80
