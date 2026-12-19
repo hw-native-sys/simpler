@@ -103,3 +103,61 @@ def test_declaration_rejects_unsupported_domain(declaration, unsupported):
     with _callback_run(1, worker), pytest.raises((ValueError, RuntimeError)):
         orch.declare_comm_domains([domain])
     assert resources.declared_comm_domains is None
+
+
+@pytest.mark.parametrize(
+    ("platform", "case", "expected"),
+    [
+        ("a5", "device", True),
+        ("a5", "host", True),
+        ("a5", "temporary", False),
+        ("a5", "cleanup", False),
+        ("a5", "workspace", False),
+        ("a5", "released", False),
+        ("a5", "missing-borrow", False),
+        ("a2a3", "device", False),
+    ],
+)
+def test_ordered_activation_requires_retained_resources_without_a_declaration(platform, case, expected):
+    worker = Worker(level=3, platform=platform, runtime="tensormap_and_ringbuffer", device_ids=[0, 1])
+    resources = _RunResources()
+    resources.requires_ordered_cleanup = case == "cleanup"
+    source = AddressSpace.HOST if case == "host" else AddressSpace.DEVICE
+    retained = case != "temporary"
+    domain = CommDomainHandle(
+        name="owned",
+        workers=(0, 1),
+        allocation_id=0,
+        retain_after_run=retained,
+        _release_fn=lambda _h: None,
+        memory_source=source,
+    )
+    domain._config = DomainConfig.capture(
+        (0, 1), 64, (), retained, (), memory_source=source, workspace_engines=("sdma",) if case == "workspace" else ()
+    )
+    worker._live_domains[domain.name] = domain
+    if case != "missing-borrow":
+        worker._retain_native_domains(resources)
+    resources.live_domains[domain.name] = domain
+    if case == "released":
+        domain._released = True
+    sealed = {}
+
+    class SealRecorder:
+        def _seal_run_resources(self, run_id, domain_ids, complete, *, runtime_resources_retained):
+            sealed.update(
+                run_id=run_id,
+                domain_ids=domain_ids,
+                complete=complete,
+                runtime_resources_retained=runtime_resources_retained,
+            )
+
+    worker._orch = SealRecorder()
+    worker._seal_comm_resources(7, resources)
+
+    assert sealed == {
+        "run_id": 7,
+        "domain_ids": [],
+        "complete": False,
+        "runtime_resources_retained": expected,
+    }

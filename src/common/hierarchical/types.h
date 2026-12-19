@@ -157,6 +157,8 @@ struct RunState {
     // the number of backings, not the number of submitted argument pairs.
     std::unordered_map<CanonicalIdentity, TensorResource, CanonicalIdentityHash> tensor_resources;
     std::vector<uint64_t> domain_resources;
+    // Nonempty only for retained runs with one eligible callable per participating chip.
+    std::vector<int32_t> ordered_chips;
     bool activation_held{false};
     bool enqueue_before_success{false};
     bool resource_sealed{false};

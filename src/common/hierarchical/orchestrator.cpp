@@ -88,7 +88,9 @@ std::shared_ptr<RunState> Orchestrator::current_building_run() const {
     return it->second;
 }
 
-void Orchestrator::seal_run_resources(RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete) {
+void Orchestrator::seal_run_resources(
+    RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete, bool runtime_resources_retained
+) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(run_id);
     if (it == runs_.end() || building_run_id_ != run_id || it->second->resource_sealed) {
@@ -103,6 +105,24 @@ void Orchestrator::seal_run_resources(RunId run_id, const std::vector<uint64_t> 
     auto &run = *it->second;
     run.domain_resources = std::move(domains);
     run.resources_complete = complete && run.native_resources_complete;
+    if (runtime_resources_retained && run.native_resources_complete && manager_) {
+        auto chips = manager_->next_level_worker_ids();
+        std::sort(chips.begin(), chips.end());
+        std::vector<int32_t> targets;
+        targets.reserve(run.task_slots.size());
+        for (auto slot : run.task_slots) {
+            const auto &task = slot_state(slot);
+            if (task.run_id != run_id || task.target_worker_ids.size() != 1 || task.config.diagnostics_any() ||
+                task.fanin_count.load(std::memory_order_acquire) != 0)
+                break;
+            targets.push_back(task.target_worker_ids.front());
+        }
+        std::sort(targets.begin(), targets.end());
+        const bool targets_are_distinct = std::adjacent_find(targets.begin(), targets.end()) == targets.end();
+        const bool targets_are_configured = std::includes(chips.begin(), chips.end(), targets.begin(), targets.end());
+        if (targets.size() == run.task_slots.size() && targets_are_distinct && targets_are_configured)
+            run.ordered_chips = std::move(targets);
+    }
     run.resource_sealed = true;
 }
 
@@ -840,7 +860,7 @@ size_t Orchestrator::launchable_prefix_size_locked() const {
         if (!all_dispatches_accepted(predecessor->second)) break;
         auto candidate = runs_.find(run_fifo_[count]);
         if (candidate == runs_.end() || !preparable_locked(*candidate->second)) break;
-        if (candidate->second->activation_held || !independent_resources_locked(*candidate->second, count)) break;
+        if (candidate->second->activation_held || !comm_allows_early_launch_locked(*candidate->second, count)) break;
         predecessor = candidate;
     }
     return count;
@@ -902,10 +922,21 @@ RunId Orchestrator::held_enqueue_prefix_locked(std::vector<RunId> *grants) const
     return last;
 }
 
-bool Orchestrator::independent_resources_locked(const RunState &successor, size_t index) const {
+bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, size_t index) const {
     if (!comm_execution_fences_.empty()) {
-        // A local stream fence cannot protect remote reads. Only a sealed proof
-        // against every earlier parent permits overlap while a window is live.
+        const auto first = run_fifo_.empty() ? runs_.end() : runs_.find(run_fifo_.front());
+        // A5 orders adjacent single-callable runs on each chip. Runtime lifetime
+        // proof is separate from cross-run data independence, which the caller owns.
+        if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
+            first->second->ordered_chips == successor.ordered_chips) {
+            const auto native_staged = [&](int32_t id) {
+                auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+                return worker && worker->native_staged(successor.id);
+            };
+            if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), native_staged)) return true;
+        }
+        // A complete declaration can independently authorize overlap even
+        // before all chips are ready for ordered activation.
         if (!successor.resources_complete) return false;
         for (size_t i = 0; i < index; ++i) {
             auto earlier = runs_.find(run_fifo_[i]);
