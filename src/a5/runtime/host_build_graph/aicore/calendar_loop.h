@@ -1207,7 +1207,7 @@ static inline __aicore__ uint32_t percounter_prefetch_window(
 // Return the number bound. Only the active path reports a malformed
 // binding. A speculative load can fall back to normal dispatch after START.
 template <bool Trace = false>
-static inline __aicore__ uint32_t percounter_bind_window(
+static __attribute__((noinline)) __aicore__ uint32_t percounter_bind_window(
     const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count, uint64_t prefetched_entry,
     bool arguments_prefetched, CalendarLocalCall *calls, uint64_t *first_prefetch = nullptr,
     const LaneConfig *profile = nullptr, uint64_t *entries = nullptr, uint32_t skip = 0
@@ -1276,12 +1276,182 @@ static inline __aicore__ uint32_t percounter_bind_window(
     return count;
 }
 
+template <bool Trace>
+struct CalendarBatch {
+    CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
+    uint64_t entries[Trace ? CALENDAR_WINDOW_SIZE : 1];
+};
+
+struct CalendarWindowStageCtx {
+    const __gm__ uint8_t *base;
+    const __gm__ CalendarExecutionRow *rows;
+    uint32_t count;
+    uint32_t remaining;
+    const CalendarSyncState *boundaries;
+    CalendarBatch<false> *later;
+    uint32_t *staged;
+    uint32_t *early_count;
+};
+
+static __attribute__((noinline, cold)) __aicore__ bool
+percounter_wait_peer_release_cold(const LaneConfig &cfg, uint32_t packed, uint32_t seq, uint32_t sequence_base) {
+    const uint32_t leader = (packed & CALENDAR_JOIN_TAG) - 1;
+    if (!(packed & CALENDAR_JOIN_RELEASE))
+        percounter_ssbuf_store_release(&cfg.ssbuf->mix.arrive[cfg.cluster_lane], seq);
+    const uint32_t release = sequence_base + (packed >> CALENDAR_JOIN_PAYLOAD_SHIFT);
+    return percounter_calendar_wait(cfg, [&]() __aicore__ {
+        return percounter_ssbuf_load_field(&cfg.ssbuf->mix.release[leader]) >= release;
+    });
+}
+
+static __attribute__((noinline, cold)) __aicore__ void
+percounter_stage_next_window_cold(const LaneConfig &cfg, CalendarWindowStageCtx &ctx, uint32_t skip) {
+    if (*ctx.staged || ctx.boundaries->count || ctx.remaining <= ctx.count) return;
+    auto *start = ctx.rows + ctx.count;
+    uint32_t length = ctx.remaining - ctx.count;
+    const bool direct = percounter_window_row(*start);
+    if (!direct) {
+        const uint16_t flags = start->flags;
+        if (length == 1 || !(flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) || (flags & CALENDAR_EXEC_COMPLETION_BARRIER) ||
+            (!start->wait_count && !(flags & CALENDAR_EXEC_INPUT_FOLLOWER)))
+            return;
+        const auto offset = calendar_dispatch_offset(start->dispatch_and_barriers);
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(ctx.base) + offset), 0);
+        ++start;
+        --length;
+        ++skip;
+    }
+    bool ignored = false;
+    const auto n = percounter_prefetch_window<false>(cfg, start, length, ctx.base, *ctx.boundaries, ignored, skip);
+    if (n && percounter_bind_window<false>(
+                 ctx.base, start, n, 0, false, ctx.later->calls, nullptr, &cfg, ctx.later->entries, skip
+             ) == n) {
+        *ctx.staged = n;
+        if (direct) *ctx.early_count = n;
+    }
+}
+
+static __attribute__((noinline)) __aicore__ bool percounter_issue_window_fast(
+    const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
+    uint32_t first_sequence, uint32_t sequence_base, CalendarWindowStageCtx *stage_ctx
+) {
+#if defined(__DAV_CUBE__)
+    constexpr bool cube = true;
+#else
+    constexpr bool cube = false;
+#endif
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+    static_assert(offsetof(PercounterInvocationContext, local) == 0 && offsetof(LocalContext, block_num) == 4);
+    static_assert(alignof(PercounterInvocationContext) >= 8 && sizeof(LocalContext) == sizeof(uint64_t));
+    auto *const ssbuf = cfg.ssbuf;
+    using BlockWord __attribute__((may_alias)) = uint64_t;
+    auto *const block_ctx_out = reinterpret_cast<PERCOUNTER_SSBUF volatile BlockWord *>(&cfg.lane_context->local);
+    const uint32_t lane_idx = static_cast<uint32_t>(cfg.cluster_lane);
+    bool need_start_cycle = (cfg.work_window.start_cycle == 0);
+    const CalendarLocalCall *const end = calls + count;
+    const CalendarLocalCall *const terminal_ptr = (last && count != 0) ? (end - 1) : nullptr;
+    uint64_t last_block_ctx = ~uint64_t{0};
+    PercounterKernelFunc prev_kernel = nullptr;
+    CalendarBarrierKind pending_exit = CalendarBarrierKind::None;
+    uint32_t pending_exit_seq = 0;
+    uint32_t seq = first_sequence;
+
+    for (const CalendarLocalCall *it = calls; it != end; ++it, ++seq) {
+        const auto kernel = it->kernel;
+        auto *const arguments = it->arguments;
+        const uint64_t control = it->control;
+        const uint16_t barrier_flags = static_cast<uint16_t>(control >> 16);
+        const uint32_t packed = static_cast<uint32_t>(control >> 48);
+        if (__builtin_expect(packed != 0, false)) {
+            if (!percounter_wait_peer_release_cold(cfg, packed, seq, sequence_base)) return false;
+        }
+        const auto entry = calendar_decode_barrier(barrier_flags & CALENDAR_BARRIER_TAG_MASK, cube, true);
+        const auto prefix_kind = percounter_calendar_prefix(barrier_flags, cube);
+        const bool prefix = calendar_has_prefix(barrier_flags, cube);
+        const auto exit = calendar_decode_barrier(
+            (barrier_flags >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
+        );
+        if (entry != CalendarBarrierKind::None && (it != calls || signaled == CalendarBarrierKind::None))
+            percounter_signal_calendar_barrier(prefix ? prefix_kind : entry);
+        if constexpr (!cube) {
+            if (__builtin_expect(!prefix && (barrier_flags & CALENDAR_VECTOR_LOOKAHEAD) && stage_ctx != nullptr, false))
+                percounter_stage_next_window_cold(cfg, *stage_ctx, static_cast<uint32_t>(end - it));
+        }
+
+        // Overlap private per-core setup with any in-flight hardware barrier (pending_exit / entry / prefix).
+        const uint64_t block_ctx = (control & 0xFFFFULL) | (control & (0xFFFFULL << 32));
+        if (block_ctx != last_block_ctx) {
+            *block_ctx_out = block_ctx;
+            last_block_ctx = block_ctx;
+        }
+        if (it != calls && kernel != prev_kernel) {
+            percounter_preload_calendar_entry(reinterpret_cast<uint64_t>(kernel));
+            dc_preload(reinterpret_cast<__gm__ uint64_t *>(arguments), 0);
+        }
+        prev_kernel = kernel;
+        init_incore_registers();
+
+        if (pending_exit != CalendarBarrierKind::None) {
+            percounter_wait_calendar_barrier(pending_exit);
+            if (pending_exit != CalendarBarrierKind::Mix) {
+                percounter_publish_barrier_progress(cfg, pending_exit, CALENDAR_RELAY_EXIT_SLOT, pending_exit_seq, 0);
+            }
+            pending_exit = CalendarBarrierKind::None;
+        }
+        if (__builtin_expect(prefix, false)) {
+            percounter_wait_calendar_barrier(prefix_kind);
+            percounter_publish_barrier_progress(cfg, prefix_kind, CALENDAR_RELAY_PREFIX_SLOT, seq, barrier_flags);
+            percounter_signal_calendar_barrier(entry);
+        }
+        if (entry != CalendarBarrierKind::None) {
+            percounter_wait_calendar_barrier(entry);
+            percounter_publish_barrier_progress(cfg, entry, CALENDAR_RELAY_ENTRY_SLOT, seq, barrier_flags);
+        }
+        percounter_memory_barrier();
+        if (__builtin_expect((barrier_flags & CALENDAR_LOCAL_RELEASE) != 0, false))
+            percounter_ssbuf_store_field(&ssbuf->mix.release[lane_idx], seq);
+
+        if (__builtin_expect(need_start_cycle, false)) {
+            cfg.work_window.start_cycle = get_sys_cnt_aicore();
+            need_start_cycle = false;
+        }
+        kernel(arguments);
+        OUT_OF_ORDER_STORE_BARRIER();
+        if (__builtin_expect(it == terminal_ptr, false)) cfg.work_window.end_cycle = get_sys_cnt_aicore();
+
+        if (!cube && exit == CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
+        percounter_calendar_add(it->done);
+        if (cube && (barrier_flags & CALENDAR_CUBE_PROGRESS)) percounter_ssbuf_store_field(&ssbuf->cube_progress, seq);
+        if (exit == CalendarBarrierKind::None) continue;
+        if (cube || exit != CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
+        if (calendar_can_prepare_successor(exit) && !(barrier_flags & CALENDAR_COLLECT)) {
+            if (it + 1 != end) {
+                const auto &next = it[1];
+                if (calendar_can_defer_mix_exit(next.barriers(), cube, next.peer_release() != 0)) {
+                    pending_exit = exit;
+                    pending_exit_seq = seq;
+                    continue;
+                }
+            } else if (stage_ctx != nullptr) {
+                // Hide next-window prefetch and bind behind the end-of-window hardware barrier.
+                percounter_stage_next_window_cold(cfg, *stage_ctx, 0);
+            }
+        }
+        percounter_wait_calendar_barrier(exit);
+        percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, seq, barrier_flags);
+    }
+    return true;
+}
+
 template <bool Trace = false, typename Stage = std::nullptr_t>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
     const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0,
     Stage stage = nullptr
 ) {
+    if constexpr (!Trace && !profile_compiled && std::is_same_v<Stage, std::nullptr_t>) {
+        return percounter_issue_window_fast(cfg, calls, count, last, signaled, first_sequence, sequence_base, nullptr);
+    }
 #if defined(__DAV_CUBE__)
     constexpr bool cube = true;
 #else
@@ -1455,12 +1625,6 @@ static inline __aicore__ bool percounter_issue_window(
     return true;
 }
 
-template <bool Trace>
-struct CalendarBatch {
-    CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
-    uint64_t entries[Trace ? CALENDAR_WINDOW_SIZE : 1];
-};
-
 template <bool Trace, bool CanStage>
 static inline __aicore__ bool percounter_execute_call_window(
     const LaneConfig &cfg, const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count,
@@ -1488,6 +1652,18 @@ static inline __aicore__ bool percounter_execute_call_window(
         return false;
     }
     staged = 0;
+    if constexpr (!Trace && !profile_compiled) {
+        if constexpr (CanStage) {
+            CalendarWindowStageCtx stage_ctx{base, rows, count, remaining, &boundaries, &later, &staged, &early_count};
+            return percounter_issue_window_fast(
+                cfg, calls, count, last, signaled, first_sequence, sequence_base, &stage_ctx
+            );
+        } else {
+            return percounter_issue_window_fast(
+                cfg, calls, count, last, signaled, first_sequence, sequence_base, nullptr
+            );
+        }
+    }
     // Signal the passive arrival first. Only bind immutable calls, either
     // the very next run or one following an intervening input observation.
     // All waits, publications and launches still execute on their own rows.
@@ -1580,13 +1756,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #endif
 #if defined(__CCE_AICORE__)
     uint32_t early_count = 0;
-#if defined(__DAV_VEC__)
     constexpr bool stage_next = PlainCalls;
-#else
-    constexpr bool stage_next = false;
-#endif
-    // Keep the active calls intact until the entire run has issued. Only
-    // a plain Vector lane can have another bound run waiting in parallel.
+    // Keep the active calls intact until the entire run has issued. A plain
+    // lane can have another bound run waiting in parallel.
     CalendarBatch<compact_l2> batches[stage_next ? 2 : 1];
     uint32_t selected = 0, staged = 0;
 #endif
@@ -2282,9 +2454,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             // Keep the handoff to any other core type on the critical path.
             const bool can_prepare = calendar_can_prepare_successor(kind);
-            // An ordinary exit followed by a new hardware entry can
-            // signal it before binding a window. Preparing a single call
-            // instead would carry the interpreter into the subsequent run.
+            // An ordinary same-engine exit followed by a window-eligible row
+            // resumes window binding directly; preparing a single call instead
+            // would carry the interpreter into the subsequent run.
             bool resume_window = false;
 #if defined(__CCE_AICORE__)
             if constexpr (PlainCalls) {
