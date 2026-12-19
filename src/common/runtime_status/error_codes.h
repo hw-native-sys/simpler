@@ -40,12 +40,10 @@
 #define SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED 103
 // Required ready queue capacity exceeded, or enqueue found no free slot.
 #define SIMPLER_ERROR_READY_QUEUE_OVERFLOW 104
+#define SIMPLER_ERROR_KERNEL_INVALID_OUTPUT 105
+#define SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE 106
+#define SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE 107
 #define SIMPLER_ERROR_PEER_RUN_FAILED 108
-
-// Only A2/A3 tensormap_and_ringbuffer exposes the kernel-validation macros.
-#define SIMPLER_A2A3_TMR_KERNEL_INVALID_OUTPUT 105
-#define SIMPLER_A2A3_TMR_KERNEL_INDEX_OUT_OF_RANGE 106
-#define SIMPLER_A2A3_TMR_KERNEL_NON_FINITE_VALUE 107
 
 enum {
     /* Ceiling on a device-latched code, and therefore the floor of the latched

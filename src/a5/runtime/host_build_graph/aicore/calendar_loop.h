@@ -1221,6 +1221,8 @@ static_assert(sizeof(CalendarLocalCall) == 32);
 struct CalendarLaunchWindow {
     static constexpr uint32_t local_replicas = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
+    const __gm__ uint8_t *dispatch_base;
+    const __gm__ CalendarExecutionRow *rows;
     const __gm__ CalendarRangeHeader *calendar;
     const __gm__ CalendarLane *lane;
     uint64_t first_prefetch;
@@ -1336,7 +1338,8 @@ static inline __aicore__ uint32_t percounter_bind_window(
 
 template <bool Trace = false, typename Stage = std::nullptr_t>
 static inline __aicore__ bool percounter_issue_window(
-    const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
+    const LaneConfig &cfg, const __gm__ uint8_t *dispatch_base, const __gm__ CalendarExecutionRow *rows,
+    const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
     const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0,
     Stage stage = nullptr
 ) {
@@ -1485,7 +1488,11 @@ static inline __aicore__ bool percounter_issue_window(
         };
         if (!percounter_run_task<Trace, Trace>(
                 cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, Trace && i + 1 == terminal_call, acquire,
-                publish
+                publish, [=]() __aicore__ {
+                    return reinterpret_cast<const __gm__ CalendarDispatch *>(
+                        dispatch_base + calendar_dispatch_offset(rows[i].dispatch_and_barriers)
+                    );
+                }
             ))
             return false;
         if constexpr (Trace) {
@@ -1580,7 +1587,7 @@ static inline __aicore__ bool percounter_execute_call_window(
         }
     };
     return percounter_issue_window<Trace>(
-        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base, stage
+        cfg, base, rows, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base, stage
     );
 }
 #endif
@@ -2296,7 +2303,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             const bool record_window_end = !PlainCalls || i + 1 == lane.business_end;
             if (!percounter_run_task<RecordDiagnostics, compact_l2>(
                     cfg, call, extra, entry, sample, measurement, profile_tasks, inputs_ordered || acquire_at_launch,
-                    record_window_end, acquire_inputs, on_return
+                    record_window_end, acquire_inputs, on_return, [dispatch]() __aicore__ {
+                        return dispatch;
+                    }
                 ))
                 return false;
             if constexpr (CheckDefer) {

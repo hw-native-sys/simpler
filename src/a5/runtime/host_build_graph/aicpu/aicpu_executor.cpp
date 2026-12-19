@@ -741,6 +741,19 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     return run_rc;
 }
 
+// The first failing lane publishes its immutable diagnostic before lane_error.
+// A peer can still be waiting for that producer. Never read its live scratch.
+static const kernel_validation::Failure *published_kernel_failure(Runtime *runtime, int32_t status) {
+    if (status >= 0 || status < -PTO_RUNTIME_LATCHED_CODE_MAX || !is_kernel_error(-status)) return nullptr;
+    auto *control = simpler::percounter::percounter_control(runtime);
+    if (!control) return nullptr;
+    cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
+    if (__atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE) != static_cast<uint64_t>(-status)) return nullptr;
+    const auto &failure = control->kernel_failure;
+    cache_invalidate_range(&control->kernel_failure, sizeof(failure));
+    return failure.code == -status ? &failure : nullptr;
+}
+
 int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) {
     // The shared header outranks a participant's own return: the supervisor
     // latches the AICore scheduler's error there, and a peer thread that only
@@ -769,7 +782,8 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
     // read stays and only the verdict is withheld.
     const bool normal_path = cores_retired && normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const auto selection = run_terminal_select(normal_path, header_status, terminal_);
-    terminal_publisher_.take(selection, nullptr, 0);
+    const auto *failure = header_status == 0 ? nullptr : published_kernel_failure(runtime, header_status);
+    terminal_publisher_.take(selection, failure, failure == nullptr ? 0 : sizeof(*failure));
     return header_status;
 }
 

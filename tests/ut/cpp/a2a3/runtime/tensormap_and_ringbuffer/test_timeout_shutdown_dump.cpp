@@ -177,14 +177,14 @@ TEST(TimeoutShutdownDump, SecondThreadDumpsRunningOutputBeforeRetirement) { expe
 
 TEST(TimeoutShutdownDump, OrchestratorDefersLatchedTimeoutToScheduler) {
     // Peer cancellation can mirror the scheduler timeout, or orchestration can fail independently.
-    for (int code : {SIMPLER_ERROR_SCHEDULER_TIMEOUT, SIMPLER_A2A3_TMR_KERNEL_INDEX_OUT_OF_RANGE}) {
+    for (int code : {SIMPLER_ERROR_SCHEDULER_TIMEOUT, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE}) {
         SCOPED_TRACE(code);
         expect_scheduler_dump(code);
     }
 }
 
 TEST(TimeoutShutdownDump, DeadlineReturnsErrorLatchedDuringStallDiagnosis) {
-    for (int code : {SIMPLER_ERROR_PEER_RUN_FAILED, SIMPLER_A2A3_TMR_KERNEL_INDEX_OUT_OF_RANGE}) {
+    for (int code : {SIMPLER_ERROR_PEER_RUN_FAILED, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE}) {
         SCOPED_TRACE(code);
         auto ctx = std::make_unique<SchedulerContext>();
         auto scheduler = std::make_unique<SchedulerState>();

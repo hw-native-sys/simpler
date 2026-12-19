@@ -39,6 +39,8 @@ def warm_kernels(platform):
         ]
         if runtime == "host_build_graph":
             consumers.append(("value_arguments", {"host_control": True}))
+        if (platform, runtime) in {("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")}:
+            consumers.append(("kernel_validation", {}))
         for name, options in consumers:
             module = importlib.import_module(name)
             callable_obj = module._compile(runtime, platform=platform, **options)

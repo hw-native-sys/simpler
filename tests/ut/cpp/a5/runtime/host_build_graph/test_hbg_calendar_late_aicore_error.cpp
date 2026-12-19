@@ -33,6 +33,7 @@
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
 #include "host_build_graph/shared_memory.h"
+#include "runtime_status/kernel_validation_log.h"
 #include "scheduler/wire_types.h"
 #include "aicpu_executor.cpp"  // NOLINT(bugprone-suspicious-include): drives the executor in its own TU
 
@@ -170,6 +171,40 @@ TEST_F(CalendarFinalizer, AnErrorClaimedAfterTheSupervisorsReadStillDecidesTheRu
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.code, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
+}
+
+TEST_F(CalendarFinalizer, KernelFailureSnapshotKeepsTheWinningLanesDetailAcrossReuse) {
+    run_control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::KERNEL_INDEX_OUT_OF_RANGE);
+    run_control.kernel_failure = {7, 1073741824, 0, 129280, 219, 0, 11, 106};
+    executor.terminal_.record_participant(/*run_rc=*/0, /*shutdown_rc=*/-SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    const DeviceRunTerminal terminal = finalize_and_publish(/*cores_retired=*/false);
+    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(terminal.code, -106);
+    EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
+    run_control.kernel_failure.value = 0;
+    ASSERT_EQ(region.payload_bytes, sizeof(kernel_validation::Failure));
+    kernel_validation::Failure failure{};
+    std::memcpy(&failure, region.payload, sizeof(failure));
+    EXPECT_EQ(failure.code, 106);
+    EXPECT_EQ(failure.task, 7U);
+    EXPECT_EQ(failure.func, 219);
+    EXPECT_EQ(failure.block, 11);
+    EXPECT_EQ(failure.arg_index, 0);
+    EXPECT_EQ(failure.value, 1073741824);
+    EXPECT_EQ(failure.lower, 0);
+    EXPECT_EQ(failure.upper, 129280);
+    EXPECT_TRUE(log_kernel_validation(terminal.code, region.payload, region.payload_bytes));
+    EXPECT_FALSE(log_kernel_validation(-105, region.payload, region.payload_bytes));
+    EXPECT_FALSE(log_kernel_validation(terminal.code, region.payload, region.payload_bytes - 1));
+    EXPECT_FALSE(log_kernel_validation(terminal.code, nullptr, region.payload_bytes));
+}
+
+TEST_F(CalendarFinalizer, UnretiredValidationFailureCannotReadLaneScratchOrPublishSuccess) {
+    run_control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::KERNEL_NON_FINITE_VALUE);
+    const DeviceRunTerminal terminal = finalize_and_publish(false);
+    EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(terminal.code, -107);
+    EXPECT_EQ(region.payload_bytes, 0U);
 }
 
 // Settling is not a licence to invent: a control the AICore left clean still

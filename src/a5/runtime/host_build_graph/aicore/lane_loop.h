@@ -508,11 +508,35 @@ percounter_commit_plain_l2(const LaneConfig &cfg, uint64_t entry, uint64_t dispa
     row.wait.detail = cfg.profile_wait.detail;
 }
 
-template <bool RecordDiagnostics, bool PlainL2 = false, typename AcquireInputs, typename OnReturn>
+// A failed producer can strand another lane at a dependency wait. Publish
+// its diagnostic before the error, without requiring the other lane to retire.
+static inline __attribute__((noinline, cold)) __aicore__ void
+percounter_fail_kernel(const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, uint32_t error) {
+    percounter_publish_lane_error(
+        cfg.control, static_cast<SchedulerGraphResult>(error), dispatch.profile_task_id, cfg.async_group->group_index,
+        [&]() __aicore__ {
+            auto &out = cfg.control->kernel_failure;
+            const auto &detail = cfg.async_group->kernel_error_detail;
+            out.task = dispatch.profile_task_id;
+            out.func = static_cast<int32_t>(dispatch.kernel_id);
+            out.block = cfg.lane_context->local.block_idx;
+            out.arg_index = detail.arg_index;
+            out.value = detail.arg_index < 0 ? 0 : detail.value;
+            out.lower = detail.arg_index < 0 ? 0 : detail.lower;
+            out.upper = detail.arg_index < 0 ? 0 : detail.upper;
+            out.code = static_cast<int32_t>(error);
+            dcci(reinterpret_cast<__gm__ uint8_t *>(&out), SINGLE_CACHE_LINE, CACHELINE_OUT);
+            percounter_memory_barrier();
+        }
+    );
+}
+
+template <
+    bool RecordDiagnostics, bool PlainL2 = false, typename AcquireInputs, typename OnReturn, typename ErrorBinding>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
     __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
-    bool record_window_end, AcquireInputs &&acquire_inputs, OnReturn &&on_return
+    bool record_window_end, AcquireInputs &&acquire_inputs, OnReturn &&on_return, ErrorBinding &&error_binding
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::ExecuteLane, entry);
     const uint64_t receive_time = task_profile_compiled || timing_enabled ? get_sys_cnt_aicore() : 0;
@@ -556,6 +580,13 @@ inline __aicore__ bool percounter_run_task(
     const uint64_t end_time =
         record_window_end || calendar_timing != nullptr || (!PlainL2 && timing_enabled) ? get_sys_cnt_aicore() : 0;
     if (record_window_end) cfg.work_window.end_cycle = end_time;
+    // Both windowed and interpreted calls can publish DONE or a barrier from
+    // on_return. Only consult the lane's SSBUF before that first publication.
+    const auto error = percounter_ssbuf_load_field(&cfg.lane_context->kernel_error);
+    if (__builtin_expect(error != 0, false)) {
+        percounter_fail_kernel(cfg, *error_binding(), error);
+        return false;
+    }
     on_return();
     if constexpr (PlainL2) {
         percounter_commit_plain_l2(cfg, entry, receive_time, start_time, kernel_end);
@@ -652,6 +683,8 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
     }
     if (percounter_bind_window(base, rows, total, 0, false, window.calls, &window.first_prefetch) != total)
         return false;
+    window.dispatch_base = base;
+    window.rows = rows;
     window.calendar = header;
     window.lane = &lane;
     window.count = total;
@@ -700,6 +733,7 @@ inline __aicore__ void percounter_prepare_lane_context(
     context->global.async_group_index = static_cast<uint32_t>(block_idx);
     context->global.async_output_capture_refused = 0;
     percounter_ssbuf_store_field(&context->async_touched, uint32_t{0});
+    percounter_ssbuf_store_field(&context->kernel_error, uint32_t{0});
     cfg.args_dump_enabled = binding.args_dump_enabled;
     if (SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU))
         cfg.pmu_reg_base = get_aicore_pmu_reg_base();
@@ -1031,7 +1065,9 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
                 reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
             );
             percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
-            if (percounter_issue_window(cfg, window.calls, window.count, true, CalendarBarrierKind::None)) {
+            if (percounter_issue_window(
+                    cfg, window.dispatch_base, window.rows, window.calls, window.count, true, CalendarBarrierKind::None
+                )) {
                 const auto &lane = *window.lane;
                 percounter_calendar_wait_exit(
                     cfg, reinterpret_cast<const __gm__ uint8_t *>(window.calendar), window.calendar->execution_bytes,

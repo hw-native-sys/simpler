@@ -27,6 +27,10 @@ TEST(AicoreSchedulerError, MapsInternalFailureToExistingHostStatus) {
         SIMPLER_ERROR_SCHEDULER_TIMEOUT
     );
     EXPECT_EQ(aicore_scheduler_runtime_error_code(UINT64_MAX), SIMPLER_ERROR_INVALID_ARGS);
+    for (uint64_t code : {105U, 106U, 107U}) {
+        EXPECT_EQ(aicore_scheduler_runtime_error_code(code), code);
+        EXPECT_EQ(aicore_scheduler_runtime_error_code(code | (1ULL << 32)), SIMPLER_ERROR_INVALID_ARGS);
+    }
     EXPECT_EQ(
         aicore_scheduler_runtime_error_code(static_cast<uint64_t>(SchedulerGraphResult::ASYNC_WAIT_OVERFLOW)),
         SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW

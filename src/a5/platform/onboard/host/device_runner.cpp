@@ -27,6 +27,7 @@
 #include "runtime_c_api.h"
 #include "runtime_status/error_codes.h"
 #include "runtime_status/error_names.h"
+#include "runtime_status/kernel_validation_log.h"
 
 #include <dlfcn.h>
 
@@ -1047,6 +1048,10 @@ DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, in
         "A5 Calendar slot %u: runtime error %d (%s), AICPU error %d, AICore stream abort returned %d", slot,
         terminal.code, name, failure, abort_rc
     );
+    // An aborted watch settles once and quarantines the run before copy-back.
+    // Its committed failure snapshot is immutable and pinned by the watch.
+    const auto &region = fault.run_result->region;
+    log_kernel_validation(terminal.code, region.payload, region.payload_bytes);
     calendar_stream_abort_rc_.store(failure, std::memory_order_release);
     return Outcome::Aborted;
 }
