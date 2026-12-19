@@ -112,6 +112,7 @@ nav:
               - simpler.task_interface: user/reference/api/task_interface.md
               - simpler.orchestrator: user/reference/api/orchestrator.md
   - Architecture:
+      - Execution Model: execution-model.md
       - Chip-Level Architecture: chip-level-arch.md
       - Hierarchical Level Runtime: hierarchical-level-runtime.md
       - Task Flow: task-flow.md

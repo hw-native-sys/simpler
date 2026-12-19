@@ -37,6 +37,7 @@ changing simpler's own internals.
 
 | Document | What it covers |
 | -------- | -------------- |
+| [Execution model](execution-model.md) | Per-submission orchestration, reuse, ordering, completion and resource ownership |
 | [Chip-Level Architecture (L2)](chip-level-arch.md) | Three-program model (host / AICPU / AICore), API layers, handshake |
 | [Hierarchical Level Runtime](hierarchical-level-runtime.md) | The L0–L6 level model and component composition |
 | [Task Flow](task-flow.md) | Callable / TaskArgs / CallConfig pass-through, `IWorker` |

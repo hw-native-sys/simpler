@@ -142,6 +142,10 @@ on both execution roles; sharing scratch requires that device order.
 
 ## What overlaps today
 
+The [execution model](execution-model.md#what-can-overlap) defines what
+callers can rely on. The conditions below describe when current backends
+can overlap successive runs.
+
 Program and Kernel submissions share the native lane's ordering checks.
 With two available slots, the host can prepare and enqueue a successor
 while the previous run executes. Each successor still waits on the previous

@@ -18,6 +18,13 @@ items. Ordinary implementation choices and repairs within approval need no new
 permission. Do not split a feature into a chain of unusable PR fragments just to
 parallelize authors.
 
+When changing how Simpler executes a program, apply the
+[design principles](../../../rules/design-principles.md). Identify which
+operations the change skips, reuses, reorders or delays. Cite the affected
+contract and distinguish caller obligations from runtime guarantees. Pick
+a valid input or event sequence that could expose a wrong assumption and
+state what the caller should observe.
+
 ## Align the design
 
 Use this only for a material design trade-off, not for routine implementation

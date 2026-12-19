@@ -58,6 +58,18 @@ TMR reports Host / Device / Effective / Orch / Sched. HBG reports Host / Device
 because its orchestration runs on the host and has no device-side Orch/Sched
 windows. `--serial-orch-sched` is TMR-only and must be rejected for HBG.
 
+## Evidence for a performance claim
+
+Before measuring, identify the workload, the metric and its start and end
+events, and the hypothesis the run can distinguish. For a comparison, record
+both revisions, the configuration and what varies. Attribute a gain to one
+change only when the comparison isolates it.
+
+Report whether the target metric improved, including costs shifted to other
+stages. Label exploratory runs that change the workload or execution semantics
+and keep them separate from acceptance results. If only a phase was measured,
+limit the claim to that phase.
+
 ## Step 1: Detect Mode
 
 ```bash

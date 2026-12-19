@@ -500,6 +500,12 @@ phases into a blocking call.
 
 #### HBG build ownership
 
+The [execution model](execution-model.md#what-a-new-submission-executes)
+distinguishes a new invocation from a parked preparation. A registration
+keeps the orchestration entry available across builds. Each new build calls
+that entry even on a Calendar hit. A parked slot resumes its own completed
+build as described under [automatic run admission](#automatic-run-admission).
+
 A loaded host-orchestration SO keeps its current `OrchContext` in a
 module-local global. One build owns that binding until **all recorder jobs
 have returned**, including their captured-object cleanup. A later build must

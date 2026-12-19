@@ -23,6 +23,13 @@ refactored without changing behavior.
 - One behavior per test. A failure should name the behavior that broke, not
   require reading the implementation to interpret it.
 
+When changing [execution behavior](../../../../docs/execution-model.md),
+choose a case where the wrong execution would be visible. For example, keep
+input addresses fixed across submissions and change the Host control data.
+Assert the effect of the new value and any user callback side effects.
+For ordering or lifetime changes, use [explicit events](../../../rules/discipline.md#7-ci-correctness-tests-use-explicit-events)
+to cover the affected success, failure and release paths.
+
 ## Choose the seam first
 
 A seam is the public boundary where behavior is observable. Write down the
