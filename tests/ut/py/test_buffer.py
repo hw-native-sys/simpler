@@ -110,6 +110,42 @@ def test_tensor_constructor_views_buffer_without_touching_storage(device):
         Tensor(backing, shapes=(1,), dtype=DataType.FLOAT32)
 
 
+@pytest.mark.parametrize("wrap", [wrap_fork_inherited, wrap_device_malloc])
+def test_tensor_index_preserves_backing_and_view_geometry(wrap):
+    backing = wrap(1, 1024, mint_owner_instance_id(), 1)
+    x = backing.tensor((3, 4, 6), DataType.FLOAT32, strides=(48, 10, 1), byte_offset=16)
+    assert x[1] == backing.tensor((4, 6), DataType.FLOAT32, (10, 1), 208)
+    assert x[1, :, :] == x[1]
+    assert x[-1, 1:4:2, 2:] == backing.tensor((2, 4), DataType.FLOAT32, (20, 1), 448)
+    assert x[1][2, 1:5] == x[1, 2, 1:5] == backing.tensor((4,), DataType.FLOAT32, (1,), 292)
+    assert x[..., -2] == backing.tensor((3, 4), DataType.FLOAT32, (48, 10), 32)
+    assert x[:, 1, -4:99].strides == (48, 1)
+    assert x.byte_offset == 16 and x.shapes == (3, 4, 6)
+    args = TaskArgs()
+    args.add_tensor(x[1])
+    assert args.tensor(0) == x[1]
+
+
+def test_tensor_index_rejects_invalid_or_unrepresentable_views():
+    x = wrap_device_malloc(1, 1024, mint_owner_instance_id(), 1).tensor((2, 4), DataType.FLOAT16)
+    for index in (2, -3, 1 << 128, (0, 4), (1, 2, 3), (Ellipsis, Ellipsis)):
+        with pytest.raises(IndexError):
+            _ = x[index]
+    for index in (True, 1.5, [0], (None, 1)):
+        with pytest.raises(TypeError):
+            _ = x[index]
+    with pytest.raises(IndexError, match="retain"):
+        _ = x[0, 1]
+    with pytest.raises(ValueError, match="empty"):
+        _ = x[2:]
+    with pytest.raises(ValueError, match="step"):
+        _ = x[::-1]
+    with pytest.raises(ValueError, match="step"):
+        _ = x[::0]
+    with pytest.raises(ValueError, match="stride"):
+        _ = x[:: 1 << 30]
+
+
 def test_tensor_constructor_consumes_iterables_once_and_preserves_legacy_descriptor_form():
     backing = wrap_device_malloc(1, 64, mint_owner_instance_id(), 1)
     view = Tensor(backing, shapes=iter((2, 3)), dtype=DataType.FLOAT32)

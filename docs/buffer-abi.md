@@ -397,6 +397,13 @@ layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39
 The HBG tests cover the exported metadata and payload, and the TMR tests also
 check the generated replay descriptor arguments.
 
+Index a Tensor with integers, positive-step slices or one ellipsis to get
+another descriptor over the same Buffer. For example, `x[r]` drops the leading
+axis and `x[r, :, 2:10]` also narrows the last one. Both preserve the source
+offset and strides when computing the new geometry. Indexing never maps or
+copies storage. Integer indices may be negative. Empty views, scalar results,
+new axes and strides outside the positive uint32 range are unsupported.
+
 ## Submitting a task
 
 ```python
