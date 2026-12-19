@@ -26,6 +26,25 @@ class _Item:
         return (marker for marker in self._markers if name is None or marker.name == name)
 
 
+def test_standalone_preparation_is_deduplicated_and_required():
+    calls = []
+    marker = pytest.mark.precompile(prepare=calls.append).mark
+    item = _Item(None, [marker])
+    assert scene_test_compile.compile_collected_scene_tests([item, item], "a2a3") == (1, [])
+    assert calls == ["a2a3"]
+    skipped = _Item(None, [marker, pytest.mark.skip(reason="not selected").mark])
+    assert scene_test_compile.compile_collected_scene_tests([skipped], "a2a3") == (0, [])
+    assert calls == ["a2a3"]
+
+    def missing(platform):
+        raise RuntimeError(f"missing artifact for {platform}")
+
+    with pytest.raises(RuntimeError, match="missing artifact for a2a3"):
+        scene_test_compile.compile_collected_scene_tests(
+            [_Item(None, [pytest.mark.precompile(prepare=missing).mark])], "a2a3"
+        )
+
+
 def test_compile_collected_scene_tests_deduplicates_classes_and_skips_marked_items():
     calls = []
 

@@ -49,17 +49,24 @@ def _compile_scene_test_class(cls, platform: str) -> None:
 def compile_collected_scene_tests(
     items, platform: str, *, max_workers: int | None = _DEFAULT_COMPILE_WORKERS
 ) -> tuple[int, list[tuple[str, Exception]]]:
-    """Compile each non-skipped scene-test class represented by ``items``.
+    """Compile selected scene classes and explicitly marked standalone callables.
 
-    Returns ``(compiled_count, failures)`` with one ``(class_name, error)`` per
-    class that raised. A compilation error is reported rather than propagated
+    A standalone prepare callback must succeed before the devices are acquired.
+    Standalone fault tests only load precompiled artifacts during execution.
+
+    Scene classes return one ``(class_name, error)`` per class that raised.
+    A scene compilation error is reported rather than propagated
     because this pass only populates a cache: the pytest run that follows
     recompiles what is missing and attributes the error to the case it belongs
     to, so one unbuildable kernel does not cost the whole batch its results.
     """
     selected_classes = []
     seen_classes = set()
+    standalone = {}
     for item in items:
+        for marker in item.iter_markers(name="precompile"):
+            if not _is_skipped(item):
+                standalone[marker.kwargs["prepare"]] = None
         cls = getattr(item, "cls", None)
         if cls is None or cls in seen_classes or not hasattr(cls, "_st_level"):
             continue
@@ -80,10 +87,13 @@ def compile_collected_scene_tests(
 
     resolved_workers = default_compile_workers() if max_workers is None else max_workers
     with compile_worker_budget(resolved_workers):
+        # Standalone device tests read the disk cache exclusively. Fail here before queuing devices.
+        for prepare in standalone:
+            prepare(platform)
         with ThreadPoolExecutor(max_workers=resolved_workers) as executor:
             results = list(executor.map(compile_one, selected_classes))
     failures = [result for result in results if result is not None]
-    return len(selected_classes) - len(failures), failures
+    return len(standalone) + len(selected_classes) - len(failures), failures
 
 
 class _CompilePlugin:
@@ -111,7 +121,7 @@ class _CompilePlugin:
         count, failures = compile_collected_scene_tests(session.items, platform, max_workers=max_workers)
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is not None:
-            reporter.write_line(f"compiled scene-test cache for {count} class(es)")
+            reporter.write_line(f"compiled scene-test cache for {count} target(s)")
             for name, error in failures:
                 reporter.write_line(f"::warning::scene-test cache warm-up failed for {name}: {error!r}")
 

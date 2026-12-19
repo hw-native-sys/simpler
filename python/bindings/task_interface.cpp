@@ -4350,20 +4350,20 @@ NB_MODULE(_task_interface, m) {
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
                const std::string &aicore_path, const std::string &dispatcher_path, int device_id,
-               std::optional<RuntimeEnv> runtime_env, bool enable_sdma, const std::string &sim_context_path,
+               std::optional<RuntimeEnv> runtime_env, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
                bool manage_workspace, uint32_t slot_directory_size, std::optional<uint64_t> borrowed_context_generation,
                bool disable_pgo, uint32_t required_a5_calendar_host_contract) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
-                    runtime_env ? &*runtime_env : nullptr, enable_sdma, sim_context_path, sdma_warmup_path,
-                    collect_across_runs, workspace_budget_bytes, manage_workspace, slot_directory_size,
-                    borrowed_context_generation, disable_pgo, required_a5_calendar_host_contract
+                    runtime_env ? &*runtime_env : nullptr, sim_context_path, sdma_warmup_path, collect_across_runs,
+                    workspace_budget_bytes, manage_workspace, slot_directory_size, borrowed_context_generation,
+                    disable_pgo, required_a5_calendar_host_contract
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
-            nb::arg("device_id"), nb::arg("runtime_env") = nb::none(), nb::arg("enable_sdma") = false,
-            nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
+            nb::arg("device_id"), nb::arg("runtime_env") = nb::none(), nb::arg("sim_context_path") = "",
+            nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
             nb::arg("slot_directory_size") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
             nb::arg("disable_pgo") = false, nb::arg("required_a5_calendar_host_contract") = 0,
@@ -4376,8 +4376,7 @@ NB_MODULE(_task_interface, m) {
             nb::call_guard<nb::gil_scoped_release>(),
             "Bind the runtime library and attach to device_id. The runtime_env capacity "
             "is fixed for the lifetime of this worker. "
-            "When enable_sdma is True, provisions the async-DMA (SDMA) workspace at init so "
-            "kernels can use get_dma_workspace; init raises if the platform lacks support for the requested workspace. "
+            "Owned A2/A3 and A5 program contexts provision SDMA during initialization. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "
             "The caller keeps that context current and alive through successful finalize. Failed rollback "
             "retains the binding for explicit finalize and prevents reinitialization. "

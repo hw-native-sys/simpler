@@ -32,5 +32,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     // optimisation. The kernel then spins forever — STARS reaps it.
     volatile int64_t sink = args[0];
     (void)sink;
-    while (true) {}
+    while (true) {
+        asm volatile("nop");
+    }
 }

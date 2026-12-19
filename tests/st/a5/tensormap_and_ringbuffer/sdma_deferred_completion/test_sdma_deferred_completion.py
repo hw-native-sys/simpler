@@ -132,31 +132,31 @@ def _case(name, repeats, elems, chunk, blocks=1, lanes=1, manual=True):
     ]
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaSingleFetch(_SdmaDeferredCompletion):
     CASES = _case("single_fetch", repeats=1, elems=16384, chunk=16384)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaRepeatedFetch(_SdmaDeferredCompletion):
     CASES = _case("repeated_fetch", repeats=16, elems=65536, chunk=4096)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaRepeatedFetchLarge(_SdmaDeferredCompletion):
     CASES = _case("repeated_fetch_large", repeats=16, elems=1048576, chunk=65536)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaMultiBlock(_SdmaDeferredCompletion):
     CASES = _case("multi_block", repeats=1, elems=16384, chunk=4096, blocks=4)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaQueueWrap(_SdmaDeferredCompletion):
     CASES = _case("queue_wrap", repeats=33, elems=540672, chunk=8192, lanes=2)

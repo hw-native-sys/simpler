@@ -104,7 +104,7 @@ def _build_sdma_callable(platform):
             "orchestration": {
                 "source": str(kernels / "orchestration/sdma_async_completion_orch.cpp"),
                 "function_name": "sdma_async_completion_orchestration",
-                "signature": [direction.IN, direction.OUT, direction.OUT, direction.IN],
+                "signature": [direction.IN, direction.OUT, direction.OUT, direction.SCALAR, direction.SCALAR],
             },
             "incores": [
                 {
@@ -162,7 +162,6 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
         runtime=_RUNTIME,
         device_ids=list(st_device_ids[:2]),
         num_sub_workers=0,
-        enable_sdma=sdma,
     )
     chip = worker.register(_build_sdma_callable(st_platform) if sdma else _build_tload_callable(st_platform, _RUNTIME))
     request = dict(
@@ -238,6 +237,8 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
                 else:
                     args.add_scalar(1)
                 args.add_scalar(host.device_context(member.local_worker_id, workspace_engines=engines))
+                if sdma:
+                    args.add_scalar(1)  # Expect the Host domain to publish the Worker's workspace.
                 orch.submit_next_level(chip, args, cfg, worker=member.local_worker_id)
 
         for value in (1.0, 5.0):

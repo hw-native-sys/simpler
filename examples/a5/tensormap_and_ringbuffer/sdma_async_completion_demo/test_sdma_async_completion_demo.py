@@ -54,7 +54,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
             orch.submit_next_level(callables.sdma_async_completion, args, config, worker=rank)
 
 
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaAsyncCompletionDemo(SceneTestCase):
     CALLABLE = {

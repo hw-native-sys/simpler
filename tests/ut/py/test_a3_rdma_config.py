@@ -76,7 +76,7 @@ def test_ordered_device_configuration_is_part_of_domain_identity():
 @pytest.mark.parametrize(
     "platform,runtime,message",
     [
-        ("a2a3sim", "tensormap_and_ringbuffer", "DEVICE domains"),
+        ("a2a3sim", "tensormap_and_ringbuffer", "Device workspaces require onboard"),
         ("a2a3", "host_build_graph", "tensormap_and_ringbuffer"),
         ("a5", "tensormap_and_ringbuffer", "non-default RdmaConfig"),
     ],

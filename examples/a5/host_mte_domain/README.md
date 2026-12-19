@@ -1,7 +1,7 @@
 # A5 Host peer reads with MTE
 
 This example uses the same Host-source domain API on A5 PR and DT, with
-`workspace_engines=()` and `enable_sdma=False`. Each requesting device maps its
+`workspace_engines=()`. Each requesting device maps its
 peers' same-host POSIX shared memory. Its AIV reads the peer address from
 `CommContext.windowsIn`, adds the named buffer's byte offset, and copies through
 UB into ordinary local HBM. The peer card does not service the request.
@@ -14,8 +14,8 @@ peer rank's Host DDR -> requesting device's mapping -> MTE2 -> UB -> MTE3 -> loc
 
 The producer finishes both MTE pipelines before returning. The consumer uses the
 runtime's ordinary tensor dependency; there is no deferred completion or release
-of AIV while the copy is in flight. No SDMA or URMA workspace is allocated, and
-the kernel verifies that all workspace descriptors are empty.
+of AIV while the copy is in flight. The domain leaves the local Worker's SDMA workspace unused.
+The kernel verifies that all workspace descriptors in `CommContext` are empty.
 
 The two cases select `tensormap_and_ringbuffer` and `host_build_graph`. Each case checks:
 

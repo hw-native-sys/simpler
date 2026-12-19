@@ -141,8 +141,8 @@ Cleanup checks both orchestration and scheduler error channels, even when an
 earlier orchestration error outranks scheduler error 101/102. The selected
 primary error remains unchanged, including the final nonzero AICPU return and
 caller-stream or captured-model failure; no Host-only success path is used.
-On hardware, an SDMA-provisioned Worker can surface RTS 507018 and refuse
-safe result copy-back even after AICPU reports a completed drain. The original
+On hardware, RTS can report 507018 and block safe result copy-back even
+after AICPU reports a completed drain. The original
 code and drain result remain in device logs; this contract does not promise
 Host code recovery or reuse through that platform failure path.
 
@@ -200,17 +200,18 @@ The scheduler initialises `GlobalContext.sub_block_id` once per AIV core at
 startup, based on each core's position in its cluster
 (`scheduler_cold_path.cpp::SchedulerContext::init`).
 
-TMR and A2/A3 HBG copy the resident DMA workspace addresses into each core's
-`GlobalContext`. On A5 HBG the AICPU publishes the slots in `PercounterControl`
-before START. The kernel reads them through its lane's image pointer, even for
-tasks that never request deferred completion.
+An owned program Worker on A2/A3 or A5 initializes the SDMA workspace before
+the first run. TMR and A2/A3 HBG copy the resident DMA workspace addresses
+into each core's `GlobalContext`. On A5 HBG the AICPU publishes the slots
+in `PercounterControl` before START. The kernel reads them through its lane's
+image pointer, even for tasks that never request deferred completion.
 
-Use `enable_sdma=True` on A2/A3 onboard or on either simulator. On `a5sim`,
-the [HBG example](../examples/a5/host_build_graph/prefetch_async_demo/) and
-[TMR example](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
-exercise address injection with inert scratch. A5 onboard rejects the Worker
-option. Its [communication-domain workspace](comm-domain.md#4-backends)
-is accessed through `CommContext` and does not populate the Worker slot.
+Use `get_dma_workspace(args, DMA_WORKSPACE_SDMA)` for local prefetch without
+a communication domain. On `a5sim`, the [HBG example](../examples/a5/host_build_graph/prefetch_async_demo/)
+and [TMR example](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
+exercise address injection with inert scratch. For peer SDMA, request
+[`workspace_engines=("sdma",)`](comm-domain.md#sdma-workspace-and-peer-access)
+on a supported domain and read `comm_workspace<CommWorkspaceKind::SDMA>(*ctx)`.
 
 Every event submitted through the workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion

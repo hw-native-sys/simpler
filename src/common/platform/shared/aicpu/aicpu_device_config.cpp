@@ -13,8 +13,7 @@
 #include "common/dma_workspace.h"
 
 namespace {
-// Latched by simpler_aicpu_init and updated after first-use DMA provisioning;
-// survives per-task launches because the inner SO stays dlopen'd.
+// The resident SO retains the settings from simpler_aicpu_init across task launches.
 int g_orch_device_id = 0;
 int g_scheduler_timeout_ms = 0;
 unsigned long long g_dma_workspace_addr[DMA_WORKSPACE_KIND_COUNT] = {0};

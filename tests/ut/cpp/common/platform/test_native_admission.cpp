@@ -3456,7 +3456,7 @@ TEST_F(NativeAdmissionTest, RoundedTimeoutContinuesAndPreservesStreamCreationFai
     EXPECT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, nullptr, 0
         ),
         -4242
     );
@@ -3478,7 +3478,7 @@ TEST_F(NativeAdmissionTest, RoundedTimeoutContinuesAndPreservesStreamCreationFai
     EXPECT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, nullptr, 0
         ),
         PTO_RUNTIME_ERR_INVALID_STATE
     );
@@ -3494,7 +3494,7 @@ TEST_F(NativeAdmissionTest, OperatorTimeoutSetterFailureIsPreservedBeforeStreams
     EXPECT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, nullptr, 0
         ),
         -4243
     );
@@ -3639,7 +3639,7 @@ TEST_F(NativeAdmissionTest, AutomaticRegistrationDoesNotRetryFailedProgramInitia
     ASSERT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, nullptr, 0
         ),
         -4242
     );
@@ -6673,7 +6673,7 @@ TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitR
     auto initialize = [&] {
         return simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            &binary, 1, &env, 0, nullptr, 0
+            &binary, 1, &env, nullptr, 0
         );
     };
     env.ring_task_window[0] = uint64_t{1} << 30;
@@ -6836,7 +6836,7 @@ TEST_F(NativeAdmissionTest, ProgramReservesSharedStateButNeverAnExternalDescript
     ASSERT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            &binary, 1, &env, 0, nullptr, 0
+            &binary, 1, &env, nullptr, 0
         ),
         0
     );
@@ -6886,7 +6886,7 @@ TEST_F(NativeAdmissionTest, ProgramEntryCountsComeFromBindingNotRegisteredSignat
         ASSERT_EQ(
             simpler_init(
                 &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
-                aicore_executor.size(), &binary, 1, &env, 0, nullptr, 0
+                aicore_executor.size(), &binary, 1, &env, nullptr, 0
             ),
             0
         );
@@ -7853,7 +7853,7 @@ TEST_F(NativeAdmissionTest, ProgramInitializationKeepsContextControlDiscoveryLaz
     ASSERT_EQ(
         simpler_init(
             &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            &binary, 1, nullptr, 0, nullptr, 0
+            &binary, 1, nullptr, nullptr, 0
         ),
         0
     );
@@ -8526,7 +8526,7 @@ TEST_F(NativeAdmissionTest, WorkerCreatesTmrInstanceBeforeBindingAnyCallable) {
             ASSERT_EQ(
                 simpler_init(
                     &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
-                    aicore_executor.size(), &binary, 1, &env, 0, nullptr, 0
+                    aicore_executor.size(), &binary, 1, &env, nullptr, 0
                 ),
                 0
             );

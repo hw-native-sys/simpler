@@ -2758,10 +2758,10 @@ TEST(ChipRunLaneGate, SwimlaneOnlyMayBeHeldButOtherDeviceDiagnosticsStayConserva
     }
 }
 
-TEST(ChipRunLaneGate, SdmaWorkerSkipsHeldBackendAndLaunchesAfterPredecessor) {
+TEST(ChipRunLaneGate, UnsupportedGateSkipsHeldBackendAndLaunchesAfterPredecessor) {
     ChipWorker worker;
     prime_gate(worker);
-    worker.worker_sdma_enabled_ = true;
+    worker.supports_execution_gate_fn_ = nullptr;
     g_gate_enqueue_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
     ChipRunLane lane(worker);
     auto first = submit(lane, 101, 0, true, host_args());

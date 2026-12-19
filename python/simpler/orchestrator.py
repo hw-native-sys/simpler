@@ -741,9 +741,11 @@ class Orchestrator:
         Temporary domains retire after the creating Run drains. Retained domains
         survive successful runs until explicit release or Worker.close(). On an
         L3 with Direct MPI, use domain.request() around Runs that use a retained
-        Fabric domain. A3 Host windows and RDMA workspaces use the local native
-        communicator and require all members to reside on the L3 host.
+        Fabric domain. A3 Host windows and domains requesting SDMA or RDMA use
+        the native communicator and require all members to reside on the L3 host.
         Domains provide synchronous mapped-window communication by default.
+        A2/A3 TMR Device domains can request a single SDMA or RDMA engine.
+        SDMA domains reuse the local Worker's workspace on each device.
         On A5, workspace_engines accepts names from sdma/urma/rdma/ccu, or a mapping
         from those names to SdmaConfig/UrmaConfig/RdmaConfig/CcuConfig. Name sequences use
         default settings. Configuration is immutable for the domain's lifetime.
@@ -753,7 +755,7 @@ class Orchestrator:
         ``memory_source=AddressSpace.HOST`` creates independent Host windows on
         onboard L3 A2/A3 and A5 TMR. Local device access uses MTE. For A5 peer
         access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
-        enable SDMA on the Worker and request ``workspace_engines=("sdma",)``.
+        request ``workspace_engines=("sdma",)``.
         L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
         ``initializer(domain)`` optionally fills all Host rank windows synchronously
         on the L3 CPU after mapping/registration and before this call returns.

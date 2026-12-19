@@ -71,6 +71,8 @@ private:
 
 #include "comm_hccl.cpp"
 
+using sdma_workspace_onboard::SdmaWorkspaceOwner;
+
 extern "C" aclError aclrtUnmapMem(void *) { std::abort(); }
 extern "C" aclError aclrtReleaseMemAddress(void *) { std::abort(); }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle) { std::abort(); }
@@ -98,6 +100,25 @@ int main(int argc, char **argv) {
     using Manager = pto::comm::sdma::SdmaWorkspaceManager;
     assert(argc == 2);
     const std::string scenario = argv[1];
+    if (scenario == "confirmed_reset") {
+        for (int i = 0; i < 3; ++i) {
+            uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+            void *handle = nullptr;
+            assert(
+                dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle) == 0
+            );
+            auto *manager = Manager::last;
+            auto *allocation = reinterpret_cast<void *>(addresses[DMA_WORKSPACE_SDMA]);
+            dma_workspace_abandon_after_reset(handle);
+            assert(free_attempts == 0 && destructions == i && live_streams == 1);
+            // Only the fixture can reclaim the simulated generation's backing.
+            delete manager;
+            assert(buffers.erase(allocation) == 1);
+            std::free(allocation);
+        }
+        assert(buffers.empty() && live_streams == 0);
+        return 0;
+    }
     if (scenario == "before_bind_free_failure") {
         failure = Failure::BEFORE_BIND;
         fail_free = true;
@@ -161,6 +182,9 @@ int main(int argc, char **argv) {
             assert(static_cast<SdmaWorkspaceOwner *>(handle)->workspace.impl == Manager::last);
             assert(addresses[DMA_WORKSPACE_SDMA] == reinterpret_cast<uint64_t>(Manager::last->GetWorkspaceAddr()));
             assert(buffers.size() == 1 && destructions == destroyed_before && frees == freed_before);
+            CommHandle_ comm{};
+            comm_bind_sdma_workspace(&comm, handle);
+            assert(comm.sdma_workspace.addr == addresses[DMA_WORKSPACE_SDMA] && comm.sdma_workspace.size == 16384);
             assert(dma_workspace_release(handle) == 0);
             assert(destructions == destroyed_before + 1 && frees == freed_before + 1);
         } else {

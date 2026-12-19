@@ -1592,11 +1592,13 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
 
 
 @pytest.mark.parametrize(
-    ("domain_worker", "platform"), [(3, "a5"), (3, "a2a3"), ("external-l3", "a2a3")], indirect=["domain_worker"]
+    ("domain_worker", "platform", "engines"),
+    [(3, "a5", ()), (3, "a2a3", ()), (3, "a2a3", ("sdma",)), ("external-l3", "a2a3", ())],
+    indirect=["domain_worker"],
 )
 @pytest.mark.parametrize("fail_second_import", [False, True])
 def test_host_domain_wire_cpu_import_retention_and_rollback(
-    domain_worker, monkeypatch, fail_second_import, native_host_memory, platform
+    domain_worker, monkeypatch, fail_second_import, native_host_memory, platform, engines
 ):
     worker, _members = domain_worker
     # Exercise real parent transactions with a host-only stand-in for the native child allocator.
@@ -1618,6 +1620,8 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
             request = request_shms[chip].buf
             identity, count, rank, size, buffer_count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
             assert identity == allocation_id and rank == chip and count == 2
+            mask = struct.unpack_from("<I", request, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET)[0]
+            assert mask == (1 if engines else 0)
             tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
             name = worker_mod._read_shm_name(request, tail)
             owners[chip] = native_host_memory(name=name, size=size)
@@ -1638,6 +1642,7 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
     request = _request(
         [0, 1],
         name="host",
+        workspace_engines=engines,
         memory_source=AddressSpace.HOST,
         buffers=[CommBufferSpec("prefix", "uint8", 64, 64), CommBufferSpec("table", "uint8", 64, 64)],
     )
@@ -1906,26 +1911,12 @@ def test_worker_close_rechecks_exports_created_by_admitted_run(domain_worker, na
 
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
-def test_a3_host_domain_sdma_requires_native_worker_opt_in(domain_worker, monkeypatch):
-    worker, members = domain_worker
-    monkeypatch.setitem(worker._config, "platform", "a2a3")
-    with pytest.raises(ValueError, match="requires Worker"):
-        worker.run(
-            lambda orch, _args, _cfg: orch.allocate_domain(
-                **_request(members, memory_source=AddressSpace.HOST, workspace_engines=("sdma",))
-            )
-        )
-    assert worker.live_domains == {}
-
-
-@pytest.mark.parametrize("domain_worker", [3], indirect=True)
 @pytest.mark.parametrize("abort_fails", [False, True])
 def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeypatch, native_host_memory, abort_fails):
     if abort_fails and not os.path.isdir("/dev/shm"):
         pytest.skip("namespace scanning requires Linux /dev/shm")
     worker, members = domain_worker
     monkeypatch.setitem(worker._config, "platform", "a2a3")
-    monkeypatch.setitem(worker._config, "enable_sdma", True)
     monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
     names = []
     released = []

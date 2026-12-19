@@ -428,9 +428,20 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
         assert(imported_handles.size() == held_imports && peer_mappings.size() == held_peers);
     }
     assert(comm_release_domain_windows(h, held_id, 2, 0) == 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
+    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
     assert(physical_handles == 0 && imported_handles.empty() && peer_mappings.empty());
     h->nranks = old_nranks;
+}
+
+static void *provision_worker_sdma(CommHandle h) {
+    void *owner = nullptr;
+    uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+    assert(dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) == 0);
+    assert(owner && addresses[DMA_WORKSPACE_SDMA]);
+    comm_bind_sdma_workspace(h, owner);
+    assert(h->sdma_workspace.addr == addresses[DMA_WORKSPACE_SDMA]);
+    assert(h->sdma_workspace.size == pto::comm::sdma::kSdmaWorkspaceBytes);
+    return owner;
 }
 
 static void test_cleanup_failure(const std::string &scenario) {
@@ -450,10 +461,22 @@ static void test_cleanup_failure(const std::string &scenario) {
     const uint32_t ranks[] = {0};
     uint64_t ctx = 0, base = 0;
     size_t size = 0;
+    void *sdma_owner = engine == 0 ? provision_worker_sdma(h) : nullptr;
     assert(comm_alloc_domain_windows(h, 1, ranks, 1, 0, 4096, 1U << engine, &ctx, &base, &size) == 0);
     void *workspace = reinterpret_cast<void *>(reinterpret_cast<CommContext *>(ctx)->workspaces[engine].addr);
     assert(workspace != nullptr && mappings.count(workspace) == 1);
-    const bool destroy = scenario == "sdma_destroy" || scenario == "urma_destroy" || scenario == "destroy_exception";
+    if (scenario == "sdma_destroy") {
+        assert(comm_release_domain_windows(h, 1, 1, 0) == 0);
+        assert(comm_destroy(h) == 0 && live[0] == 1);
+        fail_free_once = workspace;
+        assert(dma_workspace_release(sdma_owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(fail_free_once == nullptr && live[0] == 0 && mappings.count(workspace) == 1);
+        assert(dma_workspace_release(sdma_owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(mappings.count(workspace) == 1);
+        std::filesystem::remove_all(folder);
+        return;
+    }
+    const bool destroy = scenario == "urma_destroy" || scenario == "destroy_exception";
     if (engine == 0) assert(comm_release_domain_windows(h, 1, 1, 0) == 0);
     const bool exception = scenario == "destroy_exception";
     throw_hccl_destroy = exception;
@@ -466,8 +489,7 @@ static void test_cleanup_failure(const std::string &scenario) {
         assert(mappings.size() == held_mappings && live[0] == 1);
     } else {
         assert(live[engine] == 0);
-        if (engine == 0) assert(h->sdma_workspace_addr == workspace);
-        else {
+        {
             const auto &alloc = *h->domain_allocations.at(1);
             assert(alloc.cleanup_failed);
             if (engine == 1) assert(alloc.urma_workspace_addr == workspace);
@@ -496,6 +518,21 @@ static void test_init_rollback_failure(const std::string &scenario) {
                                                                     2;
     if (scenario.find("throw") != std::string::npos) throw_engine = engine;
     else fail_engine = engine;
+    if (engine == 0) {
+        uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+        void *owner = nullptr;
+        assert(
+            dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) ==
+            COMM_RECLAMATION_UNCONFIRMED
+        );
+        assert(!addresses[DMA_WORKSPACE_SDMA] && owner && live[0] == 1);
+        comm_bind_sdma_workspace(h, owner);
+        assert(!h->sdma_workspace.addr && !h->sdma_workspace.size);
+        assert(dma_workspace_release(owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(comm_destroy(h) == 0 && mappings.count(last_workspace[0]) == 1 && live[0] == 1);
+        std::filesystem::remove_all(folder);
+        return;
+    }
     fail_rollback_free = true;
     const uint32_t ranks[] = {0};
     uint64_t ctx = 0, base = 0;
@@ -505,15 +542,13 @@ static void test_init_rollback_failure(const std::string &scenario) {
         COMM_INITIALIZATION_ABORT_REQUIRED
     );
     assert(ctx == 0 && base == 0 && size == 0);
-    // URMA and RDMA retain the manager with the domain until the coordinated
-    // abort; SDMA destroys it during its own rollback.
-    assert(live[engine] == (engine == 0 ? 0 : 1));
+    // URMA and RDMA retain the manager with the domain until the coordinated abort.
+    assert(live[engine] == 1);
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(h->cleanup_failed && rollback_free_attempts == 1);
     void *workspace = last_workspace[engine];
     assert(workspace != nullptr && mappings.count(workspace) == 1 && live[engine] == 0);
-    if (engine == 0) assert(h->sdma_workspace_addr == workspace);
-    else {
+    {
         const auto &allocation = *h->domain_allocations.at(1);
         if (engine == 1) assert(allocation.urma_workspace_addr == workspace);
         else assert(allocation.rdma_workspace_addr == workspace);
@@ -1325,6 +1360,9 @@ int main(int argc, char **argv) {
         fail_context_upload = false;
         release(second);
     }
+    assert(allocate(1, first, first_ctx) == COMM_DOMAIN_WORKSPACE_UNSUPPORTED);
+    void *sdma_owner = provision_worker_sdma(h);
+    const int sdma_starts = started[0];
     {
         uint64_t second = 0, second_ctx = 0;
         assert(allocate(4, first, first_ctx) == 0);
@@ -1362,8 +1400,15 @@ int main(int argc, char **argv) {
         release(first);
     }
     assert(allocate(1, first, first_ctx) == 0);
+    uint64_t other = 0, other_ctx = 0;
+    assert(allocate(1, other, other_ctx) == 0);
+    for (const auto ctx : {first_ctx, other_ctx}) {
+        const auto &view = comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<const CommContext *>(ctx));
+        assert(view.addr == h->sdma_workspace.addr && view.size == h->sdma_workspace.size);
+    }
     release(first);
-    const int sdma_starts = started[0];
+    assert(live[0] == 1 && started[0] == sdma_starts);
+    release(other);
     assert(allocate(0, first, first_ctx) == 0);
     assert(started[0] == sdma_starts);
     auto *sync_ctx = reinterpret_cast<CommContext *>(first_ctx);
@@ -1375,7 +1420,7 @@ int main(int argc, char **argv) {
     release(first);
     assert(allocate(7, first, first_ctx) != 0);
     assert(allocate(16, first, first_ctx) != 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
+    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
     assert(physical_handles == 0);
     test_peer_import_rollback(h, next_id);
     // Finalization must also reclaim domains whose caller skipped explicit release.
@@ -1401,36 +1446,32 @@ int main(int argc, char **argv) {
         )
     );
     assert(comm_destroy(h) == 0);
-    assert(live[0] == 0 && live[1] == 0 && live[2] == 0);
-    assert(mappings.empty() && physical_handles == 0);
+    assert(live[0] == 1 && live[1] == 0 && live[2] == 0);
+    assert(started[0] == sdma_starts);
+    // Replacing the communicator on the same Worker must reuse its allocation.
     h = new CommHandle_{};
     h->rank = 0;
     h->nranks = 1;
     h->rootinfo_path = std::string(folder) + "/second";
     h->hccl_comm = reinterpret_cast<HcclComm>(1);
-    zero_size_engine = 0;
-    const int starts = started[0];
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(started[0] == starts && h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
-    zero_size_engine = -1;
-    throw_engine = 0;
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0 && live[0] == 0);
-    throw_engine = -1;
-    fail_engine = 0;
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
-    assert(allocate(0, first, first_ctx) == 0);
-    assert(!comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(first_ctx)).addr);
-    release(first);
-    fail_engine = -1;
+    comm_bind_sdma_workspace(h, sdma_owner);
     assert(allocate(1, first, first_ctx) == 0);
+    assert(
+        comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(first_ctx)).addr ==
+        reinterpret_cast<uint64_t>(last_workspace[0])
+    );
     release(first);
-    assert(comm_destroy(h) == 0);
+    assert(comm_destroy(h) == 0 && live[0] == 1 && started[0] == sdma_starts);
+    assert(dma_workspace_release(sdma_owner) == 0);
     assert(live[0] == 0 && mappings.empty() && physical_handles == 0);
+    zero_size_engine = 0;
+    uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+    void *failed_owner = nullptr;
+    assert(
+        dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner) != 0
+    );
+    assert(!failed_owner && !addresses[DMA_WORKSPACE_SDMA] && started[0] == sdma_starts);
+    zero_size_engine = -1;
     // Every local and imported window relies on MapMem's owner grant; an
     // explicit access grant fails this fixture.
     assert(explicit_access_calls == 0);

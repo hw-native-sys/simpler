@@ -265,7 +265,7 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch, grant):
         shm.unlink()
 
     # Without a measuring parent, zero selects the native bootstrap grant.
-    assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, False, "", "", False, 0, False, 0)
+    assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, "", "", False, 0, False, 0)
     assert events[1][0] == "main_loop"
     assert events[1][2:] == ("a2a3", "tensormap_and_ringbuffer")
     assert events[2] == ("finalize",)
@@ -282,7 +282,7 @@ def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch,
         has_fixed_memory_windows = True
 
         def init(self, *args):
-            assert args[12] == worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
+            assert args[11] == worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
         def finalize(self) -> None:
             pass

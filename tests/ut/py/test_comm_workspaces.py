@@ -124,6 +124,43 @@ def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime,
         worker._domain_config([0, 1], 4096, [], False, ("urma",))
 
 
+@pytest.mark.parametrize(
+    ("platform", "runtime"),
+    [("a2a3", "tensormap_and_ringbuffer"), ("a5", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")],
+)
+def test_device_sdma_selection_is_per_domain(platform, runtime):
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(
+        level=3, l2_transport="mailbox", platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0
+    )
+    plain = worker._domain_config([0, 1], 4096, [], False)
+    sdma = worker._domain_config([0, 1], 4096, [], False, ("sdma",))
+    assert plain.workspace_mask() == 0
+    assert sdma.workspace_mask() == 1
+    assert plain.difference(sdma).startswith("workspace_engines:")
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime", "source", "reason"),
+    [
+        ("a2a3", "host_build_graph", AddressSpace.DEVICE, "tensormap_and_ringbuffer"),
+        ("a2a3", "host_build_graph", AddressSpace.HOST, "tensormap_and_ringbuffer"),
+        ("a2a3sim", "tensormap_and_ringbuffer", AddressSpace.DEVICE, "onboard"),
+        ("a5sim", "tensormap_and_ringbuffer", AddressSpace.DEVICE, "onboard"),
+        ("a5", "tensormap_and_ringbuffer", AddressSpace.HOST, "URMA"),
+    ],
+)
+def test_unsupported_sdma_domains_are_rejected_before_control(platform, runtime, source, reason):
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(
+        level=3, l2_transport="mailbox", platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0
+    )
+    with pytest.raises(ValueError, match=reason):
+        worker._domain_config([0, 1], 4096, [], False, ("sdma",), source)
+
+
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("members", [(1, 2), (2, 1)])
 def test_device_urma_configuration_preserves_ordered_members(members, runtime):

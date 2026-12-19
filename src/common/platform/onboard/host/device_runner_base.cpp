@@ -424,8 +424,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
 int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
     if (!supports_execution_gate() || prepared.caller_stream != nullptr || prepared.caller_owns_submission ||
         prepared.identity.dispatch_id == 0 || prepared.identity.generation == 0 ||
-        !execution_gate_diagnostics_eligible(prepared) || dma_workspace_handle_ != nullptr ||
-        timeout_config_.stream_sync_timeout_ms <= 0)
+        !execution_gate_diagnostics_eligible(prepared) || timeout_config_.stream_sync_timeout_ms <= 0)
         return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (prepared.execution_gate) return PTO_RUNTIME_ERR_INVALID_STATE;
     int rc = enter_run_thread();
@@ -2751,10 +2750,7 @@ int DeviceRunnerBase::ensure_aicpu_initialized(rtStream_t control_stream) {
     // Per-device scheduler watchdog override, resolved once at attach into
     // timeout_config_. 0 -> the AICPU scheduler keeps its compile-time default.
     init_args.scheduler_timeout_ms = timeout_config_.scheduler_timeout_ms;
-    // Publish the provisioned async-DMA workspace addresses (all-zero unless the
-    // Worker opted into SDMA). ensure_dma_workspace_provisioned() runs first, so
-    // this single launch carries them; the AICPU SO stays resident, and the
-    // values survive every subsequent per-task launch.
+    // Publish once to the resident AICPU before any kernel can use the workspace.
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
         init_args.dma_workspace_addr[kind] = dma_workspace_addr_[kind];
     }
@@ -3467,22 +3463,7 @@ int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
     if (dma_workspace_handle_ != nullptr) {
         return dma_workspace_failed_ ? COMM_RECLAMATION_UNCONFIRMED : 0;
     }
-    const uint32_t supported = dma_workspace_supported_mask();
-    constexpr uint32_t kSdmaBit = uint32_t{1} << DMA_WORKSPACE_SDMA;
-    // Opting in on a device that cannot provide SDMA is a caller error, not a
-    // silent no-op: a Worker built for TPREFETCH_ASYNC must not reach its first
-    // run reading a zero workspace address.
-    if (sdma_requested_ && (supported & kSdmaBit) == 0) {
-        LOG_ERROR("dma workspace: SDMA requested where unsupported (supported=0x%x)", supported);
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    }
-    // Everything this device supports, minus what the caller declined. SDMA is
-    // the only declinable engine: its workspace cannot be obtained without also
-    // creating 48 CP-process STARS streams, which halves this Worker's
-    // post-fault reset budget, so a Worker that did not ask for it must not end
-    // up holding them. Every other supported engine carries no such cost and is
-    // provisioned unconditionally.
-    const uint32_t required_mask = sdma_requested_ ? supported : (supported & ~kSdmaBit);
+    const uint32_t required_mask = dma_workspace_supported_mask();
     if (required_mask == 0) {
         return 0;
     }
@@ -3521,8 +3502,7 @@ int DeviceRunnerBase::ensure_dma_workspace_warmed() {
     // faulted on would otherwise reach the first run. No dma_workspace_release()
     // on that path — launch_sdma_warmup_kernel() has marked the runner unusable,
     // and per-resource release on a faulted card is exactly what finalize()'s
-    // fatal path exists to avoid. The workspace handle stays set so that path
-    // still sees an SDMA generation and applies its handoff delay.
+    // fatal path exists to avoid.
     const int rc = launch_sdma_warmup_kernel(sdma_warmup_binary_.data(), sdma_warmup_binary_.size());
     if (rc != 0) {
         LOG_ERROR("dma workspace: sdma warmup left the device unusable: %d", rc);
@@ -4013,7 +3993,9 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // healthy teardown. A fatal reset invalidates its device resources as a
     // group, so running its per-stream destructor afterwards is unsafe.
     if (dma_workspace_handle_ != nullptr) {
-        if (!abandon_device_resources) {
+        if (abandon_device_resources) {
+            dma_workspace_abandon_after_reset(dma_workspace_handle_);
+        } else {
             const int release_rc = dma_workspace_release(dma_workspace_handle_);
             if (release_rc != 0) {
                 dma_workspace_failed_ = true;

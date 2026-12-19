@@ -49,7 +49,6 @@ def test_mpi_host_sdma(st_platform, st_device_ids, require_mpi):
         platform=st_platform,
         runtime=_RUNTIME,
         device_ids=devices,
-        enable_sdma=True,
         l2_transport="mpi",
     ) as w:
         chip = w.register(_build_sdma_callable(st_platform))
@@ -78,6 +77,7 @@ def test_mpi_host_sdma(st_platform, st_device_ids, require_mpi):
                 for out in outputs[rank]:
                     args.add_tensor(out.tensor((count,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
                 args.add_domain_context(domain, rank)
+                args.add_scalar(1)  # The Host domain must publish the Worker workspace.
                 tasks.append(args)
             orch.submit_next_level_group(chip, tasks, cfg, workers=members)
 
