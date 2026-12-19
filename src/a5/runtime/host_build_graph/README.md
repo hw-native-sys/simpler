@@ -458,10 +458,22 @@ The Host scores the sampled placement and up to nine candidate calendars. The
 candidates cover submission order, wait-aware priority, backfill, and vector
 placement variants. Backfill can fill an idle interval with ready work of the
 same resource class while preserving the selected task's estimated start and
-placements. The evaluator replays lane and wait events, including periodic
-DONE probes, fused producer counts, completion, and lane retirement. It uses
-the latest ready block and the measured duration from the latest kernel entry
-of each cooperative cohort.
+placements. For phases containing synchronized MIX tasks (`sync_start`), both
+intra-phase training and cross-phase placement restrict candidates to the
+whole-wave `submission` placement (retaining the cold placement if rejected),
+reserve full-width synchronized MIX starts from their true dependency-ready
+time (without side-branch delay) ahead of competing waves whose occupancy would
+delay them while allowing shorter ready waves from other classes that fit
+before the reserved start to fill idle gaps, and check last completion,
+aggregate start and completion progress, individual regressions, and
+delayed-cohort ready-to-start wait (measured from producer completion) against
+the cold baseline in cycle units. Extra lane wait counts against a candidate
+only when that synchronized cohort starts or completes later. The evaluator
+replays lane and wait events,
+including periodic DONE probes, fused producer counts, completion, and lane
+retirement. It uses the latest ready block and the measured duration from the
+latest kernel entry of each cooperative cohort. Both `outer` and `graph_bucket`
+cache events log the selected `variant`.
 
 `CalendarCache` separates plan ownership into two independent scopes per
 registered Callable, each assigning monotonic `plan_uid` identities to published

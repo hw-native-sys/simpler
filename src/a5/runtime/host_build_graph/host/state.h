@@ -362,6 +362,7 @@ inline int publish_calendar_state(
         uint64_t plan_id{0};
         size_t rows{0};
         uint64_t key_id{0};
+        const char *variant{"cold"};
     };
     std::optional<CalendarEvent> outer_event;
     std::vector<CalendarEvent> calendar_events;
@@ -483,7 +484,9 @@ inline int publish_calendar_state(
                         return PTO_RUNTIME_ERR_INTERNAL;
                     }
                     if (log_cache_events) {
-                        outer_event = CalendarEvent{"HIT", outer_calendar_plan_id(*found->plan), 0, outer_hash};
+                        outer_event = CalendarEvent{
+                            "HIT", outer_calendar_plan_id(*found->plan), 0, outer_hash, found->plan->variant
+                        };
                     }
                     outer_ready_from_cache = true;
                     outer_plan_uid = found->plan->plan_uid;
@@ -493,8 +496,10 @@ inline int publish_calendar_state(
                     skeleton->initial_phase_count = static_cast<uint32_t>(phases.size());
                     skeleton->placed_phase_count = static_cast<uint32_t>(phases.size());
                     skeleton->graph_slots = current_graph_slots;
+                    skeleton->variant = "graph_skeleton";
                     if (log_cache_events) {
-                        outer_event = CalendarEvent{"MISS", outer_calendar_plan_id(*skeleton), 0, outer_hash};
+                        outer_event =
+                            CalendarEvent{"MISS", outer_calendar_plan_id(*skeleton), 0, outer_hash, skeleton->variant};
                     }
                     outer_pure_graph_cold = true;
                     if (!train_outer) {
@@ -553,7 +558,7 @@ inline int publish_calendar_state(
                     if (log_cache_events) {
                         outer_event = CalendarEvent{
                             "HIT", outer_calendar_plan_id(*hit_plan), outer_calendar_ordinary_rows(*hit_plan),
-                            outer_hash
+                            outer_hash, hit_plan->variant
                         };
                     }
                 }
@@ -728,15 +733,15 @@ inline int publish_calendar_state(
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
             const GraphBucketKey key{hint->second.config_id, hint->second.calendar_hash};
-            const auto record_event = [&](const char *status) {
-                if (log_cache_events) calendar_events[n] = {status, 0, 0, graph_bucket_log_id(key)};
+            const auto record_event = [&](const char *status, const char *variant = "cold") {
+                if (log_cache_events) calendar_events[n] = {status, 0, 0, graph_bucket_log_id(key), variant};
             };
             std::unique_lock<std::mutex> lock(cache->mutex);
             if (const auto *found = cache->graph_plans.find_and_touch(key); found != nullptr) {
                 entry.plan = found->plan;
                 if (!selected_generation) selected_generation = cache->plan_eviction_generation;
                 if (outer_pure_graph_cold && !can_publish_outer) entry.cacheable = false;
-                record_event("HIT");
+                record_event("HIT", found->variant);
                 continue;
             }
             if (const auto pending = cache->graph_training.find(key); pending != cache->graph_training.end()) {
@@ -1062,8 +1067,9 @@ inline int publish_calendar_state(
         );
         if (outer_event.has_value()) {
             LOG_INFO(
-                "A5 calendar: %s plan=%016" PRIx64 " rows=%zu pid=%d kind=outer key=%016" PRIx64, outer_event->status,
-                outer_event->plan_id, outer_event->rows, getpid(), outer_event->key_id
+                "A5 calendar: %s plan=%016" PRIx64 " rows=%zu pid=%d kind=outer key=%016" PRIx64 " variant=%s",
+                outer_event->status, outer_event->plan_id, outer_event->rows, getpid(), outer_event->key_id,
+                outer_event->variant
             );
         }
         for (size_t p = 0; p < calendar_events.size(); ++p) {
@@ -1071,8 +1077,9 @@ inline int publish_calendar_state(
             if (event.status == nullptr) continue;
             const auto &selected = *range_inputs[p].plan;
             LOG_INFO(
-                "A5 calendar: %s plan=%016" PRIx64 " rows=%zu pid=%d kind=graph_bucket key=%016" PRIx64, event.status,
-                calendar_plan_id(selected), selected.logical_row_by_packed.size(), getpid(), event.key_id
+                "A5 calendar: %s plan=%016" PRIx64 " rows=%zu pid=%d kind=graph_bucket key=%016" PRIx64 " variant=%s",
+                event.status, calendar_plan_id(selected), selected.logical_row_by_packed.size(), getpid(), event.key_id,
+                event.variant
             );
         }
         if (pending_skeleton.plan) {

@@ -18,9 +18,10 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <queue>
-#include <memory>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -693,6 +694,14 @@ inline bool validate_calendar_layout(
 enum class CalendarBlockOrder { SUBMISSION, LONGEST_OUTPUT_FIRST };
 enum class CalendarPriority { LONGEST_ROW, WORK_AND_WAIT };
 
+inline bool calendar_start_cohort(const TaskInput &task) {
+    return task.is_mix && task.sync_start && !task.inline_completed;
+}
+
+inline bool calendar_has_start_cohorts(const std::vector<TaskInput> &tasks) {
+    return std::any_of(tasks.begin(), tasks.end(), calendar_start_cohort);
+}
+
 struct CalendarPlacementOptions {
     CalendarBlockOrder block_order{CalendarBlockOrder::SUBMISSION};
     uint64_t priority_window_cycles{0};
@@ -701,6 +710,7 @@ struct CalendarPlacementOptions {
     uint32_t independent_vector_batches{1};
     uint64_t side_branch_window{0};
     bool stable_mix_blocks{false};
+    bool reserve_mix_cohort_start{false};
 };
 
 struct CalendarPriorityCosts {
@@ -955,7 +965,19 @@ inline bool build_static_calendar(
     }
 
     // Tasks in each class have the same earliest available placement time.
-    std::map<std::pair<uint32_t, uint32_t>, ReadyTasks> ready;
+    // Full-width synchronized MIX cohorts get their own class when reservation
+    // is enabled so ordinary MIX waves in the same resource class cannot hide them.
+    struct ReadyKey {
+        uint32_t mask{0};
+        uint32_t width{0};
+        bool reserved_mix_cohort{false};
+
+        bool operator<(const ReadyKey &other) const {
+            return std::tie(mask, width, reserved_mix_cohort) <
+                   std::tie(other.mask, other.width, other.reserved_mix_cohort);
+        }
+    };
+    std::map<ReadyKey, ReadyTasks> ready;
     const auto add_ready = [&](uint32_t id) {
         const auto &task = tasks[id];
         const auto kind = calendar_barrier_kind(task, cluster_count);
@@ -971,7 +993,11 @@ inline bool build_static_calendar(
             !task.has_predicate && !task.may_defer && blocks % options.independent_vector_batches == 0) {
             width = blocks / options.independent_vector_batches;
         }
-        ready[{shape.tasks[id].role_mask, width}].future.push({id, data_ready[id] + slack[id], priority[id]});
+        const uint32_t mask = shape.tasks[id].role_mask;
+        const bool reserved_mix =
+            options.reserve_mix_cohort_start && mask == 7U && width == cluster_count && calendar_start_cohort(task);
+        const uint64_t ready_time = reserved_mix ? data_ready[id] : data_ready[id] + slack[id];
+        ready[{mask, width, reserved_mix}].future.push({id, ready_time, priority[id]});
     };
     const auto release_successors = [&](uint32_t id) {
         for (uint32_t successor : successors[id]) {
@@ -1039,39 +1065,79 @@ inline bool build_static_calendar(
         return true;
     };
 
+    const auto wave_occupancy = [&](uint32_t id, uint32_t width) {
+        const auto &task_shape = shape.tasks[id];
+        uint64_t occupancy = 0;
+        for (uint32_t i = 0; i < width; ++i) {
+            uint32_t block = next_block[id] + i;
+            if (!block_order.empty() && !block_order[id].empty()) block = block_order[id][block].second;
+            const auto first = task_shape.first_row + block * task_shape.role_count;
+            for (uint32_t role = 0; role < task_shape.role_count; ++role)
+                occupancy = std::max(occupancy, row_cost(costs, first + role).occupancy_cycles);
+        }
+        return occupancy;
+    };
     std::vector<GroupCandidate> candidates;
     while (!ready.empty()) {
         candidates.clear();
         uint64_t start = UINT64_MAX;
-        uint64_t earliest_any = UINT64_MAX;
         auto picked = ready.end();
         ReadyTask selected{};
         for (auto group = ready.begin(); group != ready.end(); ++group) {
-            const auto [mask, width] = group->first;
+            const auto [mask, width, reserved_mix] = group->first;
             const uint64_t resource_ready = choices.ready_at(mask, width);
             auto &queue = group->second;
             // Lane availability only advances. A priority window can admit a
             // near-ready task while the dependency still limits its start.
-            const uint64_t ready_through =
-                resource_ready + std::min(options.priority_window_cycles, UINT64_MAX - resource_ready);
+            // Reserved synchronized MIX queues expose the earliest ready cohort
+            // without letting a priority window promote a later-ready cohort.
+            const uint64_t window = reserved_mix ? 0 : options.priority_window_cycles;
+            const uint64_t ready_through = resource_ready + std::min(window, UINT64_MAX - resource_ready);
             while (!queue.future.empty() && queue.future.top().data_ready <= ready_through) {
                 queue.available.push(queue.future.top());
                 queue.future.pop();
             }
             const auto &candidate = queue.available.empty() ? queue.future.top() : queue.available.top();
             const uint64_t earliest = std::max(candidate.data_ready, resource_ready);
-            earliest_any = std::min(earliest_any, earliest);
             candidates.push_back({group, candidate, earliest});
         }
+        const GroupCandidate *reservation = nullptr;
+        if (options.reserve_mix_cohort_start) {
+            // A full synchronized MIX uses every lane. Determine the earliest
+            // reserved start first, then allow only ready candidates whose
+            // occupancy fits before that start to fill idle gaps.
+            for (const auto &candidate : candidates) {
+                if (!candidate.group->first.reserved_mix_cohort) continue;
+                if (reservation == nullptr || candidate.earliest < reservation->earliest) reservation = &candidate;
+            }
+        }
+        const auto fits_before_reservation = [&](const GroupCandidate &candidate) {
+            if (reservation == nullptr) return true;
+            if (candidate.group->first.reserved_mix_cohort) return false;
+            return candidate.earliest < reservation->earliest &&
+                   wave_occupancy(candidate.task.id, candidate.group->first.width) <=
+                       reservation->earliest - candidate.earliest;
+        };
+        uint64_t earliest_eligible = UINT64_MAX;
         for (const auto &candidate : candidates) {
-            if (candidate.earliest - earliest_any > options.priority_window_cycles) continue;
+            if (fits_before_reservation(candidate)) earliest_eligible = std::min(earliest_eligible, candidate.earliest);
+        }
+        for (const auto &candidate : candidates) {
+            if (!fits_before_reservation(candidate)) continue;
+            if (candidate.earliest - earliest_eligible > options.priority_window_cycles) continue;
             if (picked == ready.end() || LowerPriority{}(selected, candidate.task)) {
                 start = candidate.earliest;
                 picked = candidate.group;
                 selected = candidate.task;
             }
         }
-        const auto [mask, width] = picked->first;
+        if (picked == ready.end() && reservation != nullptr) {
+            start = reservation->earliest;
+            picked = reservation->group;
+            selected = reservation->task;
+        }
+        const uint32_t mask = picked->first.mask;
+        const uint32_t width = picked->first.width;
         auto &queue = picked->second;
         const ReadyTask reserved = selected;
         const uint64_t reserved_start = start;
@@ -1088,17 +1154,7 @@ inline bool build_static_calendar(
                 queue.available.pop();
                 const uint64_t other_start = std::max(free_at, other.data_ready);
                 if (other.id != selected.id && other_start < start) {
-                    const auto &other_shape = shape.tasks[other.id];
-                    uint64_t occupancy = 0;
-                    for (uint32_t i = 0; i < width; ++i) {
-                        uint32_t block = next_block[other.id] + i;
-                        if (!block_order.empty() && !block_order[other.id].empty())
-                            block = block_order[other.id][block].second;
-                        const auto first = other_shape.first_row + block * other_shape.role_count;
-                        for (uint32_t role = 0; role < other_shape.role_count; ++role)
-                            occupancy = std::max(occupancy, row_cost(costs, first + role).occupancy_cycles);
-                    }
-                    if (occupancy <= start - other_start) {
+                    if (wave_occupancy(other.id, width) <= start - other_start) {
                         selected = other;
                         start = other_start;
                         backfilled = true;
@@ -1153,9 +1209,26 @@ struct CalendarReplay {
     uint64_t gap_cycles{0};
 };
 
+struct CalendarCohortWindow {
+    uint64_t start{0};
+    uint64_t ready_to_start{0};
+    uint64_t completion{0};
+};
+
+struct CalendarCohortRejection {
+    const char *reason;
+    size_t task;
+};
+
 std::optional<CalendarReplay> evaluate_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
-    const std::vector<CalendarRowCost> &costs, uint64_t launch_gap_cycles = 0
+    const std::vector<CalendarRowCost> &costs, uint64_t launch_gap_cycles = 0,
+    std::vector<CalendarCohortWindow> *cohorts = nullptr
+);
+
+std::optional<CalendarCohortRejection> check_calendar_cohort_start(
+    const std::vector<TaskInput> &tasks, const std::vector<CalendarCohortWindow> &seed,
+    const std::vector<CalendarCohortWindow> &candidate
 );
 
 }  // namespace simpler::percounter

@@ -104,7 +104,7 @@ bool evaluate_calendar_protocol(
 // lanes are ready. The initial wave starts at zero, as in AICore wall timing.
 std::optional<CalendarReplay> evaluate_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
-    const std::vector<CalendarRowCost> &costs, uint64_t launch_gap_cycles
+    const std::vector<CalendarRowCost> &costs, uint64_t launch_gap_cycles, std::vector<CalendarCohortWindow> *cohorts
 ) {
     using namespace calendar_detail;
     Shape shape;
@@ -173,7 +173,77 @@ std::optional<CalendarReplay> evaluate_static_calendar(
         }
     }
     if (ready.size() != graph_nodes) return std::nullopt;
+    if (cohorts != nullptr) {
+        cohorts->assign(tasks.size(), {});
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
+            if (!calendar_start_cohort(task)) continue;
+            uint64_t inputs_ready = 0;
+            for (int32_t i = 0; i < task.fanin_count; ++i) {
+                const auto dep = static_cast<size_t>(task.fanin_ids[i]);
+                if (!tasks[dep].inline_completed)
+                    inputs_ready = std::max(inputs_ready, starts[shape.group_count + dep].gap_cycles);
+            }
+            const auto start = starts[shape.tasks[id].first_group].gap_cycles;
+            (*cohorts)[id] = {start, start - inputs_ready, starts[shape.group_count + id].gap_cycles};
+        }
+    }
     return finish;
+}
+
+std::optional<CalendarCohortRejection> check_calendar_cohort_start(
+    const std::vector<TaskInput> &tasks, const std::vector<CalendarCohortWindow> &seed,
+    const std::vector<CalendarCohortWindow> &candidate
+) {
+    if (seed.size() != tasks.size() || candidate.size() != tasks.size())
+        return CalendarCohortRejection{"size_mismatch", SIZE_MAX};
+
+    // Sum differences in a wider type because individual timestamps are 64-bit.
+    __int128 start_delta = 0, completion_delta = 0;
+    unsigned __int128 regressed_wait = 0;
+    uint64_t seed_last = 0, candidate_last = 0;
+    uint64_t worst_start = 0, worst_completion = 0, worst_wait = 0;
+    size_t last_completion_task = SIZE_MAX;
+    size_t start_task = SIZE_MAX, completion_task = SIZE_MAX, wait_task = SIZE_MAX;
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        if (!calendar_start_cohort(tasks[id])) continue;
+        const auto &a = seed[id];
+        const auto &b = candidate[id];
+        start_delta += static_cast<__int128>(b.start) - static_cast<__int128>(a.start);
+        completion_delta += static_cast<__int128>(b.completion) - static_cast<__int128>(a.completion);
+        seed_last = std::max(seed_last, a.completion);
+        if (last_completion_task == SIZE_MAX || b.completion > candidate_last) {
+            candidate_last = b.completion;
+            last_completion_task = id;
+        }
+        if (b.start > a.start && b.start - a.start > worst_start) {
+            worst_start = b.start - a.start;
+            start_task = id;
+        }
+        if (b.completion > a.completion && b.completion - a.completion > worst_completion) {
+            worst_completion = b.completion - a.completion;
+            completion_task = id;
+        }
+        // Earlier input release can lengthen the measured wait while the
+        // cohort still starts and completes sooner. Count only delayed cohorts.
+        if ((b.start > a.start || b.completion > a.completion) && b.ready_to_start > a.ready_to_start) {
+            const uint64_t extra_wait = b.ready_to_start - a.ready_to_start;
+            regressed_wait += extra_wait;
+            if (extra_wait > worst_wait) {
+                worst_wait = extra_wait;
+                wait_task = id;
+            }
+        }
+    }
+    if (candidate_last > seed_last) return CalendarCohortRejection{"last_completion_regressed", last_completion_task};
+    if (completion_delta > 0) return CalendarCohortRejection{"sum_completion_regressed", completion_task};
+    if (start_delta > 0) return CalendarCohortRejection{"sum_start_regressed", start_task};
+    const uint64_t net_gain = seed_last - candidate_last;
+    if (worst_start > net_gain) return CalendarCohortRejection{"max_start_regression_exceeds_gain", start_task};
+    if (worst_completion > net_gain)
+        return CalendarCohortRejection{"max_completion_regression_exceeds_gain", completion_task};
+    if (regressed_wait > net_gain) return CalendarCohortRejection{"lane_contention_exceeds_gain", wait_task};
+    return std::nullopt;
 }
 
 }  // namespace simpler::percounter

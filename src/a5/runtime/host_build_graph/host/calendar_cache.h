@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -161,6 +162,7 @@ struct GraphTrainingSeed {
 struct GraphCalendarEntry {
     std::shared_ptr<const CalendarPlan> plan;
     CalendarDfxReference reference_structure;
+    const char *variant{"cold"};
 };
 
 // Fixed-capacity LRU map storing each key once inside its list node so
@@ -329,6 +331,7 @@ struct OuterCalendarPlan {
     std::vector<OuterGraphSlot> graph_slots;
     std::vector<uint32_t> positions;
     std::vector<std::shared_ptr<const CalendarPlan>> ordinary_plans;
+    const char *variant{"cold"};
 };
 
 inline uint64_t outer_calendar_plan_id(const OuterCalendarPlan &plan) {
@@ -634,6 +637,39 @@ ranked_calendar_options(uint64_t window = 0, bool backfill = false, uint32_t vec
     };
 }
 
+inline constexpr uint64_t CALENDAR_COHORT_LAUNCH_GAP_CYCLES = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;
+
+struct CalendarTrainingVariant {
+    const char *name;
+    CalendarPlacementOptions placement;
+};
+
+inline constexpr CalendarTrainingVariant calendar_training_variants[] = {
+    {"submission", {}},
+    {"wait_aware", ranked_calendar_options()},
+    {"backfill", ranked_calendar_options(20000, true)},
+    {"vector_2", ranked_calendar_options(20000, true, 2)},
+    {"vector_4", ranked_calendar_options(20000, true, 4)},
+    {"vector_8", ranked_calendar_options(20000, true, 8)},
+    {"vector_16", ranked_calendar_options(20000, true, 16)},
+    {"vector_4_early", ranked_calendar_options(0, false, 4)},
+    {"vector_8_early", ranked_calendar_options(0, false, 8)},
+};
+
+inline bool calendar_allows_training_variant(std::string_view name, bool has_start_cohorts) {
+    // Synchronized MIX automatic training evaluates whole-wave submission only;
+    // split-wave and other ranked placements are excluded from this path.
+    return !has_start_cohorts || name == "submission";
+}
+
+inline CalendarPlacementOptions
+calendar_training_placement_options(CalendarPlacementOptions options, bool reserve_mix_cohort_start) {
+    options.side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
+    options.stable_mix_blocks = true;
+    options.reserve_mix_cohort_start = reserve_mix_cohort_start;
+    return options;
+}
+
 inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase &dest) {
     dest.invocation = source.invocation;
     dest.phase_exit_sync = source.phase_exit_sync;
@@ -761,23 +797,16 @@ inline bool optimize_sampled_phase(
         LOG_WARN("A5 calendar: could not evaluate the sampled placement");
         return false;
     }
-    struct Variant {
-        const char *name;
-        CalendarPlacementOptions placement;
-    };
-    constexpr Variant variants[] = {
-        {"submission", {}},
-        {"wait_aware", ranked_calendar_options()},
-        {"backfill", ranked_calendar_options(20000, true)},
-        {"vector_2", ranked_calendar_options(20000, true, 2)},
-        {"vector_4", ranked_calendar_options(20000, true, 4)},
-        {"vector_8", ranked_calendar_options(20000, true, 8)},
-        {"vector_16", ranked_calendar_options(20000, true, 16)},
-        {"vector_4_early", ranked_calendar_options(0, false, 4)},
-        {"vector_8_early", ranked_calendar_options(0, false, 8)},
-    };
+    const bool has_start_cohorts = calendar_has_start_cohorts(tasks);
+    std::vector<CalendarCohortWindow> seed_cohorts;
+    if (has_start_cohorts &&
+        !evaluate_static_calendar(
+            tasks, cluster_count, *baseline, costs, CALENDAR_COHORT_LAUNCH_GAP_CYCLES, &seed_cohorts
+        )) {
+        LOG_WARN("A5 calendar: could not evaluate the seed cohort windows");
+        return false;
+    }
     std::vector<CalendarRowCost> planning_costs;
-    if (!calendar_placement_costs(tasks, cluster_count, costs, calendar_priority_costs, &planning_costs)) return false;
     std::shared_ptr<CalendarPlan> selected_candidate;
     std::shared_ptr<PreparedOrdinaryCalendar> selected_preparation;
     uint64_t selected_cycles = baseline_cycles;
@@ -787,47 +816,62 @@ inline bool optimize_sampled_phase(
     if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
     const auto consider = [&](const char *name, const std::shared_ptr<CalendarPlan> &candidate) {
         PreparedOrdinaryCalendar prepared;
-        if (!prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) return;
+        if (!prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) return false;
         uint64_t predicted = 0;
-        if (!score(*candidate, &predicted, &prepared)) return;
+        if (!score(*candidate, &predicted, &prepared)) return false;
         LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
         if (report_ideal) ideal_candidates.emplace_back(name, candidate);
-        if (predicted >= selected_cycles) return;
+        if (predicted >= selected_cycles) return false;
+        if (has_start_cohorts) {
+            std::vector<CalendarCohortWindow> candidate_cohorts;
+            if (!evaluate_static_calendar(
+                    tasks, cluster_count, *candidate, costs, CALENDAR_COHORT_LAUNCH_GAP_CYCLES, &candidate_cohorts
+                ))
+                return false;
+            if (const auto rejected = check_calendar_cohort_start(tasks, seed_cohorts, candidate_cohorts)) {
+                const auto task = rejected->task;
+                const auto a = task < seed_cohorts.size() ? seed_cohorts[task] : CalendarCohortWindow{};
+                const auto b = task < candidate_cohorts.size() ? candidate_cohorts[task] : CalendarCohortWindow{};
+                LOG_INFO(
+                    "A5 calendar: COHORT_START_REJECT variant=%s reason=%s task=%zu start=%" PRIu64 "->%" PRIu64
+                    " ready_to_start=%" PRIu64 "->%" PRIu64 " done=%" PRIu64 "->%" PRIu64 " pid=%d",
+                    name, rejected->reason, task, a.start, b.start, a.ready_to_start, b.ready_to_start, a.completion,
+                    b.completion, getpid()
+                );
+                return false;
+            }
+        }
         selected_candidate = candidate;
         if (cache_prepared_prefix)
             selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
         selected_cycles = predicted;
         selected_variant = name;
+        return true;
     };
-    for (const auto &variant : variants) {
+    for (const auto &variant : calendar_training_variants) {
+        if (!calendar_allows_training_variant(variant.name, has_start_cohorts)) continue;
         auto candidate = std::make_shared<CalendarPlan>();
-        auto options = variant.placement;
-        options.side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
-        options.stable_mix_blocks = true;
-        const auto &weights = options.ranking == CalendarPriority::WORK_AND_WAIT ? planning_costs : costs;
-        if (!build_static_calendar(tasks, cluster_count, weights, candidate.get(), options)) continue;
+        const auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
+        const bool ranked = options.ranking == CalendarPriority::WORK_AND_WAIT;
+        if (ranked && planning_costs.empty() &&
+            !calendar_placement_costs(tasks, cluster_count, costs, calendar_priority_costs, &planning_costs))
+            return false;
+        if (!build_static_calendar(tasks, cluster_count, ranked ? planning_costs : costs, candidate.get(), options))
+            continue;
         consider(variant.name, candidate);
     }
-    if (measured_records != nullptr) {
+    if (measured_records != nullptr && calendar_allows_training_variant("measured_vector_lanes", has_start_cohorts)) {
+        const auto before_refinement = selected_cycles;
         SampledLaneRefinement refinement;
         if (refine_sampled_vector_lanes(
                 phase, cluster_count, selected_candidate ? *selected_candidate : *baseline, costs, *baseline,
                 *measured_records, calendar_event_costs, refinement
-            )) {
-            auto candidate = std::make_shared<CalendarPlan>(std::move(refinement.plan));
-            PreparedOrdinaryCalendar prepared;
-            if (!cache_prepared_prefix || prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) {
-                selected_candidate = std::move(candidate);
-                if (cache_prepared_prefix)
-                    selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
-                selected_cycles = refinement.selected_cycles;
-                selected_variant = "measured_vector_lanes";
-                if (report_ideal) ideal_candidates.emplace_back(selected_variant, selected_candidate);
-                LOG_TIMING(
-                    "A5 calendar: measured lane refinement moved=%u base_cycles=%" PRIu64 " selected_cycles=%" PRIu64,
-                    refinement.moved, refinement.baseline_cycles, refinement.selected_cycles
-                );
-            }
+            ) &&
+            consider("measured_vector_lanes", std::make_shared<CalendarPlan>(std::move(refinement.plan)))) {
+            LOG_TIMING(
+                "A5 calendar: measured lane refinement moved=%u base_cycles=%" PRIu64 " selected_cycles=%" PRIu64,
+                refinement.moved, before_refinement, selected_cycles
+            );
         }
     }
     if (selected_preparation) selected_candidate->prepared = std::move(selected_preparation);
@@ -903,7 +947,9 @@ struct GraphCalendarTraining {
         const auto rows = static_cast<uint32_t>(optimized.selected->logical_row_by_packed.size());
         const bool keep_baseline = optimized.selected == baseline;
         const std::scoped_lock lock(cache->mutex);
-        GraphCalendarEntry entry{std::move(optimized.selected), std::move(reference_structure)};
+        GraphCalendarEntry entry{
+            std::move(optimized.selected), std::move(reference_structure), optimized.selected_variant
+        };
         const bool inserted = cache->publish_graph(key, entry);
         if (inserted && keep_baseline) {
             published_baseline = true;
