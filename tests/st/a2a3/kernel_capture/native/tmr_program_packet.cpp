@@ -16,6 +16,7 @@ struct ProgramRun {
     std::vector<uint8_t> storage;
     RuntimeHandle run = nullptr;
     std::array<int32_t, elements> input{}, output{};
+    ChipStorageTaskArgs args;
     int32_t increment = 0;
 
     void prepare(
@@ -32,7 +33,7 @@ struct ProgramRun {
         output.fill(-123);
         increment = 3 + addend;
         const uint32_t shape[]{elements};
-        ChipStorageTaskArgs args;
+        args.clear();
         args.add_tensor(
             make_tensor_external(input.data(), shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D)
         );

@@ -590,7 +590,11 @@ void bind_program_lane(ChipWorker &worker, FencedCompletionRunner &runner) {
     program_lane_finalize_results.clear();
 }
 
-// A tensor lease names an aligned slice; rtFree receives the raw allocation base.
+const Runtime &bound_runtime(const Attempt &run) {
+    return *static_cast<const NativeRunContext<DeviceRunnerBase> *>(run.storage)->runtime;
+}
+
+// A bound tensor names an aligned slice, while rtFree receives the raw allocation base.
 void *input_allocation_base(const void *slice, size_t bytes) {
     const auto &blocks = control().allocated_device_blocks;
     const uintptr_t address = reinterpret_cast<uintptr_t>(slice);
@@ -1011,17 +1015,16 @@ protected:
     }
     static constexpr size_t mib = 1024 * 1024;
 
-    static const auto &tensor_leases(const Attempt &run) {
-        return static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->runtime->tensor_leases();
-    }
     static void launch_output(Attempt &run, const std::vector<uint8_t> &output, uint8_t value) {
-        const auto &leases = tensor_leases(run);
-        ASSERT_EQ(leases.size(), static_cast<size_t>(run.args.tensor_count()));
-        ASSERT_FALSE(leases.empty());
-        ASSERT_TRUE(leases.back().needs_copy_back);
-        ASSERT_EQ(leases.back().size, output.size());
+        const auto &runtime = bound_runtime(run);
+        const auto &args = runtime.get_orch_args();
+        ASSERT_EQ(args.tensor_count(), run.args.tensor_count());
+        ASSERT_GT(args.tensor_count(), 0);
+        ASSERT_TRUE(runtime.has_pending_outputs());
+        const auto &bound = args.tensor(args.tensor_count() - 1);
+        ASSERT_EQ(bound.nbytes(), output.size());
         ASSERT_EQ(simpler_launch_run(&run.runner, run.storage), 0);
-        std::memset(leases.back().dev_ptr, value, output.size());
+        std::memset(bound.data_as<void>(), value, output.size());
     }
     static void check_output(Attempt &run, const std::vector<uint8_t> &output, uint8_t value) {
         ASSERT_EQ(simpler_finalize_run(&run.runner, run.storage), 0);
@@ -1058,9 +1061,9 @@ protected:
         tensor.init_external(output.data(), output.size(), &output_bytes, 1, DataType::UINT8, AddressSpace::HOST);
         next.args.add_tensor(tensor);
         ASSERT_EQ(next.prepare(), 0);
-        const auto &leases = tensor_leases(next);
-        ASSERT_EQ(leases.size(), 2u);
-        EXPECT_EQ(std::memcmp(leases.front().dev_ptr, next.bytes.data(), next.bytes.size()), 0);
+        const auto &bound = bound_runtime(next).get_orch_args();
+        ASSERT_EQ(bound.tensor_count(), 2);
+        EXPECT_EQ(std::memcmp(bound.tensor(0).data_as<void>(), next.bytes.data(), next.bytes.size()), 0);
         ASSERT_NO_FATAL_FAILURE(complete_output(next, output));
     }
 };
@@ -1325,9 +1328,9 @@ TEST_F(InputCachePressureTest, ReleasedBlockCanServeEitherRoleAcrossSlots) {
                 if (first_output) runner.use_output_argument();
                 Attempt old(runner, 0, 1, first_size);
                 ASSERT_EQ(old.prepare(), 0);
-                const auto &leases = tensor_leases(old);
-                ASSERT_EQ(leases.size(), 1u);
-                void *base = input_allocation_base(leases.front().dev_ptr, first_size);
+                const auto &bound = bound_runtime(old).get_orch_args();
+                ASSERT_EQ(bound.tensor_count(), 1);
+                void *base = input_allocation_base(bound.tensor(0).data_as<void>(), first_size);
                 ASSERT_NE(base, nullptr);
                 ASSERT_NO_FATAL_FAILURE(complete_run(old));
                 control().selected_free = base;
@@ -1336,14 +1339,15 @@ TEST_F(InputCachePressureTest, ReleasedBlockCanServeEitherRoleAcrossSlots) {
                 else runner.use_input_argument();
                 Attempt next(runner, slot, 2, first_size - mib);
                 ASSERT_EQ(next.prepare(), 0);
-                const auto &current = tensor_leases(next);
-                ASSERT_EQ(current.size(), 1u);
-                EXPECT_EQ(input_allocation_base(current.front().dev_ptr, next.bytes.size()), base);
+                const auto &current = bound_runtime(next).get_orch_args();
+                ASSERT_EQ(current.tensor_count(), 1);
+                void *const slice = current.tensor(0).data_as<void>();
+                EXPECT_EQ(input_allocation_base(slice, next.bytes.size()), base);
                 EXPECT_EQ(control().selected_free_attempts, 0u);
                 if (next_output) {
                     ASSERT_NO_FATAL_FAILURE(complete_output(next, next.bytes, 0x42));
                 } else {
-                    EXPECT_EQ(std::memcmp(next.bytes.data(), current.front().dev_ptr, next.bytes.size()), 0);
+                    EXPECT_EQ(std::memcmp(next.bytes.data(), slice, next.bytes.size()), 0);
                     ASSERT_NO_FATAL_FAILURE(complete_run(next));
                 }
                 control().selected_free = nullptr;
@@ -1359,15 +1363,15 @@ TEST_F(InputCachePressureTest, PendingOutputCannotBackTheNextInput) {
     runner.use_output_argument();
     Attempt old(runner, 0, 1, bytes);
     ASSERT_EQ(old.prepare(), 0);
-    ASSERT_EQ(tensor_leases(old).size(), 1u);
-    auto *old_ptr = tensor_leases(old).front().dev_ptr;
+    ASSERT_EQ(bound_runtime(old).get_orch_args().tensor_count(), 1);
+    auto *old_ptr = bound_runtime(old).get_orch_args().tensor(0).data_as<void>();
     ASSERT_NO_FATAL_FAILURE(launch_output(old, old.bytes, 0x42));
     ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
     runner.use_input_argument();
     Attempt next(runner, 0, 2, bytes);
     ASSERT_EQ(next.prepare(), 0);
-    ASSERT_EQ(tensor_leases(next).size(), 1u);
-    auto *next_ptr = tensor_leases(next).front().dev_ptr;
+    ASSERT_EQ(bound_runtime(next).get_orch_args().tensor_count(), 1);
+    auto *next_ptr = bound_runtime(next).get_orch_args().tensor(0).data_as<void>();
     EXPECT_NE(old_ptr, next_ptr);
     EXPECT_EQ(std::memcmp(next.bytes.data(), next_ptr, bytes), 0);
     ASSERT_NO_FATAL_FAILURE(complete_run(next));
@@ -1422,9 +1426,9 @@ TEST_F(NativeAdmissionTest, FailedIdleInputEvictionReturnsInternalBeforeSubmissi
     tensor.init_external(&output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
     first.args.add_tensor(tensor);
     ASSERT_EQ(first.prepare(), 0);
-    const auto &leases = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage)->runtime->tensor_leases();
-    ASSERT_EQ(leases.size(), 2u);
-    void *input_backing = input_allocation_base(leases.front().dev_ptr, input_bytes);
+    const auto &bound = bound_runtime(first).get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 2);
+    void *input_backing = input_allocation_base(bound.tensor(0).data_as<void>(), input_bytes);
     ASSERT_NE(input_backing, nullptr);
     ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
     ASSERT_EQ(simpler_wait_run(&runner, first.storage), 0);
@@ -2783,19 +2787,18 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
         auto *storage = call->attempt.storage;
         calls.push_back(std::move(call));
         ASSERT_EQ(calls.back()->attempt.prepare(), 0);
-        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
-        const auto &leases = state->runtime->tensor_leases();
-        ASSERT_GE(leases.size(), 2u);
-        ASSERT_FALSE(leases[0].needs_copy_back);
-        ASSERT_TRUE(leases[1].needs_copy_back);
+        const auto &runtime = bound_runtime(calls.back()->attempt);
+        const auto &args = runtime.get_orch_args();
+        ASSERT_EQ(args.tensor_count(), 2);
+        ASSERT_TRUE(runtime.has_pending_outputs());
         if (index == 0) {
-            input = leases[0].dev_ptr;
+            input = args.tensor(0).data_as<void>();
             first_charge = runner.charged();
         }
-        ASSERT_EQ(leases[0].dev_ptr, input);
+        ASSERT_EQ(args.tensor(0).data_as<void>(), input);
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(std::memcmp(input, input_bytes_for_run.data(), input_bytes_for_run.size()), 0);
-        void *output = leases[1].dev_ptr;
+        void *output = args.tensor(1).data_as<void>();
         EXPECT_EQ(std::find(outputs.begin(), outputs.end(), output), outputs.end());
         outputs.push_back(output);
         EXPECT_LE(runner.charged(), first_charge + index * (output_bytes + 1023));
@@ -2808,6 +2811,9 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
         auto &call = *calls[remaining - 1];
         ASSERT_EQ(simpler_finalize_run(&runner, call.attempt.storage), 0);
         EXPECT_EQ(call.output, std::vector<uint8_t>(output_bytes, 0x40 + remaining));
+        EXPECT_TRUE(std::all_of(call.attempt.bytes.begin(), call.attempt.bytes.end(), [remaining](uint8_t value) {
+            return value == remaining;
+        }));
     }
     EXPECT_EQ(control().d2h_calls, calls.size());
 }
@@ -4905,6 +4911,7 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         tensor.init_external(output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
         candidate.args.add_tensor(tensor);
         const int prior_callbacks = callbacks;
+        const auto uploads_begin = control().uploads.size();
         // Leave room for input staging. Let the output fit only when the bind
         // should reach the callback and save the graph before parking.
         control().ceiling = control().bytes + RetainedTempBump::allocation_bytes(input_bytes) +
@@ -4912,6 +4919,7 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         ASSERT_EQ(candidate.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         EXPECT_EQ(callbacks, prior_callbacks + (save_graph ? 1 : 0));
         EXPECT_EQ(runner.plan(1).plan_stamped, save_graph);
+        const auto saved_output = runner.retained_temp_addr(1);
         const auto saved = runner.plan(1).run;
         EXPECT_EQ(runner.holds(saved), save_graph);
         EXPECT_TRUE(runner.holds(runner.direct_runs[0]));
@@ -4922,9 +4930,30 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         EXPECT_EQ(callbacks, prior_callbacks + 1);
         EXPECT_EQ(candidate.workspace == saved, save_graph);
         EXPECT_TRUE(runner.holds(candidate.workspace));
+        const auto &bound = bound_runtime(candidate).get_orch_args();
+        ASSERT_EQ(bound.tensor_count(), 2);
+        const auto input_uploads = std::count_if(
+            control().uploads.begin() + static_cast<std::ptrdiff_t>(uploads_begin), control().uploads.end(),
+            [&](const auto &item) {
+                return item.second == candidate.bytes.data();
+            }
+        );
+        EXPECT_EQ(input_uploads, 1);
+        ASSERT_TRUE(bound_runtime(candidate).has_pending_outputs());
+        auto *result = bound.tensor(1).data_as<uint8_t>();
+        ASSERT_NE(result, nullptr);
+        if (save_graph) {
+            ASSERT_NE(saved_output, 0u);
+            EXPECT_EQ(bound.tensor(1).buffer.addr, RetainedTempBump::align_up(saved_output));
+        }
         ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
+        std::memset(result, 0x42, sizeof(output));
         ASSERT_EQ(simpler_wait_run_completion(&runner, candidate.storage), 0);
+        EXPECT_EQ(output[0], 0);
         ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
+        EXPECT_TRUE(std::all_of(std::begin(output), std::end(output), [](uint8_t value) {
+            return value == 0x42;
+        }));
         EXPECT_FALSE(runner.holds(candidate.workspace));
     }
 }
@@ -8914,6 +8943,36 @@ TEST_F(NativeAdmissionTest, LanePollBindRefusalWithholdsHostOutputDuringSuccessf
 
 TEST_F(NativeAdmissionTest, LaneWaitBindRefusalWithholdsHostOutputThroughWorkerClose) {
     check_lane_bind_refusal(/*fail_poll=*/false);
+}
+
+TEST_F(NativeAdmissionTest, WorkerCloseDeliversToAcceptedHostArgumentAfterNativeHandleDrops) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    runner.use_inout_argument();
+    Attempt call(runner, 0, 1);
+    std::vector<uint8_t> replacement(call.bytes.size(), 0x55);
+    ChipWorker worker;
+    bind_program_lane(worker, runner);
+    worker.validate_execution_context_fn_ = simpler_validate_execution_context;
+    worker.destroy_device_context_fn_ = [](void *) {};
+
+    {
+        auto run = worker.prepare_native_run(1, &call.args, call.config, PipelineSlotLease{0, 0, 1}, 101, 201);
+        call.args.tensor(0).buffer.addr = reinterpret_cast<uint64_t>(replacement.data());
+        const auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &item) {
+            return item.second == call.bytes.data();
+        });
+        ASSERT_NE(upload, control().uploads.end());
+        void *const result = upload->first;
+        worker.launch_native_run(run);
+        std::memset(result, 0x42, call.bytes.size());
+    }
+
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+    ASSERT_NO_THROW(worker.finalize());
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
+    EXPECT_EQ(replacement, std::vector<uint8_t>(replacement.size(), 0x55));
+    EXPECT_EQ(runner.reservations(), 0u);
 }
 
 TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreservesOutcome) {

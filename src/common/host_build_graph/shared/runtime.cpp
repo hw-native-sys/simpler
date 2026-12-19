@@ -62,7 +62,6 @@ Runtime::Runtime() {
     dev.callable_table_addr_ = 0;
     dev.callable_table_len_ = 0;
 
-    host_.orch_args_storage_.clear();
     host_.active_callable_id_ = -1;
     host_.pending_publication_ = {};
     host_.callable_table_host_ = nullptr;
@@ -74,19 +73,10 @@ Runtime::Runtime() {
 // =============================================================================
 
 void *Runtime::get_gm_sm_ptr() const { return dev.gm_sm_ptr_; }
-const simpler::hbg::EntryArgsStorage &Runtime::get_orch_args() const { return host_.orch_args_storage_; }
+const simpler::hbg::EntryArgsStorage &Runtime::get_orch_args() const { return *host_.orch_args_storage_; }
 void Runtime::set_gm_sm_ptr(void *p) { dev.gm_sm_ptr_ = p; }
-// The one place a boundary ChipTensor becomes this runtime's Tensor. Called from
-// the host, before any orchestration runs, so nothing inside the runtime — on the
-// host or on the AICPU — ever holds the boundary form.
 void Runtime::set_orch_args(const ChipStorageTaskArgs &args) {
-    host_.orch_args_storage_.clear();
-    for (int32_t i = 0; i < args.tensor_count(); ++i) {
-        host_.orch_args_storage_.add_tensor(simpler::hbg::Tensor::from_boundary(args.tensor(i)));
-    }
-    for (int32_t i = 0; i < args.scalar_count(); ++i) {
-        host_.orch_args_storage_.add_scalar(args.scalar(i));
-    }
+    host_.orch_args_storage_ = std::make_unique<simpler::hbg::EntryArgsStorage>(args);
 }
 
 void Runtime::set_prebuilt_arena(void *arena_base, size_t runtime_off) {

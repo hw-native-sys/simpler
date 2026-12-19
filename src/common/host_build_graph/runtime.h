@@ -16,7 +16,7 @@
  * only handles:
  * - Handshake buffers for AICPU-AICore communication
  * - Execution parameters (block_dim, aicpu_thread_num)
- * - simpler::hbg::Tensor lease management for host-device memory tracking
+ * - Host transfers between accepted and bound entry arguments
  * - Device orchestration state (gm_sm_ptr_, orch_args_)
  * - The reference to the active callable's registration-owned function tables
  *
@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,7 +52,7 @@
 #include "aicore_teardown.h"
 #include "common/launch_entry_args.h"     // LaunchEntryArgsPlan
 #include "host_build_graph/entry_args.h"  // EntryArgsStorage
-#include "utils/tensor_lease.h"
+#include "utils/host_tensor_transfers.h"
 #include "host/scope_stats_capacity.h"
 
 // =============================================================================
@@ -348,11 +349,9 @@ private:
     // a new host-only field belongs in here, which is what keeps the boundary
     // from drifting.
     struct HostOnlyState {
-        // Entry args, adopted on the host. The host orchestrator is the only
-        // reader (runtime_maker.cpp builds its ChipTaskArgs from
-        // get_orch_args()); unlike tensormap_and_ringbuffer, no AICPU entry
-        // touches them, which is why they can stay off the device entirely.
-        simpler::hbg::EntryArgsStorage orch_args_storage_;
+        // A resource wait moves this storage into the retained graph plan.
+        std::unique_ptr<simpler::hbg::EntryArgsStorage> orch_args_storage_;
+        HostTensorTransfers transfers_;
 
         // The callable this runtime is stamped with, and the only orchestration
         // metadata it holds: host_build_graph resolves the orchestration .so and
@@ -370,13 +369,6 @@ private:
         const uint64_t *callable_table_host_;
         uint64_t callable_entry_table_addr_;
 
-        // Host-side tensor ledger for the run's H2D and D2H transfers.
-        // Populated by runtime_maker.cpp from orch_args at bind time, iterated
-        // by copy_back_run_outputs_impl and released by
-        // release_run_bindings_impl. No fixed cap — grows with the chip-level
-        // entry-tensor count, and its std::vector control block holds host heap
-        // addresses, which is a second reason this struct cannot travel.
-        std::vector<TensorLease> tensor_leases_;
         // Run-owned bounds of the retained temporary buffer sliced at bind time.
         // Preserved per run so validate can coalesce D2H copy-back even after
         // retire_run_workspace detaches the slot's temporary_storage_.
@@ -571,6 +563,10 @@ public:
     const simpler::hbg::EntryArgsStorage &get_orch_args() const;
     void set_gm_sm_ptr(void *p);
     void set_orch_args(const ChipStorageTaskArgs &args);
+    std::unique_ptr<simpler::hbg::EntryArgsStorage> take_orch_args() { return std::move(host_.orch_args_storage_); }
+    void restore_orch_args(std::unique_ptr<simpler::hbg::EntryArgsStorage> args) {
+        host_.orch_args_storage_ = std::move(args);
+    }
 
     // Prebuilt-arena fast path (trb only). Set by host's
     // bind_callable_to_runtime_impl; consumed by AICPU at boot to attach a
@@ -629,11 +625,13 @@ public:
     /** Entries in the bound function tables, 0 when none is bound. */
     uint32_t callable_table_len() const;
 
-    // Host-side tensor ledger for the run's H2D and D2H transfers. Populated by
-    // runtime_maker.cpp from orch_args at bind time, iterated by
-    // copy_back_run_outputs_impl and released by release_run_bindings_impl.
-    std::vector<TensorLease> &tensor_leases() { return host_.tensor_leases_; }
-    const std::vector<TensorLease> &tensor_leases() const { return host_.tensor_leases_; }
+    const HostTensorTransfers &host_transfers() const { return host_.transfers_; }
+    bool has_pending_outputs() const { return host_.transfers_.outputs.any(); }
+    void bind_host_args(const ChipStorageTaskArgs &args, const ArgDirection *signature, int count) {
+        host_.transfers_.bind(args, signature, count);
+    }
+    void clear_host_args() { host_.transfers_ = {}; }
+
     void set_retained_temp_bounds(void *base, size_t size) {
         host_.retained_temp_base_ = base;
         host_.retained_temp_size_ = size;

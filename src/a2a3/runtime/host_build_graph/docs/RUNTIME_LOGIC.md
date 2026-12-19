@@ -103,9 +103,10 @@ runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
 Step 1 packs nonempty `HOST/H2D` tensors into 1024-byte-aligned slices.
-Each lease records a borrowed slice and its transfer directions. Validation
-copies written outputs back. Release clears the records and the platform
-manages the storage lifetime.
+A saved plan keeps the bound entry arguments across commit attempts.
+The successful attempt borrows the accepted descriptors until finalization.
+Output delivery pairs the bound address with the host destination at the
+same tensor index. The platform manages the storage lifetime.
 
 A bind with only device arguments skips the retained slot lookup. For a
 nonempty retained block the prepare plan saves the original allocation

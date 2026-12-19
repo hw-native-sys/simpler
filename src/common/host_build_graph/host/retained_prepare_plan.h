@@ -12,8 +12,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <utility>
-#include <vector>
 
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
@@ -23,7 +23,7 @@
 // The callback's result belongs to the slot, while each commit attempt has a
 // fresh Runtime and HostApi. No attempt pointer is retained here. Graph
 // sources and the SM mirror belong to the same exclusive slot; publication
-// storage and tensor leases move between this owner and the current attempt.
+// storage and bound arguments move between this owner and the current attempt.
 struct RetainedHostPrepareState {
     bool committed{false};
     void *host_sm{nullptr};
@@ -42,7 +42,7 @@ struct RetainedHostPrepareState {
     int diagnostic_outcome{static_cast<int>(simpler::dfx::host_graph::TakeOutcome::NotCaptured)};
 
     Runtime::RunImagePublication publication{};
-    std::vector<TensorLease> leases;
+    std::unique_ptr<simpler::hbg::EntryArgsStorage> bound_args;
     void *retained_temp_base{nullptr};
     size_t retained_temp_size{0};
 
@@ -51,7 +51,7 @@ struct RetainedHostPrepareState {
         graph_section_base = runtime.get_graph_section_base();
         graph_section_bytes = runtime.get_graph_section_bytes();
         publication = runtime.take_pending_publication();
-        leases = std::move(runtime.tensor_leases());
+        bound_args = runtime.take_orch_args();
         retained_temp_base = runtime.retained_temp_base();
         retained_temp_size = runtime.retained_temp_size();
         runtime.clear_retained_temp_bounds();
@@ -60,7 +60,7 @@ struct RetainedHostPrepareState {
         runtime.publish_graph_section(graph_section_source, graph_section_base, graph_section_bytes);
         runtime.restore_pending_publication(std::move(publication));
         publication = {};
-        runtime.tensor_leases() = std::move(leases);
+        runtime.restore_orch_args(std::move(bound_args));
         runtime.set_retained_temp_bounds(retained_temp_base, retained_temp_size);
         retained_temp_base = nullptr;
         retained_temp_size = 0;

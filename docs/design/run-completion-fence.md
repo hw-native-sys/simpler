@@ -590,8 +590,8 @@ An event/observer error without independent stop proof retains unknown debt.
 A live call keeps its opaque carrier and original stream handles through explicit
 observation. Kernel and input-only calls release their large host Runtime and
 bindings after physical last use. Calls with pending host outputs retain their
-Runtime leases and original `HostStaging` backing until copyback; execution
-`ExecScratch` references end after device and diagnostic readers stop. Detaching
+accepted arguments, bound entry arguments and original `HostStaging` backing
+until copyback. Execution `ExecScratch` references end after device and diagnostic readers stop. Detaching
 the slot's staging alias frees no memory. The next call obtains backing through
 the same workspace allocator and budget. Live-call facts remain until their IO
 and bindings end; they are not an automatic result cache or a new depth quota.

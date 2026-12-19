@@ -107,9 +107,10 @@ one. It keeps storage in use by another execution alive until release.
 
 `RetainedTempBump::acquire` assigns one aligned slice per nonempty host
 tensor. A failed request or a slice that does not fit fails the bind.
-Each lease records a borrowed slice and the transfer directions. Releasing
-the bindings clears the records. The platform owns the storage. A bind with
-no staging bytes skips the slot lookup, even if a previous run used it.
+The bound entry tensor stores the slice address. The runtime reads the
+host address and size from the accepted arguments at the same index and
+uses the callable signature to select inputs and outputs at bind. The platform
+owns the storage. A bind with no staging bytes skips the slot lookup.
 
 A pure `OUT` tensor also takes a slice. It skips input copy and zero-fill,
 so the kernel must write every output byte that the caller reads. A reused

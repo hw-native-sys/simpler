@@ -20,7 +20,7 @@
 
 #include "common/host_api.h"
 #include "utils/retained_temp_bump.h"
-#include "utils/tensor_lease.h"
+#include "utils/host_tensor_transfers.h"
 
 namespace simpler::host_transfer {
 
@@ -96,7 +96,7 @@ private:
     uint8_t *data_{nullptr};
 };
 
-struct NoopLeaseError {
+struct NoopCopyError {
     void operator()(int, int) const noexcept {}
 };
 
@@ -293,28 +293,22 @@ inline int slice_and_copy_in_retained_temp_args(
     return 0;
 }
 
-/**
- * Copy every non-empty copy-back-eligible `TensorLease` from device to host,
- * coalescing the largest tightly contiguous run of leases inside the run's
- * aligned retained temporary range into one `api->copy_from_device` call
- * through the slot's pinned host transfer staging buffer while replaying writes
- * to `lease.host_ptr` in exact lease index order.
- *
- * Preserves best-effort semantics across independent leases (matching the
- * per-lease loop) and returns the last failing `copy_from_device` status code,
- * or 0 if all eligible leases succeed.
- */
-template <typename OnLeaseError = NoopLeaseError>
-inline int copy_back_retained_temp_leases(
-    const TensorLease *leases, int lease_count, const HostApi *api, void *retained_raw, size_t retained_size,
-    int *last_failed_index = nullptr, OnLeaseError on_lease_error = {}
+// Coalesce tightly packed outputs within this run's retained range. The
+// device order can differ from argument order, so scatter to the accepted
+// host addresses in the original argument order, including direct copies.
+template <typename DeviceAddress, typename OnCopyError = NoopCopyError>
+inline int copy_back_retained_temp_outputs(
+    const HostTensorTransfers &transfers, DeviceAddress device_address, const HostApi *api, void *retained_raw,
+    size_t retained_size, int *last_failed_index = nullptr, OnCopyError on_copy_error = {}
 ) {
     if (last_failed_index != nullptr) *last_failed_index = -1;
-    if (leases == nullptr || lease_count <= 0) return 0;
+    if (transfers.outputs.none()) return 0;
+    const auto &args = *transfers.args;
+    const int count = args.tensor_count();
     if (api == nullptr) return -1;
 
     struct Candidate {
-        int lease_index = -1;
+        int arg_index = -1;
         size_t offset = 0;
         size_t size = 0;
     };
@@ -330,17 +324,17 @@ inline int copy_back_retained_temp_leases(
     // callers still record CopybackReturned and BindingsReleased cleanly.
     try {
         std::vector<Candidate> candidates;
-        if (lease_count >= 2 && api->has_host_transfer_staging() && retained_raw != nullptr && retained_size != 0) {
+        if (count >= 2 && api->has_host_transfer_staging() && retained_raw != nullptr && retained_size != 0) {
             const uintptr_t retained_base = reinterpret_cast<uintptr_t>(retained_raw);
-            for (int i = 0; i < lease_count; ++i) {
-                const TensorLease &lease = leases[i];
-                if (lease.dev_ptr == nullptr || lease.host_ptr == nullptr || !lease.needs_copy_back) continue;
-                if (lease.size == 0 || lease.size > kCoalesceMaxTensorBytes) continue;
-                const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(lease.dev_ptr);
+            for (int i = 0; i < count; ++i) {
+                if (!transfers.outputs[i]) continue;
+                const size_t size = args.tensor(i).nbytes();
+                if (size > kCoalesceMaxTensorBytes) continue;
+                const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(device_address(i));
                 if (dev_addr < retained_base) continue;
                 const size_t offset = static_cast<size_t>(dev_addr - retained_base);
-                if (offset > retained_size || lease.size > retained_size - offset) continue;
-                candidates.push_back({i, offset, lease.size});
+                if (offset > retained_size || size > retained_size - offset) continue;
+                candidates.push_back({i, offset, size});
             }
         }
 
@@ -350,7 +344,7 @@ inline int copy_back_retained_temp_leases(
         if (candidates.size() >= 2) {
             std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
                 if (a.offset != b.offset) return a.offset < b.offset;
-                return a.lease_index < b.lease_index;
+                return a.arg_index < b.arg_index;
             });
             size_t run_start = 0;
             while (run_start < candidates.size()) {
@@ -378,16 +372,16 @@ inline int copy_back_retained_temp_leases(
         }
 
         if (best_count >= 2 && best_span > 0) {
-            in_coalesced.assign(static_cast<size_t>(lease_count), 0);
-            coalesced_offset.assign(static_cast<size_t>(lease_count), 0);
+            in_coalesced.assign(static_cast<size_t>(count), 0);
+            coalesced_offset.assign(static_cast<size_t>(count), 0);
             ScopedHostTransferStaging acquired(api, best_span, alignof(std::max_align_t));
             if (acquired) {
                 const size_t run_base = candidates[best_start].offset;
                 const uintptr_t dev_base = reinterpret_cast<uintptr_t>(retained_raw) + run_base;
                 for (size_t k = best_start; k < best_start + best_count; ++k) {
                     const Candidate &c = candidates[k];
-                    in_coalesced[static_cast<size_t>(c.lease_index)] = 1;
-                    coalesced_offset[static_cast<size_t>(c.lease_index)] = c.offset - run_base;
+                    in_coalesced[static_cast<size_t>(c.arg_index)] = 1;
+                    coalesced_offset[static_cast<size_t>(c.arg_index)] = c.offset - run_base;
                 }
                 coalesced_rc =
                     api->copy_from_device(acquired.data(), reinterpret_cast<const void *>(dev_base), best_span);
@@ -395,14 +389,14 @@ inline int copy_back_retained_temp_leases(
                     staging = std::move(acquired);
                     has_coalesced_run = true;
                 } else if (is_fatal_device_copy_error(coalesced_rc)) {
-                    // Device-fatal copy failure: do not retry per-lease copies on the
-                    // failed span; surface coalesced_rc for the selected leases below.
+                    // Device-fatal copy failure: do not retry per-output copies on the
+                    // failed span; surface coalesced_rc for the selected outputs below.
                     acquired.reset();
                     has_coalesced_run = true;
                 } else {
                     // Recoverable/per-slice copy failure: release staging and fall back
-                    // to per-lease direct D2H in exact lease order so independent outputs
-                    // still complete and only actually failing leases are reported.
+                    // to per-output direct D2H in argument order so independent outputs
+                    // still complete and only actually failing outputs are reported.
                     acquired.reset();
                     has_coalesced_run = false;
                     coalesced_rc = 0;
@@ -418,26 +412,28 @@ inline int copy_back_retained_temp_leases(
     }
 
     int rc = 0;
-    for (int i = 0; i < lease_count; ++i) {
-        const TensorLease &lease = leases[i];
-        if (lease.dev_ptr == nullptr || lease.host_ptr == nullptr || !lease.needs_copy_back || lease.size == 0) {
-            continue;
-        }
+    for (int i = 0; i < count; ++i) {
+        if (!transfers.outputs[i]) continue;
+        const void *src = device_address(i);
+        if (src == nullptr) continue;
+        const auto &host = args.tensor(i);
+        void *dst = host.data_as<void>();
+        const size_t size = host.nbytes();
         if (has_coalesced_run && in_coalesced[static_cast<size_t>(i)] != 0) {
             if (coalesced_rc != 0) {
                 rc = coalesced_rc;
                 if (last_failed_index != nullptr) *last_failed_index = i;
-                on_lease_error(i, coalesced_rc);
+                on_copy_error(i, coalesced_rc);
             } else {
-                std::memcpy(lease.host_ptr, staging.data() + coalesced_offset[static_cast<size_t>(i)], lease.size);
+                std::memcpy(dst, staging.data() + coalesced_offset[static_cast<size_t>(i)], size);
             }
             continue;
         }
-        const int copy_rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
+        const int copy_rc = api->copy_from_device(dst, src, size);
         if (copy_rc != 0) {
             rc = copy_rc;
             if (last_failed_index != nullptr) *last_failed_index = i;
-            on_lease_error(i, copy_rc);
+            on_copy_error(i, copy_rc);
         }
     }
     return rc;

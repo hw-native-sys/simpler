@@ -190,9 +190,14 @@ public:
     /**
      * Progressable native-run lifecycle.
      *
-     * prepare_native_run performs per-run Runtime construction and binding but
-     * does not launch device work. launch_native_run returns only after the
-     * backend crosses its launch fence (or terminates with an error), while
+     * prepare_native_run snapshots argument descriptors and scalars before
+     * binding. The caller can reuse the container after successful prepare
+     * and must keep the tensor buffers alive through finalization. A resource
+     * wait requires the same callable, directions, tensor addresses, shapes
+     * and scalars on retry.
+     *
+     * Preparation does not launch device work. launch_native_run returns only
+     * after the backend crosses its launch fence (or terminates with an error), while
      * poll/wait observe completion and finalize owns validation, copy-back,
      * diagnostics, and Runtime destruction. The blocking run() overloads are
      * the compatibility composition of these phases. A successful prepare
@@ -1045,6 +1050,9 @@ private:
         const uint64_t generation;
         const uint64_t run_id;
         const uint64_t dispatch_id;
+        // Worker teardown can still deliver outputs after the lane and client
+        // have dropped their handles. The runtime borrows this snapshot.
+        std::shared_ptr<const ChipStorageTaskArgs> args;
         RuntimeStorage storage;
         NativeRunPhase phase{NativeRunPhase::PREPARING};
         bool op_in_flight{false};
@@ -1091,16 +1099,10 @@ private:
     /** Why a lease was refused, or that the run had already completed. */
     enum class LeaseStatus : uint8_t { Acquired, AlreadyComplete, Stale, Reserved, Busy };
     ChipWorkerNativeRun prepare_native_run_on_slot(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
-        uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
+        int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
+        PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
         int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
         SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
-    );
-    ChipWorkerNativeRun prepare_native_run_for_lane(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
-        uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-        bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-        ChipWorkerNativeRun &waiting_attempt
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
     bool supports_execution_gate() const;

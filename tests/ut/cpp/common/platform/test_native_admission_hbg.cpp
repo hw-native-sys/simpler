@@ -2759,7 +2759,7 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
         refuse_host_allocation_after = std::numeric_limits<size_t>::max();
     });
 
-    // Under a tight 4096 B slot budget with two 1 B OUT leases at dev and
+    // Under a tight 4096 B slot budget with two 1 B OUT tensors at dev and
     // dev + 1024 holding 11 and 22, inject std::bad_alloc at each planning and
     // pinned-staging operator new site (fail_after = 0..5). Copy-back must fall
     // back to zero-allocation direct D2H without throwing, deliver [11, 22],
@@ -2802,10 +2802,16 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
 
         uint8_t out0 = 0;
         uint8_t out1 = 0;
-        std::vector<TensorLease> leases = {
-            {&out0, dev_bytes, 1, false, true},
-            {&out1, dev_bytes + 1024, 1, false, true},
-        };
+        ChipStorageTaskArgs args;
+        const uint32_t shape[]{1};
+        for (auto *ptr : {&out0, &out1}) {
+            ChipTensor tensor;
+            tensor.init_external(ptr, 1, shape, 1, DataType::UINT8, AddressSpace::HOST);
+            args.add_tensor(tensor);
+        }
+        const ArgDirection directions[]{ArgDirection::OUT, ArgDirection::OUT};
+        HostTensorTransfers transfers;
+        transfers.bind(args, directions, 2);
 
         HostApiOps ops{};
         ops.copy_from_device = [](void *, void *host, const void *src, size_t bytes) -> int {
@@ -2835,8 +2841,12 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
         const size_t refused_before = refused_host_allocation_count;
         try {
             refuse_host_allocation_after = fail_after;
-            copy_rc = simpler::host_transfer::copy_back_retained_temp_leases(
-                leases.data(), static_cast<int>(leases.size()), &api, dev, 4096
+            copy_rc = simpler::host_transfer::copy_back_retained_temp_outputs(
+                transfers,
+                [dev_bytes](int index) {
+                    return dev_bytes + index * 1024;
+                },
+                &api, dev, 4096
             );
             refuse_host_allocation_after = std::numeric_limits<size_t>::max();
             workspace.note_run_fact(run1, WorkspaceManager::RunFact::CopybackReturned);

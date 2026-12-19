@@ -8,19 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// host_build_graph bind: the tensor-lease ledger belongs to one run.
-//
-// copy_back_run_outputs_impl is the only consumer of the ledger, and
-// release_run_bindings_impl the only other place that clears it, so a run whose
-// finalize never runs either — one whose attach_current_thread failed — leaves
-// its leases behind. Since the staging slices come from a buffer the next bind
-// re-slices from offset zero, an inherited lease names a byte range that now
-// belongs to a different tensor, and the copy-back sends those bytes to the
-// earlier run's host pointer.
-//
-// bind therefore clears the ledger on entry. These tests drive the real
-// bind_callable_to_runtime_impl against a fake HostApi; no orchestration .so is
-// needed because bind takes the resolved host-orch entry points as a parameter.
+// Each bind pairs the caller's arguments with this run's orchestration entries.
+// A slot can reuse the same staging addresses for a different caller.
 
 #include <gtest/gtest.h>
 #include "host/host_dependency_capture_scope.h"
@@ -118,8 +107,6 @@ struct TestHostOrchEntryPoints {
     TestOrchFinishFunc finish{+[]() {}};
 };
 
-// An orchestration that submits nothing: this suite is about the ledger, and a
-// graph with no tasks exercises bind end to end all the same.
 void empty_orch_entry(const ChipTaskArgs & /*args*/) {}
 void empty_orch_bind(OrchContext * /*ctx*/) {}
 
@@ -836,9 +823,7 @@ protected:
         g_fake = nullptr;
     }
 
-    // A Runtime as init leaves it: bind derives block_dim as
-    // worker_count / PLATFORM_CORES_PER_BLOCKDIM and fails before it reaches the
-    // staging ledger if that is zero.
+    // Binding requires at least one complete block of workers.
     static void init_runtime(Runtime &rt, int clusters = 1) {
         rt.dev.worker_count = clusters * PLATFORM_CORES_PER_BLOCKDIM;
         for (int i = 0; i < rt.dev.worker_count; ++i) {
@@ -916,6 +901,8 @@ protected:
         return rc != 0 ? rc : release_rc;
     }
 
+    void check_coalesced_transfer(bool retry);
+
     FakeHostApi fake_;
     HostApi api_{nullptr, 0, 0, &fake_ops()};
     TestHostOrchEntryPoints eps_{empty_orch_entry, empty_orch_bind};
@@ -968,14 +955,16 @@ TEST_F(HbgBindLedgerTest, AnEmptyTensorIsPassedThroughAndTakesNoSlice) {
     ArgDirection sig[2] = {ArgDirection::INOUT, ArgDirection::INOUT};
 
     ASSERT_EQ(bind(runtime, args, sig, 2), 0);
-    // Only the non-empty tensor takes a slice and a lease.
-    ASSERT_EQ(runtime.tensor_leases().size(), 1u);
-    EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, real.data());
-    EXPECT_EQ(runtime.tensor_leases()[0].size, 64u);
+    const auto &bound = runtime.get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 2);
+    EXPECT_EQ(bound.tensor(0).buffer.addr, 0u);
+    ASSERT_NE(bound.tensor(1).data_as<uint8_t>(), nullptr);
+    EXPECT_EQ(bound.tensor(1).nbytes(), real.size());
+    EXPECT_EQ(std::memcmp(bound.tensor(1).data_as<uint8_t>(), real.data(), real.size()), 0);
     void *backing = fake_.retained_addr;
     ASSERT_NE(backing, nullptr);
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.retained_addr, backing);
     EXPECT_EQ(fake_.live.count(backing), 1u);
 }
@@ -1323,8 +1312,6 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     Runtime runtime;
     init_runtime(runtime);
 
-    // Three host-only members, each given a recognisable value: the callable
-    // stamp, an orchestration scalar, and a lease.
     constexpr int32_t kStamp = 0x5ea15ea1;
     runtime.set_active_callable_id(kStamp);
     std::vector<uint8_t> payload(64, 0x11);
@@ -1335,7 +1322,7 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     runtime.set_orch_args(args);
     ArgDirection sig[1] = {ArgDirection::INOUT};
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
-    ASSERT_FALSE(runtime.tensor_leases().empty()) << "the bind must have recorded the host-only ledger";
+    ASSERT_TRUE(runtime.has_pending_outputs());
 
     // Three boundaries, each with its own reason to exist. A steady-state run
     // stops before the handshake region, whose words the device writes; the
@@ -1364,8 +1351,8 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     };
     EXPECT_FALSE(contains(&kStamp, sizeof(kStamp))) << "the callable stamp reached the device image";
     EXPECT_FALSE(contains(&kScalar, sizeof(kScalar))) << "an orchestration scalar reached the device image";
-    const void *const lease_dev_ptr = runtime.tensor_leases()[0].dev_ptr;
-    EXPECT_FALSE(contains(&lease_dev_ptr, sizeof(lease_dev_ptr))) << "the tensor ledger reached the device image";
+    const auto *snapshot = &args;
+    EXPECT_FALSE(contains(&snapshot, sizeof(snapshot))) << "the host argument pointer reached the device image";
 
     // The device-read fields are in it, so the exclusions above are not vacuous.
     // Read through an aligned object rather than a cast over the byte buffer:
@@ -1383,9 +1370,7 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
-// The regression barrier: a bind whose validate never ran must not leak its
-// leases into the next bind's ledger.
-TEST_F(HbgBindLedgerTest, SecondBindDoesNotInheritTheFirstBindsLeases) {
+TEST_F(HbgBindLedgerTest, InputOnlyRebindDropsPendingOutput) {
     Runtime runtime;
     init_runtime(runtime);
     std::vector<uint8_t> first(64, 0x11);
@@ -1395,20 +1380,25 @@ TEST_F(HbgBindLedgerTest, SecondBindDoesNotInheritTheFirstBindsLeases) {
 
     ASSERT_EQ(bind(runtime, args_a, sig, 1), 0);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
-    ASSERT_EQ(runtime.tensor_leases().size(), 1u);
+    ASSERT_TRUE(runtime.has_pending_outputs());
 
-    // No copy-back here: this is the finalize-attach-failure shape.
+    // A failed finalize can leave a published bind without a copy-back.
     std::vector<uint8_t> second(64, 0x22);
     ChipStorageTaskArgs args_b;
     args_b.add_tensor(host_tensor(second));
 
-    ASSERT_EQ(bind(runtime, args_b, sig, 1), 0);
-    EXPECT_EQ(runtime.tensor_leases().size(), 1u) << "the first bind's lease survived into the second bind";
-    EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, second.data());
-    EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    const ArgDirection read_only[] = {ArgDirection::IN};
+    ASSERT_EQ(bind(runtime, args_b, read_only, 1), 0);
+    EXPECT_FALSE(runtime.has_pending_outputs());
+    ASSERT_EQ(finish_run(runtime, 0), 0);
+    EXPECT_EQ(first, std::vector<uint8_t>(64, 0x11));
 }
 
-TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies) {
+TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies) { check_coalesced_transfer(false); }
+
+TEST_F(HbgBindLedgerTest, A5CoalescedTransferSurvivesRetryAndSlotRetirement) { check_coalesced_transfer(true); }
+
+void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
     if (std::strcmp(get_platform(), "a5sim") != 0) {
         GTEST_SKIP() << "A5 HBG coalesced retained-temp transfer";
     }
@@ -1444,10 +1434,6 @@ TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies
     });
     api_ = HostApi(&staging_stub, 0, 0, &ops);
 
-    Runtime runtime;
-    init_runtime(runtime);
-    auto cleanup = cleanup_runtime(runtime);
-
     std::vector<uint8_t> out0(37, 0x10);
     std::vector<uint8_t> in1(1200, 0x21);
     std::vector<uint8_t> inout2(64, 0x32);
@@ -1469,42 +1455,57 @@ TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies
         ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT,
     };
 
-    fake_.copy_count = 0;
-    fake_.copy_from_count = 0;
+    eps_.entry = +[](const ChipTaskArgs &) {
+        ++g_fake->orchestration_count;
+    };
+    ChipStorageTaskArgs refused = args;
+    std::vector<uint8_t> reused(out0.size(), 0x77);
+    if (retry) {
+        fake_.retain_plan = true;
+        fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+        Runtime attempt;
+        init_runtime(attempt);
+        ASSERT_EQ(bind(attempt, refused, sig, 6), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        EXPECT_FALSE(attempt.has_pending_outputs());
+        ASSERT_NE(fake_.prepare_plan, nullptr);
+        EXPECT_EQ(fake_.copy_count, 1);
+        EXPECT_EQ(fake_.orchestration_count, 1);
+        refused.tensor(0) = host_tensor(reused);
+        fake_.arena_status = 0;
+    }
+
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
     ASSERT_EQ(bind(runtime, args, sig, 6), 0);
+    fake_.prepare_plan.reset();
+    EXPECT_EQ(fake_.orchestration_count, 1);
     // 4 copy-in tensors (in1, inout2, in4, inout5) coalesced into 1 H2D call.
     EXPECT_EQ(fake_.copy_count, 1);
     EXPECT_EQ(staging_stub.acquires, 1);
     EXPECT_EQ(staging_stub.releases, 1);
     EXPECT_FALSE(staging_stub.checked_out.load(std::memory_order_acquire));
 
-    // Leases and device_args preserve original argument index order 0..5.
-    ASSERT_EQ(runtime.tensor_leases().size(), 6u);
-    EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, out0.data());
-    EXPECT_EQ(runtime.tensor_leases()[1].host_ptr, in1.data());
-    EXPECT_EQ(runtime.tensor_leases()[2].host_ptr, inout2.data());
-    EXPECT_EQ(runtime.tensor_leases()[3].host_ptr, out3.data());
-    EXPECT_EQ(runtime.tensor_leases()[4].host_ptr, in4.data());
-    EXPECT_EQ(runtime.tensor_leases()[5].host_ptr, inout5.data());
-
+    const auto &transfers = runtime.host_transfers();
+    ASSERT_EQ(transfers.args, &args);
     const auto &dev_args = runtime.get_orch_args();
     ASSERT_EQ(dev_args.tensor_count(), 6);
+    const uint8_t *host_ptrs[] = {out0.data(), in1.data(), inout2.data(), out3.data(), in4.data(), inout5.data()};
     for (int i = 0; i < 6; ++i) {
-        EXPECT_EQ(dev_args.tensor(i).buffer.addr, reinterpret_cast<uint64_t>(runtime.tensor_leases()[i].dev_ptr));
+        EXPECT_EQ(args.tensor(i).data_as<uint8_t>(), host_ptrs[i]);
+        EXPECT_EQ(transfers.inputs[i], sig[i] != ArgDirection::OUT);
+        EXPECT_EQ(transfers.outputs[i], sig[i] != ArgDirection::IN);
+        ASSERT_NE(dev_args.tensor(i).data_as<uint8_t>(), nullptr);
+        if (sig[i] != ArgDirection::OUT) {
+            EXPECT_EQ(std::memcmp(dev_args.tensor(i).data_as<uint8_t>(), host_ptrs[i], args.tensor(i).nbytes()), 0);
+        }
     }
 
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[1].dev_ptr, in1.data(), in1.size()), 0);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[2].dev_ptr, inout2.data(), inout2.size()), 0);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[4].dev_ptr, in4.data(), in4.size()), 0);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[5].dev_ptr, inout5.data(), inout5.size()), 0);
-
-    // Simulate device kernel writing results to OUT and INOUT slices.
-    std::memset(runtime.tensor_leases()[0].dev_ptr, 0xA0, out0.size());
-    std::memset(runtime.tensor_leases()[2].dev_ptr, 0xB2, inout2.size());
-    std::memset(runtime.tensor_leases()[3].dev_ptr, 0xC3, out3.size());
-    std::memset(runtime.tensor_leases()[5].dev_ptr, 0xD5, inout5.size());
-    std::memset(runtime.tensor_leases()[1].dev_ptr, 0xEE, in1.size());
-    std::memset(runtime.tensor_leases()[4].dev_ptr, 0xEE, in4.size());
+    // The device layout groups transfers by direction while tensor indices retain caller order.
+    const uint8_t results[] = {0xA0, 0xEE, 0xB2, 0xC3, 0xEE, 0xD5};
+    for (int i = 0; i < 6; ++i) {
+        std::memset(dev_args.tensor(i).data_as<uint8_t>(), results[i], args.tensor(i).nbytes());
+    }
 
     // Simulate retire_run_workspace detaching the slot's temporary_storage_ before
     // validate runs: D2H coalescing must use the run-owned Runtime bounds instead.
@@ -1523,6 +1524,7 @@ TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies
     EXPECT_EQ(inout5, std::vector<uint8_t>(inout5.size(), 0xD5));
     EXPECT_EQ(in1, in1_orig);
     EXPECT_EQ(in4, in4_orig);
+    EXPECT_EQ(reused, std::vector<uint8_t>(out0.size(), 0x77));
 }
 
 TEST_F(HbgBindLedgerTest, PureDeviceA5BindSkipsRetainedTempSlotAndTransferPlan) {
@@ -1574,12 +1576,11 @@ TEST_F(HbgBindLedgerTest, PureDeviceA5BindSkipsRetainedTempSlotAndTransferPlan) 
     EXPECT_EQ(counts.staging_acquire_calls, 0);
     EXPECT_EQ(runtime.retained_temp_base(), nullptr);
     EXPECT_EQ(runtime.retained_temp_size(), 0u);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_EQ(runtime.host_transfers().args, nullptr);
+    EXPECT_TRUE(runtime.host_transfers().inputs.none());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
-// What the stale lease would actually do: the copy-back walks every recorded
-// slice, so an inherited lease writes this run's bytes into the previous run's
-// caller buffer.
 TEST_F(HbgBindLedgerTest, ValidateAfterARebindLeavesTheEarlierRunsBufferAlone) {
     Runtime runtime;
     init_runtime(runtime);
@@ -1596,12 +1597,8 @@ TEST_F(HbgBindLedgerTest, ValidateAfterARebindLeavesTheEarlierRunsBufferAlone) {
     args_b.add_tensor(host_tensor(second));
     ASSERT_EQ(bind(runtime, args_b, sig, 1), 0);
 
-    // Stand in for the kernel writing the second run's output. Written through
-    // every recorded slice, so the assertion below still has something to catch
-    // when a stale lease is present rather than aborting on the count.
-    for (const TensorLease &lease : runtime.tensor_leases()) {
-        std::memset(lease.dev_ptr, 0x5a, 64);
-    }
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x5a, second.size());
 
     ASSERT_EQ(finish_run(runtime, 0), 0);
     EXPECT_EQ(second, std::vector<uint8_t>(64, 0x5a));
@@ -1894,12 +1891,12 @@ TEST_F(HbgBindLedgerTest, HostGetSetCompletesBeforeMetadataPublication) {
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
     EXPECT_EQ(fake_.copy_count, 0);
     EXPECT_EQ(input[0], 0x52);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     for (const auto &copy : fake_.copies)
         EXPECT_NE(copy.dst, runtime.pending_publication().device_target);
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     EXPECT_EQ(fake_.copy_count, 0);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
 TEST_F(HbgBindLedgerTest, EachMetadataFailureConsumesTheRecordAndStopsLaterWrites) {
@@ -2077,7 +2074,7 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInoutReadsAndWritesOnlyCallerBytes
     ASSERT_EQ(access_.reads.size(), 1u);
     EXPECT_EQ(access_.reads[0], 0x17u);
     EXPECT_EQ(access_.error, 0);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     // An unpublished record belongs to the run that prepared it, so this run ends
     // before the one below binds.
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -2085,7 +2082,7 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInoutReadsAndWritesOnlyCallerBytes
     access_.write = true;
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
     EXPECT_EQ(input[0], 0x5a);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
 TEST_F(HbgHostAccessContractTest, DeviceInputRefusesHostReadAndWrite) {
@@ -2103,7 +2100,7 @@ TEST_F(HbgHostAccessContractTest, DeviceInputRefusesHostReadAndWrite) {
     EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
     ASSERT_EQ(access_.reads.size(), 1u);
     EXPECT_EQ(access_.reads[0], 0u);
-    EXPECT_TRUE(runtime.tensor_leases().empty()) << "child memory must not acquire host staging";
+    EXPECT_EQ(fake_.retained_queries, 0);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     access_.write = true;
     EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
@@ -2138,11 +2135,12 @@ TEST_F(HbgHostAccessContractTest, SuccessorReadsPredecessorOutputAfterExplicitCo
     ArgDirection sig[] = {ArgDirection::INOUT};
     eps_ = {empty_orch_entry, empty_orch_bind};
     ASSERT_EQ(bind(predecessor, args, sig, 1), 0);
-    ASSERT_EQ(predecessor.tensor_leases().size(), 1u);
+    ASSERT_TRUE(predecessor.has_pending_outputs());
+    ASSERT_EQ(predecessor.get_orch_args().tensor_count(), 1);
 
     // Model bytes from a completed kernel. A device fence alone would leave
     // the caller's host buffer stale; the explicit finalize copy-back is needed.
-    *static_cast<uint8_t *>(predecessor.tensor_leases()[0].dev_ptr) = 0x42;
+    *predecessor.get_orch_args().tensor(0).data_as<uint8_t>() = 0x42;
     EXPECT_EQ(output[0], 0x11);
     ASSERT_EQ(finish_run(predecessor, 0), 0);
     ASSERT_EQ(output[0], 0x42);
@@ -2172,8 +2170,8 @@ TEST_F(HbgHostAccessContractTest, IndependentAndSharedReadOnlyInputsCanPrepareBe
     ArgDirection first_sig[] = {ArgDirection::INOUT, ArgDirection::IN};
     eps_ = {empty_orch_entry, empty_orch_bind};
     ASSERT_EQ(bind(predecessor, first_args, first_sig, 2), 0);
-    ASSERT_EQ(predecessor.tensor_leases().size(), 2u);
-    *static_cast<uint8_t *>(predecessor.tensor_leases()[0].dev_ptr) = 0x42;
+    ASSERT_EQ(predecessor.get_orch_args().tensor_count(), 2);
+    *predecessor.get_orch_args().tensor(0).data_as<uint8_t>() = 0x42;
 
     // A separate fake bank retains the predecessor's staging, as the runner's
     // leased slot does. No wait/copy-back is called before this bind.
@@ -5002,18 +5000,17 @@ TEST_F(HbgBindLedgerTest, HostBindingStagesOnlyTheDenseSingletonViewAndPreserves
     gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
     EXPECT_EQ(bind(runtime, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.device_malloc_count, 0);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 
     const uint32_t dense_strides[] = {1, 64};
     ChipStorageTaskArgs dense;
     dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
     ASSERT_EQ(bind(runtime, dense, sig, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases().size(), 1u);
-    EXPECT_EQ(runtime.tensor_leases()[0].size, 64u);
-    ASSERT_NE(runtime.tensor_leases()[0].dev_ptr, nullptr);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[0].dev_ptr, storage.data(), 64), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto &bound = runtime.get_orch_args().tensor(0);
+    ASSERT_NE(bound.data_as<uint8_t>(), nullptr);
+    EXPECT_EQ(bound.nbytes(), 64u);
+    EXPECT_EQ(std::memcmp(bound.data_as<uint8_t>(), storage.data(), 64), 0);
     EXPECT_TRUE(bound.is_contiguous);
     EXPECT_EQ(bound.strides[0], 1u);
     EXPECT_EQ(bound.strides[1], 64u);
@@ -5070,7 +5067,9 @@ TEST_F(HbgBindLedgerTest, AcceptsStridedDeviceViewWithOffsetWithoutTensorCopies)
     const ArgDirection sig[] = {ArgDirection::INOUT};
 
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
+    EXPECT_EQ(fake_.retained_queries, 0);
+    EXPECT_EQ(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), storage.data());
     EXPECT_EQ(storage, std::vector<uint8_t>(6, 0x37));
 }
 
@@ -5086,7 +5085,7 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInputIsReadableWithoutTensorStagin
     const ArgDirection signature[] = {ArgDirection::IN};
     ASSERT_EQ(bind(runtime, args, signature, 1), 0);
     EXPECT_EQ(access_.reads, std::vector<uint64_t>{0x37});
-    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.retained_size, 0u);
 }
 
@@ -5147,7 +5146,7 @@ TEST_F(HbgBindLedgerTest, HostArgumentsCannotReachDeviceTasksOrGraphBoundaries) 
         ArgDirection sig[] = {ArgDirection::IN};
         EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
         EXPECT_EQ(fake_.copy_count, 0);
-        EXPECT_TRUE(runtime.tensor_leases().empty());
+        EXPECT_FALSE(runtime.has_pending_outputs());
     }
 }
 
@@ -5174,9 +5173,10 @@ TEST_F(HbgBindLedgerTest, HostAndDeviceBindingsOfOneSourceRemainIndependent) {
     args.add_tensor(host_tensor(input));
     ArgDirection sig[] = {ArgDirection::INOUT, ArgDirection::IN};
     ASSERT_EQ(bind(runtime, args, sig, 2), 0);
-    ASSERT_EQ(runtime.tensor_leases().size(), 1u);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 2);
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(input[0], 0x52);
-    EXPECT_EQ(*static_cast<uint8_t *>(runtime.tensor_leases()[0].dev_ptr), 0x37);
+    EXPECT_EQ(*runtime.get_orch_args().tensor(1).data_as<uint8_t>(), 0x37);
     EXPECT_EQ(fake_.copy_count, 1);
 }
 
@@ -5274,30 +5274,50 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
     eps_ = {recording_orch_entry, capture_orch_bind};
     std::vector<uint8_t> input(16, 0x71);
-    ChipStorageTaskArgs args;
+    std::vector<uint8_t> control(4, 0x33);
+    std::vector<uint8_t> output(32, 0x22);
+    auto host_control = host_tensor(control);
+    host_control.transfer = TensorTransfer::NONE;
+    ChipStorageTaskArgs args{};
     args.add_tensor(host_tensor(input));
-    const ArgDirection signature[] = {ArgDirection::IN};
+    args.add_tensor(host_control);
+    args.add_tensor(host_tensor(output));
+    const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::INOUT};
+
+    // A refusal releases that attempt's descriptor storage. Reuse it while
+    // keeping the original backing buffers alive through the successful retry.
+    ChipStorageTaskArgs first = args;
+    std::vector<uint8_t> first_reuse(output.size(), 0x11);
     {
         HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
-        EXPECT_EQ(bind(attempt, args, signature, 1), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
-        EXPECT_TRUE(attempt.tensor_leases().empty());
+        ASSERT_EQ(bind(attempt, first, signature, 3), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        EXPECT_FALSE(attempt.has_pending_outputs());
         EXPECT_TRUE(attempt.pending_publication().prerequisites.empty());
     }
+    first.tensor(2) = host_tensor(first_reuse);
     ASSERT_NE(fake_.prepare_plan, nullptr);
     EXPECT_EQ(fake_.orchestration_count, 1u);
-    const int copies_after_plan = fake_.copy_count;
+    ASSERT_EQ(fake_.copies.size(), 2u);
+    ASSERT_EQ(fake_.copies[0].src, input.data());
+    ASSERT_NE(fake_.copies[0].dst, nullptr);
+    ASSERT_EQ(fake_.copies[1].src, output.data());
+    void *const original_output = fake_.copies[1].dst;
+    ASSERT_NE(original_output, nullptr);
     void *const staging_after_plan = fake_.retained_addr;
     const auto callback_records = fake_.phase_records_of(HostPhaseKind::BindHostOrch);
     EXPECT_EQ(callback_records, 1u);
     // Retrying an unchanged refusal preserves the same plan and source bytes.
+    ChipStorageTaskArgs second = args;
+    std::vector<uint8_t> second_reuse(output.size(), 0x55);
     {
         HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
-        EXPECT_EQ(bind(attempt, args, signature, 1), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind(attempt, second, signature, 3), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
+    second.tensor(2) = host_tensor(second_reuse);
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindHostOrch), callback_records);
     fake_.arena_status = 0;
     Runtime resumed;
@@ -5307,7 +5327,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     // to the saved plan, not to the original thread's diagnostic state.
     auto retry = std::async(std::launch::async, [&] {
         HostDependencyCaptureScope capture(true);
-        const int rc = bind(resumed, args, signature, 1);
+        const int rc = bind(resumed, args, signature, 3);
         if (rc != 0) return rc;
         const int published = publish_run_image_impl(&resumed, &api_);
         if (published != 0) return published;
@@ -5319,24 +5339,39 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     ASSERT_EQ(retry.get(), 0);
     EXPECT_EQ(fake_.orchestration_count, 1u);
     EXPECT_EQ(fake_.retained_addr, staging_after_plan);
-    EXPECT_GE(fake_.copy_count, copies_after_plan);
+
     EXPECT_EQ(
         std::count_if(
             fake_.copies.begin(), fake_.copies.end(),
             [&](const auto &copy) {
-                return copy.src == input.data();
+                return copy.src == input.data() || copy.src == output.data();
             }
         ),
-        1
-    ) << "HOST inputs are copied once";
+        2
+    ) << "retry must not upload the inputs a second time";
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindHostOrch), callback_records);
     EXPECT_EQ(fake_.section_publications, 1u);
     EXPECT_EQ(resumed.get_graph_section_bytes(), fake_.published_section.size());
     EXPECT_FALSE(fake_.published_section.empty());
-    EXPECT_EQ(resumed.tensor_leases().size(), 1u);
     EXPECT_EQ(resumed.pending_publication().bytes, 0u);
     EXPECT_NE(publish_run_image_impl(&resumed, &api_), 0);
     fake_.prepare_plan.reset();  // the runner releases the plan after proof/publication
+
+    // The graph still writes the addresses it saw on the first attempt.
+    ASSERT_TRUE(resumed.has_pending_outputs());
+    const auto &bound = resumed.get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 3);
+    ASSERT_EQ(bound.tensor(0).data_as<uint8_t>(), fake_.copies[0].dst);
+    ASSERT_EQ(bound.tensor(2).data_as<uint8_t>(), original_output);
+    std::memset(original_output, 0x42, output.size());
+    std::memset(bound.tensor(0).data_as<uint8_t>(), 0xab, input.size());
+    EXPECT_EQ(output, std::vector<uint8_t>(32, 0x22));
+    ASSERT_EQ(copy_back_run_outputs_impl(&resumed, &api_, 0, 1), 0);
+    EXPECT_EQ(output, std::vector<uint8_t>(32, 0x42));
+    EXPECT_EQ(first_reuse, std::vector<uint8_t>(32, 0x11));
+    EXPECT_EQ(second_reuse, std::vector<uint8_t>(32, 0x55));
+    EXPECT_EQ(input, std::vector<uint8_t>(16, 0x71));
+    EXPECT_EQ(control, std::vector<uint8_t>(4, 0x33));
 }
 
 TEST_F(HbgBindLedgerTest, AResumedUnpublishedImageHasOneOwnerEvenWhenPublicationFails) {
