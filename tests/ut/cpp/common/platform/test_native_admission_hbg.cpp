@@ -28,6 +28,7 @@
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "platform_comm/comm.h"
+#include "utils/retained_temp_transfer.h"
 
 extern "C" int args_dump_capture_supported_impl(void);
 extern "C" int publish_run_image_impl(Runtime *, const HostApi *);
@@ -2130,6 +2131,19 @@ public:
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         retired_pinned_host_storage_.shrink_to_fit();
     }
+    std::shared_ptr<AlignedImageStorage> slot_transfer_staging(uint32_t slot) const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return host_transfer_staging_[slot].storage;
+    }
+    void latch_kernel_mode() { (void)execution_mode_latch_.latch(SIMPLER_MODE_KERNEL); }
+    bool storage_in_use() const { return prepared_storage_in_use(); }
+    void simulate_confirmed_fatal_reset() {
+        (void)execution_mode_latch_.latch(SIMPLER_MODE_PROGRAM);
+        begin_fatal_close();
+        device_health_.retire_generation();
+    }
+    void abandon_scheduler_storage() { abandon_scheduler_state_storage(); }
+    int finalize_abandoning() { return finalize_common_impl(/*abandon_device_resources=*/true); }
 };
 }  // namespace
 
@@ -2510,6 +2524,358 @@ TEST_F(NativeAdmissionTest, PinnedUpgradeRollbackPreservesUnpinnedHostOnSampleDe
             EXPECT_EQ(control().live_host_allocations, 0U);
         }
         control().fail_allocation = 0;
+    }
+}
+
+TEST_F(NativeAdmissionTest, HostTransferStagingReusesGrowsRetriesCleanupAndAbandonsCleanly) {
+    const auto cleanup_guard = RAIIScopeGuard([] {
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_rc = 0;
+        control().selected_host_free = nullptr;
+        control().selected_host_free_rc = 0;
+    });
+
+    // 1. Reuse, growth, invalid argument rejection, alignment cap, grant-change guard,
+    //    and zero-alloc healthy finalize.
+    {
+        PinnedSchedulerRunner runner;
+        void *h0 = nullptr;
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 0, 64, &h0), -1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 16u * 1024u * 1024u + 1u, 64, &h0), -1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 128, 3, &h0), -1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 128, 8192, &h0), -1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(99, 128, 64, &h0), -1);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &h0), 0);
+        ASSERT_NE(h0, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        EXPECT_FALSE(runner.set_run_resource_grant(8));
+
+        // Same-slot overlapping acquire (even requesting growth) must be refused without
+        // freeing or overwriting the checked-out pinned buffer; finalize must also refuse.
+        void *h_busy = reinterpret_cast<void *>(0x1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 16384, alignof(std::max_align_t), &h_busy), -1);
+        EXPECT_EQ(h_busy, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        EXPECT_TRUE(runner.storage_in_use());
+        EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        runner.release_host_transfer_staging(0);
+        EXPECT_FALSE(runner.storage_in_use());
+
+        // Smaller/equal request reuses the same pinned buffer with no new rtMallocHost.
+        void *h1 = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 2048, alignof(std::max_align_t), &h1), 0);
+        EXPECT_EQ(h1, h0);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        runner.release_host_transfer_staging(0);
+
+        // Larger request grows cleanly and frees the previous pinned buffer.
+        void *h2 = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 16384, alignof(std::max_align_t), &h2), 0);
+        ASSERT_NE(h2, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        runner.release_host_transfer_staging(0);
+
+        // Healthy finalize frees the live slot pinned buffer without growing retired_pinned_host_storage_.
+        runner.shrink_retired_pinned();
+        EXPECT_EQ(runner.retired_pinned_capacity(), 0U);
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(runner.retired_pinned_capacity(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // 2. Kernel mode must refuse pinned host transfer staging (borrowed ACL context).
+    {
+        PinnedSchedulerRunner runner;
+        runner.latch_kernel_mode();
+        void *h = reinterpret_cast<void *>(0x1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &h), -1);
+        EXPECT_EQ(h, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+        ASSERT_EQ(runner.finalize(), 0);
+    }
+
+    // 3. Deterministic two-thread contention on shared slot 0: while Thread A holds
+    //    the checkout, Thread B's growing acquire returns busy without rtFreeHost.
+    {
+        PinnedSchedulerRunner runner;
+        std::promise<void> slot_acquired;
+        auto slot_acquired_fut = slot_acquired.get_future();
+        std::promise<void> allow_release;
+        auto allow_release_fut = allow_release.get_future();
+
+        void *thread_a_ptr = nullptr;
+        int thread_a_rc = -1;
+        bool release_signaled = false;
+        std::thread holder([&]() {
+            thread_a_rc = runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &thread_a_ptr);
+            slot_acquired.set_value();
+            if (thread_a_rc == 0) {
+                std::memset(thread_a_ptr, 0x5A, 4096);
+                allow_release_fut.wait();
+                runner.release_host_transfer_staging(0);
+            }
+        });
+        const auto join_holder = RAIIScopeGuard([&] {
+            if (!release_signaled) {
+                release_signaled = true;
+                allow_release.set_value();
+            }
+            if (holder.joinable()) holder.join();
+        });
+
+        ASSERT_EQ(slot_acquired_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_EQ(thread_a_rc, 0);
+        ASSERT_NE(thread_a_ptr, nullptr);
+        void *contended_ptr = reinterpret_cast<void *>(0x1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 32768, alignof(std::max_align_t), &contended_ptr), -1);
+        EXPECT_EQ(contended_ptr, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        release_signaled = true;
+        allow_release.set_value();
+        holder.join();
+
+        void *grown_ptr = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 32768, alignof(std::max_align_t), &grown_ptr), 0);
+        ASSERT_NE(grown_ptr, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+        runner.release_host_transfer_staging(0);
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // 4. Growth with failing rtFreeHost on the superseded generation retires it for reclaim,
+    //    and double-fault allocation (non-null candidate + failing rtFreeHost) retains until finalize retry.
+    {
+        PinnedSchedulerRunner runner;
+        void *h0 = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &h0), 0);
+        void *old_raw = runner.slot_transfer_staging(0)->pinned_storage;
+        ASSERT_NE(old_raw, nullptr);
+        runner.release_host_transfer_staging(0);
+
+        control().selected_host_free = old_raw;
+        control().selected_host_free_rc = -4509;
+        void *h1 = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 8192, alignof(std::max_align_t), &h1), 0);
+        ASSERT_NE(h1, nullptr);
+        runner.release_host_transfer_staging(0);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+
+        control().selected_host_free = nullptr;
+        control().selected_host_free_rc = 0;
+        ASSERT_EQ(runner.reclaim_prepared(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_alloc_rc = -4510;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_rc = -4511;
+        void *h_fail = nullptr;
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 32768, alignof(std::max_align_t), &h_fail), -4511);
+        EXPECT_EQ(h_fail, nullptr);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+        EXPECT_EQ(runner.retired_pinned_count(), 1U);
+
+        // First finalize retries rtFreeHost and reports failure while retaining ownership.
+        EXPECT_EQ(runner.finalize(), -4511);
+        EXPECT_EQ(control().live_host_allocations, 2U);
+
+        // Second finalize after rtFreeHost recovers frees both live and retained pinned blocks.
+        control().host_free_rc = 0;
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // 5. Quarantined runner rejects acquisition and abandons pinned storage without rtFreeHost
+    //    on confirmed fatal teardown (finalize_common_impl(true)).
+    {
+        PinnedSchedulerRunner runner;
+        void *h = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &h), 0);
+        ASSERT_NE(h, nullptr);
+        void *abandoned_raw = runner.slot_transfer_staging(0)->pinned_storage;
+        ASSERT_NE(abandoned_raw, nullptr);
+        runner.release_host_transfer_staging(0);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        runner.mark_device_unusable(-507018);
+        void *h_rejected = reinterpret_cast<void *>(0x1);
+        EXPECT_EQ(runner.acquire_host_transfer_staging(0, 2048, alignof(std::max_align_t), &h_rejected), -1);
+        EXPECT_EQ(h_rejected, nullptr);
+
+        runner.simulate_confirmed_fatal_reset();
+        control().host_free_rc = -9999;  // Must not be called during abandon teardown.
+        EXPECT_EQ(runner.finalize_abandoning(), 0);
+        EXPECT_EQ(runner.slot_transfer_staging(0), nullptr);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        // Release the stub's malloc backing after verifying abandon skipped rtFreeHost.
+        control().host_free_rc = 0;
+        ASSERT_EQ(rtFreeHost(abandoned_raw), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+    }
+
+    // 6. Direct abandon_scheduler_state_storage() also abandons host_transfer_staging_ without rtFreeHost.
+    {
+        PinnedSchedulerRunner runner;
+        void *h = nullptr;
+        ASSERT_EQ(runner.acquire_host_transfer_staging(0, 4096, alignof(std::max_align_t), &h), 0);
+        ASSERT_NE(h, nullptr);
+        void *abandoned_raw = runner.slot_transfer_staging(0)->pinned_storage;
+        ASSERT_NE(abandoned_raw, nullptr);
+        runner.release_host_transfer_staging(0);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_free_rc = -9999;
+        runner.abandon_scheduler_storage();
+        EXPECT_EQ(runner.slot_transfer_staging(0), nullptr);
+        EXPECT_EQ(runner.retired_pinned_count(), 0U);
+        EXPECT_EQ(control().live_host_allocations, 1U);
+
+        control().host_free_rc = 0;
+        ASSERT_EQ(rtFreeHost(abandoned_raw), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
+        ASSERT_EQ(runner.finalize(), 0);
+    }
+}
+
+extern thread_local size_t refuse_host_allocation_after;
+extern thread_local size_t refused_host_allocation_count;
+
+TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesWorkspaceReuse) {
+    const auto alloc_guard = RAIIScopeGuard([] {
+        refuse_host_allocation_after = std::numeric_limits<size_t>::max();
+    });
+
+    // Under a tight 4096 B slot budget with two 1 B OUT leases at dev and
+    // dev + 1024 holding 11 and 22, inject std::bad_alloc at each planning and
+    // pinned-staging operator new site (fail_after = 0..5). Copy-back must fall
+    // back to zero-allocation direct D2H without throwing, deliver [11, 22],
+    // record CopybackReturned and BindingsReleased, release pinned staging, keep
+    // zero blocks quarantined, and let the next 4096 B acquisition reuse dev.
+    for (size_t fail_after = 0; fail_after < 6; ++fail_after) {
+        PinnedSchedulerRunner runner;
+        WorkspaceManager workspace;
+        std::vector<void *> raw_blocks;
+        const auto free_blocks = RAIIScopeGuard([&] {
+            for (void *b : raw_blocks)
+                std::free(b);
+        });
+        WorkspaceManager::Backend backend{};
+        backend.ctx = &raw_blocks;
+        backend.acquire = [](void *ctx, size_t bytes) -> void * {
+            void *ptr = std::malloc(bytes);
+            if (ptr != nullptr) static_cast<std::vector<void *> *>(ctx)->push_back(ptr);
+            return ptr;
+        };
+        backend.release = [](void *, void *, int *platform_rc) -> WorkspaceManager::ReleaseOutcome {
+            if (platform_rc != nullptr) *platform_rc = 0;
+            return WorkspaceManager::ReleaseOutcome::Freed;
+        };
+        ASSERT_TRUE(workspace.configure(backend));
+        ASSERT_TRUE(workspace.set_limit(4096));
+
+        const WorkspaceManager::RegionKey region = WorkspaceManager::staging_region(0);
+        auto run1 = std::make_shared<WorkspaceRun>();
+        void *dev = workspace.acquire(region, run1, 4096);
+        ASSERT_NE(dev, nullptr);
+        workspace.note_published(region, dev);
+        workspace.note_run_fact(run1, WorkspaceManager::RunFact::Launched);
+        workspace.note_run_fact(run1, WorkspaceManager::RunFact::DrainProvedComplete);
+
+        auto *dev_bytes = static_cast<uint8_t *>(dev);
+        std::memset(dev_bytes, 0, 4096);
+        dev_bytes[0] = 11;
+        dev_bytes[1024] = 22;
+
+        uint8_t out0 = 0;
+        uint8_t out1 = 0;
+        std::vector<TensorLease> leases = {
+            {&out0, dev_bytes, 1, false, true},
+            {&out1, dev_bytes + 1024, 1, false, true},
+        };
+
+        HostApiOps ops{};
+        ops.copy_from_device = [](void *, void *host, const void *src, size_t bytes) -> int {
+            std::memcpy(host, src, bytes);
+            return 0;
+        };
+        ops.acquire_host_transfer_staging = [](void *ctx, uint32_t slot, size_t bytes, size_t alignment,
+                                               void **host_out) -> int {
+            try {
+                return static_cast<PinnedSchedulerRunner *>(ctx)->acquire_host_transfer_staging(
+                    slot, bytes, alignment, host_out
+                );
+            } catch (...) {
+                if (host_out != nullptr) *host_out = nullptr;
+                return -1;
+            }
+        };
+        ops.release_host_transfer_staging = [](void *ctx, uint32_t slot) {
+            static_cast<PinnedSchedulerRunner *>(ctx)->release_host_transfer_staging(slot);
+        };
+        HostApi api(&runner, 0, 0, &ops);
+
+        bool threw = false;
+        int copy_rc = -1;
+        bool copyback_recorded = false;
+        bool bindings_recorded = false;
+        const size_t refused_before = refused_host_allocation_count;
+        try {
+            refuse_host_allocation_after = fail_after;
+            copy_rc = simpler::host_transfer::copy_back_retained_temp_leases(
+                leases.data(), static_cast<int>(leases.size()), &api, dev, 4096
+            );
+            refuse_host_allocation_after = std::numeric_limits<size_t>::max();
+            workspace.note_run_fact(run1, WorkspaceManager::RunFact::CopybackReturned);
+            copyback_recorded = true;
+            workspace.note_run_fact(run1, WorkspaceManager::RunFact::BindingsReleased);
+            bindings_recorded = true;
+        } catch (...) {
+            refuse_host_allocation_after = std::numeric_limits<size_t>::max();
+            threw = true;
+        }
+        workspace.note_run_fact(run1, WorkspaceManager::RunFact::ContextDestroyed);
+
+        EXPECT_GT(refused_host_allocation_count, refused_before) << "fail_after=" << fail_after;
+        EXPECT_FALSE(threw) << "fail_after=" << fail_after;
+        EXPECT_EQ(copy_rc, 0) << "fail_after=" << fail_after;
+        EXPECT_TRUE(copyback_recorded) << "fail_after=" << fail_after;
+        EXPECT_TRUE(bindings_recorded) << "fail_after=" << fail_after;
+        EXPECT_EQ(out0, 11) << "fail_after=" << fail_after;
+        EXPECT_EQ(out1, 22) << "fail_after=" << fail_after;
+        EXPECT_FALSE(runner.storage_in_use()) << "fail_after=" << fail_after;
+
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(workspace.report(&report));
+        EXPECT_EQ(report.relinquished_bytes, 0u) << "fail_after=" << fail_after;
+        EXPECT_EQ(report.live_blocked, 0u) << "fail_after=" << fail_after;
+
+        // Next run under the exact same 4096 B budget must reuse the block cleanly.
+        auto run2 = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal refusal = WorkspaceManager::AcquireRefusal::None;
+        void *dev2 = workspace.acquire(region, run2, 4096, &refusal);
+        EXPECT_EQ(refusal, WorkspaceManager::AcquireRefusal::None) << "fail_after=" << fail_after;
+        EXPECT_EQ(dev2, dev) << "fail_after=" << fail_after;
+
+        workspace.note_run_fact(run2, WorkspaceManager::RunFact::NoDeviceSubmission);
+        workspace.note_run_fact(run2, WorkspaceManager::RunFact::CopybackReturned);
+        workspace.note_run_fact(run2, WorkspaceManager::RunFact::BindingsReleased);
+        workspace.note_run_fact(run2, WorkspaceManager::RunFact::ContextDestroyed);
+        ASSERT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().live_host_allocations, 0U);
     }
 }
 

@@ -620,6 +620,9 @@ public:
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, std::size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, std::size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **staging_out);
+    int
+    acquire_host_transfer_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out);
+    void release_host_transfer_staging(uint32_t pipeline_slot) noexcept;
     void get_graph_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
     /**
      * Take this run's packed Graph section into the slot's launch package.
@@ -3230,6 +3233,11 @@ protected:
         SchedulerBindRegion profiling;
     };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
+    struct HostTransferStagingSlot {
+        std::shared_ptr<AlignedImageStorage> storage;
+        std::unique_ptr<std::atomic<bool>> checked_out;
+    };
+    RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
     std::mutex calendar_feedback_mutex_;
     std::future<void> calendar_feedback_;
@@ -3328,6 +3336,7 @@ protected:
         RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>>::Storage temporary_storage;
         RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
+        RunResourceSlots<HostTransferStagingSlot>::Storage host_transfer_staging;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<std::shared_ptr<void>>::Storage prepare_plans;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;

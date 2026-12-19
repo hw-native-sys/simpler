@@ -125,6 +125,8 @@ public:
     size_t next_offset() const { return align_up(offset_); }
     // A retained HBG plan checks the original allocation address on retry.
     void *backing() const { return backing_; }
+    // Aligned usable base inside backing() where every slice is placed.
+    void *base() const { return base_; }
     size_t capacity() const { return capacity_; }
 
 private:

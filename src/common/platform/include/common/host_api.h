@@ -316,6 +316,16 @@ struct HostApiOps {
     int (*acquire_calendar_sample_storage)(
         void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
     ) = nullptr;
+    // Acquire and release a per-pipeline-slot pinned host scratch buffer for
+    // coalescing synchronous retained-temp H2D and D2H transfers. The slot
+    // buffer is checked out exclusively until release_host_transfer_staging()
+    // runs; a concurrent acquire on the same slot returns non-zero so the
+    // caller falls back to direct per-tensor transfers. Optional: nullptr
+    // (e.g. simulation or mocks) keeps transfers on the direct per-tensor path.
+    int (*acquire_host_transfer_staging)(
+        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out
+    ) = nullptr;
+    void (*release_host_transfer_staging)(void *runner_ctx, uint32_t pipeline_slot) = nullptr;
 };
 
 /**
@@ -439,6 +449,20 @@ public:
     int acquire_graph_staging(size_t bytes, size_t alignment, void **staging_out) const {
         if (ops_->acquire_graph_staging == nullptr) return -1;
         return ops_->acquire_graph_staging(runner_ctx_, pipeline_slot_, bytes, alignment, staging_out);
+    }
+
+    bool has_host_transfer_staging() const { return ops_->acquire_host_transfer_staging != nullptr; }
+
+    int acquire_host_transfer_staging(size_t bytes, size_t alignment, void **host_out) const {
+        if (host_out != nullptr) *host_out = nullptr;
+        if (ops_->acquire_host_transfer_staging == nullptr) return -1;
+        return ops_->acquire_host_transfer_staging(runner_ctx_, pipeline_slot_, bytes, alignment, host_out);
+    }
+
+    void release_host_transfer_staging() const noexcept {
+        if (ops_->release_host_transfer_staging != nullptr) {
+            ops_->release_host_transfer_staging(runner_ctx_, pipeline_slot_);
+        }
     }
     int publish_graph_section(const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out) const {
         if (source_out != nullptr) *source_out = 0;

@@ -377,6 +377,11 @@ private:
         // entry-tensor count, and its std::vector control block holds host heap
         // addresses, which is a second reason this struct cannot travel.
         std::vector<TensorLease> tensor_leases_;
+        // Run-owned bounds of the retained temporary buffer sliced at bind time.
+        // Preserved per run so validate can coalesce D2H copy-back even after
+        // retire_run_workspace detaches the slot's temporary_storage_.
+        void *retained_temp_base_{nullptr};
+        size_t retained_temp_size_{0};
 
         // The launch shape's AIC/AIV rule, one entry per active worker, sized to
         // this run's worker count. This is host state with host readers only —
@@ -629,6 +634,16 @@ public:
     // copy_back_run_outputs_impl and released by release_run_bindings_impl.
     std::vector<TensorLease> &tensor_leases() { return host_.tensor_leases_; }
     const std::vector<TensorLease> &tensor_leases() const { return host_.tensor_leases_; }
+    void set_retained_temp_bounds(void *base, size_t size) {
+        host_.retained_temp_base_ = base;
+        host_.retained_temp_size_ = size;
+    }
+    void clear_retained_temp_bounds() {
+        host_.retained_temp_base_ = nullptr;
+        host_.retained_temp_size_ = 0;
+    }
+    void *retained_temp_base() const { return host_.retained_temp_base_; }
+    size_t retained_temp_size() const { return host_.retained_temp_size_; }
 
     /**
      * Record this launch shape's AIC/AIV rule: the first `aic_count` of

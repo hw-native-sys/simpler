@@ -29,8 +29,14 @@ these obligations end.
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
 | Program tensor staging | Writable HOST staging stays with the run through observation and cleanup. For ordinary Program preparation of HOST arguments on A2/A3 onboard HBG, with workspace management enabled and diagnostics disabled, read-only input staging has a separate workspace reference that ends at proved execution retirement. |
 
-Host orchestration scratch and draft mirrors can be reused after extraction has
-ended their readers. RTS launch snapshots and the Simpler-owned sources of
+Host orchestration scratch, draft mirrors, and Program-mode per-slot synchronous
+pinned transfer staging (`bind.args` H2D and `validate` D2H) can be reused once
+their synchronous copies or readers end. Transfer staging is checked out
+exclusively per slot for the duration of one synchronous transfer; a concurrent
+same-slot caller (such as a retired run's copy-back overlapping a successor
+bind) falls back to direct per-tensor transfers, and D2H coalescing bounds come
+from the run's own `Runtime` state rather than mutable slot storage. Retired
+pinned generations stay on the runner until reclaim or finalize. RTS launch snapshots and the Simpler-owned sources of
 recorded DMA carry their respective replay lifetimes. Borrowed device addresses
 in either carrier refer to separately retained backing.
 

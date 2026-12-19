@@ -441,6 +441,23 @@ acquire_graph_staging(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, si
     }
 }
 
+static int acquire_host_transfer_staging(
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out
+) {
+    if (runner_ctx == nullptr) return -1;
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)
+            ->acquire_host_transfer_staging(pipeline_slot, bytes, alignment, host_out);
+    } catch (...) {
+        return -1;
+    }
+}
+
+static void release_host_transfer_staging(void *runner_ctx, uint32_t pipeline_slot) {
+    if (runner_ctx == nullptr) return;
+    static_cast<DeviceRunnerBase *>(runner_ctx)->release_host_transfer_staging(pipeline_slot);
+}
+
 static int publish_graph_section(
     void *runner_ctx, uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
 ) {
@@ -722,6 +739,8 @@ static const HostApiOps g_host_api_ops = {
     .stage_owned_references = stage_owned_references,
     .acquire_callable_host_state = acquire_callable_host_state,
     .acquire_calendar_sample_storage = acquire_calendar_sample_storage,
+    .acquire_host_transfer_staging = acquire_host_transfer_staging,
+    .release_host_transfer_staging = release_host_transfer_staging,
 };
 
 /* ===========================================================================

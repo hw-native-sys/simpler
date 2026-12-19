@@ -281,6 +281,7 @@ struct FakeHostApi {
     size_t graph_image_offset{0};
     int device_malloc_count{0};
     int copy_count{0};
+    int copy_from_count{0};
     int fail_copy_on{0};
     int orchestration_count{0};
     // Retained across binds, like the runner's block: what the bind assembles has
@@ -596,6 +597,7 @@ int fake_copy_to_device(void *, void *dev, const void *host, size_t n) {
     return 0;
 }
 int fake_copy_from_device(void *, void *host, const void *dev, size_t n) {
+    ++g_fake->copy_from_count;
     std::memcpy(host, dev, n);
     return 0;
 }
@@ -1404,6 +1406,175 @@ TEST_F(HbgBindLedgerTest, SecondBindDoesNotInheritTheFirstBindsLeases) {
     EXPECT_EQ(runtime.tensor_leases().size(), 1u) << "the first bind's lease survived into the second bind";
     EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, second.data());
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) {
+        GTEST_SKIP() << "A5 HBG coalesced retained-temp transfer";
+    }
+
+    struct StagingStub {
+        std::vector<uint8_t> buf;
+        std::atomic<bool> checked_out{false};
+        int acquires{0};
+        int releases{0};
+    } staging_stub;
+
+    HostApiOps ops = fake_ops();
+    ops.acquire_host_transfer_staging = [](void *ctx, uint32_t, size_t bytes, size_t alignment,
+                                           void **host_out) -> int {
+        auto *s = static_cast<StagingStub *>(ctx);
+        if (host_out != nullptr) *host_out = nullptr;
+        if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
+        if (s->checked_out.exchange(true, std::memory_order_acq_rel)) return -1;
+        ++s->acquires;
+        if (s->buf.size() < bytes) s->buf.assign(bytes, 0xAA);
+        *host_out = s->buf.data();
+        return 0;
+    };
+    ops.release_host_transfer_staging = [](void *ctx, uint32_t) {
+        auto *s = static_cast<StagingStub *>(ctx);
+        ++s->releases;
+        s->checked_out.store(false, std::memory_order_release);
+    };
+
+    const HostApi saved_api = api_;
+    const auto restore_api = RAIIScopeGuard([&] {
+        api_ = saved_api;
+    });
+    api_ = HostApi(&staging_stub, 0, 0, &ops);
+
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+
+    std::vector<uint8_t> out0(37, 0x10);
+    std::vector<uint8_t> in1(1200, 0x21);
+    std::vector<uint8_t> inout2(64, 0x32);
+    std::vector<uint8_t> out3(520, 0x43);
+    std::vector<uint8_t> in4(2048, 0x54);
+    std::vector<uint8_t> inout5(96, 0x65);
+    const auto in1_orig = in1;
+    const auto in4_orig = in4;
+
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(out0));
+    args.add_tensor(host_tensor(in1));
+    args.add_tensor(host_tensor(inout2));
+    args.add_tensor(host_tensor(out3));
+    args.add_tensor(host_tensor(in4));
+    args.add_tensor(host_tensor(inout5));
+    const ArgDirection sig[6] = {
+        ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT,
+        ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT,
+    };
+
+    fake_.copy_count = 0;
+    fake_.copy_from_count = 0;
+    ASSERT_EQ(bind(runtime, args, sig, 6), 0);
+    // 4 copy-in tensors (in1, inout2, in4, inout5) coalesced into 1 H2D call.
+    EXPECT_EQ(fake_.copy_count, 1);
+    EXPECT_EQ(staging_stub.acquires, 1);
+    EXPECT_EQ(staging_stub.releases, 1);
+    EXPECT_FALSE(staging_stub.checked_out.load(std::memory_order_acquire));
+
+    // Leases and device_args preserve original argument index order 0..5.
+    ASSERT_EQ(runtime.tensor_leases().size(), 6u);
+    EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, out0.data());
+    EXPECT_EQ(runtime.tensor_leases()[1].host_ptr, in1.data());
+    EXPECT_EQ(runtime.tensor_leases()[2].host_ptr, inout2.data());
+    EXPECT_EQ(runtime.tensor_leases()[3].host_ptr, out3.data());
+    EXPECT_EQ(runtime.tensor_leases()[4].host_ptr, in4.data());
+    EXPECT_EQ(runtime.tensor_leases()[5].host_ptr, inout5.data());
+
+    const auto &dev_args = runtime.get_orch_args();
+    ASSERT_EQ(dev_args.tensor_count(), 6);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(dev_args.tensor(i).buffer.addr, reinterpret_cast<uint64_t>(runtime.tensor_leases()[i].dev_ptr));
+    }
+
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[1].dev_ptr, in1.data(), in1.size()), 0);
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[2].dev_ptr, inout2.data(), inout2.size()), 0);
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[4].dev_ptr, in4.data(), in4.size()), 0);
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases()[5].dev_ptr, inout5.data(), inout5.size()), 0);
+
+    // Simulate device kernel writing results to OUT and INOUT slices.
+    std::memset(runtime.tensor_leases()[0].dev_ptr, 0xA0, out0.size());
+    std::memset(runtime.tensor_leases()[2].dev_ptr, 0xB2, inout2.size());
+    std::memset(runtime.tensor_leases()[3].dev_ptr, 0xC3, out3.size());
+    std::memset(runtime.tensor_leases()[5].dev_ptr, 0xD5, inout5.size());
+    std::memset(runtime.tensor_leases()[1].dev_ptr, 0xEE, in1.size());
+    std::memset(runtime.tensor_leases()[4].dev_ptr, 0xEE, in4.size());
+
+    // Simulate retire_run_workspace detaching the slot's temporary_storage_ before
+    // validate runs: D2H coalescing must use the run-owned Runtime bounds instead.
+    fake_.retained_addr = nullptr;
+    fake_.retained_size = 0;
+
+    ASSERT_EQ(copy_back_run_outputs_impl(&runtime, &api_, 0, 1), 0);
+    // 4 copy-back tensors (out0, inout2, out3, inout5) coalesced into 1 D2H call.
+    EXPECT_EQ(fake_.copy_from_count, 1);
+    EXPECT_EQ(staging_stub.acquires, 2);
+    EXPECT_EQ(staging_stub.releases, 2);
+    EXPECT_FALSE(staging_stub.checked_out.load(std::memory_order_acquire));
+    EXPECT_EQ(out0, std::vector<uint8_t>(out0.size(), 0xA0));
+    EXPECT_EQ(inout2, std::vector<uint8_t>(inout2.size(), 0xB2));
+    EXPECT_EQ(out3, std::vector<uint8_t>(out3.size(), 0xC3));
+    EXPECT_EQ(inout5, std::vector<uint8_t>(inout5.size(), 0xD5));
+    EXPECT_EQ(in1, in1_orig);
+    EXPECT_EQ(in4, in4_orig);
+}
+
+TEST_F(HbgBindLedgerTest, PureDeviceA5BindSkipsRetainedTempSlotAndTransferPlan) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) {
+        GTEST_SKIP() << "A5 HBG pure-device bind skips retained-temp slot";
+    }
+
+    struct CountingStub {
+        int get_retained_calls{0};
+        int acquire_retained_calls{0};
+        int staging_acquire_calls{0};
+    } counts;
+
+    HostApiOps ops = fake_ops();
+    ops.get_retained_temp_buffer = [](void *ctx, uint32_t slot, void **addr, size_t *size) {
+        ++static_cast<CountingStub *>(ctx)->get_retained_calls;
+        fake_get_retained(ctx, slot, addr, size);
+    };
+    ops.acquire_retained_temp = [](void *ctx, uint32_t slot, size_t bytes, void **addr, size_t *size) -> int {
+        ++static_cast<CountingStub *>(ctx)->acquire_retained_calls;
+        return fake_acquire_retained_temp(ctx, slot, bytes, addr, size);
+    };
+    ops.acquire_host_transfer_staging = [](void *ctx, uint32_t, size_t, size_t, void **host_out) -> int {
+        ++static_cast<CountingStub *>(ctx)->staging_acquire_calls;
+        if (host_out != nullptr) *host_out = nullptr;
+        return -1;
+    };
+
+    const HostApi saved_api = api_;
+    const auto restore_api = RAIIScopeGuard([&] {
+        api_ = saved_api;
+    });
+    api_ = HostApi(&counts, 0, 0, &ops);
+
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+
+    std::vector<uint8_t> dev0(64, 0x11);
+    std::vector<uint8_t> dev1(128, 0x22);
+    ChipStorageTaskArgs args;
+    args.add_tensor(child_memory_tensor(dev0));
+    args.add_tensor(child_memory_tensor(dev1));
+    const ArgDirection sig[2] = {ArgDirection::IN, ArgDirection::OUT};
+
+    ASSERT_EQ(bind(runtime, args, sig, 2), 0);
+    EXPECT_EQ(counts.get_retained_calls, 0);
+    EXPECT_EQ(counts.acquire_retained_calls, 0);
+    EXPECT_EQ(counts.staging_acquire_calls, 0);
+    EXPECT_EQ(runtime.retained_temp_base(), nullptr);
+    EXPECT_EQ(runtime.retained_temp_size(), 0u);
+    EXPECT_TRUE(runtime.tensor_leases().empty());
 }
 
 // What the stale lease would actually do: the copy-back walks every recorded

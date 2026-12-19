@@ -586,6 +586,9 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
         storage = std::make_shared<PreparedRunResources::TemporaryStorage>();
     staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
     staged.scheduler_state_storage = RunResourceSlots<SchedulerBindStorage>::build(granted);
+    staged.host_transfer_staging = RunResourceSlots<HostTransferStagingSlot>::build(granted);
+    for (auto &slot : staged.host_transfer_staging)
+        slot.checked_out = std::make_unique<std::atomic<bool>>(false);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.prepare_plans = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
@@ -625,6 +628,7 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     temporary_storage_.commit(std::move(staged.temporary_storage));
     graph_staging_.commit(std::move(staged.graph_staging));
     scheduler_state_storage_.commit(std::move(staged.scheduler_state_storage));
+    host_transfer_staging_.commit(std::move(staged.host_transfer_staging));
     orchestration_scratch_.commit(std::move(staged.orchestration_scratch));
     prepare_plans_.commit(std::move(staged.prepare_plans));
     sm_mirrors_.commit(std::move(staged.sm_mirrors));
@@ -672,6 +676,12 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
             if ((bind.execution.host && bind.execution.host->is_pinned()) ||
                 (bind.profiling.host && bind.profiling.host->is_pinned()) || bind.execution.device ||
                 bind.profiling.device) {
+                return false;
+            }
+        }
+        for (const auto &staging : host_transfer_staging_) {
+            if ((staging.storage && staging.storage->is_pinned()) ||
+                (staging.checked_out && staging.checked_out->load(std::memory_order_acquire))) {
                 return false;
             }
         }
@@ -1812,6 +1822,63 @@ void DeviceRunnerBase::drain_calendar_feedback() {
     if (calendar_feedback_.valid()) calendar_feedback_.wait();
 }
 
+int DeviceRunnerBase::acquire_host_transfer_staging(
+    uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out
+) {
+    if (host_out == nullptr) return -1;
+    *host_out = nullptr;
+    if (pipeline_slot >= host_transfer_staging_.size() || !can_accept_run() || execution_mode_latch().is_kernel()) {
+        return -1;
+    }
+    constexpr size_t kMaxPinnedTransferStagingBytes = 16u * 1024u * 1024u;
+    constexpr size_t kMaxPinnedTransferAlignment = 4096u;
+    if (bytes == 0 || bytes > kMaxPinnedTransferStagingBytes || alignment == 0 ||
+        alignment > kMaxPinnedTransferAlignment || (alignment & (alignment - 1)) != 0) {
+        return -1;
+    }
+    auto free_pinned_host = [](void *ptr) {
+        return static_cast<int>(rtFreeHost(ptr));
+    };
+    std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    auto &slot = host_transfer_staging_[pipeline_slot];
+    if (!slot.checked_out || slot.checked_out->exchange(true, std::memory_order_acq_rel)) {
+        return -1;
+    }
+    struct CheckoutRollback {
+        std::atomic<bool> *flag;
+        ~CheckoutRollback() noexcept {
+            if (flag != nullptr) flag->store(false, std::memory_order_release);
+        }
+    } rollback{slot.checked_out.get()};
+    bool cleanup_failed = false;
+    const int rc = PreparedRunResources::acquire_pinned_image(
+        slot.storage, retired_pinned_host_storage_, bytes, alignment,
+        [](void **ptr, size_t raw_bytes) {
+            return static_cast<int>(rtMallocHost(ptr, raw_bytes, 0));
+        },
+        free_pinned_host, host_out, &cleanup_failed
+    );
+    if (rc != 0) {
+        if (cleanup_failed) {
+            LOG_ERROR(
+                "host-transfer staging: slot %u failed to free pinned candidate after allocation failure (%d); "
+                "retained for teardown retry",
+                pipeline_slot, rc
+            );
+        }
+        return rc;
+    }
+    rollback.flag = nullptr;
+    return 0;
+}
+
+void DeviceRunnerBase::release_host_transfer_staging(uint32_t pipeline_slot) noexcept {
+    if (pipeline_slot >= host_transfer_staging_.size()) return;
+    if (host_transfer_staging_[pipeline_slot].checked_out) {
+        host_transfer_staging_[pipeline_slot].checked_out->store(false, std::memory_order_release);
+    }
+}
+
 int DeviceRunnerBase::reclaim_pinned_host_storage_locked(bool include_active_slots) {
     int first_error = 0;
     auto free_pinned = [](void *ptr) {
@@ -1830,6 +1897,13 @@ int DeviceRunnerBase::reclaim_pinned_host_storage_locked(bool include_active_slo
         for (auto &bind : scheduler_state_storage_) {
             release_slot_host(bind.execution.host);
             release_slot_host(bind.profiling.host);
+        }
+        for (auto &staging : host_transfer_staging_) {
+            if (staging.checked_out && staging.checked_out->load(std::memory_order_acquire)) {
+                if (first_error == 0) first_error = PTO_RUNTIME_ERR_INVALID_STATE;
+                continue;
+            }
+            release_slot_host(staging.storage);
         }
     }
     for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
@@ -1858,6 +1932,10 @@ int DeviceRunnerBase::release_scheduler_state_storage() {
             if (bind.execution.host && !bind.execution.host->is_pinned()) bind.execution.host.reset();
             if (bind.profiling.host && !bind.profiling.host->is_pinned()) bind.profiling.host.reset();
         }
+        for (auto &staging : host_transfer_staging_) {
+            if (staging.checked_out && staging.checked_out->load(std::memory_order_acquire)) continue;
+            if (staging.storage && !staging.storage->is_pinned()) staging.storage.reset();
+        }
         first_error = reclaim_pinned_host_storage_locked(/*include_active_slots=*/true);
     }
     if (shared_scheduler_state_) {
@@ -1884,6 +1962,11 @@ void DeviceRunnerBase::abandon_scheduler_state_storage() {
         if (bind.profiling.host) bind.profiling.host->abandon_pinned();
         bind.execution.host.reset();
         bind.profiling.host.reset();
+    }
+    for (auto &staging : host_transfer_staging_) {
+        if (staging.storage) staging.storage->abandon_pinned();
+        staging.storage.reset();
+        if (staging.checked_out) staging.checked_out->store(false, std::memory_order_release);
     }
     for (auto &entry : retired_pinned_host_storage_)
         entry->abandon_pinned();
@@ -3841,6 +3924,16 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
                 if (bind.profiling.host && !bind.profiling.host->is_pinned()) bind.profiling.host.reset();
             }
         }
+        for (auto &staging : host_transfer_staging_) {
+            if (abandon_device_resources) {
+                if (staging.storage) staging.storage->abandon_pinned();
+                staging.storage.reset();
+                if (staging.checked_out) staging.checked_out->store(false, std::memory_order_release);
+            } else if ((!staging.checked_out || !staging.checked_out->load(std::memory_order_acquire)) &&
+                       staging.storage && !staging.storage->is_pinned()) {
+                staging.storage.reset();
+            }
+        }
         if (abandon_device_resources) {
             for (auto &entry : retired_pinned_host_storage_)
                 entry->abandon_pinned();
@@ -4183,6 +4276,15 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
                 (bind.profiling.host && bind.profiling.host->is_pinned())) {
                 has_live_pinned_host = true;
                 break;
+            }
+        }
+        if (!has_live_pinned_host) {
+            for (const auto &staging : host_transfer_staging_) {
+                if ((staging.storage && staging.storage->is_pinned()) ||
+                    (staging.checked_out && staging.checked_out->load(std::memory_order_acquire))) {
+                    has_live_pinned_host = true;
+                    break;
+                }
             }
         }
         if (has_live_pinned_host) capture(PTO_RUNTIME_ERR_INVALID_STATE);
@@ -5222,7 +5324,10 @@ void DeviceRunnerBase::release_settled_use_locked(const std::shared_ptr<Prepared
 
 bool DeviceRunnerBase::prepared_storage_in_use() const {
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-    return !prepared_uses_.empty() || has_live_prepared_owners_locked();
+    if (!prepared_uses_.empty() || has_live_prepared_owners_locked()) return true;
+    return std::any_of(host_transfer_staging_.begin(), host_transfer_staging_.end(), [](const auto &staging) {
+        return staging.checked_out && staging.checked_out->load(std::memory_order_acquire);
+    });
 }
 
 bool DeviceRunnerBase::has_live_prepared_owners_locked() const {
