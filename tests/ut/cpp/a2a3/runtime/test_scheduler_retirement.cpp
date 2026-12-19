@@ -27,6 +27,7 @@
 #include "runtime.h"
 #include "scheduler/scheduler_context.h"
 #ifdef PTO_ASYNC_WAIT_H
+#include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
 #include "runtime_core.h"
 #else
@@ -39,10 +40,11 @@
 
 namespace {
 constexpr int kCores = 6;
-std::array<std::atomic<int>, kCores> opened{};
-std::array<std::atomic<int>, kCores> retired{};
-std::array<uint32_t, kCores> conditions{};
-std::array<Handshake *, kCores> expected_reports{};
+int active_test_cores = kCores;
+std::array<std::atomic<int>, PLATFORM_MAX_CORES> opened{};
+std::array<std::atomic<int>, PLATFORM_MAX_CORES> retired{};
+std::array<uint32_t, PLATFORM_MAX_CORES> conditions{};
+std::array<Handshake *, PLATFORM_MAX_CORES> expected_reports{};
 std::atomic<int> batches{0};
 std::atomic<int> deadlines{0};
 std::mutex init_mutex;
@@ -51,9 +53,15 @@ bool pause_open = false;
 bool open_paused = false;
 bool resume_open = false;
 bool silent_first_core = false;
+int silent_core_id = -1;
 #ifdef PTO_ASYNC_WAIT_H
 std::function<void(const void *const *, size_t, size_t)> on_report_flush;
 std::function<void(const void *const *, size_t, size_t)> on_report_invalidate;
+std::function<void(const AicoreExitTarget *, size_t, const bool *, bool)> on_retire_batch;
+std::function<void(AicoreExitTarget *, size_t &, const AicoreExitReadiness &)> on_retire_poll;
+std::function<void(uint64_t)> on_retire_deadline;
+std::function<void(AicoreExitTarget *, size_t &, const AicoreExitReadiness &)> on_after_retire_poll;
+bool mock_enroll_closing = false;
 #endif
 std::shared_future<void> peer_dispatch_exits;
 #ifndef PTO_ASYNC_WAIT_H
@@ -117,7 +125,7 @@ bool assign_owned(Context &, Runtime *, int, long) {
 }
 }  // namespace
 
-uint32_t platform_get_physical_cores_count() { return kCores; }
+uint32_t platform_get_physical_cores_count() { return static_cast<uint32_t>(active_test_cores); }
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t, RegId) { return AICORE_IDLE_VALUE; }
 volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
@@ -153,7 +161,7 @@ void flush_ranges_impl(const void *const *reports, size_t count, size_t bytes_pe
 void platform_init_aicore_regs(uint64_t address) {
     ++opened.at(address - 1);
     std::unique_lock<std::mutex> lock(init_mutex);
-    if (pause_open && address == kCores) {
+    if (pause_open && address == static_cast<uint64_t>(active_test_cores)) {
         open_paused = true;
         init_cv.notify_all();
         init_cv.wait(lock, [] {
@@ -163,9 +171,15 @@ void platform_init_aicore_regs(uint64_t address) {
 }
 
 int32_t platform_retire_aicore_group(
-    const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness readiness
+    const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released, AicoreExitReadiness readiness
 ) {
     ++batches;
+#ifdef PTO_ASYNC_WAIT_H
+    if (on_retire_deadline) on_retire_deadline(deadline);
+#endif
+    if (readiness.enroll.poll != nullptr && readiness.enroll.final_count != nullptr) {
+        *readiness.enroll.final_count = count;
+    }
     if (peer_dispatch_exits.valid()) {
         EXPECT_EQ(peer_dispatch_exits.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     }
@@ -174,8 +188,8 @@ int32_t platform_retire_aicore_group(
 
     for (size_t i = 0; i < count; ++i) {
         const auto core = targets[i].reg_addr - 1;
-        EXPECT_LT(core, kCores);
-        if (core >= kCores) continue;
+        EXPECT_LT(core, static_cast<uint64_t>(active_test_cores));
+        if (core >= static_cast<uint64_t>(active_test_cores)) continue;
         EXPECT_EQ(opened[core].load(), 1);
         EXPECT_NE(targets[i].teardown, nullptr);
 #ifdef PTO_ASYNC_WAIT_H
@@ -190,11 +204,40 @@ int32_t platform_retire_aicore_group(
         if (exit_probe && core == 1) exit_probe->data_main = AICORE_EXIT_SIGNAL;
 #endif
     }
+    bool effective_wave_close = readiness.wave_close;
+#ifdef PTO_ASYNC_WAIT_H
+    if (readiness.enroll.poll != nullptr && on_retire_poll) {
+        on_retire_poll(readiness.enroll.targets, count, readiness);
+        for (int poll_iter = 0; poll_iter < 4; ++poll_iter) {
+            AicoreExitEnrollOut out{deadline, false, false};
+            const size_t max_add = readiness.enroll.capacity > count ? (readiness.enroll.capacity - count) : 0;
+            const size_t added = readiness.enroll.poll(
+                readiness.enroll.context, readiness.enroll.targets, count, max_add, mock_enroll_closing, &out
+            );
+            if (added > 0 && on_retire_deadline) on_retire_deadline(out.added_deadline);
+            if (out.stop_wave_close) effective_wave_close = false;
+            for (size_t k = 0; k < added; ++k) {
+                const size_t idx = count + k;
+                const auto core = targets[idx].reg_addr - 1;
+                EXPECT_LT(core, static_cast<uint64_t>(active_test_cores));
+                if (core < static_cast<uint64_t>(active_test_cores)) {
+                    EXPECT_EQ(opened[core].load(), 1);
+                    sent[idx] = true;
+                    ++retired[core];
+                }
+            }
+            count += added;
+            if (added == 0 || out.stop_enroll) break;
+        }
+        if (on_after_retire_poll) on_after_retire_poll(readiness.enroll.targets, count, readiness);
+        if (readiness.enroll.final_count != nullptr) *readiness.enroll.final_count = count;
+    }
+#endif
     bool timed_out = false;
     for (size_t i = 0; i < count; ++i) {
         const auto core = targets[i].reg_addr - 1;
-        if (core >= kCores) continue;
-        bool success = sent[i] && !(silent_first_core && core == 0);
+        if (core >= static_cast<uint64_t>(active_test_cores)) continue;
+        bool success = sent[i] && !(silent_first_core && core == 0) && static_cast<int>(core) != silent_core_id;
 #ifndef PTO_ASYNC_WAIT_H
         if (exit_probe && core == 1) {
             exit_probe->first_sweep.set_value();
@@ -211,6 +254,9 @@ int32_t platform_retire_aicore_group(
         }
         timed_out |= !success;
     }
+#ifdef PTO_ASYNC_WAIT_H
+    if (on_retire_batch) on_retire_batch(targets, count, released, effective_wave_close);
+#endif
     return timed_out ? -1 : 0;
 }
 
@@ -220,10 +266,78 @@ public:
     static void bind_async(SchedulerContext &context, RuntimeContext &runtime) {
         context.rt_ = &runtime;
         context.sched_ = &runtime.scheduler;
+        context.runtime_bound_.store(true, std::memory_order_release);
     }
     static DeferredCompletionSlab &slab(SchedulerContext &context, TaskId task) {
         context.payload_per_core_[0][0].local_context.async_ctx.task_token = task;
         return context.deferred_slab_per_core_[0][0];
+    }
+    static void set_handshake_failed(SchedulerContext &context, bool v) {
+        context.handshake_failed_.store(v, std::memory_order_release);
+    }
+    static void set_clean_dispatch_completed(SchedulerContext &context, bool v) {
+        context.clean_dispatch_completed_.store(v, std::memory_order_release);
+    }
+    static void set_runtime_bound(SchedulerContext &context, bool v) {
+        context.runtime_bound_.store(v, std::memory_order_release);
+    }
+    static int32_t released_clean_count(const SchedulerContext &context) {
+        return context.released_clean_count_.load(std::memory_order_acquire);
+    }
+    static uint8_t retirement_state(const SchedulerContext &context, int32_t core_id) {
+        return __atomic_load_n(&context.core_exec_states_[core_id].retirement_state, __ATOMIC_ACQUIRE);
+    }
+    static constexpr uint8_t kReleasedStateMask = SchedulerContext::RETIREMENT_READY |
+                                                  SchedulerContext::RETIREMENT_REQUESTED |
+                                                  SchedulerContext::RETIREMENT_RELEASED;
+    static constexpr uint8_t kClaimedNotReleasedMask =
+        SchedulerContext::RETIREMENT_READY | SchedulerContext::RETIREMENT_REQUESTED;
+    static void set_completed(SchedulerContext &context, bool v) {
+        context.completed_.store(v, std::memory_order_release);
+    }
+    static void bind_header(SchedulerContext &context, SchedulerState &sched, SharedMemoryHeader &header) {
+        context.sched_ = &sched;
+        sched.sm_header = &header;
+        context.runtime_bound_.store(true, std::memory_order_release);
+    }
+    static int32_t retire_cores_wave(SchedulerContext &context, Runtime *runtime, const int32_t *ids, int32_t count) {
+        return context.retire_cores(runtime, ids, count, true);
+    }
+    static bool orch_retire_assist(const SchedulerContext &context) { return context.orch_retire_assist_; }
+    static uint32_t sched_retire_ready_mask(const SchedulerContext &context) {
+        return context.sched_retire_ready_mask_.load(std::memory_order_acquire);
+    }
+    static uint32_t aborted_bit() { return SchedulerContext::kOrchAssistAbortedBit; }
+    static void set_aborted_bit(SchedulerContext &context) {
+        context.sched_retire_ready_mask_.fetch_or(SchedulerContext::kOrchAssistAbortedBit, std::memory_order_acq_rel);
+    }
+    static void set_sched_ready_bit(SchedulerContext &context, int32_t thread_idx) {
+        context.sched_retire_ready_mask_.fetch_or(1u << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+    }
+    static void
+    handle_assist_abort_call(SchedulerContext &context, Runtime *runtime, uint32_t &adopted_mask, int32_t &rc) {
+        context.handle_assist_abort(runtime, adopted_mask, rc);
+    }
+    static void set_tracker_ready(SchedulerContext &context, int32_t t, bool v) {
+        context.tracker_ready_[t].store(v, std::memory_order_release);
+    }
+    static const int32_t *tracker_core_ids(const SchedulerContext &context, int thread) {
+        return context.core_trackers_[thread].core_ids();
+    }
+    static int32_t tracker_core_num(const SchedulerContext &context, int thread) {
+        return context.core_trackers_[thread].core_num();
+    }
+    static void
+    handshake_owned_clusters_call(SchedulerContext &context, Runtime *runtime, int32_t tidx, int32_t active_threads) {
+        context.handshake_owned_clusters(runtime, tidx, active_threads);
+    }
+    static void assign_own_clusters_call(SchedulerContext &context, Runtime *runtime, int32_t tidx) {
+        context.assign_own_clusters(runtime, tidx);
+    }
+    static LoopAction handle_orchestrator_exit_call(
+        SchedulerContext &context, int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t &task_count
+    ) {
+        return context.handle_orchestrator_exit(thread_idx, header, runtime, task_count);
     }
 #else
     static void fail_requeue(SchedulerContext &ctx, Runtime *runtime) {
@@ -296,6 +410,10 @@ public:
         context.core_trackers_[0].set_cluster(0, 0, 2, 3);
         context.core_trackers_[1].init(1);
         context.core_trackers_[1].set_cluster(0, 1, 4, 5);
+#ifdef PTO_ASYNC_WAIT_H
+        set_tracker_ready(context, 0, true);
+        set_tracker_ready(context, 1, true);
+#endif
     }
 #ifndef PTO_ASYNC_WAIT_H
     static void enable_graphs(SchedulerContext &context) {
@@ -317,15 +435,20 @@ protected:
     std::array<uint64_t, kCores> regs{};
 
     void SetUp() override {
+        active_test_cores = kCores;
         batches = 0;
         deadlines = 0;
         pause_open = false;
         open_paused = false;
         resume_open = false;
         silent_first_core = false;
-        for (int i = 0; i < kCores; ++i) {
+        for (int i = 0; i < PLATFORM_MAX_CORES; ++i) {
             opened[i] = 0;
             retired[i] = 0;
+            conditions[i] = 0;
+            expected_reports[i] = nullptr;
+        }
+        for (int i = 0; i < kCores; ++i) {
             regs[i] = i + 1;
         }
         runtime->set_worker_count(kCores);
@@ -339,7 +462,17 @@ protected:
         }
         SchedulerContextTestPeer::assign(*context);
     }
-#ifndef PTO_ASYNC_WAIT_H
+#ifdef PTO_ASYNC_WAIT_H
+    void TearDown() override {
+        on_retire_batch = nullptr;
+        on_retire_poll = nullptr;
+        on_retire_deadline = nullptr;
+        on_after_retire_poll = nullptr;
+        silent_core_id = -1;
+        mock_enroll_closing = false;
+        active_test_cores = kCores;
+    }
+#else
     void TearDown() override {
         exit_probe = nullptr;
         peer_dispatch_exits = {};
@@ -1278,6 +1411,7 @@ protected:
     void TearDown() override {
         on_report_flush = nullptr;
         on_report_invalidate = nullptr;
+        SchedulerRetirement::TearDown();
     }
 };
 
@@ -1548,3 +1682,1300 @@ TEST_F(SchedulerRetirement, MissingReportDoesNotTurnAcceptedRetirementIntoExitPr
         testing::ExitedWithCode(0), ""
     );
 }
+
+#ifdef PTO_ASYNC_WAIT_H
+TEST_F(SchedulerRetirement, EarlyRequestDuringOwnedHandshakeIsNotClobberedByCoreExecStateInit) {
+    SchedulerContextTestPeer::clear_ownership(*context);
+    pause_open = true;
+    std::thread publisher([&] {
+        ASSERT_TRUE(handshake_owned_only(*context, runtime.get(), 0, 0));
+        ASSERT_TRUE(handshake_owned_only(*context, runtime.get(), 1, 0));
+    });
+    struct PublisherGuard {
+        std::thread *t;
+        ~PublisherGuard() {
+            {
+                std::scoped_lock lock(init_mutex);
+                pause_open = false;
+                resume_open = true;
+            }
+            init_cv.notify_all();
+            if (t && t->joinable()) t->join();
+        }
+    } publisher_guard{&publisher};
+    bool reached = false;
+    {
+        std::unique_lock<std::mutex> lock(init_mutex);
+        reached = init_cv.wait_for(lock, std::chrono::seconds(5), [] {
+            return open_paused;
+        });
+    }
+    ASSERT_TRUE(reached);
+    EXPECT_EQ(request_all(), 0);
+    {
+        std::scoped_lock lock(init_mutex);
+        resume_open = true;
+    }
+    init_cv.notify_all();
+    publisher.join();
+
+    ASSERT_TRUE(assign_owned(*context, runtime.get(), 0, 0));
+    ASSERT_TRUE(assign_owned(*context, runtime.get(), 1, 0));
+    expect_once();
+    EXPECT_TRUE(context->active_workers_clean_invalidated());
+}
+
+class CoopRetirement72 : public testing::Test {
+protected:
+    static constexpr int kTotalCores = 72;
+    std::unique_ptr<SchedulerContext> context = std::make_unique<SchedulerContext>();
+    std::unique_ptr<Runtime> runtime = std::make_unique<Runtime>();
+    std::array<uint64_t, kTotalCores> regs{};
+
+    void SetUp() override {
+        active_test_cores = kTotalCores;
+        batches = 0;
+        deadlines = 0;
+        pause_open = false;
+        open_paused = false;
+        resume_open = false;
+        silent_first_core = false;
+        silent_core_id = -1;
+        on_report_invalidate = nullptr;
+        on_retire_batch = nullptr;
+        on_retire_poll = nullptr;
+        on_retire_deadline = nullptr;
+        on_after_retire_poll = nullptr;
+        mock_enroll_closing = false;
+        for (int i = 0; i < PLATFORM_MAX_CORES; ++i) {
+            opened[i] = 0;
+            retired[i] = 0;
+            conditions[i] = 0;
+            expected_reports[i] = nullptr;
+        }
+        setup_run(/*aicpu_threads=*/4, /*sched_threads=*/3, /*worker_count=*/kTotalCores, /*serial_orch=*/false);
+    }
+
+    void TearDown() override {
+        on_report_invalidate = nullptr;
+        on_retire_batch = nullptr;
+        on_retire_poll = nullptr;
+        on_retire_deadline = nullptr;
+        on_after_retire_poll = nullptr;
+        mock_enroll_closing = false;
+        silent_core_id = -1;
+        active_test_cores = kCores;
+    }
+
+    void setup_run(
+        int32_t aicpu_threads, int32_t sched_threads, int32_t worker_count, bool serial_orch,
+        bool clean_dispatch = true, bool runtime_bound = true
+    ) {
+        active_test_cores = worker_count;
+        for (int i = 0; i < worker_count; ++i) {
+            regs[i] = i + 1;
+            opened[i] = 0;
+            retired[i] = 0;
+        }
+        runtime->set_worker_count(worker_count);
+        runtime->dev.serial_orch_sched = serial_orch;
+        ASSERT_EQ(
+            context->pre_handshake_init(
+                runtime.get(), aicpu_threads, sched_threads, reinterpret_cast<uint64_t>(regs.data())
+            ),
+            0
+        );
+        SchedulerContextTestPeer::set_clean_dispatch_completed(*context, clean_dispatch);
+        SchedulerContextTestPeer::set_runtime_bound(*context, runtime_bound);
+        const int32_t aic_n = worker_count / 3;
+        for (int i = 0; i < worker_count; ++i) {
+            auto &handshake = runtime->get_workers()[i];
+            expected_reports[i] = &handshake;
+            handshake.physical_core_id = i;
+            handshake.core_type = i < aic_n ? CoreType::AIC : CoreType::AIV;
+            handshake.aicore_done = 1;
+        }
+    }
+
+    void handshake_schedulers(int sched_threads) {
+        for (int s = 0; s < sched_threads; ++s) {
+            SchedulerContextTestPeer::handshake_owned_clusters_call(*context, runtime.get(), s, sched_threads);
+            SchedulerContextTestPeer::assign_own_clusters_call(*context, runtime.get(), s);
+        }
+    }
+};
+
+TEST_F(CoopRetirement72, StreamsDonatedCoresAsEachSchedulerArrives) {
+    handshake_schedulers(3);
+    ASSERT_TRUE(SchedulerContextTestPeer::orch_retire_assist(*context));
+
+    std::vector<int32_t> expected_s0_donated;
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    ASSERT_EQ(SchedulerContextTestPeer::tracker_core_num(*context, 0), 24);
+    for (int i = 18; i < 24; ++i)
+        expected_s0_donated.push_back(s0_cores[i]);
+    std::sort(expected_s0_donated.begin(), expected_s0_donated.end());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<std::thread::id> orch_tid{};
+    std::vector<std::vector<int32_t>> orch_batches;
+    std::vector<int32_t> sched0_cores;
+    std::vector<bool> observed_wave_closes;
+    bool s0_donated_done = false;
+
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        std::vector<int32_t> batch;
+        batch.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            batch.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        observed_wave_closes.push_back(wave_close);
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_batches.push_back(batch);
+            std::vector<int32_t> sorted = batch;
+            std::sort(sorted.begin(), sorted.end());
+            if (sorted == expected_s0_donated) {
+                s0_donated_done = true;
+                cv.notify_all();
+            }
+        } else if (sched0_cores.empty()) {
+            sched0_cores = batch;
+        }
+    };
+
+    std::promise<void> orch_started;
+    std::atomic<int32_t> rc3{-1};
+    std::thread orch([&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        rc3.store(context->shutdown(3, runtime.get()), std::memory_order_release);
+    });
+    struct OrchGuard {
+        SchedulerContext *ctx;
+        std::thread *t;
+        ~OrchGuard() {
+            if (t && t->joinable()) {
+                SchedulerContextTestPeer::set_handshake_failed(*ctx, true);
+                t->join();
+            }
+        }
+    } orch_guard{context.get(), &orch};
+    orch_started.get_future().wait();
+
+    // Only scheduler 0 enters shutdown: thread 3 must adopt and retire its 6
+    // donated cores immediately without waiting for schedulers 1 and 2.
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(3), [&] {
+            return s0_donated_done;
+        }));
+        EXPECT_EQ(sched0_cores.size(), 18u);
+        EXPECT_EQ(orch_batches.size(), 1u);
+    }
+
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), 0);
+    orch.join();
+    EXPECT_EQ(rc3.load(std::memory_order_acquire), 0);
+
+    ASSERT_FALSE(observed_wave_closes.empty());
+    for (bool wc : observed_wave_closes) {
+        EXPECT_TRUE(wc);
+    }
+    size_t orch_total = 0;
+    for (const auto &b : orch_batches)
+        orch_total += b.size();
+    EXPECT_EQ(orch_total, 18u);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, AICORE_POST_CLOSE_RELEASE) << "core " << i;
+    }
+    EXPECT_TRUE(context->active_workers_clean_invalidated());
+}
+
+TEST_F(CoopRetirement72, AbortOnFatalShutdownNoDeadlockAndNoOrphan) {
+    handshake_schedulers(3);
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<std::thread::id> orch_tid{};
+    bool s0_adopted = false;
+    std::vector<bool> pre_abort_waves;
+    std::vector<bool> post_abort_waves;
+    bool in_post_abort = false;
+
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool wave_close) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (in_post_abort) {
+            post_abort_waves.push_back(wave_close);
+        } else {
+            pre_abort_waves.push_back(wave_close);
+        }
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire) && count == 6) {
+            s0_adopted = true;
+            cv.notify_all();
+        }
+    };
+
+    std::promise<void> orch_started;
+    auto orch_future = std::async(std::launch::async, [&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        return context->shutdown(3, runtime.get());
+    });
+    struct OrchFutureGuard {
+        SchedulerContext *ctx;
+        std::future<int32_t> *fut;
+        ~OrchFutureGuard() {
+            if (fut && fut->valid()) {
+                SchedulerContextTestPeer::set_handshake_failed(*ctx, true);
+                fut->wait();
+            }
+        }
+    } orch_guard{context.get(), &orch_future};
+    orch_started.get_future().wait();
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(3), [&] {
+            return s0_adopted;
+        }));
+        in_post_abort = true;
+    }
+
+    // Trigger emergency shutdown while schedulers 1 and 2 have not set ready bits.
+    SchedulerContextTestPeer::emergency(*context, runtime.get());
+    ASSERT_EQ(orch_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(orch_future.get(), 0);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0u
+    );
+
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), 0);
+    ASSERT_EQ(pre_abort_waves.size(), 2u);
+    EXPECT_TRUE(pre_abort_waves[0]);
+    EXPECT_TRUE(pre_abort_waves[1]);
+    ASSERT_FALSE(post_abort_waves.empty());
+    for (bool wc : post_abort_waves) {
+        EXPECT_FALSE(wc);
+    }
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, HandshakeFailedAndLateSchedulerKeepAllCoresCovered) {
+    // Case A: orchestrator observes handshake_failed_, sets aborted bit, and
+    // exits; late scheduler 0 sees aborted bit and retires all 24 of its cores.
+    handshake_schedulers(3);
+    SchedulerContextTestPeer::set_handshake_failed(*context, true);
+    EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0u
+    );
+
+    std::vector<int32_t> late_batch;
+    bool late_wave_close = true;
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        late_wave_close = wave_close;
+        for (size_t i = 0; i < count; ++i)
+            late_batch.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+    };
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(late_batch.size(), 24u);
+    EXPECT_FALSE(late_wave_close);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    for (int i = 0; i < 24; ++i) {
+        EXPECT_EQ(retired[s0_cores[i]].load(), 1);
+    }
+
+    // Case B: scheduler 0 sets its ready bit and retires 18 cores before
+    // handshake_failed_ is observed; orchestrator adopts straggler bit 0.
+    setup_run(4, 3, kTotalCores, false);
+    handshake_schedulers(3);
+    std::vector<int32_t> sched0_owned, orch_straggler;
+    bool sched0_wave = false;
+    bool straggler_wave = true;
+    bool recording_orch = false;
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        auto &dst = recording_orch ? orch_straggler : sched0_owned;
+        (recording_orch ? straggler_wave : sched0_wave) = wave_close;
+        for (size_t i = 0; i < count; ++i)
+            dst.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+    };
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(sched0_owned.size(), 18u);
+    EXPECT_TRUE(sched0_wave);
+
+    SchedulerContextTestPeer::set_handshake_failed(*context, true);
+    recording_orch = true;
+    EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+    EXPECT_EQ(orch_straggler.size(), 6u);
+    EXPECT_FALSE(straggler_wave);
+    const int32_t *s0_cores_b = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    for (int i = 0; i < 24; ++i) {
+        EXPECT_EQ(retired[s0_cores_b[i]].load(), 1);
+    }
+
+    // Case C: scheduler 0 arrives with neither fatal_shutdown_started_ nor
+    // handshake_failed_ visible locally, yet observes kOrchAssistAbortedBit
+    // returned from fetch_or and falls back to all 24 cores with wave_close == false.
+    setup_run(4, 3, kTotalCores, false);
+    handshake_schedulers(3);
+    SchedulerContextTestPeer::set_aborted_bit(*context);
+    std::vector<int32_t> abort_race_batch;
+    bool abort_race_wave = true;
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        abort_race_wave = wave_close;
+        for (size_t i = 0; i < count; ++i)
+            abort_race_batch.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+    };
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(abort_race_batch.size(), 24u);
+    EXPECT_FALSE(abort_race_wave);
+    const int32_t *s0_cores_c = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    for (int i = 0; i < 24; ++i) {
+        EXPECT_EQ(retired[s0_cores_c[i]].load(), 1);
+    }
+}
+
+TEST_F(CoopRetirement72, HandleAssistAbortAdoptsStragglerBitAndSetsAbortedBit) {
+    handshake_schedulers(3);
+    std::vector<int32_t> straggler_cores;
+    bool straggler_wave = true;
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        straggler_wave = wave_close;
+        for (size_t i = 0; i < count; ++i)
+            straggler_cores.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+    };
+
+    // Scheduler 0 sets its ready bit after the assistant's empty-ready load and
+    // before handle_assist_abort executes fetch_or(kOrchAssistAbortedBit).
+    SchedulerContextTestPeer::set_sched_ready_bit(*context, 0);
+    uint32_t adopted_mask = 0;
+    int32_t rc = 0;
+    SchedulerContextTestPeer::handle_assist_abort_call(*context, runtime.get(), adopted_mask, rc);
+    EXPECT_EQ(rc, 0);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0U
+    );
+    EXPECT_EQ(adopted_mask, 1u);
+    EXPECT_FALSE(straggler_wave);
+    EXPECT_EQ(straggler_cores.size(), 6u);
+
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    std::vector<int32_t> expected_s0_donated(s0_cores + 18, s0_cores + 24);
+    std::sort(straggler_cores.begin(), straggler_cores.end());
+    std::sort(expected_s0_donated.begin(), expected_s0_donated.end());
+    EXPECT_EQ(straggler_cores, expected_s0_donated);
+    for (int id : expected_s0_donated)
+        EXPECT_EQ(retired[id].load(), 1);
+
+    // Subsequent scheduler 1 arrival observes aborted bit and falls back to 24 cores.
+    straggler_cores.clear();
+    straggler_wave = true;
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_FALSE(straggler_wave);
+    EXPECT_EQ(straggler_cores.size(), 24u);
+}
+
+TEST_F(CoopRetirement72, SchedErrorCompletedDisablesWaveCloseAndExitsAssistantWithoutDeadlock) {
+    auto verify_error_precedence = [&](bool use_orch_error, int32_t err_code) {
+        for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
+            retired[i] = 0;
+        setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/true);
+        handshake_schedulers(3);
+
+        auto sched_state = std::make_unique<SchedulerState>();
+        SharedMemoryHeader sm_header{};
+        if (use_orch_error) {
+            sm_header.orch_error_code.store(err_code, std::memory_order_release);
+        } else {
+            sm_header.sched_error_code.store(err_code, std::memory_order_release);
+        }
+        SchedulerContextTestPeer::bind_header(*context, *sched_state, sm_header);
+        SchedulerContextTestPeer::set_completed(*context, true);
+
+        std::mutex mu;
+        std::vector<bool> observed_waves;
+        on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+            std::lock_guard<std::mutex> lock(mu);
+            observed_waves.push_back(wave_close);
+        };
+
+        // Start ONLY the orchestrator assistant (withholding all 3 donors):
+        // it must observe the error despite clean_dispatch_completed == true and
+        // exit cleanly with kOrchAssistAbortedBit published.
+        EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+        EXPECT_NE(
+            SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0U
+        );
+
+        // Late scheduler arrivals fall back to 24 cores each with wave_close == false.
+        for (int t = 0; t < 3; ++t) {
+            EXPECT_EQ(context->shutdown(t, runtime.get()), 0);
+        }
+
+        EXPECT_FALSE(observed_waves.empty());
+        for (bool wc : observed_waves)
+            EXPECT_FALSE(wc);
+        for (int i = 0; i < kTotalCores; ++i)
+            EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+        context->deinit();
+    };
+
+    verify_error_precedence(/*use_orch_error=*/false, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    verify_error_precedence(/*use_orch_error=*/true, SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT);
+}
+
+TEST_F(CoopRetirement72, PriorRetirementErrorAndPreAdmissionAbortDisableWaveClose) {
+    // (a) Prior retirement_error_ forces subsequent batches to wave_close == false
+    // and exits the assistant even when clean_dispatch_completed == true.
+    setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/true);
+    handshake_schedulers(3);
+    silent_first_core = true;
+    std::vector<bool> s0_waves;
+    on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+        s0_waves.push_back(wave_close);
+    };
+    EXPECT_EQ(context->shutdown(0, runtime.get()), -1);
+    EXPECT_EQ(context->retirement_error(), -1);
+    EXPECT_EQ(s0_waves.size(), 1u);
+    EXPECT_TRUE(s0_waves[0]);
+
+    silent_first_core = false;
+    std::vector<bool> followup_waves;
+    on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+        followup_waves.push_back(wave_close);
+    };
+    EXPECT_EQ(context->shutdown(3, runtime.get()), -1);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0U
+    );
+    EXPECT_EQ(context->shutdown(1, runtime.get()), -1);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), -1);
+    EXPECT_EQ(followup_waves.size(), 3u);  // straggler s0 donated + s1(24) + s2(24)
+    for (bool wc : followup_waves)
+        EXPECT_FALSE(wc);
+    context->deinit();
+
+    // (b) Pre-admission abort revalidation in retire_claimed_cores() drops wave_close.
+    setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/true);
+    handshake_schedulers(3);
+    SchedulerContextTestPeer::set_handshake_failed(*context, true);
+    bool preadmission_wave = true;
+    on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+        preadmission_wave = wave_close;
+    };
+    const int32_t pair[2] = {0, 1};
+    EXPECT_EQ(SchedulerContextTestPeer::retire_cores_wave(*context, runtime.get(), pair, 2), 0);
+    EXPECT_FALSE(preadmission_wave);
+    context->deinit();
+}
+
+TEST_F(CoopRetirement72, AbortDuringConcurrentCoopShutdownRetiresEveryCoreExactlyOnce) {
+    for (int iter = 0; iter < 20; ++iter) {
+        setup_run(4, 3, kTotalCores, false);
+        handshake_schedulers(3);
+
+        std::promise<void> first_batch_started;
+        auto first_batch_future = first_batch_started.get_future();
+        std::promise<void> emergency_finished;
+        auto emergency_finished_future = emergency_finished.get_future().share();
+        std::atomic<bool> emergency_signaled{false};
+        on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool) {
+            if (!emergency_signaled.exchange(true, std::memory_order_acq_rel)) {
+                first_batch_started.set_value();
+                EXPECT_EQ(emergency_finished_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            }
+        };
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> participants;
+        participants.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            participants.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                EXPECT_EQ(context->shutdown(t, runtime.get()), 0);
+            });
+        }
+        std::thread aborter([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            EXPECT_EQ(first_batch_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            SchedulerContextTestPeer::emergency(*context, runtime.get());
+            emergency_finished.set_value();
+        });
+
+        while (ready.load(std::memory_order_acquire) < 5)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+
+        for (auto &th : participants)
+            th.join();
+        aborter.join();
+        on_retire_batch = nullptr;
+
+        for (int i = 0; i < kTotalCores; ++i) {
+            EXPECT_EQ(retired[i].load(), 1) << "iter " << iter << " core " << i;
+        }
+        context->deinit();
+    }
+}
+
+TEST_F(CoopRetirement72, DisabledForSerialSubChipAndNon4ThreadLayouts) {
+    // 1. serial_orch_sched = true
+    setup_run(4, 3, kTotalCores, true);
+    EXPECT_FALSE(SchedulerContextTestPeer::orch_retire_assist(*context));
+    EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+
+    // 2. Sub-chip core count (36 cores < 72)
+    setup_run(4, 3, 36, false);
+    EXPECT_FALSE(SchedulerContextTestPeer::orch_retire_assist(*context));
+    EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+
+    // 3. Non-4-thread layout (aicpu_thread_num = 2, sched_thread_num = 1)
+    setup_run(2, 1, 36, false);
+    EXPECT_FALSE(SchedulerContextTestPeer::orch_retire_assist(*context));
+    handshake_schedulers(1);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    for (int i = 0; i < 36; ++i) {
+        EXPECT_EQ(retired[i].load(), 1);
+    }
+}
+
+TEST_F(CoopRetirement72, SilentFirstBatchEnrollsLaterDonorsInSingleCall) {
+    handshake_schedulers(3);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    ASSERT_EQ(SchedulerContextTestPeer::tracker_core_num(*context, 0), 24);
+    silent_core_id = s0_cores[18];
+
+    deadlines.store(0, std::memory_order_release);
+    batches.store(0, std::memory_order_release);
+    std::atomic<std::thread::id> orch_tid{};
+    std::promise<void> orch_waiting;
+    std::promise<void> donors_ready;
+    auto donors_ready_future = donors_ready.get_future().share();
+    int orch_calls = 0;
+    size_t orch_final_count = 0;
+    int orch_released_count = 0;
+
+    std::mutex inv_mu;
+    std::vector<const void *> invalidated_ptrs;
+    on_report_invalidate = [&](const void *const *ptrs, size_t cnt, size_t bytes_per_range) {
+        EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+        std::lock_guard<std::mutex> lock(inv_mu);
+        invalidated_ptrs.insert(invalidated_ptrs.end(), ptrs, ptrs + cnt);
+    };
+    on_retire_poll = [&](AicoreExitTarget *, size_t &count, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            EXPECT_EQ(count, 6u);
+            orch_waiting.set_value();
+            EXPECT_EQ(donors_ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *released_arr, bool) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            ++orch_calls;
+            orch_final_count = count;
+            for (size_t i = 0; i < count; ++i) {
+                if (released_arr[i]) ++orch_released_count;
+            }
+        }
+    };
+
+    std::atomic<int32_t> rc3{0};
+    std::promise<void> orch_started;
+    std::thread orch([&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        rc3.store(context->shutdown(3, runtime.get()), std::memory_order_release);
+    });
+    orch_started.get_future().wait();
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(orch_waiting.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), 0);
+    donors_ready.set_value();
+    orch.join();
+
+    EXPECT_EQ(rc3.load(std::memory_order_acquire), -1);
+    EXPECT_EQ(context->retirement_error(), -1);
+    EXPECT_EQ(orch_calls, 1);
+    EXPECT_EQ(orch_final_count, 18u);
+    EXPECT_EQ(orch_released_count, 17);
+    // 3 scheduler batches + 1 initial orchestrator batch + 1 dynamic enrollment deadline.
+    EXPECT_EQ(deadlines.load(std::memory_order_acquire), 5);
+    EXPECT_EQ(batches.load(std::memory_order_acquire), 4);
+    EXPECT_FALSE(context->active_workers_clean_invalidated());
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+    EXPECT_EQ(runtime->get_teardown_gates()[silent_core_id].post_close_release, 0U);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(*context), 71);
+    for (int i = 0; i < kTotalCores; ++i) {
+        const void *report_ptr = &runtime->get_workers()[i];
+        const void *gate_ptr = &runtime->get_teardown_gates()[i];
+        const bool inv_report =
+            std::find(invalidated_ptrs.begin(), invalidated_ptrs.end(), report_ptr) != invalidated_ptrs.end();
+        const bool inv_gate =
+            std::find(invalidated_ptrs.begin(), invalidated_ptrs.end(), gate_ptr) != invalidated_ptrs.end();
+        if (i == silent_core_id) {
+            EXPECT_EQ(
+                SchedulerContextTestPeer::retirement_state(*context, i),
+                SchedulerContextTestPeer::kClaimedNotReleasedMask
+            ) << "core "
+              << i;
+            EXPECT_EQ(runtime->get_workers()[i].aicore_done, 1) << "core " << i;
+            EXPECT_FALSE(inv_report) << "core " << i;
+            EXPECT_FALSE(inv_gate) << "core " << i;
+        } else {
+            EXPECT_EQ(
+                SchedulerContextTestPeer::retirement_state(*context, i), SchedulerContextTestPeer::kReleasedStateMask
+            ) << "core "
+              << i;
+            EXPECT_EQ(runtime->get_workers()[i].aicore_done, 0) << "core " << i;
+            EXPECT_TRUE(inv_report) << "core " << i;
+            EXPECT_TRUE(inv_gate) << "core " << i;
+        }
+    }
+}
+
+TEST_F(CoopRetirement72, DynamicEnrollmentCleanSuccessInvalidatesAndReleasesAll72Cores) {
+    handshake_schedulers(3);
+
+    deadlines.store(0, std::memory_order_release);
+    batches.store(0, std::memory_order_release);
+    std::atomic<std::thread::id> orch_tid{};
+    std::promise<void> orch_waiting;
+    std::promise<void> donors_ready;
+    auto donors_ready_future = donors_ready.get_future().share();
+    int orch_calls = 0;
+    size_t orch_final_count = 0;
+    std::mutex inv_mu;
+    std::vector<const void *> invalidated_ptrs;
+
+    on_report_invalidate = [&](const void *const *ptrs, size_t cnt, size_t bytes_per_range) {
+        EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+        std::lock_guard<std::mutex> lock(inv_mu);
+        invalidated_ptrs.insert(invalidated_ptrs.end(), ptrs, ptrs + cnt);
+    };
+    on_retire_poll = [&](AicoreExitTarget *, size_t &count, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            EXPECT_EQ(count, 6u);
+            orch_waiting.set_value();
+            EXPECT_EQ(donors_ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            ++orch_calls;
+            orch_final_count = count;
+        }
+    };
+
+    std::atomic<int32_t> rc3{-1};
+    std::promise<void> orch_started;
+    std::thread orch([&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        rc3.store(context->shutdown(3, runtime.get()), std::memory_order_release);
+    });
+    orch_started.get_future().wait();
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(orch_waiting.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), 0);
+    donors_ready.set_value();
+    orch.join();
+
+    EXPECT_EQ(rc3.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(context->retirement_error(), 0);
+    EXPECT_EQ(orch_calls, 1);
+    EXPECT_EQ(orch_final_count, 18u);
+    EXPECT_EQ(deadlines.load(std::memory_order_acquire), 5);
+    EXPECT_EQ(batches.load(std::memory_order_acquire), 4);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(*context), 72);
+    EXPECT_TRUE(context->active_workers_clean_invalidated());
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+        EXPECT_EQ(SchedulerContextTestPeer::retirement_state(*context, i), SchedulerContextTestPeer::kReleasedStateMask)
+            << "core " << i;
+        EXPECT_EQ(runtime->get_workers()[i].aicore_done, 0) << "core " << i;
+        const void *report_ptr = &runtime->get_workers()[i];
+        const void *gate_ptr = &runtime->get_teardown_gates()[i];
+        EXPECT_NE(std::find(invalidated_ptrs.begin(), invalidated_ptrs.end(), report_ptr), invalidated_ptrs.end())
+            << "core " << i;
+        EXPECT_NE(std::find(invalidated_ptrs.begin(), invalidated_ptrs.end(), gate_ptr), invalidated_ptrs.end())
+            << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, AbortMidWaitLatchesAbortedBitAndEnrollsStragglerUnderSameCall) {
+    handshake_schedulers(3);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    silent_core_id = s0_cores[18];
+
+    deadlines.store(0, std::memory_order_release);
+    std::atomic<std::thread::id> orch_tid{};
+    std::promise<void> orch_waiting;
+    std::promise<void> abort_ready;
+    auto abort_ready_future = abort_ready.get_future().share();
+    int orch_calls = 0;
+    size_t orch_final_count = 0;
+    bool orch_effective_wave = true;
+
+    std::mutex inv_mu;
+    std::vector<const void *> invalidated_ptrs;
+    on_report_invalidate = [&](const void *const *ptrs, size_t cnt, size_t bytes_per_range) {
+        EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+        std::lock_guard<std::mutex> lock(inv_mu);
+        invalidated_ptrs.insert(invalidated_ptrs.end(), ptrs, ptrs + cnt);
+    };
+    on_retire_poll = [&](AicoreExitTarget *, size_t &count, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            EXPECT_EQ(count, 6u);
+            orch_waiting.set_value();
+            EXPECT_EQ(abort_ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool effective_wave) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            ++orch_calls;
+            orch_final_count = count;
+            orch_effective_wave = effective_wave;
+        }
+    };
+
+    std::atomic<int32_t> rc3{0};
+    std::promise<void> orch_started;
+    std::thread orch([&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        rc3.store(context->shutdown(3, runtime.get()), std::memory_order_release);
+    });
+    orch_started.get_future().wait();
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(orch_waiting.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    SchedulerContextTestPeer::set_sched_ready_bit(*context, 1);
+    SchedulerContextTestPeer::set_handshake_failed(*context, true);
+    abort_ready.set_value();
+    orch.join();
+
+    EXPECT_EQ(rc3.load(std::memory_order_acquire), -1);
+    EXPECT_EQ(orch_calls, 1);
+    EXPECT_EQ(orch_final_count, 12u);
+    EXPECT_FALSE(orch_effective_wave);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0u
+    );
+    // Scheduler 2 has not retired yet and must observe ABORTED_BIT, retiring all 24 cores.
+    EXPECT_EQ(context->shutdown(2, runtime.get()), -1);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), -1);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, PostAbortReadyBitIsNotAdoptedBySubsequentEnrollmentPoll) {
+    handshake_schedulers(3);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    silent_core_id = s0_cores[18];
+
+    std::atomic<std::thread::id> orch_tid{};
+    std::promise<void> orch_waiting;
+    std::promise<void> abort_ready;
+    auto abort_ready_future = abort_ready.get_future().share();
+    size_t post_abort_added = 999;
+    size_t orch_final_count = 0;
+
+    on_retire_poll = [&](AicoreExitTarget *, size_t &, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_waiting.set_value();
+            EXPECT_EQ(abort_ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    };
+    on_after_retire_poll = [&](AicoreExitTarget *targets_buf, size_t &count, const AicoreExitReadiness &readiness) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            // Poll 1 already latched abort and adopted Scheduler 1 (count == 12).
+            // Scheduler 2 now publishes its ready bit after ABORTED_BIT was set;
+            // a subsequent poll_donated_enrollment must return 0.
+            SchedulerContextTestPeer::set_sched_ready_bit(*context, 2);
+            AicoreExitEnrollOut post_abort_out{0, false, false};
+            post_abort_added = readiness.enroll.poll(
+                readiness.enroll.context, targets_buf, count, readiness.enroll.capacity - count, false, &post_abort_out
+            );
+            EXPECT_TRUE(post_abort_out.stop_enroll);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_final_count = count;
+        }
+    };
+
+    std::atomic<int32_t> rc3{0};
+    std::promise<void> orch_started;
+    std::thread orch([&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        rc3.store(context->shutdown(3, runtime.get()), std::memory_order_release);
+    });
+    orch_started.get_future().wait();
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(orch_waiting.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    SchedulerContextTestPeer::set_sched_ready_bit(*context, 1);
+    SchedulerContextTestPeer::set_handshake_failed(*context, true);
+    abort_ready.set_value();
+    orch.join();
+
+    EXPECT_EQ(rc3.load(std::memory_order_acquire), -1);
+    EXPECT_EQ(post_abort_added, 0u);
+    EXPECT_EQ(orch_final_count, 12u);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), -1);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), -1);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, TimeoutClosingPollLatchesAbortedBitAndGivesStragglerFreshDeadline) {
+    handshake_schedulers(3);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    const int32_t *s1_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 1);
+    silent_core_id = s0_cores[18];
+
+    deadlines.store(100, std::memory_order_release);
+    std::atomic<std::thread::id> orch_tid{};
+    std::vector<uint64_t> orch_deadlines;
+    size_t orch_final_count = 0;
+    int orch_calls = 0;
+    bool orch_effective_wave = true;
+
+    on_retire_poll = [&](AicoreExitTarget *, size_t &, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            mock_enroll_closing = true;
+            SchedulerContextTestPeer::set_sched_ready_bit(*context, 1);
+        }
+    };
+    on_retire_deadline = [&](uint64_t d) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_deadlines.push_back(d);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool effective_wave) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            ++orch_calls;
+            orch_final_count = count;
+            orch_effective_wave = effective_wave;
+        }
+    };
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+    EXPECT_EQ(context->shutdown(3, runtime.get()), -1);
+    EXPECT_EQ(orch_calls, 1);
+    ASSERT_EQ(orch_deadlines.size(), 2u);
+    EXPECT_GT(orch_deadlines[1], orch_deadlines[0]);
+    EXPECT_EQ(orch_final_count, 12u);
+    EXPECT_FALSE(orch_effective_wave);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0U
+    );
+    for (int i = 18; i < 24; ++i) {
+        EXPECT_EQ(runtime->get_teardown_gates()[s1_cores[i]].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    }
+    EXPECT_EQ(runtime->get_teardown_gates()[silent_core_id].post_close_release, 0U);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), -1);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), -1);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, SingleSweepTimeoutFallbackGivesBoundaryStragglerFreshDeadline) {
+    handshake_schedulers(3);
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    const int32_t *s1_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 1);
+    silent_core_id = s0_cores[18];
+    mock_enroll_closing = false;
+
+    deadlines.store(100, std::memory_order_release);
+    std::atomic<std::thread::id> orch_tid{};
+    std::vector<uint64_t> orch_deadlines;
+    std::vector<size_t> orch_counts;
+    bool injected_boundary_straggler = false;
+
+    on_retire_poll = [&](AicoreExitTarget *, size_t &, const AicoreExitReadiness &) {};
+    on_after_retire_poll = [&](AicoreExitTarget *, size_t &, const AicoreExitReadiness &) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire) && !injected_boundary_straggler) {
+            injected_boundary_straggler = true;
+            // Published after the last enrollment poll of batch 0 returned 0,
+            // before batch 0 exits with timeout (-1).
+            SchedulerContextTestPeer::set_sched_ready_bit(*context, 1);
+        }
+    };
+    on_retire_deadline = [&](uint64_t d) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_deadlines.push_back(d);
+        }
+    };
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            orch_counts.push_back(count);
+        }
+    };
+
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+    EXPECT_EQ(context->shutdown(3, runtime.get()), -1);
+    ASSERT_EQ(orch_deadlines.size(), 2u);
+    EXPECT_GT(orch_deadlines[1], orch_deadlines[0]);
+    EXPECT_EQ(deadlines.load(std::memory_order_acquire), 103);
+    ASSERT_EQ(orch_counts.size(), 2u);
+    EXPECT_EQ(orch_counts[0], 6u);
+    EXPECT_EQ(orch_counts[1], 6u);
+    for (int i = 18; i < 24; ++i) {
+        EXPECT_EQ(runtime->get_teardown_gates()[s1_cores[i]].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    }
+    EXPECT_EQ(context->shutdown(1, runtime.get()), -1);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), -1);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+}
+
+TEST_F(CoopRetirement72, AssistantWatchdogTimeoutFallsBackWithoutDeadlockOrError) {
+    struct TimeoutResetGuard {
+        ~TimeoutResetGuard() { set_scheduler_timeout_ms(0); }
+    } timeout_guard;
+    set_scheduler_timeout_ms(10);
+
+    handshake_schedulers(3);
+    auto sched_state = std::make_unique<SchedulerState>();
+    SharedMemoryHeader sm_header{};
+    SchedulerContextTestPeer::bind_header(*context, *sched_state, sm_header);
+
+    const int32_t *s0_cores = SchedulerContextTestPeer::tracker_core_ids(*context, 0);
+    ASSERT_EQ(SchedulerContextTestPeer::tracker_core_num(*context, 0), 24);
+    std::vector<int32_t> expected_s0_donated(s0_cores + 18, s0_cores + 24);
+    std::sort(expected_s0_donated.begin(), expected_s0_donated.end());
+
+    std::atomic<std::thread::id> orch_tid{};
+    std::vector<int32_t> sched0_counts;
+    std::vector<int32_t> orch_donated_cores;
+    std::vector<int32_t> late_counts;
+    std::vector<bool> late_waves;
+    std::atomic<bool> capture_late{false};
+    const std::thread::id main_tid = std::this_thread::get_id();
+    on_retire_batch = [&](const AicoreExitTarget *targets, size_t count, const bool *, bool wave_close) {
+        if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+            for (size_t i = 0; i < count; ++i)
+                orch_donated_cores.push_back(static_cast<int32_t>(targets[i].reg_addr - 1));
+        } else if (capture_late.load(std::memory_order_acquire) && std::this_thread::get_id() == main_tid) {
+            late_counts.push_back(static_cast<int32_t>(count));
+            late_waves.push_back(wave_close);
+        } else if (std::this_thread::get_id() == main_tid) {
+            sched0_counts.push_back(static_cast<int32_t>(count));
+        }
+    };
+
+    // Scheduler 0 runs FIRST and donates its trailing 6 cores while retiring 18,
+    // proving the assistant adopts and retires batch 0 before timing out while
+    // waiting for schedulers 1 and 2 (with zero error flags).
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    ASSERT_EQ(sched0_counts.size(), 1u);
+    EXPECT_EQ(sched0_counts[0], 18);
+
+    std::promise<void> orch_started;
+    auto orch_future = std::async(std::launch::async, [&] {
+        orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+        orch_started.set_value();
+        return context->shutdown(3, runtime.get());
+    });
+    struct OrchWatchdogGuard {
+        SchedulerContext *ctx;
+        std::future<int32_t> *fut;
+        ~OrchWatchdogGuard() {
+            if (fut && fut->valid()) {
+                SchedulerContextTestPeer::set_handshake_failed(*ctx, true);
+                fut->wait();
+            }
+        }
+    } orch_guard{context.get(), &orch_future};
+    orch_started.get_future().wait();
+
+    ASSERT_EQ(orch_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(orch_future.get(), 0);
+    EXPECT_EQ(context->retirement_error(), 0);
+    EXPECT_NE(
+        SchedulerContextTestPeer::sched_retire_ready_mask(*context) & SchedulerContextTestPeer::aborted_bit(), 0U
+    );
+    std::sort(orch_donated_cores.begin(), orch_donated_cores.end());
+    EXPECT_EQ(orch_donated_cores, expected_s0_donated);
+
+    capture_late.store(true, std::memory_order_release);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(2, runtime.get()), 0);
+    ASSERT_EQ(late_counts.size(), 2u);
+    EXPECT_EQ(late_counts[0], 24);
+    EXPECT_EQ(late_counts[1], 24);
+    EXPECT_FALSE(late_waves[0]);
+    EXPECT_FALSE(late_waves[1]);
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, AICORE_POST_CLOSE_RELEASE) << "core " << i;
+    }
+    EXPECT_TRUE(context->active_workers_clean_invalidated());
+}
+
+TEST_F(CoopRetirement72, CleanDispatchFalseDisablesWaveCloseWithoutErrorsAndHandleOrchestratorExitPublishesIt) {
+    // Part A: clean_dispatch_completed == false with zero error flags disables
+    // wave_close on both scheduler threads and the cooperative orchestrator thread.
+    {
+        setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/false);
+        handshake_schedulers(3);
+        auto sched_state = std::make_unique<SchedulerState>();
+        SharedMemoryHeader sm_header{};
+        SchedulerContextTestPeer::bind_header(*context, *sched_state, sm_header);
+
+        std::mutex mu;
+        std::atomic<std::thread::id> orch_tid{};
+        std::vector<bool> sched_waves;
+        std::vector<bool> orch_waves;
+        size_t orch_total = 0;
+        size_t sched0_count = 0;
+        const std::thread::id t0_tid = std::this_thread::get_id();
+        on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool wave_close) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+                orch_waves.push_back(wave_close);
+                orch_total += count;
+            } else {
+                sched_waves.push_back(wave_close);
+                if (std::this_thread::get_id() == t0_tid && sched0_count == 0) sched0_count = count;
+            }
+        };
+
+        std::promise<void> orch_started;
+        auto orch_future = std::async(std::launch::async, [&] {
+            orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+            orch_started.set_value();
+            return context->shutdown(3, runtime.get());
+        });
+        struct OrchCleanFalseGuard {
+            SchedulerContext *ctx;
+            std::future<int32_t> *fut;
+            ~OrchCleanFalseGuard() {
+                if (fut && fut->valid()) {
+                    SchedulerContextTestPeer::set_handshake_failed(*ctx, true);
+                    fut->wait();
+                }
+            }
+        } orch_guard{context.get(), &orch_future};
+        orch_started.get_future().wait();
+
+        for (int t = 0; t < 3; ++t) {
+            EXPECT_EQ(context->shutdown(t, runtime.get()), 0);
+        }
+        ASSERT_EQ(orch_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        EXPECT_EQ(orch_future.get(), 0);
+        EXPECT_EQ(sched0_count, 18u);
+        EXPECT_EQ(orch_total, 18u);
+        ASSERT_FALSE(sched_waves.empty());
+        ASSERT_FALSE(orch_waves.empty());
+        for (bool wc : sched_waves)
+            EXPECT_FALSE(wc);
+        for (bool wc : orch_waves)
+            EXPECT_FALSE(wc);
+        for (int i = 0; i < kTotalCores; ++i) {
+            EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+        }
+        EXPECT_TRUE(context->active_workers_clean_invalidated());
+        context->deinit();
+    }
+
+    // Part B: handle_orchestrator_exit() cleanly publishes clean_dispatch_completed_,
+    // enabling wave_close on both scheduler threads and the orchestrator assistant.
+    {
+        for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
+            retired[i] = 0;
+        setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/false);
+        handshake_schedulers(3);
+
+        auto rt_ctx = std::make_unique<RuntimeContext>();
+        SharedMemoryHeader sm_header{};
+        rt_ctx->orchestrator.inline_completed_tasks = 0;
+        rt_ctx->scheduler.sm_header = &sm_header;
+        for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+            rt_ctx->scheduler.ring_sched_states[r].ring = &sm_header.rings[r];
+        }
+        SchedulerContextTestPeer::bind_async(*context, *rt_ctx);
+        context->on_orchestration_done(runtime.get(), rt_ctx.get(), 3, 0);
+
+        int32_t task_count = -1;
+        EXPECT_EQ(
+            SchedulerContextTestPeer::handle_orchestrator_exit_call(*context, 0, &sm_header, runtime.get(), task_count),
+            LoopAction::BREAK_LOOP
+        );
+        EXPECT_TRUE(context->is_completed());
+
+        std::mutex mu;
+        std::atomic<std::thread::id> orch_tid{};
+        std::vector<bool> sched_waves;
+        std::vector<bool> orch_waves;
+        on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (std::this_thread::get_id() == orch_tid.load(std::memory_order_acquire)) {
+                orch_waves.push_back(wave_close);
+            } else {
+                sched_waves.push_back(wave_close);
+            }
+        };
+
+        std::promise<void> orch_started;
+        auto orch_future = std::async(std::launch::async, [&] {
+            orch_tid.store(std::this_thread::get_id(), std::memory_order_release);
+            orch_started.set_value();
+            return context->shutdown(3, runtime.get());
+        });
+        struct OrchPartBGuard {
+            SchedulerContext *ctx;
+            std::future<int32_t> *fut;
+            ~OrchPartBGuard() {
+                if (fut && fut->valid()) {
+                    SchedulerContextTestPeer::set_handshake_failed(*ctx, true);
+                    fut->wait();
+                }
+            }
+        } orch_guard{context.get(), &orch_future};
+        orch_started.get_future().wait();
+
+        for (int t = 0; t < 3; ++t) {
+            EXPECT_EQ(context->shutdown(t, runtime.get()), 0);
+        }
+        ASSERT_EQ(orch_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        EXPECT_EQ(orch_future.get(), 0);
+        ASSERT_FALSE(sched_waves.empty());
+        ASSERT_FALSE(orch_waves.empty());
+        for (bool wc : sched_waves)
+            EXPECT_TRUE(wc);
+        for (bool wc : orch_waves)
+            EXPECT_TRUE(wc);
+        context->deinit();
+    }
+
+    // Part C: orch_error_code in handle_orchestrator_exit() breaks into emergency
+    // shutdown without enabling wave_close.
+    {
+        for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
+            retired[i] = 0;
+        setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/false);
+        handshake_schedulers(3);
+
+        auto rt_ctx = std::make_unique<RuntimeContext>();
+        SharedMemoryHeader sm_header{};
+        rt_ctx->orchestrator.inline_completed_tasks = 0;
+        rt_ctx->scheduler.sm_header = &sm_header;
+        for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+            rt_ctx->scheduler.ring_sched_states[r].ring = &sm_header.rings[r];
+        }
+        SchedulerContextTestPeer::bind_async(*context, *rt_ctx);
+        sm_header.orch_error_code.store(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT, std::memory_order_release);
+
+        std::vector<bool> observed_waves;
+        on_retire_batch = [&](const AicoreExitTarget *, size_t, const bool *, bool wave_close) {
+            observed_waves.push_back(wave_close);
+        };
+        int32_t task_count = -1;
+        EXPECT_EQ(
+            SchedulerContextTestPeer::handle_orchestrator_exit_call(*context, 0, &sm_header, runtime.get(), task_count),
+            LoopAction::BREAK_LOOP
+        );
+        EXPECT_EQ(context->shutdown(3, runtime.get()), 0);
+        ASSERT_FALSE(observed_waves.empty());
+        for (bool wc : observed_waves)
+            EXPECT_FALSE(wc);
+        context->deinit();
+    }
+}
+
+TEST_F(CoopRetirement72, PreRuntimeFailureBeforeBindFallsBackToFullPerSchedulerRetirement) {
+    setup_run(4, 3, kTotalCores, false, /*clean_dispatch=*/false, /*runtime_bound=*/false);
+    handshake_schedulers(3);
+    ASSERT_TRUE(SchedulerContextTestPeer::orch_retire_assist(*context));
+
+    std::mutex mu;
+    std::array<std::thread::id, 4> tids{};
+    struct BatchRecord {
+        std::thread::id tid;
+        size_t count;
+        bool wave_close;
+    };
+    std::vector<BatchRecord> records;
+    on_retire_batch = [&](const AicoreExitTarget *, size_t count, const bool *, bool wave_close) {
+        std::lock_guard<std::mutex> lock(mu);
+        records.push_back({std::this_thread::get_id(), count, wave_close});
+    };
+
+    std::atomic<int> ready_threads{0};
+    std::promise<void> go;
+    std::shared_future<void> go_fut = go.get_future().share();
+    std::atomic<int32_t> rc[4]{};
+    std::vector<std::thread> threads;
+    threads.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                tids[t] = std::this_thread::get_id();
+            }
+            if (++ready_threads == 4) go.set_value();
+            go_fut.wait();
+            rc[t].store(context->shutdown(t, runtime.get()), std::memory_order_release);
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+
+    for (int t = 0; t < 4; ++t) {
+        EXPECT_EQ(rc[t].load(std::memory_order_acquire), 0);
+    }
+    EXPECT_EQ(SchedulerContextTestPeer::sched_retire_ready_mask(*context), 0u);
+    std::vector<size_t> sched_batches[3];
+    size_t orch_batches = 0;
+    for (const auto &rec : records) {
+        EXPECT_FALSE(rec.wave_close);
+        if (rec.tid == tids[3]) {
+            ++orch_batches;
+        } else {
+            for (int s = 0; s < 3; ++s) {
+                if (rec.tid == tids[s]) sched_batches[s].push_back(rec.count);
+            }
+        }
+    }
+    EXPECT_EQ(orch_batches, 0u);
+    for (int s = 0; s < 3; ++s) {
+        ASSERT_EQ(sched_batches[s].size(), 1u);
+        EXPECT_EQ(sched_batches[s][0], 24u);
+    }
+    for (int i = 0; i < kTotalCores; ++i) {
+        EXPECT_EQ(retired[i].load(), 1) << "core " << i;
+    }
+    EXPECT_TRUE(context->active_workers_clean_invalidated());
+}
+#endif

@@ -25,11 +25,30 @@
 
 class MixAdmissionTestPeer {
 public:
+    template <typename Context>
+    static auto mark_tracker_ready(Context &context, int owner, int)
+        -> decltype(context.tracker_ready_[owner].store(true, std::memory_order_release), void()) {
+        context.tracker_ready_[owner].store(true, std::memory_order_release);
+    }
+
+    template <typename Context>
+    static void mark_tracker_ready(Context &, int, long) {}
+
+    template <typename Context>
+    static auto mark_runtime_bound(Context &context, int)
+        -> decltype(context.runtime_bound_.store(true, std::memory_order_release), void()) {
+        context.runtime_bound_.store(true, std::memory_order_release);
+    }
+
+    template <typename Context>
+    static void mark_runtime_bound(Context &, long) {}
+
     static void bind(
         SchedulerContext &context, SchedulerState &scheduler, uint64_t *callables, uint32_t *conditions,
         uint64_t *registers
     ) {
         context.sched_ = &scheduler;
+        mark_runtime_bound(context, 0);
         context.active_sched_threads_ = 1;
         context.aicpu_thread_num_ = 1;
         context.cores_total_num_ = 3;
@@ -39,6 +58,7 @@ public:
             auto &tracker = context.core_trackers_[owner];
             tracker.init(1);
             tracker.set_cluster(0, owner * 3, owner * 3 + 1, owner * 3 + 2);
+            mark_tracker_ready(context, owner, 0);
         }
         for (int core = 0; core < 6; ++core) {
             auto &state = context.core_exec_states_[core];
@@ -87,6 +107,17 @@ public:
         return testing::internal::GetCapturedStderr();
     }
 
+    template <typename Context>
+    static auto retirement_state_at(const Context &context, int core, int)
+        -> decltype(context.core_exec_states_[core].retirement_state) {
+        return context.core_exec_states_[core].retirement_state;
+    }
+
+    template <typename Context>
+    static uint8_t retirement_state_at(const Context &context, int core, long) {
+        return context.retirement_state_[core];
+    }
+
     static std::string timeout_dump(SchedulerContext &context, SharedMemoryHeader *header) {
         // This CPU fixture has no published retirement targets. The real shutdown
         // path records REQUESTED without attempting hardware retirement or a join.
@@ -95,7 +126,7 @@ public:
         EXPECT_TRUE(context.fatal_shutdown_started_.load());
         EXPECT_TRUE(context.is_completed());
         for (int core = 0; core < context.cores_total_num_; ++core)
-            EXPECT_EQ(context.retirement_state_[core], SchedulerContext::RETIREMENT_REQUESTED);
+            EXPECT_EQ(retirement_state_at(context, core, 0), SchedulerContext::RETIREMENT_REQUESTED);
         return testing::internal::GetCapturedStderr();
     }
 
@@ -127,7 +158,7 @@ public:
         EXPECT_TRUE(context.fatal_shutdown_started_.load());
         EXPECT_TRUE(context.is_completed());
         for (int core = 0; core < context.cores_total_num_; ++core)
-            EXPECT_EQ(context.retirement_state_[core], SchedulerContext::RETIREMENT_REQUESTED);
+            EXPECT_EQ(retirement_state_at(context, core, 0), SchedulerContext::RETIREMENT_REQUESTED);
     }
 
     static void seed_other_owner(SchedulerContext &context) {

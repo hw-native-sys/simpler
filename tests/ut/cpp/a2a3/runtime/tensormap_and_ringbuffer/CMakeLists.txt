@@ -51,6 +51,18 @@ a2a3_tmr_case(test_timeout_shutdown_dump.cpp NO_OBJS
     LINK_OPTIONS ${_retirement_gc_link_option}
     LINK a2a3_ut_support
     TIMEOUT 30)
+a2a3_tmr_case(test_coop_retirement_integration.cpp NO_OBJS
+    SOURCES
+        ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_cold_path.cpp
+        ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
+        ${SIMPLER_SRC}/a2a3/platform/shared/aicpu/platform_regs.cpp
+        ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
+    LINK a2a3_ut_support
+    DEFINES SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    TIMEOUT 20)
 
 # The onboard kernel entry uses Linux scheduling APIs.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

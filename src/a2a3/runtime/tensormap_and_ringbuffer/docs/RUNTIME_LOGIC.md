@@ -592,18 +592,18 @@ Public surface (called from `AicpuExecutor::init/run/deinit`):
 | `pre_handshake_init(runtime, aicpu_thread_num, sched_thread_num, regs_base)` | leader, once per run | Initialize scheduler state with the resolved thread counts and latch `regs_base` before the handshake |
 | `bind_runtime(rt)` | device-orch only | Wire `sched_` to `rt->scheduler` once the orchestrator thread creates `rt` |
 | `resolve_and_dispatch(runtime, thread_idx)` | per scheduler thread | Main dispatch loop |
-| `shutdown(thread_idx, runtime)` | per thread on exit, before the completion count | EXIT / ACK / CLOSE / post-close release for this thread's own cores; PMU finalize when enabled. Orchestrator threads own none and no-op. Claims per core, so cores an emergency retirement already took are skipped. See [worker retirement](../../../../../docs/troubleshooting/a2a3-worker-retirement.md) |
-| `on_orchestration_done(runtime, rt, thread_idx, total_tasks)` | orchestrator thread | Publish core assignments, latch task count, fold inline-completed tasks, flip `orchestrator_done_` (or `emergency_shutdown` on fatal) |
-| `deinit()` | once per run | Reset every scheduler-owned field to its post-construction default |
+| `shutdown(thread_idx, runtime)` | per thread on exit, before the completion count | EXIT / ACK / CLOSE / post-close release for this thread's own cores; PMU finalize when enabled. On decoupled 4-thread / 72-core runs with a bound runtime and no abort/failure, scheduler threads retire 18 cores each while the orchestrator streamingly adopts and retires 6 donated cores per scheduler (already-donated sets remain owned by the assistant unless claimed by an emergency sweep; late or aborting schedulers retire all 24). Claims per core, so cores an emergency retirement already took are skipped. See [worker retirement](../../../../../docs/troubleshooting/a2a3-worker-retirement.md) |
+| `on_orchestration_done(runtime, rt, thread_idx, total_tasks)` | orchestrator thread | Latch task count, fold inline-completed tasks, flip `orchestrator_done_` (or `emergency_shutdown` on fatal) |
+| `deinit()` | once per run | Reset run coordination, bindings, `tracker_ready_`, and active tracker counts (`core_trackers_[t].init(0)`); retained `core_id_map_` slots are guarded by `tracker_ready_` and per-core execution state is initialized at handshake entry |
 | Read-only accessors | various | `aic_count()` / `aiv_count()` / `is_completed()` / `completed_tasks_count()` |
 
 Private internals are split across three .cpp files by responsibility:
 
 - `scheduler_completion.cpp` — completion polling, drain protocol
 - `scheduler_dispatch.cpp` — task dispatch loop and helpers
-- `scheduler_cold_path.cpp` — exit checks, stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `emergency_shutdown`), and `on_orchestration_done`
+- `scheduler_cold_path.cpp` — exit checks, stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `handshake_owned_clusters` / `post_handshake_init` / `post_handshake_profiling_init` / `deinit`), core management (`assign_cores_to_threads` / `assign_own_clusters` / `emergency_shutdown`), and `on_orchestration_done`
 
-`AicpuExecutor` calls neither `handshake_*`, `assign_*`, `reassign_*`, nor `emergency_shutdown` directly — they are private, invoked only by `init` and `on_orchestration_done`.
+`AicpuExecutor` calls neither `assign_cores_to_threads`, `reassign_*`, nor `emergency_shutdown` directly — they are private or phase-driven helpers invoked via `init`, handshake slices, and `on_orchestration_done`.
 
 ### 8.6 Dispatch model — two sources, sync tiers, occupancy order
 
@@ -788,10 +788,12 @@ Built by the scheduler from `TaskDescriptor`:
 | `runtime_init_ready_` | Orchestrator thread | Scheduler threads | Runtime and SM handle initialized |
 | `orchestrator_done_` | Orchestrator thread | Scheduler threads when `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1` | Full task graph built |
 
-Profiling-subsystem init (`dump_args` / `pmu` / `dep_gen` / `chip_swimlane`) runs
-once in `SchedulerContext::init()` on the single-threaded cold path, before any
-scheduler/orchestrator thread starts — so it needs no cross-thread init
-handshake.
+Profiling-subsystem init runs across the leader and orchestrator before
+dispatch: `chip_swimlane` level latching runs in `pre_handshake_init()`,
+`dep_gen_aicpu_init()` runs on the orchestrator thread in `run_orchestration()`,
+and `dump_args` / `pmu` / core-assignment publication run behind the handshake
+barrier in `post_handshake_profiling_init()` (decoupled DFX builds) or
+`post_handshake_init()` (serial path).
 
 Startup sequence:
 
