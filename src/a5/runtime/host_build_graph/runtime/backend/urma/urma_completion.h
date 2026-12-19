@@ -100,14 +100,30 @@ struct CoreCqAccess {
         return percounter_gm_read(*reinterpret_cast<__gm__ uint64_t *>(address));
     }
 
-    static inline __aicore__ void store(uint64_t address, uint32_t value) {
-        auto *ptr = reinterpret_cast<__gm__ uint32_t *>(address);
+    static inline __aicore__ void store_relaxed(uint64_t address, uint32_t value) {
+        percounter_scalar_memory_issue(ProfilePhase::BypassStoreIssue, 1, [=]() __aicore__ {
+            auto *ptr = reinterpret_cast<__gm__ uint32_t *>(address);
 #if defined(__CCE_AICORE__)
-        __builtin_cce_st_dev(value, ptr, 0);
-        dsb(DSB_DDR);
+            __builtin_cce_st_dev(value, ptr, 0);
 #else
-        __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+            __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
 #endif
+        });
+    }
+
+    static inline __aicore__ void fence_ddr() {
+        percounter_scalar_memory_issue(ProfilePhase::DsbDdr, 1, []() __aicore__ {
+#if defined(__CCE_AICORE__)
+            dsb(DSB_DDR);
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+        });
+    }
+
+    static inline __aicore__ void store(uint64_t address, uint32_t value) {
+        store_relaxed(address, value);
+        fence_ddr();
     }
 };
 
@@ -124,17 +140,47 @@ struct CoreRowReceipt {
 // Only the current wait owns this view. Queue locations are fixed for the run,
 // but a different record can retire the same row and reuse the observed slot.
 struct UrmaPollCache {
-    const __gm__ pto::comm::urma::UrmaWQCtx *sq;
-    const __gm__ pto::comm::urma::UrmaCqCtx *cq;
+    struct Locked {
+        const __gm__ pto::comm::urma::UrmaWQCtx *sq;
+        const __gm__ pto::comm::urma::UrmaCqCtx *cq;
+    };
+    struct Exclusive {
+        uint64_t cq_db;
+        uint64_t sq_tail;
+    };
+    union {
+        Locked locked;
+        Exclusive exclusive;
+    };
     __gm__ UrmaRowOwner *owner;
     uint32_t target_bb;
     uint32_t target_cqe;
     uint64_t cq_tail;
     uint64_t probe_address{0};
-    uint32_t probe_sequence;
+    union {
+        uint32_t probe_sequence;
+        uint32_t sq_mask;
+    };
     uint32_t depth;
 
     inline __aicore__ bool valid() const { return probe_address != 0; }
+
+    template <typename Sample>
+    inline __attribute__((always_inline)) __aicore__ CompletionPollState poll_exclusive_inline(Sample sample) const {
+        const uint64_t head = CoreCqAccess::load64(probe_address);
+        const uint32_t status = static_cast<uint32_t>(head);
+        if (comm::async::urma::cqe_owner_pending(status, target_cqe - 1, depth)) return CompletionPollState::PENDING;
+        // One CQE accounts for 1..sq_depth blocks. Its last block is unique modulo the ring.
+        if ((status >> 16) != 0 || ((static_cast<uint32_t>(head >> 32) ^ (target_bb - 1)) & sq_mask) != 0)
+            return CompletionPollState::FAILED;
+        // ExternalPoller producers sample the CQ tail first. It commits the SQ prefix.
+        CoreCqAccess::store_relaxed(exclusive.cq_db, target_cqe & comm::async::urma::kDoorbellMask);
+        CoreCqAccess::store(exclusive.sq_tail, target_bb);
+        CoreCqAccess::store_relaxed(cq_tail, target_cqe);
+        sample();
+        CoreCqAccess::fence_ddr();
+        return CompletionPollState::READY;
+    }
 
     inline __aicore__ bool needs_locked_poll() const {
         const uint32_t status = CoreCqAccess::load(probe_address);
@@ -149,6 +195,8 @@ struct UrmaPollCache {
     __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_locked(bool *row_busy = nullptr);
 };
 
+static_assert(sizeof(UrmaPollCache) == 56);
+
 inline __aicore__ CompletionPollResult poll_urma_row(
     const __gm__ pto::comm::urma::UrmaWQCtx *sq, const __gm__ pto::comm::urma::UrmaCqCtx *cq,
     __gm__ UrmaRowOwner *owner, uint32_t target_bb, uint32_t target_cqe, UrmaPollCache *cache, bool *row_busy = nullptr
@@ -158,11 +206,11 @@ inline __aicore__ CompletionPollResult poll_urma_row(
     if (row_busy) *row_busy = busy;
     if (busy) return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
     percounter_memory_barrier();
-    // Only the locked prefix walk can arm or advance the probe. A successful
-    // condition in the same group leaves a previous pending condition intact.
+    // Only a pending CQE replaces the locked probe. A successful condition
+    // in the same group leaves a previous pending condition intact.
     const auto on_pending = [=](uint32_t sequence, uint64_t address) __aicore__ {
         if (cache != nullptr)
-            *cache = {sq, cq, owner, target_bb, target_cqe, cq->tailAddr, address, sequence, cq->depth};
+            *cache = {{{sq, cq}}, owner, target_bb, target_cqe, cq->tailAddr, address, {sequence}, cq->depth};
     };
     const auto result = simpler::urma::poll_completion_row<CoreCqAccess, CompletionPollState>(
         sq, cq, target_bb, target_cqe, CoreRowReceipt{*owner}, on_pending
@@ -175,12 +223,13 @@ inline __aicore__ CompletionPollResult poll_urma_row(
 }
 
 __attribute__((noinline, cold)) __aicore__ CompletionPollResult UrmaPollCache::poll_locked(bool *row_busy) {
-    return poll_urma_row(sq, cq, owner, target_bb, target_cqe, this, row_busy);
+    return poll_urma_row(locked.sq, locked.cq, owner, target_bb, target_cqe, this, row_busy);
 }
 
+// Callers requesting exclusive polling supply both the probe cache and the arm result.
 inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma(
     const CompletionToken &token, const __gm__ UrmaRunBinding &domain, uint64_t sender_plus_one,
-    UrmaPollCache *cache = nullptr
+    UrmaPollCache *cache = nullptr, bool *arm_exclusive = nullptr
 ) {
     using namespace pto::comm::urma;
     const CompletionPollResult invalid{CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
@@ -191,7 +240,39 @@ inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma
     const auto *cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr) + row;
     if (cq->dbMode != UrmaDbMode::SW_DB) return invalid;
     auto *owner = reinterpret_cast<__gm__ UrmaRowOwner *>(domain.row_owner) + row;
-    return poll_urma_row(sq, cq, owner, static_cast<uint32_t>(token.addr), token.expected_value, cache);
+    const uint32_t bb = static_cast<uint32_t>(token.addr);
+    const uint32_t cqe = token.expected_value;
+    if (arm_exclusive) {
+        *arm_exclusive = false;
+        if (!comm::async::urma::valid_row(
+                cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, sq->tailAddr, sq->depth
+            ))
+            return invalid;
+        const uint32_t tail = CoreCqAccess::load(cq->tailAddr);
+        const uint32_t span = bb - CoreCqAccess::load(sq->tailAddr);
+        // The sealed token carries the producer's CQE sequence. submittedWqeCount
+        // can still be in the issuing AIV's cache. Every later post advances the
+        // published SQ head by at least one BB within the live ring.
+        if (cqe - tail == 1 && span != 0 && span <= sq->depth && percounter_gm_read(owner->value) == 0 &&
+            CoreCqAccess::load(sq->headAddr) == bb) {
+            // This is an intent, not proof of a ready CQE. Shutdown must recheck the entry.
+            percounter_gm_store(owner->exclusive_targets, (uint64_t{cqe} << 32) | bb);
+            percounter_memory_barrier();
+            percounter_gm_store(owner->exclusive_span, uint64_t{span});
+            percounter_memory_barrier();
+            cache->exclusive = {cq->dbAddr, sq->tailAddr};
+            cache->owner = owner;
+            cache->target_bb = bb;
+            cache->target_cqe = cqe;
+            cache->cq_tail = cq->tailAddr;
+            cache->probe_address = cq->bufAddr + uint64_t{tail & (cq->depth - 1)} * comm::async::urma::kCqeBytes;
+            cache->sq_mask = sq->depth - 1;
+            cache->depth = cq->depth;
+            *arm_exclusive = true;
+            return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
+        }
+    }
+    return poll_urma_row(sq, cq, owner, bb, cqe, cache);
 }
 
 }  // namespace

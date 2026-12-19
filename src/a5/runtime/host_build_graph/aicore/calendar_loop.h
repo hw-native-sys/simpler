@@ -152,6 +152,10 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     group->completion_add_cmd = barrier_only ? 0 : percounter_soc_sram_add_address(address);
     group->calendar_sample = reinterpret_cast<uint64_t>(sample);
     group->urma_sender_plus_one = cfg.urma_sender_plus_one;
+    group->flags = count == 1 && (extra->may_defer & CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW) &&
+                           cfg.async_entries[0].engine == COMPLETION_ENGINE_URMA ?
+                       PERCOUNTER_ASYNC_EXCLUSIVE_URMA_ROW :
+                       0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &source = cfg.async_entries[i];
         auto &target = group->entries[i];
@@ -221,7 +225,9 @@ struct CalendarUrmaFastPoll {
     uint64_t sample{0};
     uint32_t polls{0};
     bool row_busy{false};
+    bool exclusive{false};
 };
+static_assert(sizeof(CalendarUrmaFastPoll) == 88);
 
 inline __aicore__ uint64_t percounter_calendar_owner_id(const LaneConfig &cfg) {
     return 1 + cfg.cluster_index * PLATFORM_CORES_PER_BLOCKDIM + cfg.cluster_lane;
@@ -268,8 +274,63 @@ percounter_calendar_settle_urma(const LaneConfig &cfg, uint32_t task, CalendarUr
 
 enum class CalendarUrmaStep { Pending, Scan, Stop };
 
+static inline __attribute__((noinline, cold)) __aicore__ void
+percounter_calendar_invalid_urma(const LaneConfig &cfg, uint32_t task) {
+    percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
+}
+
+inline __attribute__((always_inline)) __aicore__ CalendarUrmaStep percounter_calendar_finish_exclusive(
+    const LaneConfig &cfg, uint64_t ref, uint64_t completion, __gm__ UrmaRowOwner &row
+) {
+    percounter_record_task_event(
+        cfg, PercounterTaskEventKind::DeferSignalReady, 0, percounter_task_event_clock(cfg), ref
+    );
+    // Barrier-only waits have no fast probe. Every exclusive probe carries a bound ADD command.
+    percounter_soc_sram_increment(completion);
+    const uint64_t issued = percounter_task_event_clock(cfg);
+    // The phase's only deferred use retires its intent before settlement and SyncAll.
+    percounter_gm_store(row.exclusive_span, uint64_t{0});
+    auto &group = cfg.async_completions[ref - 1];
+    percounter_gm_store(group.pending_mask, uint64_t{0});
+    percounter_gm_store(group.calendar_defer_owner, UINT64_MAX);
+    // The supervisor samples settled during execution, including after the last sink.
+    percounter_memory_barrier();
+    percounter_gm_fetch_add_issue(cfg.control->async_settled, uint64_t{1});
+    percounter_record_task_event(cfg, PercounterTaskEventKind::DeferredCompletionIssue, 0, issued, ref);
+    return CalendarUrmaStep::Scan;
+}
+
+inline __attribute__((always_inline)) __aicore__ CalendarUrmaStep
+percounter_calendar_poll_exclusive(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
+    const auto state = fast.urma.poll_exclusive_inline([&]() __aicore__ {
+        percounter_calendar_record_defer_completion(fast.sample);
+    });
+    if (state == CompletionPollState::PENDING) return CalendarUrmaStep::Pending;
+    const uint64_t ref = fast.ref;
+    fast.ref = 0;
+    fast.exclusive = false;
+    if (state == CompletionPollState::FAILED) {
+        percounter_calendar_invalid_urma(cfg, task);
+        return CalendarUrmaStep::Stop;
+    }
+    return percounter_calendar_finish_exclusive(cfg, ref, fast.completion, *fast.urma.owner);
+}
+
+static inline __attribute__((noinline)) __aicore__ CalendarUrmaStep
+percounter_calendar_trace_exclusive(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
+    return percounter_calendar_poll_exclusive(cfg, task, fast);
+}
+
 inline __aicore__ CalendarUrmaStep
 percounter_calendar_probe_urma(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
+    if (fast.exclusive) {
+        // L4 records every scalar operation and has a separate trace stack.
+        const auto step = profile_compiled ? percounter_calendar_trace_exclusive(cfg, task, fast) :
+                                             percounter_calendar_poll_exclusive(cfg, task, fast);
+        if (step != CalendarUrmaStep::Pending || ++fast.polls < CALENDAR_URMA_PROBE_INTERVAL) return step;
+        fast.polls = 0;
+        return CalendarUrmaStep::Scan;
+    }
     if (++fast.polls < CALENDAR_URMA_PROBE_INTERVAL) {
         if (!fast.row_busy && !fast.urma.needs_locked_poll()) return CalendarUrmaStep::Pending;
     } else {
@@ -284,6 +345,14 @@ percounter_calendar_probe_urma(const LaneConfig &cfg, uint32_t task, CalendarUrm
     return fast.ref ? CalendarUrmaStep::Pending : CalendarUrmaStep::Scan;
 }
 
+// A pending probe has issued no tail stores. Its intent ends with the probe,
+// even when a scan fails before another group can replace it.
+inline __aicore__ void percounter_calendar_disarm_probe(__gm__ UrmaRowOwner *owner) {
+    if (!owner) return;
+    percounter_gm_store(owner->exclusive_span, uint64_t{0});
+    percounter_memory_barrier();
+}
+
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
     const LaneConfig &cfg, uint32_t task, uint64_t *cursor, CalendarUrmaFastPoll *fast = nullptr
 ) {
@@ -295,7 +364,10 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     }
     auto &group = cfg.async_completions[ref - 1];
     *cursor = percounter_gm_read(group.next);
-    if (fast && fast->ref == ref) return percounter_calendar_settle_urma(cfg, task, *fast);
+    if (fast && fast->ref == ref) {
+        if (fast->exclusive) return percounter_calendar_poll_exclusive(cfg, task, *fast) != CalendarUrmaStep::Stop;
+        return percounter_calendar_settle_urma(cfg, task, *fast);
+    }
     const uint64_t lane = percounter_calendar_owner_id(cfg);
     auto &owner_word = group.calendar_defer_owner;
     uint64_t owner = percounter_gm_read(owner_word);
@@ -312,6 +384,63 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
 
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncPoll);
     const uint64_t pending = percounter_gm_read(group.pending_mask);
+    const auto displaced = fast && fast->exclusive ? fast->urma.owner : nullptr;
+    const auto flags = fast && pending == 1 ? percounter_gm_read(group.flags) : 0;
+    if (flags & PERCOUNTER_ASYNC_EXCLUSIVE_URMA_ROW) {
+        auto &entry = group.entries[0];
+        percounter_observe_cache_line(&entry);
+        const CompletionToken token{
+            entry.addr, entry.expected_value, entry.engine, entry.completion_type, entry.backend_cookie
+        };
+        UrmaPollCache next;
+        bool exclusive = false;
+        const auto result = percounter_poll_valid_completion(token, cfg.control, group, &next, &exclusive);
+        if (result.state == CompletionPollState::FAILED) {
+            percounter_calendar_invalid_urma(cfg, task);
+            return false;
+        }
+        if (result.state == CompletionPollState::READY) {
+            percounter_gm_store(group.pending_mask, uint64_t{0});
+            percounter_calendar_finish_defer(cfg, task, ref, group);
+        } else if (next.valid()) {
+            const uint64_t completion = percounter_gm_read(group.completion_add_cmd);
+            const uint64_t sample = percounter_gm_read(group.calendar_sample);
+            if (exclusive) {
+                const auto state = next.poll_exclusive_inline([=]() __aicore__ {
+                    percounter_calendar_record_defer_completion(sample);
+                });
+                if (state == CompletionPollState::FAILED) {
+                    percounter_calendar_invalid_urma(cfg, task);
+                    return false;
+                }
+                if (state == CompletionPollState::READY) {
+                    percounter_calendar_finish_exclusive(cfg, ref, completion, *next.owner);
+                    return true;
+                }
+            }
+            percounter_calendar_disarm_probe(displaced);
+            if (exclusive) {
+                fast->urma.exclusive = next.exclusive;
+                fast->urma.sq_mask = next.sq_mask;
+            } else {
+                fast->urma.locked = next.locked;
+                fast->urma.probe_sequence = next.probe_sequence;
+            }
+            fast->urma.owner = next.owner;
+            fast->urma.target_bb = next.target_bb;
+            fast->urma.target_cqe = next.target_cqe;
+            fast->urma.cq_tail = next.cq_tail;
+            fast->urma.probe_address = next.probe_address;
+            fast->urma.depth = next.depth;
+            fast->completion = completion;
+            fast->sample = sample;
+            fast->ref = ref;
+            fast->polls = 0;
+            fast->row_busy = false;
+            fast->exclusive = exclusive;
+        }
+        return true;
+    }
     uint64_t remaining = pending;
     // Keep the current probe while scanning a group that might still need
     // several conditions. It can take over on a later single-condition visit.
@@ -338,14 +467,17 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
         if (!probe->valid()) {
             probe->probe_address = saved_address;
         } else if ((remaining & (remaining - 1)) == 0) {
+            percounter_calendar_disarm_probe(displaced);
             fast->completion = percounter_gm_read(group.completion_add_cmd);
             fast->sample = percounter_gm_read(group.calendar_sample);
             fast->polls = 0;
             fast->row_busy = false;
+            fast->exclusive = false;
             fast->ref = ref;
         } else {
             // A multi-condition group stays on the regular cursor.
             fast->ref = 0;
+            fast->exclusive = false;
         }
     }
     if (remaining != 0) return true;
@@ -411,6 +543,7 @@ static __attribute__((noinline)) __aicore__ bool percounter_calendar_wait_pendin
         },
         retry_delay
     );
+    if ((!finished || failed) && fast.exclusive) percounter_calendar_disarm_probe(fast.urma.owner);
     return finished && !failed;
 }
 
@@ -903,10 +1036,10 @@ template <bool Summarized, bool CheckDefer>
 struct CalendarFollowerPoll {
     struct NoProbe {};
     static constexpr bool probe_enabled = !Summarized && CheckDefer;
-    uint32_t attempts{0};
-    uint64_t cursor{0};
     std::conditional_t<probe_enabled, CalendarUrmaFastPoll, NoProbe> fast{};
+    uint64_t cursor{0};
     PercounterWaitSource source{PercounterWaitSource::DirectCounter};
+    uint32_t attempts{0};
 
     inline __aicore__ CompletionPollState
     step(const LaneConfig &cfg, uint64_t command, uint64_t target, uint32_t sequence) {
@@ -967,8 +1100,12 @@ percounter_calendar_wait_cluster_input(const LaneConfig &cfg, WaitTable wait_tab
                 return state != CompletionPollState::PENDING;
             }
         ) ||
-        failed)
+        failed) {
+        if constexpr (CalendarFollowerPoll<Summarized, CheckDefer>::probe_enabled) {
+            if (poll.fast.exclusive) percounter_calendar_disarm_probe(poll.fast.urma.owner);
+        }
         return false;
+    }
     percounter_confirm_l2_wait(cfg, wait_begin, poll.source);
     // The memory barrier before kernel entry acquires either observation.
     percounter_record_task_event(cfg, PercounterTaskEventKind::InputsReady, entry, percounter_detail_event_clock(cfg));

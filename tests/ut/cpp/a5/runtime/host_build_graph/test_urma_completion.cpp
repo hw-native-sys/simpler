@@ -38,6 +38,70 @@ struct CoreObserver : simpler::test::UrmaQueueFixture {
     }
 };
 
+TEST(HbgUrma, ExclusiveProbeChecksRingPositionBeforeAnyStore) {
+    for (uint32_t mode : {0U, 1U, 2U, 3U}) {
+        CoreObserver q;
+        const uint32_t target = mode == 3 ? 0 : 1;
+        q.sq_head[0] = q.sq[0].submittedWqeCount = target;
+        q.sq_tail[0] = q.cq_tail[0] = target - 1;
+        q.cq_doorbell[0] = 42;
+        q.set_cqe(0, target - 1, false);
+        UrmaPollCache probe{};
+        bool exclusive = false;
+        ASSERT_EQ(
+            poll_urma(q.event(target, target), q.binding, 1, &probe, &exclusive).state, CompletionPollState::PENDING
+        );
+        ASSERT_TRUE(exclusive);
+        ASSERT_EQ(probe.poll_exclusive_inline([] {}), CompletionPollState::PENDING);
+        q.set_cqe(0, target - 1, true, mode == 1, 0, mode == 3 ? 15 : (mode == 2 ? 1 : 8));
+        const bool ok = mode == 0 || mode == 3;
+        EXPECT_EQ(probe.poll_exclusive_inline([] {}), ok ? CompletionPollState::READY : CompletionPollState::FAILED);
+        EXPECT_EQ(q.cq_tail[0], ok ? target : target - 1);
+        EXPECT_EQ(q.sq_tail[0], ok ? target : target - 1);
+        EXPECT_EQ(q.cq_doorbell[0], ok ? target : 42);
+        EXPECT_EQ(q.owners[0].verified_targets, 0U);
+        EXPECT_EQ(q.owners[0].value, 0U);
+    }
+}
+
+TEST(HbgUrma, ExclusiveAdmissionUsesTheSealedCqeAndPublishedSqHead) {
+    for (uint32_t head : {1U, 2U}) {
+        CoreObserver q;
+        // The observer can see the doorbell head before the producer's cached counter.
+        q.sq_head[0] = head;
+        q.sq[0].submittedWqeCount = 0;
+        UrmaPollCache probe{};
+        bool exclusive = false;
+        ASSERT_EQ(poll_urma(q.event(1, 1), q.binding, 1, &probe, &exclusive).state, CompletionPollState::PENDING);
+        ASSERT_TRUE(probe.valid());
+        EXPECT_EQ(exclusive, head == 1);
+        EXPECT_EQ(q.owners[0].exclusive_span, head == 1 ? 1U : 0U);
+        EXPECT_EQ(q.cq_tail[0], 0U);
+        EXPECT_EQ(q.sq_tail[0], 0U);
+    }
+}
+
+TEST(HbgUrma, ExclusiveCandidateUsesLockedPrefixForBusyMultipleAndRetiredRows) {
+    CoreObserver q;
+    q.sq_head[0] = q.sq[0].submittedWqeCount = 2;
+    q.set_cqe(0, 0, true);
+    q.set_cqe(0, 1, true);
+    UrmaPollCache cache{};
+    bool armed = true;
+    const auto poll = [&] {
+        return poll_urma(q.event(2, 2), q.binding, 1, &cache, &armed).state;
+    };
+    q.owners[0].value = UrmaRowOwner::inspecting;
+    EXPECT_EQ(poll(), CompletionPollState::PENDING);
+    EXPECT_FALSE(armed);
+    q.owners[0].value = 0;
+    EXPECT_EQ(poll(), CompletionPollState::READY);
+    EXPECT_FALSE(armed);
+    EXPECT_EQ(q.owners[0].verified_targets, (uint64_t{2} << 32) | 2);
+    EXPECT_EQ(poll(), CompletionPollState::READY);
+    EXPECT_FALSE(armed);
+}
+
 struct Invocation {
     alignas(128) pto2::resident::AsyncGroupData group{};
     alignas(128) DeferredCompletionEntry entries[4]{};

@@ -184,6 +184,8 @@ bool emit_template(
 
     result.binding_indexes.resize(phase.tasks.size());
     result.plain_workers.assign(workers, true);
+    auto &shared = result.shared_urma_rows;
+    shared.clear();
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
         result.binding_indexes[task].fill(UINT32_MAX);
@@ -200,6 +202,7 @@ bool emit_template(
         const uint32_t end = indices[worker + 1];
         const uint32_t lane = calendar_detail::worker_lane(clusters, worker);
         const bool cube = lane == 0;
+        uint32_t first_deferred = UINT32_MAX;
         uint32_t barrier_cursor = 0;
         const auto next_barrier = [&]() {
             while (barrier_cursor < schedule.size()) {
@@ -222,6 +225,16 @@ bool emit_template(
             const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             if (task >= phase.tasks.size()) return false;
             const auto &input = phase.tasks[task];
+            // Any second use, even by the same task, disqualifies both tasks on this AIV.
+            if (!cube && deferred_vector_task(input)) {
+                if (first_deferred == UINT32_MAX) {
+                    first_deferred = task;
+                } else {
+                    if (shared.empty()) shared.resize(phase.tasks.size());
+                    shared[first_deferred] = true;
+                    shared[task] = true;
+                }
+            }
             if (input.active_mask == 0 || input.has_predicate || input.may_defer) result.plain_workers[worker] = false;
             const uint32_t role = calendar_logical_role(input.active_mask, lane);
             const uint32_t binding = result.binding_indexes[task][role];

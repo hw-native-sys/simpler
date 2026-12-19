@@ -532,13 +532,18 @@ bool assemble_range_calendar(
                     ++i;
                 }
             }
+            uint32_t defer = task_input.may_defer ? CALENDAR_MAY_DEFER : 0;
+            if (deferred_vector_task(task_input) && (tmpl.shared_urma_rows.empty() || !tmpl.shared_urma_rows[task])) {
+                defer |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+                ++image.exclusive_urma_task_count;
+            }
             const CalendarExecutionExtra extra{
                 global,
                 timed ? slot : TASK_TIMING_SLOT_NONE,
                 0,
                 barrier_wait,
                 barrier_count,
-                task_input.may_defer,
+                defer,
                 task_input.has_predicate && (task_input.block_num > 1 || task_input.subtask_count > 1)
             };
             const uint32_t extra_offset =
