@@ -331,8 +331,36 @@ struct TaskBufSpan {
     uint32_t count;
 };
 
+struct GraphOutputRange {
+    uint64_t base;
+    uint64_t end;
+};
+
+uint32_t bsearch_flat_buffers(const std::vector<FlatHeapBuffer> &buffers, uint64_t addr) {
+    if (buffers.empty() || addr < buffers.front().vaddr) return UINT32_MAX;
+    const auto &last = buffers.back();
+    if (addr >= last.vaddr && addr - last.vaddr >= last.vsize) return UINT32_MAX;
+    size_t lo = 0;
+    size_t hi = buffers.size();
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (buffers[mid].vaddr <= addr) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return UINT32_MAX;
+    const uint32_t idx = static_cast<uint32_t>(lo - 1);
+    if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
+    return idx;
+}
+
 struct HeapPlanScratch {
     std::vector<FlatHeapBuffer> buffers;
+    std::vector<FlatHeapBuffer> tail_exec_buffers;
+    std::vector<FlatHeapBuffer> tail_out_buffers;
+    std::vector<GraphOutputRange> graph_output_ranges;
     std::vector<uint8_t> ed_flags;
     std::vector<uint8_t> is_completed;
     std::vector<uint64_t> addresses;
@@ -1031,6 +1059,9 @@ bool plan_and_rewrite_host_heap(
 
     const size_t ntasks = static_cast<size_t>(total_tasks);
     auto &buffers = scratch.buffers;
+    auto &tail_exec_buffers = scratch.tail_exec_buffers;
+    auto &tail_out_buffers = scratch.tail_out_buffers;
+    auto &graph_output_ranges = scratch.graph_output_ranges;
     auto &ed_flags = scratch.ed_flags;
     auto &is_completed = scratch.is_completed;
     auto &addresses = scratch.addresses;
@@ -1043,6 +1074,9 @@ bool plan_and_rewrite_host_heap(
 
     buffers.clear();
     if (buffers.capacity() < ntasks + 16) buffers.reserve(ntasks + 16);
+    tail_exec_buffers.clear();
+    tail_out_buffers.clear();
+    graph_output_ranges.clear();
     ed_flags.resize(ntasks);
     is_completed.resize(ntasks);
     task_buf_span.resize(ntasks);
@@ -1089,27 +1123,74 @@ bool plan_and_rewrite_host_heap(
         prev_match = true;
     }
 
-    std::map<uint64_t, uint64_t> graph_output_ranges;
+    constexpr uint32_t kTailBufBit = 0x80000000u;
     size_t total_fanin_edges = 0;
     size_t total_user_entries = 0;
 
     bool already_sorted = true;
+    bool tail_exec_sorted = true;
+    bool tail_out_sorted = true;
     bool resolved_all_in_pass1 = true;
     bool has_graph_tasks = false;
+    bool has_tail_refs = false;
     uint64_t prev_vaddr = 0;
     uint64_t prev_end = 0;
-    const auto push_buffer = [&](const FlatHeapBuffer &buf) -> bool {
-        if (!buffers.empty()) {
-            if (buf.vaddr < prev_vaddr) {
+    uint64_t prev_tail_exec_vaddr = 0;
+    uint64_t prev_tail_exec_end = 0;
+    uint64_t prev_tail_out_vaddr = 0;
+    uint64_t prev_tail_out_end = 0;
+    const auto push_monotonic = [&](std::vector<FlatHeapBuffer> &vec, bool &vec_sorted, uint64_t &last_vaddr,
+                                    uint64_t &last_end, const FlatHeapBuffer &buf) -> bool {
+        if (vec.size() >= kTailBufBit) return false;
+        if (!vec.empty()) {
+            if (buf.vaddr < last_vaddr) {
+                vec_sorted = false;
                 already_sorted = false;
                 resolved_all_in_pass1 = false;
-            } else if (already_sorted && buf.vaddr < prev_end) {
+            } else if (vec_sorted && buf.vaddr < last_end) {
                 return false;
             }
         }
-        prev_vaddr = buf.vaddr;
-        prev_end = buf.vaddr + buf.vsize;
-        buffers.push_back(buf);
+        last_vaddr = buf.vaddr;
+        last_end = buf.vaddr + buf.vsize;
+        vec.push_back(buf);
+        return true;
+    };
+    const auto push_buffer = [&](const FlatHeapBuffer &buf) -> bool {
+        return push_monotonic(buffers, already_sorted, prev_vaddr, prev_end, buf);
+    };
+    const auto push_tail_exec = [&](const FlatHeapBuffer &buf) -> bool {
+        return push_monotonic(tail_exec_buffers, tail_exec_sorted, prev_tail_exec_vaddr, prev_tail_exec_end, buf);
+    };
+    const auto push_tail_out = [&](const FlatHeapBuffer &buf) -> bool {
+        return push_monotonic(tail_out_buffers, tail_out_sorted, prev_tail_out_vaddr, prev_tail_out_end, buf);
+    };
+    const auto record_graph_output_range = [&](uint64_t base, uint64_t end, bool has_execution_storage,
+                                               bool &is_new) -> bool {
+        is_new = false;
+        if (graph_output_ranges.empty()) {
+            graph_output_ranges.push_back({base, end});
+            is_new = true;
+            return true;
+        }
+        const auto &last = graph_output_ranges.back();
+        if (base == last.base) return last.end == end && has_execution_storage;
+        if (base > last.base) {
+            graph_output_ranges.push_back({base, end});
+            is_new = true;
+            return true;
+        }
+        const auto it = std::lower_bound(
+            graph_output_ranges.begin(), graph_output_ranges.end(), base,
+            [](const GraphOutputRange &range, uint64_t value) {
+                return range.base < value;
+            }
+        );
+        if (it != graph_output_ranges.end() && it->base == base) {
+            return it->end == end && has_execution_storage;
+        }
+        graph_output_ranges.insert(it, {base, end});
+        is_new = true;
         return true;
     };
 
@@ -1141,6 +1222,92 @@ bool plan_and_rewrite_host_heap(
     bool all_speculative = (prev_offsets != nullptr);
     size_t spec_rw_end = 0;
     SpeculativeRewriteGuard spec_guard{tensor_rewrites, buffers, prev_offsets, spec_rw_end, all_speculative};
+
+    const auto match_span = [&](TaskBufSpan span, uint64_t addr) -> uint32_t {
+        const uint32_t b0 = span.first;
+        const uint32_t bc = span.count;
+        if (bc == 0) return UINT32_MAX;
+        if (__builtin_expect((b0 & kTailBufBit) != 0, 0)) {
+            const auto &b = tail_out_buffers[b0 & ~kTailBufBit];
+            return (addr >= b.vaddr && addr - b.vaddr < b.vsize) ? b0 : UINT32_MAX;
+        }
+        if (bc == 1) {
+            const auto &b = buffers[b0];
+            return (addr >= b.vaddr && addr - b.vaddr < b.vsize) ? b0 : UINT32_MAX;
+        }
+        for (uint32_t k = b0; k < b0 + bc; ++k) {
+            const auto &b = buffers[k];
+            if (addr >= b.vaddr && addr - b.vaddr < b.vsize) return k;
+        }
+        return UINT32_MAX;
+    };
+    const auto pass1_bsearch = [&](uint64_t addr) -> uint32_t {
+        const uint32_t idx = bsearch_flat_buffers(buffers, addr);
+        if (idx != UINT32_MAX) return idx;
+        if (!tail_out_buffers.empty() && tail_out_sorted) {
+            const uint32_t tidx = bsearch_flat_buffers(tail_out_buffers, addr);
+            if (tidx != UINT32_MAX) return kTailBufBit | tidx;
+        }
+        return UINT32_MAX;
+    };
+    const auto record_matched_tensor = [&](simpler::hbg::Tensor &t, uint64_t addr, uint32_t matched,
+                                           TensorRewrite *rw_data, UserPair *ru_data, bool active,
+                                           int32_t task_id) -> bool {
+        if (__builtin_expect((matched & kTailBufBit) != 0, 0)) {
+            auto &tb = tail_out_buffers[matched & ~kTailBufBit];
+            if (t.buffer.size > tb.vsize - (addr - tb.vaddr)) return false;
+            all_speculative = false;
+            has_tail_refs = true;
+            rw_data[rw_len++] = {&t, matched};
+            if (active) {
+                ++tb.user_count;
+                ++total_user_entries;
+                ru_data[ru_len++] = {matched, task_id};
+            }
+            return true;
+        }
+        const uint64_t bv = buffers[matched].vaddr;
+        if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
+        rw_data[rw_len++] = {&t, matched};
+        if (all_speculative) {
+            if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] && prev_live[matched] != 0) {
+                t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
+                spec_rw_end = rw_len;
+            } else {
+                all_speculative = false;
+            }
+        }
+        if (active) {
+            ++buffers[matched].user_count;
+            ++total_user_entries;
+            ru_data[ru_len++] = {matched, task_id};
+        }
+        return true;
+    };
+    const auto record_matched_predicate = [&](DispatchPredicate &pred, uint32_t b, UserPair *ru_data, bool active,
+                                              int32_t task_id) -> bool {
+        const uint64_t width = static_cast<uint64_t>(pred.elem_size);
+        if (__builtin_expect((b & kTailBufBit) != 0, 0)) {
+            auto &tb = tail_out_buffers[b & ~kTailBufBit];
+            if (width > tb.vsize - (pred.addr - tb.vaddr)) return false;
+            has_tail_refs = true;
+            pred_rewrites.push_back({&pred, b});
+            if (active) {
+                ++tb.user_count;
+                ++total_user_entries;
+                ru_data[ru_len++] = {b, task_id};
+            }
+            return true;
+        }
+        if (width > buffers[b].vsize - (pred.addr - buffers[b].vaddr)) return false;
+        pred_rewrites.push_back({&pred, b});
+        if (active) {
+            ++buffers[b].user_count;
+            ++total_user_entries;
+            ru_data[ru_len++] = {b, task_id};
+        }
+        return true;
+    };
 
     auto *storage_base = orch.sm_header->tasks.task_storage;
     for (int32_t i = 0; i < total_tasks; ++i) {
@@ -1210,10 +1377,19 @@ bool plan_and_rewrite_host_heap(
         }
 
         const bool is_graph = slot.task_kind == TaskKind::GRAPH;
-        const uint32_t buf_begin_idx = static_cast<uint32_t>(buffers.size());
+        const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+        const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+        if (end < base) return false;
+        auto *tensors = payload.tensor_data();
+        const int32_t tcount = payload.tensor_count;
+        const bool active = (completed == 0);
+
         if (is_graph) {
             has_graph_tasks = true;
-            resolved_all_in_pass1 = false;
+            // Deferred Graph execution storage and shared Graph outputs are reserved at the virtual
+            // heap tail after inline tasks; separating them into monotonic tail streams keeps buffers
+            // sorted without a post-pass sort when the streams stay non-overlapping and ordered.
+            const uint64_t inline_frontier = buffers.empty() ? HEAP_VIRTUAL_BASE : prev_end;
             if (desc.graph_execution_bytes != 0) {
                 const uint64_t address = desc.graph_execution_address;
                 if (address < HEAP_VIRTUAL_BASE || address > HEAP_VIRTUAL_BASE + raw_heap_bytes ||
@@ -1223,36 +1399,85 @@ bool plan_and_rewrite_host_heap(
                 FlatHeapBuffer execution{};
                 execution.vaddr = address;
                 execution.vsize = desc.graph_execution_bytes;
-                execution.pinned = true;
-                if (!push_buffer(execution)) return false;
-            }
-        }
-
-        const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
-        const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
-        if (end < base) return false;
-        auto *tensors = payload.tensor_data();
-        const int32_t tcount = payload.tensor_count;
-        const bool active = (completed == 0);
-        const auto pass1_bsearch = [&](uint64_t addr) -> uint32_t {
-            if (buffers.empty() || addr < buffers.front().vaddr || addr >= prev_end) return UINT32_MAX;
-            size_t lo = 0;
-            size_t hi = buffers.size();
-            while (lo < hi) {
-                const size_t mid = lo + ((hi - lo) >> 1);
-                if (buffers[mid].vaddr <= addr) {
-                    lo = mid + 1;
+                execution.pinned = 1;
+                if (address > inline_frontier) {
+                    if (!push_tail_exec(execution)) return false;
                 } else {
-                    hi = mid;
+                    if (!push_buffer(execution)) return false;
                 }
             }
-            if (lo == 0) return UINT32_MAX;
-            const uint32_t idx = static_cast<uint32_t>(lo - 1);
-            if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
-            return idx;
-        };
+            TaskBufSpan graph_span{0, 0};
+            if (end > base) {
+                if (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY) return false;
+                bool is_new_range = false;
+                if (!record_graph_output_range(base, end, desc.graph_execution_bytes != 0, is_new_range)) return false;
+                if (is_new_range) {
+                    FlatHeapBuffer buf{};
+                    buf.vaddr = base;
+                    buf.vsize = end - base;
+                    buf.owner_task = i;
+                    buf.pinned = 1;
+                    buf.has_fallback_owner_user = active ? 1u : 0u;
+                    if (active) {
+                        buf.user_count = 1;
+                        ++total_user_entries;
+                    }
+                    const uint64_t out_frontier = buffers.empty() ? HEAP_VIRTUAL_BASE : prev_end;
+                    if (desc.graph_execution_bytes != 0 || base > out_frontier) {
+                        const uint32_t tidx = static_cast<uint32_t>(tail_out_buffers.size());
+                        if (!push_tail_out(buf)) return false;
+                        graph_span = {kTailBufBit | tidx, 1u};
+                    } else {
+                        const uint32_t bidx = static_cast<uint32_t>(buffers.size());
+                        if (!push_buffer(buf)) return false;
+                        graph_span = {bidx, 1u};
+                    }
+                }
+            }
+            task_buf_span[ui] = graph_span;
 
-        if (!is_graph && resolved_all_in_pass1) {
+            if (resolved_all_in_pass1) {
+                const size_t need_t = static_cast<size_t>(tcount > 0 ? tcount : 0);
+                if (rw_len + need_t > tensor_rewrites.size()) tensor_rewrites.resize((rw_len + need_t) * 2);
+                if (ru_len + need_t + 1 > raw_users.size()) raw_users.resize((ru_len + need_t + 1) * 2);
+                auto *rw_data = tensor_rewrites.data();
+                auto *ru_data = raw_users.data();
+                for (int32_t j = 0; j < tcount; ++j) {
+                    auto &t = tensors[j];
+                    const uint64_t addr = t.buffer.addr;
+                    if (addr < HEAP_VIRTUAL_BASE) continue;
+                    if (t.buffer.size == 0) {
+                        zero_size_tensors.push_back(&t);
+                        continue;
+                    }
+                    uint32_t matched = UINT32_MAX;
+                    const int32_t hint = t.owner_task_id.is_global() ? t.owner_task_id.local_id() : -1;
+                    if (hint >= 0 && hint <= i) {
+                        matched = match_span(task_buf_span[static_cast<size_t>(hint)], addr);
+                    }
+                    if (matched == UINT32_MAX) {
+                        matched = pass1_bsearch(addr);
+                    }
+                    if (matched == UINT32_MAX) {
+                        resolved_all_in_pass1 = false;
+                        all_speculative = false;
+                        break;
+                    }
+                    if (!record_matched_tensor(t, addr, matched, rw_data, ru_data, active, i)) return false;
+                }
+                if (resolved_all_in_pass1 && payload.predicate.op != PredicateOp::NONE &&
+                    payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
+                    const uint32_t b = pass1_bsearch(payload.predicate.addr);
+                    if (b == UINT32_MAX) {
+                        resolved_all_in_pass1 = false;
+                        all_speculative = false;
+                    } else if (!record_matched_predicate(payload.predicate, b, ru_data, active, i)) {
+                        return false;
+                    }
+                }
+            }
+        } else if (resolved_all_in_pass1) {
+            const uint32_t buf_begin_idx = static_cast<uint32_t>(buffers.size());
             // Fused single pass over tensors[0..tcount): collect owned output buffer starts in [base, end)
             // AND resolve all earlier-task heap tensors simultaneously without touching tensors twice.
             if (end > base && (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY)) return false;
@@ -1261,25 +1486,6 @@ bool plan_and_rewrite_host_heap(
             if (ru_len + need_t + 1 > raw_users.size()) raw_users.resize((ru_len + need_t + 1) * 2);
             auto *rw_data = tensor_rewrites.data();
             auto *ru_data = raw_users.data();
-            const auto record_matched_tensor = [&](simpler::hbg::Tensor &t, uint64_t addr, uint32_t matched) -> bool {
-                const uint64_t bv = buffers[matched].vaddr;
-                if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
-                rw_data[rw_len++] = {&t, matched};
-                if (all_speculative) {
-                    if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] && prev_live[matched] != 0) {
-                        t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
-                        spec_rw_end = rw_len;
-                    } else {
-                        all_speculative = false;
-                    }
-                }
-                if (active) {
-                    ++buffers[matched].user_count;
-                    ++total_user_entries;
-                    ru_data[ru_len++] = {matched, i};
-                }
-                return true;
-            };
             uint64_t stack_addrs[16];
             int32_t stack_addr_count = 0;
             bool overflow_addrs = false;
@@ -1313,21 +1519,7 @@ bool plan_and_rewrite_host_heap(
                 uint32_t matched = UINT32_MAX;
                 const int32_t hint = t.owner_task_id.is_global() ? t.owner_task_id.local_id() : -1;
                 if (hint >= 0 && hint < i) {
-                    const auto span = task_buf_span[static_cast<size_t>(hint)];
-                    const uint32_t b0 = span.first;
-                    const uint32_t bc = span.count;
-                    if (bc == 1) {
-                        const auto &b = buffers[b0];
-                        if (addr >= b.vaddr && addr - b.vaddr < b.vsize) matched = b0;
-                    } else if (bc > 1) {
-                        for (uint32_t k = b0; k < b0 + bc; ++k) {
-                            const auto &b = buffers[k];
-                            if (addr >= b.vaddr && addr - b.vaddr < b.vsize) {
-                                matched = k;
-                                break;
-                            }
-                        }
-                    }
+                    matched = match_span(task_buf_span[static_cast<size_t>(hint)], addr);
                 }
                 if (matched == UINT32_MAX) {
                     matched = pass1_bsearch(addr);
@@ -1335,7 +1527,7 @@ bool plan_and_rewrite_host_heap(
                 if (matched == UINT32_MAX) {
                     resolved_all_in_pass1 = false;
                     all_speculative = false;
-                } else if (!record_matched_tensor(t, addr, matched)) {
+                } else if (!record_matched_tensor(t, addr, matched, rw_data, ru_data, active, i)) {
                     return false;
                 }
             }
@@ -1369,7 +1561,7 @@ bool plan_and_rewrite_host_heap(
                         all_speculative = false;
                         break;
                     }
-                    if (!record_matched_tensor(t, addr, matched)) return false;
+                    if (!record_matched_tensor(t, addr, matched, rw_data, ru_data, active, i)) return false;
                 }
             }
             if (resolved_all_in_pass1 && payload.predicate.op != PredicateOp::NONE &&
@@ -1377,49 +1569,24 @@ bool plan_and_rewrite_host_heap(
                 const uint32_t b = pass1_bsearch(payload.predicate.addr);
                 if (b == UINT32_MAX) {
                     resolved_all_in_pass1 = false;
-                } else {
-                    const uint64_t width = static_cast<uint64_t>(payload.predicate.elem_size);
-                    if (width > buffers[b].vsize - (payload.predicate.addr - buffers[b].vaddr)) return false;
-                    pred_rewrites.push_back({&payload.predicate, b});
-                    if (active) {
-                        ++buffers[b].user_count;
-                        ++total_user_entries;
-                        ru_data[ru_len++] = {b, i};
-                    }
+                    all_speculative = false;
+                } else if (!record_matched_predicate(payload.predicate, b, ru_data, active, i)) {
+                    return false;
                 }
             }
         } else {
+            const uint32_t buf_begin_idx = static_cast<uint32_t>(buffers.size());
             if (end > base) {
                 if (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY) return false;
-                if (is_graph) {
-                    const auto range = graph_output_ranges.find(base);
-                    if (range != graph_output_ranges.end()) {
-                        if (range->second != end || desc.graph_execution_bytes == 0) return false;
-                    } else {
-                        graph_output_ranges.emplace(base, end);
-                        FlatHeapBuffer buf{};
-                        buf.vaddr = base;
-                        buf.vsize = end - base;
-                        buf.owner_task = i;
-                        buf.pinned = true;
-                        buf.has_fallback_owner_user = active;
-                        if (active) {
-                            buf.user_count = 1;
-                            ++total_user_entries;
-                        }
-                        if (!push_buffer(buf)) return false;
+                addresses.clear();
+                for (int32_t j = 0; j < tcount; ++j) {
+                    const auto &t = tensors[j];
+                    if (t.buffer.size > 0 && t.owner_task_id.is_global() && t.owner_task_id.local_id() == i &&
+                        t.buffer.addr >= base && t.buffer.addr < end) {
+                        addresses.push_back(t.buffer.addr);
                     }
-                } else {
-                    addresses.clear();
-                    for (int32_t j = 0; j < tcount; ++j) {
-                        const auto &t = tensors[j];
-                        if (t.buffer.size > 0 && t.owner_task_id.is_global() && t.owner_task_id.local_id() == i &&
-                            t.buffer.addr >= base && t.buffer.addr < end) {
-                            addresses.push_back(t.buffer.addr);
-                        }
-                    }
-                    if (!emit_owned_buffers(base, end, i, active, addresses.data(), addresses.size())) return false;
                 }
+                if (!emit_owned_buffers(base, end, i, active, addresses.data(), addresses.size())) return false;
             }
             const uint32_t buf_end_idx = static_cast<uint32_t>(buffers.size());
             task_buf_span[ui] = {buf_begin_idx, buf_end_idx - buf_begin_idx};
@@ -1428,6 +1595,59 @@ bool plan_and_rewrite_host_heap(
 
     tensor_rewrites.resize(rw_len);
     raw_users.resize(ru_len);
+    if (!tail_exec_buffers.empty() || !tail_out_buffers.empty()) {
+        if (buffers.size() > kTailBufBit - tail_exec_buffers.size() ||
+            buffers.size() + tail_exec_buffers.size() > kTailBufBit - tail_out_buffers.size()) {
+            return false;
+        }
+        uint64_t merged_end = buffers.empty() ? 0 : prev_end;
+        bool merged_has_any = !buffers.empty();
+        bool merged_sorted = already_sorted && tail_exec_sorted && tail_out_sorted;
+        if (merged_sorted && !tail_exec_buffers.empty()) {
+            if (merged_has_any && tail_exec_buffers.front().vaddr < merged_end) {
+                merged_sorted = false;
+            } else {
+                merged_end = prev_tail_exec_end;
+                merged_has_any = true;
+            }
+        }
+        if (merged_sorted && !tail_out_buffers.empty()) {
+            if (merged_has_any && tail_out_buffers.front().vaddr < merged_end) {
+                merged_sorted = false;
+            }
+        }
+        if (!merged_sorted) {
+            already_sorted = false;
+            resolved_all_in_pass1 = false;
+        }
+        const uint32_t tail_out_base = static_cast<uint32_t>(buffers.size() + tail_exec_buffers.size());
+        if (!tail_exec_buffers.empty()) {
+            buffers.insert(buffers.end(), tail_exec_buffers.begin(), tail_exec_buffers.end());
+        }
+        if (!tail_out_buffers.empty()) {
+            buffers.insert(buffers.end(), tail_out_buffers.begin(), tail_out_buffers.end());
+            if (resolved_all_in_pass1) {
+                const size_t tail_out_nbufs = tail_out_buffers.size();
+                for (size_t t = 0; t < tail_out_nbufs; ++t) {
+                    const int32_t owner = tail_out_buffers[t].owner_task;
+                    if (owner >= 0 && owner < total_tasks) {
+                        task_buf_span[static_cast<size_t>(owner)] = {tail_out_base + static_cast<uint32_t>(t), 1u};
+                    }
+                }
+                if (has_tail_refs) {
+                    for (auto &rw : tensor_rewrites) {
+                        if ((rw.buf_idx & kTailBufBit) != 0) rw.buf_idx = tail_out_base + (rw.buf_idx & ~kTailBufBit);
+                    }
+                    for (auto &pr : pred_rewrites) {
+                        if ((pr.buf_idx & kTailBufBit) != 0) pr.buf_idx = tail_out_base + (pr.buf_idx & ~kTailBufBit);
+                    }
+                    for (auto &ru : raw_users) {
+                        if ((ru.buf_idx & kTailBufBit) != 0) ru.buf_idx = tail_out_base + (ru.buf_idx & ~kTailBufBit);
+                    }
+                }
+            }
+        }
+    }
     if (buffers.empty()) {
         finish_timing(stats);
         return true;
@@ -1692,8 +1912,18 @@ bool plan_and_rewrite_host_heap(
         rw.pred->addr = HEAP_VIRTUAL_BASE + offsets_ptr[bi] + (rw.pred->addr - buffers[bi].vaddr);
     }
 
+    const auto lookup_for_rewrite = [&](uint64_t addr, int32_t owner_hint) -> uint32_t {
+        if (owner_hint >= 0 && owner_hint < total_tasks) {
+            const auto span = task_buf_span[static_cast<size_t>(owner_hint)];
+            if (span.count == 1) {
+                const auto &buf = buffers[span.first];
+                if (addr >= buf.vaddr && addr - buf.vaddr < buf.vsize) return span.first;
+            }
+        }
+        return bsearch_flat_buffers(buffers, addr);
+    };
     rewrite_task_packed_ranges(
-        storage_base, total_tasks, has_graph_tasks, task_buf_span, buffers, offsets_ptr, aligned_ptr, lookup_buffer
+        storage_base, total_tasks, has_graph_tasks, task_buf_span, buffers, offsets_ptr, aligned_ptr, lookup_for_rewrite
     );
 
     if (stats != nullptr) {

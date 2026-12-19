@@ -502,6 +502,376 @@ TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     EXPECT_GE(addr(first), g_end);
 }
 
+TEST_F(HbgHeapPlannerTest, InterleavedGraphPass1HandlesBoundariesPredicatesSharedOutputsAndCacheHits) {
+    // Matches the bind_recorded_graphs layout: ordinary tasks interleaved with multiple Graph shells
+    // carrying inline or deferred execution storage, a shared tail-allocated packed output range,
+    // boundary inputs (heap, external GM, zero-size), ordinary consumers of Graph outputs, and
+    // predicates targeting both ordinary and Graph output buffers.
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 10000 + (repeat_epoch++) * 16;
+
+    struct Snapshot {
+        uint64_t planned_peak{0};
+        uint32_t reused{0};
+        uint32_t buffer_count{0};
+        std::vector<uint64_t> tensor_addrs;
+        std::vector<uint64_t> pred_addrs;
+        std::vector<uint64_t> packed_bases;
+        std::vector<uint64_t> packed_ends;
+        std::vector<uint64_t> graph_exec_addrs;
+    };
+
+    auto capture_snapshot = [&](const HeapPlanStats &stats) -> Snapshot {
+        Snapshot snap{};
+        snap.planned_peak = stats.planned_heap_bytes;
+        snap.reused = stats.reused_buffer_count;
+        snap.buffer_count = stats.buffer_count;
+        const int32_t total = orch.task_allocator.active_count();
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &st = orch.sm_header->tasks.storage_at(i);
+            const auto *ts = st.payload.tensor_data();
+            for (int32_t j = 0; j < st.payload.tensor_count; ++j)
+                snap.tensor_addrs.push_back(ts[j].buffer.addr);
+            if (st.payload.predicate.op != PredicateOp::NONE) snap.pred_addrs.push_back(st.payload.predicate.addr);
+            snap.packed_bases.push_back(reinterpret_cast<uint64_t>(st.task.packed_buffer_base));
+            snap.packed_ends.push_back(reinterpret_cast<uint64_t>(st.task.packed_buffer_end));
+            snap.graph_exec_addrs.push_back(st.task.graph_execution_address);
+        }
+        return snap;
+    };
+
+    auto run_graph_topology = [&](int dep_variant, uint64_t run_budget, bool expect_hit) -> Snapshot {
+        begin_graph(orch.sm_header);
+        // Non-identity reused prefix so Pass 1 speculatively rewrites earlier tasks on warm hits.
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        auto pred_src = produce();
+        auto p0 = produce();
+        auto p1 = produce();
+
+        // Graph #0: inline execution storage allocated in task-id order, boundary heap input from
+        // pre1, external GM input, zero-size heap tensor, and a predicate reading pred_src.
+        auto pre1_ref = pre1.get_ref(0);
+        auto pred_src_ref = pred_src.get_ref(0);
+        Tensor ext_tensor = pred_src_ref;
+        ext_tensor.buffer.addr = 0x4000;
+        ext_tensor.owner_task_id = TaskId{};
+        Tensor zero_tensor = pred_src_ref;
+        zero_tensor.buffer.size = 0;
+        CoreTaskPredicate g0_pred{};
+        g0_pred.operand.tensor = &pred_src_ref;
+        g0_pred.operand.ndims = 1;
+        g0_pred.op = PredicateOp::GT;
+        CoreTaskArgs g0_args;
+        g0_args.add_output(output);  // Claim inline bump range to serve as Graph #0 execution storage.
+        g0_args.add_input(pre1_ref);
+        g0_args.add_input(ext_tensor);
+        g0_args.add_input(zero_tensor);
+        g0_args.set_predicate(g0_pred);
+        TaskId g0_deps[]{pre1.task_id()};
+        g0_args.set_dependencies(g0_deps, 1);
+        auto g0 = submit(g0_args);
+
+        // Interleaved ordinary tasks, including a fanin variant for secondary LRU testing and
+        // >= 256 buffers so the placement is admitted to the cache.
+        const TaskId chosen = (dep_variant == 0) ? p0.task_id() : p1.task_id();
+        auto mid_reuse = produce({chosen});
+        CoreTaskArgs tail_consumer_args;
+        tail_consumer_args.add_input(pre1_ref);  // Patched below to point into shared Graph tail output.
+        tail_consumer_args.add_output(output);
+        CoreTaskPredicate tail_pred{};
+        tail_pred.operand.tensor = &pred_src_ref;  // Patched below to point into shared Graph tail output.
+        tail_pred.operand.ndims = 1;
+        tail_pred.op = PredicateOp::GT;
+        tail_consumer_args.set_predicate(tail_pred);
+        TaskId tc_deps[]{g0.task_id()};
+        tail_consumer_args.set_dependencies(tc_deps, 1);
+        auto tail_consumer = submit(tail_consumer_args);
+
+        for (int i = 0; i < 256; ++i)
+            produce();
+
+        // Graph #1: deferred (tail-allocated) execution storage + same shared tail output range.
+        CoreTaskArgs g1_args;
+        g1_args.add_input(mid_reuse.get_ref(0));
+        TaskId g1_deps[]{mid_reuse.task_id()};
+        g1_args.set_dependencies(g1_deps, 1);
+        auto g1 = submit(g1_args);
+
+        auto suffix = produce({g1.task_id(), tail_consumer.task_id()});
+        (void)suffix;
+
+        // Wire bind_recorded_graphs layout: Graph #0 uses its inline slot as execution storage;
+        // Graph #1 reserves deferred execution storage at the tail; both share one packed output
+        // range reserved at the very tail after all execution storage.
+        auto &g0_entry = entry(g0.task_id());
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        const uint64_t g0_exec_base = reinterpret_cast<uint64_t>(g0_entry.task.packed_buffer_base);
+        const uint64_t g0_exec_end = reinterpret_cast<uint64_t>(g0_entry.task.packed_buffer_end);
+        g0_entry.task.graph_execution_address = g0_exec_base;
+        g0_entry.task.graph_execution_bytes = g0_exec_end - g0_exec_base;
+        // Repoint Graph #0's arg 0 (originally its inline output) to an external tensor so its
+        // boundary tensors reflect real Graph inputs rather than pointing inside execution storage.
+        g0_entry.payload.tensor_data()[0].buffer.addr = 0x5000;
+
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        EXPECT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        auto &g1_entry = entry(g1.task_id());
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+
+        void *shared_out_base = nullptr;
+        void *shared_out_end = nullptr;
+        EXPECT_TRUE(orch.task_allocator.reserve_deferred_heap(
+            static_cast<int32_t>(2 * kBufferBytes), &shared_out_base, &shared_out_end
+        ));
+        g0_entry.task.packed_buffer_base = shared_out_base;
+        g0_entry.task.packed_buffer_end = shared_out_end;
+        g1_entry.task.packed_buffer_base = shared_out_base;
+        g1_entry.task.packed_buffer_end = shared_out_end;
+
+        // Point tail_consumer's input tensor and predicate inside Graph #0's tail output buffer.
+        const uint64_t shared_out_vaddr = reinterpret_cast<uint64_t>(shared_out_base);
+        auto &tc_entry = entry(tail_consumer.task_id());
+        tc_entry.payload.tensor_data()[0].buffer.addr = shared_out_vaddr + 64;
+        tc_entry.payload.tensor_data()[0].owner_task_id = g0.task_id();
+        tc_entry.payload.predicate.addr = shared_out_vaddr + 128;
+
+        HeapPlanOptions opts{};
+        opts.max_conflict_checks = run_budget;
+        HeapPlanStats stats{};
+        EXPECT_TRUE(plan(stats, opts));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+
+        // Verify key invariants on every run (cold, warm MRU, and secondary LRU).
+        const auto &g0_desc = entry(g0.task_id()).task;
+        const auto &g1_desc = entry(g1.task_id()).task;
+        EXPECT_EQ(g0_desc.packed_buffer_base, g1_desc.packed_buffer_base);
+        EXPECT_EQ(g0_desc.packed_buffer_end, g1_desc.packed_buffer_end);
+        const uint64_t out_base = reinterpret_cast<uint64_t>(g0_desc.packed_buffer_base);
+        const uint64_t out_end = reinterpret_cast<uint64_t>(g0_desc.packed_buffer_end);
+        EXPECT_EQ(out_end - out_base, 2 * kBufferBytes);
+        EXPECT_NE(g0_desc.graph_execution_address, g1_desc.graph_execution_address);
+        EXPECT_EQ(entry(tail_consumer.task_id()).payload.tensor_data()[0].buffer.addr, out_base + 64);
+        EXPECT_EQ(entry(tail_consumer.task_id()).payload.predicate.addr, out_base + 128);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[0].buffer.addr, 0x5000u);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[1].buffer.addr, addr(pre1));
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[2].buffer.addr, 0x4000u);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[3].buffer.addr, HEAP_VIRTUAL_BASE);
+        EXPECT_EQ(entry(g0.task_id()).payload.predicate.addr, addr(pred_src));
+        EXPECT_EQ(addr(pre0), addr(pre1));
+        EXPECT_EQ(addr(mid_reuse), dep_variant == 0 ? addr(p0) : addr(p1));
+        return capture_snapshot(stats);
+    };
+
+    const Snapshot cold_a = run_graph_topology(0, budget, false);
+    const Snapshot warm_a = run_graph_topology(0, budget, true);
+    EXPECT_EQ(warm_a.planned_peak, cold_a.planned_peak);
+    EXPECT_EQ(warm_a.reused, cold_a.reused);
+    EXPECT_EQ(warm_a.buffer_count, cold_a.buffer_count);
+    EXPECT_EQ(warm_a.tensor_addrs, cold_a.tensor_addrs);
+    EXPECT_EQ(warm_a.pred_addrs, cold_a.pred_addrs);
+    EXPECT_EQ(warm_a.packed_bases, cold_a.packed_bases);
+    EXPECT_EQ(warm_a.packed_ends, cold_a.packed_ends);
+    EXPECT_EQ(warm_a.graph_exec_addrs, cold_a.graph_exec_addrs);
+
+    // Same header, distinct topology B -> cold miss, then A hits secondary LRU, then B hits secondary LRU.
+    const Snapshot cold_b = run_graph_topology(1, budget, false);
+    const Snapshot sec_a = run_graph_topology(0, budget, true);
+    const Snapshot sec_b = run_graph_topology(1, budget, true);
+    EXPECT_EQ(sec_a.tensor_addrs, cold_a.tensor_addrs);
+    EXPECT_EQ(sec_a.pred_addrs, cold_a.pred_addrs);
+    EXPECT_EQ(sec_a.packed_bases, cold_a.packed_bases);
+    EXPECT_EQ(sec_a.graph_exec_addrs, cold_a.graph_exec_addrs);
+    EXPECT_EQ(sec_b.tensor_addrs, cold_b.tensor_addrs);
+    EXPECT_EQ(sec_b.pred_addrs, cold_b.pred_addrs);
+    EXPECT_EQ(sec_b.packed_bases, cold_b.packed_bases);
+    EXPECT_EQ(sec_b.graph_exec_addrs, cold_b.graph_exec_addrs);
+}
+
+TEST_F(HbgHeapPlannerTest, MalformedDuplicateGraphOutputRangeRollsBackSpeculativeRewrites) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 20000 + (repeat_epoch++) * 16;
+
+    auto build_two_graph_run = [&](TaskId &g0_out, TaskId &g1_out) {
+        begin_graph(orch.sm_header);
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        CoreTaskArgs g_args;
+        g_args.add_input(pre1.get_ref(0));
+        TaskId deps[]{pre1.task_id()};
+        g_args.set_dependencies(deps, 1);
+        g0_out = submit(g_args).task_id();
+        for (int i = 0; i < 256; ++i)
+            produce();
+        g1_out = submit(g_args).task_id();
+
+        void *g0_exec_base = nullptr;
+        void *g0_exec_end = nullptr;
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        void *shared_base = nullptr;
+        void *shared_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g0_exec_base, &g0_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &shared_base, &shared_end)
+        );
+
+        auto &g0_entry = entry(g0_out);
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        g0_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g0_exec_base);
+        g0_entry.task.graph_execution_bytes = kBufferBytes;
+        g0_entry.task.packed_buffer_base = shared_base;
+        g0_entry.task.packed_buffer_end = shared_end;
+
+        auto &g1_entry = entry(g1_out);
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+        g1_entry.task.packed_buffer_base = shared_base;
+        g1_entry.task.packed_buffer_end = shared_end;
+    };
+
+    // Warm the cache so speculative Pass-1 rewriting is active before Graph #1 is reached.
+    HeapPlanOptions opts{};
+    opts.max_conflict_checks = budget;
+    TaskId g0{}, g1{};
+    ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_FALSE(stats.placement_cache_hit);
+
+    ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+    stats = {};
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_TRUE(stats.placement_cache_hit);
+
+    auto assert_fails_with_full_rollback = [&](auto corrupt_g1) {
+        ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+        corrupt_g1(entry(g1));
+        const int32_t total = orch.task_allocator.active_count();
+        std::vector<uint64_t> original_addrs;
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+            for (int32_t j = 0; j < p.tensor_count; ++j)
+                original_addrs.push_back(p.tensor_data()[j].buffer.addr);
+        }
+        HeapPlanStats fail_stats{};
+        EXPECT_FALSE(plan(fail_stats, opts));
+        size_t idx = 0;
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+            for (int32_t j = 0; j < p.tensor_count; ++j, ++idx) {
+                EXPECT_EQ(p.tensor_data()[j].buffer.addr, original_addrs[idx]) << "task " << i << " arg " << j;
+            }
+        }
+    };
+
+    // Case 1: duplicate packed_buffer_base with mismatched packed_buffer_end.
+    assert_fails_with_full_rollback([](ChipTaskStorage &st) {
+        st.task.packed_buffer_end = static_cast<char *>(st.task.packed_buffer_base) + kBufferBytes;
+    });
+    // Case 2: duplicate packed_buffer_base..end with graph_execution_bytes == 0.
+    assert_fails_with_full_rollback([](ChipTaskStorage &st) {
+        st.task.graph_execution_address = 0;
+        st.task.graph_execution_bytes = 0;
+    });
+}
+
+TEST_F(HbgHeapPlannerTest, OutOfOrderGraphBuffersFallBackToPass2AndRejectOverlap) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 30000 + (repeat_epoch++) * 16;
+
+    // Deliberately place Graph #0's execution storage at a higher vaddr than Graph #0's packed output,
+    // and interleave ordinary tasks between Graph #0 and Graph #1 to force Pass-2 sorting fallback.
+    auto run_out_of_order = [&](bool expect_hit) {
+        begin_graph(orch.sm_header);
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        CoreTaskArgs g_args;
+        g_args.add_input(pre1.get_ref(0));
+        TaskId deps[]{pre1.task_id()};
+        g_args.set_dependencies(deps, 1);
+        auto g0 = submit(g_args);
+        for (int i = 0; i < 256; ++i)
+            produce();
+        auto g1 = submit(g_args);
+
+        void *shared_base = nullptr;
+        void *shared_end = nullptr;
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        void *g0_exec_base = nullptr;
+        void *g0_exec_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &shared_base, &shared_end)
+        );
+        // Reserve g1_exec BEFORE g0_exec so tail_exec_buffers is strictly descending (out of order).
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g0_exec_base, &g0_exec_end)
+        );
+
+        auto &g0_entry = entry(g0.task_id());
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        g0_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g0_exec_base);
+        g0_entry.task.graph_execution_bytes = kBufferBytes;
+        g0_entry.task.packed_buffer_base = shared_base;
+        g0_entry.task.packed_buffer_end = shared_end;
+
+        auto &g1_entry = entry(g1.task_id());
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+        g1_entry.task.packed_buffer_base = shared_base;
+        g1_entry.task.packed_buffer_end = shared_end;
+
+        HeapPlanOptions opts{};
+        opts.max_conflict_checks = budget;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, opts));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes - kBufferBytes);
+        EXPECT_EQ(addr(pre0), addr(pre1));
+        EXPECT_EQ(g0_entry.task.packed_buffer_base, g1_entry.task.packed_buffer_base);
+        EXPECT_EQ(g0_entry.task.packed_buffer_end, g1_entry.task.packed_buffer_end);
+        EXPECT_NE(g0_entry.task.graph_execution_address, g1_entry.task.graph_execution_address);
+        EXPECT_EQ(g0_entry.payload.tensor_data()[0].buffer.addr, addr(pre1));
+        EXPECT_EQ(g1_entry.payload.tensor_data()[0].buffer.addr, addr(pre1));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(run_out_of_order(false));
+    ASSERT_NO_FATAL_FAILURE(run_out_of_order(true));
+
+    // Overlapping execution and packed output buffers on a Graph task must be rejected cleanly.
+    begin_graph(orch.sm_header);
+    auto g = submit(CoreTaskArgs{});
+    void *buf_base = nullptr;
+    void *buf_end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &buf_base, &buf_end));
+    auto &g_entry = entry(g.task_id());
+    g_entry.slot.task_kind = TaskKind::GRAPH;
+    g_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(buf_base);
+    g_entry.task.graph_execution_bytes = kBufferBytes;
+    g_entry.task.packed_buffer_base = buf_base;
+    g_entry.task.packed_buffer_end = buf_end;
+    HeapPlanStats overlap_stats{};
+    EXPECT_FALSE(plan(overlap_stats));
+}
+
 TEST_F(HbgHeapPlannerTest, GraphShellsShareOutputsAndKeepSeparateExecutionState) {
     auto prefix = produce();
     CoreTaskArgs args;
