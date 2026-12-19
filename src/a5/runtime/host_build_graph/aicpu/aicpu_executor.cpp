@@ -191,8 +191,9 @@ bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_
             simpler::percounter::validate_calendar_barrier_table_partition(control, calendar, tidx, nthreads) &&
             simpler::percounter::percounter_reset_calendar_notifications_partition(
                 calendar, tidx, nthreads, &wrote_any
-            );
-        if (wrote_any) wmb();
+            ) &&
+            simpler::percounter::validate_and_reset_calendar_direct_side_table(control, calendar, tidx, nthreads);
+        if (wrote_any || calendar.direct_side_table_offset != 0) wmb();
         if (!ok) early_graph_invalid_.store(true, std::memory_order_release);
         return true;
     }
@@ -279,7 +280,8 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     if (timing != nullptr)
         timing->graph_prepare_start_cycles = early.start_cycles != 0 ? early.start_cycles : get_sys_cnt_aicpu();
     if (early_graph_state_.load(std::memory_order_acquire) == kEarlyNone &&
-        !percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads))
+        (!percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads) ||
+         !validate_and_reset_calendar_direct_side_table(control, calendar, tidx, nthreads)))
         init_failed_.store(true, std::memory_order_release);
     const uint64_t required_steps = calendar_initial_ready_steps(calendar);
     uint64_t tasks = 0;
