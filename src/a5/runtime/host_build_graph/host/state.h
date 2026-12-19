@@ -91,7 +91,7 @@ inline TemplateResult gather_graph_inputs(
 ) {
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
-    std::map<uint32_t, uint32_t> template_by_image_offset;
+    std::vector<std::pair<uint32_t, uint32_t>> template_by_image_offset;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         if (slot.task_kind != TaskKind::GRAPH) continue;
@@ -106,8 +106,14 @@ inline TemplateResult gather_graph_inputs(
             view = GraphImageView{static_cast<const std::byte *>(staging), static_cast<uint32_t>(staging_bytes)};
         }
         const uint32_t graph_image_offset = slot.to_descriptor().graph_image_offset;
-        auto found = template_by_image_offset.find(graph_image_offset);
-        if (found == template_by_image_offset.end()) {
+        uint32_t template_index = UINT32_MAX;
+        for (const auto &[offset, idx] : template_by_image_offset) {
+            if (offset == graph_image_offset) {
+                template_index = idx;
+                break;
+            }
+        }
+        if (template_index == UINT32_MAX) {
             GraphImageValue recorded_graph{};
             if (!graph_image_decode_framed(view, graph_image_offset, &recorded_graph)) {
                 *failed_task_id = task_id;
@@ -133,12 +139,13 @@ inline TemplateResult gather_graph_inputs(
             out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
             out->templates.push_back(std::move(tmpl));
-            found = template_by_image_offset.emplace(graph_image_offset, out->templates.size() - 1).first;
+            template_index = static_cast<uint32_t>(out->templates.size() - 1);
+            template_by_image_offset.emplace_back(graph_image_offset, template_index);
         }
-        const HostGraphTemplate &tmpl = out->templates[found->second];
+        const HostGraphTemplate &tmpl = out->templates[template_index];
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
+        out->invocations.push_back(GraphInvocationInput{task_id, template_index});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -262,6 +269,50 @@ struct CalendarTaskImage {
     }
 };
 
+struct PublishCalendarEvent {
+    const char *status{nullptr};
+    uint64_t plan_id{0};
+    size_t rows{0};
+    uint64_t key_id{0};
+    const char *variant{"cold"};
+};
+
+struct PublishCalendarScratch {
+    std::vector<uint8_t> inline_completed;
+    std::vector<TaskInput> inputs;
+    std::vector<int32_t> edges;
+    std::vector<size_t> edge_begin;
+    std::vector<int32_t> folded_fanin_storage;
+    std::vector<int64_t> folded;
+    std::vector<CalendarPhase> phases;
+    std::vector<RangeCalendarInput> range_inputs;
+    std::vector<size_t> ordinary_phase_positions;
+    std::vector<PublishCalendarEvent> calendar_events;
+    std::vector<uint64_t> copy_offsets;
+
+    // Release owned plan references, DFX-only edge copies, and materialized phase buffers before returning to the pool.
+    void release_ephemeral_state() noexcept {
+        range_inputs.clear();
+        calendar_events.clear();
+        if (!edges.empty() || edges.capacity() != 0) std::vector<int32_t>().swap(edges);
+        if (!edge_begin.empty() || edge_begin.capacity() != 0) std::vector<size_t>().swap(edge_begin);
+        for (auto &phase : phases) {
+            phase.materialized = false;
+            phase.skeleton_task_count = 0;
+            if (!phase.tasks.empty() || phase.tasks.capacity() != 0) std::vector<TaskInput>().swap(phase.tasks);
+            if (!phase.fanins.empty() || phase.fanins.capacity() != 0)
+                std::vector<std::vector<int32_t>>().swap(phase.fanins);
+        }
+    }
+};
+
+struct PublishCalendarScratchGuard {
+    PublishCalendarScratch &scratch;
+    ~PublishCalendarScratchGuard() noexcept { scratch.release_ephemeral_state(); }
+    PublishCalendarScratchGuard(const PublishCalendarScratchGuard &) = delete;
+    PublishCalendarScratchGuard &operator=(const PublishCalendarScratchGuard &) = delete;
+};
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
@@ -272,11 +323,20 @@ inline int publish_calendar_state(
     const int32_t total_tasks = plan.total_tasks;
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const size_t task_count = static_cast<size_t>(total_tasks);
-    std::vector<bool> inline_completed(task_count, false);
-    for (int64_t id : inline_completed_task_ids)
-        inline_completed[static_cast<size_t>(id)] = true;
+    const bool dfx_enabled = is_calendar_dfx_enabled();
 
-    std::vector<TaskInput> inputs(task_count);
+    static BoundedScratchPool<PublishCalendarScratch> publish_scratch_pool;
+    BoundedScratchLease<PublishCalendarScratch> scratch_lease(publish_scratch_pool);
+    auto &scratch = *scratch_lease.item;
+    PublishCalendarScratchGuard scratch_guard{scratch};
+
+    auto &inline_completed = scratch.inline_completed;
+    inline_completed.assign(task_count, 0);
+    for (int64_t id : inline_completed_task_ids)
+        inline_completed[static_cast<size_t>(id)] = 1;
+
+    auto &inputs = scratch.inputs;
+    inputs.assign(task_count, TaskInput{});
     GraphInputs graph{};
     int64_t graph_failed_task = -1;
     const TemplateResult graph_status = gather_graph_inputs(
@@ -305,8 +365,12 @@ inline int publish_calendar_state(
         if (id < 0 || id >= total_tasks) return PTO_RUNTIME_ERR_INTERNAL;
         inputs[id].phase_anchor = true;
     }
-    std::vector<int32_t> edges;
-    std::vector<size_t> edge_begin(task_count, 0);
+    auto &edges = scratch.edges;
+    auto &edge_begin = scratch.edge_begin;
+    if (dfx_enabled) {
+        edges.clear();
+        edge_begin.assign(task_count, 0);
+    }
     uint64_t mix_task_count = 0;
     // Each Graph body contributes its executable blocks.
     uint64_t block_total = graph.body_blocks;
@@ -315,7 +379,7 @@ inline int publish_calendar_state(
         const int64_t task_id = static_cast<int64_t>(t);
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
-        input.inline_completed = inline_completed[t];
+        input.inline_completed = inline_completed[t] != 0;
         if (input.graph_invocation >= 0) {
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
@@ -346,16 +410,23 @@ inline int publish_calendar_state(
         }
         const TaskPayload &payload = slot.to_payload();
         input.fanin_count = payload.fanin_count;
-        edge_begin[t] = edges.size();
-        for (int32_t e = 0; e < payload.fanin_count; ++e)
-            edges.push_back(payload.fanin_data()[e]);
+        if (dfx_enabled) {
+            edge_begin[t] = edges.size();
+            for (int32_t e = 0; e < payload.fanin_count; ++e)
+                edges.push_back(payload.fanin_data()[e]);
+        } else {
+            // Host SM mirror outlives publish_calendar_state, so unmodified fanin rows borrow it directly.
+            input.fanin_ids = payload.fanin_count > 0 ? payload.fanin_data() : nullptr;
+        }
     }
-    for (size_t t = 0; t < task_count; ++t)
-        inputs[t].fanin_ids = inputs[t].fanin_count > 0 ? edges.data() + edge_begin[t] : nullptr;
+    if (dfx_enabled) {
+        for (size_t t = 0; t < task_count; ++t)
+            inputs[t].fanin_ids = inputs[t].fanin_count > 0 ? edges.data() + edge_begin[t] : nullptr;
+    }
 
-    std::vector<std::vector<int32_t>> folded_rows;
-    std::vector<int64_t> folded;
-    if (!percounter_fold_dependency_tasks(inputs, folded_rows, folded)) {
+    auto &folded_fanin_storage = scratch.folded_fanin_storage;
+    auto &folded = scratch.folded;
+    if (!percounter_fold_dependency_tasks_flat(inputs, folded_fanin_storage, folded)) {
         LOG_ERROR("A5 HBG calendar: invalid dependency-only task fanin");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -366,27 +437,23 @@ inline int publish_calendar_state(
     const GraphPlanInput graph_plan{
         graph.templates.data(), graph.templates.size(), graph.invocations.data(), graph.invocations.size()
     };
-    std::vector<CalendarPhase> phases;
-    std::vector<RangeCalendarInput> range_inputs;
+    auto &phases = scratch.phases;
+    auto &range_inputs = scratch.range_inputs;
     std::shared_ptr<OuterCalendarTraining> outer_training;
     std::shared_ptr<CalendarCache> cache;
     std::optional<uint64_t> outer_hash_opt;
     OuterCalendarEntry pending_skeleton;
     std::vector<std::shared_ptr<GraphCalendarTraining>> graph_training;
-    struct CalendarEvent {
-        const char *status{nullptr};
-        uint64_t plan_id{0};
-        size_t rows{0};
-        uint64_t key_id{0};
-        const char *variant{"cold"};
-    };
+    using CalendarEvent = PublishCalendarEvent;
     std::optional<CalendarEvent> outer_event;
-    std::vector<CalendarEvent> calendar_events;
+    auto &calendar_events = scratch.calendar_events;
     const bool log_cache_events = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
     std::shared_ptr<const RangeCalendarImage> cached_calendar;
     RangeCalendarImage owned_calendar;
+    const bool phases_ok = dfx_enabled ? plan_calendar_phases(inputs, graph_plan, &phases) :
+                                         plan_calendar_phases_skeleton(inputs, graph_plan, &phases);
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
-        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
+        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !phases_ok) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -394,7 +461,6 @@ inline int publish_calendar_state(
     for (auto &phase : phases)
         phase.allow_cross_group_handoffs = !simulated;
     const auto callable_id = runtime->get_active_callable_id();
-    const bool dfx_enabled = is_calendar_dfx_enabled();
     {
         STRACE("chip.run.bind.calendar.plan");
         const auto pgo_mode = api->calendar_pgo_mode();
@@ -434,8 +500,11 @@ inline int publish_calendar_state(
                 return false;
             }
             if (reference) pending_outer_dfx_reference = *reference;
+            std::vector<bool> inline_completed_bits(inline_completed.size(), false);
+            for (size_t i = 0; i < inline_completed.size(); ++i)
+                inline_completed_bits[i] = inline_completed[i] != 0;
             if (const auto diff = check_outer_structure(
-                    pending_outer_dfx_reference, cluster_count, phases, graph_plan, inputs, inline_completed,
+                    pending_outer_dfx_reference, cluster_count, phases, graph_plan, inputs, inline_completed_bits,
                     task_metadata, edges, edge_begin
                 )) {
                 LOG_ERROR(
@@ -479,6 +548,7 @@ inline int publish_calendar_state(
             selected_generation = cache->plan_eviction_generation;
             return true;
         };
+        std::shared_ptr<const OuterCalendarPlan> hit_plan;
         std::vector<std::shared_ptr<const CalendarPlan>> outer_selected_plans;
         if (cache && !phases.empty()) {
             const uint64_t outer_hash = *outer_hash_opt;
@@ -486,12 +556,11 @@ inline int publish_calendar_state(
                 return phase.invocation < 0;
             });
             if (!has_ordinary) {
-                const auto current_graph_slots = extract_outer_graph_slots(phases, graph_plan);
                 const std::scoped_lock lock(cache->mutex);
                 if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
                     found != nullptr && found->plan != nullptr) {
                     if (found->plan->placed_phase_count != phases.size() || !found->plan->ordinary_plans.empty() ||
-                        found->plan->graph_slots != current_graph_slots) {
+                        !outer_graph_slots_match(found->plan->graph_slots, phases, graph_plan)) {
                         LOG_ERROR(
                             "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
                             " Graph phase skeleton mismatch (expected %u phases, got %zu)",
@@ -511,7 +580,7 @@ inline int publish_calendar_state(
                     auto skeleton = std::make_shared<OuterCalendarPlan>();
                     skeleton->initial_phase_count = static_cast<uint32_t>(phases.size());
                     skeleton->placed_phase_count = static_cast<uint32_t>(phases.size());
-                    skeleton->graph_slots = current_graph_slots;
+                    skeleton->graph_slots = extract_outer_graph_slots(phases, graph_plan);
                     skeleton->variant = "graph_skeleton";
                     if (log_cache_events) {
                         outer_event =
@@ -525,7 +594,6 @@ inline int publish_calendar_state(
                     }
                 }
             } else {
-                std::shared_ptr<const OuterCalendarPlan> hit_plan;
                 {
                     const std::scoped_lock lock(cache->mutex);
                     if (const auto *found = cache->outer_calendars.find_and_touch(outer_hash);
@@ -558,9 +626,13 @@ inline int publish_calendar_state(
                         );
                         return PTO_RUNTIME_ERR_INTERNAL;
                     }
-                    calendar_phase_detail::apply_ordinary_placement(inputs, hit_plan->positions, phases);
+                    if (dfx_enabled) {
+                        calendar_phase_detail::apply_ordinary_placement(inputs, hit_plan->positions, phases);
+                    } else {
+                        calendar_phase_detail::apply_ordinary_placement_skeleton(inputs, hit_plan->positions, phases);
+                    }
                     if (phases.size() != hit_plan->placed_phase_count ||
-                        hit_plan->graph_slots != extract_outer_graph_slots(phases, graph_plan)) {
+                        !outer_graph_slots_match(hit_plan->graph_slots, phases, graph_plan)) {
                         LOG_ERROR(
                             "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
                             " placed phase skeleton mismatch (expected %u placed phases, got %zu)",
@@ -568,7 +640,6 @@ inline int publish_calendar_state(
                         );
                         return PTO_RUNTIME_ERR_INTERNAL;
                     }
-                    outer_selected_plans = hit_plan->ordinary_plans;
                     outer_ready_from_cache = true;
                     outer_plan_uid = hit_plan->plan_uid;
                     if (log_cache_events) {
@@ -581,14 +652,14 @@ inline int publish_calendar_state(
             }
         }
 
-        std::vector<size_t> ordinary_phase_positions;
+        auto &ordinary_phase_positions = scratch.ordinary_phase_positions;
+        ordinary_phase_positions.clear();
         for (size_t p = 0; p < phases.size(); ++p) {
             if (phases[p].invocation < 0) ordinary_phase_positions.push_back(p);
         }
 
-        range_inputs.resize(phases.size());
-        graph_training.resize(phases.size());
-        if (log_cache_events) calendar_events.resize(phases.size());
+        range_inputs.assign(phases.size(), RangeCalendarInput{});
+        if (log_cache_events) calendar_events.assign(phases.size(), CalendarEvent{});
         for (size_t p = 0; p < phases.size(); ++p) {
             range_inputs[p].phase = &phases[p];
         }
@@ -597,6 +668,10 @@ inline int publish_calendar_state(
         if (!ordinary_phase_positions.empty()) {
             if (!cache) {
                 for (size_t idx : ordinary_phase_positions) {
+                    if (!calendar_phase_detail::materialize_calendar_phase(phases[idx], inputs, graph_plan)) {
+                        phase_build_ok = false;
+                        break;
+                    }
                     auto initial = std::make_shared<CalendarPlan>();
                     if (!build_initial_outer_calendar(
                             phases[idx], cluster_count, plan.calendar_costs, task_count, initial.get()
@@ -608,16 +683,17 @@ inline int publish_calendar_state(
                     range_inputs[idx].cacheable = false;
                 }
             } else if (outer_ready_from_cache) {
-                if (outer_selected_plans.size() != ordinary_phase_positions.size()) {
+                const auto &cached_ordinary_plans = hit_plan->ordinary_plans;
+                if (cached_ordinary_plans.size() != ordinary_phase_positions.size()) {
                     LOG_ERROR(
                         "A5 HBG calendar: outer_calendar_hash=%016" PRIx64
                         " ordinary phase count mismatch (expected %zu, got %zu)",
-                        *outer_hash_opt, outer_selected_plans.size(), ordinary_phase_positions.size()
+                        *outer_hash_opt, cached_ordinary_plans.size(), ordinary_phase_positions.size()
                     );
                     return PTO_RUNTIME_ERR_INTERNAL;
                 }
                 for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
-                    range_inputs[ordinary_phase_positions[s]].plan = outer_selected_plans[s];
+                    range_inputs[ordinary_phase_positions[s]].plan = cached_ordinary_plans[s];
                 }
             } else {
                 const uint64_t outer_hash = *outer_hash_opt;
@@ -646,7 +722,11 @@ inline int publish_calendar_state(
                     size_t seed_rows = 0;
                     for (size_t s = 0; s < ordinary_phase_positions.size(); ++s) {
                         const size_t idx = ordinary_phase_positions[s];
-                        const auto &phase = phases[idx];
+                        auto &phase = phases[idx];
+                        if (!calendar_phase_detail::materialize_calendar_phase(phase, inputs, graph_plan)) {
+                            phase_build_ok = false;
+                            break;
+                        }
                         auto initial = std::make_shared<CalendarPlan>();
                         if (!build_initial_outer_calendar(
                                 phase, cluster_count, plan.calendar_costs, task_count, initial.get()
@@ -728,13 +808,21 @@ inline int publish_calendar_state(
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); phase_build_ok && p != 0; --p) {
             const auto n = p - 1;
-            const auto &phase = phases[n];
+            auto &phase = phases[n];
             if (phase.invocation < 0) continue;
             auto &entry = range_inputs[n];
             if (!cache) {
-                auto initial = std::make_shared<CalendarPlan>();
-                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+                if (!calendar_phase_detail::materialize_calendar_phase(phase, inputs, graph_plan)) {
+                    phase_build_ok = false;
                     break;
+                }
+                auto initial = std::make_shared<CalendarPlan>();
+                if (!build_static_calendar(
+                        phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                    )) {
+                    phase_build_ok = false;
+                    break;
+                }
                 entry.plan = std::move(initial);
                 entry.cacheable = false;
                 continue;
@@ -769,9 +857,15 @@ inline int publish_calendar_state(
                 }
             }
             STRACE("chip.run.bind.calendar.graph_seed");
-            auto initial = std::make_shared<CalendarPlan>();
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+            if (!calendar_phase_detail::materialize_calendar_phase(phase, inputs, graph_plan)) {
+                phase_build_ok = false;
                 break;
+            }
+            auto initial = std::make_shared<CalendarPlan>();
+            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true})) {
+                phase_build_ok = false;
+                break;
+            }
             record_event("MISS");
             entry.plan = initial;
             if (!train_graph) {
@@ -795,16 +889,37 @@ inline int publish_calendar_state(
             cache->graph_training.insert_or_assign(key, GraphTrainingSeed{initial, sample->reference_structure});
             sample->owns_training = true;
             entry.sample = true;
+            if (graph_training.size() < phases.size()) graph_training.resize(phases.size());
             graph_training[n] = sample;
         }
         STRACE("chip.run.bind.calendar.assemble");
-        if (!build_cached_range_calendar_shared(
-                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &cached_calendar,
-                &owned_calendar, api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get(), outer_plan_uid,
-                selected_generation ? &*selected_generation : nullptr
-            )) {
+        const SchedulerTaskMetadata *pmu_outer = api->pmu_enabled() ? task_metadata.data() : nullptr;
+        const RangeCalendarLookupStatus lookup_status =
+            !phase_build_ok ? RangeCalendarLookupStatus::ERROR :
+            dfx_enabled     ? RangeCalendarLookupStatus::MISS :
+                              lookup_cached_range_calendar(
+                              range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count,
+                              &cached_calendar, pmu_outer, cache.get(), outer_plan_uid
+                          );
+        if (lookup_status == RangeCalendarLookupStatus::ERROR) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (lookup_status == RangeCalendarLookupStatus::MISS) {
+            for (auto &phase : phases) {
+                if (!calendar_phase_detail::materialize_calendar_phase(phase, inputs, graph_plan)) {
+                    LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
+                    return PTO_RUNTIME_ERR_INTERNAL;
+                }
+            }
+            if (!build_cached_range_calendar_shared(
+                    range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &cached_calendar,
+                    &owned_calendar, pmu_outer, cache.get(), outer_plan_uid,
+                    selected_generation ? &*selected_generation : nullptr
+                )) {
+                LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
         }
     }
 
@@ -878,7 +993,9 @@ inline int publish_calendar_state(
     if (allocation_size > SIZE_MAX - (alignment - 1)) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t copies_begin = (allocation_size + alignment - 1) & ~(alignment - 1);
     allocation_size = copies_begin;
-    std::vector<uint64_t> copy_offsets(layout.task_count);
+    if (task_count != 0 && !plan.launch_image && image.data == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    auto &copy_offsets = scratch.copy_offsets;
+    copy_offsets.assign(layout.task_count, 0);
     const auto reserve_copies = [&](size_t id, uint32_t tensors) {
         const size_t bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
         if (tensors > MAX_TENSOR_ARGS || allocation_size > SIZE_MAX - bytes) return false;
@@ -991,11 +1108,10 @@ inline int publish_calendar_state(
     std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
     for (size_t id = task_count; id < copy_offsets.size(); ++id) {
         if (copy_offsets[id] == 0) continue;
-        const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch);
-        CalendarDispatchPatch patch{};
-        std::memcpy(&patch, host_calendar + offset, sizeof(patch));
-        patch.argument_replica_base = device_base + copy_offsets[id];
-        std::memcpy(host_calendar + offset, &patch, sizeof(patch));
+        const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch) +
+                                offsetof(CalendarDispatchPatch, argument_replica_base);
+        const uint64_t replica_base = device_base + copy_offsets[id];
+        std::memcpy(host_calendar + offset, &replica_base, sizeof(replica_base));
     }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t storage_field = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) +
@@ -1015,6 +1131,12 @@ inline int publish_calendar_state(
         return true;
     };
     auto *counters = region_at<PercounterCounter>(host_base, layout.counters_offset);
+    const auto *arguments_base = uploaded_sm == nullptr ?
+                                     nullptr :
+                                     reinterpret_cast<const DispatchPayload *>(
+                                         reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
+                                     );
+    auto *host_bytes = static_cast<uint8_t *>(host_base);
     for (size_t id = 0; id < task_count; ++id) {
         const auto &input = inputs[id];
         if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
@@ -1035,10 +1157,7 @@ inline int publish_calendar_state(
             if (input.has_predicate)
                 counters[id].predicate_address = arguments_address + offsetof(CalendarBoundArgs, predicate);
         } else {
-            arguments = reinterpret_cast<const DispatchPayload *>(
-                            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
-                        ) +
-                        id;
+            arguments = arguments_base + id;
             if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
             if (input.has_predicate &&
                 !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
@@ -1068,14 +1187,17 @@ inline int publish_calendar_state(
             counters[id].prefetch.tensor_distance = static_cast<uint32_t>(distance);
         }
         if (copy_offsets[id] != 0) {
-            const auto first = copy_offsets[id];
+            const uint64_t first = copy_offsets[id];
             counters[id].argument_replica_base = device_base + first;
+            const size_t copy_bytes = calendar_argument_copy_bytes(tensors);
+            const auto *descriptors = payload.tensor_data();
+            const auto *arg_words = arguments->args;
+            uint64_t offset = first;
             for (uint32_t i = 0; i < CALENDAR_DISPATCH_REPLICAS - 1; ++i) {
-                const auto offset = first + i * calendar_argument_copy_bytes(tensors);
                 calendar_copy_arguments(
-                    static_cast<uint8_t *>(host_base) + offset, device_base + offset, payload.tensor_data(),
-                    arguments->args, tensors, scalars
+                    host_bytes + offset, device_base + offset, descriptors, arg_words, tensors, scalars
                 );
+                offset += copy_bytes;
             }
         }
     }

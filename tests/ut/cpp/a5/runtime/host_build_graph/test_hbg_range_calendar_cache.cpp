@@ -1839,5 +1839,671 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsPhaseTemplateWriteback
     EXPECT_TRUE(plan_p_weak.expired());
 }
 
+void expect_flat_fold_parity(
+    const std::vector<TaskInput> &base_tasks, const std::vector<std::vector<int32_t>> &fanin_rows, bool expect_ok = true
+) {
+    auto make_inputs = [&]() {
+        std::vector<TaskInput> tasks = base_tasks;
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            if (tasks[i].fanin_count == 0 && tasks[i].fanin_ids == nullptr && i < fanin_rows.size()) {
+                tasks[i].fanin_count = static_cast<int32_t>(fanin_rows[i].size());
+                tasks[i].fanin_ids = fanin_rows[i].empty() ? nullptr : fanin_rows[i].data();
+            }
+        }
+        return tasks;
+    };
+
+    auto ref_tasks = make_inputs();
+    std::vector<std::vector<int32_t>> ref_rows;
+    std::vector<int64_t> ref_folded;
+    const bool ref_ok = percounter_fold_dependency_tasks(ref_tasks, ref_rows, ref_folded);
+    ASSERT_EQ(ref_ok, expect_ok);
+
+    // Independently cross-check valid graphs against scheduler_fold_control_fanin from control_folding.h.
+    if (expect_ok) {
+        auto direct_tasks = make_inputs();
+        const size_t n = direct_tasks.size();
+        std::vector<std::vector<int32_t>> direct_fanins(n);
+        std::vector<bool> direct_active(n, false);
+        std::vector<bool> direct_controls(n, false);
+        for (size_t i = 0; i < n; ++i) {
+            const auto &t = direct_tasks[i];
+            direct_active[i] = !t.inline_completed;
+            direct_controls[i] = !t.inline_completed && t.graph_invocation < 0 && t.active_mask == 0 &&
+                                 t.block_num == 1 && t.subtask_count == 1 && !t.has_predicate && !t.sync_start &&
+                                 !t.is_mix;
+            if (direct_active[i] && t.fanin_count > 0) {
+                direct_fanins[i].assign(t.fanin_ids, t.fanin_ids + t.fanin_count);
+            }
+        }
+        const auto direct_folded =
+            scheduler_fold_control_fanin(direct_fanins, direct_active, direct_controls, CHIP_MAX_FANIN);
+        EXPECT_EQ(ref_folded, direct_folded);
+        for (size_t i = 0; i < n; ++i) {
+            if (!direct_active[i]) continue;
+            EXPECT_EQ(static_cast<size_t>(ref_tasks[i].fanin_count), direct_fanins[i].size()) << "task=" << i;
+            for (size_t e = 0; e < direct_fanins[i].size(); ++e) {
+                ASSERT_NE(ref_tasks[i].fanin_ids, nullptr) << "task=" << i;
+                EXPECT_EQ(ref_tasks[i].fanin_ids[e], direct_fanins[i][e]) << "task=" << i << " edge=" << e;
+            }
+        }
+    }
+
+    // Pre-seed storage/folded with sentinel data to verify percounter_fold_dependency_tasks_flat clears reused buffers.
+    std::vector<int32_t> flat_storage{999, 888};
+    std::vector<int64_t> flat_folded{777};
+    for (int pass = 0; pass < 2; ++pass) {
+        auto flat_tasks = make_inputs();
+        const bool flat_ok = percounter_fold_dependency_tasks_flat(flat_tasks, flat_storage, flat_folded);
+        ASSERT_EQ(flat_ok, ref_ok) << "pass=" << pass;
+        if (!ref_ok) continue;
+        EXPECT_EQ(flat_folded, ref_folded) << "pass=" << pass;
+        ASSERT_EQ(flat_tasks.size(), ref_tasks.size());
+        for (size_t i = 0; i < ref_tasks.size(); ++i) {
+            EXPECT_EQ(flat_tasks[i].inline_completed, ref_tasks[i].inline_completed) << "task=" << i;
+            EXPECT_EQ(flat_tasks[i].fanin_count, ref_tasks[i].fanin_count) << "task=" << i;
+            for (int32_t e = 0; e < ref_tasks[i].fanin_count; ++e) {
+                ASSERT_NE(flat_tasks[i].fanin_ids, nullptr) << "task=" << i;
+                EXPECT_EQ(flat_tasks[i].fanin_ids[e], ref_tasks[i].fanin_ids[e]) << "task=" << i << " edge=" << e;
+            }
+        }
+    }
+}
+
+TaskInput make_ordinary_task(uint32_t mask = 1, int32_t blocks = 1) {
+    TaskInput task{};
+    task.active_mask = mask;
+    task.block_num = blocks;
+    task.subtask_count = mask == 0 ? 1 : __builtin_popcount(mask);
+    task.core_type_index = mask == 1 ? 0 : 1;
+    task.is_mix = mask > 0 && (mask & (mask - 1U)) != 0;
+    task.barrier_resources_available = true;
+    return task;
+}
+
+TEST(ControlFoldingFlatTest, ParityAcrossSingleChainMultiConsumerMaxFaninDuplicateTerminalAndInvalid) {
+    // 1. Single foldable control task: {0, 1} -> ctrl(2) -> consumer(3), plus unmodified task(4).
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1), make_ordinary_task(2), make_ordinary_task(0),
+            make_ordinary_task(2), make_ordinary_task(1),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {}, {0, 1}, {2}, {0}};
+        expect_flat_fold_parity(tasks, rows);
+        // Verify unmodified consumer task 4 keeps its original fanin_ids pointer.
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            tasks[i].fanin_count = static_cast<int32_t>(rows[i].size());
+            tasks[i].fanin_ids = rows[i].empty() ? nullptr : rows[i].data();
+        }
+        std::vector<int32_t> storage;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks_flat(tasks, storage, folded));
+        EXPECT_EQ(folded, std::vector<int64_t>{2});
+        EXPECT_EQ(tasks[4].fanin_ids, rows[4].data());
+    }
+
+    // 2. Transitive chain fold: {0, 1} -> ctrl(2) -> ctrl(3) -> consumer(4), plus {0} -> ctrl(5) -> ctrl(6) -> {4}.
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1), make_ordinary_task(2), make_ordinary_task(0), make_ordinary_task(0),
+            make_ordinary_task(1), make_ordinary_task(0), make_ordinary_task(0), make_ordinary_task(2),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {}, {0, 1}, {2, 1}, {3}, {0}, {5}, {6, 4}};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 3. Multi-consumer control task does not fold; single-consumer sibling does fold.
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1), make_ordinary_task(0), make_ordinary_task(2),
+            make_ordinary_task(2), make_ordinary_task(0), make_ordinary_task(1),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {0}, {1}, {1}, {2, 3}, {4}};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 4. Duplicate edges from one consumer still count as a single consumer and deduplicate cleanly.
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1),
+            make_ordinary_task(2),
+            make_ordinary_task(0),
+            make_ordinary_task(1),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {}, {0, 1, 0}, {2, 2, 1}};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 5. Terminal control task (zero consumers) folds and clears its fanin row.
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1),
+            make_ordinary_task(0),
+            make_ordinary_task(0),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {0}, {1}};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 6. CHIP_MAX_FANIN boundary: exact CHIP_MAX_FANIN folds, CHIP_MAX_FANIN + 1 does not fold.
+    {
+        constexpr size_t kProducers = CHIP_MAX_FANIN + 1;
+        std::vector<TaskInput> tasks;
+        std::vector<std::vector<int32_t>> rows;
+        for (size_t i = 0; i < kProducers; ++i) {
+            tasks.push_back(make_ordinary_task(1));
+            rows.push_back({});
+        }
+        // Control task consuming first CHIP_MAX_FANIN - 1 producers -> merges with 1 more = CHIP_MAX_FANIN (folds).
+        tasks.push_back(make_ordinary_task(0));
+        std::vector<int32_t> ctrl_ok;
+        for (size_t i = 0; i < CHIP_MAX_FANIN - 1; ++i)
+            ctrl_ok.push_back(static_cast<int32_t>(i));
+        rows.push_back(ctrl_ok);
+        tasks.push_back(make_ordinary_task(2));
+        rows.push_back({static_cast<int32_t>(kProducers), static_cast<int32_t>(CHIP_MAX_FANIN - 1)});
+        expect_flat_fold_parity(tasks, rows);
+
+        // Control task consuming CHIP_MAX_FANIN producers + consumer also depending on producer kProducers-1 -> exceeds
+        // CHIP_MAX_FANIN (must not fold).
+        rows[kProducers].push_back(static_cast<int32_t>(CHIP_MAX_FANIN - 1));
+        rows[kProducers + 1] = {static_cast<int32_t>(kProducers), static_cast<int32_t>(CHIP_MAX_FANIN)};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 6b. Single consumer absorbing >= 2 control tasks (repeated fanin_storage append + single rebase).
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(1), make_ordinary_task(2), make_ordinary_task(1),
+            make_ordinary_task(0), make_ordinary_task(0), make_ordinary_task(2),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {}, {}, {0, 1}, {1, 2}, {3, 4}};
+        expect_flat_fold_parity(tasks, rows);
+    }
+
+    // 6c. Zero-fanin control task as sole fanin of a consumer produces an empty merged row (fanin_count == 0, nullptr).
+    {
+        std::vector<TaskInput> tasks = {
+            make_ordinary_task(0),
+            make_ordinary_task(2),
+        };
+        std::vector<std::vector<int32_t>> rows = {{}, {0}};
+        expect_flat_fold_parity(tasks, rows);
+        tasks[1].fanin_count = 1;
+        tasks[1].fanin_ids = rows[1].data();
+        std::vector<int32_t> storage;
+        std::vector<int64_t> folded;
+        ASSERT_TRUE(percounter_fold_dependency_tasks_flat(tasks, storage, folded));
+        EXPECT_EQ(folded, std::vector<int64_t>{0});
+        EXPECT_TRUE(tasks[0].inline_completed);
+        EXPECT_EQ(tasks[1].fanin_count, 0);
+        EXPECT_EQ(tasks[1].fanin_ids, nullptr);
+    }
+
+    // 7. Invalid fanin rejections match percounter_fold_dependency_tasks.
+    {
+        std::vector<TaskInput> neg_count = {make_ordinary_task(0), make_ordinary_task(1)};
+        neg_count[1].fanin_count = -1;
+        expect_flat_fold_parity(neg_count, {}, false);
+
+        std::vector<TaskInput> null_ids = {make_ordinary_task(0), make_ordinary_task(1)};
+        null_ids[1].fanin_count = 1;
+        null_ids[1].fanin_ids = nullptr;
+        expect_flat_fold_parity(null_ids, {}, false);
+
+        std::vector<TaskInput> neg_prod = {make_ordinary_task(0), make_ordinary_task(1)};
+        expect_flat_fold_parity(neg_prod, {{}, {-1}}, false);
+
+        std::vector<TaskInput> self_loop = {make_ordinary_task(0), make_ordinary_task(1)};
+        expect_flat_fold_parity(self_loop, {{}, {1}}, false);
+
+        std::vector<TaskInput> forward_edge = {make_ordinary_task(0), make_ordinary_task(1), make_ordinary_task(2)};
+        expect_flat_fold_parity(forward_edge, {{}, {2}, {}}, false);
+    }
+}
+
+void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actual) {
+    EXPECT_EQ(actual.invocation, expected.invocation);
+    EXPECT_EQ(actual.allow_cross_group_handoffs, expected.allow_cross_group_handoffs);
+    EXPECT_EQ(actual.phase_exit_sync, expected.phase_exit_sync);
+    EXPECT_EQ(actual.execution_rows, expected.execution_rows);
+    EXPECT_EQ(actual.task_ids, expected.task_ids);
+    EXPECT_EQ(actual.fanins, expected.fanins);
+    ASSERT_EQ(actual.tasks.size(), expected.tasks.size());
+    for (size_t i = 0; i < expected.tasks.size(); ++i) {
+        const auto &e = expected.tasks[i];
+        const auto &a = actual.tasks[i];
+        EXPECT_EQ(a.core_type_index, e.core_type_index) << "task=" << i;
+        EXPECT_EQ(a.is_mix, e.is_mix) << "task=" << i;
+        EXPECT_EQ(a.inline_completed, e.inline_completed) << "task=" << i;
+        EXPECT_EQ(a.fanin_count, e.fanin_count) << "task=" << i;
+        EXPECT_EQ(a.block_num, e.block_num) << "task=" << i;
+        EXPECT_EQ(a.subtask_count, e.subtask_count) << "task=" << i;
+        EXPECT_EQ(a.sync_start, e.sync_start) << "task=" << i;
+        EXPECT_EQ(a.has_predicate, e.has_predicate) << "task=" << i;
+        EXPECT_EQ(a.active_mask, e.active_mask) << "task=" << i;
+        EXPECT_EQ(a.may_defer, e.may_defer) << "task=" << i;
+        EXPECT_EQ(a.phase_anchor, e.phase_anchor) << "task=" << i;
+        for (int32_t k = 0; k < e.fanin_count; ++k) {
+            ASSERT_NE(a.fanin_ids, nullptr);
+            EXPECT_EQ(a.fanin_ids[k], e.fanin_ids[k]) << "task=" << i << " fanin=" << k;
+        }
+    }
+}
+
+TEST_F(RangeCalendarCacheTest, SkeletonPlanningAndLazyMaterializationMatchFullPlanning) {
+    // Include a foldable dependency-only body task inside bodies[0] so body folding row counts
+    // are exercised on both skeleton validation and lazy materialization.
+    BodyTaskShape mix{7, true, false, 2, 6};
+    BodyTaskShape ctrl{0, false, false, 1, 0};
+    BodyTaskShape deferred{1, false, false, 1, 1};
+    deferred.may_defer = true;
+    const BodyTaskShape shape[]{mix, ctrl, deferred};
+    const int32_t offsets[]{0, 0, 1, 2};
+    const int32_t fanins[]{0, 1};
+    ASSERT_EQ(build_graph_template(shape, 3, offsets, fanins, 2, 6, &bodies[0]).status, TemplateStatus::OK);
+    bodies[1] = bodies[0];
+    rebuild_phases();
+    inputs.clear();
+    for (auto &phase : phases) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
+        inputs.push_back({&phase, plan, false});
+    }
+    inputs[2].plan = inputs[1].plan;
+
+    // Warm the range_images cache via full build.
+    RangeCalendarImage reference;
+    ASSERT_NO_FATAL_FAILURE(check_build(reference));
+    ASSERT_EQ(cache.range_images.size(), 1U);
+
+    // 1. Skeleton planning skips tasks/fanins while preserving exact task_count and execution_rows.
+    std::vector<CalendarPhase> skeleton;
+    ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &skeleton));
+    ASSERT_EQ(skeleton.size(), phases.size());
+    for (size_t i = 0; i < skeleton.size(); ++i) {
+        EXPECT_FALSE(skeleton[i].materialized);
+        EXPECT_TRUE(skeleton[i].tasks.empty());
+        EXPECT_TRUE(skeleton[i].fanins.empty());
+        EXPECT_EQ(skeleton[i].task_count(), phases[i].tasks.size());
+        EXPECT_EQ(skeleton[i].execution_rows, phases[i].execution_rows);
+        EXPECT_EQ(skeleton[i].invocation, phases[i].invocation);
+        EXPECT_EQ(skeleton[i].phase_exit_sync, phases[i].phase_exit_sync);
+    }
+
+    // 2. Warm range_images lookup hits directly from skeleton phases with zero planning calls.
+    auto skel_inputs = inputs;
+    for (size_t i = 0; i < skeleton.size(); ++i)
+        skel_inputs[i].phase = &skeleton[i];
+    const auto barriers_before = range_calendar_detail::barrier_planning_call_counter().load();
+    std::shared_ptr<const RangeCalendarImage> hit_img;
+    EXPECT_EQ(
+        lookup_cached_range_calendar(
+            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
+        ),
+        RangeCalendarLookupStatus::HIT
+    );
+    ASSERT_NE(hit_img, nullptr);
+    EXPECT_EQ(range_calendar_detail::barrier_planning_call_counter().load(), barriers_before);
+    expect_same_image(reference, *hit_img);
+
+    // 3. Dimension mismatch and outer task count mismatch return ERROR even on skeleton path.
+    EXPECT_EQ(
+        lookup_cached_range_calendar(
+            skel_inputs, graphs(), outer_count + 1, clusters, &hit_img, pmu, &cache, outer_plan_uid
+        ),
+        RangeCalendarLookupStatus::ERROR
+    );
+    skeleton[0].execution_rows += 1;
+    EXPECT_EQ(
+        lookup_cached_range_calendar(
+            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
+        ),
+        RangeCalendarLookupStatus::ERROR
+    );
+    skeleton[0].execution_rows -= 1;
+
+    // 4. Cache eviction triggers MISS; direct build_cached_range_calendar_shared rejects unmaterialized skeleton,
+    //    then lazy materialization matches full planning and rebuild matches reference.
+    cache.range_images.clear();
+    EXPECT_EQ(
+        lookup_cached_range_calendar(
+            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
+        ),
+        RangeCalendarLookupStatus::MISS
+    );
+    EXPECT_EQ(hit_img, nullptr);
+    RangeCalendarImage rejected_owned;
+    EXPECT_FALSE(build_cached_range_calendar_shared(
+        skel_inputs, graphs(), outer_count, clusters, &hit_img, &rejected_owned, pmu, &cache, outer_plan_uid
+    ));
+    EXPECT_EQ(hit_img, nullptr);
+    EXPECT_TRUE(rejected_owned.bytes.empty());
+    EXPECT_TRUE(cache.range_images.empty());
+    for (size_t i = 0; i < skeleton.size(); ++i) {
+        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skeleton[i], outer, graphs()));
+        EXPECT_TRUE(skeleton[i].materialized);
+        expect_same_phase(phases[i], skeleton[i]);
+    }
+    RangeCalendarImage owned;
+    ASSERT_TRUE(build_cached_range_calendar_shared(
+        skel_inputs, graphs(), outer_count, clusters, &hit_img, &owned, pmu, &cache, outer_plan_uid
+    ));
+    ASSERT_NE(hit_img, nullptr);
+    expect_same_image(reference, *hit_img);
+
+    // 5. outer_graph_slots_match detects matches and every mismatch shape.
+    const auto expected_slots = extract_outer_graph_slots(phases, graphs());
+    EXPECT_TRUE(outer_graph_slots_match(expected_slots, skeleton, graphs()));
+    auto bad_phase_idx = expected_slots;
+    bad_phase_idx[0].phase_index += 1;
+    EXPECT_FALSE(outer_graph_slots_match(bad_phase_idx, skeleton, graphs()));
+    auto bad_shell = expected_slots;
+    bad_shell[0].shell_task_id += 1;
+    EXPECT_FALSE(outer_graph_slots_match(bad_shell, skeleton, graphs()));
+    auto short_slots = expected_slots;
+    short_slots.pop_back();
+    EXPECT_FALSE(outer_graph_slots_match(short_slots, skeleton, graphs()));
+
+    // 6. apply_ordinary_placement_skeleton matches apply_ordinary_placement (including dropping an emptied phase).
+    std::vector<uint32_t> positions(outer.size(), UINT32_MAX);
+    for (uint32_t id : phases[0].task_ids)
+        positions[id] = 0;
+    for (uint32_t id : phases[3].task_ids)
+        positions[id] = 0;  // move tail ordinary task into phase 0
+    std::vector<CalendarPhase> full_placed, skel_placed;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs(), &full_placed));
+    ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &skel_placed));
+    calendar_phase_detail::apply_ordinary_placement(outer, positions, full_placed);
+    calendar_phase_detail::apply_ordinary_placement_skeleton(outer, positions, skel_placed);
+    ASSERT_EQ(skel_placed.size(), full_placed.size());
+    for (size_t i = 0; i < skel_placed.size(); ++i) {
+        EXPECT_FALSE(skel_placed[i].materialized);
+        EXPECT_EQ(skel_placed[i].task_count(), full_placed[i].tasks.size());
+        EXPECT_EQ(skel_placed[i].execution_rows, full_placed[i].execution_rows);
+        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_placed[i], outer, graphs()));
+        expect_same_phase(full_placed[i], skel_placed[i]);
+    }
+
+    // 7. No-Graph skeleton parity (both all-active and with inline_completed tasks).
+    std::vector<TaskInput> plain_outer(4);
+    std::array<std::vector<int32_t>, 4> plain_fanins{{{}, {0}, {0, 1}, {2}}};
+    for (size_t i = 0; i < plain_outer.size(); ++i) {
+        plain_outer[i] = make_ordinary_task(i % 2 == 0 ? 1 : 2, static_cast<int32_t>(i + 1));
+        plain_outer[i].fanin_count = static_cast<int32_t>(plain_fanins[i].size());
+        plain_outer[i].fanin_ids = plain_fanins[i].empty() ? nullptr : plain_fanins[i].data();
+    }
+    for (bool with_inline : {false, true}) {
+        plain_outer[1].inline_completed = with_inline;
+        std::vector<CalendarPhase> full_plain, skel_plain;
+        ASSERT_TRUE(plan_calendar_phases(plain_outer, {}, &full_plain));
+        ASSERT_TRUE(plan_calendar_phases_skeleton(plain_outer, {}, &skel_plain));
+        ASSERT_EQ(skel_plain.size(), full_plain.size());
+        EXPECT_FALSE(skel_plain[0].materialized);
+        EXPECT_EQ(skel_plain[0].task_count(), full_plain[0].tasks.size());
+        EXPECT_EQ(skel_plain[0].execution_rows, full_plain[0].execution_rows);
+        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_plain[0], plain_outer, {}));
+        expect_same_phase(full_plain[0], skel_plain[0]);
+    }
+
+    // 7b. phase_anchor and pure-Graph (all ordinary tasks inline_completed) skeleton parity.
+    {
+        // phase_anchor on an independent ordinary task before a Graph keeps it ahead of the Graph.
+        std::vector<TaskInput> anchor_outer(4);
+        anchor_outer[0] = make_ordinary_task(1);
+        anchor_outer[1] = make_ordinary_task(2);
+        anchor_outer[1].phase_anchor = true;
+        anchor_outer[2] = TaskInput{};
+        anchor_outer[2].graph_invocation = 0;
+        anchor_outer[3] = make_ordinary_task(1);
+        const std::array<GraphInvocationInput, 1> single_inv{{{2, 0}}};
+        const GraphPlanInput single_graph{bodies.data(), 1, single_inv.data(), single_inv.size()};
+        std::vector<CalendarPhase> full_anchor, skel_anchor;
+        ASSERT_TRUE(plan_calendar_phases(anchor_outer, single_graph, &full_anchor));
+        ASSERT_TRUE(plan_calendar_phases_skeleton(anchor_outer, single_graph, &skel_anchor));
+        ASSERT_EQ(skel_anchor.size(), full_anchor.size());
+        for (size_t i = 0; i < skel_anchor.size(); ++i) {
+            EXPECT_FALSE(skel_anchor[i].materialized);
+            EXPECT_EQ(skel_anchor[i].task_count(), full_anchor[i].tasks.size());
+            EXPECT_EQ(skel_anchor[i].execution_rows, full_anchor[i].execution_rows);
+            ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_anchor[i], anchor_outer, single_graph));
+            expect_same_phase(full_anchor[i], skel_anchor[i]);
+        }
+
+        // Pure-Graph outer DAG where all non-Graph ordinary tasks are inline_completed.
+        std::vector<TaskInput> pure_graph_outer = anchor_outer;
+        pure_graph_outer[0].inline_completed = true;
+        pure_graph_outer[1].inline_completed = true;
+        pure_graph_outer[3].inline_completed = true;
+        std::vector<CalendarPhase> full_pure, skel_pure;
+        ASSERT_TRUE(plan_calendar_phases(pure_graph_outer, single_graph, &full_pure));
+        ASSERT_TRUE(plan_calendar_phases_skeleton(pure_graph_outer, single_graph, &skel_pure));
+        ASSERT_EQ(skel_pure.size(), 1U);
+        ASSERT_EQ(full_pure.size(), 1U);
+        EXPECT_FALSE(skel_pure[0].materialized);
+        EXPECT_EQ(skel_pure[0].invocation, 0);
+        EXPECT_EQ(skel_pure[0].task_count(), full_pure[0].tasks.size());
+        EXPECT_EQ(skel_pure[0].execution_rows, full_pure[0].execution_rows);
+        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_pure[0], pure_graph_outer, single_graph));
+        expect_same_phase(full_pure[0], skel_pure[0]);
+    }
+
+    // 8. Invalid Graph body mask/fanin rejected identically on skeleton path and preserves *out.
+    {
+        auto bad_body = bodies[0];
+        bad_body.tasks[0].active_mask = 9;
+        std::array<HostGraphTemplate, 2> bad_bodies{bad_body, bodies[1]};
+        const GraphPlanInput bad_graphs{bad_bodies.data(), bad_bodies.size(), invocations.data(), invocations.size()};
+        std::vector<CalendarPhase> preserved;
+        ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &preserved));
+        const size_t preserved_size = preserved.size();
+        EXPECT_FALSE(plan_calendar_phases_skeleton(outer, bad_graphs, &preserved));
+        EXPECT_EQ(preserved.size(), preserved_size);
+
+        auto bad_fanin_body = bodies[0];
+        bad_fanin_body.fanin_indices[0] = 2;  // forward edge inside body
+        bad_bodies[0] = bad_fanin_body;
+        EXPECT_FALSE(plan_calendar_phases_skeleton(outer, bad_graphs, &preserved));
+        EXPECT_EQ(preserved.size(), preserved_size);
+    }
+}
+
+TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInlineAndExternalWaits) {
+    RangeCalendarImage source;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
+    const std::vector<std::byte> pristine_bytes = source.bytes;
+
+    // Confirm the image contains ordinary + graph body dispatches and both inline + external waits.
+    bool saw_ordinary_inline = false;
+    bool saw_ordinary_external = false;
+    bool saw_graph_body = false;
+    for (const auto &patch : source.dispatches) {
+        const auto d = source.load<CalendarDispatch>(patch.offset);
+        const bool is_inline = d.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait);
+        if (patch.graph_body) {
+            saw_graph_body = true;
+        } else if (is_inline) {
+            saw_ordinary_inline = true;
+        } else if (d.waits_offset != 0) {
+            saw_ordinary_external = true;
+        }
+    }
+    EXPECT_TRUE(saw_ordinary_inline);
+    EXPECT_TRUE(saw_ordinary_external);
+    EXPECT_TRUE(saw_graph_body);
+
+    BindTables ref_host{}, buf_host{};
+    PercounterLayout layout{};
+    layout.task_count = source.completion.tasks.size();
+    layout.control_offset = offsetof(BindTables, control);
+    layout.counters_offset = offsetof(BindTables, counters);
+    ASSERT_LE(layout.task_count, ref_host.counters.size());
+    for (size_t id = 0; id < layout.task_count; ++id) {
+        auto &counter = ref_host.counters[id];
+        for (size_t role = 0; role < 3; ++role) {
+            counter.function_addresses[role] = 0x50000ULL + id * 0x100ULL + role * 0x10ULL;
+            counter.kernel_ids[role] = static_cast<uint16_t>(10 + id * 3 + role);
+        }
+        counter.arguments_address = 0x90000ULL + id * 0x200ULL;
+        counter.predicate_address = 0xA0000ULL + id * 0x40ULL;
+        counter.prefetch = {256, 128, static_cast<uint16_t>(2 * sizeof(simpler::hbg::Tensor))};
+        // Give even-indexed ordinary tasks argument replicas and odd-indexed ones none.
+        counter.argument_replica_base = (id % 2 == 0) ? (0xD0000ULL + id * 0x1000ULL) : 0ULL;
+    }
+    buf_host = ref_host;
+
+    std::vector<uint64_t> notifications(source.load<CalendarRangeHeader>(0).notify_slots_count);
+    for (size_t i = 0; i < notifications.size(); ++i)
+        notifications[i] = 0x20000ULL + i * 32ULL;
+
+    // Bind in-place on a clone vs bind_range_calendar_to_buffer onto a separate destination buffer.
+    RangeCalendarImage inplace = source;
+    ASSERT_TRUE(bind_range_calendar(inplace, layout, &ref_host, notifications));
+
+    std::vector<std::byte> dest_buf = source.bytes;
+    ASSERT_TRUE(
+        bind_range_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), notifications)
+    );
+
+    // Source image bytes must remain completely untouched.
+    EXPECT_EQ(source.bytes, pristine_bytes);
+    // Bound output buffer must match in-place binding byte-for-byte.
+    EXPECT_EQ(dest_buf, inplace.bytes);
+
+    // Explicitly validate all 4 replicas for every dispatch record.
+    for (const auto &patch : source.dispatches) {
+        CalendarDispatch base_d{};
+        std::memcpy(&base_d, dest_buf.data() + patch.offset, sizeof(base_d));
+        const auto &counter = buf_host.counters[patch.global_task];
+        const bool is_inline = base_d.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait);
+        if (is_inline) {
+            EXPECT_NE(base_d.inline_wait.read_cmd, 0ULL);
+        }
+        for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+            const uint32_t displacement = replica * patch.replica_stride;
+            CalendarDispatch rep_d{};
+            std::memcpy(&rep_d, dest_buf.data() + patch.offset + displacement, sizeof(rep_d));
+            EXPECT_EQ(rep_d.done_add_cmd, base_d.done_add_cmd);
+            EXPECT_EQ(rep_d.kernel_entry, base_d.kernel_entry);
+            EXPECT_EQ(rep_d.kernel_id, base_d.kernel_id);
+            EXPECT_EQ(rep_d.extra_offset, base_d.extra_offset);
+            EXPECT_EQ(rep_d.profile_task_id, base_d.profile_task_id);
+            EXPECT_EQ(rep_d.inline_wait.read_cmd, base_d.inline_wait.read_cmd);
+            EXPECT_EQ(rep_d.inline_wait.target, base_d.inline_wait.target);
+            if (is_inline) {
+                EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset + displacement);
+            } else {
+                EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset);
+            }
+            if (!patch.graph_body && counter.argument_replica_base != 0) {
+                auto expected_prefetch = counter.prefetch;
+                expected_prefetch.tensor_distance = expected_prefetch.tensor_bytes;
+                EXPECT_EQ(rep_d.prefetch_word, calendar_argument_prefetch_word(expected_prefetch));
+                const uint64_t expected_args =
+                    counter.argument_replica_base + expected_prefetch.tensor_bytes +
+                    (replica - 1) *
+                        calendar_argument_copy_bytes(expected_prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+                EXPECT_EQ(rep_d.args_address, expected_args);
+            } else {
+                EXPECT_EQ(rep_d.args_address, base_d.args_address);
+                EXPECT_EQ(rep_d.prefetch_word, base_d.prefetch_word);
+            }
+        }
+    }
+}
+
+TEST_F(RangeCalendarCacheTest, ConcurrentScratchPoolsAndSkeletonLookupAreThreadSafe) {
+    RangeCalendarImage reference;
+    ASSERT_NO_FATAL_FAILURE(check_build(reference));
+
+    constexpr int kThreads = 4;
+    constexpr int kIters = 64;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            std::vector<int32_t> fold_storage;
+            std::vector<int64_t> folded;
+            std::vector<CalendarPhase> skel;
+            for (int iter = 0; iter < kIters; ++iter) {
+                // 1. Concurrent flat control folding
+                std::vector<TaskInput> fold_tasks = {
+                    make_ordinary_task(1),
+                    make_ordinary_task(2),
+                    make_ordinary_task(0),
+                    make_ordinary_task(1),
+                };
+                std::array<std::vector<int32_t>, 4> fold_rows{{{}, {}, {0, 1}, {2}}};
+                for (size_t i = 0; i < fold_tasks.size(); ++i) {
+                    fold_tasks[i].fanin_count = static_cast<int32_t>(fold_rows[i].size());
+                    fold_tasks[i].fanin_ids = fold_rows[i].empty() ? nullptr : fold_rows[i].data();
+                }
+                if (!percounter_fold_dependency_tasks_flat(fold_tasks, fold_storage, folded) || folded.size() != 1U) {
+                    failures.fetch_add(1);
+                    return;
+                }
+
+                // 2. Concurrent skeleton planning + warm cache lookup + lazy materialization
+                if (!plan_calendar_phases_skeleton(outer, graphs(), &skel) || skel.size() != phases.size()) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                auto local_inputs = inputs;
+                for (size_t i = 0; i < skel.size(); ++i)
+                    local_inputs[i].phase = &skel[i];
+                std::shared_ptr<const RangeCalendarImage> hit;
+                if (lookup_cached_range_calendar(
+                        local_inputs, graphs(), outer_count, clusters, &hit, pmu, &cache, outer_plan_uid
+                    ) != RangeCalendarLookupStatus::HIT ||
+                    hit == nullptr) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                if ((iter + t) % 4 == 0) {
+                    std::vector<uint32_t> local_pos(outer.size(), UINT32_MAX);
+                    for (uint32_t id : phases[0].task_ids)
+                        local_pos[id] = 0;
+                    for (uint32_t id : phases[3].task_ids)
+                        local_pos[id] = 0;
+                    calendar_phase_detail::apply_ordinary_placement_skeleton(outer, local_pos, skel);
+                    if (skel.size() != phases.size() - 1) {
+                        failures.fetch_add(1);
+                        return;
+                    }
+                }
+                if ((iter + t) % 8 == 0) {
+                    for (auto &phase : skel) {
+                        if (!calendar_phase_detail::materialize_calendar_phase(phase, outer, graphs())) {
+                            failures.fetch_add(1);
+                            return;
+                        }
+                    }
+                }
+
+                // 3. Concurrent build_tables (both Graph and No-Graph paths)
+                PercounterLayout layout{};
+                const bool use_graph = ((iter + t) % 2) == 0;
+                const GraphLayoutInput gl =
+                    use_graph ? GraphLayoutInput{6, 2, 2 * sizeof(PercounterGraphTemplate)} : GraphLayoutInput{};
+                const auto &bt_tasks = use_graph ? outer : fold_tasks;
+                const GraphPlanInput bt_graph = use_graph ? graphs() : GraphPlanInput{};
+                if (!plan_layout(bt_tasks.size(), 32, &layout, clusters, 0, gl)) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                std::vector<uint8_t> region(static_cast<size_t>(layout.total_size), 0);
+                if (!build_tables(bt_tasks, layout, region.data(), {}, bt_graph)) {
+                    failures.fetch_add(1);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &w : workers)
+        w.join();
+    EXPECT_EQ(failures.load(), 0);
+}
+
 }  // namespace
 }  // namespace simpler::percounter

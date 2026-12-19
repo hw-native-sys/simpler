@@ -29,11 +29,15 @@ inline void calendar_copy_arguments(
     const size_t descriptor_bytes = size_t{tensors} * sizeof(*descriptors);
     if (tensors != 0) std::memcpy(destination, descriptors, descriptor_bytes);
     auto *slots = reinterpret_cast<uint64_t *>(destination + descriptor_bytes);
-    for (uint32_t i = 0; i < tensors; ++i)
-        slots[i] = device_address + size_t{i} * sizeof(*descriptors);
+    uint64_t tensor_address = device_address;
+    for (uint32_t i = 0; i < tensors; ++i) {
+        slots[i] = tensor_address;
+        tensor_address += sizeof(*descriptors);
+    }
     if (scalars != 0) std::memcpy(slots + tensors, arguments + tensors, size_t{scalars} * sizeof(*slots));
-    const size_t used = tensors + scalars;
-    std::memset(slots + used, 0, sizeof(DispatchPayload) - used * sizeof(*slots));
+    const size_t used = size_t{tensors} + scalars;
+    const size_t used_bytes = used * sizeof(*slots);
+    if (used_bytes < sizeof(DispatchPayload)) std::memset(slots + used, 0, sizeof(DispatchPayload) - used_bytes);
 }
 
 }  // namespace simpler::percounter

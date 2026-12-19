@@ -309,6 +309,22 @@ extract_outer_graph_slots(const std::vector<CalendarPhase> &phases, const GraphP
     return slots;
 }
 
+inline bool outer_graph_slots_match(
+    const std::vector<OuterGraphSlot> &expected, const std::vector<CalendarPhase> &phases, const GraphPlanInput &graph
+) {
+    size_t idx = 0;
+    for (uint32_t p = 0; p < phases.size(); ++p) {
+        const auto inv = phases[p].invocation;
+        if (inv < 0) continue;
+        const int64_t shell_id = (static_cast<size_t>(inv) < graph.invocation_count && graph.invocations != nullptr) ?
+                                     graph.invocations[inv].shell_task_id :
+                                     -1;
+        if (idx >= expected.size() || expected[idx] != OuterGraphSlot{p, shell_id}) return false;
+        ++idx;
+    }
+    return idx == expected.size();
+}
+
 // Top-level outer calendar plan owned by one CallConfig.outer_calendar_hash bucket.
 // Captures the complete outer phase skeleton (including fixed Graph invocation slots
 // and cross-phase ordinary task membership) plus immutable CalendarPlans for every
@@ -667,6 +683,8 @@ inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase 
     dest.tasks = source.tasks;
     dest.fanins = source.fanins;
     calendar_phase_detail::bind_fanins(dest);
+    dest.skeleton_task_count = dest.tasks.size();
+    dest.materialized = true;
 }
 
 inline bool read_sampled_phase_costs(
