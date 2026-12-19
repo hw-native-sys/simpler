@@ -14,17 +14,9 @@ in GlobalContext for ``get_dma_workspace(args, DMA_WORKSPACE_SDMA)``.
 The kernel prefetches ``in`` into L2, waits on the returned event, then copies
 ``in`` to ``out``.
 
-The prefetch is a pure cache hint that changes no value, so ``out == in``
-bit-exactly is the property under test -- together with the event wait actually
-completing rather than hanging. Because the kernel returns without writing
-``out`` on a null workspace, that equality also proves the address it read was
-live.
-
-Onboard a2a3 runs the real engine; the device log (``[SDMA] Created 48 STARS
-streams OK``) confirms the real SDMA path ran rather than the skip branch. On
-a2a3sim the workspace is inert scratch and ``TPREFETCH_ASYNC`` is a no-op
-(pto-isa ``cpu/TPrefetchAsync.hpp``), so what the sim case covers is the
-injection path: a live address reaches the kernel.
+On device the copy requires a workspace, a valid event and a successful wait.
+An early return leaves the uploaded -1 sentinel in the output. On a2a3sim
+``TPREFETCH_ASYNC`` is a no-op, so the case covers workspace injection and copy.
 
 Unlike the SDMA completion demo this needs no comm domain: the workspace is a
 runtime-owned per-device resource, so a single device is enough.
@@ -50,8 +42,8 @@ class TestPrefetchAsyncDemo(SceneTestCase):
         "orchestration": {
             "source": "kernels/orchestration/prefetch_async_orch.cpp",
             "function_name": "prefetch_async_orchestration",
-            # The kernel reads its workspace from GlobalContext.
-            "signature": [D.IN, D.OUT],
+            # Upload the sentinel so a skipped copy cannot pass on reused device memory.
+            "signature": [D.IN, D.INOUT],
         },
         "incores": [
             {

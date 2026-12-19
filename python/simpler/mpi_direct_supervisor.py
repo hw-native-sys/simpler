@@ -51,6 +51,11 @@ _EXPORTED_ENV_VARS = (
     "ASCEND_OPP_PATH",
     MPI_DIRECT_STARTUP_TOKEN_ENV,
 )
+_A2A3_TIMEOUT_ENV_VARS = (
+    "SIMPLER_OP_EXECUTE_TIMEOUT_US",
+    "SIMPLER_STREAM_SYNC_TIMEOUT_MS",
+    "SIMPLER_SCHEDULER_TIMEOUT_MS",
+)
 
 
 class _StartupGateRankFailure(RuntimeError):
@@ -146,11 +151,13 @@ def _launcher_hostfile(topology: MpiDirectTopology, launcher_family: str, first_
 def _family_launcher_args(
     topology: MpiDirectTopology, launcher_family: str, hostfile_path: str | None, first_rank: int = 0
 ) -> list[str]:
+    # Use the same timeout profile for the supervisor's budget and remote device ranks.
+    exported = _EXPORTED_ENV_VARS + (_A2A3_TIMEOUT_ENV_VARS if topology.has_a2a3_devices else ())
     if launcher_family == "mpich":
         if not hostfile_path:
             raise ValueError("MPICH/Hydra launch requires a local hostfile")
         args = ["-f", hostfile_path]
-        for name in _EXPORTED_ENV_VARS:
+        for name in exported:
             if name == MPI_DIRECT_STARTUP_TOKEN_ENV or name in os.environ:
                 if name == MPI_DIRECT_STARTUP_TOKEN_ENV:
                     args.extend(("-genvlist", name))
@@ -162,7 +169,7 @@ def _family_launcher_args(
         args = ["--host", host_spec, "--map-by", "slot", "--bind-to", "none"]
         if os.geteuid() == 0:
             args.append("--allow-run-as-root")
-        for name in _EXPORTED_ENV_VARS:
+        for name in exported:
             if name == MPI_DIRECT_STARTUP_TOKEN_ENV or name in os.environ:
                 args.extend(("-x", name))
         return args
@@ -393,13 +400,14 @@ def _wait_for_runtime_failure(
     ledger: MpiDirectCleanupLedger,
     timeout_s: float,
     control: socket.socket | None = None,
+    failure_timeout_s: float | None = None,
 ) -> int:
     while proc.poll() is None:
         if control is not None and select.select([control], [], [], 0)[0]:
             receiver.request_failure("L3 application disconnected")
         if not receiver.wait_for_failure(0.1):
             continue
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + (failure_timeout_s if failure_timeout_s is not None else timeout_s)
         while proc.poll() is None and any(report.sequence < 2 for report in ledger.snapshot().values()):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -508,8 +516,10 @@ def run_supervisor(
                 manifest["external_controller"] = True
             manifest["bootstrap"] = startup_payloads is not None
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
+            failure_timeout_s = topology.failure_cleanup_timeout_s
             if coordinate_failure:
                 manifest["cleanup_report"]["coordinate_failure"] = True
+                manifest["cleanup_report"]["failure_timeout_s"] = failure_timeout_s
             manifest_json = base64.urlsafe_b64encode(
                 json.dumps(manifest, separators=(",", ":")).encode("utf-8")
             ).decode("ascii")
@@ -537,18 +547,22 @@ def run_supervisor(
                     for name, value in os.environ.items():
                         launcher_env.setdefault(name, value)
                     proc = subprocess.Popen(command, start_new_session=True, env=launcher_env)
-                    external = (
-                        (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
-                        if control is not None
-                        else None
-                    )
+                    identity = {
+                        "job_id": job_id,
+                        "token": gate_token,
+                        "cleanup_port": receiver.port,
+                        "failure_timeout_s": failure_timeout_s,
+                    }
+                    external = (control, identity) if control is not None else None
                     gate_options = {"external": external} if external is not None else {}
                     try:
                         _startup_gate(topology, gate_token, listener, proc, startup_payloads, **gate_options)
                     except _DeviceAdmissionFailure as exc:
                         receiver.request_failure(str(exc))
                     if coordinate_failure:
-                        return _wait_for_runtime_failure(proc, receiver, ledger, topology.session_timeout_s, control)
+                        return _wait_for_runtime_failure(
+                            proc, receiver, ledger, topology.session_timeout_s, control, failure_timeout_s
+                        )
                     return int(proc.wait())
             except BaseException:
                 with contextlib.suppress(OSError):

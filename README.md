@@ -70,9 +70,8 @@ See runtime docs per arch: [a2a3](src/a2a3/docs/runtimes.md), [a5](src/a5/docs/r
 # Simulation scene tests (no hardware)
 pytest examples tests/st --platform a2a3sim
 
-# Hardware scene tests (requires Ascend device)
-# SDMA cases are quarantined by marker, as in CI; run them separately with -m sdma
-pytest examples tests/st -m "not sdma" --platform a2a3 --device 4-7
+# Hardware scene tests (see the Testing Guide for SDMA demos and fault injection)
+pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7
 
 # Python unit tests
 pytest tests/ut -m "not requires_hardware" -v

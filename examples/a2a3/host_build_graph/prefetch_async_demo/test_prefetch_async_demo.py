@@ -28,7 +28,8 @@ class TestHbgPrefetchAsyncDemo(SceneTestCase):
         "orchestration": {
             "source": "kernels/orchestration/prefetch_async_orch.cpp",
             "function_name": "prefetch_async_orchestration",
-            "signature": [D.IN, D.OUT],
+            # Preserve the sentinel if the shared kernel returns before copying.
+            "signature": [D.IN, D.INOUT],
         },
         "incores": [
             {

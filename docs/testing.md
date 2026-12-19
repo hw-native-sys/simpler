@@ -75,7 +75,9 @@ pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --excl
 python -m simpler_setup.tools.scene_test_compile examples tests/st \
     -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --require-pto-isa --compile-workers 8
 
-# Precompile the AICore fault and prefetch kernels before reserving a device.
+# Prepare the SDMA demos, fault kernels and prefetch inputs before reserving a device.
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --require-pto-isa
 python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
     -m sdma_fault --platform a2a3 --require-pto-isa
 

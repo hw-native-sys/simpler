@@ -134,7 +134,7 @@ from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, bind_parent_run
-from ._runtime_env import RuntimeEnvFields, pack_runtime_env
+from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, pack_runtime_env
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
@@ -6919,6 +6919,7 @@ class Worker:
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
         self._chip_pids: list[int] = []
+        self._child_reap_timeouts: dict[int, float] = {}
         # Run-slot grant published by each initialized chip, in device order.
         self._chip_run_resource_set_counts: list[int] = []
         # Teardown observations copied out of each reaped chip child's mailbox,
@@ -11178,8 +11179,15 @@ class Worker:
     def _record_chip_pid(self, pid: int) -> None:
         if pid not in self._chip_pids:
             self._chip_pids.append(pid)
+            if self._config.get("platform") == "a2a3":
+                self._child_reap_timeouts[pid] = a2a3_cleanup_timeout_s()
         if self._is_startup_root:
             self._startup_group_leader_pids.add(pid)
+
+    def _has_local_a2a3_chip(self) -> bool:
+        if self._config.get("platform") == "a2a3" and self._config.get("device_ids"):
+            return True
+        return any(child._has_local_a2a3_chip() for child in self._next_level_workers)
 
     def _launch_chip_process(self, idx, dev_id, identity_snapshot, chip_log_level, deadline) -> int:
         if self._exec_chip:
@@ -11446,6 +11454,9 @@ class Worker:
                 )
             else:
                 self._next_level_pids.append(pid)
+                # A forked L3 must reap its own chip children before it can exit.
+                if inner_worker._has_local_a2a3_chip():
+                    self._child_reap_timeouts[pid] = a2a3_cleanup_timeout_s()
                 if self._is_startup_root:
                     self._startup_group_leader_pids.add(pid)
 
@@ -19722,8 +19733,9 @@ class Worker:
         report_pids: set[int] | None = None,
         reports: dict[int, TeardownReport] | None = None,
         l0_deadline: float | None = None,
+        child_deadlines: dict[int, float] | None = None,
     ) -> None:
-        """Reap all groups together, giving A5 Core Swimlane collectors a longer close timeout.
+        """Reap all groups together, allowing extra time for device-specific teardown.
 
         SHUTDOWN must already have been broadcast to every group (see
         ``_broadcast_child_shutdown``): this polls every still-pending pid from
@@ -19772,13 +19784,14 @@ class Worker:
                 else:
                     still.append((g, i))
             pending = still
-            if pending and _monotonic() > deadline:
-                if l0_deadline is None:
-                    break
-                # Leave expired siblings in their groups for the retry journal. Only
-                # the children with serial HAL teardown get the remainder of the grace.
-                pending = [(g, i) for g, i in pending if _child_used_a5_l0(groups[g][0][i])]
-                deadline, l0_deadline = l0_deadline, None
+            if pending and (now := _monotonic()) > deadline:
+                # Leave expired siblings in their groups for the retry journal.
+                pending = [
+                    (g, i)
+                    for g, i in pending
+                    if (child_deadlines and now <= child_deadlines.get(groups[g][1][i], deadline))
+                    or (l0_deadline is not None and now <= l0_deadline and _child_used_a5_l0(groups[g][0][i]))
+                ]
             if pending:
                 _sleep(_STARTUP_POLL_INTERVAL_S)
         survivors: list[int] = []
@@ -19953,10 +19966,12 @@ class Worker:
     def _reclaim_child_groups(self, deadline: float | None) -> None:
         """Use the rollback deadline if supplied, or start the normal shutdown grace."""
         l0_deadline = None
+        child_deadlines = None
         if deadline is None:
             shutdown_at = _monotonic()
             deadline = shutdown_at + _CLOSE_CHILD_REAP_TIMEOUT_S
             l0_deadline = shutdown_at + _CLOSE_A5_L0_REAP_TIMEOUT_S
+            child_deadlines = {pid: shutdown_at + grace for pid, grace in self._child_reap_timeouts.items()}
         groups = [
             (self._sub_shms, self._sub_pids),
             (self._chip_shms, self._chip_pids),
@@ -19966,7 +19981,9 @@ class Worker:
         try:
             # Only chip children run a device teardown, so only their mailboxes
             # carry a record to collect.
-            self._reap_child_groups(groups, deadline, set(self._chip_pids), self._teardown_reports, l0_deadline)
+            self._reap_child_groups(
+                groups, deadline, set(self._chip_pids), self._teardown_reports, l0_deadline, child_deadlines
+            )
         except BaseException as exc:  # noqa: BLE001
             reap_error = exc
 
@@ -19986,6 +20003,7 @@ class Worker:
         )
         self._sub_pids.clear()
         self._chip_pids.clear()
+        self._child_reap_timeouts.clear()
         self._next_level_pids.clear()
         self._sub_shms.clear()
         self._chip_shms.clear()

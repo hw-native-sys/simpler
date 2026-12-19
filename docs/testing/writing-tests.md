@@ -66,7 +66,13 @@ pytest examples tests/st --platform a2a3sim
 # Standalone (single case)
 python test_my_kernel.py -p a2a3sim
 
-# On hardware (SDMA demos and the isolated fault case use separate tasks)
+# Prepare kernels and fault inputs before requesting hardware.
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --require-pto-isa
+python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
+    -m sdma_fault --platform a2a3 --require-pto-isa
+
+# Run the ordinary suite, SDMA demos and fault cases in separate hardware tasks.
 pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4

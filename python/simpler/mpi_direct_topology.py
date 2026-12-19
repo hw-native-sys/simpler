@@ -19,7 +19,7 @@ from itertools import count, groupby, islice
 from pathlib import Path
 from typing import Any
 
-from ._runtime_env import RuntimeEnvFields, unpack_runtime_env
+from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, unpack_runtime_env
 from .remote_l3_limits import MAX_FRAME_BYTES
 
 
@@ -476,6 +476,16 @@ class MpiDirectTopology:
     @property
     def effective_health_timeout_s(self) -> float:
         return self.session_timeout_s if self.health_timeout_s is None else self.health_timeout_s
+
+    @property
+    def has_a2a3_devices(self) -> bool:
+        return any(spec.platform == "a2a3" and spec.device_ids for spec in self.executors)
+
+    @property
+    def failure_cleanup_timeout_s(self) -> float:
+        if self.has_a2a3_devices:
+            return max(self.session_timeout_s, a2a3_cleanup_timeout_s())
+        return self.session_timeout_s
 
     @property
     def world_size(self) -> int:

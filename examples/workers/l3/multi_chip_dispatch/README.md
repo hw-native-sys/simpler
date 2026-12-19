@@ -228,9 +228,11 @@ worker-wide ring sizing, and chip diagnostics. Use
 workloads using mailbox-specific features, set `l2_transport="mailbox"`.
 
 L2 ranks initialize devices after the application joins the MPI communicator.
-After a fatal L2 command failure, the supervisor waits up to
-`remote_session_timeout_s` (default 30 seconds) for final cleanup reports
-before terminating the remaining MPI job. A rank without a final report has
+After a fatal L2 command failure, the supervisor waits for final cleanup
+reports before terminating the remaining MPI job. On physical A2/A3 it
+uses the longer of `remote_session_timeout_s` (default 30 seconds) and the
+[device cleanup budget](../../../../docs/user/reference/python-api.md)
+(default 130 seconds). A rank without a final report has
 `unknown` cleanup status. Restart the application after such a failure or
 when a dynamic join timeout requests it. After a normal close, the application
 can create another MPI Worker.

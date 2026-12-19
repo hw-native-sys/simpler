@@ -26,7 +26,13 @@ from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
 from ._runtime_env import RuntimeEnvFields
-from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
+from .mpi_direct_cleanup import (
+    SUPERVISOR_EXIT_GRACE_S,
+    MpiDirectCleanupReport,
+    _RankCleanupReporter,
+    _RankFailureDrain,
+    cleanup_failure,
+)
 from .mpi_direct_protocol import _gate_recv, _gate_send
 from .mpi_direct_runtime import (
     _cluster_id,
@@ -197,6 +203,7 @@ class _WorkerMpiLaunch:
         self._world: Any = None
         self._owns_mpi = False
         self._admission_started = False
+        self._failure_timeout_s = self.topology.session_timeout_s
         self._closed = False
 
     @staticmethod
@@ -290,6 +297,7 @@ class _WorkerMpiLaunch:
         job_id, token, port = identity["job_id"], identity["token"], identity["cleanup_port"]
         if not isinstance(job_id, str) or not isinstance(token, str) or not isinstance(port, int):
             raise RuntimeError("invalid MPI Worker supervisor identity")
+        self._failure_timeout_s = identity["failure_timeout_s"]
         self._reporter = _RankCleanupReporter(
             self.topology.controller_host,
             port,
@@ -392,6 +400,9 @@ class _WorkerMpiLaunch:
                 self._failure.close()
             if self._admission_started and proc.poll() is None:
                 # Keep the job allocation until the supervisor can collect device cleanup reports.
+                if self.topology.has_a2a3_devices:
+                    # Disconnect can itself trigger the drain.
+                    deadline = time.monotonic() + self._failure_timeout_s + SUPERVISOR_EXIT_GRACE_S
                 try:
                     proc.wait(timeout=max(0.0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired as exc:
