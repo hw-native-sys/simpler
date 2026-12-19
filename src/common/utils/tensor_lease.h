@@ -14,38 +14,11 @@
 #include <cstddef>
 
 /**
- * One host runtime's record of a caller tensor it gave a device buffer, shared
- * by every runtime that does so.
- *
- * A `Runtime` holds the run's leases so its outputs can be copied back and each
- * one then released the way its provenance requires. The release kind is what
- * keeps that decision out of the release loop's hands: a bump slice and an owned
- * allocation are both a `dev_ptr`, and only the site that made it knows which it
- * handed over.
- *
- * The two direction flags describe the binding, not one transfer: the site that
- * records a lease settles *which* device buffer a caller tensor gets, and the
- * bytes move in their own steps at each end of the execution. Neither the ledger
- * nor the buffers behind it are consumed by a copy in either direction.
- *
- * Declared here rather than beside either `Runtime` because both are included
- * by AICore and AICPU translation units, which is also why this header pulls in
- * no host API: the transfers themselves live in `utils/tensor_lease_copy_in.h`
- * and the release in `utils/tensor_lease_release.h`.
+ * A run's transfer record for one nonempty HOST/H2D argument. The caller
+ * owns the host bytes and the platform owns the device staging block.
+ * Copy-in and copy-back borrow the slice at different points in the run.
+ * Retiring the binding only clears the record.
  */
-enum class TensorReleaseKind {
-    // No production path records Free: both runtimes stage through retained
-    // slices. Kept for an owned per-tensor allocation that needs device_free
-    // at the end of the run.
-    Free,
-    // A slice of a buffer that outlives the run; releasing it is a no-op.
-    BufferNoop,
-    // No production path records ExternalNoop: caller-owned device tensors
-    // pass through without leases. Kept for an externally owned buffer that
-    // must never be freed here.
-    ExternalNoop,
-};
-
 struct TensorLease {
     void *host_ptr;
     void *dev_ptr;
@@ -58,5 +31,4 @@ struct TensorLease {
     // so the end-of-run D2H copy-back is skipped. OUTPUT/INOUT/unknown
     // keep the safe default of copying back.
     bool needs_copy_back = true;
-    TensorReleaseKind release_kind = TensorReleaseKind::Free;
 };

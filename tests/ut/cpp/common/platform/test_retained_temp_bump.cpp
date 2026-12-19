@@ -270,6 +270,31 @@ TEST_F(RetainedTempBumpTest, ARunNeedingNothingLeavesTheSlotUntouched) {
     EXPECT_EQ(bump.acquire(0), nullptr);
 }
 
+TEST_F(RetainedTempBumpTest, APlanKeepsTheOriginalBackingWhenTheFirstSliceNeedsAlignment) {
+    alignas(kAlign) unsigned char storage[2 * kAlign];
+    RetainedTempBump bump;
+    bump.begin_buffer(storage + 1, sizeof(storage) - 1);
+    EXPECT_EQ(bump.backing(), storage + 1);
+    EXPECT_EQ(bump.acquire(kAlign), storage + kAlign);
+}
+
+TEST_F(RetainedTempBumpTest, AnEmptyRunDoesNotBorrowThePreviousRunsStorage) {
+    RetainedTempBump bump;
+    ASSERT_TRUE(bump.begin(&api_, kAlign));
+    void *slice = bump.acquire(kAlign);
+    ASSERT_NE(slice, nullptr);
+
+    ASSERT_TRUE(bump.begin(&api_, 0));
+    EXPECT_EQ(bump.backing(), nullptr);
+    EXPECT_EQ(bump.capacity(), 0u);
+    EXPECT_EQ(bump.acquire(1), nullptr);
+
+    ASSERT_TRUE(bump.begin(&api_, kAlign));
+    EXPECT_EQ(bump.acquire(kAlign), slice);
+    EXPECT_EQ(slot_.malloc_count, 1);
+    EXPECT_EQ(slot_.free_count, 0);
+}
+
 TEST_F(RetainedTempBumpTest, AFailedGrowClearsTheSlotRatherThanLeavingTheFreedBuffer) {
     RetainedTempBump first;
     ASSERT_TRUE(first.begin(&api_, kAlign));

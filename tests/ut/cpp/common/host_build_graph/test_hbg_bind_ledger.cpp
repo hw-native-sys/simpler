@@ -242,6 +242,7 @@ struct FakeHostApi {
     bool retain_plan{false};
     std::shared_ptr<void> prepare_plan;
 
+    int retained_queries = 0;
     void *retained_addr = nullptr;
     size_t retained_size = 0;
     std::unordered_set<void *> live;
@@ -599,6 +600,7 @@ int fake_copy_from_device(void *, void *host, const void *dev, size_t n) {
     return 0;
 }
 void fake_get_retained(void *, uint32_t, void **addr, size_t *size) {
+    ++g_fake->retained_queries;
     if (addr != nullptr) *addr = g_fake->retained_addr;
     if (size != nullptr) *size = g_fake->retained_size;
 }
@@ -968,8 +970,12 @@ TEST_F(HbgBindLedgerTest, AnEmptyTensorIsPassedThroughAndTakesNoSlice) {
     ASSERT_EQ(runtime.tensor_leases().size(), 1u);
     EXPECT_EQ(runtime.tensor_leases()[0].host_ptr, real.data());
     EXPECT_EQ(runtime.tensor_leases()[0].size, 64u);
-    EXPECT_EQ(runtime.tensor_leases()[0].release_kind, TensorReleaseKind::BufferNoop);
+    void *backing = fake_.retained_addr;
+    ASSERT_NE(backing, nullptr);
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    EXPECT_TRUE(runtime.tensor_leases().empty());
+    EXPECT_EQ(fake_.retained_addr, backing);
+    EXPECT_EQ(fake_.live.count(backing), 1u);
 }
 
 // Preparation and publication are two steps. The bind assembles the run's device
@@ -4647,6 +4653,7 @@ TEST_F(HbgHostAccessContractTest, AnInoutDeviceTensorIsDeclaredAsProduced) {
     ArgDirection sig[1] = {ArgDirection::INOUT};
 
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    EXPECT_EQ(fake_.retained_queries, 0);
     EXPECT_EQ(writes_.declared_by_this_run.size(), kMakerDeclaresCallerWrites ? 1u : 0u);
 }
 

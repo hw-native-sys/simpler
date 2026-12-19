@@ -11,12 +11,8 @@
 // Host-side fake HostApi tests for TRB tensor leases: what the bind records,
 // what each half of the run's tensor IO then does with it.
 //
-// The retained temporary buffer's grow/pack/slice logic lives entirely in
-// runtime_maker.cpp (file-local RetainedTempBump). The platform side is just a
-// {addr, size} slot exposed via get/set_retained_temp_buffer, and the buffer
-// is grown through the ordinary device_malloc/device_free callbacks. So these
-// end-to-end tests exercise the real grow/reuse logic while the fake only
-// remembers the slot and records malloc/copy counts.
+// The fake platform implements slot acquisition and tracks allocations and
+// transfers while the runtime packs and slices each run's arguments.
 
 #include <algorithm>
 #include <array>
@@ -85,6 +81,7 @@ struct FakeHostApi {
     DeviceArena::AllocFn arena_alloc = DeviceArena::default_alloc;
     int fail_device_malloc_on_call = 0;
     // The retained temporary-buffer slot the platform remembers across runs.
+    int retained_queries = 0;
     void *retained_addr = nullptr;
     size_t retained_size = 0;
     std::unordered_set<void *> live_mallocs;
@@ -165,6 +162,7 @@ int fake_device_memset(void * /*runner_ctx*/, void *dev_ptr, int value, size_t s
 }
 
 void fake_get_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, void **addr, size_t *size) {
+    ++g_fake->retained_queries;
     if (addr != nullptr) *addr = g_fake->retained_addr;
     if (size != nullptr) *size = g_fake->retained_size;
 }
@@ -632,9 +630,7 @@ TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsOnlyLeaseHostSlices) {
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 3), 0);
     ASSERT_EQ(runtime.tensor_leases_.size(), 2u);
     EXPECT_EQ(runtime.tensor_leases_[0].host_ptr, host_input.data());
-    EXPECT_EQ(runtime.tensor_leases_[0].release_kind, TensorReleaseKind::BufferNoop);
     EXPECT_EQ(runtime.tensor_leases_[1].host_ptr, host_output.data());
-    EXPECT_EQ(runtime.tensor_leases_[1].release_kind, TensorReleaseKind::BufferNoop);
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) * 2 + kAlign - 1);
 
@@ -821,9 +817,6 @@ TEST_F(TrbRuntimeTempBufferTest, StagingIgnoresAnOutputWithNoHostSource) {
     ASSERT_EQ(finish_run(runtime, 0), 0);
 }
 
-// Reading a run's results and retiring the memory behind them are separate
-// steps. A free during the copy-back would mean the two are still welded, and a
-// partially submitted run would have no way to keep its bindings.
 TEST_F(TrbRuntimeTempBufferTest, CopyBackLeavesTheBindingsForTheReleaseToEnd) {
     fake_.reset();
     Runtime runtime = make_runtime();
@@ -833,25 +826,22 @@ TEST_F(TrbRuntimeTempBufferTest, CopyBackLeavesTheBindingsForTheReleaseToEnd) {
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    // An owned allocation alongside the retained slice, so the release has
-    // something to actually free.
-    std::vector<uint8_t> owned_host(32, 0);
-    void *owned = fake_device_malloc(nullptr, owned_host.size());
-    ASSERT_NE(owned, nullptr);
-    runtime.tensor_leases_.push_back(
-        {owned_host.data(), owned, owned_host.size(), false, false, TensorReleaseKind::Free}
-    );
-    const size_t lease_count = runtime.tensor_leases_.size();
+    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    void *backing = fake_.retained_addr;
+    void *slice = runtime.tensor_leases_[0].dev_ptr;
+    ASSERT_NE(slice, nullptr);
+    std::memset(slice, 0x5a, output.size());
 
     ASSERT_EQ(copy_back_run_outputs_impl(&runtime, &api_, 0, 1), 0);
-    EXPECT_EQ(fake_.device_free_count, 0);
-    EXPECT_EQ(runtime.tensor_leases_.size(), lease_count);
+    EXPECT_EQ(output, std::vector<uint8_t>(64, 0x5a));
+    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(runtime.tensor_leases_[0].dev_ptr, slice);
 
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_EQ(fake_.device_free_count, 1) << "the owned allocation is the only lease the release frees";
     EXPECT_TRUE(runtime.tensor_leases_.empty());
-    // The retained buffer is the slot's, not the run's.
-    EXPECT_NE(fake_.retained_addr, nullptr);
+    EXPECT_EQ(fake_.device_free_count, 0);
+    EXPECT_EQ(fake_.retained_addr, backing);
+    EXPECT_EQ(fake_.live_mallocs.count(backing), 1u);
 }
 
 // A run that never reached a stream has no device-side status, and the shared
@@ -1249,6 +1239,7 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsStridedDeviceViewWithOffsetWithoutTensor
     const ArgDirection sig[] = {ArgDirection::INOUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, sig, 1), 0);
+    EXPECT_EQ(fake_.retained_queries, 0);
     EXPECT_TRUE(runtime.tensor_leases_.empty());
     EXPECT_EQ(fake_.device_malloc_count, 0);
     ASSERT_EQ(stage_inputs(runtime), 0);
