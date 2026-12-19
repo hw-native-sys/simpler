@@ -157,7 +157,9 @@ capacity report before waking waiting callers. See
 [automatic run admission](task-flow.md#automatic-run-admission).
 
 The active head can dispatch tasks while its callback is still building.
-A prepared successor can stage an eligible single with `prepare_only`.
+A successor can stage an eligible single or a local group with `prepare_only`.
+A group needs [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
+on every participating chip to enqueue before FIFO promotion.
 Early activation requires every earlier run to close submission and all
 its dispatches to reach acceptance without error. Both the scheduler and
 explicit observers consult this same contiguous prefix. The backend checks
@@ -376,14 +378,16 @@ allocate after claiming READY → RUNNING. A defensive size repair is likewise
 prepared in local vectors before the claim and published only if the Scheduler
 wins; a losing claim cannot overwrite cancellation's terminal bookkeeping.
 
-At dispatch time the Scheduler checks the group FIFO head and resolves every
-entry in `workers` to that exact stable worker ID. It dispatches only if the
-entire target set is idle. A blocked group reserves all of its targets against
-new singles but does not cause a scan past the FIFO head. Each member lane is
-submitted with its own `task_args_list[i]`. Completion remains
-aggregated at the group slot, so downstream consumers are released once after
-every member is terminal. Completion validates both bookkeeping-vector sizes;
-repair preserves already-terminal and still-running members before indexing.
+The scheduler checks every target before claiming the group FIFO head.
+Active dispatch needs a free active lane and request capacity on each
+target. A local successor can prepare in FIFO order while those lanes
+are busy if each target has a free staged lane and request frame. Early
+activation follows the [A5 ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
+
+Member `i` receives `task_args_list[i]` on `workers[i]`. The group slot
+reports one result after every member is terminal. Completion validates
+both bookkeeping-vector sizes. Repair preserves already-terminal and
+still-running members before indexing.
 
 ---
 

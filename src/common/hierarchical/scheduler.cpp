@@ -196,21 +196,13 @@ void Scheduler::worker_done(WorkerCompletion completion) {
                     member_state = GroupMemberState::SUCCESS;
                 } else {
                     member_state = GroupMemberState::FAILED;
-                    if (!s.group_failed) {
-                        s.group_first_failure_index = index;
-                        s.group_first_failure_message = terminal.error_message;
-                    }
-                    s.group_failed = true;
+                    s.record_group_failure_locked(index, std::move(terminal.error_message));
                 }
                 s.retained_stage_bytes += terminal.retained_stage_bytes;
                 s.group_member_outcomes[static_cast<size_t>(index)] = terminal.outcome;
                 s.group_terminal_count.fetch_add(1, std::memory_order_acq_rel);
             } else {
-                if (!s.group_failed) {
-                    s.group_first_failure_index = -1;
-                    s.group_first_failure_message = terminal.error_message;
-                }
-                s.group_failed = true;
+                s.record_group_failure_locked(-1, std::move(terminal.error_message));
             }
 
             if (s.group_failed) {
@@ -524,7 +516,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     if (cfg_.active_run_cb) {
         RunId active_run = cfg_.active_run_cb();
         if (active_run == INVALID_RUN_ID) {
-            if (scan_preparable) dispatch_preparable_next_level_singles();
+            if (scan_preparable) dispatch_preparable_next_level();
             return;
         }
         run_snapshot = active_run;
@@ -553,7 +545,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     // is tied to existing scheduler state-change signals rather than every
     // iteration. Completions are included because they can make dependent
     // tasks READY while this thread drains the completion queue.
-    if (scan_preparable) dispatch_preparable_next_level_singles();
+    if (scan_preparable) dispatch_preparable_next_level();
 
     // After staging, so a run staged in this very round can be authorized in
     // it rather than waiting for the next wake. Authorization does not move the
@@ -657,7 +649,7 @@ void Scheduler::release_active_cohort_if_ready(RunId active_run, const NextLevel
     }
 }
 
-void Scheduler::dispatch_preparable_next_level_singles() {
+void Scheduler::dispatch_preparable_next_level() {
     if (!cfg_.preparable_runs_cb) return;
     // Staging each nearer successor makes room to stage the one behind it.
     for (RunId run_id : cfg_.preparable_runs_cb()) {
@@ -673,19 +665,24 @@ void Scheduler::dispatch_preparable_next_level_singles() {
     }
 }
 
+bool Scheduler::can_stage_on_worker(RunId run_id, WorkerThread *worker, int32_t worker_id) const {
+    // Tasks on the same worker share one pipeline lease per run.
+    return worker->can_stage() && !worker->has_staged_run(run_id) &&
+           (!cfg_.can_stage_run_on_worker_cb || cfg_.can_stage_run_on_worker_cb(run_id, worker_id));
+}
+
 void Scheduler::stage_preparable_run(RunId run_id) {
-    if (run_id == INVALID_RUN_ID || !cfg_.ready_next_level_queues->groups_empty(run_id)) {
-        return;
+    if (run_id == INVALID_RUN_ID) return;
+    // Keep a blocked group ahead of later work on its targets.
+    if (!cfg_.ready_next_level_queues->groups_empty(run_id)) {
+        dispatch_next_level_group(run_id, /*prepare_only=*/true);
+        if (!cfg_.ready_next_level_queues->groups_empty(run_id)) return;
     }
 
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (worker == nullptr || !worker->can_stage()) continue;
-        if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
-        // Tasks on this worker share their parent run's pipeline lease.
-        // Leave its next task ready until the staged dispatch gives back the slot.
-        if (worker->has_staged_run(run_id)) continue;
-        if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
+        if (worker == nullptr || cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        if (!can_stage_on_worker(run_id, worker, worker_id)) continue;
         TaskSlot slot;
         auto *queues = cfg_.ready_next_level_queues;
         if (!queues->try_front_single(worker_id, run_id, slot)) continue;
@@ -789,7 +786,8 @@ void Scheduler::dispatch_targeted_sub_ready(const std::optional<RunId> &run_snap
     }
 }
 
-Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot) {
+Scheduler::NextLevelGroupDispatchResult
+Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, bool prepare_only) {
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_next_level_queues->try_front_group(*run_snapshot, slot) :
                           cfg_.ready_next_level_queues->try_front_group(slot)) {
@@ -806,6 +804,9 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
         const int32_t group_size = s.group_size();
         NextLevelGroupDispatchResult result;
         result.blocked_group_slot = slot;
+        if (prepare_only && (s.remote_sidecar_for(0).stage_bytes || s.remote_sidecar_for(0).prepare_host)) {
+            return result;
+        }
         std::vector<WorkerThread *> workers;
         workers.reserve(static_cast<size_t>(group_size));
         result.reserved_worker_ids.reserve(static_cast<size_t>(group_size));
@@ -818,6 +819,13 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             }
             if (!result.reserved_worker_ids.insert(worker_id).second) {
                 throw std::runtime_error("Scheduler::dispatch_next_level_group: duplicate target worker");
+            }
+            if (prepare_only) {
+                if (worker->caps().kind != WorkerEndpointKind::LOCAL_MAILBOX ||
+                    !can_stage_on_worker(s.run_id, worker, worker_id))
+                    return result;
+                workers.push_back(worker);
+                continue;
             }
             // A free lane with no request frame behind it cannot carry this
             // member's publication, so it counts as busy here. Treating it as
@@ -866,15 +874,33 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             if (bytes) staged_bytes_.fetch_add(bytes);
             if (s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
         }
-        bool cohort_group = group_size >= 2;
+        bool cohort_group = !prepare_only && group_size >= 2;
         for (int32_t i = 0; i < group_size && cohort_group; ++i) {
             cohort_group = use_active_cohort_prepare(run_snapshot, workers[static_cast<size_t>(i)]);
         }
         for (int32_t i = 0; i < group_size; ++i) {
-            dispatch_claimed(
-                workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false,
-                /*active_prepare=*/cohort_group
-            );
+            dispatch_claimed(workers[i], WorkerDispatch{slot, i}, prepare_only, /*active_prepare=*/cohort_group);
+            if (!s.group_failed.load(std::memory_order_acquire)) continue;
+            if (!std::all_of(workers.begin(), workers.end(), [](const WorkerThread *worker) {
+                    return worker->caps().kind == WorkerEndpointKind::LOCAL_MAILBOX;
+                }))
+                continue;
+
+            // An endpoint that accepted the frame still owns its terminal event.
+            // A synchronous rejection already notified peers through worker_done.
+            bool endpoint_owned;
+            {
+                std::lock_guard<std::mutex> lk(s.group_mu);
+                endpoint_owned = s.group_member_states[i] == GroupMemberState::RUNNING;
+            }
+            const auto &error = s.group_first_failure_message;
+            if (endpoint_owned) {
+                if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(slot, error);
+                cfg_.manager->request_peer_cancel(s.run_id);
+            }
+            for (int32_t j = i + 1; j < group_size; ++j)
+                workers[j]->complete_unpublished(WorkerDispatch{slot, j}, error);
+            break;
         }
     }
     return {};

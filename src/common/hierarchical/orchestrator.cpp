@@ -109,19 +109,22 @@ void Orchestrator::seal_run_resources(
         auto chips = manager_->next_level_worker_ids();
         std::sort(chips.begin(), chips.end());
         std::vector<int32_t> targets;
-        targets.reserve(run.task_slots.size());
+        targets.reserve(chips.size());
         for (auto slot : run.task_slots) {
             const auto &task = slot_state(slot);
-            if (task.run_id != run_id || task.target_worker_ids.size() != 1 || task.config.diagnostics_any() ||
-                task.fanin_count.load(std::memory_order_acquire) != 0)
+            if (task.run_id != run_id || task.target_worker_ids.empty() ||
+                task.target_worker_ids.size() > chips.size() - targets.size() || task.config.diagnostics_any() ||
+                task.fanin_count.load(std::memory_order_acquire) != 0) {
+                targets.clear();
                 break;
-            targets.push_back(task.target_worker_ids.front());
+            }
+            // Sort a copy only. The original order maps logical ranks to their arguments.
+            targets.insert(targets.end(), task.target_worker_ids.begin(), task.target_worker_ids.end());
         }
         std::sort(targets.begin(), targets.end());
         const bool targets_are_distinct = std::adjacent_find(targets.begin(), targets.end()) == targets.end();
         const bool targets_are_configured = std::includes(chips.begin(), chips.end(), targets.begin(), targets.end());
-        if (targets.size() == run.task_slots.size() && targets_are_distinct && targets_are_configured)
-            run.ordered_chips = std::move(targets);
+        if (targets_are_distinct && targets_are_configured) run.ordered_chips = std::move(targets);
     }
     run.resource_sealed = true;
 }
@@ -133,6 +136,7 @@ void Orchestrator::collect_run_resources(
 ) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     if (run->resource_sealed) throw std::logic_error("Orchestrator: run resources are sealed");
+    if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
     if (worker_type != WorkerType::NEXT_LEVEL || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
@@ -923,9 +927,9 @@ RunId Orchestrator::held_enqueue_prefix_locked(std::vector<RunId> *grants) const
 }
 
 bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, size_t index) const {
-    if (!comm_execution_fences_.empty()) {
+    if (successor.has_next_level_group || !comm_execution_fences_.empty()) {
         const auto first = run_fifo_.empty() ? runs_.end() : runs_.find(run_fifo_.front());
-        // A5 orders adjacent single-callable runs on each chip. Runtime lifetime
+        // A5 orders adjacent runs with one call per chip. Runtime lifetime
         // proof is separate from cross-run data independence, which the caller owns.
         if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
             first->second->ordered_chips == successor.ordered_chips) {
@@ -935,6 +939,9 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
             };
             if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), native_staged)) return true;
         }
+        // Members may wait for each other even without a communication fence.
+        // Never authorize a subset while another member still needs FIFO promotion.
+        if (successor.has_next_level_group) return false;
         // A complete declaration can independently authorize overlap even
         // before all chips are ready for ordered activation.
         if (!successor.resources_complete) return false;
@@ -1736,6 +1743,10 @@ SubmitResult Orchestrator::build_task_slot(
     if (ready_now) {
         enqueue_ready(slot);
         if (ready_notify_cb_) ready_notify_cb_();
+    } else {
+        // A staged successor can suppress idle result delivery while it waits
+        // for this run to advance. Only COMPLETED releases this task's fanin.
+        request_run_observation(run);
     }
 
     return SubmitResult{run->id, slot};
