@@ -15,14 +15,14 @@
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     const auto code = static_cast<KernelErrorCode>(args[1]);
-    if (args[1] == 101 || args[1] == 102) {
+    if (args[1] == SIMPLER_ERROR_ASYNC_COMPLETION_INVALID || args[1] == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW) {
         auto ctx = get_async_ctx(args);
         auto *tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
         auto *out = reinterpret_cast<__gm__ uint32_t *>(tensor->buffer.addr) + tensor->start_offset;
         // Kernel mode does not provision SDMA workspaces. A ready counter
         // exercises the same failure slab and final caller-stream contract.
         save_expected_notification_counter(ctx, out, 77);
-        if (args[1] == 102) {
+        if (args[1] == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW) {
             ctx.completion_capacity = *ctx.completion_count;
             save_expected_notification_counter(ctx, out, 77);
         } else {

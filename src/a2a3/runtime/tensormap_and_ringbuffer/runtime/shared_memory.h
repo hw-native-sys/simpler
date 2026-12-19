@@ -150,7 +150,7 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<int32_t> sched_error_code;     // First scheduler error code
     std::atomic<int32_t> sched_error_thread;   // Thread index of first error writer
 
-    // Sub-classification + locators for a sched_error_code==100 timeout. Written
+    // Sub-classification + locators for a scheduler no-progress timeout. Written
     // by the scheduler thread that wins the code latch; read by host so it can
     // distinguish device error TYPES (SIMPLER_STALL_DETAIL_*) without reading the
     // device log. The full stall snapshot stays in the device log / plog — only

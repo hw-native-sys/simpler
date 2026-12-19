@@ -39,8 +39,9 @@ Each mode's task args carry a `reduce_op` scalar (`CollectiveReduceOp` in
 `3=Prod`. `onephase`, `twophase`, and `ring` dispatch to the matching tile op
 (`TADD`/`TMAX`/`TMIN`/`TMUL`) for all four. `bidirectional_ring` and `ibing`
 implement only `Sum` — their orchestration rejects any other `reduce_op` via
-`rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, ...)` before task submission (the
-AIV kernel's `TPUT<AtomicAdd>` has no Max/Min variant).
+`rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, ...)` before task submission. The
+orchestration code is `100801` on A2/A3 and `5` on A5. The AIV kernel's
+`TPUT<AtomicAdd>` has no Max/Min variant.
 
 ## Golden Check
 

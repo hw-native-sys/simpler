@@ -517,8 +517,9 @@ def _copy_rejected_rank_logs(rank_logs, output):
 
 
 def _assert_rejected_domain_error(error, platform, rank_logs):
+    code = 100801 if platform.startswith("a2a3") else 5
     if platform.endswith("sim"):
-        assert re.search(r"reduce_op=1 unsupported|failed with code -5\b", error), error
+        assert re.search(rf"reduce_op=1 unsupported|failed with code -{code}\b", error), error
         return
     match = re.search(
         r"chip_process dev=(\d+): chip run: RuntimeError: chip run lane is poisoned: "
@@ -535,9 +536,9 @@ def _assert_rejected_domain_error(error, platform, rank_logs):
         assert record["text"] is not None, f"missing owned rank log: {record['source']}"
         assert re.search(
             r"\[ERROR\] copy_back_run_outputs_impl: \[runtime_maker\.cpp:\d+\] "
-            r"simpler runtime failed: orch_error_code=5 sched_error_code=0 runtime_status=-5\b",
+            rf"simpler runtime failed: orch_error_code={code} sched_error_code=0 runtime_status=-{code}\b",
             record["text"],
-        ), f"missing controlled INVALID_ARGS classification in {record['path']}"
+        ), f"missing controlled invalid-argument classification in {record['path']}"
 
 
 def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):

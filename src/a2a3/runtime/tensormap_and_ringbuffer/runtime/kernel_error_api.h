@@ -16,6 +16,7 @@
 #include "kernel_error.h"
 
 static_assert(offsetof(DeferredCompletionSlab, count) == 0);
+static_assert(SIMPLER_ERROR_KERNEL_INVALID_OUTPUT == 200301, "A2/A3 kernels require the classified runtime catalogue");
 static_assert(static_cast<int32_t>(KernelErrorCode::INVALID_OUTPUT) == SIMPLER_ERROR_KERNEL_INVALID_OUTPUT);
 static_assert(static_cast<int32_t>(KernelErrorCode::INDEX_OUT_OF_RANGE) == SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
 static_assert(static_cast<int32_t>(KernelErrorCode::NON_FINITE_VALUE) == SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE);

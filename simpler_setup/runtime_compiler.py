@@ -17,7 +17,7 @@ from typing import Callable, Optional, Union
 
 from simpler import env_manager
 
-from .environment import PROJECT_ROOT
+from .environment import PROJECT_ROOT, runtime_error_include_dir
 from .toolchain import Aarch64GxxToolchain, CCECToolchain, GxxToolchain, Toolchain
 
 logger = logging.getLogger(__name__)
@@ -339,7 +339,7 @@ class RuntimeCompiler:
             raise ValueError(f"Invalid target platform: {target_platform}. Must be 'aicore', 'aicpu', or 'host'.")
 
         cmake_args = target.gen_cmake_args(
-            include_dirs,
+            [str(runtime_error_include_dir(PROJECT_ROOT, self.platform)), *include_dirs],
             source_dirs,
             sanitizers=self._sanitizers,
             cmake_defines=cmake_defines,

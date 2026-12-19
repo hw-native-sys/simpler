@@ -20,6 +20,7 @@
 
 #include "orchestrator.h"
 #include "runtime_core.h"
+#include "runtime_status.h"
 #include "ring_buffer.h"
 #include "shared_memory.h"
 #include "tensormap.h"
@@ -605,19 +606,35 @@ int runtime_create_instance(const RuntimeInstanceArgs &args) {
         args.sm % alignof(SharedMemoryHeader) != 0 || offsets.off_runtime % CHIP_ALIGN_SIZE != 0 ||
         offsets.off_runtime < sizeof(SharedMemoryHandle) || offsets.off_runtime > offsets.arena_size ||
         sizeof(RuntimeContext) > offsets.arena_size - offsets.off_runtime) {
-        return -1;
+        return -SIMPLER_ERROR_TMR_INSTANCE_CREATE_FAILED;
     }
     auto *sm = reinterpret_cast<void *>(args.sm);
     auto *rt = runtime_init_instance(
         DeviceArenaView(reinterpret_cast<void *>(args.arena)), args.layout, MODE_EXECUTE, sm,
         reinterpret_cast<void *>(args.heap)
     );
-    if (rt == nullptr) return -1;
+    if (rt == nullptr) return -SIMPLER_ERROR_TMR_INSTANCE_CREATE_FAILED;
     const auto &sizing = args.layout.sizing;
     const auto &prepared = rt->prebuilt_layout.prepared;
     return rt->sm_handle->init_prepared(sm, prepared.sm_bytes, sizing.task_window_sizes, sizing.heap_sizes, prepared) ?
                0 :
-               -1;
+               -SIMPLER_ERROR_TMR_INSTANCE_CREATE_FAILED;
+}
+
+int runtime_reset_instance(void *base, size_t offset, void *sm_base, RuntimeContext *&active) {
+    active = nullptr;
+    if (base == nullptr || reinterpret_cast<uintptr_t>(base) % DeviceArena::kDefaultBaseAlign != 0 ||
+        offset < sizeof(SharedMemoryHandle) || offset % CHIP_ALIGN_SIZE != 0) {
+        LOG_ERROR("%s", "Invalid TMR runtime arena descriptor");
+        return -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED;
+    }
+    auto *candidate = reinterpret_cast<RuntimeContext *>(static_cast<char *>(base) + offset);
+    if (!runtime_reset_for_reuse(candidate, sm_base)) {
+        LOG_ERROR("%s", "TMR runtime_reset_for_reuse failed");
+        return -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED;
+    }
+    active = candidate;
+    return 0;
 }
 
 bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base) {

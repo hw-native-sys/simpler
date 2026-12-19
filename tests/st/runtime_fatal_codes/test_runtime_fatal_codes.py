@@ -68,6 +68,7 @@ CASES = {
     "scope_deadlock": dict(
         orch="scope_deadlock_orch.cpp",
         code=1,
+        a3_code=100401,
         runtime_env={"ring_task_window": 4},
         kernel=None,
         marker="orch_error_code=1",
@@ -76,6 +77,7 @@ CASES = {
     "heap_ring_deadlock": dict(
         orch="heap_ring_deadlock_orch.cpp",
         code=2,
+        a3_code=100502,
         runtime_env={"ring_heap": 1024},
         kernel=None,
         marker="orch_error_code=2",
@@ -84,6 +86,7 @@ CASES = {
     "flow_control_deadlock": dict(
         orch="flow_control_deadlock_orch.cpp",
         code=3,
+        a3_code=100102,
         runtime_env={"ring_task_window": 4},
         kernel=None,
         marker="orch_error_code=3",
@@ -92,6 +95,7 @@ CASES = {
     "dep_pool_overflow": dict(
         orch="dep_pool_overflow_orch.cpp",
         code=4,
+        a3_code=100601,
         runtime_env={"ring_dep_pool": 4},
         kernel=None,
         marker="orch_error_code=4",
@@ -100,6 +104,7 @@ CASES = {
     "invalid_args": dict(
         orch="invalid_args_orch.cpp",
         code=5,
+        a3_code=100801,
         runtime_env={},
         kernel=None,
         marker="orch_error_code=5",
@@ -108,6 +113,7 @@ CASES = {
     "require_sync_start_invalid": dict(
         orch="require_sync_start_orch.cpp",
         code=7,
+        a3_code=100301,
         runtime_env={},
         kernel="aiv/kernel_noop.cpp",
         marker="orch_error_code=7",
@@ -116,6 +122,7 @@ CASES = {
     "aicore_hang": dict(
         orch="aicore_hang_orch.cpp",
         code=100,
+        a3_code=200201,
         runtime_env={},
         kernel="aic/kernel_hang.cpp",
         kernel_core="aic",
@@ -133,6 +140,7 @@ CASES = {
     "tensor_wait_timeout": dict(
         orch="tensor_wait_timeout_orch.cpp",
         code=8,
+        a3_code=100901,
         runtime_env={},
         kernel="aic/kernel_hang.cpp",
         kernel_core="aic",
@@ -153,6 +161,7 @@ CASES = {
     "async_completion_invalid": dict(
         orch="async_error_orch.cpp",
         code=101,
+        a3_code=200501,
         runtime_env={},
         kernel="aiv/kernel_async_completion_invalid.cpp",
         marker="sched_error_code=101",
@@ -161,6 +170,7 @@ CASES = {
     "async_wait_overflow": dict(
         orch="async_error_orch.cpp",
         code=102,
+        a3_code=200502,
         runtime_env={},
         kernel="aiv/kernel_async_wait_overflow.cpp",
         marker="sched_error_code=102",
@@ -169,6 +179,7 @@ CASES = {
     "explicit_fatal": dict(
         orch="explicit_fatal_orch.cpp",
         code=9,
+        a3_code=101001,
         runtime_env={},
         kernel=None,
         marker="orch_error_code=9",
@@ -235,6 +246,16 @@ _SIM_CASE_PARAMS = [
     else pytest.param(case_name, marks=pytest.mark.manual(["a2a3sim", "a5sim"]), id=case_name)
     for case_name in CASES
 ]
+
+
+def _expected_diagnosis(case: dict, platform: str):
+    if platform.startswith("a2a3") and "a3_code" in case:
+        code = case["a3_code"]
+        marker = case["marker"]
+        if marker.startswith(("orch_error_code=", "sched_error_code=")):
+            marker = f"{marker.split('=')[0]}={code}"
+        return code, marker
+    return case["code"], case["marker"]
 
 
 def _assert_annotated(log: str, case: dict) -> None:
@@ -309,13 +330,14 @@ def test_fatal_code_surfaces_on_sim(st_platform, st_device_ids, case_name, monke
     case = CASES[case_name]
     if case.get("onboard_only"):
         pytest.skip("hang kernel would spin the simulator forever (no STARS watchdog on sim)")
+    code, marker = _expected_diagnosis(case, st_platform)
     dropped_before = _host_log_dropped_records()
     worker, handle, config = _make_worker(st_platform, int(st_device_ids[0]), case_name, monkeypatch)
     try:
-        with pytest.raises(RuntimeError, match=rf"(run_runtime|run) failed with code -{case['code']}\b"):
+        with pytest.raises(RuntimeError, match=rf"(run_runtime|run) failed with code -{code}\b"):
             worker.run(handle, None, config)
         log = drain_host_log(capfd)
-        assert case["marker"] in log, log
+        assert marker in log, log
         _assert_annotated(log, case)
         assert _host_log_dropped_records() == dropped_before, "host-log records were dropped"
     finally:
@@ -335,6 +357,7 @@ def test_device_error_class_reaches_host_log(st_platform, st_device_ids, case_na
     # warning, not error: the run-result fallback asserted below is a LOG_WARN.
     configure_logging("warning")
     case = CASES[case_name]
+    code, marker = _expected_diagnosis(case, st_platform)
     dropped_before = _host_log_dropped_records()
     worker, handle, config = _make_worker(st_platform, int(st_device_ids[0]), case_name, monkeypatch)
     try:
@@ -344,7 +367,8 @@ def test_device_error_class_reaches_host_log(st_platform, st_device_ids, case_na
         with pytest.raises(RuntimeError):
             worker.run(handle, None, config)
         log = drain_host_log(capfd)
-        assert case["marker"] in log, log
+        assert marker in log, log
+        assert f"runtime_status=-{code}" in log, log
         _assert_annotated(log, case)
         assert _host_log_dropped_records() == dropped_before, "host-log records were dropped"
         # The detail must come from the result the run's own device side

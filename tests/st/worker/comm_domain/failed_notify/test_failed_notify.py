@@ -231,9 +231,9 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
 
 def assert_failure_evidence(st_platform, mode, evidence):
     if mode:
-        assert "runtime_status=-106" in evidence, evidence
+        assert "runtime_status=-200302" in evidence, evidence
         if mode == 3:
-            assert "runtime_status=-108" in evidence, evidence
+            assert "runtime_status=-400101" in evidence, evidence
             if st_platform.endswith("sim"):
                 assert "PEER_CANCEL_KERNEL_EXITED" in evidence, evidence
                 assert "PEER_NOTIFY_CONSUMER_ENTERED" not in evidence, evidence
@@ -255,9 +255,9 @@ def assert_failure_evidence(st_platform, mode, evidence):
         )
         assert len(records) == 1, evidence
         core_error, async_error, drained, complete, primary = map(int, records[0])
-        assert core_error == 0 and primary == 106, records
+        assert core_error == 0 and primary == 200302, records
         assert (drained, complete) == ((1, 1) if mode == 1 else (0, 0)), records
-        assert async_error == (0 if mode == 1 else 100), records
+        assert async_error == (0 if mode == 1 else 200201), records
         print("PEER_COUNTER_RETIREMENT", mode, records, flush=True)
 
 

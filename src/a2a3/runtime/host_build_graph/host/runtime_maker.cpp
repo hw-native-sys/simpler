@@ -91,16 +91,9 @@
 #include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
-// This file returns both kinds of negative status — a latched device code
-// negated, and PTO_RUNTIME_ERR_* for a host-side failure — so a caller can
-// attribute one to a mechanism only while the two bands stay disjoint. The
-// second conjunct is the structural half and holds for any latched code; the
-// first is a spot check on the highest one this runtime defines, so a new
-// four-digit latched code needs the ceiling raised here as well.
 static_assert(
-    SIMPLER_ERROR_READY_QUEUE_OVERFLOW <= PTO_RUNTIME_LATCHED_CODE_MAX &&
-        PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
-    "host-side C API codes must stay below the negation of every latched device code"
+    SIMPLER_ERROR_SCHEDULER_TIMEOUT == 200201 && SIMPLER_NATIVE_RUN_CANCELLED > -100000,
+    "A2/A3 requires the classified runtime catalogue and a separate Host status range"
 );
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {

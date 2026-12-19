@@ -40,9 +40,9 @@ pytestmark = [
     "code",
     [
         0,
-        105,
-        pytest.param(106, marks=pytest.mark.manual(["a2a3"])),
-        pytest.param(107, marks=pytest.mark.manual(["a2a3"])),
+        200301,
+        pytest.param(200302, marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(200303, marks=pytest.mark.manual(["a2a3"])),
     ],
 )
 def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_type, code):
@@ -159,7 +159,9 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index):
         worker.close()
     # The failure can reach the caller before the host finishes logging the diagnostic.
     out, err = capfd.readouterr()
-    pattern = rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
+    pattern = (
+        rf"Kernel validation: code=200302 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
+    )
     match = re.search(pattern, out + err)
     assert match, out + err
     print(match.group())

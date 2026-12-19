@@ -51,7 +51,7 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
             "completed_tasks=%d, total_tasks=%d",
             thread_idx, orch_err, completed_tasks_.load(std::memory_order_relaxed), total_tasks_
         );
-        if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+        if (is_tensor_wait_timeout(orch_err)) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
         emergency_shutdown(runtime, thread_idx);
@@ -98,7 +98,7 @@ LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMe
     int32_t orch_err = header->orch_error_code.load(std::memory_order_acquire);
     if (orch_err != SIMPLER_ERROR_NONE) {
         LOG_ERROR("Thread %d: Fatal error detected (code=%d), sending EXIT_SIGNAL to all cores", thread_idx, orch_err);
-        if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+        if (is_tensor_wait_timeout(orch_err)) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
         emergency_shutdown(runtime, thread_idx);
@@ -504,7 +504,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         const int32_t orch_error = header->orch_error_code.load(std::memory_order_acquire);
         if (orch_error != SIMPLER_ERROR_NONE ||
             header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) {
-            if (orch_error == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+            if (is_tensor_wait_timeout(orch_error)) {
                 log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
             }
             emergency_shutdown(runtime, thread_idx, idle_iterations, last_progress_count);
@@ -520,7 +520,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         cls.cnt_running, cls.cnt_ready, cls.cnt_waiting, cls.cnt_async_wait, cls.orch_done,
         TaskId::to_uint64(cls.stuck_task_id), cls.stuck_core
     );
-    // Only the thread that wins the code-100 latch publishes the detail/locators,
+    // Only the thread that latches the scheduler timeout publishes the detail/locators,
     // keeping the host-visible sub-class consistent with the latched code.
     if (latch_timeout_error(header, thread_idx) && header != nullptr) {
         header->sched_stall_completed.store(cls.completed, std::memory_order_relaxed);
@@ -1484,8 +1484,8 @@ void SchedulerContext::emergency_shutdown(
         shutdown_path_.store(ShutdownPath::Retiring, std::memory_order_release);
     } else {
         const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
-        const bool tensor_timeout = header != nullptr && header->orch_error_code.load(std::memory_order_acquire) ==
-                                                             SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT;
+        const bool tensor_timeout =
+            header != nullptr && is_tensor_wait_timeout(header->orch_error_code.load(std::memory_order_acquire));
         log_shutdown_stall_snapshot(
             -1, 0, completed_tasks_.load(std::memory_order_relaxed),
             tensor_timeout ? "tensor_data_timeout" : "fatal_shutdown"

@@ -24,3 +24,8 @@ def _resolve_project_root() -> Path:
 
 
 PROJECT_ROOT = _resolve_project_root()
+
+
+def runtime_error_include_dir(project_root: Path, platform: str) -> Path:
+    catalogue = "classified" if platform in ("a2a3", "a2a3sim") else "short"
+    return project_root / "src" / "common" / "runtime_status" / catalogue

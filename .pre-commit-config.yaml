@@ -12,6 +12,14 @@ repos:
     # Common
     - repo: local
       hooks:
+        - id: runtime-error-catalogue
+          name: Check runtime error catalogue
+          entry: python tests/lint/runtime_error_catalogue.py
+          language: python
+          language_version: python3
+          pass_filenames: false
+          always_run: true
+
         - id: check-headers
           name: check-headers
           entry: python tests/lint/check_headers.py

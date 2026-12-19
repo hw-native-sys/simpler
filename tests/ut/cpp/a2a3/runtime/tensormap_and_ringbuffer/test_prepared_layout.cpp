@@ -27,6 +27,10 @@ ArenaSizingKey sizing_key() {
     return key;
 }
 
+TEST(PreparedLayout, InvalidInstanceHasDedicatedCreationStatus) {
+    EXPECT_EQ(runtime_create_instance(RuntimeInstanceArgs{}), -300204);
+}
+
 TEST(PreparedLayout, MatchesExistingLayoutForUnequalRings) {
     auto key = sizing_key();
     PreparedRunLayout plan{};
@@ -196,6 +200,19 @@ TEST_F(PreparedRuntime, RestoresHeaderFromPreviousRun) {
         ASSERT_TRUE(ok);
         check_header();
     }
+}
+
+TEST_F(PreparedRuntime, FailedResetLeavesNoActiveHeaderUntilSuccessfulRetry) {
+    rt->sm_handle->header->orch_error_code.store(100401);
+    RuntimeContext *active = rt;
+    EXPECT_EQ(runtime_reset_instance(nullptr, layout.offsets.off_runtime, sm, active), -300205);
+    EXPECT_EQ(active, nullptr);
+    EXPECT_EQ(runtime_reset_instance(arena.base(), layout.offsets.off_runtime, nullptr, active), -300205);
+    EXPECT_EQ(active, nullptr);
+    EXPECT_EQ(rt->sm_handle->header->orch_error_code.load(), 100401);
+    ASSERT_EQ(runtime_reset_instance(arena.base(), layout.offsets.off_runtime, sm, active), 0);
+    ASSERT_EQ(active, rt);
+    EXPECT_EQ(active->orchestrator.sm_header->orch_error_code.load(), 0);
 }
 
 TEST_F(PreparedRuntime, RejectsInvalidCapacityBeforeWritingHeader) {

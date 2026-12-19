@@ -216,7 +216,7 @@ private:
     std::atomic<bool> orchestrator_done_{false};
     std::atomic<bool> completed_{false};
     std::atomic<bool> fatal_shutdown_started_{false};
-    // A timeout publisher reserves the shutdown path before publishing code 100.
+    // A timeout publisher reserves the shutdown path before publishing SIMPLER_ERROR_SCHEDULER_TIMEOUT.
     // Only a scheduler can finish that path, after capturing its running outputs.
     enum class ShutdownPath : uint8_t { Open, PublishingTimeout, SchedulerTimeout, Retiring };
     std::atomic<ShutdownPath> shutdown_path_{ShutdownPath::Open};
@@ -580,7 +580,7 @@ private:
     // One-glance classification of a no-progress timeout, derived from state the
     // scheduler already holds at the stall. Reduces the multi-state snapshot to a
     // dominant SIMPLER_STALL_DETAIL_* sub-class plus a few locator fields, which
-    // handle_timeout_exit propagates to host alongside the unchanged code 100.
+    // handle_timeout_exit propagates to host alongside the scheduler timeout code.
     struct StallClassification {
         int32_t detail;          // SIMPLER_STALL_DETAIL_*
         int32_t cnt_running;     // tasks observed RUNNING (on a core)

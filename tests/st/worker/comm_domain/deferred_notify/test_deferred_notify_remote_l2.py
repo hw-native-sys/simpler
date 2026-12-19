@@ -189,7 +189,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
         started = time.monotonic()
         # CANN can surface an AICPU exception before the kernel status.
         # Require both device diagnostics below even when the Host sees 507018.
-        status = "-106" if platform.endswith("sim") else "(?:-106|507018)"
+        status = "-200302" if platform.endswith("sim") else "(?:-200302|507018)"
         with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
             if retained:
                 with domains[0].request():
@@ -224,7 +224,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
                 raise
     captured = capfd.readouterr()
     evidence = captured.out + captured.err
-    assert "runtime_status=-106" in evidence and "runtime_status=-108" in evidence, evidence
+    assert "runtime_status=-200302" in evidence and "runtime_status=-400101" in evidence, evidence
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
         for line in captured.out.splitlines()

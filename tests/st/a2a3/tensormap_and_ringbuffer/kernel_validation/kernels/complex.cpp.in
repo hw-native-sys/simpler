@@ -90,7 +90,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         ))
         return;
     witness[0] = 1;
-    if (code == 102) {
+    if (code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW) {
         const uint32_t capacity = ctx.completion_capacity;
         ctx.completion_capacity = *ctx.completion_count;
         send_request_entry(
@@ -98,7 +98,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         );
         // Restore space for the test witnesses, preserving the latched error.
         ctx.completion_capacity = capacity;
-    } else if (code == 101 || code == 110) {
+    } else if (code == SIMPLER_ERROR_ASYNC_COMPLETION_INVALID || code == 110) {
         pto::comm::AsyncSession session;
         if (!pto::comm::BuildAsyncSession(scratch, get_dma_workspace(args, DMA_WORKSPACE_SDMA), session, 0)) {
             report_kernel_error(ctx, KernelErrorCode::INVALID_OUTPUT);
@@ -127,7 +127,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
             pto::comm::kCompletionRecordCountError, async::sdma::is_post_done_record
         );
     } else if (code == 112) {
-        // Negative control: A succeeded, but the primary error is not 101.
+        // Negative control: A succeeded, but the primary error is not 200501.
         report_kernel_error(ctx, KernelErrorCode::INVALID_OUTPUT);
     } else if (code != 0) {
         report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE);

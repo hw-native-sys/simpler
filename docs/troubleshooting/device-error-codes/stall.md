@@ -1,11 +1,11 @@
-# Chasing down a stall (100, and code 8)
+# Chasing down a scheduler or tensor wait timeout
 
 ← [Device Error Codes](../device-error-codes.md)
 
 ## The timeout race decides what you see
 
-Three timeout mechanisms can affect whether a stall surfaces as a classified
-`-100` with a `sub_class`, a Host wait timeout, or an execution error such as
+Three timeout mechanisms can affect whether a stall surfaces as a scheduler timeout
+(`-200201` on A2/A3, short `-100`) with a `sub_class`, a Host wait timeout, or an execution error such as
 `507018`. Their configured budgets alone do not identify which mechanism fired:
 
 - the scheduler no-progress timeout (`SIMPLER_SCHEDULER_TIMEOUT_MS`),
@@ -22,7 +22,7 @@ slow. The STs configure different budgets to exercise the diagnostic paths:
   This numeric ordering does not establish which timer actually fires first.
 - To let a **slow-but-alive** path finish, push the others out of the way:
   `SCHEDULER=30000ms`, `OP_EXECUTE=30s`, `STREAM_SYNC=40000ms` — this is how the
-  `tensor_wait_timeout` case lets the 15 s tensor-data wait land code 8 instead of
+  `tensor_wait_timeout` case lets the 15 s tensor-data wait land code 100901 (short 8) instead of
   being reaped first.
 
 **These three are read once, at `Worker.init()`.** Changing them between `run()`
@@ -140,7 +140,7 @@ and submitted dependencies using the
 A scheduler timeout is neither guaranteed cancellation nor proof that resources
 can be freed or a Worker reused.
 
-## Code 8, specifically
+## Tensor wait timeout (100901, short 8)
 
 Only `tensormap_and_ringbuffer` raises this code. Its frequency-scaled
 tensor-data wait defaults to 15 s onboard and 30 s in simulation, selected from

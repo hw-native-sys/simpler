@@ -13,46 +13,23 @@
 
 #include <stdint.h>
 
-// Public runtime status values. A recorded orchestration or scheduler code reaches
-// the caller as its negative. Host interface statuses occupy a separate band.
+#if __has_include(<runtime_error_codes.h>)
+#include <runtime_error_codes.h>
+#else
+// A platform-neutral caller uses the original short-code contract.
+#include "short/runtime_error_codes.h"
+#endif
 
-// Orchestration errors (1-99).
-#define SIMPLER_ERROR_NONE 0  // Explicitly means "no error"; it is not an "unknown/unspecified" error code.
-#define SIMPLER_ERROR_SCOPE_DEADLOCK 1
-#define SIMPLER_ERROR_HEAP_RING_DEADLOCK 2
-#define SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK 3
-#define SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED 4
-#define SIMPLER_ERROR_INVALID_ARGS 5  // Arg construction error (invalid args)
-// 6 retired: per-task fanin overflow is reported as FANIN_CAPACITY_EXCEEDED (4).
-#define SIMPLER_ERROR_REQUIRE_SYNC_START_INVALID 7
-#define SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT 8  // Raised by tensormap_and_ringbuffer
-#define SIMPLER_ERROR_EXPLICIT_ORCH_FATAL 9
-#define SIMPLER_ERROR_SCOPE_TASKS_OVERFLOW 10  // Raised by tensormap_and_ringbuffer
-#define SIMPLER_ERROR_TENSORMAP_OVERFLOW 11    // tensormap cannot register another output
-// A submission needs more of a fixed capacity than the run has: task slots, heap bytes,
-// the compact argument pools, or the Graph cache.
-#define SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED 12
+// A positive orchestration or scheduler code reaches the caller as its negative.
 
-// Scheduler errors (100+), including capacity checks performed during bind.
-#define SIMPLER_ERROR_SCHEDULER_TIMEOUT 100
-#define SIMPLER_ERROR_ASYNC_COMPLETION_INVALID 101
-#define SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW 102
-#define SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED 103
-// Required ready queue capacity exceeded, or enqueue found no free slot.
-#define SIMPLER_ERROR_READY_QUEUE_OVERFLOW 104
-#define SIMPLER_ERROR_PEER_RUN_FAILED 108
-
-// Only A2/A3 tensormap_and_ringbuffer exposes the kernel-validation macros.
-#define SIMPLER_A2A3_TMR_KERNEL_INVALID_OUTPUT 105
-#define SIMPLER_A2A3_TMR_KERNEL_INDEX_OUT_OF_RANGE 106
-#define SIMPLER_A2A3_TMR_KERNEL_NON_FINITE_VALUE 107
+#define SIMPLER_ERROR_NONE 0
 
 enum {
-    /* Ceiling on a device-latched code, and therefore the floor of the latched
-       band once negated. */
+    /* Ceiling of the short-code contract used by other platforms. A2/A3
+       classified codes are six digits and do not use this range test. */
     PTO_RUNTIME_LATCHED_CODE_MAX = 999,
-    /* Highest host-side code; the band descends from here. */
-    PTO_RUNTIME_ERR_BASE = -(PTO_RUNTIME_LATCHED_CODE_MAX + 1),
+    /* Fixed public Host ABI, independent of the device code catalogue. */
+    PTO_RUNTIME_ERR_BASE = -1000,
     /* A host-side failure whose diagnosis is the log line that preceded it. */
     PTO_RUNTIME_ERR_INTERNAL = PTO_RUNTIME_ERR_BASE,
     /* The request names a capability this platform/runtime does not implement. */

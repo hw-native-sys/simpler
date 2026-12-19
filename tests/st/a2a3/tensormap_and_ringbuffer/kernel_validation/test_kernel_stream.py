@@ -104,9 +104,9 @@ def build_probe(build, core_type, code):
     "code",
     [
         pytest.param(0, marks=pytest.mark.manual(["a2a3"])),
-        pytest.param(101, marks=pytest.mark.manual(["a2a3"])),
-        pytest.param(102, marks=pytest.mark.manual(["a2a3"])),
-        106,
+        pytest.param(200501, marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(200502, marks=pytest.mark.manual(["a2a3"])),
+        200302,
     ],
 )
 def test_kernel_validation_fails_caller_stream(st_device_ids, tmp_path, capture, core_type, code):
