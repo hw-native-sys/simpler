@@ -13,7 +13,7 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding
 from .....common.deployment import FA_GROUPS, require_die
@@ -90,6 +90,9 @@ def _preflight(worker, device_ids, ledger):
                     )
                 )
     host_binding.validate(memories, device_ids, live=(), writes=writes)
+    # Fixed arenas stay live across subsequent layers' alloc_local calls and final readback.
+    for _, endpoint in writes:
+        memories[endpoint.child].bind_input(endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8)
 
 
 def _compressed_pages(binding, table, offset):

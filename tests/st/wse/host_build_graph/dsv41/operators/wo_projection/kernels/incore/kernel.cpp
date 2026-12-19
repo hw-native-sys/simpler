@@ -219,15 +219,31 @@ static void project_wo(
         );
 }
 }  // namespace
+
+#include <wse/pipe_sync.h>
+
 extern "C" void kernel_entry(int64_t *args) {
-    auto *a = reinterpret_cast<Tensor *>(args[0]);
-    auto *e = reinterpret_cast<Tensor *>(args[1]);
-    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
-    auto *endpoints =
-        reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
-    auto lane = wse::init_group(args, pe);
+    const auto &a = *reinterpret_cast<const Tensor *>(args[0]);
+    const auto &e = *reinterpret_cast<const Tensor *>(args[1]);
+    auto *arena = reinterpret_cast<uint8_t *>(a.buffer.addr) + a.start_offset;
+    const auto *endpoints =
+        reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e.buffer.addr) + e.start_offset);
+    const unsigned rank = args[8], device = args[9], id = args[10], pe = get_pe_id();
+    auto barrier = wse::init_group(args, id);
     operator_linx::invoke(args, [&] {
-        project_wo(phase, rank, pe, device, arena, endpoints, lane);
+        if (rank < 64) {
+            constexpr unsigned offsets[] = {layout::CODES, layout::SCALES, layout::WA,
+                                            layout::SA,    layout::WB,     layout::SB};
+            for (unsigned field = 0; field < 6; ++field)
+                peer::copy_tensor(*reinterpret_cast<const Tensor *>(args[2 + field]), arena + offsets[field], pe);
+        }
+        pipe_sync();
+        barrier.sync();
+        project_wo(101, rank, pe, device, arena, endpoints, barrier);
+        pipe_sync();
+        barrier.sync();
+        project_wo(1101, rank, pe, device, arena, endpoints, barrier);
+        pipe_sync();
+        barrier.sync();
     });
 }

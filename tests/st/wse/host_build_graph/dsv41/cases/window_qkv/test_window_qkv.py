@@ -10,7 +10,6 @@
 """Validate native projection, reduction, and reuse of the same buffers."""
 
 import json
-from collections import Counter
 from ctypes import string_at
 
 import numpy as np
@@ -21,6 +20,7 @@ from simpler.task_interface import CallConfig
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.operators.window_qkv import program
+from tests.st.wse.host_build_graph.dsv41.operators.window_qkv.kernels.orchestration.layout import ARENA_BYTES
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -49,32 +49,42 @@ def reset_replay_buffers(worker, binding):
         for name in SHAPES:
             for endpoint in binding.output_endpoints[name].values():
                 worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
-        for rank, endpoint in kv_sums.items():
-            slots = binding.peers.publications[rank]
-            if slots is not None:
-                worker.copy_to(slots[endpoint.child], host)
+        for child, cores in enumerate(binding["kv_cores"]):
+            for core in cores:
+                worker.copy_to(binding["allocations"][child][core] + ARENA_BYTES, host, nbytes=1600)
     finally:
         worker.release_buffer(host)
 
 
-def check_dispatches(trace, device_ids, query_handle):
-    dispatches = Counter()
-    query_devices = []
+def check_dispatches(trace, device_ids, handle):
+    seen = []
+    rows = [tuple(range(16))] + [tuple(range(20, 30))] * 3
     for path in dispatch_files(trace, "chip_swimlane_records.json"):
         records = json.loads(path.read_text())
         device = json.loads(path.with_name("wse_sram.json").read_text())["device_id"]
-        counts = [task["block_num"] for task in records["tasks"]]
-        if counts == [16]:
-            identity = json.loads(path.with_name("dispatch_identity.json").read_text())
-            assert identity["callable_digest"] == query_handle.digest.hex()
-            query_devices.append(device)
-            continue
-        assert counts == [10]
-        cores = {record["core_id"] for record in records["pe_records"] if record["kind"] == "KERNEL_BEGIN"}
-        assert cores == set(range(20, 30)), f"Device {device} dispatched KV on {sorted(cores)}"
-        dispatches[device] += 1
-    assert dispatches == {device: 3 for device in device_ids}
-    assert sorted(query_devices) == sorted(device_ids)
+        identity = json.loads(path.with_name("dispatch_identity.json").read_text())
+        assert identity["callable_digest"] == handle.digest.hex()
+        tasks = records["tasks"]
+        assert [task["block_num"] for task in tasks] == [len(row) for row in rows]
+        expected = {
+            (task["task_id"], block, core, pe)
+            for task, row in zip(tasks, rows, strict=True)
+            for block, core in enumerate(row)
+            for pe in range(4)
+        }
+        for kind in ("KERNEL_BEGIN", "KERNEL_END"):
+            actual = [
+                (row["task_id"], row["block_idx"], row["core_id"], row["pe_id"])
+                for row in records["pe_records"]
+                if row["kind"] == kind
+            ]
+            assert len(actual) == len(expected) and set(actual) == expected
+        for task in tasks[1:]:
+            assert tasks[0]["task_id"] not in task["waits"]
+        for previous, current in zip(tasks[1:-1], tasks[2:], strict=True):
+            assert previous["task_id"] in current["waits"]
+        seen.append(device)
+    assert sorted(seen) == sorted(device_ids)
 
 
 @pytest.mark.parametrize(
@@ -85,10 +95,10 @@ def check_dispatches(trace, device_ids, query_handle):
     ],
 )
 def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_platform, st_device_ids):
-    launch_options = {} if compensated is None else dict(compensated=compensated)
     query_mode = 17 if compensated is False else 137
     built = program.build(st_platform, build_dir=str(tmp_path / "build"))
-    standard, compensated_core = (built[mode].child(0) for mode in (17, 137))
+    children = {built.child_func_id(index): built.child(index) for index in range(built.child_count)}
+    standard, compensated_core = (children[mode] for mode in (17, 137))
     assert string_at(standard.buffer_ptr(), standard.buffer_size()) != string_at(
         compensated_core.buffer_ptr(), compensated_core.buffer_size()
     )
@@ -96,7 +106,7 @@ def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_pla
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
     try:
-        handles = {mode: worker.register(built[mode]) for mode in (query_mode, 18)}
+        handle = worker.register(built)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = requested_chip_level(request)
@@ -105,7 +115,7 @@ def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_pla
         checks = set()
 
         def run(inputs):
-            binding = program.deploy(worker, inputs, device_ids=st_device_ids)
+            binding = application.deploy(worker, inputs, device_ids=st_device_ids, compensated=query_mode == 137)
             for iteration in range(2):
                 if iteration:
                     reset_replay_buffers(worker, binding)
@@ -115,9 +125,9 @@ def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_pla
         def run_iteration(binding, iteration):
             trace = tmp_path / "trace" / str(iteration)
             config.output_prefix = str(trace)
-            program.launch(worker, handles, binding, config, **launch_options).wait(timeout=1800)
+            program.launch(worker, handle, binding, config).wait(timeout=1800)
             if config.enable_chip_swimlane:
-                check_dispatches(trace, st_device_ids, handles[query_mode])
+                check_dispatches(trace, st_device_ids, handle)
             values = {
                 name: {
                     rank: read(worker, endpoint, dtype, shape)

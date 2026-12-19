@@ -16,8 +16,12 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import prepare_standalone
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import (
+    QUERY_BYTES,
+    WORKSPACE_BYTES,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import prepare_standalone
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from .application import cases, example, final_checks
@@ -44,12 +48,10 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
     assert sparse_attn_profile["hardware"]["core_count"] == 30
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
     device_ids = tuple(st_device_ids)
-    program = build_program(tmp_path / "build", chained=False)
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
     try:
-        handle = worker.register(program)
         worker.init()
         for child in range(4):
             memory = worker.device_memory(worker_id=child)
@@ -65,14 +67,24 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
             if remap:
                 for endpoint, group in zip(deployment.output_endpoints, FA_GROUPS, strict=True):
                     assert (endpoint.child, endpoint.core) == divmod(owners[group[0]], 30)
+            handle = worker.register(program.build(deployment, st_platform, build_dir=tmp_path / "build"))
             config = CallConfig()
             config.enable_chip_swimlane = requested_chip_level(request)
             config.output_prefix = str(tmp_path / "run")
 
-            def launch(orch, _args, _config):
-                deployment.launch(orch, handle, config)
-
-            worker.submit(launch).wait(timeout=600)
+            # The last block consumes the final 32 heads, including the end of the complete Host tensor.
+            query = deployment["allocations"][-1][-1] + WORKSPACE_BYTES
+            program.upload(worker, query, np.full(QUERY_BYTES, 255, dtype="u1"))
+            program.launch(worker, handle, deployment, config).wait(timeout=600)
+            staging = worker.create_buffer(QUERY_BYTES)
+            try:
+                worker.copy_from(staging, query)
+                packed = np.frombuffer(staging.host_view(), dtype="<u2").copy().reshape(4, 16, 512)
+                expected = inputs["q"].data[-1, 32:].reshape(4, 8, 512)
+                np.testing.assert_array_equal((packed[:, :8].astype("<u4") << 16).view("<f4"), expected)
+                assert not packed[:, 8:].any()
+            finally:
+                worker.release_buffer(staging)
             output = []
             assert len(deployment.output_endpoints) == len(FA_GROUPS)
             for endpoint in deployment.output_endpoints:

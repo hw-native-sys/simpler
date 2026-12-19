@@ -391,34 +391,56 @@ static void normalize_ffn_owner(
     }
 }
 
+#include "../../../../common/linx_core_context.h"
+namespace {
+uint8_t *operand_pointer(int64_t value) {
+    const auto &t = *reinterpret_cast<const Tensor *>(value);
+    return reinterpret_cast<uint8_t *>(t.buffer.addr + t.start_offset * get_element_size(t.dtype));
+}
+}  // namespace
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
-    auto *a = reinterpret_cast<Tensor *>(args[0]);
-    auto *e = reinterpret_cast<Tensor *>(args[1]);
-    // The INOUT view starts at ATTENTION. Layout offsets are relative to the whole SRAM frame.
-    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset - layout::ATTENTION;
-    auto *endpoints =
-        reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const auto *x = reinterpret_cast<const Tensor *>(args[3]);
-    const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
-    auto barrier = wse::init_group(args, pe);
-    auto lane = peer::mixed_group(arena + layout::STATISTICS, 1024, rank, 80, endpoints, device, &barrier);
-    auto *residual = reinterpret_cast<BF *>(x->buffer.addr + x->start_offset);
-    auto *attention = reinterpret_cast<BF *>(arena + layout::ATTENTION);
-    auto *coeff = reinterpret_cast<float *>(arena + layout::COEFF);
-    auto *fn = reinterpret_cast<float *>(arena + layout::FN);
-    auto *scale = reinterpret_cast<float *>(arena + layout::SCALE);
-    auto *bias = reinterpret_cast<float *>(arena + layout::BIAS);
-    auto *gamma = reinterpret_cast<BF *>(arena + layout::GAMMA);
-    auto *z = reinterpret_cast<BF *>(arena + layout::Z);
-    auto *work = reinterpret_cast<float *>(arena + layout::WORK);
-    auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
-    auto *ffn_coeff = reinterpret_cast<float *>(arena + layout::FFN_COEFF);
-    auto *norm = reinterpret_cast<BF *>(arena + layout::NORM);
-    if (phase == 34) {
-        post_and_mix_ffn(rank, pe, residual, attention, coeff, fn, z, work, statistics, norm);
-        lane.publish_striped(statistics, 1024, pe);
-    } else if (phase == 35) reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Reduce);
-    else if (phase == 135) reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Gather);
-    else normalize_ffn_owner(rank, pe, scale, bias, gamma, work, statistics, ffn_coeff, norm);
+    auto *arena = operand_pointer(args[0]);
+    const unsigned rank = args[9], device = args[10], id = args[11], pe = get_pe_id();
+    operator_linx::invoke(args, [&] {
+        auto barrier = wse::init_group(args, id);
+        auto lane = peer::mixed_group(
+            arena + layout::STATISTICS, 1024, rank, 80,
+            reinterpret_cast<const peer::Endpoint *>(operand_pointer(args[1])), device, &barrier
+        );
+        auto activation = [&](unsigned index, unsigned offset) {
+            const auto &input = *reinterpret_cast<const Tensor *>(args[index]);
+            if (input.strides[input.ndims - 2] == 64) return reinterpret_cast<BF *>(operand_pointer(args[index]));
+            peer::copy_tensor(input, arena + offset, pe);
+            return reinterpret_cast<BF *>(arena + offset);
+        };
+        auto *residual = activation(2, 0);
+        auto *attention = activation(3, layout::ATTENTION);
+        peer::copy_tensor(*reinterpret_cast<const Tensor *>(args[8]), arena + layout::FN, pe);
+        pipe_sync();
+        barrier.sync();
+        auto *work = reinterpret_cast<float *>(arena + layout::WORK);
+        auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
+        post_and_mix_ffn(
+            rank, pe, residual, attention, reinterpret_cast<float *>(operand_pointer(args[4])),
+            reinterpret_cast<float *>(arena + layout::FN), reinterpret_cast<BF *>(arena + layout::Z), work, statistics,
+            reinterpret_cast<BF *>(arena + layout::NORM)
+        );
+        pipe_sync();
+        barrier.sync();
+        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Reduce);
+        pipe_sync();
+        barrier.sync();
+        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Gather);
+        pipe_sync();
+        barrier.sync();
+        normalize_ffn_owner(
+            rank, pe, reinterpret_cast<float *>(operand_pointer(args[5])),
+            reinterpret_cast<float *>(operand_pointer(args[6])), reinterpret_cast<BF *>(operand_pointer(args[7])), work,
+            statistics, reinterpret_cast<float *>(arena + layout::FFN_COEFF),
+            reinterpret_cast<BF *>(arena + layout::NORM)
+        );
+        pipe_sync();
+        barrier.sync();
+    });
 }

@@ -4,6 +4,14 @@
 
 Each Core has input Xffn [8,64]. 80 Cores partition K, with 96 columns per PE, generating FP32 logits partial sums [8,384]. After SUM, each of the 8 query roots selects 6 experts and delivers IDs and weights; 4 slot roots organize complete activations by actual token.
 
+The four PEs stage the eight Xffn rows from Host-encoded GM or resident HC
+shards before the score Group rendezvous. The same SRAM tile supplies the
+partial product and the later root gather. Weight tiles, bias, route requests
+and prequantized external rows come directly from GM. Routed roots pack into
+their final input buffers and publish them to the other slot members. Roots
+clear unused map and pair rows. Routed roots and each shared member clear
+their unused input rows. Inactive owners publish empty resident views.
+
 ## Inputs, shards and delivery
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
@@ -18,9 +26,13 @@ PYTHONPATH="$WSE_REPO:$PWD" python -m examples.dsv41.operators.gate.recipes fixe
 ```
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+The `placement` rows map the logical owners on each Worker child to 30
+distinct physical Core IDs. The 80 score owners synchronize on their own
+Group. The 120 dispatch owners synchronize before and after the roots gather
+from the 91-member directory, then again around the expert input exchange.
 
-| Final-state tensor | Observed shape per owner | dtype | Physical owner |
-| ------------------ | ------------------------ | ----- | -------------- |
+| Final-state tensor | Observed shape per owner | dtype | Logical owner |
+| ------------------ | ------------------------ | ----- | ------------- |
 | `selected` | `[1, 24]` | u8 | 0–7 |
 | `weights` | `[1, 6]` | fp32 | 0–7 |
 | `slot0_slot_count` | `[1, 8]` | u8 | 0–23 |

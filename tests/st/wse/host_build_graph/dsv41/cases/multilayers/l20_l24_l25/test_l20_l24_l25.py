@@ -89,7 +89,7 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
         stages = chain.layers[layer].stages
         for child in range(4):
             assert (
-                tuple(core for c, core in stages["wo_projection"].placement if c == child)
+                tuple(core for c, core in stages["wo_projection"]["placement"] if c == child)
                 == rows["wo_projection"][child]
             )
-            assert tuple(a.core for a in stages["ffn"].arenas if a.child == child) == rows["ffn"][child]
+            assert tuple(owner % 30 for owner in stages["ffn"]["owners"] if owner // 30 == child) == rows["ffn"][child]

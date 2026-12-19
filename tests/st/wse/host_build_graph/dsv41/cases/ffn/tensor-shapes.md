@@ -14,25 +14,37 @@ R is the actual row count, C is the M8-aligned capacity, D=5120 and F=2304. Ther
 | Down shards | [C,64] per expert | [C,128] | BF16 in Gate row order |
 | Final expert output | [C,5120] | Same | BF16; roots are 0/30/60/90 |
 
+The compute entry receives lane views into complete GM weight matrices.
+Its K128 Tile loads use the source row pitches of 2304 Gate/Up columns
+and 5120 Down columns, with two FP4 values per byte or one FP8 value per
+byte. E8M0 factors retain the original row pitches of 160 and 72 bytes.
+Only Down consumers zero the unused rows of the gathered H buffers.
+
 Up and Down load each M8×K128 activation panel and its four MX scales per
 row once per Core. A shared Tile supplies the PEs computing different output
 columns. Gate and Up reuse the same panel.
 
-The 108 Up producers gather their resident Gate inputs. Ranks 0–79 compute
+The 108 Up producers read resident Gate inputs by logical rank. Gate and
+FFN can map a rank to different physical Cores. Each operator's `placement`
+contains four rows of 30 Core IDs in local logical order. Ranks 0–79 compute
 the three routed Down experts and ranks 80–119 compute the shared expert.
-Each Down Core gathers only the counts for its own experts. The four
-`gather_rows` groups retain 80/80/84/44 members in Up column order,
-including all producers. Only 80/80/80/40 Down consumers receive H.
+The four `gather_rows` peer tables retain 80/80/84/44 members in Up column
+order, including all producers. Only 80/80/80/40 Down consumers receive H.
 Producer-only members participate in the barriers with zero payload.
 
-Standalone `DOWN_GROUPS` place each output root first. Each lane supplies
+The `DOWN_GROUPS` place each output root first. Each lane supplies
 one contiguous column interval to the root through `gather_rows`. Resident
-Down shards use ascending rank order and retain all C rows. For Combine,
+Down shards retain all C rows. For Combine,
 one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order. Each of 80 Combine Cores gathers three routed
 `[8,64]` shards and its own 64 columns of the shared `[8,128]` shard.
 The same segment plan supplies the selections and residual inputs.
 
-In standalone mode all four stage synchronizations cover 480 PEs. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16 zero Tile in M16 layout (512 B). The standalone test reads complete H views on the first 20 Up Cores of each expert for comparison with the exact reference.
+The four H gathers read immutable Up shards and write separate expert fields.
+Together they cover all 480 PEs, as do the four Down publications. Each set of
+transfers shares one ready barrier and one completion barrier on the 120-Core
+Group. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
+zero Tile in M16 layout (512 B). The standalone test reads complete H views on
+the first 20 Up Cores of each expert for comparison with the exact reference.
 
 The six named local scenarios and six backbone layers share the [caller-specific projection modes](README.md#gate-and-up-projection). Numerical accuracy thresholds, output shapes of the four experts, dtypes and root Cores remain unchanged.

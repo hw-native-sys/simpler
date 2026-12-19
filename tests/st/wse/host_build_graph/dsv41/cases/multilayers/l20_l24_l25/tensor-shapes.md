@@ -1,11 +1,11 @@
 # L20 → L24 → L25
 
-This document preserves the source model shapes and logical owner numbering. Source Plan commands refer to kernel-lib; native execution uses the sibling test entry. The migration report records the actual native Device/Core bindings and transport differences.
+The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
-The three layers execute serially within one 120-core Plan, with a one-to-one correspondence between physical cores and logical blocks. The same batch of 8 tokens passes through the frontends, attention, and FFN of L20, L24, and L25 in order. The three routed slots and one shared slot retain the routing contract of the single-layer cases.
+The three layers run in order across four Devices. Each stage maps its own logical Blocks to physical Cores. The same batch of 8 tokens passes through the frontends, attention, and FFN of L20, L24, and L25 in order. The three routed slots and one shared slot retain the routing contract of the single-layer cases.
 
 ```bash
-examples/dsv41/run.sh multilayers/l20_l24_l25 --prepared
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3
 ```
 
 ## Attention handoff
@@ -55,7 +55,7 @@ The Gate counts and origin maps stay with the Down computation.
 
 CPU computes experts 3–5 for the fixed sample from each layer's independent reference FFN inputs, producing unweighted BF16 rows with shape [8 token, 3 experts, 5120 hidden]. Deployment splits hidden into 80 shards of [8, 3, 64] and writes them directly to combine-core SRAM before startup. Device `ffn_entry` computes local experts 0–2 and shared.
 
-`combine` looks up BF16 expert rows in the Top-6 order provided by device Gate, multiplying and accumulating directly with FP32 routing weights. The sum of six routed branches is first rounded to BF16, then added to BF16 shared and rounded to BF16, before applying the HC residual and coefficients. Four PEs each process two tokens, with two 32-column vector tiles per PE. The rounding order is validated elementwise by the combine numerical case (source reference: `examples/dsv41/cases/ffn_combine_rounding/tensor-shapes.md`). Source reference; no matching native case document is delivered here.
+`combine` looks up BF16 expert rows in the Top-6 order provided by device Gate, multiplying and accumulating directly with FP32 routing weights. The sum of six routed branches is first rounded to BF16, then added to BF16 shared and rounded to BF16, before applying the HC residual and coefficients. Four PEs each process two tokens, with two 32-column vector tiles per PE. The [multi-layer Golden](golden.py) checks the combined activations.
 
 | Layer-tail tensor | Logical shape and type | Local layout on cores 0–79 |
 | ----------------- | ---------------------- | -------------------------- |

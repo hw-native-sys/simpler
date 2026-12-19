@@ -7,15 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Caller-owned private stage reservations for the original short-history case.
-
-These extents describe each public component arena, including its metadata.
-Dependency-private fields retain their original relative offsets. Every stage
-has independent storage through the final whole-chain observation.
-"""
-
-from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.kernels.orchestration import layout as hc_ffn_layout
-from tests.st.wse.host_build_graph.dsv41.operators.wo_input.kernels.orchestration import layout as wo_input_layout
+"""Fixed cross-layer SRAM windows protected before dynamic stage allocation."""
 
 CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
@@ -24,12 +16,6 @@ ALIGNMENT = 512
 
 STAGE_BYTES = {
     20: {
-        "front": 6291456,
-        "wo_input": wo_input_layout.ARENA,
-        "wo_projection": 1429504,
-        "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
         "combine": 28728,
         "compressor": 190080,
         "q": 2 * 1024**2,
@@ -48,12 +34,6 @@ STAGE_BYTES = {
         "compressed_pages": 8,
     },
     24: {
-        "front": 6291456,
-        "wo_input": wo_input_layout.ARENA,
-        "wo_projection": 1429504,
-        "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
         "combine": 28728,
         "q": 2 * 1024**2,
         "weights": 85504,
@@ -61,12 +41,6 @@ STAGE_BYTES = {
         "attention": 5 * 1024**2,
     },
     25: {
-        "front": 6291456,
-        "wo_input": wo_input_layout.ARENA,
-        "wo_projection": 1429504,
-        "hc_ffn": hc_ffn_layout.ARENA,
-        "gate": 411560,
-        "ffn": 2141504,
         "combine": 28728,
         "attention": 1024**2,
     },
@@ -75,7 +49,7 @@ STAGE_BYTES = {
 
 def allocate():
     """Return three independent 512-byte-aligned sets of component arenas."""
-    cursor, offsets, ledger = 0, {}, []
+    cursor, offsets, ledger = ALIGNMENT, {}, []
     for layer in (20, 24, 25):
         offsets[layer] = {}
         for name, nbytes in STAGE_BYTES[layer].items():

@@ -32,12 +32,12 @@ def _read(worker, address, size):
         worker.release_buffer(host)
 
 
-def _outputs(deployment):
+def _outputs(worker, deployment):
     result = {}
-    for name, views in deployment.output_bindings().items():
+    for name, views in program.output_bindings(worker, deployment).items():
         values = []
-        for address, size in views:
-            raw = _read(deployment.worker, address, size)
+        for endpoint in views:
+            raw = _read(worker, endpoint.address, endpoint.nbytes)
             if name in ("codes", "scales"):
                 value = np.frombuffer(raw, "u1").reshape(8, -1)
             elif name == "ffn_coeff":
@@ -69,22 +69,28 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
+        deployment = None
+
         def run(inputs):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                build_dir=work / "communication-build",
-                pto_isa_root=None,
-                device_ids=device_ids,
-            )
+            nonlocal deployment
+            if deployment is None:
+                deployment = program.prepare(
+                    worker,
+                    inputs,
+                    device_ids=device_ids,
+                )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            deployment.launch(entry, config=config).wait(timeout=600)
-            return _outputs(deployment)
+            run_handle, registrations = program.launch(worker, compiled, deployment, config=config, group_id=0)
+            try:
+                run_handle.wait(timeout=600)
+            finally:
+                for registration in reversed(registrations):
+                    worker.unregister(registration)
+            return _outputs(worker, deployment)
 
         def compare(actual, expected=None, *, final_check=None):
             if final_check is None:

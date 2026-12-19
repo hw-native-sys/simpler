@@ -1,0 +1,88 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Resolve actual allocated views without confusing their descriptors with windows."""
+
+import pytest
+from simpler import Worker
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import tensor_endpoint
+from tests.st.wse.host_build_graph.dsv41.common.orchestration.native_arguments import NativeBindings
+
+pytestmark = [
+    pytest.mark.manual(["wsesim"]),
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
+
+
+def test_allocated_tensor_endpoint(st_platform, st_device_ids, dsv41_profile):
+    worker = Worker(
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+    )
+    try:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        allocation = memory.alloc_local([3], shape=(128,), dtype=DataType.UINT8)[0]
+        tensor = (allocation + 2).tensor((2, 3), DataType.BFLOAT16, strides=(4, 1))
+        view = tensor_endpoint(tensor, memory, child=0, core=3, device_id=st_device_ids[0])
+        assert view.address.base == allocation.base + 2 and view.nbytes == 14
+        assert view.address.identity == memory.get_base_addr(coreid=3).identity
+        with pytest.raises(ValueError):
+            tensor_endpoint(tensor, memory, child=0, core=2, device_id=st_device_ids[0])
+        with pytest.raises(ValueError):
+            tensor_endpoint(tensor, memory, child=0, core=3, device_id=st_device_ids[1])
+        global_tensor = memory.get_base_addr(memory="global").tensor((8,), DataType.UINT8)
+        with pytest.raises(ValueError):
+            tensor_endpoint(global_tensor, memory, child=0, core=3, device_id=st_device_ids[0])
+        assert (
+            tensor_endpoint(global_tensor, memory, child=0, core=3, device_id=st_device_ids[0], allow_global=True)
+            is None
+        )
+    finally:
+        worker.close()
+
+
+def test_nested_bindings_keep_unused_sram_allocatable(st_platform, st_device_ids, dsv41_profile):
+    worker = Worker(
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+    )
+    try:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        base = memory.get_base_addr(coreid=3)
+        live = (base + 512).tensor((128,), DataType.UINT8)
+        calls = []
+        for _ in st_device_ids:
+            arg = TaskArgs()
+            arg.add_tensor(live, TensorArgType.INPUT)
+            calls.append(arg)
+        inner = NativeBindings(worker, st_device_ids).add("operand", calls)
+        outer = NativeBindings(worker, st_device_ids).add("operator", inner)
+        assert outer.records["operator"]
+        allocation = memory.alloc_local([3], shape=(600,), dtype=DataType.UINT8)[0]
+        assert allocation.base == base.base + 640
+        assert allocation.base >= base.base + 512 + 128
+        resource = memory.get_base_addr(coreid=4)
+        resource_calls = []
+        for _ in st_device_ids:
+            arg = TaskArgs()
+            arg.add_tensor(resource.tensor((resource.nbytes,), DataType.UINT8), TensorArgType.INPUT)
+            resource_calls.append(arg)
+        outer.add("resource", resource_calls, window_slots=(0,))
+        assert memory.alloc_local([4], shape=(32,), dtype=DataType.UINT8)[0].base == resource.base
+        with pytest.raises(ValueError):
+            outer.add("invalid_resource", calls, window_slots=(0,))
+        outer.add("whole_payload", resource_calls)
+        with pytest.raises(MemoryError):
+            memory.alloc_local([4], shape=(32,), dtype=DataType.UINT8)
+    finally:
+        worker.close()

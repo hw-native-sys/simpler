@@ -9,7 +9,6 @@
 
 """Observe original named layer outputs and apply the original layer comparison.
 
-Endpoint enumeration adapts models/dsv41/layers/dispatch.py::observe_outputs.
 The comparison is extracted unchanged from the native L0 case's original
 application comparison adapter; no device payload is calculated here.
 """
@@ -18,6 +17,8 @@ import numpy as np
 
 from ...common.deployment import EXPERT_UP, LI_GROUPS
 from ...common.host_binding import same_span
+from ...operators.ffn import program as ffn_program
+from ...operators.gate import program as gate_program
 from .native_validation import read
 
 
@@ -72,7 +73,8 @@ def validate_c1_layout(name, record, value, dtype, physical):
 
 def tail_fields(binding, expected):
     """Enumerate actual terminal SRAM views in original logical output order."""
-    gate, ffn = binding.stages["gate"], binding.stages["ffn"]
+    gate = gate_program.output_bindings(binding.worker, binding.stages["gate"], observe_dispatch=True)
+    ffn = ffn_program.resident_outputs(binding.stages["ffn"])
     specs = {}
     for name, value in expected.items():
         dtype = value.dtype.str
@@ -84,33 +86,19 @@ def tail_fields(binding, expected):
             endpoints = tuple(binding.outputs["window"])
             owners = sorted(binding.stages["front"].outputs["window"])
         elif name in ("selected", "weights"):
-            offset, length = (0, 24) if name == "selected" else (24, 24)
-            endpoints = tuple(e.slice(offset, length) for e in gate.fields["selection"][:8])
+            endpoints = gate[name]
             owners = list(range(8))
         elif name.startswith("slot"):
             slot = int(name[4])
-            root = EXPERT_UP[slot][0]
             suffix = name[6:]
             if suffix == "result":
-                endpoints = tuple(ffn.resident_outputs()[name])
-                owners = [root]
+                endpoints = ffn[name]
+                owners = [EXPERT_UP[slot][0]]
                 dtype = "bf16"
-            elif suffix == "count":
-                owners = list(EXPERT_UP[slot])
-                endpoints = tuple(gate.fields["count"][r] for r in owners)
-            elif suffix in ("expert_input_q", "expert_input_s"):
-                owners = list(EXPERT_UP[slot])
-                endpoints = tuple(gate.fields[suffix.removeprefix("expert_")][r] for r in owners)
-            elif suffix == "map":
-                owners = [root]
-                endpoints = (gate.fields["map"][root],)
             else:
-                field, row = suffix.rsplit("_", 1)
-                if field not in ("index", "weight"):
-                    raise ValueError(f"unknown source routing observation {name}")
-                offset = 8 * int(row) + (4 if field == "weight" else 0)
-                owners = [root]
-                endpoints = (gate.fields["pair"][root].slice(offset, 4),)
+                endpoints = gate[name]
+                members = EXPERT_UP[slot]
+                owners = list(members) if suffix in ("count", "expert_input_q", "expert_input_s") else [members[0]]
         else:
             continue
         if len(owners) != len(endpoints) or len(owners) != len(value):

@@ -19,6 +19,7 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
 
 from ...common.exchange.native import upload
+from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
 from ...operators.engram.kernels.orchestration import layout as L
@@ -149,11 +150,23 @@ def verify_handoff(worker, binding, inputs):
     resident = inputs.resident or {}
     for rank, y in enumerate(binding.outputs["engram_y"]):
         assert y is stage.outputs["y"][rank]
-        assert y is front.outputs["x"][rank] and y is tail.residual[rank]
+        child, local = rank % 4, rank // 4
+        source = front["hc"]["inputs"][child]["x"][local]
+        assert native_span(source) == (y.address.base, y.nbytes)
+        original = front.outputs["x"][rank]
+        records = np.frombuffer(tail["routing"].host_view(), "<u8").reshape(4, 2048)
+        slot = 30 * child + local
+        owner, offset, extent = map(int, records[0, 768 + 3 * slot : 771 + 3 * slot])
+        owner_child, core = divmod(owner, 30)
+        window = worker.device_memory(worker_id=owner_child).get_base_addr(coreid=core)
+        assert window.base + offset + tail["front_offsets"][0] == original.address.base
+        assert extent >= tail["front_offsets"][0] + original.nbytes
         if "x" in resident:
             assert stage.residual[rank] is resident["x"]["endpoints"][rank]
         if "pre_mix" in resident:
-            assert front.front.inputs["pre_mix"][rank] is resident["pre_mix"]["endpoints"][rank]
+            pre_mix = resident["pre_mix"]["endpoints"][rank]
+            source = front["hc"]["inputs"][child]["pre_mix"][local]
+            assert native_span(source) == (pre_mix.address.base, pre_mix.nbytes)
     assert stage.worker is worker
     if stage.all_masked:
         assert stage.peers is None and stage.outputs["y"] is stage.residual

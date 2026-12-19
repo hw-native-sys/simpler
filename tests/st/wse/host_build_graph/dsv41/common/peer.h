@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "peer_binding.h"
+#include "tensor.h"
 #include <pto/pto-inst.hpp>
 #include <wse/group.h>
 #include <wse/pipe_sync.h>
@@ -29,6 +30,37 @@ inline void copy_bytes(void *destination, const void *source, uint64_t bytes) {
         src += count;
         dst += count;
         bytes -= count;
+    }
+}
+
+inline void copy_tensor(const Tensor &source, uint8_t *destination, unsigned pe) {
+    const unsigned last = source.ndims - 1;
+    if (source.strides[last] != 1) __builtin_trap();
+    const uint64_t element = get_element_size(source.dtype), width = source.shapes[last] * element;
+    const auto *base = reinterpret_cast<const uint8_t *>(source.buffer.addr) + source.start_offset * element;
+    uint64_t rows = 1;
+    for (unsigned dim = 0; dim < last; ++dim)
+        rows *= source.shapes[dim];
+    for (uint64_t row = pe; row < rows; row += 4) {
+        uint64_t index = row, offset = 0;
+        for (unsigned dim = last; dim-- > 0;) {
+            offset += (index % source.shapes[dim]) * source.strides[dim];
+            index /= source.shapes[dim];
+        }
+        peer::copy_bytes(destination + row * width, base + offset * element, width);
+    }
+}
+
+// Each PE owns a disjoint byte interval. Mask the last tile so adjacent fields stay intact.
+inline void zero_bytes(void *destination, uint64_t bytes, unsigned pe) {
+    auto *dst = static_cast<uint8_t *>(destination);
+    const uint64_t end = bytes * (pe + 1) / 4;
+    for (uint64_t start = bytes * pe / 4; start < end; start += 128) {
+        const auto width = end - start < 128 ? end - start : 128;
+        pto::VecTileM16<uint8_t, 1, 128, 1, pto::DYNAMIC> value(width);
+        pto::TEXPANDS(value, uint8_t{0});
+        pto::global_tensor<uint8_t, pto::RowMajor<1, 128>> output(dst + start);
+        pto::TSTORE(output, value);
     }
 }
 
