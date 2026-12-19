@@ -178,7 +178,6 @@ def test_private_ids_preserve_branch_edges_during_lowering(view):
     chip.branches.append((0, 1, 2))
     ids = tasks._kernel_ids({150: None, 151: None}, {150}, fenced=True, copy=True)
     _, lines = chip.lower(0, 1, 0, ids)
-    for line, kernel, edge in zip(
-        lines[-5:-1], (150, 151, ("gather", 150), tasks.COPY), ((0, 0), (0, 0), (1, 2), (3, 0)), strict=True
-    ):
-        assert line.startswith(tasks._values((ids[kernel], 1, 1, 0, 0, 0, 0, *edge))[:-1] + ", ")
+    # Gather, fence and copy take the first free IDs 0, 1 and 2.
+    for line, kernel, edge in zip(lines[-5:-1], (150, 151, 0, 2), ((0, 0), (0, 0), (1, 2), (3, 0)), strict=True):
+        assert line.startswith(tasks._values((kernel, 1, 1, 0, 0, 0, 0, *edge))[:-1] + ", ")
