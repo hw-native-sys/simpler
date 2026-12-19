@@ -13,6 +13,7 @@
 #include "runtime_types.h"
 
 #include "lane_loop.h"
+#include "kernel_error_api.h"
 #include "backend/sdma/sdma_submission_guard.h"
 #include "calendar_cache.h"
 #include "calendar_plan.h"
@@ -1084,6 +1085,97 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     EXPECT_EQ(plain_control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(plain_control.lane_error_task, 8U);
     EXPECT_EQ(done, 0U);
+}
+
+TEST_F(CalendarDeferTest, KernelValidationStopsTheLaneBeforeCompletionAndTheConsumer) {
+    struct Run {
+        PercounterControl control;
+        pto2::resident::AsyncGroupData group;
+        DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
+    } run{};
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[2];
+        CalendarDispatch dispatches[2];
+        CalendarExecutionExtra extra[2];
+    } program{};
+    const PercounterKernelFunc validate = [](int64_t *args) {
+        if (!args[0]) return;
+        auto ctx = get_kernel_error_ctx(args);
+        const auto code = static_cast<KernelErrorCode>(args[0]);
+        args[1] = report_kernel_error(ctx, static_cast<KernelErrorCode>(0));
+        args[2] = code == KernelErrorCode::INDEX_OUT_OF_RANGE ?
+                      report_kernel_error(ctx, code, {1073741824, 0, 129280, 3}) :
+                      report_kernel_error(ctx, code);
+        args[3] = report_kernel_error(ctx, KernelErrorCode::INVALID_OUTPUT, {999, 0, 1, 2});
+    };
+    const PercounterKernelFunc consume = [](int64_t *args) {
+        ++args[4];
+    };
+    DispatchPayload payload{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto &dispatch = program.dispatches[i];
+        program.rows[i].dispatch_and_barriers = offsetof(Program, dispatches) + i * sizeof(CalendarDispatch);
+        program.rows[i].block_count = 1;
+        dispatch.kernel_entry = reinterpret_cast<uint64_t>(i == 0 ? validate : consume);
+        dispatch.kernel_id = i == 0 ? 219 : 112;
+        dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+        dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+        dispatch.profile_task_id = program.extra[i].task_id = i;
+        dispatch.extra_offset = offsetof(Program, extra) + i * sizeof(CalendarExecutionExtra);
+    }
+    const CalendarLane lane{offsetof(Program, rows), 2, 2};
+    const auto *image = reinterpret_cast<const uint8_t *>(&program);
+    const auto saved_get = sim_context_get;
+    sim_context_get = []() -> void * {
+        return &percounter_ssbuf_region(platform_ssbuf_hardware_base_address())->contexts[0].value;
+    };
+    for (bool plain : {true, false}) {
+        for (int code : {105, 106, 107, 0}) {
+            SCOPED_TRACE(testing::Message() << "plain=" << plain << " code=" << code);
+            run.control = {};
+            run.control.image_bytes = sizeof(run);
+            run.control.task_count = 2;
+            run.control.async_groups_offset = offsetof(Run, group);
+            run.control.async_entries_offset = offsetof(Run, entries);
+            const auto binding = percounter_prepare_lane_binding(&run.control, 0, 1, 0);
+            percounter_prepare_lane_context(
+                producer, &run.control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM
+            );
+            producer.lane_context->global.async_present = 0;
+            done = 0;
+            payload.args[0] = code;
+            payload.args[4] = 0;
+            CalendarSyncState boundaries{};
+            const bool ok =
+                plain ?
+                    percounter_calendar_execute_lane<false, false, true>(
+                        producer, image, sizeof(program), lane, boundaries
+                    ) :
+                    percounter_calendar_execute_lane<true, false>(producer, image, sizeof(program), lane, boundaries);
+            EXPECT_EQ(ok, code == 0);
+            EXPECT_EQ(done, code ? 0U : 2U);
+            EXPECT_EQ(payload.args[4], code ? 0 : 1);
+            EXPECT_EQ(run.control.lane_error, static_cast<uint64_t>(code));
+            if (!code) continue;
+            EXPECT_EQ(payload.args[1], 0);
+            EXPECT_EQ(payload.args[2], 1);
+            EXPECT_EQ(payload.args[3], 0);
+            EXPECT_EQ(run.control.lane_error_task, 1U);
+            EXPECT_EQ(run.control.kernel_failure.func, 219);
+            EXPECT_EQ(run.control.kernel_failure.code, code);
+            EXPECT_EQ(run.control.kernel_failure.arg_index, code == 106 ? 3 : -1);
+            EXPECT_EQ(run.control.kernel_failure.value, code == 106 ? 1073741824 : 0);
+            EXPECT_EQ(run.group.kernel_error_detail.arg_index, code == 106 ? 3 : -1);
+            if (code == 106) EXPECT_EQ(run.group.kernel_error_detail.value, 1073741824);
+            percounter_fail_kernel(producer, program.dispatches[1], code == 107 ? 105 : 107);
+            percounter_fail(producer, SchedulerGraphResult::TIMEOUT, 1);
+            EXPECT_EQ(run.control.lane_error, static_cast<uint64_t>(code));
+            EXPECT_EQ(run.control.kernel_failure.func, 219);
+            EXPECT_EQ(run.control.kernel_failure.code, code);
+        }
+    }
+    sim_context_get = saved_get;
 }
 
 TEST_F(CalendarDeferTest, PlainRowWaitsForTheCounterSelectedByItsInlineHint) {

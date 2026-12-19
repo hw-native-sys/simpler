@@ -88,6 +88,7 @@
 #include "host_build_graph/runtime.h"
 #include "state.h"
 #include "../../../../common/runtime_status/error_log.h"
+#include "runtime_status/kernel_validation_log.h"
 #include "../../../../common/task_interface/call_config.h"
 #include "../../../../common/worker/runtime_c_api.h"
 #include "callable.h"
@@ -1806,6 +1807,9 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
                                error_name(-runtime_status) :
                                "unknown";
         LOG_ERROR("Observed runtime status: %d (shared scheduler header not read) error=%s", runtime_status, name);
+        size_t bytes = 0;
+        const void *payload = api->run_result(&bytes);
+        log_kernel_validation(runtime_status, payload, bytes);
     }
 
     if (skip_tensor_copy_back) {

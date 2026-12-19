@@ -11,6 +11,8 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
+#include <cstring>
 
 #include "common/unified_log.h"
 #include "task_interface/kernel_error.h"
@@ -30,4 +32,15 @@ inline void log_kernel_validation(const kernel_validation::Failure &failure) {
         failure.code, failure.task, failure.func, failure.block, failure.arg_index, failure.value, failure.lower,
         failure.upper
     );
+}
+
+// The terminal owns the verdict. Decode its optional byte payload only when
+// it describes the same kernel failure, including during live fault recovery.
+inline bool log_kernel_validation(int32_t status, const void *payload, size_t bytes) {
+    if (!payload || bytes != sizeof(kernel_validation::Failure)) return false;
+    kernel_validation::Failure failure;
+    std::memcpy(&failure, payload, sizeof(failure));
+    if (!is_kernel_error(failure.code) || status != -failure.code) return false;
+    log_kernel_validation(failure);
+    return true;
 }

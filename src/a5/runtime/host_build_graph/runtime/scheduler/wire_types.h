@@ -81,6 +81,7 @@ struct alignas(128) PercounterCounter {
     uint64_t calendar_barrier_sim_arrived;
     uint64_t calendar_barrier_sim_entered;
     uint64_t calendar_predicate_decision;  // Replay generation and latched predicate verdict.
+    uint16_t kernel_ids[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterCounter) == 128);
 static_assert(std::is_trivially_copyable_v<PercounterCounter> && std::is_standard_layout_v<PercounterCounter>);
@@ -276,6 +277,9 @@ struct alignas(128) PercounterControl {
     uint32_t calendar_sample_complete;
     uint64_t test_hold_ready_step;  // Set only in the fault test's staged image. Zero disables the hold.
 
+    // Only the first failing lane writes this before publishing lane_error.
+    kernel_validation::Failure kernel_failure;
+
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
     alignas(128) uint64_t async_registered;
@@ -308,6 +312,10 @@ static_assert(
     offsetof(PercounterControl, cluster_count) + 64
 );
 static_assert(sizeof(PercounterControl) == 1152);
+static_assert(offsetof(PercounterControl, kernel_failure) % 64 + sizeof(kernel_validation::Failure) <= 64);
+static_assert(
+    std::is_trivially_copyable_v<kernel_validation::Failure> && std::is_standard_layout_v<kernel_validation::Failure>
+);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

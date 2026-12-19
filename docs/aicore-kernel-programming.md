@@ -56,7 +56,7 @@ the floating-point saturation policy (`CTRL[48]`). It sets bits 60 and 3
 to their SDK defaults of one, clears the remaining writable CTRL bits,
 and resets `ST_ATOMIC_CFG` to `0x24` with accumulation disabled.
 
-### Reporting invalid kernel data (A2/A3 TMR)
+### Reporting invalid kernel data (A2/A3 TMR and A5 HBG)
 
 After the usual kernel prelude (for example `<pto/pto-inst.hpp>`), ordinary
 AIC and AIV kernels can include `kernel_error_api.h` and report
@@ -64,7 +64,7 @@ invalid data before using it to calculate an address or publishing an output:
 
 ```cpp
 if (index < 0 || index >= vocab_size) {
-    auto ctx = get_async_ctx(args);
+    auto ctx = get_kernel_error_ctx(args);
     report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE);
     return;
 }
@@ -72,18 +72,20 @@ if (index < 0 || index >= vocab_size) {
 
 The codes are `INVALID_OUTPUT` (105), `INDEX_OUT_OF_RANGE` (106), and
 `NON_FINITE_VALUE` (107). Call the API through the current
-`get_async_ctx(args)` result, then return from `kernel_entry` immediately.
-The boolean result says whether this call published the error; false means an
-error was already present or the context or code was invalid. Do not continue
-with the invalid data in either case.
+`get_kernel_error_ctx(args)` result, then return from `kernel_entry` immediately.
+A false result means an error was already present or the context or code
+was invalid. Stop using the invalid data in either case. The optional
+`KernelErrorDetail` argument records the index, bounds and argument number.
 
-The API stores only the error code in the existing per-block completion slab
-and flushes it before the executor publishes FIN. Normal kernels perform no
-error-code write or flush. The scheduler reuses its existing slab check,
-retains the first code, and stops before releasing consumer dependencies.
-It logs task/function/block/core identity from its existing scheduling state.
-No error-detail record or shared-header expansion is required.
+On A5 HBG the calendar executor checks the lane's validation status before
+publishing completion or signaling a dependency barrier. The first failing
+lane records its task, function, block and optional details before publishing
+the error. This works with DFX off and does not require deferred completion.
+A peer already waiting at a hardware barrier may still need platform recovery.
+The runtime keeps resources isolated until physical retirement is established.
 
+On A2/A3 TMR the kernel flushes its per-block completion slab before FIN.
+The scheduler checks the slab before releasing consumer dependencies.
 Before scheduler diagnostics, the error path publishes to the existing
 orchestration fatal channel, stopping tensor waits and allocation backpressure.
 The first publication to that channel selects the Host primary error; an
@@ -93,7 +95,7 @@ a different code, without changing the primary. Later cleanup errors preserve
 that code. Host reports failure through the existing nonzero runtime/RTS
 path, which can surface as an AICPU exception. This API does not introduce a
 typed Python exception or certify worker reuse after failure. Diagnostics work
-with DFX disabled. Argument values and ranges are not transported by this API.
+with DFX disabled.
 
 The final AICPU entry must return a nonzero status for a failed computation,
 even after all cores and asynchronous requests have retired. Publishing a
@@ -541,7 +543,7 @@ AIC/AIV comparison to be meaningful.
 
 ## Reporting invalid kernel data
 
-In A2/A3 TMR, check data-dependent indices before using them to compute a
+For A2/A3 TMR and A5 HBG, check data-dependent indices before computing a
 memory address, or before publishing a computed index as an output. Apply the
 operator's valid-row and mask rules before the check. Pass the argument number
 and bounds when the caller needs the offending value.
@@ -551,7 +553,7 @@ and bounds when the caller needs the offending value.
 
 // Inside kernel_entry, after reading a valid row's signed index.
 if (index < 0 || index >= vocab_size) {
-    auto ctx = get_async_ctx(args);
+    auto ctx = get_kernel_error_ctx(args);
     KernelErrorDetail detail{index, 0, vocab_size, 0};  // argument 0, upper bound exclusive
     report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE, detail);
     return;
@@ -564,8 +566,8 @@ of whether to supply argument details. The scheduler associates
 the failure with its task, function and block before consumers can run. In
 Program mode the Host can read the original error from that execution's result.
 In Kernel mode the framework observes failure when it synchronizes the
-execution stream or replays the captured graph. A kernel waiting for a peer
-can poll `kernel_cancel_requested(ctx)` from `kernel_cancellation_api.h` and
+execution stream or replays the captured graph. On A2/A3 TMR a kernel waiting
+for a peer can poll `kernel_cancel_requested(ctx)` from `kernel_cancellation_api.h` and
 return when cancellation is requested.
 
 After a failed dispatch the caller stops submitting dependent work. The
