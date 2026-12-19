@@ -224,10 +224,12 @@ inline bool validate_graph_body_skeleton(const HostGraphTemplate &body, size_t *
 }
 
 inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation, std::vector<CalendarPhase> &phases) {
-    auto &phase = phases.emplace_back();
+    CalendarPhase phase{};
     phase.invocation = invocation;
     phase.phase_exit_sync = true;
-    return populate_graph_phase(body, phase);
+    if (!populate_graph_phase(body, phase)) return false;
+    phases.push_back(std::move(phase));
+    return true;
 }
 
 inline void

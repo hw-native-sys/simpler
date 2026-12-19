@@ -1881,7 +1881,7 @@ void expect_flat_fold_parity(
         EXPECT_EQ(ref_folded, direct_folded);
         for (size_t i = 0; i < n; ++i) {
             if (!direct_active[i]) continue;
-            EXPECT_EQ(static_cast<size_t>(ref_tasks[i].fanin_count), direct_fanins[i].size()) << "task=" << i;
+            ASSERT_EQ(static_cast<size_t>(ref_tasks[i].fanin_count), direct_fanins[i].size()) << "task=" << i;
             for (size_t e = 0; e < direct_fanins[i].size(); ++e) {
                 ASSERT_NE(ref_tasks[i].fanin_ids, nullptr) << "task=" << i;
                 EXPECT_EQ(ref_tasks[i].fanin_ids[e], direct_fanins[i][e]) << "task=" << i << " edge=" << e;
@@ -1901,9 +1901,10 @@ void expect_flat_fold_parity(
         ASSERT_EQ(flat_tasks.size(), ref_tasks.size());
         for (size_t i = 0; i < ref_tasks.size(); ++i) {
             EXPECT_EQ(flat_tasks[i].inline_completed, ref_tasks[i].inline_completed) << "task=" << i;
-            EXPECT_EQ(flat_tasks[i].fanin_count, ref_tasks[i].fanin_count) << "task=" << i;
+            ASSERT_EQ(flat_tasks[i].fanin_count, ref_tasks[i].fanin_count) << "task=" << i;
             for (int32_t e = 0; e < ref_tasks[i].fanin_count; ++e) {
                 ASSERT_NE(flat_tasks[i].fanin_ids, nullptr) << "task=" << i;
+                ASSERT_NE(ref_tasks[i].fanin_ids, nullptr) << "task=" << i;
                 EXPECT_EQ(flat_tasks[i].fanin_ids[e], ref_tasks[i].fanin_ids[e]) << "task=" << i << " edge=" << e;
             }
         }
@@ -1992,7 +1993,7 @@ TEST(ControlFoldingFlatTest, ParityAcrossSingleChainMultiConsumerMaxFaninDuplica
         std::vector<std::vector<int32_t>> rows;
         for (size_t i = 0; i < kProducers; ++i) {
             tasks.push_back(make_ordinary_task(1));
-            rows.push_back({});
+            rows.emplace_back();
         }
         // Control task consuming first CHIP_MAX_FANIN - 1 producers -> merges with 1 more = CHIP_MAX_FANIN (folds).
         tasks.push_back(make_ordinary_task(0));
@@ -2076,7 +2077,7 @@ void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actua
         EXPECT_EQ(a.core_type_index, e.core_type_index) << "task=" << i;
         EXPECT_EQ(a.is_mix, e.is_mix) << "task=" << i;
         EXPECT_EQ(a.inline_completed, e.inline_completed) << "task=" << i;
-        EXPECT_EQ(a.fanin_count, e.fanin_count) << "task=" << i;
+        ASSERT_EQ(a.fanin_count, e.fanin_count) << "task=" << i;
         EXPECT_EQ(a.block_num, e.block_num) << "task=" << i;
         EXPECT_EQ(a.subtask_count, e.subtask_count) << "task=" << i;
         EXPECT_EQ(a.sync_start, e.sync_start) << "task=" << i;
@@ -2086,6 +2087,7 @@ void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actua
         EXPECT_EQ(a.phase_anchor, e.phase_anchor) << "task=" << i;
         for (int32_t k = 0; k < e.fanin_count; ++k) {
             ASSERT_NE(a.fanin_ids, nullptr);
+            ASSERT_NE(e.fanin_ids, nullptr);
             EXPECT_EQ(a.fanin_ids[k], e.fanin_ids[k]) << "task=" << i << " fanin=" << k;
         }
     }
@@ -2305,6 +2307,15 @@ TEST_F(RangeCalendarCacheTest, SkeletonPlanningAndLazyMaterializationMatchFullPl
         bad_bodies[0] = bad_fanin_body;
         EXPECT_FALSE(plan_calendar_phases_skeleton(outer, bad_graphs, &preserved));
         EXPECT_EQ(preserved.size(), preserved_size);
+
+        // Direct build_graph_phase must also leave phases unchanged on empty or invalid body.
+        HostGraphTemplate empty_body{};
+        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(empty_body, 0, preserved));
+        EXPECT_EQ(preserved.size(), preserved_size);
+        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(bad_body, 0, preserved));
+        EXPECT_EQ(preserved.size(), preserved_size);
+        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(bad_fanin_body, 0, preserved));
+        EXPECT_EQ(preserved.size(), preserved_size);
     }
 }
 
@@ -2492,8 +2503,13 @@ TEST_F(RangeCalendarCacheTest, ConcurrentScratchPoolsAndSkeletonLookupAreThreadS
                     failures.fetch_add(1);
                     return;
                 }
-                std::vector<uint8_t> region(static_cast<size_t>(layout.total_size), 0);
-                if (!build_tables(bt_tasks, layout, region.data(), {}, bt_graph)) {
+                constexpr size_t kAlign = alignof(PercounterControl);
+                const size_t total_size = static_cast<size_t>(layout.total_size);
+                std::vector<uint8_t> region(total_size + kAlign, 0);
+                void *aligned_ptr = region.data();
+                size_t space = region.size();
+                if (std::align(kAlign, total_size, aligned_ptr, space) == nullptr ||
+                    !build_tables(bt_tasks, layout, aligned_ptr, {}, bt_graph)) {
                     failures.fetch_add(1);
                     return;
                 }

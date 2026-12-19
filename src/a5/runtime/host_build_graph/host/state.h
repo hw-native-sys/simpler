@@ -879,7 +879,8 @@ inline int publish_calendar_state(
                 entry.cacheable = false;
                 continue;
             }
-            const auto sample = std::make_shared<GraphCalendarTraining>();
+            if (graph_training.size() < phases.size()) graph_training.resize(phases.size());
+            auto sample = std::make_shared<GraphCalendarTraining>();
             sample->cache = cache;
             sample->key = key;
             sample->baseline = initial;
@@ -889,8 +890,7 @@ inline int publish_calendar_state(
             cache->graph_training.insert_or_assign(key, GraphTrainingSeed{initial, sample->reference_structure});
             sample->owns_training = true;
             entry.sample = true;
-            if (graph_training.size() < phases.size()) graph_training.resize(phases.size());
-            graph_training[n] = sample;
+            graph_training[n] = std::move(sample);
         }
         STRACE("chip.run.bind.calendar.assemble");
         const SchedulerTaskMetadata *pmu_outer = api->pmu_enabled() ? task_metadata.data() : nullptr;
