@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "device_health_state.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
 
@@ -76,9 +77,17 @@ public:
         const void *owner_{nullptr};
     };
 
-    RunStreamPair(CreateFn create, DestroyFn destroy) :
+    RunStreamPair(CreateFn create, DestroyFn destroy, RunStreamIdentities *identities = nullptr) :
         create_(std::move(create)),
-        destroy_(std::move(destroy)) {}
+        destroy_(std::move(destroy)),
+        identities_(identities),
+        live_ids_(identities ? &identities->add_pair() : nullptr) {}
+
+    std::atomic<int32_t> *identity_slot(void *stream) const {
+        if (!live_ids_) return nullptr;
+        if (stream == aicpu_) return &live_ids_->aicpu;
+        return stream == aicore_ ? &live_ids_->aicore : nullptr;
+    }
 
     /**
      * Ready the pair for a launch: both streams on first use, and a
@@ -110,7 +119,7 @@ public:
                 retired_.push_back(lease_);
                 lease_ = std::move(next);
             } else {
-                int rc = destroy_(aicore_);
+                int rc = destroy_stream(aicore_);
                 if (rc != 0) return rc;
                 lease_->aicore = nullptr;
             }
@@ -220,7 +229,7 @@ public:
             stale_ = true;
             return 0;
         }
-        int rc = destroy_(aicore_);
+        int rc = destroy_stream(aicore_);
         if (rc != 0) return rc;
         aicore_ = nullptr;
         lease_->aicore = nullptr;
@@ -250,7 +259,7 @@ public:
         last_retired_complete_ = false;
         for (void **stream : {&aicpu_, &aicore_}) {
             if (*stream == nullptr) continue;
-            int rc = destroy_(*stream);
+            int rc = destroy_stream(*stream);
             if (rc != 0) {
                 if (first_error == 0) first_error = rc;
                 continue;
@@ -346,6 +355,13 @@ public:
     }
 
 private:
+    int destroy_stream(void *stream) {
+        auto *slot = identity_slot(stream);
+        const int rc = destroy_(stream);
+        if (rc == 0 && slot) identities_->retire_stream(*slot);
+        return rc;
+    }
+
     int reclaim_locked() {
         int first = 0;
         for (auto it = retired_.begin(); it != retired_.end();) {
@@ -408,6 +424,8 @@ private:
 
     CreateFn create_;
     DestroyFn destroy_;
+    RunStreamIdentities *identities_;
+    RunStreamIdentities::LivePair *live_ids_;
 
 public:
     using Storage = std::vector<OwnerSlot>;

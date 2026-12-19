@@ -59,9 +59,8 @@ public:
      * `prepared`'s already-proven boundary completion.
      *
      * a2a3 retires the run's stream-pair ownership as Complete, which keeps the
-     * AICore stream and lets `ensure()` accept the successor. a5 has no pair
-     * and nothing to retire, so this is where the two arches genuinely differ
-     * rather than where one is a special case of the other.
+     * AICore stream and lets `ensure()` accept the successor. A5 records
+     * completion on the prepared execution and has no pair owner table to retire.
      *
      * Retires ownership only. The run keeps its pipeline slot, its result
      * region, its fence arming, its runtime and its argument views — which is

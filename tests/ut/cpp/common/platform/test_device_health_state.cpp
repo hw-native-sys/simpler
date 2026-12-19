@@ -332,11 +332,6 @@ TEST(RunStreamIdentities, AResetAlsoRestoresACompleteHistory) {
 // point — the reader only asserts an id *after* the writer has published that it
 // wrote it — because without one "not visible yet" and "lost" are the same
 // observation and the test would assert a race rather than a contract.
-//
-// It is deliberately not a four-writer test. `note`'s count-load → slot-store →
-// count-store is not a multi-writer insert algorithm, nothing in the product
-// inserts concurrently, and asserting that it were would argue for a lock on the
-// launch path that no caller needs.
 TEST(RunStreamIdentities, AConcurrentReaderSeesEveryPublishedId) {
     constexpr int32_t kIds = 16;
     RunStreamIdentities ids;

@@ -37,7 +37,7 @@ _CASES = [
 def test_onboard_execution_contract(arch: str, runtime: str, probe: str, tmp_path: Path):
     binary = probe_for_test(arch, runtime, probe, tmp_path)
     if probe == "run_observer":
-        modes = (0, 1, 2, 3) if (arch, runtime) == ("a5", "host_build_graph") else (0,)
+        modes = (0, 1, 2, 3, 5) if (arch, runtime) == ("a5", "host_build_graph") else (0,)
         for mode in modes:
             for scenario in (
                 "success-record-error",

@@ -12,6 +12,7 @@
 #include <acl/acl.h>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <sstream>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <tuple>
 #include <utility>
@@ -100,6 +102,10 @@ static void *event_query_error_event;
 static void *sync_error_stream;
 static bool observation_probe;
 static uint32_t observation_mode;
+static uint32_t last_task_id;
+static const void *calendar_record;
+static std::promise<void> calendar_read;
+extern "C" void simpler_bind_device_fault_monitor(void *);
 static void *observation_record, *observation_output_host, *observation_core_stream;
 static int private_copy_error, output_copy_error, private_reads, output_reads;
 static std::vector<std::pair<void *, size_t>> observation_outputs;
@@ -540,6 +546,8 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
         }
     }
     std::memcpy(dst, src, bytes);
+    if (calendar_record && src == calendar_record && kind == RT_MEMCPY_DEVICE_TO_HOST && bytes == sizeof(uint32_t))
+        calendar_read.set_value();
     return 0;
 }
 extern "C" rtError_t
@@ -605,8 +613,12 @@ extern "C" aclError aclrtEventGetTimestamp(aclrtEvent, uint64_t *timestamp) {
     *timestamp = 1000;
     return 0;
 }
-extern "C" aclError aclrtStreamGetId(aclrtStream, int32_t *out) {
-    *out = 1;
+extern "C" aclError aclrtGetThreadLastTaskId(uint32_t *out) {
+    *out = ++last_task_id;
+    return 0;
+}
+extern "C" aclError aclrtStreamGetId(aclrtStream stream, int32_t *out) {
+    *out = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stream) & INT32_MAX);
     return 0;
 }
 extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) {
@@ -873,6 +885,7 @@ public:
     bool check_late_health{false};
     int recovery_calls{0};
     int recovery_rc{0};
+    using DeviceRunnerBase::acquire_device_fault_monitor;
     using DeviceRunnerBase::prepare_submission_resources;
     void initialize(bool borrowed = true) {
         device_id_ = 0;
@@ -1133,7 +1146,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program's initializer owns its persistent pair, including A5's fixed pair.
+            // Program initialization owns the bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }
@@ -1207,7 +1220,9 @@ public:
     }
 };
 
-static void check_original_core_observation(uint32_t mode = 0, bool stream_fails = false, bool borrowed = true);
+static void check_original_core_observation(
+    uint32_t mode = 0, bool stream_fails = false, bool borrowed = true, bool joinable = false
+);
 
 template <class Header>
 static auto write_diagnostic_error_tail(DeviceRunResultRegion &region, int)
@@ -1317,6 +1332,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         for (bool borrowed : {true, false}) {
             check_original_core_observation(mode, false, borrowed);
             check_original_core_observation(mode, true, borrowed);
+        }
+        if (std::strcmp(get_platform(), "a5") == 0) {
+            check_original_core_observation(mode, false, false, true);
+            check_original_core_observation(mode, true, false, true);
         }
         std::puts("PASS: late error uses original retained streams after slot retirement");
         return;
@@ -1633,7 +1652,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
 
 // The internal stale mark models code publication after physical retirement.
 // A public registration may still refuse while old observation owners exist.
-static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed) {
+static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed, bool joinable) {
     const size_t proof_start = runtime_diagnostics.size();
     const auto current_proof_records = [&]() {
         return std::vector<std::string>(runtime_diagnostics.begin() + proof_start, runtime_diagnostics.end());
@@ -1648,6 +1667,13 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     ProbeRunner runner;
     runner.initialize(borrowed);
     runner.check_late_health = true;
+    const bool check_calendar = joinable && stream_fails && mode == 5;
+    static DeviceFaultMonitor monitor({});
+    if (check_calendar) {
+        simpler_bind_device_fault_monitor(&monitor);
+        assert(runner.acquire_device_fault_monitor() == 0);
+        assert(runner.ensure_acl_ready(0) == 0);
+    }
     Runtime first_runtime, second_runtime;
     first_runtime.dev = second_runtime.dev = {};
     first_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&first_runtime.host_shared_state_);
@@ -1660,12 +1686,15 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         );
         prepared->caller_stream = borrowed ? caller : nullptr;
         prepared->resources_owned = true;
-        if (identity == first_id && stream_fails) {
-            prepared->scheduler_runtime_mode = mode;
+        prepared->joinable_boundary = joinable;
+        prepared->scheduler_runtime_mode = mode;
+        if ((identity == first_id && stream_fails) || (check_calendar && identity == second_id)) {
             assert(
                 runner.ensure_device_run_result_region(identity, prepared->kernel_args, requested_native_result()) == 0
             );
-            first_record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
+            auto *record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
+            if (identity == first_id) first_record = record;
+            else calendar_record = record;
         }
         assert(
             prepare_test_packet(
@@ -1676,6 +1705,8 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     };
     auto first = launch(first_runtime, first_id);
     assert(first.rc == 0 && first.active != nullptr);
+    if (joinable) assert(runner.run_stream_set_create_count() == 1);
+    if (check_calendar) assert(first.active->prepared->aicpu_fault_watch);
     if (stream_fails) {
         DeviceRunResultRegion region{};
         region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
@@ -1685,14 +1716,23 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int reads_after_launch = copies;
     assert(runner.retire_completed_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0 && copies == reads_after_launch);
-    runner.mark_run_streams_stale();
+    if (!joinable) runner.mark_run_streams_stale();
     auto second = launch(second_runtime, second_id);
     assert(second.rc == 0 && second.active != nullptr);
+    const uint32_t successor_task = last_task_id;
     const auto following = second.active->prepared->streams;
-    if (std::strcmp(get_platform(), "a2a3") == 0) assert(original.aicore != following.aicore);
-    else assert(original.aicore == following.aicore);
+    if (joinable) {
+        assert(runner.run_stream_set_create_count() == 2);
+        if (check_calendar) assert(second.active->prepared->aicpu_fault_watch && calendar_record != nullptr);
+        assert(original.aicpu != following.aicpu && original.aicore != following.aicore);
+    } else if (std::strcmp(get_platform(), "a2a3") == 0) {
+        assert(original.aicore != following.aicore);
+    } else {
+        assert(original.aicore == following.aicore);
+    }
     assert(std::find(destroyed_streams.begin(), destroyed_streams.end(), original.aicore) == destroyed_streams.end());
-    if (!stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    if (!stream_fails && !joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0);
     if (stream_fails) {
         Runtime reused_runtime;
@@ -1703,6 +1743,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert(reused.rc == 0 && reused.active != nullptr);
         if (std::strcmp(get_platform(), "a5") == 0) {
             // A late observer still sees the original proof after slot reuse.
+            if (joinable) {
+                const auto refill = reused.active->prepared->streams;
+                assert(refill.aicpu != original.aicpu && refill.aicore != original.aicore);
+            }
             assert(runner.poll_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
             assert(reused.active->prepared->device_progress.state() == RunProgressState::Submitted);
         }
@@ -1717,6 +1761,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int drains_before_observation = device_drains;
     assert(runner.can_accept_run());
     assert(runner.accepts_new_run());
+    if (joinable) {
+        completion_events_ready = false;
+        assert(runner.poll_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    }
     sync_error = stream_fails ? 507018 : 0;
     sync_error_stream = stream_fails ? original.aicore : nullptr;
     assert(runner.drain_execution(*first.active).combined() == sync_error);
@@ -1739,7 +1787,8 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
         // Each successor publishes its own explicit test metadata, with no descriptor DMA.
         const int publications = 2;
-        assert(copies == reads_after_launch + publications + 1);  // Successor publications and private read.
+        const int record_initializations = check_calendar ? 1 : 0;
+        assert(copies == reads_after_launch + publications + record_initializations + 1);
         const auto own_proof = current_proof_records();
         assert(std::any_of(own_proof.begin(), own_proof.end(), [](const auto &line) {
             const auto row = proof_fields(line);
@@ -1770,7 +1819,18 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     }
     sync_error = 0;
     sync_error_stream = nullptr;
-    if (stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    completion_events_ready = true;
+    if (check_calendar) {
+        int32_t stream_id = -1;
+        assert(aclrtStreamGetId(following.aicpu, &stream_id) == 0);
+        auto read = calendar_read.get_future();
+        monitor.report({0, static_cast<uint32_t>(stream_id), successor_task, ACL_ERROR_RT_AICPU_EXCEPTION, 0});
+        assert(read.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        assert(runner.wait_execution_proofs(*second.active) == 0);
+        calendar_record = nullptr;
+    }
+    if (stream_fails || joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(runner.drain_execution(*second.active).combined() == 0);
     assert(runner.recovery_calls == (stream_fails ? 1 : 0));
     if (stream_fails) assert(!runner.can_accept_run());
@@ -2196,7 +2256,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program owns its persistent pair, including A5's fixed pair.
+            // Program owns its bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }

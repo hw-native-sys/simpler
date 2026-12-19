@@ -5542,7 +5542,8 @@ int DeviceRunnerBase::record_run_boundary(
     {
         if (known_stream_id >= 0 ||
             aclrtStreamGetId(static_cast<aclrtStream>(stream), &known_stream_id) == ACL_SUCCESS) {
-            run_stream_ids_.note(known_stream_id);
+            auto *slot = prepared.stream_owner ? prepared.stream_owner->identity_slot(stream) : nullptr;
+            run_stream_ids_.note(known_stream_id, slot);
         } else {
             // A stream this run submits on whose id is unknown. Skipping it
             // silently would leave the history claiming to be whole while
@@ -5989,8 +5990,9 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
             // those handles, and where a stream a run used may since have been
             // replaced.
             const bool my_device = notice.device_id == own_device;
-            const RunStreamIdentities::Attribution attribution =
-                my_device ? run_stream_ids_.attribute(notice.stream_id) : RunStreamIdentities::Attribution::NotMine;
+            const auto attribution = record_device_fault_notice(
+                device_health_, run_stream_ids_, my_device, notice.stream_id, notice.error_code
+            );
             const char *scope = !my_device ? "; names another device in this process" :
                                 attribution == RunStreamIdentities::Attribution::Mine ?
                                              "" :
@@ -6003,12 +6005,7 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
                 "(device-level; not attributed to any run%s)",
                 notice.device_id, notice.stream_id, notice.task_id, notice.error_code, notice.thread_id, scope
             );
-            if (attribution != RunStreamIdentities::Attribution::Mine) {
-                device_health_.note_unattributed_fault();
-                return;
-            }
-            ++own;
-            device_health_.note_own_device_fault(notice.error_code);
+            if (attribution == RunStreamIdentities::Attribution::Mine) ++own;
         });
     // Counted process-wide: several devices can report into one ring, and it
     // reserves no share per device. An undelivered notice may have named a run

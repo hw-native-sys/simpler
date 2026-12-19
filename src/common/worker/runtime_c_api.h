@@ -1426,13 +1426,11 @@ size_t get_aicpu_dlopen_count(DeviceContextHandle ctx);
 size_t get_host_dlopen_count(DeviceContextHandle ctx);
 
 /**
- * Number of AICore run streams the runner bound to `ctx` has created. One
- * AICPU + AICore pair serves every run for the runner's lifetime. The AICPU
- * stream persists; the AICore stream is recreated when a new code upload makes
- * it stale, and destroyed when an unproven completion retires it, so this
- * advances per publication or unproven retirement rather than once per run or
- * per pipeline slot. Returns 0 on platforms whose runs use the persistent
- * bootstrap pair.
+ * Cumulative successful AICore stream creations in the stream pool of the
+ * runner bound to `ctx`. A2/A3 and A5 can lease exclusive stream pairs to
+ * joinable Program runs. Each new pair or replacement of a stale or retired
+ * AICore stream adds one. Reuse and bootstrap streams do not count.
+ * Simulation returns zero.
  */
 size_t get_run_stream_set_create_count(DeviceContextHandle ctx);
 

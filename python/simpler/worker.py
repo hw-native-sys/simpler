@@ -19134,13 +19134,12 @@ class Worker:
 
     @property
     def run_stream_set_create_count(self) -> int:
-        """L2 only: number of AICore run streams the runner has created.
+        """Cumulative successful AICore stream creations in the L2 runner's pool.
 
-        On A2/A3, a joinable Program run can keep an exclusive pair
-        until observation. The count advances when the pool creates a pair
-        or replaces a stale or unproven AICore stream. Reusing a pair leaves
-        the count unchanged. Non-L2 workers and platforms that use the
-        persistent bootstrap pair (simulation, A5) report zero.
+        On A2/A3 and A5, joinable Program runs can retain exclusive stream
+        pairs through result observation. Each new pair or replacement of
+        a stale or retired AICore stream adds one. Reuse and bootstrap
+        streams do not count. Non-L2 workers and simulation report zero.
         """
         if self.level != 2 or self._chip_worker is None:
             return 0
