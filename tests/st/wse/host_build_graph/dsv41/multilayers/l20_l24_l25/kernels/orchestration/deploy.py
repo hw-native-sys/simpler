@@ -24,7 +24,7 @@ from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_place
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
 from .....layers.l25_c1_reuse import program as l25_program
-from .layout import CODE_OFFSET, STACK_BYTES, STACK_OFFSET, allocate
+from .layout import CODE_OFFSET, CONTEXT, PAGES, STACK_BYTES, STACK_OFFSET, allocate
 
 __all__ = ["deploy", "CODE_OFFSET", "STACK_OFFSET", "STACK_BYTES"]
 
@@ -165,14 +165,14 @@ def deploy(
     for layer, sample in values.items():
         if (
             sample["options"]["layer"] != layer
-            or sample["options"]["index_start"] != 8
+            or sample["options"]["index_start"] != CONTEXT - 8
             or sample["options"]["index_ratio"] != 1
         ):
-            raise ValueError("the original three-layer layout requires short-history start8/ratio1")
+            raise ValueError("the three-layer layout requires 1K context, eight decode tokens and ratio 1")
         if sample.get("remote_expert_outputs") is None:
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
-    if values[20]["attention"]["pool"].shape != (256, 320) or values[20]["attention"]["table"].shape != (2,):
-        raise ValueError("the original resident cache must retain its 256 rows and two main pages")
+    if values[20]["attention"]["pool"].shape != (CONTEXT, 320) or values[20]["attention"]["table"].shape != (PAGES,):
+        raise ValueError("the resident cache requires 1024 rows and eight main pages")
     stage_offsets, ledger, _ = allocate()
     _preflight(worker, tuple(device_ids), ledger)
     binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
@@ -210,7 +210,7 @@ def deploy(
         )
     )
     pages = _compressed_pages(binding, values[20]["attention"]["table"], stage_offsets[20]["compressed_pages"])
-    incoming.update(table=None, page_bindings=pages, page_count=2)
+    incoming.update(table=None, page_bindings=pages, page_count=PAGES)
     if not {"pool_binding", "index_cache", "cand_pool", "global_high_watermark"} <= incoming.keys():
         raise ValueError("L20 must publish actual resident cache and candidate producers")
 

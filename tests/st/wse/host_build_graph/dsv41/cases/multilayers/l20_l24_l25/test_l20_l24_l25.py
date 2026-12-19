@@ -16,7 +16,10 @@ import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import run_with_worker
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import run_with_worker, verify_resident
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import tensor_endpoint
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -29,9 +32,55 @@ pytestmark = [
 ]
 
 
+def check_history(inputs, expected):
+    for sample in inputs.values():
+        assert sample.options["index_start"] == 1016
+        assert sample.attention["pool"].shape == (1024, 320)
+        split, combined, *_, keys, scales = sample.index["history"]
+        assert (keys.shape, scales.shape) == ((1016, 64), (1016, 4))
+        for pages in (sample.attention["table"], split, combined):
+            np.testing.assert_array_equal(np.sort(pages), np.arange(8))
+        slots = np.fromfile(Path(sample.options["cache_capture"]) / "slots.bin", "<u4")
+        for token, row in enumerate(sample.attention["visible"]):
+            np.testing.assert_array_equal(row, np.arange(889 + token, 1017 + token) % 256)
+            np.testing.assert_array_equal(row[-(token + 1) :], slots[: token + 1])
+
+    blocks = expected["l20_candidate_blocks"].view("<i4")[:, 0]
+    assert np.all(blocks[:, 0] == 128)
+    np.testing.assert_array_equal(blocks[:, 1:129], np.tile(np.arange(128), (8, 1)))
+    assert np.all(blocks[:, 129:] == -1)
+    selections = []
+    for layer in (20, 24):
+        rows = expected[f"l{layer}_selected_positions"].view("<i4")[:, 0]
+        for token, row in enumerate(rows):
+            assert row[0] == 512 and len(set(row[1:])) == 512
+            assert np.all((row[1:] >= 0) & (row[1:] < 1017 + token))
+        selections.append([set(row[1:]) for row in rows])
+    assert selections[0] != selections[1]
+
+
+def check_misbound_source(chain, inputs):
+    # Token 0, stripe 1 (Core 6) has a private table of scan summary addresses.
+    l20, l24 = chain.layers[20], chain.layers[24]
+    memory = chain.worker.device_memory(worker_id=0)
+    task = l24.stages["reindex"].task_args[0]
+    arena = tensor_endpoint(task.tensor(5), memory, child=0, core=6, device_id=chain.device_ids[0])
+    peer = arena.slice(16 * 8, 8)
+    saved = read(chain.worker, peer, "<u8", (1,))
+    # The kernel adds the same selected-minus-summary displacement to peer 0.
+    delta = l20.outputs["selected_records"][0].address.base - l24.outputs["selected_records"][0].address.base
+    wrong = np.array([int(saved[0]) + delta], "<u8")
+    try:
+        upload(chain.worker, peer.address, wrong.tobytes())
+        with pytest.raises(AssertionError, match="token 0 owner 6: wrong L24 selection source"):
+            verify_resident(chain, inputs)
+    finally:
+        upload(chain.worker, peer.address, saved.tobytes())
+
+
 def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
     work = Path(os.environ["DSV41_MULTI_WORK"]) / "l20_l24_l25"
-    chain, inputs, *_ = run_with_worker(
+    chain, inputs, expected, *_ = run_with_worker(
         wse_layer_worker,
         "l20_l24_l25",
         work,
@@ -39,6 +88,8 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
+    check_history(inputs, expected)
+    check_misbound_source(chain, inputs)
     producer, consumer = chain.layers[20], chain.layers[24]
     assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]
     options = dict(inputs[20].options)

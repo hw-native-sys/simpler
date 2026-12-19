@@ -52,6 +52,9 @@ def deploy(
         native["completion"].wait(timeout=1200)
         if native["selection_run_id"] != native["pool_run_id"]:
             raise ValueError("L3 selection and main cache originate from different L2 runs")
+    elif incoming.get("cpu_fixture") is True:
+        if incoming.get("provenance"):
+            raise ValueError("L3 CPU fixtures cannot claim native provenance")
     elif not incoming.get("provenance"):
         raise ValueError("L3 file-backed inputs require verified predecessor provenance")
     binding = create_binding(
@@ -103,5 +106,5 @@ def deploy(
     endpoints = attention.output_endpoints
     output_ffn(binding, dict(inputs, front=front, attention=endpoints))
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
-    binding.predecessor = native if native is not None else tuple(incoming["provenance"])
+    binding.predecessor = native if native is not None else tuple(incoming.get("provenance", ()))
     return binding

@@ -202,7 +202,7 @@ def check_c1(application, case, actual, expected, owners, *, provenance=None):
         checks[name]["exact"] = measure(name, actual[name], expected[name])
 
     precision = dict(expected)
-    if case == "l20_c1_full":
+    if case in ("l20_c1_full", "l20_c1_full_128k"):
         pool = application.candidate_pool(expected["candidate_blocks"])
         if not measure("cand_pool", precision.pop("cand_pool"), pool)["passed"]:
             raise ValueError("native predecessor candidate pool reference differs from the token roots")
@@ -318,3 +318,4 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
                 records = read(binding.worker, fields["records"], "u1", (128, 320))
                 np.testing.assert_array_equal(records[: len(ids)], pool[slots])
     assert len(fetch.endpoints) == 80
+    return len(fetch.endpoints)

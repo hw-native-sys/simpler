@@ -59,6 +59,7 @@ before SwiGLU, and online softmax.
 
 Before the Q/W projection, the reader verifies L20 acceptance and checks
 the quantization basis. It reads the compressed pool and table, the eight
-candidate headers and split records. The independent CPU reference still
-reads the combined K replicas and the combined page table. The checks include the [L20 FP4 limits](../l20_c1_full/tensor-shapes.md#precision-and-handoff).
+candidate headers and split records. The independent CPU reference
+recomputes L20 candidates, combined K and the page table from logical inputs.
+The checks include the [L20 FP4 limits](../l20_c1_full/tensor-shapes.md#precision-and-handoff).
 The L24 archive records the actual predecessor reads and execution digests.

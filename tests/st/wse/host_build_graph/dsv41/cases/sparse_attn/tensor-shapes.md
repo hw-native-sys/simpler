@@ -33,10 +33,12 @@ PE p owns eight real heads at rows `16*p..16*p+7`; the remaining eight rows are 
 A compact chained Q `[32,512]` is packed with device PTO loads/stores into private Q storage.
 
 Each Core decodes up to 128 KV records to BF16 `[128,512]`, with PE p decoding rows
-p, p+4, ... and a native Block barrier publishing them before Shared QK/PV.
-QK uses Shared `TMATMUL` and accumulates 32 K16 panels with `TADD` in order.
-Statistics gather occurs twice over five ranks; root merge gathers four real head rows per
-round and adds ranks 0..4 in order.
+p, p+4, ... and a native Block barrier publishing them before QK and PV.
+Window QK uses Shared `TMATMUL` and accumulates 32 K16 panels with `TADD`
+in order. For compressed keys each PE caches its eight queries as FP32
+panels. It multiplies the BF16 operands in FP32, sums each group of 16
+products in FP64, rounds the group once to FP32 and sums the 32 panel
+results in order. PV uses Local `TMATMUL` for both layouts.
 
 The private workspace occupies 467840 bytes per participating Core. Query, sink, positions,
 window, records and lengths are separately bound ordinary device Tensors. Workspace metadata
@@ -52,9 +54,16 @@ root-only arithmetic never skips the next rendezvous. No cross-Device payload tr
 The standalone program binds child ID 1. Chained calls bind ID 134.
 Both entries use online softmax. For each head, rank i takes the maximum
 of the sink and the scores on ranks 0 through i. It rounds the exponentials
-relative to that peak to BF16 before PV. Each rank rescales its FP32 mass
-and PV result to the final peak. The root divides the merged numerator
-by the denominator, which counts the sink once.
+relative to that peak to BF16 before PV. The denominator uses the FP32
+exponentials of valid positions. Each rank sums eight interleaved columns,
+combines them in a balanced tree and adds the remaining values in order.
+
+The five ranks gather maxima and masses separately. The running denominator
+starts at one for the sink and the numerator starts at zero. Before adding
+each rank's contribution, multiply both running values by the exponential
+of the previous peak minus the current peak. The kernel reuses the consumed
+mass slots to publish these factors to the root. The root gathers four
+head rows at a time and divides once after merging ranks 0 through 4.
 
 [SWA](../swa/tensor-shapes.md) and dense attention split the 128 window
 slots across five ranks before masking padding. With compressed KV, rank 0

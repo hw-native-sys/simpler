@@ -11,6 +11,7 @@
 
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 
+from .. import context
 from . import golden
 
 cases = tuple(golden.CASE_LAYERS)
@@ -18,8 +19,8 @@ __all__ = ["program", "golden", "cases"]
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    inputs = context.make_inputs(0, case)
+    expected = context.reference(inputs)
     actual = run(inputs)
     for name, value in expected.items():
         if name in ("weights", "c2_state") or "_weight_" in name:

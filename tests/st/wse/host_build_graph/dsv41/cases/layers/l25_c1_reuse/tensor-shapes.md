@@ -13,8 +13,9 @@ five-Core group processes the private L25 window.
 
 Each of the remaining 15 C1 layers consumes the latest index and L20 compressed cache. L25 separately checks the provenance of the L24 IDs and L20 cache, as well as the L20 run identifier used by L24. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
-The existing `l25_c1_reuse` case runs the device and computes reference outputs from the same `LayerSample`. L25 `golden.py`
-converts inputs to logical arrays and reuses the math shared with standalone operators under `examples/dsv41/golden/`: mHC, Q/KV projection,
+The device consumes verified L20 and L24 handoffs. The WSE reference recomputes
+the compressed pool and selections from logical inputs on CPU. L25 `golden.py`
+uses the math shared with standalone operators for mHC, Q/KV projection,
 window update, C1 Reuse Attention, WO, and Gate. Activations, expert IDs, and weights from Gate
 feed four slots. The standalone case follows kernel-lib `7ac79f42060231d9b320d50587ae83337497b235`.
 Its Gate uses `DSV41_GATE_RECIPES_DISPATCH` for local routed rows with upward-rounded MX32 scales.
@@ -65,7 +66,7 @@ IDs and valid counts are read from the eight query roots of L24 in this run, whi
 
 ## Native verification and offline replay
 
-The standalone scene binds the same input sample to `l25-reference-<sha256>.npz` before launch.
+The standalone scene binds the independent CPU result to `l25-reference-<sha256>.npz` before launch.
 The `window` view carries the digest and file identity for the entire scene. All 118 device outputs
 use `layer_precision`. Every dispatch replica and window byte is checked. Gate aligns routed rows by
 (source rank, token), checks local expert IDs against the observed route indices and checks selection

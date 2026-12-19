@@ -75,18 +75,34 @@ def _compare(layer, case, actual, expected, records, references, provenance):
     return check(actual, expected)
 
 
-def _index_output_owners(layer, case):
+def layer_output_owners(layer, case):
     """Reconstruct the full source observation set without reading an archive."""
     cases = {"l2_c2_full": 2, "with_engram": 14, "l20_c1_full": 20, "l24_c1_reindex": 24}
+    cases.update(
+        l2_c2_full_128k=2,
+        l20_c1_full_128k=20,
+        l24_c1_reindex_128k=24,
+        l24_c1_reindex_standalone=24,
+        l24_c1_reindex_standalone_128k=24,
+    )
+    for name, number in (("l0_swa", 0), ("l3_c2_reuse", 3), ("l25_c1_reuse", 25)):
+        cases[name] = cases[name + "_128k"] = number
+        if number in (3, 25):
+            cases[name + "_standalone"] = cases[name + "_standalone_128k"] = number
     if cases.get(case) != layer:
         raise ValueError("native predecessor case and source layer differ")
+    if layer == 25:
+        from ..layers.l25_c1_reuse.application import output_owners  # noqa: PLC0415
+
+        return output_owners(route_capacity(slot_rows()))
     tokens = list(range(8))
     owners = dict(
         window=sorted(owner for group in FA_GROUPS for owner in group),
         selected=tokens,
         weights=tokens,
-        selected_positions=[members[0] for members in LI_GROUPS],
     )
+    if layer in (2, 14, 20, 24):
+        owners["selected_positions"] = [members[0] for members in LI_GROUPS]
     if layer in (2, 14, 20):
         owners.update(
             compressed_pool=[2**32 - 1],
@@ -149,7 +165,7 @@ def _c1_layout(worker, name, endpoints):
 
 
 def _validate_index_records(layer, case, records, expected, topology):
-    owners = _index_output_owners(layer, case)
+    owners = layer_output_owners(layer, case)
     if records.keys() != owners.keys() or expected.keys() != owners.keys():
         raise ValueError("native predecessor requires every original Indexer layer observation")
     physical = {}
@@ -435,6 +451,7 @@ class NativeProducer:
         if checks != meta["comparisons"] or any(not v["passed"] for v in checks.values()):
             raise ValueError("native predecessor numerical evidence differs")
         self.meta = dict(dsv41_layer=layer, predecessor_outputs=meta["provenance"], **metadata)
+        self.case = meta["case"]
         self.layer, self.run_id = layer, meta["run_id"]
         self.digest, self.reads = hashlib.sha256(raw).hexdigest(), []
         self.outputs = meta["outputs"]

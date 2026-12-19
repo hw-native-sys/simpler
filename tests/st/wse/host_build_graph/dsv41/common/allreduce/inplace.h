@@ -21,6 +21,31 @@ namespace inplace {
 using Chunk = pto::VecTileM32<float, 1, 32>;
 using Memory = pto::global_tensor<float, pto::RowMajor<1, 32>>;
 
+// Keep the published chunk in FP32. Only its owner needs a wider accumulator.
+template <unsigned Members>
+inline void accumulate_wide(const peer::Group &group, float *local, bool publish) {
+    using Column = pto::VecTileM32<float, 32, 1>;
+    using WideColumn = pto::VecTileM32<double, 32, 1>;
+    using ColumnMemory = pto::global_tensor<float, pto::RowMajor<32, 1>>;
+    WideColumn total;
+    pto::TEXPANDS(total, 0.0);
+    for (unsigned rank = 0; rank < Members; ++rank) {
+        ColumnMemory source(
+            reinterpret_cast<float *>(group.peer_address(rank, reinterpret_cast<uint64_t>(local), 128))
+        );
+        Column value;
+        WideColumn term;
+        pto::TLOAD(value, source);
+        pto::TCVT(term, value);
+        pto::TADD(total, total, term);
+    }
+    Column result;
+    ColumnMemory owner(local);
+    pto::TCVT(result, total);
+    pto::TSTORE(owner, result);
+    if (publish) group.publish(local, 128);
+}
+
 template <unsigned Rank, unsigned Members>
 __attribute__((always_inline)) inline void
 accumulate(const peer::Group &group, float *local, Chunk &previous, Chunk &input, Chunk &sum, bool publish) {
@@ -40,7 +65,7 @@ enum class Phase { Reduce, Gather, Complete };
 
 // Members denotes all receivers. A single destination still joins both barriers with every rank.
 
-template <unsigned Rows, unsigned Cols, unsigned Stride, unsigned Members = 36>
+template <unsigned Rows, unsigned Cols, unsigned Stride, unsigned Members = 36, bool Wide = false>
 __attribute__((noinline)) void sum_inplace(
     const peer::Group &group, Fp32View<Rows, Cols, Stride> tile, Phase phase = Phase::Complete,
     unsigned first_owner = 0, unsigned destination = Members
@@ -61,6 +86,10 @@ __attribute__((noinline)) void sum_inplace(
         const unsigned first_chunk = (group.rank() + Members - first_owner) % Members;
         for (unsigned chunk = first_chunk; chunk < Rows * per_row; chunk += Members) {
             auto *local = tile.data + (chunk / per_row) * Stride + (chunk % per_row) * 32;
+            if constexpr (Wide) {
+                inplace::accumulate_wide<Members>(group, local, publish);
+                continue;
+            }
             // Reuse three tiles across the unrolled reduction to bound the simulator PE stack.
             inplace::Chunk first, input, sum;
             inplace::Memory source(

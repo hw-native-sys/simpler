@@ -12,14 +12,12 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import (
-    generated,
-)
-
 from ..common.native_predecessor import NativeProducer
+from .context_inputs import START_128K, window
 
 EXTERNAL = 2**32 - 1
 NAMES = {
+    0: "l0_swa",
     2: "l2_c2_full",
     3: "l3_c2_reuse",
     20: "l20_c1_full",
@@ -40,13 +38,13 @@ class Producer(NativeProducer):
 
 def private_window_and_cache(inp, layer, cache_layer):
     opts = inp.options
-    root = generated(f"window-{layer}")
-    opts["rotated_cache_by_layer"] = {str(layer): str(root)}
+    opts["rotated_cache_by_layer"] = {str(layer): window(layer, opts["index_start"])}
     selected = os.environ.get("DSV41_RUN_ROOT")
     if not selected:
         raise ValueError("DSV41_RUN_ROOT must identify completed, verified predecessor runs")
     base = Path(selected).resolve(strict=True)
     cache = Producer(base, cache_layer)
+    require_source(inp, cache)
     pool = cache.read("compressed_pool", EXTERNAL, "u1", (-1, 320))
     table = cache.read("compressed_pages", 0, "<u4", (-1,))
     if not np.array_equal(table, inp.attention["table"]):
@@ -57,6 +55,7 @@ def private_window_and_cache(inp, layer, cache_layer):
 
 def bind_selection(inp, base, cache, incoming, id_layer):
     ids = cache if id_layer == cache.layer else Producer(base, id_layer)
+    require_source(inp, ids)
     if ids is not cache:
         provenance = ids.meta.get("predecessor_outputs", [])
         if not any(v["tensor"] == "compressed_pool" and v["execution_sha256"] == cache.digest for v in provenance):
@@ -67,3 +66,9 @@ def bind_selection(inp, base, cache, incoming, id_layer):
         cache.reads.extend(ids.reads)
     incoming["provenance"] = cache.reads
     inp.incoming = incoming
+
+
+def require_source(inp, producer):
+    suffix = "_128k" if inp.options["index_start"] == START_128K else ""
+    if producer.case != NAMES[producer.layer] + suffix:
+        raise ValueError("native predecessor requires the matching strict context and source case")

@@ -20,7 +20,8 @@ from ....layers.l24_c1_reindex import program
 from ...common.layer_outputs import check_c1, collect, tail_fields, verify_c1_fetch, verify_indexer
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
-from . import application, golden
+from .. import context
+from . import application
 
 
 def fields(binding, expected):
@@ -46,8 +47,8 @@ def run_with_worker(
     if work.resolve().is_relative_to(export_root):
         raise ValueError("layer work files must stay outside the fresh native predecessor output directory")
     work.mkdir(parents=True, exist_ok=True)
-    inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    inputs = context.make_inputs(24, case)
+    expected = context.reference(inputs)
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
         config = CallConfig()
@@ -62,16 +63,22 @@ def run_with_worker(
         pto_isa_root=pto_isa_root,
         device_ids=device_ids,
     )
-    check_layer(binding, 24)
+    sync_checked = check_layer(binding, 24)
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
     functional = dict(
         indexer=verify_indexer(binding),
     )
-    verify_c1_fetch(binding, 24, actual["selected_positions"], inputs.incoming["pool"], inputs.incoming["table"])
+    fetch_count = verify_c1_fetch(
+        binding, 24, actual["selected_positions"], inputs.incoming["pool"], inputs.incoming["table"]
+    )
     evidence = dict(
+        verified_fetches=fetch_count,
         case=case,
+        sync_checked=sync_checked,
+        layer=inputs.options["layer"],
+        chip_swimlane_level=int(config.enable_chip_swimlane),
         functional=functional,
         checks=checks,
         source_outputs=sorted(actual),
