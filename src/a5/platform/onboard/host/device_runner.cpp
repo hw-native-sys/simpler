@@ -278,8 +278,12 @@ int DeviceRunner::acquire_scheduler_notifications(
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
-    if (abandon_device_resources) scheduler_notifications_.abandon();
-    else {
+    if (abandon_device_resources) {
+        run_streams_.abandon();
+        scheduler_notifications_.abandon();
+    } else {
+        const int stream_rc = run_streams_.destroy();
+        if (stream_rc != 0) return stream_rc;
         const int notify_rc = scheduler_notifications_.release();
         if (notify_rc != 0) {
             LOG_ERROR("A5 CntNotify resource release failed: %d", notify_rc);
@@ -675,12 +679,25 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
-    prepared.streams =
-        execution_mode_latch_.is_kernel() ? borrowed_run_streams() : RunStreams{stream_aicpu_, stream_aicore_};
+    // Reserve the predecessor's pair before its first submission. A later join
+    // cannot move queued work away from a stream-wide SDK observer.
+    const bool exclusive = (prepared.joinable_boundary || prepared.join.predecessor_owner != nullptr) &&
+                           !execution_mode_latch_.is_kernel() && !prepared.caller_owns_submission &&
+                           prepared.caller_stream == nullptr;
+    if (exclusive && prepared.stream_owner == nullptr) {
+        const int rc = run_streams_.acquire_exclusive(prepared.stream_owner, prepared.stream_lifetime);
+        if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
+    }
+    if (prepared.stream_owner != nullptr) {
+        prepared.streams = {prepared.stream_owner->aicpu(), prepared.stream_owner->aicore()};
+    } else {
+        prepared.streams =
+            execution_mode_latch_.is_kernel() ? borrowed_run_streams() : RunStreams{stream_aicpu_, stream_aicore_};
+    }
     if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
     const auto &streams = prepared.streams;
     const auto submit_kernel = [&](auto &&submit) -> int {
-        if (streams.aicore != stream_aicore_) return submit();
+        if (!owns_core_stream(prepared)) return submit();
         std::lock_guard<std::mutex> lock(calendar_submit_mu_);
         if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         return submit();
@@ -850,8 +867,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             DeviceFaultMonitor *monitor = nullptr;
             if (prepared.scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR &&
                 !execution_mode_latch_.is_kernel() && prepared.caller_stream == nullptr &&
-                !prepared.caller_owns_submission && streams.aicpu == stream_aicpu_ &&
-                streams.aicore == stream_aicore_) {
+                !prepared.caller_owns_submission) {
                 monitor = fault_monitor_if_held();
                 if (monitor != nullptr) notice.start(*monitor);
             }
@@ -964,7 +980,7 @@ int DeviceRunner::poll_execution(const ActiveExecution &active) {
 int DeviceRunner::run_stream_abort_error(const PreparedExecution &prepared) const {
     if (prepared.physical_complete) return 0;
     const int rc = calendar_stream_abort_rc_.load(std::memory_order_acquire);
-    if (rc == 0 || prepared.streams.aicore != stream_aicore_) return 0;
+    if (rc == 0 || !owns_core_stream(prepared)) return 0;
     // A query can prove this execution complete before its explicit observer or
     // resource retirement runs. A successor's abort cannot erase that proof.
     return prepared.device_progress.state() == RunProgressState::DeviceComplete ? 0 : rc;
@@ -1297,7 +1313,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (!prepared.resources_owned && prepared.physical_complete) {
         const int rc = wait_run_fence(prepared);
         if (rc != 0) {
-            if (prepared.streams.aicore == stream_aicore_)
+            if (owns_core_stream(prepared))
                 calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
             log_run_failure(prepared, rc);
             recover_device_or_mark_unusable(rc);
@@ -1317,7 +1333,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     int rc = wait_with_aicpu_fault_watch(prepared);
     if (rc == 0) {
         rc = wait_run_fence(prepared);
-        if (rc != 0 && prepared.streams.aicore == stream_aicore_)
+        if (rc != 0 && owns_core_stream(prepared))
             calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
     }
     if (const int abort_error = run_stream_abort_error(prepared); abort_error != 0)

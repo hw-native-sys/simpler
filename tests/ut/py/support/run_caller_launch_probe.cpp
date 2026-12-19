@@ -1133,7 +1133,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program's initializer owns its persistent pair, including A5's fixed pair.
+            // Program initialization owns the bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }
@@ -1207,7 +1207,9 @@ public:
     }
 };
 
-static void check_original_core_observation(uint32_t mode = 0, bool stream_fails = false, bool borrowed = true);
+static void check_original_core_observation(
+    uint32_t mode = 0, bool stream_fails = false, bool borrowed = true, bool joinable = false
+);
 
 template <class Header>
 static auto write_diagnostic_error_tail(DeviceRunResultRegion &region, int)
@@ -1317,6 +1319,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         for (bool borrowed : {true, false}) {
             check_original_core_observation(mode, false, borrowed);
             check_original_core_observation(mode, true, borrowed);
+        }
+        if (std::strcmp(get_platform(), "a5") == 0) {
+            check_original_core_observation(mode, false, false, true);
+            check_original_core_observation(mode, true, false, true);
         }
         std::puts("PASS: late error uses original retained streams after slot retirement");
         return;
@@ -1633,7 +1639,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
 
 // The internal stale mark models code publication after physical retirement.
 // A public registration may still refuse while old observation owners exist.
-static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed) {
+static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed, bool joinable) {
     const size_t proof_start = runtime_diagnostics.size();
     const auto current_proof_records = [&]() {
         return std::vector<std::string>(runtime_diagnostics.begin() + proof_start, runtime_diagnostics.end());
@@ -1660,6 +1666,7 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         );
         prepared->caller_stream = borrowed ? caller : nullptr;
         prepared->resources_owned = true;
+        prepared->joinable_boundary = joinable;
         if (identity == first_id && stream_fails) {
             prepared->scheduler_runtime_mode = mode;
             assert(
@@ -1685,14 +1692,20 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int reads_after_launch = copies;
     assert(runner.retire_completed_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0 && copies == reads_after_launch);
-    runner.mark_run_streams_stale();
+    if (!joinable) runner.mark_run_streams_stale();
     auto second = launch(second_runtime, second_id);
     assert(second.rc == 0 && second.active != nullptr);
     const auto following = second.active->prepared->streams;
-    if (std::strcmp(get_platform(), "a2a3") == 0) assert(original.aicore != following.aicore);
-    else assert(original.aicore == following.aicore);
+    if (joinable) {
+        assert(original.aicpu != following.aicpu && original.aicore != following.aicore);
+    } else if (std::strcmp(get_platform(), "a2a3") == 0) {
+        assert(original.aicore != following.aicore);
+    } else {
+        assert(original.aicore == following.aicore);
+    }
     assert(std::find(destroyed_streams.begin(), destroyed_streams.end(), original.aicore) == destroyed_streams.end());
-    if (!stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    if (!stream_fails && !joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0);
     if (stream_fails) {
         Runtime reused_runtime;
@@ -1703,6 +1716,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert(reused.rc == 0 && reused.active != nullptr);
         if (std::strcmp(get_platform(), "a5") == 0) {
             // A late observer still sees the original proof after slot reuse.
+            if (joinable) {
+                const auto refill = reused.active->prepared->streams;
+                assert(refill.aicpu != original.aicpu && refill.aicore != original.aicore);
+            }
             assert(runner.poll_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
             assert(reused.active->prepared->device_progress.state() == RunProgressState::Submitted);
         }
@@ -1717,6 +1734,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int drains_before_observation = device_drains;
     assert(runner.can_accept_run());
     assert(runner.accepts_new_run());
+    if (joinable) {
+        completion_events_ready = false;
+        assert(runner.poll_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    }
     sync_error = stream_fails ? 507018 : 0;
     sync_error_stream = stream_fails ? original.aicore : nullptr;
     assert(runner.drain_execution(*first.active).combined() == sync_error);
@@ -1770,7 +1791,9 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     }
     sync_error = 0;
     sync_error_stream = nullptr;
-    if (stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    completion_events_ready = true;
+    if (stream_fails || joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(runner.drain_execution(*second.active).combined() == 0);
     assert(runner.recovery_calls == (stream_fails ? 1 : 0));
     if (stream_fails) assert(!runner.can_accept_run());
@@ -2196,7 +2219,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program owns its persistent pair, including A5's fixed pair.
+            // Program owns its bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }

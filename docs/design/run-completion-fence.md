@@ -101,8 +101,8 @@ result observation. Its native carrier, original streams, Program IO and error
 attribution remain owned until explicit wait/finalize or owner close.
 `RunHandle.done()` caches that call's execution completion or terminal error;
 it does not observe SDK success or deliver Program outputs. A later explicit
-wait can still observe subsequent work queued on shared streams. A3 Program
-early enqueue instead leases an exclusive stream pair through observation.
+wait can still observe subsequent work queued on shared streams. On A2/A3 and A5,
+Program early enqueue leases an exclusive pair through result observation.
 
 The current admission capacity bounds new leases. A retired call
 can still hold its carrier and staging until the caller collects its result.
@@ -141,7 +141,7 @@ launching the next call onto the idle lane. A successor may still prepare.
 Independent streams, caller-owned submissions and already launched successors
 keep their normal progress order.
 
-A5 Program Calendar submissions on the owned stream pair attach a fault watch
+A5 Program Calendar submissions on runner-owned streams attach a fault watch
 to each prepared execution. Each registration has independent notice and
 readback deadlines, even when observations overlap on a reused slot. A recovery
 callback reads device state outside the recovery lock. Until it returns, polling
@@ -177,10 +177,10 @@ that binding. The handles borrow their lifetime from the existing owner: A2/A3's
 `RunStreamPair` retains active execution owners and separate references to the
 original Core stream for live observers. Stale code can replace the current Core
 stream after physical retirement while an old observer keeps its handle alive.
-The A3 stream-pair pool retains these same owners per selected pair.
-A5 retains its bootstrap streams for owned execution and its kernel-context
-streams for borrowed execution until runner teardown. Preparing a successor does not select
-or replace a stream.
+A5 holds the selected pair through the prepared execution's lifetime lease.
+Its bootstrap streams remain available for control operations and ordinary
+non-joinable Program calls. Kernel execution keeps the context's borrowed
+streams. Preparing a successor cannot replace the predecessor's streams.
 
 A5 keeps progress in `PreparedExecution::device_progress`. The lane publishes
 transitions with release stores and observers use acquire loads. Moving the
@@ -206,25 +206,26 @@ retaining the original run through all model uses when recorded.
 Program has no eager/capture mode selection. The [capture execution contract](native-capture-common-contract.md)
 specifies preparation purpose, recording behavior and support limits.
 
-### A3 Program stream ownership across refill
+### Program stream ownership across refill
 
-For a joinable Program invocation with no caller stream, both A3 runtimes lease
+For a joinable Program invocation with no caller stream, A2/A3 and A5 lease
 an exclusive AICPU/AICore pair at launch. A physical END releases the execution
-slot but not this lease. Only release of both the physical submission owner and
-the retained call's stream lease makes the pair available for reuse. As a result,
-the strong SDK observation of N does not wait for N+1 merely because N+1 is
-queued behind it. The existing whole-operator event dependency on the successor's
-AICPU stream, followed by the CPU-to-Core fork, still serializes execution of
-the two operators. An event never becomes an SDK success verdict.
+slot but the retained call keeps its streams until result observation and cleanup.
+For example, while N+1 is running, `result(N)` synchronizes both streams of N,
+including SDK errors reported after physical completion. It can deliver N's
+outputs without waiting for N+1 to finish. The successor's AICPU stream waits
+for the predecessor's whole-operator event. The CPU-to-Core fork propagates
+that ordering to the successor's AICore stream. Both kernels stay ordered.
+The SDK stream synchronization still determines success.
 
 Pairs are created lazily, then reused. Their high-water mark follows outstanding
 stream-owning calls, not physical slot identities or total invocations. The L3
 retained-entry capacity already bounds live carriers; direct clients retaining
 unobserved results may keep more pairs, just as they retain result backing.
-Code publication marks all pairs stale; recovery, checked destruction and
-reset abandonment cover every owned pair. Kernel, caller-stream, A5 and ordinary
-non-joinable paths retain their existing stream contract. This separates
-queue-local waiting, not device-wide failures.
+Code publication marks the pooled Core streams stale. Recovery, checked
+destruction and reset abandonment cover every owned pair. Kernel, caller-stream and ordinary
+non-joinable paths retain their existing stream contract. A device-wide fault
+can still affect every outstanding run.
 
 ## Borrowed caller ordering
 
@@ -666,7 +667,7 @@ does the absence of a notice — silence is not evidence of health.
 What the match is, precisely: the notice names this device in the logical id
 space, and its stream id is one this runner's run boundaries were recorded on.
 That is **membership, not provenance.** It does not identify the submission that
-faulted — on a5 the same `stream_aicpu_` also carries binary load, AICPU init
+faulted — the shared A5 `stream_aicpu_` can also carry binary load, AICPU init
 and callable registration — and it carries no time, so a late or recycled
 identity can refuse work the device would have served. That availability cost is
 the deliberate trade: a notice carries no run identity and can arrive late (16 s
@@ -678,7 +679,7 @@ rather than worked around:
 
 - **A control-plane failure the host already reported synchronously can still
   refuse later admission.** On a5 the registration, binary-load and AICPU-init
-  submissions ride `stream_aicpu_`, which is also a run-boundary stream, so a
+  submissions ride `stream_aicpu_`, which can also carry non-joinable runs, so a
   device exception raised by one of them matches. The caller has already seen
   that failure as a return code; the notice refuses admission on top of it.
 - **There is no guarantee that an ordinary close and re-init is recovery.**
@@ -761,7 +762,7 @@ current completion/stream-observation separation.
 
 | Thing | Owner | Released by |
 | ----- | ----- | ----------- |
-| Stream handles | `RunStreamPair` (a2a3) / the persistent pair (a5) | `finalize()` |
+| Program stream handles | Runner-owned pairs, leased per joinable call | `finalize()` |
 | Boundary event handles | `RunCompletionFence`, one per pipeline slot | `finalize_common_impl` |
 | Submitted / recorded / complete **facts** | the fence's *arming*, keyed on `NativeRunIdentity` | the run, at `retire` |
 

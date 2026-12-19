@@ -1261,8 +1261,8 @@ public:
      * recovery either, and reclaims nothing.
      *
      * The match is membership, not provenance. It says a fault landed on a
-     * stream this runner's runs use — on a5 that stream also carries binary
-     * load, AICPU init and callable registration — not that a run caused it and
+     * stream this runner's runs use — the shared A5 stream can also carry
+     * binary load, AICPU init and registration — not that a run caused it and
      * not that a run was impaired. So a control-plane failure the host already
      * reported synchronously can still refuse later admission.
      *
@@ -3426,8 +3426,8 @@ public:
 protected:
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's
-    // `finalize()`. A2A3 reserves these for bootstrap/control operations and
-    // submits runs on its own per-slot stream sets; A5 submits runs on these.
+    // `finalize()`. Both platforms use these for bootstrap and control.
+    // A5 also uses them for Program calls without an exclusive stream pair.
     // `nullptr` before init.
     rtStream_t stream_aicpu_{nullptr};
     rtStream_t stream_aicore_{nullptr};

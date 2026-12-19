@@ -56,7 +56,7 @@ private:
     const std::optional<Clock::time_point> &deadline() const { return readback_until ? readback_until : notice_until; }
 };
 
-// One observer for the Program's owned stream pair. Only a matching readback
+// One observer for the Program's owned stream pairs. Only a matching readback
 // pins the execution's device backing. Ordinary polling never waits for it.
 class CalendarFaultRecovery {
     using Clock = std::chrono::steady_clock;

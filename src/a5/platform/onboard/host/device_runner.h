@@ -35,6 +35,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "host/run_stream_pair_pool.h"
 #include "host/scheduler_notification_cache.h"
 
 #include "callable.h"
@@ -124,6 +125,9 @@ public:
      * quarantines its boundary events and cannot accept a new dependency.
      */
     bool ready_to_join_launch() const override { return can_accept_run(); }
+    void mark_run_streams_stale() override { run_streams_.mark_stale(); }
+    bool marker_recording_streams_retired() const override { return run_streams_.retired(); }
+    size_t run_stream_set_create_count() const override { return run_streams_.created_count(); }
 
     // `set_chip_swimlane_enabled`, `set_dump_args_enabled`,
     // `set_pmu_enabled`, `set_scope_stats_enabled`, `set_output_prefix`,
@@ -198,6 +202,9 @@ public:
     int destroy_comm_stream(void *stream);
 
 private:
+    bool owns_core_stream(const PreparedExecution &prepared) const {
+        return prepared.stream_owner != nullptr || prepared.streams.aicore == stream_aicore_;
+    }
     int run_stream_abort_error(const PreparedExecution &prepared) const;
     using FaultClock = std::chrono::steady_clock;
     CalendarFaultRecovery::Watch
@@ -280,11 +287,20 @@ private:
     // recovery. See launch_execution() and recover_device_or_mark_unusable().
     // Admission and recovery execute on different host threads.
     std::atomic<bool> device_unusable_{false};
-    // Stream abort discards pending AICore work for every run joined on this pair.
+    // A physical slot can be refilled before the original handle observes both SDK streams.
+    RunStreamPairPool run_streams_{
+        [](void **stream) {
+            return rtStreamCreate(stream, 0);
+        },
+        [](void *stream) {
+            return rtStreamDestroy(stream);
+        }
+    };
+    // An aborted predecessor can strand successors waiting on its boundary.
     std::atomic<int> calendar_stream_abort_rc_{0};
     std::atomic<bool> skip_next_fatal_drain_{false};
     CalendarFaultRecovery calendar_faults_;
-    // Order kernel enqueue against abort on the owned AICore stream.
+    // Order kernel enqueue against abort on any owned AICore stream.
     std::mutex calendar_submit_mu_;
 
     // Queue this run's own AICore boundary into the AICPU stream, ahead of the
