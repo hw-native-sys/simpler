@@ -100,7 +100,10 @@ def test_cumulative_workspace_release_readmits_same_request(tmp_path, request, r
         stdout,
     )
     assert match, stdout
-    assert stdout.count("stage=retained-budget-increased rc=0") == int(match.group(1))
+    accepted = int(match.group(1))
+    assert stdout.count("stage=retained-model-accounted rc=0") == accepted
+    assert stdout.count("stage=first-model-reuses-initial-instance rc=0") == 1
+    assert stdout.count("stage=retained-budget-increased rc=0") == accepted - 1
     for stage in (
         "at-least-three-live-models",
         "refusal-before-kernel-submission",
