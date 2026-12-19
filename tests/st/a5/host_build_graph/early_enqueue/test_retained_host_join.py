@@ -13,7 +13,7 @@ import struct
 from contextlib import suppress
 
 import pytest
-from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
     _FRAME_STAGED,
@@ -198,32 +198,36 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             "name": name,
             "platforms": ["a5"],
             "config": {"device_count": 2, "num_sub_workers": 0},
-            "params": {"inputs": inputs, "predecessor": predecessor, "group_steps": group_steps},
+            "params": {"inputs": inputs, "predecessor": predecessor, "submits": submits},
         }
-        for name, inputs, predecessor, group_steps in (
-            ("retained_host_join", ("device", "host"), None, ()),
-            ("same_device_join", ("device", "device"), None, ()),
-            ("same_host_join", ("host", "host"), None, ()),
-            ("same_host_after_success", ("host", "host"), "success", ()),
-            ("same_host_after_failure", ("host", "host"), "failure", ()),
-            ("group_reuse", ("device", "device", "host", "host"), None, (0, 1, 2, 3)),
-            ("mixed_device_reuse", ("device",) * 4, None, (1, 3)),
-            ("mixed_host_reuse", ("host",) * 4, None, (1, 3)),
-            ("group_after_success", ("host", "host"), "success", (0, 1)),
-            ("group_after_failure", ("host", "host"), "failure", (0, 1)),
+        for name, inputs, predecessor, submits in (
+            ("retained_host_join", ("device", "host"), None, ("single",) * 2),
+            ("same_device_join", ("device", "device"), None, ("single",) * 2),
+            ("same_host_join", ("host", "host"), None, ("single",) * 2),
+            ("same_host_after_success", ("host", "host"), "success", ("single",) * 2),
+            ("same_host_after_failure", ("host", "host"), "failure", ("single",) * 2),
+            ("group_reuse", ("device", "device", "host", "host"), None, ("group",) * 4),
+            ("mixed_device_reuse", ("device",) * 4, None, ("single", "group") * 2),
+            ("mixed_host_reuse", ("host",) * 4, None, ("single", "group") * 2),
+            ("group_after_success", ("host", "host"), "success", ("group",) * 2),
+            ("group_after_failure", ("host", "host"), "failure", ("group",) * 2),
+            ("spmd_device_reuse", ("device",) * 4, None, ("single", "template", "group", "template")),
+            ("spmd_host_reuse", ("host",) * 4, None, ("single", "template", "group", "template")),
+            ("spmd_after_success", ("host", "host"), "success", ("group", "template")),
+            ("spmd_after_failure", ("host", "host"), "failure", ("group", "template")),
         )
     ]
 
     def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
         config = self._build_config(case["config"])
         inputs = case["params"]["inputs"]
-        group_steps = case["params"]["group_steps"]
+        submits = case["params"]["submits"]
         predecessor = case["params"]["predecessor"]
         cancel = predecessor == "failure"
         shared = len(set(inputs)) < len(inputs)
         # Cancellation closes every domain used by the failed run. Held runs use
         # caller-owned Device outputs. The rolling Group checks each Host result before reuse.
-        host_outputs = (bool(group_steps) or not shared) and predecessor is None
+        host_outputs = (any(mode != "single" for mode in submits) or not shared) and predecessor is None
         domain_outputs = not host_outputs and predecessor is None
         sources = ("device", "host") if domain_outputs and "host" in inputs else tuple(dict.fromkeys(inputs))
         domains, gates, outputs, runs = {}, [], [], []
@@ -252,8 +256,27 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             domain = orch.get_domain(domains[inputs[step]].name)
             if not shared:
                 orch.declare_comm_domains([domain])
-            group = step in group_steps
+            group = submits[step] != "single"
             ranks = list(reversed(_RANKS)) if group and step % 2 else list(_RANKS)
+            if submits[step] == "template":
+                # Worker order is reversed. The domain resolves by worker ID, while
+                # each gate address follows its tensor in submission order.
+                selected = [gates[2 * step + rank] for rank in ranks]
+                template = SpmdTaskArgs()
+                template.add_tensor(
+                    [domain.member(r).buffers["payload"].tensor((_COUNT,), DataType.FLOAT32) for r in ranks]
+                )
+                template.add_tensor(
+                    [outputs[2 * (step % 2) + r].tensor((_COUNT,), DataType.FLOAT32) for r in ranks],
+                    TensorArgType.OUTPUT_EXISTING,
+                )
+                template.add_tensor(
+                    [gate.device.tensor((32,), DataType.INT64) for gate in selected], TensorArgType.INOUT
+                )
+                template.add_domain_context(domain)
+                template.add_scalar([0 if warmup else gate.address for gate in selected])
+                orch.submit_next_level_group(compiled_callables["peer_read"], template, config, workers=ranks)
+                return
             members = []
             for rank in ranks:
                 gate = gates[2 * step + rank]

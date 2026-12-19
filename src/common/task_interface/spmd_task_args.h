@@ -1,0 +1,75 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <variant>
+#include <vector>
+
+#include "task_args_wire.h"
+
+// Host-only submission template. The parent publishes ordinary TaskArgs after
+// resolving every member, so neither the scheduler nor the mailbox sees slots.
+struct SpmdTaskArgs {
+    struct TensorSlot {
+        std::vector<Tensor> sources;
+        // A one-element sequence is still rank-indexed and requires a group of one.
+        bool per_rank;
+        TensorArgType tag;
+        std::optional<TensorTransfer> transfer;
+        int64_t offset_bytes;
+        int64_t rank_stride_bytes;
+        std::string name;
+
+        void append(TaskArgs &args, size_t rank, size_t count) const;
+    };
+
+    struct DomainIndex {
+        size_t value;
+    };
+    // A single wire slot per member: broadcast bits, bits in worker order, or a live context.
+    using ScalarSlot = std::variant<uint64_t, std::vector<uint64_t>, DomainIndex>;
+    using Contexts = std::vector<std::vector<uint64_t>>;  // [domain][logical rank]
+
+    std::vector<TensorSlot> tensors;
+    std::vector<ScalarSlot> scalars;
+    TaskArgs dependencies;
+
+    TaskArgs resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const;
+};
+
+// One lazy pool per L3 parent orchestrator. Helpers only read native snapshots.
+// All helpers finish the current generation before the caller can release its storage.
+class SpmdExpander {
+public:
+    ~SpmdExpander();
+
+    std::vector<TaskArgs>
+    expand(const SpmdTaskArgs &plan, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts);
+
+private:
+    struct Group;
+    void run(uint64_t generation);
+
+    std::mutex submission_;
+    std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    std::vector<std::thread> helpers_;
+    uint64_t generation_{0};
+    size_t pending_{0};
+    Group *group_{nullptr};
+    bool stopping_{false};
+};

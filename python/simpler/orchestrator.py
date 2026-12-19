@@ -41,9 +41,10 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
+from _task_interface import _group_host_sources, _SpmdExpander
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
-from .buffer import AddressSpace, Buffer
+from .buffer import AddressSpace, Buffer, BufferDescriptor
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
 from .task_interface import (
@@ -58,6 +59,7 @@ from .task_interface import (
     GlobalCommDomainHandle,
     GlobalCommDomainView,
     RemoteAddressSpace,
+    SpmdTaskArgs,
     TaskArgs,
     TaskCompletion,
     TaskHandle,
@@ -340,6 +342,10 @@ class Orchestrator:
         # Worker's chip mailboxes.  None when the Orchestrator is constructed
         # in isolation for tests.
         self._worker = worker
+        self._spmd_expander = _SpmdExpander()
+        # An exec chip's heap fd stays open across scopes. Only the allocating
+        # scope can vouch for a slice, even after the same offset is reused.
+        self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor]]] = []
 
     def _expected_next_level_namespace(self) -> str | None:
         if self._worker is None:
@@ -484,16 +490,47 @@ class Orchestrator:
                 digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar, completion
             )
 
+    def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int]) -> list[TaskArgs]:
+        if self._worker is not None:
+            if self._worker.level != 3:
+                raise ValueError("SpmdTaskArgs requires a local L3-to-L2 CHIP submission")
+            for rank, target in enumerate(workers):
+                if target >= len(self._worker._chip_shms):
+                    raise ValueError(f"SpmdTaskArgs rank {rank}: no local CHIP worker {target}")
+
+        # Each unique domain is looked up once per submission. The lookup
+        # checks its generation and enrolls its lifetime in the current run.
+        plan, domains = args._submission_snapshot()
+        contexts = []
+        for domain, (_, ref) in domains:
+            domain._require_ready()
+            if self.get_domain(ref) is not domain:
+                raise ValueError(f"SpmdTaskArgs: stale or foreign domain {domain.name!r}")
+            row = []
+            for rank, target in enumerate(workers):
+                ctx = domain.contexts.get(target)
+                if ctx is None or not ctx.device_ctx:
+                    raise ValueError(
+                        f"SpmdTaskArgs rank {rank}, worker {target}: no device context in domain {domain.name!r}"
+                    )
+                row.append(ctx.device_ctx)
+            contexts.append(row)
+        return self._spmd_expander.expand(plan, workers, contexts)
+
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
         self,
         callable_handle: Any,
-        args_list: list,
+        args_list: list[TaskArgs] | SpmdTaskArgs,
         config: CallConfig | None = None,
         *,
         workers: list,
         ccu_bindings=None,
     ) -> TaskHandle:
-        """Submit a group of NEXT_LEVEL tasks (N TaskArgs → N worker selections, 1 DAG node).
+        """Submit one group DAG node from a list of TaskArgs or a local CHIP template.
+
+        A single ``SpmdTaskArgs`` selects tensor descriptors by logical rank
+        and resolves domain resources by worker ID. The full group must pass
+        the same validation as an explicit list before it can be published.
 
         ``workers`` contains the exact stable NEXT_LEVEL worker id for each
         member. For L3 chip dispatch, these are the existing chip worker ids.
@@ -515,7 +552,8 @@ class Orchestrator:
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
         worker_ids = [_require_worker_id(value, argument="workers entries") for value in workers]
-        if len(worker_ids) != len(args_list):
+        template = args_list if isinstance(args_list, SpmdTaskArgs) else None
+        if not isinstance(args_list, SpmdTaskArgs) and len(worker_ids) != len(args_list):
             raise ValueError("workers length must match args_list length")
         if len(set(worker_ids)) != len(worker_ids):
             raise ValueError("workers must not contain duplicate NEXT_LEVEL worker ids")
@@ -556,6 +594,10 @@ class Orchestrator:
         remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
+        if isinstance(args_list, SpmdTaskArgs):
+            if target_namespace != "LOCAL_CHIP" or any(remote_chips):
+                raise ValueError("SpmdTaskArgs requires a local L3-to-L2 CHIP submission")
+            args_list = self._expand_spmd(args_list, worker_ids)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
@@ -601,6 +643,9 @@ class Orchestrator:
         # must be live on that member's exact submitted target.
         # Run this fallible analysis before publishing remote-ref ownership.
         worker = self._worker
+        local_group = target_namespace == "LOCAL_CHIP" and remote_sidecars is None
+        if worker is not None and local_group:
+            worker._check_group_host_sources(_group_host_sources(c_args_list), worker_ids, template)
         if worker is not None and ccu_bindings is not None:
             c_args_list = worker._prepare_ccu_submission(worker_ids, c_args_list, ccu_bindings=ccu_bindings)
         member_checks: list[tuple[int, TaskArgs]] = []
@@ -617,7 +662,12 @@ class Orchestrator:
         with prov_guard:
             for index, c_args in member_checks:
                 assert worker is not None
-                worker._child_prov_check_dispatch_locked(c_args, worker_ids[index], api="submit_next_level_group")
+                worker._child_prov_check_dispatch_locked(
+                    c_args,
+                    worker_ids[index],
+                    api="submit_next_level_group",
+                    spmd=(index, template) if template is not None else None,
+                )
                 prepared = worker._prepare_buffer_references(
                     c_args, remote_sidecars[index] if remote_sidecars is not None else None, worker_ids[index]
                 )
@@ -647,8 +697,11 @@ class Orchestrator:
                             )
                 worker._adopt_remote_sidecar_refs(remote_sidecars)
             if worker is not None:
-                for c_args in c_args_list:
-                    worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
+                if local_group and member_checks:
+                    worker._record_group_identities_locked(c_args_list)
+                else:
+                    for c_args in c_args_list:
+                        worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
             return self._o.submit_next_level_group(
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
@@ -1065,12 +1118,12 @@ class Orchestrator:
         ``scope_begin()`` must be matched by a ``scope_end()``.
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.scope_begin")
-        self._o.scope_begin()
+        self._scope_begin()
 
     def scope_end(self) -> None:
         """Close the scope opened by the matching ``scope_begin()``."""
         _check_domain_initializer_context(self._worker, "Orchestrator.scope_end")
-        self._o.scope_end()
+        self._scope_end()
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[Orchestrator]:
@@ -1081,11 +1134,11 @@ class Orchestrator:
         ``.claude/plans/HIERARCHICAL_RUNTIME_REFACTOR.md``).
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.scope")
-        self._o.scope_begin()
+        self._scope_begin()
         try:
             yield self
         finally:
-            self._o.scope_end()
+            self._scope_end()
 
     def _control_admission(self, api: str):
         """Hold this call's ordering against runs for its whole duration.
@@ -1205,9 +1258,19 @@ class Orchestrator:
 
     def _scope_begin(self) -> None:
         self._o._scope_begin()
+        self._heap_scopes.append({})
 
     def _scope_end(self) -> None:
         self._o._scope_end()
+        self._heap_scopes.pop()
+
+    def _owns_heap_slice(self, descriptor: BufferDescriptor) -> bool:
+        buffer_id = int(descriptor.identity.buffer_id)
+        for scope in reversed(self._heap_scopes):
+            if buffer_id in scope:
+                handle, original = scope[buffer_id]
+                return not handle.closed and original == descriptor
+        return False
 
     def _begin_run(self, hold_activation: bool = False, enqueue_before_success: bool = False) -> int:
         return int(self._o._begin_run(hold_activation, enqueue_before_success))

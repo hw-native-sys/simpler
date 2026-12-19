@@ -53,6 +53,11 @@ void TensorMap::erase_task_outputs(RunId run_id, TaskSlot owner, const std::vect
     }
 }
 
+bool TensorMap::empty() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.empty();
+}
+
 int32_t TensorMap::size() const {
     std::lock_guard<std::mutex> lk(mu_);
     size_t total = 0;

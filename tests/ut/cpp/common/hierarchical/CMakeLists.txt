@@ -75,7 +75,9 @@ macro(hierarchical_case src)
 endmacro()
 
 # Brings its own host-span capture adapter, so it takes no default one.
-simpler_ut_plain_case(test_scheduler.cpp OBJS hierarchical_objs LABEL no_hardware)
+simpler_ut_plain_case(test_scheduler.cpp
+    SOURCES ${SIMPLER_SRC}/common/task_interface/spmd_task_args.cpp
+    OBJS hierarchical_objs LABEL no_hardware)
 if(UNIX AND NOT APPLE)
     target_link_libraries(test_scheduler PRIVATE rt)
 endif()

@@ -234,15 +234,25 @@ void graph_reset_outer_payload(TaskPayload &payload) {
     payload.early_sync_drain_state.store(EARLY_SYNC_DRAIN_NONE, std::memory_order_relaxed);
 }
 
+bool graph_require_heap_capacity(OrchestratorState *orch, uint64_t graph_key, uint64_t reservation) {
+    const uint64_t required = CHIP_ALIGN_UP(reservation, CHIP_ALIGN_SIZE);
+    const uint64_t available = orch->task_allocator.heap_available();
+    if (required <= available) return true;
+    orch->report_fatal(
+        SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
+        "[GraphExecution] heap preflight failed: key=%#llx heap=%llu/%llu", static_cast<unsigned long long>(graph_key),
+        static_cast<unsigned long long>(required), static_cast<unsigned long long>(available)
+    );
+    return false;
+}
+
 bool graph_submit_outer(
     OrchestratorState *orch, GraphHostState *state, uint64_t graph_key, int32_t owned_heap, bool defer_heap,
     const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
     always_assert(orch->scope_stack_top >= 0 && "Cannot submit Graph outside a scope");
     auto &allocator = orch->task_allocator;
-    // Reported apart, because they are different knobs and a deferred shell can only fail the
-    // first: its heap is reserved at commit, so owned_heap is zero here and a combined line
-    // would print `heap=0/<available>` for what is purely a task-window shortfall.
+    // A deferred shell claims a task slot here and checks its heap at commit in submission order.
     if (allocator.active_count() >= allocator.capacity()) {
         orch->report_fatal(
             SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
@@ -250,14 +260,7 @@ bool graph_submit_outer(
         );
         return false;
     }
-    if (!defer_heap && static_cast<uint64_t>(owned_heap) > allocator.heap_available()) {
-        orch->report_fatal(
-            SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
-            "[GraphExecution] heap preflight failed: heap=%llu/%llu", static_cast<unsigned long long>(owned_heap),
-            static_cast<unsigned long long>(allocator.heap_available())
-        );
-        return false;
-    }
+    if (!defer_heap && !graph_require_heap_capacity(orch, graph_key, owned_heap)) return false;
 
     // The argument pools hold MAX_TENSOR_ARGS ChipTensors and MAX_SCALAR_ARGS scalars
     // per task slot, a budget no CoreTaskArgs task can exceed. A Graph boundary is
@@ -483,9 +486,13 @@ bool graph_submit_recorded(
         );
         return false;
     }
+    // Until commit, all invocations of this key reserve separate execution storage in
+    // submission order, independent of when the recording thread publishes the Graph.
+    const bool defer_heap =
+        state->separate_execution_storage && state->inflight.find(recorded_graph->graph_key) != state->inflight.end();
     const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
     return graph_submit_outer(
-        orch, state, recorded_graph->graph_key, static_cast<int32_t>(reservation), false, args, calendar_hint,
+        orch, state, recorded_graph->graph_key, static_cast<int32_t>(reservation), defer_heap, args, calendar_hint,
         submitted_id
     );
 }
@@ -518,7 +525,8 @@ bool graph_finalize_pending_submissions(OrchestratorState *orch, GraphHostState 
         void *packed_base = nullptr;
         void *packed_end = nullptr;
         const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
-        if (!orch->task_allocator.reserve_deferred_heap(static_cast<int32_t>(reservation), &packed_base, &packed_end)) {
+        if (!graph_require_heap_capacity(orch, pending.graph_key, reservation) ||
+            !orch->task_allocator.reserve_deferred_heap(static_cast<int32_t>(reservation), &packed_base, &packed_end)) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
         }
@@ -1244,7 +1252,7 @@ void OrchestratorState::graph_commit_inner() {
         failed = true;
     }
     if (!failed && !graph_finalize_pending_submissions(this, state, &failed_key)) failed = true;
-    if (failed) {
+    if (failed && !is_fatal()) {
         report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "failed to finalize asynchronous Graph key=%#llx",
             static_cast<unsigned long long>(failed_key)

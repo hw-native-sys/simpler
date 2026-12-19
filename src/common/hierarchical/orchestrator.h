@@ -151,7 +151,7 @@ public:
     // Submit a group of NEXT_LEVEL tasks: N args -> N worker selections, 1 DAG node.
     // `worker_ids`: one exact stable NEXT_LEVEL worker id per member.
     SubmitResult submit_next_level_group(
-        const CallableIdentity &callable, const std::vector<TaskArgs> &args_list, const CallConfig &config,
+        const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}
     );

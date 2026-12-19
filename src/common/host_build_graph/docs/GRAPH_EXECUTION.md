@@ -556,11 +556,15 @@ task of the recording that stamped it, and nothing resolves it anywhere else.
 What serializes is only the per-identity rule: at most one recording per Graph
 key, which the keyed in-flight map enforces.
 
-`graph_begin` answers a **cache hit before consulting anything in flight**. A
-published Graph is immutable, so replaying it depends on no recording; the
-lookup order is what keeps an already-built Graph from waiting on an unrelated
-Graph. An identity that is neither published nor in flight opens its own
-recording rather than waiting on an unrelated one.
+`graph_begin` checks the published Graph cache first. A published Graph is
+immutable, so replay can submit its shell without waiting for any recorder.
+An identity that is neither published nor in flight opens its own recording.
+
+On A5, a key stays in the in-flight map until commit, even after publication.
+All submissions of that key during this interval defer their separate execution
+storage to commit. This keeps reservations in submission order and prevents
+recorder timing from changing the top-level heap placement cache key. A replay
+after commit reserves its execution storage immediately.
 
 The queue handoff hands `graph_prepare` the in-flight entry's own address,
 carried through `GraphScopeResult::recording_handle`. Prepare therefore neither
@@ -979,7 +983,7 @@ latch a fatal and name themselves in one log line; none falls back to submitting
 the body as ordinary tasks. A Graph that cannot be opened is a failure, not a
 slower path:
 
-- an empty Graph boundary, or one carrying more than `GRAPH_MAX_TENSOR_ARGS`
+- a Graph boundary carrying more than `GRAPH_MAX_TENSOR_ARGS`
   (128) Tensors or `GRAPH_MAX_SCALAR_ARGS` (64) scalars;
 - nested Graph submission;
 - variable ChipTensor shape, stride, dtype, size, direction, or contiguity;
@@ -989,16 +993,21 @@ slower path:
 - runtime-allocated boundary outputs;
 - more than `MAX_RECORDED_GRAPHS_PER_RUN` (16) distinct Graph keys, including
   unpublished recordings; a published key retained in flight counts once;
-- insufficient task-window or known cache-hit heap capacity;
+- insufficient task-window capacity or insufficient heap for an immediate reservation;
 - a boundary drawing more than the argument pools hold, or a Graph owning
   more than `INT32_MAX` heap bytes;
 - a submission against a key whose recording failed.
 
-The first seven latch `SIMPLER_ERROR_INVALID_ARGS`, the next three
+The first six latch `SIMPLER_ERROR_INVALID_ARGS`, the next three
 `SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED`, and the last
 `SIMPLER_ERROR_EXPLICIT_ORCH_FATAL` — the recording thread latched its own
 failure where it happened, and this line connects it to the submission it takes
 down.
+
+A deferred shell can obtain a task ID before the host checks its heap capacity.
+If a reservation exceeds the remaining virtual heap, `graph_commit` latches
+`SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED`. Both immediate and deferred checks
+log the Graph key and `heap=<aligned bytes required>/<bytes available>`.
 
 The following constructs are discovered only while a thread records the
 first Graph. Because its outer shell is already in the task/dependency

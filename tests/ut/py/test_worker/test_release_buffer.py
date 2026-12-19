@@ -26,11 +26,17 @@ from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
-from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.buffer import (
+    AccessMode,
+    BackendKind,
+    create_host_shared_buffer,
+    mint_owner_instance_id,
+    wrap_device_malloc,
+)
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
-from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
+from simpler.task_interface import ArgDirection, CallConfig, SpmdTaskArgs, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
@@ -46,6 +52,14 @@ def _l3() -> Worker:
 def _buffer_args(buf) -> TaskArgs:
     args = TaskArgs()
     args.add_tensor(buf.tensor(shapes=(16,), dtype=DataType.FLOAT32), TensorArgType.INPUT)
+    return args
+
+
+def _group_args(first, second, *, template: bool) -> list[TaskArgs] | SpmdTaskArgs:
+    if not template:
+        return [_buffer_args(first), _buffer_args(second)]
+    args = SpmdTaskArgs()
+    args.add_tensor([buf.tensor((16,), _F32) for buf in (first, second)])
     return args
 
 
@@ -119,6 +133,118 @@ class TestTouchedIdentityTracking:
         finally:
             buf_a.close()
             buf_b.close()
+
+    def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        host = create_host_shared_buffer(64, _OID, buffer_id=1)
+        devices = [wrap_device_malloc(0x1000, 64, _OID, 2 + i, owner_worker_id=i) for i in range(2)]
+        try:
+            template = SpmdTaskArgs()
+            template.add_tensor(host.tensor((16,), _F32))
+            template.add_tensor([buf.tensor((16,), _F32) for buf in devices])
+            with w._child_prov_lock:
+                w._record_device_alloc(devices[0])
+            with pytest.raises(ValueError, match="logical rank 1"):
+                orch.submit_next_level_group(object(), template, workers=[0, 1])
+            assert not w._building_run_resources.touched_identities
+            with w._child_prov_lock:
+                w._record_device_alloc(devices[1])
+            orch.submit_next_level_group(object(), template, workers=[0, 1])
+            first_run = w._building_run_resources
+            expected = {buf.identity for buf in (host, *devices)}
+            assert first_run.touched_identities == expected
+            w._building_run_resources = _RunResources()
+            orch.submit_next_level_group(object(), template, workers=[0, 1])
+            assert w._building_run_resources.touched_identities == expected
+            with w._child_prov_lock:
+                w._drop_device_alloc(devices[1].identity)
+            w._building_run_resources = _RunResources()
+            with pytest.raises(ValueError, match="logical rank 1"):
+                orch.submit_next_level_group(object(), template, workers=[0, 1])
+            assert not w._building_run_resources.touched_identities
+            replacement = wrap_device_malloc(0x1000, 64, _OID, 4, owner_worker_id=1)
+            with w._child_prov_lock:
+                w._record_device_alloc(replacement)
+            changed = SpmdTaskArgs()
+            changed.add_tensor(host.tensor((16,), _F32))
+            changed.add_tensor([devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)])
+            orch.submit_next_level_group(object(), changed, workers=[0, 1])
+            assert w._building_run_resources.touched_identities == {
+                host.identity,
+                devices[0].identity,
+                replacement.identity,
+            }
+            assert first_run.touched_identities == expected
+        finally:
+            host.close()
+
+    @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
+    def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template):
+        w = Worker(level=3, num_sub_workers=0, heap_ring_size=65536)
+        monkeypatch.setattr(w, "_uses_exec_chip", lambda: True)
+        saved = None
+
+        def graph(orch, args, config):
+            nonlocal saved
+            outer = orch.alloc((16,), DataType.FLOAT32)
+            assert outer.backend_kind == BackendKind.SHARED_FD_SLICE
+            with orch.scope():
+                inner = w.alloc_shared_tensor((16,), DataType.FLOAT32)
+                members = _group_args(outer, inner, template=template)
+                orch.submit_next_level_group(object(), members, workers=[1, 0])
+                assert w._building_run_resources is not None
+                assert w._building_run_resources.touched_identities == {outer.identity, inner.identity}
+            with pytest.raises(ValueError, match="rank 1.*released"):
+                orch.submit_next_level_group(object(), members, workers=[1, 0])
+            saved = _group_args(outer, outer, template=template)
+            orch.submit_next_level_group(object(), saved, workers=[1, 0])
+
+        def successor(orch, args, config):
+            current = orch.alloc((16,), DataType.FLOAT32)
+            with pytest.raises(ValueError, match="rank 0.*released"):
+                orch.submit_next_level_group(object(), saved, workers=[1, 0])
+            members = _group_args(current, current, template=template)
+            current.close()
+            with pytest.raises(ValueError, match="rank 0.*released"):
+                orch.submit_next_level_group(object(), members, workers=[1, 0])
+            assert w._building_run_resources is not None
+            assert not w._building_run_resources.touched_identities
+            assert orch._o.submit_next_level_group.call_count == 2
+
+        w.init()
+        try:
+            # Keep real native heap allocations and scope fences, intercept only chip dispatch.
+            orch = _fake_orchestrator(w, monkeypatch)
+            assert w._orch is not None
+            orch._o = MagicMock(wraps=w._orch._o)
+            orch._o.submit_next_level_group = MagicMock()
+            with monkeypatch.context() as scoped:
+                scoped.setattr(w, "_orch", orch)
+                scoped.setattr(w, "_chip_shms", [object(), object()])
+                w.run(graph)
+                w.run(successor)
+        finally:
+            w.close()
+
+    @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
+    def test_group_rejects_released_host_descriptor_before_other_members_are_recorded(self, monkeypatch, template):
+        w, first = _l3_with_registered_buffer()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        second = w._create_buffer_locked(64)
+        try:
+            members = _group_args(first, second, template=template)
+            w._building_run_resources = _RunResources()
+            w.release_buffer(second)
+            with pytest.raises(ValueError, match="rank 1.*released"):
+                orch.submit_next_level_group(object(), members, workers=[1, 0])
+            assert not w._building_run_resources.touched_identities
+        finally:
+            first.close()
+            second.close()
 
     def test_submit_sub_records_touched_identity(self, monkeypatch):
         # A SUB task maps the identity into a sub-worker process, so it retains the Buffer for
