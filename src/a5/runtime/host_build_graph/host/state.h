@@ -1023,6 +1023,8 @@ inline int publish_calendar_state(
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->calendar_sample_armed = collect_sample;
         control->calendar_sample_complete = 0;
+        control->calendar_iteration_local_stamp = 0;
+        control->calendar_iteration_local_action = 0;
         if (!urma_domains.empty()) {
             auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
             for (size_t i = 0; i < urma_domains.size(); ++i)

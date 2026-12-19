@@ -291,6 +291,9 @@ struct alignas(128) PercounterControl {
     uint64_t scheduler_timeout_cycles;
     uint64_t dma_workspace[DMA_WORKSPACE_KIND_COUNT];
     uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
+    // Device-HBM broadcast line for single-carrier host-iteration handoff.
+    alignas(128) uint64_t calendar_iteration_local_stamp;
+    uint64_t calendar_iteration_local_action;  // CalendarIterationAction: 1=Proceed, 2=Stop, 3=Abort
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,
@@ -307,7 +310,12 @@ static_assert(
     offsetof(PercounterControl, dma_workspace) + sizeof(PercounterControl::dma_workspace) <=
     offsetof(PercounterControl, cluster_count) + 64
 );
-static_assert(sizeof(PercounterControl) == 1152);
+static_assert(offsetof(PercounterControl, calendar_iteration_local_stamp) % 128 == 0);
+static_assert(
+    offsetof(PercounterControl, calendar_iteration_local_stamp) / 128 !=
+    offsetof(PercounterControl, cluster_count) / 128
+);
+static_assert(sizeof(PercounterControl) == 1280);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter
