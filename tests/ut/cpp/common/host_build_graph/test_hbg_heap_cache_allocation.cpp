@@ -681,3 +681,148 @@ TEST(HbgHeapCacheTest, SingleEntryByteLimitUsesUnifiedSnapshotAccounting) {
     run_with_fanins(484100, base_budget + 1, true, &allocs);
     EXPECT_EQ(allocs, 0u);
 }
+
+TEST(HbgHeapCacheTest, WarmGraphCacheHitPerformsZeroHeapAllocations) {
+    if (run_in_isolated_child(
+            "SIMPLER_HEAP_GRAPH_ZERO_ALLOC_CHILD", "HbgHeapCacheTest.WarmGraphCacheHitPerformsZeroHeapAllocations"
+        )) {
+        return;
+    }
+
+    DeviceArena arena;
+    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    ASSERT_NE(sm, nullptr);
+    OrchestratorState orch{};
+    constexpr uint64_t kBufferBytes = PACKED_OUTPUT_ALIGN;
+    constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 8000;
+
+    auto run_graph_bind = [&](bool with_tail_consumer, uint64_t budget, bool expect_hit, size_t *alloc_out) {
+        ASSERT_TRUE(orch.init(
+            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
+        ));
+        orch.begin_scope();
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        uint32_t shape[] = {16};
+        TensorCreateInfo output(shape, 1, DataType::INT32);
+
+        CoreTaskArgs prod_args;
+        prod_args.add_output(output);
+        auto pre0 = orch.submit_task(kernels, prod_args);
+        ASSERT_TRUE(pre0.task_id().is_valid());
+        CoreTaskArgs pre1_args;
+        pre1_args.add_output(output);
+        TaskId pre0_id = pre0.task_id();
+        pre1_args.set_dependencies(&pre0_id, 1);
+        auto pre1 = orch.submit_task(kernels, pre1_args);
+        ASSERT_TRUE(pre1.task_id().is_valid());
+
+        auto pre1_ref = pre1.get_ref(0);
+        CoreTaskArgs g_args;
+        g_args.add_input(pre1_ref);
+        TaskId pre1_id = pre1.task_id();
+        g_args.set_dependencies(&pre1_id, 1);
+        auto g0 = orch.submit_task(kernels, g_args);
+        ASSERT_TRUE(g0.task_id().is_valid());
+
+        TaskId consumer_id{};
+        if (with_tail_consumer) {
+            CoreTaskArgs c_args;
+            c_args.add_input(pre1_ref);
+            c_args.add_output(output);
+            TaskId g0_id = g0.task_id();
+            c_args.set_dependencies(&g0_id, 1);
+            consumer_id = orch.submit_task(kernels, c_args).task_id();
+            ASSERT_TRUE(consumer_id.is_valid());
+        }
+
+        for (int i = 0; i < 256; ++i)
+            ASSERT_TRUE(orch.submit_task(kernels, prod_args).task_id().is_valid());
+
+        auto g1 = orch.submit_task(kernels, g_args);
+        ASSERT_TRUE(g1.task_id().is_valid());
+        orch.end_scope();
+
+        // Reserve tail-allocated execution storage for both Graph shells and one shared packed output range.
+        void *g0_exec_base = nullptr;
+        void *g0_exec_end = nullptr;
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        void *shared_base = nullptr;
+        void *shared_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g0_exec_base, &g0_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &shared_base, &shared_end)
+        );
+
+        auto &g0_entry = orch.sm_header->tasks.storage_at(g0.task_id().local_id());
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        g0_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g0_exec_base);
+        g0_entry.task.graph_execution_bytes = kBufferBytes;
+        g0_entry.task.packed_buffer_base = shared_base;
+        g0_entry.task.packed_buffer_end = shared_end;
+
+        auto &g1_entry = orch.sm_header->tasks.storage_at(g1.task_id().local_id());
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+        g1_entry.task.packed_buffer_base = shared_base;
+        g1_entry.task.packed_buffer_end = shared_end;
+
+        if (with_tail_consumer) {
+            auto &c_entry = orch.sm_header->tasks.storage_at(consumer_id.local_id());
+            c_entry.payload.tensor_data()[0].buffer.addr = reinterpret_cast<uint64_t>(shared_base) + 64;
+            c_entry.payload.tensor_data()[0].owner_task_id = g0.task_id();
+        }
+
+        simpler::hbg::HeapPlanOptions options;
+        options.max_conflict_checks = budget;
+        simpler::hbg::HeapPlanStats stats;
+        PlanAllocations allocations{0, 0, false, false};
+        bool planned = false;
+        {
+            plan_allocations = &allocations;
+            RAIIScopeGuard stop([] {
+                plan_allocations = nullptr;
+            });
+            planned =
+                simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats);
+        }
+        ASSERT_TRUE(planned);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes - kBufferBytes);
+        const auto &pre0_st = orch.sm_header->tasks.storage_at(pre0.task_id().local_id());
+        const auto &pre1_st = orch.sm_header->tasks.storage_at(pre1.task_id().local_id());
+        EXPECT_EQ(pre0_st.payload.tensor_data()[0].buffer.addr, pre1_st.payload.tensor_data()[0].buffer.addr);
+        EXPECT_EQ(g0_entry.task.packed_buffer_base, g1_entry.task.packed_buffer_base);
+        EXPECT_EQ(g0_entry.task.packed_buffer_end, g1_entry.task.packed_buffer_end);
+        EXPECT_EQ(g0_entry.payload.tensor_data()[0].buffer.addr, pre1_st.payload.tensor_data()[0].buffer.addr);
+        EXPECT_EQ(g1_entry.payload.tensor_data()[0].buffer.addr, pre1_st.payload.tensor_data()[0].buffer.addr);
+        if (with_tail_consumer) {
+            const auto &c_entry = orch.sm_header->tasks.storage_at(consumer_id.local_id());
+            EXPECT_EQ(
+                c_entry.payload.tensor_data()[0].buffer.addr,
+                reinterpret_cast<uint64_t>(g0_entry.task.packed_buffer_base) + 64
+            );
+        }
+        if (alloc_out != nullptr) *alloc_out = allocations.count;
+    };
+
+    // Speculative Pass-1 hit path (no tail-output tensor references).
+    run_graph_bind(false, base_budget, false, nullptr);
+    size_t allocs = 999;
+    run_graph_bind(false, base_budget, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
+
+    // Non-speculative Pass-1 hit path (ordinary consumer reads Graph's tail-allocated output).
+    run_graph_bind(true, base_budget + 1, false, nullptr);
+    allocs = 999;
+    run_graph_bind(true, base_budget + 1, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
+}
