@@ -40,3 +40,5 @@ RoPE values before quantization. Its heads cover positive and negative
 E2M1 ties, both immediate BF16 neighbors, and an all-zero head.
 The [C2 writeback case](../c2_cache_writeback/tensor-shapes.md) consumes
 the same views with a real retrieval scan.
+
+C2 Full uses fused Q with FP32 rotation inputs and ABI mode 3. The fused K history uses `rope-mxfp4-fused-k-v1`. Rebuild history from the original keys when switching from the standalone quantization basis.

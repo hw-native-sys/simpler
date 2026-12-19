@@ -10,7 +10,17 @@
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import retrieval
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import fused_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+
+CASES = (
+    "fixed_batch",
+    "cross_page_top512",
+    "history_128k",
+    "key_midpoints_and_top512_ties",
+    "score_rounding_top512",
+    "ratio_one_history_16401",
+)
 
 
 def key_midpoint_projection():
@@ -48,7 +58,9 @@ def _fixture(case):
 
 def make_inputs(case):
     inputs = _fixture(case)
-    inputs["read_only_cache"] = retrieval.reference_cache(inputs, inputs["ratio"])
+    inputs["read_only_cache"] = fused_index_cache(
+        inputs["latent"], inputs["start"], inputs["ratio"], inputs, inputs["history"]
+    )
     return inputs
 
 

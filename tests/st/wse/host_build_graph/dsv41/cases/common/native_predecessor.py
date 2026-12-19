@@ -77,7 +77,13 @@ def _compare(layer, case, actual, expected, records, references, provenance):
 
 def _index_output_owners(layer, case):
     """Reconstruct the full source observation set without reading an archive."""
-    cases = {"l2_c2_full": 2, "with_engram": 14, "l20_c1_full": 20, "l24_c1_reindex": 24}
+    cases = {
+        "l2_c2_full": 2,
+        "with_engram": 14,
+        "cross_page_top512": 2,
+        "l20_c1_full": 20,
+        "l24_c1_reindex": 24,
+    }
     if cases.get(case) != layer:
         raise ValueError("native predecessor case and source layer differ")
     tokens = list(range(8))
@@ -101,6 +107,7 @@ def _index_output_owners(layer, case):
             owners["cand_pool"] = list(range(120))
         else:
             owners["c2_state"] = tokens
+            owners["attention_out"] = list(range(80))
     if case == "with_engram":
         owners["engram_y"] = list(range(80))
     capacity = route_capacity(slot_rows())
@@ -123,7 +130,7 @@ def _location(name, rank, experts):
     if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
         child, row, column = coordinate(rank)
         return child, row * COLUMNS + column
-    if name in ("c2_state", "engram_y"):
+    if name in ("c2_state", "engram_y", "attention_out"):
         return rank % 4, rank // 4
     if name == "compressed_pool":
         return 0, 0
@@ -157,7 +164,7 @@ def _validate_index_records(layer, case, records, expected, topology):
     for name, ranks in owners.items():
         record = records[name]
         value = expected[name]
-        dtype = "bf16" if name.endswith("_result") or name == "engram_y" else value.dtype.str
+        dtype = "bf16" if name.endswith("_result") or name in ("engram_y", "attention_out") else value.dtype.str
         if (
             record["reference"] != f"reference/{name}.npy"
             or len(value) != len(ranks)

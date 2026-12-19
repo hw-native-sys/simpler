@@ -157,8 +157,23 @@ __attribute__((noinline)) void project_qb_rope(
         }
     }
 
+#ifdef DSV41_C2_FUSED_Q
+    // Keep the projection in FP32 across the gather. The receiver materializes
+    // each complete head, so the two 32-channel halves can rotate together.
+    const int row = get_thread_idx() * 16;
+    if (row < end && row >= begin) {
+        using Rows = VecTileM16<float, 16, 64, DYNAMIC, 64>;
+        Rows valid(end - row < 16 ? end - row : 16);
+        valid.data() = result.data();
+        global_tensor<float, RowMajor<16, DYNAMIC>> dest(
+            reinterpret_cast<float *>(out) + row * output_stride + channel, 16, 64, output_stride
+        );
+        TSTORE(dest, valid);
+    }
+#else
     // No intermediate projection store/reload or PE redistribution before RoPE.
     rope_q_tile(result, out, sine, cosine, get_thread_idx() * 16, begin, end, channel, output_stride);
+#endif
 }
 
 }  // namespace dsv41_q_path

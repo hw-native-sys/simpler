@@ -11,6 +11,7 @@
 
 import numpy as np
 
+from .cann_hc import RMS_NORM_EPS
 from .numerics import bf16, mx_decode
 
 TOKENS, STREAMS, HIDDEN = 8, 4, 5120
@@ -130,7 +131,7 @@ def reference(inputs):
     x = bf16(inputs["x"])
     key = kv[:, : STREAMS * HIDDEN].reshape(TOKENS, STREAMS, HIDDEN)
     value = kv[:, STREAMS * HIDDEN :]
-    rms_eps = np.float32(1e-20)
+    rms_eps = np.float32(RMS_NORM_EPS)
     gate_clamp = np.float32(1e-6)
     inv_hidden = np.float32(1 / HIDDEN)
     score = gate_sum(x * inputs["gate_weight"] * key)

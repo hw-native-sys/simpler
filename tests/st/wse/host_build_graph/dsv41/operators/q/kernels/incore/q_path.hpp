@@ -41,11 +41,17 @@ __attribute__((always_inline)) inline void quant_group32_tile(
     using R = Tile<Location::Vec, __bf16, Rows, 32, Layout, VR, 1>;
     using C = Tile<Location::Vec, float, Rows, 32 / Rows, Layout, VR, 1>;
     X absolute_values;
-    R reduced;
     C amax, scale_fp32, temporary, bit_constant, inverse_scale;
     TABS(absolute_values, x);
-    TROWMAX(reduced, absolute_values);
-    TCVT(amax, reduced);
+    if constexpr (__is_same(typename X::DType, float)) {
+        Tile<Location::Vec, float, Rows, 32, Layout, VR, 1> peak;
+        TROWMAX(peak, absolute_values);
+        TROWEXPAND(amax, peak);
+    } else {
+        R reduced;
+        TROWMAX(reduced, absolute_values);
+        TCVT(amax, reduced);
+    }
     using Bits = Tile<Location::Vec, uint32_t, Rows, 32 / Rows, Layout, VR, 1>;
     Bits amax_bits, scale_bits, temporary_bits, constant_bits, inverse_scale_bits;
     TMOV(amax_bits, reinterpret_tile<uint32_t>(amax));
@@ -89,16 +95,33 @@ __attribute__((always_inline)) inline void quant_group32_tile(
     TEXPANDS(constant_bits, 0x7f000000u);
     TSUB(inverse_scale_bits, constant_bits, scale_bits);
     F values;
-    TCVT(values, x);
+    if constexpr (__is_same(typename X::DType, float)) values.data() = x.data();
+    else TCVT(values, x);
     TMOV(inverse_scale, reinterpret_tile<float>(inverse_scale_bits));
     TROWEXPANDMUL(values, values, inverse_scale);
     if constexpr (!FP8 && Standalone) {
         F zero, original;
         PredicateTile<F> flag;
-        TCVT(original, x);
+        if constexpr (__is_same(typename X::DType, float)) original.data() = x.data();
+        else TCVT(original, x);
         TEXPANDS(zero, 0.f);
         TCMPS<CmpMode::EQ>(flag, original, 0.f);
         TSEL(values, flag, zero, values);
+        if constexpr (__is_same(typename X::DType, float)) {
+            // Fused Q rounds E2M1 ties away from zero. Only the four ties
+            // whose lower code is even need correction before native RNE.
+            F magnitude, adjusted;
+            TABS(magnitude, values);
+            TMULS(adjusted, values, 0x1.000002p0f);
+            TCMPS<CmpMode::EQ>(flag, magnitude, 0.25f);
+            TSEL(values, flag, adjusted, values);
+            TCMPS<CmpMode::EQ>(flag, magnitude, 1.25f);
+            TSEL(values, flag, adjusted, values);
+            TCMPS<CmpMode::EQ>(flag, magnitude, 2.5f);
+            TSEL(values, flag, adjusted, values);
+            TCMPS<CmpMode::EQ>(flag, magnitude, 5.f);
+            TSEL(values, flag, adjusted, values);
+        }
     }
     if constexpr (FP8) {
         using O = Tile<Location::Vec, __fp8_e4m3, Rows, 32, Layout, VR, 32>;
@@ -108,6 +131,43 @@ __attribute__((always_inline)) inline void quant_group32_tile(
         convert_store_rows<PayloadStride, O>(reinterpret_cast<__fp4_e2m1x2 *>(payload), values, output_rows);
     }
 }
+#ifdef DSV41_C2_FUSED_Q
+inline void quantize_fused_q(uint8_t *records, float *input, int heads, float *sine, float *cosine) {
+    using F = VecTileM32<float, 32, 32, 1, 32>;
+    using Row = global_tensor<float, RowMajor<1, 32>>;
+    // Hoist query-invariant trig tables out of the head loop and load each
+    // tail half once per head to avoid redundant SRAM reads.
+    F s0, s1, c0, c1;
+    Row sn0(sine), sn1(sine + 32), cs0(cosine), cs1(cosine + 32);
+    TLOAD(s0, sn0);
+    TLOAD(s1, sn1);
+    TLOAD(c0, cs0);
+    TLOAD(c1, cs1);
+    for (int head = get_thread_idx(); head < heads; head += 4) {
+        auto *src = input + head * 128;
+        auto *dst = records + head * 68;
+        for (int group = 0; group < 2; ++group) {
+            F values;
+            Row row(src + group * 32);
+            TLOAD(values, row);
+            quant_group32_tile<false>(values, dst + group * 16, dst + 64 + group);
+        }
+        F g2, g3, rot2, rot3, cross;
+        Row r2(src + 64), r3(src + 96);
+        TLOAD(g2, r2);
+        TLOAD(g3, r3);
+        TMUL(rot2, g2, c0);
+        TMUL(cross, g3, s0);
+        TSUB(rot2, rot2, cross);
+        quant_group32_tile<false>(rot2, dst + 32, dst + 66);
+        TMUL(rot3, g3, c1);
+        TMUL(cross, g2, s1);
+        TADD(rot3, rot3, cross);
+        quant_group32_tile<false>(rot3, dst + 48, dst + 67);
+    }
+}
+#endif
+
 inline void quantize_roped_q(uint8_t *records, __bf16 *input, int heads) {
     using Group = VecTileM32<__bf16, 32, 32, 1, 32>;
     for (int head = get_thread_idx(); head < heads; head += 4) {

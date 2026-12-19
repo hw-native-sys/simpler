@@ -14,14 +14,14 @@ def fp4_pack(x, branch=None):
     grouped = x.reshape(*x.shape[:-1], -1, 32)
     peak = np.maximum(np.max(abs(grouped), axis=-1), np.float32(6 * np.finfo("f4").tiny))
     exponent = np.ceil(np.log2(peak.astype("f8") / 6)).astype("i4")
-    if branch == "q":
+    if branch in ("q", "fused_q"):
         exponent = np.where(np.all(grouped == 0, axis=-1), 0, exponent)
     reduced = grouped / np.exp2(exponent).astype("f4")[..., None]
-    if branch == "q":
+    if branch in ("q", "fused_q"):
         reduced = np.where(grouped == 0, np.float32(0), reduced)
-    if branch == "k":
+    if branch in ("k", "fused_q"):
         cutoffs = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], dtype="f4")
-        n = np.searchsorted(cutoffs, np.abs(reduced), side="left").astype("u1")
+        n = np.searchsorted(cutoffs, np.abs(reduced), side="left" if branch == "k" else "right").astype("u1")
         n = (n | ((reduced < 0).astype("u1") << 3)).reshape(x.shape)
         return np.concatenate((n[..., ::2] | (n[..., 1::2] << 4), (exponent + 127).astype("u1")), axis=-1)
     levels = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], "f4")

@@ -21,17 +21,19 @@ from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deplo
 
 
 class Compiler(KernelCompiler):
-    def __init__(self, platform, *, k_postprocess="single_pe_sram"):
+    def __init__(self, platform, *, k_postprocess="single_pe_sram", fused_k=False):
         super().__init__(platform)
         if k_postprocess not in ("single_pe_sram", "four_pe"):
             raise ValueError("K postprocess must be single_pe_sram or four_pe")
         self.k_postprocess = k_postprocess
+        self.fused_k = fused_k
 
     def _sim_incore_compile_flags(self, core_type):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
             *(["-DDSV41_K_SINGLE_PE_SRAM"] if self.k_postprocess == "single_pe_sram" else []),
+            *(["-DDSV41_C2_FUSED_K"] if self.fused_k else []),
         ]
 
 
@@ -55,10 +57,10 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", fused_k=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform, k_postprocess=k_postprocess)
+    compiler = Compiler(platform, k_postprocess=k_postprocess, fused_k=fused_k)
     binaries = []
     binaries.append(
         CoreCallable.build(

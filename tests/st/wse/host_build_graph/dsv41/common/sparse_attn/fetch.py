@@ -51,7 +51,7 @@ class Program:
         return handles
 
 
-def build_program(work_dir, *, pto_isa_root=None, gather=False):
+def build_program(work_dir, *, pto_isa_root=None, gather=False, c2_reuse_mla=False):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).parent
@@ -75,7 +75,7 @@ def build_program(work_dir, *, pto_isa_root=None, gather=False):
         ),
         children=[(56, core)],
     )
-    attention = build_attention(work_dir / "attention", pto_isa_root=pto_isa_root)
+    attention = build_attention(work_dir / "attention", pto_isa_root=pto_isa_root, c2_reuse_mla=c2_reuse_mla)
     selection = None
     if gather:
         selection = exchange.build(
@@ -391,6 +391,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
             bindings[key] = dict(
                 query=fields["query"].tensor(shapes=(32 if compact else 128, 512), dtype=DataType.BFLOAT16),
                 query_compact=compact,
+                has_selection=1,
                 chained=True,
                 window=fields["window"].tensor(shapes=(256, 544)),
                 sink=fields["sink"].tensor(shapes=(32,), dtype=DataType.FLOAT32),

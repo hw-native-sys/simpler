@@ -25,6 +25,8 @@ from tests.st.wse.host_build_graph.dsv41.operators.q import program as q_program
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import (
     GUARD,
     NATIVE_FIELDS,
+    Q_DIRECT,
+    Q_HADAMARD,
     pack_initial_states,
     placement_of,
 )
@@ -71,30 +73,33 @@ def hadamard(options):
 
 def index_quant_mode(options):
     """2: direct post-RoPE MXFP4. 0: explicit normalized-Hadamard experiment."""
-    return 0 if "li_hadamard_transpose" in options or options.get("index_transform") == "hadamard" else 2
+    return (
+        Q_HADAMARD if "li_hadamard_transpose" in options or options.get("index_transform") == "hadamard" else Q_DIRECT
+    )
 
 
 def index_transform_operand(options):
-    return hadamard(options) if index_quant_mode(options) == 0 else np.zeros((128, 128), "<u2")
+    return hadamard(options) if index_quant_mode(options) == Q_HADAMARD else np.zeros((128, 128), "<u2")
 
 
 def index_cache_basis(options):
     """Version the on-device representation, independently of page placement."""
-    if index_quant_mode(options) == 2:
-        return "rope-mxfp4-rne-v1"
+    if index_quant_mode(options) == Q_DIRECT:
+        return "rope-mxfp4-fused-k-v1" if options.get("index_ratio") == 2 else "rope-mxfp4-rne-v1"
     return "normalized-hadamard-fp4-v1:" + hashlib.sha256(hadamard(options).tobytes()).hexdigest()
 
 
 def require_index_cache_basis(basis, options):
-    if basis != index_cache_basis(options):
-        raise ValueError("index K history must be rebuilt with the same quantization basis as Indexer Q")
+    expected = index_cache_basis(options)
+    if basis != expected:
+        raise ValueError(f"index K history must be rebuilt for {expected} (received {basis!r})")
 
 
 def linked_inputs(inputs, front, options):
     return dict(inputs, qr_source=front["qr_source"], weight_source=front["weight_source"], options=options)
 
 
-def make_qw_inputs(inputs, cores):
+def make_qw_inputs(inputs, cores, *, fused_q=False):
     """Adapt the eight-token Q/W model operands or the standalone logical fixture."""
     chained = "qr_source" in inputs
     if chained != ("weight_source" in inputs):
@@ -122,7 +127,7 @@ def make_qw_inputs(inputs, cores):
     cosine[:8] = np.repeat(cos_sin[:, :, 0], 2, axis=1)
     options = inputs.get("options", {})
     mode = index_quant_mode(options)
-    sine[8, 0] = HADAMARD_SCALE if mode == 0 else 1
+    sine[8, 0] = HADAMARD_SCALE if mode == Q_HADAMARD else 1
     weights, scales = zip(*inputs["qweights"], strict=True)
     q = dict(
         plan=plan,
@@ -135,6 +140,7 @@ def make_qw_inputs(inputs, cores):
         sine=sine,
         cosine=cosine,
         hadamard_transpose=index_transform_operand(options),
+        fused_q=fused_q,
     )
     if chained:
         q["qr_source"] = inputs["qr_source"]
