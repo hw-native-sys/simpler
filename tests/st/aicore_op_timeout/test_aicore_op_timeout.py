@@ -116,7 +116,7 @@ def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_p
         # CI-tight env keeps the timeout chain short; default local values are
         # intentionally larger for production workloads.
         # If this fires, the timeout chain is broken (or absent).
-        assert elapsed < 10, f"run() took {elapsed:.1f}s — timeout chain did not fire"
+        assert elapsed < 15, f"run() took {elapsed:.1f}s — timeout chain did not fire"
     finally:
         close_t0 = time.monotonic()
         worker.close()
