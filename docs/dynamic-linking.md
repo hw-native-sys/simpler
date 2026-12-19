@@ -61,8 +61,11 @@ AICore remains a CANN-registered binary blob.
 ### Host Runtime SO: `RTLD_NOW | RTLD_LOCAL`
 
 `RuntimeModule` owns one dynamic-loader reference. Its required symbol lookup
-throws on a missing export; optional lookup returns null. Existing C symbols
-and their required/optional policies are unchanged.
+throws on a missing export. Optional lookup returns null. Build and deploy
+`_task_interface` and the host runtime libraries from the same Simpler
+revision. Both Program and Kernel initialization resolve the required
+exports before creating a device context. A loader that requires an export
+absent from its runtime fails at this step in either mode.
 
 The runtime stays local so identically named entries in TMR and HBG do not
 interpose on each other. Simulation's process-wide `libcpu_sim_context.so`
@@ -550,9 +553,8 @@ ChipWorker.init(device_id, bins)                       # Python wrapper
            simpler_unregister_callable, get_pipeline_contract,
            supports_concurrent_native_prepare_ctx,
            get_arena_bank_gm_heap_base_ctx, get_retained_temp_addr_ctx,
-           finalize_device, simpler_kernel_mode_supported,
-           simpler_kernel_mode_init, simpler_kernel_mode_prepare_callable,
-           simpler_kernel_mode_launch
+           finalize_device, simpler_kernel_mode_init,
+           simpler_kernel_mode_prepare_callable
     dlsym optional versioned registration entry; absence is a capability
            verdict, not a stale build:
            simpler_register_callable_v2

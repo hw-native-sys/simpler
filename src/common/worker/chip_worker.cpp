@@ -494,21 +494,8 @@ void ChipWorker::init(
             execution_environment_releasable_fn_ =
                 module->required<ExecutionEnvironmentReleasableFn>("simpler_execution_environment_releasable_ctx");
         }
-        // ACL lifecycle + comm_* + the required kernel-mode entries are part of
-        // the uniform host_runtime.so ABI. Every platform runtime exports all of
-        // them — a runtime without a real backend (today: a5 for comm) ships
-        // not-supported stubs rather than omitting the symbols, so these groups
-        // resolve unconditionally and never half-load. The versioned
-        // registration entries below are optional on purpose.
-        //
-        // simpler_kernel_mode_supported does not answer which runtime has a
-        // kernel backend: it answers whether kernel-mode launches are
-        // available, and stays zero while simpler_kernel_mode_launch is a
-        // rejecting stub — so it is zero on a runtime that can already
-        // establish a kernel context. The runtime-capability question is
-        // answered by simpler_kernel_mode_init, which refuses with
-        // PTO_RUNTIME_ERR_UNSUPPORTED and establishes nothing when its runtime
-        // cannot size kernel resources. Neither gates symbol resolution.
+        // Every runtime exports the required lifecycle entries. A runtime
+        // without caller streams reports UNSUPPORTED at kernel initialization.
         ensure_acl_ready_fn_ = module->required<EnsureAclReadyFn>("ensure_acl_ready_ctx");
         create_comm_stream_fn_ = module->required<CreateCommStreamFn>("create_comm_stream_ctx");
         destroy_comm_stream_fn_ = module->required<DestroyCommStreamFn>("destroy_comm_stream_ctx");
@@ -573,9 +560,7 @@ void ChipWorker::init(
         // Validate the complete Kernel API before creating a context. After init,
         // both modes use the common callable registration and launch paths.
         kernel_init_fn = module->required<decltype(kernel_init_fn)>("simpler_kernel_mode_init");
-        module->required<decltype(&simpler_kernel_mode_supported)>("simpler_kernel_mode_supported");
         module->required<decltype(&simpler_kernel_mode_prepare_callable)>("simpler_kernel_mode_prepare_callable");
-        module->required<decltype(&simpler_kernel_mode_launch)>("simpler_kernel_mode_launch");
     } catch (...) {
         throw;
     }

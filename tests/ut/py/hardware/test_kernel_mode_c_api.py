@@ -413,8 +413,6 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
     lib.finalize_device.restype = ctypes.c_int
     lib.committed_device_memory_ctx.argtypes = [ctypes.c_void_p]
     lib.committed_device_memory_ctx.restype = ctypes.c_size_t
-    lib.simpler_kernel_mode_supported.argtypes = [ctypes.c_void_p]
-    lib.simpler_kernel_mode_supported.restype = ctypes.c_int
     lib.simpler_kernel_mode_init.argtypes = [
         ctypes.c_void_p, ctypes.c_int,
         ctypes.c_char_p, ctypes.c_size_t,
@@ -437,8 +435,6 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int32),
     ]
     lib.simpler_register_callable_v2.restype = ctypes.c_int
-    lib.simpler_kernel_mode_launch.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
-    lib.simpler_kernel_mode_launch.restype = ctypes.c_int
     lib.simpler_init.argtypes = [
         ctypes.c_void_p, ctypes.c_int,
         ctypes.c_char_p, ctypes.c_size_t,
@@ -752,23 +748,19 @@ def _check_prepare_reuse(lib, ctx, arch, runtime, *, close=True):
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _SIM_CASES)
-def test_kernel_entries_reject_a_context_with_no_kernel_claim(arch: str, runtime: str):
+def test_kernel_prepare_rejects_a_context_with_no_kernel_claim(arch: str, runtime: str):
     """Structurally valid calls on a context that never claimed kernel mode
     are an ordering error, not an argument error."""
     lib = _load(arch, "sim", runtime)
     image = _minimal_callable_image()
-    stream = ctypes.byref((ctypes.c_uint8 * 8)())
     ctx = lib.create_device_context()
     assert ctx
     try:
-        assert lib.simpler_kernel_mode_supported(ctx) == 0
         assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == PTO_RUNTIME_ERR_INVALID_STATE
-        assert lib.simpler_kernel_mode_launch(ctx, 0, image, stream) == PTO_RUNTIME_ERR_INVALID_STATE
         # An out-of-range callable id and a truncated image are argument
         # errors, so the structural checks run before the ordering one.
         assert lib.simpler_kernel_mode_prepare_callable(ctx, -1, image, len(image)) == PTO_RUNTIME_ERR_INVALID_ARGUMENT
         assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, 1) == PTO_RUNTIME_ERR_INVALID_ARGUMENT
-        assert lib.simpler_kernel_mode_launch(ctx, 0, image, None) == PTO_RUNTIME_ERR_INVALID_ARGUMENT
     finally:
         lib.destroy_device_context(ctx)
 
@@ -2097,7 +2089,6 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
             committed = lib.committed_device_memory_ctx(ctx)
             assert lib.finalize_device(ctx) == PTO_RUNTIME_ERR_INVALID_STATE
             assert lib.committed_device_memory_ctx(ctx) == committed
-        assert lib.simpler_kernel_mode_supported(ctx) == 0
         if release_failure:
             faults.set_binding_release_result(release_function, -4324)
             if runtime == "host_build_graph":

@@ -33,9 +33,7 @@
  *                   simpler_unregister_callable,
  *                   get_aicpu_dlopen_count, get_host_dlopen_count,
  *                   get_run_stream_set_create_count
- *   - kernel mode:  simpler_kernel_mode_supported, simpler_kernel_mode_init,
- *                   simpler_kernel_mode_prepare_callable,
- *                   simpler_kernel_mode_launch
+ *   - kernel mode:  simpler_kernel_mode_init, simpler_kernel_mode_prepare_callable
  *   - pipeline:     get_pipeline_contract,
  *                   supports_concurrent_native_prepare_ctx,
  *                   supports_joined_native_launch_ctx,
@@ -1090,8 +1088,7 @@ int simpler_run(
  * must be DEVICE/NONE or HOST/NONE; host tensor consumption is supported only
  * by a host-orchestrating runtime. No implicit tensor transfer is performed.
  * This preparation can allocate and synchronously publish metadata and must
- * run outside capture. Borrowed execution requires simpler_launch_run_on_stream;
- * the legacy simpler_kernel_mode_launch entry remains unsupported.
+ * run outside capture. Borrowed execution requires simpler_launch_run_on_stream.
  *
  * A clean failed preparation writes a host-only release marker into the
  * destroyed carrier. Only the same context and storage can consume it, once,
@@ -1480,7 +1477,7 @@ size_t get_scheduler_mode_publish_count(DeviceContextHandle ctx);
 int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
 
 /* ===========================================================================
- * Kernel-mode lifecycle (four entries + finalize_device)
+ * Kernel-mode lifecycle
  *
  * A context has one of two execution modes for its whole lifetime, decided by
  * which init entry runs first. simpler_init latches program mode — the
@@ -1495,7 +1492,7 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * stream. Partial enqueue cleanup
  * may synchronize the bound caller and private streams to prove references are
  * consumed. The caller retains a recorded run through all model uses before
- * finalization. The legacy simpler_kernel_mode_launch entry is unsupported.
+ * finalization.
  *
  * Identity is a write-once property of the context, not a state that evolves:
  * ExecutionModeLatch on the platform runner holds it, the first init entry to
@@ -1521,15 +1518,10 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * Caller-owned runs retain the backing named by their prepared resources until
  * finalization, including while recorded models can still use those addresses.
  *
- * Every host_runtime.so exports all four entries below, so a consumer resolves
- * them unconditionally like the rest of the uniform ABI; supported answers the
- * capability question at call time rather than gating symbol resolution.
- * Variants without kernel-mode support
- * export stubs that run the same structural validation and then refuse —
- * supported returns 0, init reports PTO_RUNTIME_ERR_UNSUPPORTED, and
- * prepare_callable and launch report PTO_RUNTIME_ERR_INVALID_STATE because
- * no kernel context is live. The fifth lifecycle entry is the existing
- * finalize_device(): in kernel mode it releases only context-owned resources
+ * Every host_runtime.so exports both entries. Simulators validate arguments
+ * before returning PTO_RUNTIME_ERR_UNSUPPORTED from init. Without a live
+ * kernel context, callable preparation returns PTO_RUNTIME_ERR_INVALID_STATE.
+ * In kernel mode finalize_device() releases only context-owned resources
  * and never resets the device or finalizes ACL. device_id_ records which
  * device a context is on rather than a claim on it, so a kernel context
  * reaches that teardown path; the platform finalize() skips the per-thread
@@ -1542,28 +1534,6 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * The caller stream is explicit and borrowed: a native execution retains its
  * handle through finalization, and simpler never destroys it.
  * =========================================================================== */
-
-/**
- * Return nonzero when this runtime can execute kernel-mode launches.
- *
- * Launches, not resources: it stays zero while simpler_kernel_mode_launch is a
- * rejecting stub, including on a runtime whose simpler_kernel_mode_init already
- * establishes a kernel context. Both onboard runtimes support initialization
- * and the shared native eager path via simpler_launch_run_on_stream. This
- * legacy capability bit does not advertise that native entry. Simulated
- * components refuse kernel init
- * with PTO_RUNTIME_ERR_UNSUPPORTED and establish nothing.
- *
- * This is the capability question a caller asks before choosing between the
- * legacy kernel-mode entries and the shared native-run family. It is callable
- * on a context that create_device_context() has returned but that no init has
- * touched; at that point the context exists but names no device —
- * create_device_context() takes no device and device_id_ is still unset — so an
- * implementation must answer from the runtime build alone, never from init
- * state or device identity. `ctx` is accepted for signature symmetry with the
- * rest of the family and must not be dereferenced for a device.
- */
-int simpler_kernel_mode_supported(DeviceContextHandle ctx);
 
 /**
  * Initialize a kernel-mode context on the caller's already-current device.
@@ -1594,9 +1564,6 @@ int simpler_kernel_mode_supported(DeviceContextHandle ctx);
  * Simulated variants return PTO_RUNTIME_ERR_UNSUPPORTED and establish nothing.
  * Both onboard runtimes retain the validated capacities and resource
  * contract. HBG determines per-run image sizes at bind time.
- *
- * Success establishes the context's cold-path resources and latches kernel
- * mode. Check simpler_kernel_mode_supported() for launch support.
  */
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
@@ -1626,12 +1593,6 @@ int simpler_kernel_mode_init(
 int simpler_kernel_mode_prepare_callable(
     DeviceContextHandle ctx, int32_t callable_id, const void *callable, size_t callable_size
 );
-
-/**
- * Reserved legacy single-call entry; currently a rejecting stub.
- * Native callers use the prepared-run and caller-stream entries above.
- */
-int simpler_kernel_mode_launch(DeviceContextHandle ctx, int32_t callable_id, const void *args, void *caller_stream);
 
 #ifdef __cplusplus
 }
