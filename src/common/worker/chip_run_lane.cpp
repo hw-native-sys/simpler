@@ -1096,6 +1096,63 @@ struct ChipRunLaneState {
             launch_ready_prefix();
             return true;
         }
+        // If the front run is already launched, poll its completion BEFORE
+        // preparing queued successors so an already-finished inv=k retires
+        // immediately instead of blocking behind inv=k+1's host bind.
+        if (target->phase == ChipRunState::Phase::LAUNCHED) {
+            target->observation_started = target->observation_started || observation_requested;
+            try {
+                const bool complete = target->observation_started ?
+                                          worker->progress_native_run_observation(target->native_run) :
+                                          worker->poll_native_run(target->native_run);
+                if (complete) {
+                    retire_execution(target, waiting_for_target);
+                    launch_ready_prefix();
+                    return true;
+                }
+            } catch (...) {
+                const std::exception_ptr poll_error = std::current_exception();
+                if (defer_cleanup && target->owner == ChipRunOwner::Lane) {
+                    // Keep the carrier and borrows live. Poison prevents later launches
+                    // until a direct observer, unbounded waiter or drain can finish it.
+                    if (target->error == nullptr) target->error = poll_error;
+                    poison_with(target, target->error);
+                    target->poll_cleanup_pending = true;
+                    return false;
+                }
+                if (target->observation_started) {
+                    // Observation failure is not a last-use proof. Preserve the
+                    // runtime verdict and suppress HOST delivery before cleanup.
+                    if (target->error == nullptr) target->error = poll_error;
+                    poison_with(target, target->error);
+                    if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
+                    finish(target);
+                    launch_ready_prefix();
+                    return true;
+                }
+                if (target->owner == ChipRunOwner::FrameworkObserver) {
+                    if (target->error == nullptr) target->error = poll_error;
+                    poison_with(target, target->error);
+                    std::rethrow_exception(target->error);
+                }
+                // Withhold outputs before cleanup, but let a native error take precedence over the poll error.
+                worker->withhold_native_run_outputs(target->native_run);
+                finish(target);
+                if (target->error == nullptr) target->error = poll_error;
+                poison_with(target, target->error);
+                launch_ready_prefix();
+                return true;
+            }
+            // target is still executing on device: overlap queued successor bind
+            // with target's remaining device execution.
+            prepare_queued_successors();
+            if (target->phase == ChipRunState::Phase::TERMINAL) {
+                launch_ready_prefix();
+                return true;
+            }
+            return false;
+        }
+
         // Whatever the target is: a launch just now may have made the run behind the newly
         // launched one eligible, and that run is judged against its own predecessor rather than
         // against the front.
@@ -1104,50 +1161,7 @@ struct ChipRunLaneState {
             launch_ready_prefix();
             return true;
         }
-        if (target->phase != ChipRunState::Phase::LAUNCHED) return false;
-
-        target->observation_started = target->observation_started || observation_requested;
-        try {
-            const bool complete = target->observation_started ?
-                                      worker->progress_native_run_observation(target->native_run) :
-                                      worker->poll_native_run(target->native_run);
-            if (!complete) return false;
-        } catch (...) {
-            const std::exception_ptr poll_error = std::current_exception();
-            if (defer_cleanup && target->owner == ChipRunOwner::Lane) {
-                // Keep the carrier and borrows live. Poison prevents later launches
-                // until a direct observer, unbounded waiter or drain can finish it.
-                if (target->error == nullptr) target->error = poll_error;
-                poison_with(target, target->error);
-                target->poll_cleanup_pending = true;
-                return false;
-            }
-            if (target->observation_started) {
-                // Observation failure is not a last-use proof. Preserve the
-                // runtime verdict and suppress HOST delivery before cleanup.
-                if (target->error == nullptr) target->error = poll_error;
-                poison_with(target, target->error);
-                if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
-                finish(target);
-                launch_ready_prefix();
-                return true;
-            }
-            if (target->owner == ChipRunOwner::FrameworkObserver) {
-                if (target->error == nullptr) target->error = poll_error;
-                poison_with(target, target->error);
-                std::rethrow_exception(target->error);
-            }
-            // Withhold outputs before cleanup, but let a native error take precedence over the poll error.
-            worker->withhold_native_run_outputs(target->native_run);
-            finish(target);
-            if (target->error == nullptr) target->error = poll_error;
-            poison_with(target, target->error);
-            launch_ready_prefix();
-            return true;
-        }
-        retire_execution(target, waiting_for_target);
-        launch_ready_prefix();
-        return true;
+        return false;
     }
 
     /**
