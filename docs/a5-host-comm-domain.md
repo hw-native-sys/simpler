@@ -31,6 +31,19 @@ peer. With `workspace_engines=()`, the domain publishes no asynchronous workspac
 descriptors and performs no URMA or SDMA capability query.
 Peer Host writes and `MAPPED | PINNED` registration are outside this contract.
 
+When mapping peer Host windows (`workspace_engines=()`), ranks import peers in
+ring-staggered order (`(rank + step) % nranks`) without per-step barriers to
+disperse initial peer registration targets and reduce concurrent registration
+contention (ranks advance independently, so skew in local preparation or
+registration speed can still cause overlapping targets). For Host windows of at
+least 64 MiB, the host applies advisory `madvise(..., MADV_NOHUGEPAGE)` before
+`aclrtHostRegisterV2` to help reduce transparent-hugepage compaction stalls
+during large multi-rank registration; if the advisory fails, registration still
+proceeds. Host domain allocation logs separate phase durations in milliseconds:
+`local_ms` (`local_prep_ms` and `local_reg_ms`), `peer_wait_ms`, `peer_reg_ms`,
+`peer_import_ms`, `barrier_ms` (plus `urma_init_ms` for URMA domains),
+`upload_ms`, and `total_ms`.
+
 Host-source URMA has passed on Ascend950DT_9581 (UB Host–Device link), including
 CANN 9.3.0 validation for TMR.
 The TMR and HBG tests query the Host–Device link on both allocated

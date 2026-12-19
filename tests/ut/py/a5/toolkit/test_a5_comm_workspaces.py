@@ -222,6 +222,9 @@ def test_host_domain_backing_and_native_failure_ownership(host_resource_binary, 
         "host_mte_context",
         "host_mte_throw",
         "host_mte_unregister",
+        "host_mte_ring",
+        "host_mte_ring_midfail",
+        "host_mte_ring_nohugepage_fail",
     ],
 )
 def test_host_mte_peer_windows_and_failure_ownership(host_resource_binary, scenario):
