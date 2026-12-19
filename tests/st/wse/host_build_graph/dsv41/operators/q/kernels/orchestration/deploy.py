@@ -186,7 +186,7 @@ class Binding:
         kernel = self.inputs.get("kernel_id", 0)
         plan.gather(self.gathers[0])
         for stage, arguments in enumerate(self.arguments, 1):
-            plan.fence()
+            # Only the following gather reads a remote projection result.
             for child, args in enumerate(arguments):
                 plan.chips[child].add(
                     kernel,

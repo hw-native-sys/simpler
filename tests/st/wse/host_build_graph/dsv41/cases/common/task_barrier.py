@@ -11,7 +11,7 @@
 
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
@@ -119,11 +119,25 @@ def _sequence(path, devices, phases, *, groups=None, local_only=False):
                 break
         else:
             raise AssertionError(f"{path} missing {name} on {devices}")
-    if global_stages[-1][0] == "attention":
-        # Fetch and attention share one dispatch with Device-local TaskId edges.
-        global_stages.pop()
-    if not local_only:
-        _ordered(global_stages)
+    # Consumers of a local landing buffer may start before the last
+    # remote receiver finishes. Still check every actual peer transition.
+    local_edges = {
+        ("fetch", "attention"),
+        ("QR delivery", "Q projection"),
+        ("RoPE gather", "Q encoding"),
+        ("normalized-X delivery", "weights projection"),
+        ("latent delivery", "K pipeline"),
+    }
+    for previous, current in zip(global_stages, global_stages[1:]):
+        pair = previous[0], current[0]
+        if pair in local_edges:
+            continue
+        if not local_only or pair in {
+            ("Q projection", "RoPE gather"),
+            ("weights projection", "weights reduction"),
+            ("weights reduction", "weights postprocess"),
+        }:
+            _ordered([previous, current])
     for local in matched.values():
         _ordered(local)
     return path.name, _bounds([pair for group in groups.values() for pair in group])
@@ -173,7 +187,7 @@ def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
     _ordered(stages)
 
 
-def check_native_graph(binding):
+def check_native_graph(binding, *, max_fences):
     """Cross-check the Host node against the four actual Chip graphs."""
     if not binding.config.enable_chip_swimlane or not binding.capture_prefix:
         return {}
@@ -183,10 +197,16 @@ def check_native_graph(binding):
     assert len({(row["run_id"], row["task_slot"], row["callable_digest"]) for row in identities}) == 1
     assert {row["group_index"] for row in identities} == set(range(4))
     assert all(row["group_size"] == 4 for row in identities)
-    counts = {}
+    counts, fences = {}, {}
     for path in dispatch_files(root, "chip_swimlane_records.json"):
         child = json.loads(path.with_name("dispatch_identity.json").read_bytes())["group_index"]
-        tasks = json.loads(path.read_bytes())["tasks"]
+        recording = json.loads(path.read_bytes())
+        tasks = recording["tasks"]
+        if binding.config.enable_chip_swimlane >= 2:
+            # Domain barriers are the only single-PE kernels in these layers.
+            executions = Counter(r["task_id"] for r in recording["pe_records"] if r["kind"] == "KERNEL_BEGIN")
+            assert len(executions) == len(tasks)
+            fences[child] = sum(executions[t["task_id"]] == 1 and t["block_num"] == 1 for t in tasks)
         assert child not in counts
         counts[child] = len(tasks)
         assert len(tasks) == binding.task_ranges["ffn"][child][1]
@@ -195,7 +215,18 @@ def check_native_graph(binding):
             if first < end and first:
                 assert first - 1 in tasks[first]["waits"], (name, child)
     assert set(counts) == set(range(4))
-    return dict(next_level=1, dispatches=len(identities), native_tasks=sum(counts.values()), per_child=counts)
+    rounds = None
+    if fences:
+        assert len(set(fences.values())) == 1
+        rounds = fences[0]
+        assert 0 < rounds <= max_fences, fences
+    return dict(
+        next_level=1,
+        dispatches=len(identities),
+        native_tasks=sum(counts.values()),
+        per_child=counts,
+        domain_rounds=rounds,
+    )
 
 
 def _native_groups(binding):

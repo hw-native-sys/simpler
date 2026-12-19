@@ -36,7 +36,7 @@ class Deployment:
     transport: tuple
     bindings: tuple
     outputs: dict
-    residual: tuple[tensor_transfer.Endpoint, ...]
+    inputs: tuple
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
@@ -62,7 +62,12 @@ class Deployment:
                     arena = (self.addresses[rank] + L.ATTENTION).tensor(
                         shapes=(L.ARENA - L.ATTENTION,), dtype=DataType.UINT8
                     )
-                    tensors = (arena, self.tables[rank], self.transport[child], self.residual[rank].tensor())
+                    tensors = (
+                        arena,
+                        self.tables[rank],
+                        self.transport[child],
+                        *(source.tensor() for source in self.inputs[rank]),
+                    )
                     blocks.append((core, tensors, (phase, rank, self.device_ids[child])))
                 chip.add(phase, blocks, writes=(0, 2), groups=4)
         return plan, dict.fromkeys(phases, program.core)
@@ -135,8 +140,8 @@ def prepare(
             bias=np.fromfile(root / "ffn-hc-950/base.bin", "<f4"),
             gamma=np.fromfile(root / "norm-a3-D105/gamma.bin", "<u2"),
         )
-    residual = [endpoint(rank, L.RESIDUAL, 4096) for rank in range(80)]
-    live, writes, uploads, edges = _prepare_inputs(inputs, endpoint, residual)
+    direct = {"residual": [], "attention": [], "coeff": []}
+    live, writes, uploads, edges = _prepare_inputs(inputs, endpoint, direct)
     for rank in range(80):
         for name, offset, size in [
             ("z", L.Z, 4096),
@@ -175,7 +180,7 @@ def prepare(
         tuple(transport),
         tuple(bindings),
         outputs,
-        tuple(residual),
+        tuple(zip(direct["residual"], direct["attention"], direct["coeff"])),
         cursor,
         tuple(device_ids),
         dependencies=tuple(dependencies),
@@ -187,7 +192,7 @@ def prepare(
     return result
 
 
-def _prepare_inputs(inputs, endpoint, residual):
+def _prepare_inputs(inputs, endpoint, direct):
     live, writes, uploads, edges = [], [], [], []
     # Prepare all input bytes and bindings before writing to the SRAM arena.
     for name, offset, size, shape in (
@@ -214,13 +219,15 @@ def _prepare_inputs(inputs, endpoint, residual):
                 raise ValueError(f"{name}: expected shape {shape}, got {value.shape}")
         for rank in range(80):
             target = endpoint(rank, offset, size)
+            if name in direct:
+                direct[name].append(target)
             if is_resident:
                 source = value[rank]
                 if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
                     raise ValueError(f"{name}: resident field extent differs from the source deployment")
                 live.append((f"{name}[{rank}]", source))
-                if name == "residual" and (source.child, source.core) == (target.child, target.core):
-                    residual[rank] = source
+                if name in direct and (source.child, source.core) == (target.child, target.core):
+                    direct[name][rank] = source
                     continue
                 if host_binding.same_span(source, target):
                     continue

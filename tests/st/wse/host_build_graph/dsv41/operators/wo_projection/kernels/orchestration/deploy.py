@@ -39,6 +39,8 @@ class Deployment:
     transport: tuple
     bindings: tuple
     outputs: dict
+    producer_ranks: tuple
+    activations: tuple
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
@@ -62,8 +64,10 @@ class Deployment:
                     if owner != child:
                         continue
                     arena = self.addresses[rank].tensor(shapes=(L.ARENA,), dtype=DataType.UINT8)
-                    tensors = (arena, self.tables[rank], self.transport[child])
-                    blocks.append((core, tensors, (phase, rank, self.device_ids[child])))
+                    codes, scales = self.activations[rank]
+                    tensors = (arena, self.tables[rank], self.transport[child], codes.tensor(), scales.tensor())
+                    logical = self.producer_ranks[rank] if phase == 101 else rank
+                    blocks.append((core, tensors, (phase, logical, self.device_ids[child])))
                 chip.add(phase, blocks, writes=(0, 2), groups=4)
         return plan, dict.fromkeys(phases, program.core)
 
@@ -100,6 +104,20 @@ class Deployment:
         )
 
 
+def _producer_slots(codes, placement):
+    """Match projection work to WO Input while leaving ReduceScatter owners fixed."""
+    slots = {location: rank for rank, location in enumerate(placement[:64])}
+    if (
+        isinstance(codes, (list, tuple))
+        and len(codes) == 64
+        and all(isinstance(source, tensor_transfer.Endpoint) for source in codes)
+    ):
+        locations = [(source.child, source.core) for source in codes]
+        if set(locations) == slots.keys():
+            return tuple(slots[location] for location in locations)
+    return tuple(range(64))
+
+
 def prepare(  # noqa: PLR0912
     worker,
     inputs,
@@ -126,7 +144,9 @@ def prepare(  # noqa: PLR0912
             if size is not None and size != value.nbytes:
                 raise ValueError("source resident extent differs from declared field")
             target = endpoint(rank, offset, value.nbytes)
-            if value.address.base != target.address.base or value.device_id != target.device_id:
+            if offset in activations[rank]:
+                target = activations[rank][offset]
+            if not host_binding.same_span(value, target):
                 edges.append(tensor_transfer.Edge(value, target))
         else:
             if size is not None and len(value) != size:
@@ -139,6 +159,15 @@ def prepare(  # noqa: PLR0912
             return value["endpoints"]
         return value
 
+    # Only permute the producer phase when the complete cohort can stay in place.
+    # All weight shards and the peer table remain indexed by logical producer.
+    slots = _producer_slots(resident("codes"), placement)
+    producers = list(range(80))
+    for producer, slot in enumerate(slots):
+        producers[slot] = producer
+    activations = [
+        {L.CODES: endpoint(rank, L.CODES, 32768), L.SCALES: endpoint(rank, L.SCALES, 1024)} for rank in range(80)
+    ]
     live, writes = [], []
     # Source input bindings are read-only; private outputs are writable.
     for name, offset, size in [
@@ -154,12 +183,15 @@ def prepare(  # noqa: PLR0912
         if endpoints and len(value) != 64:
             raise ValueError(f"{name}: resident owner count differs from the source deployment")
         for rank in range(64):
-            target = endpoint(rank, offset, size)
+            target = endpoint(slots[rank], offset, size)
             if endpoints:
                 source = value[rank]
                 if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
                     raise ValueError(f"{name}: resident field extent differs from the source deployment")
                 live.append((f"{name}[{rank}]", source))
+                if offset in activations[slots[rank]] and (source.child, source.core) == (target.child, target.core):
+                    activations[slots[rank]][offset] = source
+                    continue
                 if host_binding.same_span(source, target):
                     continue
             writes.append((f"{name}[{rank}]", target))
@@ -184,7 +216,7 @@ def prepare(  # noqa: PLR0912
         ):
             value = resident(name)
             if isinstance(value, (tuple, list)) and value and isinstance(value[0], tensor_transfer.Endpoint):
-                put(rank, offset, value[rank], size)
+                put(slots[rank], offset, value[rank], size)
                 continue
             value = getattr(value, "data", value) if not isinstance(value, np.ndarray) else value
             if name == "codes":
@@ -201,10 +233,10 @@ def prepare(  # noqa: PLR0912
                 payload = np.asarray(value)[:, 128 * rank : 128 * rank + 128, :].transpose(1, 0, 2).copy().tobytes()
             else:
                 payload = np.asarray(value)[2 * rank : 2 * rank + 2].transpose(1, 0, 2).copy().tobytes()
-            put(rank, offset, payload, size)
+            put(slots[rank], offset, payload, size)
     binding = bind_peers(
         worker,
-        [endpoint(r, L.PARTIAL, 8 * 5120 * 4) for r in range(64)],
+        [endpoint(slot, L.PARTIAL, 8 * 5120 * 4) for slot in slots],
         memories,
         consumer_devices=device_ids,
         global_offset=global_offset,
@@ -224,6 +256,8 @@ def prepare(  # noqa: PLR0912
         tuple(transport),
         tuple(bindings),
         outputs,
+        tuple(producers),
+        tuple((a[L.CODES], a[L.SCALES]) for a in activations),
         cursor,
         tuple(device_ids),
         dependencies=tuple(dependencies),

@@ -197,16 +197,15 @@ static void project(
 }
 
 static void project_wo(
-    unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
-    const wse::Group &barrier
+    unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, uint8_t *codes, uint8_t *scales,
+    const peer::Endpoint *endpoints, const wse::Group &barrier
 ) {
     auto lane = peer::mixed_group(arena + layout::PARTIAL, 8 * 5120 * 4, rank % 64, 64, endpoints, device, &barrier);
     auto *partial = reinterpret_cast<float *>(arena + layout::PARTIAL);
     if (phase == 101) {
         if (rank < 64)
             project(
-                pe, reinterpret_cast<dsv41::F8 *>(arena + layout::CODES),
-                reinterpret_cast<dsv41::E8 *>(arena + layout::SCALES),
+                pe, reinterpret_cast<dsv41::F8 *>(codes), reinterpret_cast<dsv41::E8 *>(scales),
                 reinterpret_cast<dsv41::F8 *>(arena + layout::WA), reinterpret_cast<dsv41::E8 *>(arena + layout::SA),
                 reinterpret_cast<dsv41::F8 *>(arena + layout::WB), reinterpret_cast<dsv41::E8 *>(arena + layout::SB),
                 partial
@@ -225,9 +224,13 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
     auto *endpoints =
         reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
+    const auto data = [](int64_t arg) {
+        const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
+        return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
+    };
+    const unsigned phase = args[5], rank = args[6], device = args[7], pe = get_pe_id();
     auto lane = wse::init_group(args, pe);
     operator_linx::invoke(args, [&] {
-        project_wo(phase, rank, pe, device, arena, endpoints, lane);
+        project_wo(phase, rank, pe, device, arena, data(args[3]), data(args[4]), endpoints, lane);
     });
 }

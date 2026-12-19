@@ -35,7 +35,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.IN, D.INOUT, D.IN] + [D.IN, D.IN] + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "kernels/incore/kernel.cpp"),
             core_type="",

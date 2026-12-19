@@ -212,7 +212,17 @@ def _generation(
     completion = deployment.launch(entry, config=consumer_config)
     completion.wait(timeout=600)
     if rows is not None:
-        check_launches(consumer_config, entry.handle, rows, [20] * 4, group_devices=device_ids, fences=3)
+        # Local delivery feeds projection directly. Only Reduce and Gather
+        # need a domain fence before reading another Device's results.
+        check_launches(
+            consumer_config,
+            entry.handle,
+            rows,
+            [20] * 4,
+            group_devices=device_ids,
+            fences=2,
+            task_order=(20, 20, 1, 20, 1, 20),
+        )
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
     return (

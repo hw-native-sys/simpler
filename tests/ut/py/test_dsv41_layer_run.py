@@ -15,15 +15,24 @@ from unittest.mock import Mock
 import pytest
 from simpler.task_interface import TaskArgs
 
+from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import LayerStage
 from tests.st.wse.host_build_graph.dsv41.common.operator_tasks import FENCE, LayerPipeline, Pipeline, Submission
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.kernels.orchestration.deploy import create_binding
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full.kernels.orchestration.layout import validate_frames
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration.deploy import (
     Deployment as C1Deployment,
 )
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.deploy import (
+    _resident_inputs,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.kernels.orchestration.deploy import (
+    layout as ffn_layout,
+)
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration.upstream_input import validate_source
+from tests.st.wse.host_build_graph.dsv41.operators.wo_projection.kernels.orchestration.deploy import _producer_slots
 
 
 @pytest.mark.parametrize("failure", [None, "prepare", "launch", "wait"])
@@ -169,3 +178,38 @@ def test_c1_registration_interruption():
     with pytest.raises(KeyboardInterrupt):
         C1Deployment.register(deployment, worker, Mock())
     worker.unregister.assert_called_once_with(123)
+
+
+def test_wo_producer_mapping_keeps_logical_order():
+    placement = [(r % 4, r // 4) for r in range(80)]
+    address = Mock(nbytes=32768)
+    sources = [Endpoint(address, 32768, r // 8 % 4, r // 32 * 8 + r % 8, r // 8 % 4) for r in range(64)]
+    slots = _producer_slots(sources, placement)
+    assert sorted(slots) == list(range(64))
+    assert [placement[slot] for slot in slots] == [(s.child, s.core) for s in sources]
+    placement[0] = (0, 29)
+    assert _producer_slots(sources, placement) == tuple(range(64))
+    assert _producer_slots([sources[0]] * 64, placement) == tuple(range(64))
+
+
+def test_ffn_input_gather_only_relocates_displaced_rows():
+    offsets, sizes, total = ffn_layout(16)
+    address = Mock(nbytes=total)
+    fields = {
+        name: tuple(Endpoint(address, sizes[name], r % 4, r // 4, r % 4) for r in range(120))
+        for name in ("input_q", "input_s", "count")
+    }
+    resident = {
+        "slot_count": fields["count"],
+        "expert_input_q": list(fields["input_q"]),
+        "expert_input_s": list(fields["input_s"]),
+    }
+    for rank in (0, 1):
+        resident["expert_input_q"][rank] = Endpoint(Mock(nbytes=total), sizes["input_q"], rank, rank, rank)
+    displaced = fields["input_q"][1]
+    spans, regions = [[] for _ in range(120)], []
+    _resident_inputs(resident, fields, offsets, sizes, regions, spans)
+    assert fields["input_q"][0] is resident["expert_input_q"][0]
+    assert fields["input_q"][1] is displaced
+    assert len(regions) == sum(map(len, EXPERT_UP)) + 1
+    assert spans[1][-1] == (1, offsets["input_q"], offsets["input_q"], sizes["input_q"])

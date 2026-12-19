@@ -92,8 +92,8 @@ class Binding:
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         if self.delivery is not None:
+            # The next computation reads only its local gather destination.
             plan.gather(self.delivery)
-            plan.fence()
         args = self.arguments
         kernel = args.scalar(5)
         blocks = []

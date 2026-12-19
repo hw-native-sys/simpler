@@ -126,7 +126,7 @@ def run_with_worker(
         checks=checks,
         source_outputs=sorted(actual),
         runs=len(binding.runs),
-        graph=check_native_graph(binding),
+        graph=check_native_graph(binding, max_fences=27),
         next_global_offset=binding.next_global_offset,
     )
     (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")

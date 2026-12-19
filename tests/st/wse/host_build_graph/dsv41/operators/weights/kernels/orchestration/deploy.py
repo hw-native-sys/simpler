@@ -87,8 +87,8 @@ class Deployment:
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
         if self.transfers is not None:
+            # The next computation reads only its local gather destination.
             plan.gather(self.transfers)
-            plan.fence()
         plan.retain.append(self.binding)
         kernel = self.options["kernel_id"]
         for phase in range(3):

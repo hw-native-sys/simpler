@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
+from .....common import host_binding
 from .....common.deployment import EXPERT_UP, balanced_expert_placement, pack_core_list, require_die
 from .....common.exchange import native
 from .....common.operator_tasks import Pipeline
@@ -139,8 +140,7 @@ class Binding:
     publications: tuple
     gather_peers: tuple
     publish_peers: tuple
-    relocation: object
-    counts: object
+    inputs: object
     keep_down_shards: bool
     next_global_offset: int
 
@@ -155,18 +155,29 @@ class Binding:
     def native_tasks(self, program):
         plan = Pipeline(self.device_ids, program)
 
-        if self.relocation is not None:
-            plan.gather(self.relocation)
-            plan.fence()
-        plan.gather(self.counts)
-        plan.expert(self, 44, range(120))
+        plan.gather(self.inputs)
+        # Up has no peer table. Bind its two read-only operands directly.
+        for child, chip in enumerate(plan.chips):
+            blocks = []
+            for rank, arena in enumerate(self.arenas):
+                if arena.child != child:
+                    continue
+                operands = (
+                    arena.tensor(),
+                    self.metadata[rank].tensor(),
+                    self.fields["input_q"][rank].tensor(),
+                    self.fields["input_s"][rank].tensor(),
+                )
+                blocks.append((arena.core, operands, (44, arena.device_id, 0, self.capacity)))
+            chip.add(44, blocks, writes=(0,))
         plan.fence()
         for slot, (producers, consumers) in enumerate(zip(EXPERT_UP, DOWN_GROUPS, strict=True)):
             if self.keep_down_shards:
                 consumers = tuple(sorted(consumers))
             members = producers + tuple(rank for rank in consumers if rank not in producers)
             plan.expert(self, 46, members, slot=slot, peers=self.gather_peers[slot])
-        plan.fence()
+        # Down consumes local gathered rows. Its outputs do not alias the Up
+        # shards still read by other Devices.
         plan.expert(self, 47, range(120))
         if not self.keep_down_shards:
             plan.fence()
@@ -199,24 +210,24 @@ class Binding:
         }
 
 
-def _resident_inputs(worker, resident, arenas, offsets, sizes, memories, device_ids, cursor):
-    regions, receivers = [], []
-    producers = {rank for members in EXPERT_UP for rank in members}
-    for rank, arena in enumerate(arenas):
-        if rank not in producers:
-            receivers.append((rank, arena, arena, []))
-            continue
-        spans = []
-        for source, name in (("slot_count", "count"), ("expert_input_q", "input_q"), ("expert_input_s", "input_s")):
-            endpoint = resident[source][rank]
-            if endpoint.nbytes != sizes[name]:
-                raise ValueError(f"invalid Gate field size for {source}")
-            regions.append(Region(rank, offsets[name], endpoint))
-            spans.append((rank, offsets[name], offsets[name], endpoint.nbytes))
-        receivers.append((rank, arena, arena, spans))
-    return native.prepare_regions(
-        worker, regions, receivers, memories, members=len(arenas), device_ids=device_ids, global_offset=cursor
-    )
+def _resident_inputs(resident, fields, offsets, sizes, regions, spans):
+    # The Gate root counts and maps are final before its dispatch fence.
+    # Read those originals and local input rows together, without publishing
+    # an intermediate FFN copy of the count to the other Devices.
+    bound = {name: list(fields[name]) for name in ("input_q", "input_s")}
+    for members in EXPERT_UP:
+        for rank in members:
+            for source, name in (("slot_count", "count"), ("expert_input_q", "input_q"), ("expert_input_s", "input_s")):
+                endpoint = resident[source][rank]
+                if endpoint.nbytes != sizes[name]:
+                    raise ValueError(f"invalid Gate field size for {source}")
+                target = fields[name][rank]
+                if name in bound and (endpoint.child, endpoint.core) == (target.child, target.core):
+                    bound[name][rank] = endpoint
+                    continue
+                regions.append(Region(rank, offsets[name], endpoint))
+                spans[rank].append((rank, offsets[name], offsets[name], endpoint.nbytes))
+    fields.update({name: tuple(rows) for name, rows in bound.items()})
 
 
 def _upload_up(worker, inputs, fields, records, seed, standalone):
@@ -267,6 +278,13 @@ def prepare(  # noqa: PLR0912
     placement = balanced_expert_placement(
         device_ids, placement=placement, remapped=inputs["options"].get("remapped", False)
     )
+    if resident is not None:
+        host_binding.validate(
+            memories,
+            device_ids,
+            live=[(name, ep) for name in ("expert_input_q", "expert_input_s") for ep in resident[name]],
+            writes=[],
+        )
     arenas, metadata, records = [], [], []
     fields = {name: [] for name in offsets}
     for rank, (child, core, device) in enumerate(placement):
@@ -290,11 +308,9 @@ def prepare(  # noqa: PLR0912
         raise ValueError("source composed FFN requires actual resident gate endpoints")
     _upload_up(worker, inputs, fields, records, seed, standalone)
     cursor = global_offset
-    relocation = None
-    if not standalone:
-        relocation = _resident_inputs(worker, resident, arenas, offsets, sizes, memories, device_ids, cursor)
-        cursor = relocation.next_global_offset
     count_regions, count_spans = [], [[] for _ in arenas]
+    if not standalone:
+        _resident_inputs(resident, fields, offsets, sizes, count_regions, count_spans)
     gather_peers = []
     publish_peers = []
     gathers = []
@@ -308,12 +324,13 @@ def prepare(  # noqa: PLR0912
         sprefix = qprefix // 32
         prefix = np.arange(len(consumers) + 1, dtype="<u4") * (2 * width)
         root = producers[0]
-        count_regions.append(Region(root, 0, fields["count"][root]))
+        if standalone:
+            count_regions.append(Region(root, offsets["count"], fields["count"][root]))
         if keep:
             origins = resident["slot_map"][root]
             if origins.nbytes != sizes[f"{slot}_origins"]:
                 raise ValueError("invalid Gate origin extent")
-            count_regions.append(Region(root, sizes["count"], origins))
+            count_regions.append(Region(root, total, origins))
         for rank in range(120):
             active = rank in consumers
             record = records[rank]
@@ -333,10 +350,10 @@ def prepare(  # noqa: PLR0912
                 _upload(worker, fields[f"{slot}_qp"][rank], qprefix.tobytes())
                 _upload(worker, fields[f"{slot}_sp"][rank], sprefix.tobytes())
             if active:
-                count_spans[rank].append((root, 0, offsets[f"{slot}_count"], sizes["count"]))
+                count_spans[rank].append((root, offsets["count"], offsets[f"{slot}_count"], sizes["count"]))
                 if keep:
                     record[72 + slot] = offsets[f"{slot}_origins"]
-                    count_spans[rank].append((root, sizes["count"], record[72 + slot], origins.nbytes))
+                    count_spans[rank].append((root, total, record[72 + slot], origins.nbytes))
                 lane = consumers.index(rank)
                 record[55 + slot] = lane
                 if not keep:
@@ -393,7 +410,6 @@ def prepare(  # noqa: PLR0912
         tuple(publications),
         tuple(gather_peers),
         tuple(publish_peers),
-        relocation,
         counts,
         keep,
         counts.next_global_offset,

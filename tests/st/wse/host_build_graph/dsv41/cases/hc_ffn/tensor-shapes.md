@@ -4,7 +4,9 @@
 
 80 Cores each hold H64. Residual updates and mHC mixing use the same hidden-dimension shard; 32 FP32 statistics are reduced by row, and the FFN normalized output [8,64] remains on its original Core for Gate.
 
-A single grouped submission covers resident input copies and phases 34, 35,
+Same-Core residual, attention and coefficient inputs use their original
+read-only views. Other placements use bounded transfers to private fields.
+A single grouped submission covers any transfers and phases 34, 35,
 135 and 36. One representative per Device joins Group 7 before reduction
 and again before gathering. Normalization reads local gathered statistics
 and depends on its local gather TaskId.

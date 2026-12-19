@@ -10,6 +10,11 @@ The consumer waits once for its own Run. A resident L2 producer must
 complete before L3 binds its pool and selection, and L3 starts its GM
 allocations above the producer's live storage.
 
+The default graph uses 19 domain rounds. WO projection consumes local
+codes and scales. The attention roots and Gate inputs still cross
+Device boundaries, so both need a domain fence. The FFN count and
+hidden-row paths use the same local dependencies as L20.
+
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
 Device IDs come from the selected ordered Device list. Dense Q/W and

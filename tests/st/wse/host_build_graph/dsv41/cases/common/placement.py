@@ -92,7 +92,7 @@ def _check_groups(path, folders, rows, devices, fences):
     assert domains == fences
 
 
-def check_launches(config, entry, rows, phases, *, group_devices=None, fences=0):
+def check_launches(config, entry, rows, phases, *, group_devices=None, fences=0, task_order=None):
     """Match each block and all four PEs to the requested row, including repeated phases."""
     sync = group_devices is not None and os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if config.enable_chip_swimlane != 2 and not sync:
@@ -110,6 +110,10 @@ def check_launches(config, entry, rows, phases, *, group_devices=None, fences=0)
     observed = Counter()
     for folder, child in folders.items():
         records = json.loads((folder / "chip_swimlane_records.json").read_bytes())
+        if task_order is not None:
+            assert tuple(task["block_num"] for task in records["tasks"]) == task_order
+            for previous, current in zip(records["tasks"], records["tasks"][1:]):
+                assert previous["task_id"] in current["waits"]
         for task in records["tasks"]:
             count = task["block_num"]
             fence = fences and count == 1

@@ -256,7 +256,9 @@ def _prepare_layer(binding, inputs):
     )
     if len(compressed.options["batches"]) != 1 or compressed.options["collect"]:
         raise ValueError("layer compression requires one resident batch")
-    binding.graph.append("compressor", *compressed.native_tasks(built["compressor"], 0), fence=True)
+    # Normalized shards are ready at the MLA fence before the final
+    # query/window gathers. Neither gather writes the compressor input.
+    binding.graph.append("compressor", *compressed.native_tasks(built["compressor"], 0))
     binding.stages["compressor"] = compressed
     binding.next_global_offset = compressed.binding.next_global_offset
     if compressed.transfers is not None:
