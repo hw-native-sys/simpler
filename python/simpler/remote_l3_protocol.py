@@ -25,7 +25,7 @@ from .buffer import (
     Tensor,
 )
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
-from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
+from .task_interface import MAX_WIRE_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
 # SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
@@ -553,7 +553,7 @@ def decode_tensor(reader: _Reader) -> Tensor:
     body = reader.blob(MAX_BUFFER_DESCRIPTOR_BODY_BYTES, "BufferDescriptor.body")
     byte_offset = reader.u64()
     ndims = reader.u32()
-    if ndims == 0 or ndims > MAX_TENSOR_DIMS:
+    if ndims == 0 or ndims > MAX_WIRE_TENSOR_DIMS:
         raise ValueError("remote_wire: tensor ndims out of range")
     shapes = tuple(reader.u32() for _ in range(ndims))
     strides = tuple(reader.u32() for _ in range(ndims))

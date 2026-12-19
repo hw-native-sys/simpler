@@ -31,20 +31,20 @@ _IDENTITY = struct.Struct("<8sQI12x")
 _DESC_HEAD = struct.Struct("<HBBB3x")
 _DESC_TAIL = struct.Struct("<QIH2x32s")
 
-# Tensor, 144 B: buffer @0, byte_offset u64 @88, ndims u32 @96, shapes[5] @100, strides[5] @120,
-# dtype u8 @140, _pad[3]. Invocation slots encode transfer at byte 141.
-_TENSOR_TAIL = struct.Struct("<QI5I5IB3x")
+# Tensor, 168 B: buffer @0, byte_offset u64 @88, ndims u32 @96, shapes[8] @100, strides[8] @132,
+# dtype u8 @164, _pad[3]. Invocation slots encode transfer at byte 165.
+_TENSOR_TAIL = struct.Struct("<QI8I8IB3x")
 
 # Leading sentinel of a BufferDescriptor, frozen by buffer.h and deliberately not exported to Python
 # (no production caller needs it). Pinned here so a change to it fails a test rather than only a
 # static_assert.
 _BUFFER_DESCRIPTOR_MAGIC = 0x5342
 
-_MAX_TENSOR_DIMS = 5
+_MAX_WIRE_TENSOR_DIMS = 8
 
 
 def encode_tensor(t) -> bytes:
-    """The 144 wire bytes of a bound `Tensor`, rebuilt from its accessors."""
+    """The 168 wire bytes of a bound `Tensor`, rebuilt from its accessors."""
     d = t.buffer
     body = bytes(d.body)
     head = _DESC_HEAD.pack(_BUFFER_DESCRIPTOR_MAGIC, int(d.address_space), int(d.access), int(d.backend_kind))
@@ -52,8 +52,8 @@ def encode_tensor(t) -> bytes:
     tail = _DESC_TAIL.pack(d.nbytes, d.owner_worker_path_id, len(body), body)
 
     ndims = t.ndims
-    shapes = list(t.shapes) + [0] * (_MAX_TENSOR_DIMS - ndims)
-    strides = list(t.strides) + [0] * (_MAX_TENSOR_DIMS - ndims)
+    shapes = list(t.shapes) + [0] * (_MAX_WIRE_TENSOR_DIMS - ndims)
+    strides = list(t.strides) + [0] * (_MAX_WIRE_TENSOR_DIMS - ndims)
     view = _TENSOR_TAIL.pack(t.byte_offset, ndims, *shapes, *strides, int(t.dtype))
     return head + identity + tail + view
 
@@ -63,6 +63,6 @@ def encode_blob(tensors=(), scalars=(), transfers=None) -> bytes:
     slots = []
     for i, tensor in enumerate(tensors):
         slot = bytearray(encode_tensor(tensor))
-        slot[141] = (1 if int(tensor.buffer.address_space) == 0 else 0) if transfers is None else int(transfers[i])
+        slot[165] = (1 if int(tensor.buffer.address_space) == 0 else 0) if transfers is None else int(transfers[i])
         slots.append(bytes(slot))
     return struct.pack("=ii", len(tensors), len(scalars)) + b"".join(slots) + struct.pack(f"<{len(scalars)}Q", *scalars)

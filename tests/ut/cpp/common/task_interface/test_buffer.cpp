@@ -100,7 +100,7 @@ Tensor make_device_tensor() {
 
 TEST(BufferAbi, StructSizesAreFrozen) {
     EXPECT_EQ(sizeof(CanonicalIdentity), 32u);
-    EXPECT_EQ(sizeof(Tensor), 144u);
+    EXPECT_EQ(sizeof(Tensor), 168u);
     EXPECT_EQ(sizeof(BufferDescriptor), 88u);
 }
 
@@ -399,13 +399,13 @@ TEST(BufferAbi, DecodeRejectsNonZeroReservedTail) {
 }
 
 // A Tensor's shape/stride slots past `ndims` are the same case as the descriptor's body tail: the
-// blob memcpy carries all 144 bytes whatever a producer chose to fill. Without this, two encodings
+// blob memcpy carries all slots whatever a producer chose to fill. Without this, two encodings
 // of one view differ over the inactive slots while every active field agrees.
 TEST(BufferAbi, DecodeRejectsNonZeroSlotsPastNdims) {
-    Tensor r = make_tensor();  // ndims == 3, so slots 3 and 4 are inactive
+    Tensor r = make_tensor();  // ndims == 3, so the remaining slots are inactive
     EXPECT_NO_THROW(validate_tensor(r));
 
-    for (uint32_t i = r.ndims; i < static_cast<uint32_t>(MAX_TENSOR_DIMS); ++i) {
+    for (uint32_t i = r.ndims; i < static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS); ++i) {
         SCOPED_TRACE(i);
         Tensor dirty_shape = make_tensor();
         dirty_shape.shapes[i] = 7;
@@ -505,7 +505,7 @@ TEST(BufferAbi, ValidateNeverWalksOffArbitraryBytes) {
         EXPECT_NE(r.buffer.identity.generation, 0u);
         EXPECT_LE(r.buffer.body_len, DESC_MAX_BYTES);
         EXPECT_GT(r.ndims, 0u);
-        EXPECT_LE(r.ndims, static_cast<uint32_t>(MAX_TENSOR_DIMS));
+        EXPECT_LE(r.ndims, static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS));
         // The footprint invariant belongs here too: without it, an extent that wrapped to a small
         // value survives as "in bounds" and the pass reports nothing.
         const uint64_t extent = tensor_extent_bytes(r);

@@ -169,6 +169,24 @@ TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
     EXPECT_EQ(back.strides[2], 0u);
 }
 
+TEST(RemoteWire, TensorRecordPreservesAllHostAxes) {
+    Tensor arg = remote_arg_tensor();
+    arg.ndims = MAX_WIRE_TENSOR_DIMS;
+    arg.buffer.nbytes = 256;
+    for (uint32_t i = 0; i < arg.ndims; ++i) {
+        arg.shapes[i] = 2;
+        arg.strides[i] = 128u >> i;
+    }
+    const auto encoded = remote_l3::encode_tensor(arg);
+    size_t offset = 0;
+    const auto view = remote_l3::decode_tensor(encoded.data(), encoded.size(), offset);
+    EXPECT_EQ(offset, encoded.size());
+    ASSERT_EQ(view.ndims, 8u);
+    EXPECT_EQ(view.shapes[7], 2u);
+    EXPECT_EQ(view.strides[7], 1u);
+    EXPECT_EQ(tensor_extent_bytes(view), 256u);
+}
+
 TEST(RemoteWire, TaskPayloadRejectsAnArgWithALocalBacking) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest.fill(0xAB);
