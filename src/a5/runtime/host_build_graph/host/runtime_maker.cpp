@@ -1031,6 +1031,7 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     orch_bind_ops(&orch_ctx);
+    orchestrator.supports_cluster_affinity = true;
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
@@ -1207,6 +1208,9 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.phase_anchors = std::move(orchestrator.phase_anchors);
+    plan.cluster_affinities = std::move(orchestrator.cluster_affinities);
+    plan.direct_run_chains = std::move(orchestrator.direct_run_chains);
+    plan.direct_run_role_shapes = std::move(orchestrator.direct_run_role_shapes);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64

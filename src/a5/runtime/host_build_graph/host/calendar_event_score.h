@@ -54,6 +54,28 @@ struct CalendarEventLayout {
     const std::vector<CalendarLocalJoin> &joins;
     const range_calendar_detail::CalendarWaitPlan &waits;
     const std::vector<CalendarRowProtocol> &protocol;
+    const std::vector<bool> *direct_interior_rows{nullptr};  // p > 0 inside an active CalendarDirectRun (0 CALLR tax)
+};
+
+struct CalendarCriticalPathBreakdown {
+    uint32_t critical_calls{0};               // Executed rows on longest path.
+    uint32_t critical_barrier_half_edges{0};  // Barrier entry/exit half-edges on longest path.
+    uint32_t critical_slow_edges{0};          // Direct/fanin SoC-SRAM observe/credit edges on longest path.
+    uint64_t service_cycles{0};               // Sum of occupancy + defer_tail on longest path.
+    uint64_t wrapper_cycles{0};               // row_prepare + entry + done_publish + retire on longest path.
+    uint64_t barrier_cycles{0};               // barrier_entry + barrier_exit on longest path.
+    uint64_t slow_cycles{0};                  // direct_observe + fanin_credit + fanin_observe on longest path.
+    uint64_t handoff_cycles{0};               // mix_arrival + mix_release + follower_observe on longest path.
+};
+
+struct CalendarDualPassLpMetrics {
+    uint64_t full_cycles{0};          // Longest path with full runtime edge costs.
+    uint64_t zero_runtime_cycles{0};  // Longest path with runtime edge costs zeroed.
+    uint64_t runtime_tax_cycles{0};   // Exact runtime overhead: full_cycles - zero_runtime_cycles.
+    CalendarCriticalPathBreakdown critical{};
+    // Weighted critical-path overhead reference:
+    // 409 * critical_calls + 200 * critical_barrier_half_edges + 1750 * critical_slow_edges + handoff_cycles.
+    uint64_t gate_formula_ticks{0};
 };
 
 namespace calendar_detail {
@@ -71,6 +93,16 @@ struct InputFollower {
     bool summarized;
 };
 
+enum class CalendarEventEdgeKind : uint8_t {
+    Zero = 0,
+    Service,
+    Wrapper,
+    WrapperEntry,
+    BarrierHalf,
+    SlowEdge,
+    LocalHandoff,
+};
+
 class CalendarEventGraph {
 public:
     explicit CalendarEventGraph(uint32_t rows) {
@@ -84,8 +116,11 @@ public:
         return index;
     }
 
-    void link(size_t from, size_t to, uint64_t cost = 0) {
-        edges_.push_back({to, cost, events_[from].first});
+    void link(
+        size_t from, size_t to, uint64_t cost = 0, CalendarEventEdgeKind kind = CalendarEventEdgeKind::Zero,
+        uint32_t slow_count = 1
+    ) {
+        edges_.push_back({to, cost, events_[from].first, kind, slow_count});
         events_[from].first = edges_.size() - 1;
         ++events_[to].pending;
     }
@@ -109,31 +144,101 @@ public:
         link(follower.done, ready);
     }
 
-    bool replay(const CalendarEventCosts &costs, uint64_t &makespan) {
+    bool
+    replay(const CalendarEventCosts &costs, uint64_t &makespan, CalendarCriticalPathBreakdown *breakdown = nullptr) {
         std::vector<size_t> ready;
         ready.reserve(events_.size());
         for (size_t i = 0; i < events_.size(); ++i) {
             if (events_[i].pending == 0) ready.push_back(i);
         }
         uint64_t last = 0;
+        size_t last_event = no_event;
         for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
-            auto &event = events_[ready[cursor]];
-            if (event.helper != no_event &&
-                !finish_helper(helpers_[event.helper], costs.fanin_credit_cycles, event.cycles))
-                return false;
-            if (event.follower != no_event && !finish_follower(followers_[event.follower], costs, event.cycles))
-                return false;
-            last = std::max(last, event.cycles);
+            const size_t cur_id = ready[cursor];
+            auto &event = events_[cur_id];
+            if (event.helper != no_event) {
+                size_t pred_ev = no_event;
+                uint64_t slow_added = 0;
+                uint32_t slow_cnt = 0;
+                if (!finish_helper(
+                        helpers_[event.helper], costs.fanin_credit_cycles, event.cycles, &pred_ev, &slow_added,
+                        &slow_cnt
+                    ))
+                    return false;
+                event.crit_parent = pred_ev;
+                event.crit_lag = slow_added;
+                event.crit_kind = slow_added != 0 ? CalendarEventEdgeKind::SlowEdge : CalendarEventEdgeKind::Zero;
+                event.crit_slow_count = slow_cnt;
+            }
+            if (event.follower != no_event) {
+                size_t pred_ev = no_event;
+                uint64_t added = 0;
+                CalendarEventEdgeKind fkind = CalendarEventEdgeKind::LocalHandoff;
+                if (!finish_follower(followers_[event.follower], costs, event.cycles, &pred_ev, &added, &fkind))
+                    return false;
+                event.crit_parent = pred_ev;
+                event.crit_lag = added;
+                event.crit_kind = fkind;
+                event.crit_slow_count = (fkind == CalendarEventEdgeKind::SlowEdge && added != 0) ? 1U : 0U;
+            }
+            if (event.cycles >= last) {
+                last = event.cycles;
+                last_event = cur_id;
+            }
             for (size_t index = event.first; index != no_edge; index = edges_[index].next) {
                 const auto &edge = edges_[index];
                 if (edge.lag > UINT64_MAX - event.cycles) return false;
                 auto &next = events_[edge.successor];
-                next.cycles = std::max(next.cycles, event.cycles + edge.lag);
+                const uint64_t cand = event.cycles + edge.lag;
+                if (cand > next.cycles || (cand == next.cycles && next.crit_parent == no_event)) {
+                    next.cycles = cand;
+                    next.crit_parent = cur_id;
+                    next.crit_lag = edge.lag;
+                    next.crit_kind = edge.kind;
+                    next.crit_slow_count =
+                        (edge.kind == CalendarEventEdgeKind::SlowEdge && edge.lag != 0) ? edge.slow_count : 0U;
+                }
                 if (--next.pending == 0) ready.push_back(edge.successor);
             }
         }
         if (ready.size() != events_.size()) return false;
         makespan = last;
+        if (breakdown != nullptr) {
+            *breakdown = {};
+            size_t cur = last_event;
+            size_t guard = 0;
+            while (cur != no_event && guard++ < events_.size()) {
+                const auto &ev = events_[cur];
+                if (ev.crit_parent == no_event) break;
+                switch (ev.crit_kind) {
+                case CalendarEventEdgeKind::Service:
+                    breakdown->service_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::WrapperEntry:
+                    ++breakdown->critical_calls;
+                    breakdown->wrapper_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::Wrapper:
+                    breakdown->wrapper_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::BarrierHalf:
+                    if (ev.crit_lag != 0) ++breakdown->critical_barrier_half_edges;
+                    breakdown->barrier_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::SlowEdge:
+                    if (ev.crit_lag != 0)
+                        breakdown->critical_slow_edges += (ev.crit_slow_count ? ev.crit_slow_count : 1U);
+                    breakdown->slow_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::LocalHandoff:
+                    breakdown->handoff_cycles += ev.crit_lag;
+                    break;
+                case CalendarEventEdgeKind::Zero:
+                    break;
+                }
+                cur = ev.crit_parent;
+            }
+        }
         return true;
     }
 
@@ -144,6 +249,8 @@ private:
         size_t successor;
         uint64_t lag;
         size_t next;
+        CalendarEventEdgeKind kind;
+        uint32_t slow_count{1};
     };
     struct Event {
         size_t first{no_edge};
@@ -151,50 +258,88 @@ private:
         uint64_t cycles{0};
         size_t helper{no_event};
         size_t follower{no_event};
+        size_t crit_parent{no_event};
+        uint64_t crit_lag{0};
+        CalendarEventEdgeKind crit_kind{CalendarEventEdgeKind::Zero};
+        uint32_t crit_slow_count{0};
     };
     std::vector<Event> events_;
     std::vector<CalendarEventEdge> edges_;
     std::vector<FaninHelper> helpers_;
     std::vector<InputFollower> followers_;
 
-    bool finish_follower(const InputFollower &follower, const CalendarEventCosts &costs, uint64_t &cycles) const {
+    bool finish_follower(
+        const InputFollower &follower, const CalendarEventCosts &costs, uint64_t &cycles, size_t *pred_out = nullptr,
+        uint64_t *added_out = nullptr, CalendarEventEdgeKind *kind_out = nullptr
+    ) const {
         const uint64_t arrival = events_[follower.arrival].cycles;
-        const uint64_t owner = std::max(arrival, events_[follower.owner_release].cycles);
+        const uint64_t owner_ev_cyc = events_[follower.owner_release].cycles;
+        const uint64_t owner = std::max(arrival, owner_ev_cyc);
         if (costs.mix_follower_observe_cycles > UINT64_MAX - owner) return false;
         cycles = owner + costs.mix_follower_observe_cycles;
+        size_t pred = (owner_ev_cyc >= arrival) ? follower.owner_release : follower.arrival;
+        uint64_t added = costs.mix_follower_observe_cycles;
+        CalendarEventEdgeKind kind = CalendarEventEdgeKind::LocalHandoff;
 
         const uint64_t interval =
             follower.summarized ? CALENDAR_FOLLOWER_FANIN_INTERVAL : CALENDAR_FOLLOWER_DONE_INTERVAL;
         const uint64_t probe = follower.summarized ? costs.fanin_observe_cycles : costs.direct_observe_cycles;
         if (costs.input_follower_poll_cycles > (UINT64_MAX - probe) / interval) return false;
         const uint64_t delay = interval * costs.input_follower_poll_cycles;
-        if (delay > UINT64_MAX - arrival) return true;
-        uint64_t next_probe = arrival + delay;
-        const uint64_t done = events_[follower.done].cycles;
-        const uint64_t period = delay + probe;
-        if (done > next_probe) {
-            const uint64_t remainder = period == 0 ? 0 : (done - next_probe) % period;
-            const uint64_t wait = remainder == 0 ? 0 : period - remainder;
-            if (wait > UINT64_MAX - done) return true;
-            next_probe = done + wait;
+        if (delay <= UINT64_MAX - arrival) {
+            uint64_t next_probe = arrival + delay;
+            const uint64_t done = events_[follower.done].cycles;
+            const uint64_t period = delay + probe;
+            bool waited_done = false;
+            if (done > next_probe) {
+                const uint64_t remainder = period == 0 ? 0 : (done - next_probe) % period;
+                const uint64_t wait = remainder == 0 ? 0 : period - remainder;
+                if (wait <= UINT64_MAX - done) {
+                    next_probe = done + wait;
+                    waited_done = true;
+                }
+            }
+            if (probe <= UINT64_MAX - next_probe && next_probe + probe < cycles) {
+                cycles = next_probe + probe;
+                pred = waited_done ? follower.done : follower.arrival;
+                added = cycles - events_[pred].cycles;
+                kind = CalendarEventEdgeKind::SlowEdge;
+            }
         }
-        if (probe <= UINT64_MAX - next_probe) cycles = std::min(cycles, next_probe + probe);
+        if (pred_out != nullptr) *pred_out = pred;
+        if (added_out != nullptr) *added_out = added;
+        if (kind_out != nullptr) *kind_out = kind;
         return true;
     }
 
-    bool finish_helper(const FaninHelper &helper, uint64_t cost, uint64_t &cycles) const {
-        std::array<uint64_t, CALENDAR_FANIN_TASKS_PER_LANE> ready{};
+    bool finish_helper(
+        const FaninHelper &helper, uint64_t cost, uint64_t &cycles, size_t *pred_out = nullptr,
+        uint64_t *added_out = nullptr, uint32_t *cnt_out = nullptr
+    ) const {
+        std::array<std::pair<uint64_t, size_t>, CALENDAR_FANIN_TASKS_PER_LANE> ready{};
         for (size_t i = 0; i < helper.count; ++i) {
-            ready[i] = events_[helper.producers[i]].cycles;
+            ready[i] = {events_[helper.producers[i]].cycles, helper.producers[i]};
         }
         // Ready credits use work-conserving serial service on this helper.
-        std::sort(ready.begin(), ready.begin() + helper.count);
+        std::sort(ready.begin(), ready.begin() + helper.count, [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        });
         cycles = events_[helper.arrival].cycles;
+        size_t anchor = helper.arrival;
+        uint32_t credits_since_anchor = 0;
         for (size_t i = 0; i < helper.count; ++i) {
-            cycles = std::max(cycles, ready[i]);
+            if (ready[i].first > cycles) {
+                cycles = ready[i].first;
+                anchor = ready[i].second;
+                credits_since_anchor = 0;
+            }
             if (cost > UINT64_MAX - cycles) return false;
             cycles += cost;
+            ++credits_since_anchor;
         }
+        if (pred_out != nullptr) *pred_out = anchor;
+        if (added_out != nullptr) *added_out = cycles - events_[anchor].cycles;
+        if (cnt_out != nullptr) *cnt_out = credits_since_anchor;
         return true;
     }
 };
@@ -208,6 +353,7 @@ struct CalendarTaskEvents {
     size_t entry_barrier;
     size_t exit_barrier;
     uint64_t direct_observe_cycles{0};
+    uint32_t direct_observe_count{0};
     std::vector<bool> assigned{};
     size_t helper_count{0};
 };
@@ -221,13 +367,15 @@ struct CalendarMixEvents {
 inline bool wire_calendar_task(
     const TaskInput &task, const std::vector<int32_t> &waits, const std::vector<TaskInput> &tasks,
     const std::vector<CalendarTaskEvents> &task_events, bool summarized, uint64_t observe_cycles,
-    CalendarTaskEvents &events, CalendarEventGraph &graph
+    bool has_local_lease_edge, CalendarTaskEvents &events, CalendarEventGraph &graph
 ) {
     size_t kept = 0;
     for (int32_t i = 0; i < task.fanin_count; ++i) {
         const auto pred = static_cast<size_t>(task.fanin_ids[i]);
         if (tasks[pred].inline_completed) continue;
-        graph.link(task_events[pred].output, events.all_dependencies);
+        if (!(has_local_lease_edge && task.lease_producer == static_cast<int32_t>(pred))) {
+            graph.link(task_events[pred].output, events.all_dependencies);
+        }
         if (kept < waits.size() && waits[kept] == task.fanin_ids[i]) ++kept;
     }
     if (kept != waits.size()) return false;
@@ -237,12 +385,15 @@ inline bool wire_calendar_task(
         return true;
     }
     uint64_t lag = 0;
+    uint32_t slow_count = 0;
     for (auto it = waits.rbegin(); it != waits.rend(); ++it) {
         if (observe_cycles > UINT64_MAX - lag) return false;
         lag += observe_cycles;
-        graph.link(task_events[*it].done, events.wait_gate, lag);
+        ++slow_count;
+        graph.link(task_events[*it].done, events.wait_gate, lag, CalendarEventEdgeKind::SlowEdge, slow_count);
     }
     events.direct_observe_cycles = lag;
+    events.direct_observe_count = slow_count;
     return true;
 }
 
@@ -277,7 +428,8 @@ inline bool wire_calendar_helper(
 inline bool replay_calendar_events(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
     const std::vector<CalendarRowCost> &row_costs, const Shape &shape, const CalendarEventCosts &costs,
-    uint64_t &predicted_cycles, bool allow_fused_fanins, const CalendarEventLayout *execution
+    uint64_t &predicted_cycles, bool allow_fused_fanins, const CalendarEventLayout *execution,
+    CalendarCriticalPathBreakdown *breakdown = nullptr
 ) {
     const auto &rows = execution == nullptr ? plan.rows : execution->rows;
     const auto &joins = execution == nullptr ? plan.joins : execution->joins;
@@ -299,10 +451,29 @@ inline bool replay_calendar_events(
              physical ? graph.add_event() : initial}
         );
     }
+    std::vector<bool> entry_synced;
+    if (execution != nullptr) {
+        entry_synced.assign(tasks.size(), true);
+        std::vector<bool> saw_row(tasks.size(), false);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto tid = static_cast<size_t>(percounter_order_task_id(rows[i].entry));
+            if (tid >= entry_synced.size()) continue;
+            saw_row[tid] = true;
+            if (!execution->protocol[i].entry_barrier || execution->protocol[i].partial_entry >= 0) {
+                entry_synced[tid] = false;
+            }
+        }
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            if (!saw_row[id]) entry_synced[id] = false;
+        }
+    }
+    const auto local_lease_only = range_calendar_detail::compute_local_lease_only(
+        tasks, rows, plan.indices, &joins, entry_synced.empty() ? nullptr : &entry_synced
+    );
     for (size_t id = 0; id < tasks.size(); ++id) {
         if (!wire_calendar_task(
                 tasks[id], waits.task_fanins[id], tasks, task_events, waits.summarized_fanins[id],
-                costs.direct_observe_cycles, task_events[id], graph
+                costs.direct_observe_cycles, local_lease_only[id], task_events[id], graph
             ))
             return false;
     }
@@ -338,11 +509,23 @@ inline bool replay_calendar_events(
             const size_t entry = graph.add_event();
             const size_t occupancy_end = graph.add_event();
             const size_t retire = graph.add_event();
-            graph.link(previous_retire, arrival, costs.row_prepare_cycles);
+            const bool direct_interior = execution != nullptr && execution->direct_interior_rows != nullptr &&
+                                         i < execution->direct_interior_rows->size() &&
+                                         (*execution->direct_interior_rows)[i];
+            graph.link(
+                previous_retire, arrival, direct_interior ? 0ULL : costs.row_prepare_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::Wrapper
+            );
             const auto row_duration = row_cost(row_costs, plan.logical_row_by_packed[i]);
-            graph.link(ready, entry, costs.entry_cycles);
-            graph.link(entry, occupancy_end, row_duration.occupancy_cycles);
-            graph.link(occupancy_end, retire, costs.retire_after_occupancy_cycles);
+            graph.link(
+                ready, entry, direct_interior ? 0ULL : costs.entry_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::WrapperEntry
+            );
+            graph.link(entry, occupancy_end, row_duration.occupancy_cycles, CalendarEventEdgeKind::Service);
+            graph.link(
+                occupancy_end, retire, direct_interior ? 0ULL : costs.retire_after_occupancy_cycles,
+                direct_interior ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::Wrapper
+            );
             size_t protocol_gate = initial;
             if (execution != nullptr) {
                 const auto &signals = execution->protocol[i];
@@ -352,7 +535,9 @@ inline bool replay_calendar_events(
                     if (signals.partial_prefix >= 0) {
                         const auto prefix = task_events[signals.partial_prefix].exit_barrier;
                         graph.link(previous_retire, prefix);
-                        graph.link(prefix, protocol_gate, costs.barrier_entry_cycles);
+                        graph.link(
+                            prefix, protocol_gate, costs.barrier_entry_cycles, CalendarEventEdgeKind::BarrierHalf
+                        );
                     } else {
                         graph.link(previous_retire, protocol_gate);
                     }
@@ -361,9 +546,15 @@ inline bool replay_calendar_events(
                     if (source >= id) return false;
                     protocol_gate = task_events[source].exit_barrier;
                 }
-                graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
+                graph.link(
+                    protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles,
+                    protocol_gate == initial ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::BarrierHalf
+                );
                 if (signals.relay_source >= 0)
-                    graph.link(task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles);
+                    graph.link(
+                        task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles,
+                        CalendarEventEdgeKind::BarrierHalf
+                    );
                 if (signals.collect_cube >= 0) {
                     // All sending Cubes already depend on the original Vector
                     // gate. Only the portion after that gate waits for their
@@ -372,9 +563,14 @@ inline bool replay_calendar_events(
                     if (producer >= tasks.size() || tasks[producer].fanin_count != 1) return false;
                     const auto source = tasks[producer].fanin_ids[0];
                     const auto output = task_events[producer].output;
-                    if (signals.partial_prefix == source) graph.link(output, protocol_gate, costs.barrier_entry_cycles);
-                    else if (signals.partial_entry == source) graph.link(output, ready, costs.barrier_entry_cycles);
-                    else if (signals.partial_exit == source) graph.link(output, retire, costs.barrier_entry_cycles);
+                    if (signals.partial_prefix == source)
+                        graph.link(
+                            output, protocol_gate, costs.barrier_entry_cycles, CalendarEventEdgeKind::BarrierHalf
+                        );
+                    else if (signals.partial_entry == source)
+                        graph.link(output, ready, costs.barrier_entry_cycles, CalendarEventEdgeKind::BarrierHalf);
+                    else if (signals.partial_exit == source)
+                        graph.link(output, retire, costs.barrier_entry_cycles, CalendarEventEdgeKind::BarrierHalf);
                     else return false;
                 }
                 graph.link(pending_exit, ready);
@@ -382,15 +578,22 @@ inline bool replay_calendar_events(
                 if (signals.exit_barrier) {
                     const auto release =
                         signals.partial_exit < 0 ? events.exit_barrier : task_events[signals.partial_exit].exit_barrier;
-                    graph.link(occupancy_end, release, costs.barrier_exit_cycles);
+                    graph.link(occupancy_end, release, costs.barrier_exit_cycles, CalendarEventEdgeKind::BarrierHalf);
                     if (signals.late_exit_acquire) pending_exit = release;
                     else graph.link(release, retire);
                 }
-                graph.link(occupancy_end, events.output, row_duration.defer_tail_cycles);
-                graph.link(events.output, events.done, costs.done_publish_cycles);
+                graph.link(
+                    occupancy_end, events.output, row_duration.defer_tail_cycles, CalendarEventEdgeKind::Service
+                );
+                graph.link(events.output, events.done, costs.done_publish_cycles, CalendarEventEdgeKind::Wrapper);
             } else {
-                if (costs.done_publish_cycles > UINT64_MAX - row_duration.defer_tail_cycles) return false;
-                graph.link(occupancy_end, events.done, row_duration.defer_tail_cycles + costs.done_publish_cycles);
+                if (row_duration.defer_tail_cycles != 0) {
+                    const size_t deferred = graph.add_event();
+                    graph.link(occupancy_end, deferred, row_duration.defer_tail_cycles, CalendarEventEdgeKind::Service);
+                    graph.link(deferred, events.done, costs.done_publish_cycles, CalendarEventEdgeKind::Wrapper);
+                } else {
+                    graph.link(occupancy_end, events.done, costs.done_publish_cycles, CalendarEventEdgeKind::Wrapper);
+                }
             }
             previous_retire = retire;
 
@@ -410,8 +613,13 @@ inline bool replay_calendar_events(
                     if (assignment.count != 0) return false;
                     if (execution != nullptr && !execution->protocol[i].follower_can_probe) {
                         // Observe the release after both local arrival and owner publication.
-                        graph.link(arrival, ready, costs.mix_follower_observe_cycles);
-                        graph.link(input_releases[input_owner], ready, costs.mix_follower_observe_cycles);
+                        graph.link(
+                            arrival, ready, costs.mix_follower_observe_cycles, CalendarEventEdgeKind::LocalHandoff
+                        );
+                        graph.link(
+                            input_releases[input_owner], ready, costs.mix_follower_observe_cycles,
+                            CalendarEventEdgeKind::LocalHandoff
+                        );
                         continue;
                     }
                     const bool summarized = waits.summarized_fanins[id];
@@ -425,15 +633,21 @@ inline bool replay_calendar_events(
             if (is_mix) {
                 const auto &join = mix[row.local_join];
                 if (leader || (leader_flags & CALENDAR_JOIN_RELEASE_ONLY) == 0)
-                    graph.link(arrival, join.arrivals, costs.mix_arrival_cycles);
+                    graph.link(arrival, join.arrivals, costs.mix_arrival_cycles, CalendarEventEdgeKind::LocalHandoff);
                 else graph.link(arrival, ready);
-                graph.link(join.release, ready, leader ? 0 : costs.mix_follower_observe_cycles);
+                graph.link(
+                    join.release, ready, leader ? 0 : costs.mix_follower_observe_cycles,
+                    leader ? CalendarEventEdgeKind::Zero : CalendarEventEdgeKind::LocalHandoff
+                );
                 if (!leader) continue;
                 arrive_at_inputs = join.arrivals;
             }
             const size_t inputs_ready = graph.add_event();
             graph.link(events.all_dependencies, inputs_ready);
-            if (protocol_gate != initial) graph.link(protocol_gate, arrive_at_inputs, costs.barrier_entry_cycles);
+            if (protocol_gate != initial)
+                graph.link(
+                    protocol_gate, arrive_at_inputs, costs.barrier_entry_cycles, CalendarEventEdgeKind::BarrierHalf
+                );
             if (!waits.row_waits[i]) {
                 graph.link(arrive_at_inputs, inputs_ready);
             } else if (waits.summarized_fanins[id]) {
@@ -442,11 +656,14 @@ inline bool replay_calendar_events(
                         use_fusion && waits.fused_fanin_credits[id] != 0, has_defer
                     ))
                     return false;
-                graph.link(arrive_at_inputs, inputs_ready, costs.fanin_observe_cycles);
-                graph.link(events.wait_gate, inputs_ready, costs.fanin_observe_cycles);
+                graph.link(arrive_at_inputs, inputs_ready, costs.fanin_observe_cycles, CalendarEventEdgeKind::SlowEdge);
+                graph.link(events.wait_gate, inputs_ready, costs.fanin_observe_cycles, CalendarEventEdgeKind::SlowEdge);
             } else {
                 if (waits.task_fanins[id].empty()) return false;
-                graph.link(arrive_at_inputs, inputs_ready, events.direct_observe_cycles);
+                graph.link(
+                    arrive_at_inputs, inputs_ready, events.direct_observe_cycles, CalendarEventEdgeKind::SlowEdge,
+                    events.direct_observe_count
+                );
                 graph.link(events.wait_gate, inputs_ready);
             }
             size_t start_permission = inputs_ready;
@@ -455,9 +672,14 @@ inline bool replay_calendar_events(
                 start_permission = events.cohort_start;
             }
             if (is_mix) {
-                graph.link(start_permission, mix[row.local_join].release, costs.mix_release_cycles);
+                graph.link(
+                    start_permission, mix[row.local_join].release, costs.mix_release_cycles,
+                    CalendarEventEdgeKind::LocalHandoff
+                );
             } else if (input_owner == i) {
-                graph.link(start_permission, input_releases[i], costs.mix_release_cycles);
+                graph.link(
+                    start_permission, input_releases[i], costs.mix_release_cycles, CalendarEventEdgeKind::LocalHandoff
+                );
                 graph.link(input_releases[i], ready);
             } else {
                 graph.link(start_permission, ready);
@@ -475,7 +697,40 @@ inline bool replay_calendar_events(
                                         )))
             return false;
     }
-    return graph.replay(costs, predicted_cycles);
+    return graph.replay(costs, predicted_cycles, breakdown);
+}
+
+// Same-plan two-pass longest-path replay:
+//   runtime_tax = LP(plan, cost) - LP(plan, zero_runtime_edges)
+// fixing exact kernel service durations and physical lane mapping across both passes.
+inline bool replay_calendar_dual_pass_lp(
+    const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
+    const std::vector<CalendarRowCost> &row_costs, const Shape &shape, const CalendarEventCosts &costs,
+    bool allow_fused_fanins, const CalendarEventLayout *execution, CalendarDualPassLpMetrics &out
+) {
+    out = {};
+    if (!replay_calendar_events(
+            tasks, cluster_count, plan, row_costs, shape, costs, out.full_cycles, allow_fused_fanins, execution,
+            &out.critical
+        ))
+        return false;
+    CalendarEventCosts zero_costs{};
+    zero_costs.input_follower_poll_cycles = 0;
+    if (!replay_calendar_events(
+            tasks, cluster_count, plan, row_costs, shape, zero_costs, out.zero_runtime_cycles, allow_fused_fanins,
+            execution, nullptr
+        ))
+        return false;
+    out.runtime_tax_cycles = out.full_cycles >= out.zero_runtime_cycles ? out.full_cycles - out.zero_runtime_cycles : 0;
+    const uint64_t per_call =
+        costs.row_prepare_cycles + costs.entry_cycles + costs.done_publish_cycles + costs.retire_after_occupancy_cycles;
+    const uint64_t per_barrier_half = std::max(costs.barrier_entry_cycles, costs.barrier_exit_cycles);
+    const uint64_t per_slow =
+        std::max({costs.direct_observe_cycles, costs.fanin_credit_cycles, costs.fanin_observe_cycles});
+    out.gate_formula_ticks = per_call * out.critical.critical_calls +
+                             per_barrier_half * out.critical.critical_barrier_half_edges +
+                             per_slow * out.critical.critical_slow_edges + out.critical.handoff_cycles;
+    return true;
 }
 
 }  // namespace calendar_detail
