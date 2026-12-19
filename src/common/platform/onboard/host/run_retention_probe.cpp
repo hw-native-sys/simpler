@@ -159,7 +159,8 @@ int run_retention_probe(
         // Program normally acquires an exclusive pair while the predecessor
         // still holds its observation lease. After both boundaries and owner
         // retirement above, the probe can share that lease through both drains.
-        if (prepared.stream_owner != nullptr && !successor->streams.ready()) {
+        if (prepared.stream_owner != nullptr &&
+            (!successor->streams.ready() || runner.observes_shared_program_streams(*successor))) {
             successor->stream_owner = prepared.stream_owner;
             successor->stream_lifetime = prepared.stream_lifetime;
             successor->streams = prepared.streams;

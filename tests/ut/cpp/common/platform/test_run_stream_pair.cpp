@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "host/device_health_state.h"
 #include "host/run_stream_pair.h"
 #include "host/run_stream_pair_pool.h"
 
@@ -36,6 +37,8 @@ const void *const kOwnerB = &kRunB;
 // which is what makes the destroy-failure path reachable without a device.
 class FakeStreams {
 public:
+    RunStreamIdentities ids;
+
     int create(void **out) {
         if (create_failures_ > 0) {
             --create_failures_;
@@ -59,6 +62,13 @@ public:
         }
         ADD_FAILURE() << "destroyed a handle that was not live";
         return -1;
+    }
+
+    void record_boundaries(const RunStreamPair &pair) {
+        for (void *stream : {pair.aicpu(), pair.aicore()}) {
+            const auto id = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stream));
+            ids.note(id, pair.identity_slot(stream));
+        }
     }
 
     void fail_next_destroys(int n) { destroy_failures_ = n; }
@@ -666,6 +676,7 @@ TEST(RunStreamPair, BorrowedStreamsAreTrackedWithoutCreatingOrDestroyingOwnedStr
 
 RunStreamPairPool make_pool(FakeStreams &fake) {
     return RunStreamPairPool(
+        fake.ids,
         [&fake](void **out) {
             return fake.create(out);
         },
@@ -673,6 +684,83 @@ RunStreamPairPool make_pool(FakeStreams &fake) {
             return fake.destroy(s);
         }
     );
+}
+
+TEST(RunStreamPairPool, ADeviceFaultOnAnyLivePairStopsAdmissionBeyondTheHistoryLimit) {
+    FakeStreams fake;
+    auto &ids = fake.ids;
+    auto pool = make_pool(fake);
+    constexpr size_t kPairs = 17;
+    std::vector<std::shared_ptr<void>> observers(kPairs);
+    RunStreamPair *last = nullptr;
+    for (auto &observer : observers) {
+        last = nullptr;
+        ASSERT_EQ(pool.acquire_exclusive(last, observer), 0);
+        fake.record_boundaries(*last);
+    }
+    using Attribution = RunStreamIdentities::Attribution;
+    DeviceHealthState health;
+    EXPECT_EQ(fake.live_count(), 2 * kPairs);
+    EXPECT_EQ(record_device_fault_notice(health, ids, true, 100, 507018), Attribution::NotMine);
+    EXPECT_EQ(record_device_fault_notice(health, ids, false, 34, 507018), Attribution::NotMine);
+    EXPECT_TRUE(device_admits_new_run(false, health));
+    observers.back().reset();
+    RunStreamPair *reused = nullptr;
+    ASSERT_EQ(pool.acquire_exclusive(reused, observers.back()), 0);
+    EXPECT_EQ(reused, last);
+    EXPECT_EQ(pool.created_count(), kPairs);
+    ASSERT_EQ(ids.attribute(33), Attribution::Mine);
+    ASSERT_EQ(ids.attribute(34), Attribution::Mine);
+    for (int32_t id = 100; id <= 100 + static_cast<int32_t>(RunStreamIdentities::kCapacity); ++id) {
+        ids.note(id);
+    }
+    ASSERT_FALSE(ids.complete());
+    ASSERT_EQ(record_device_fault_notice(health, ids, true, 999, 507018), Attribution::Undecided);
+    EXPECT_TRUE(device_admits_new_run(false, health));
+    ASSERT_EQ(record_device_fault_notice(health, ids, true, 34, 507018), Attribution::Mine);
+    EXPECT_FALSE(device_admits_new_run(false, health));
+    observers.clear();
+    ASSERT_EQ(pool.destroy(), 0);
+    EXPECT_FALSE(ids.complete());
+    EXPECT_EQ(ids.size(), RunStreamIdentities::kCapacity);
+    EXPECT_EQ(ids.attribute(34), Attribution::Undecided);
+}
+
+TEST(RunStreamPairPool, StalePairKeepsLiveIdsUntilSuccessfulReplacement) {
+    using Attribution = RunStreamIdentities::Attribution;
+    FakeStreams fake;
+    auto pool = make_pool(fake);
+    RunStreamPair *first = nullptr;
+    std::shared_ptr<void> lease;
+    ASSERT_EQ(pool.acquire_exclusive(first, lease), 0);
+    fake.record_boundaries(*first);
+    pool.mark_stale();
+
+    RunStreamPair *second = nullptr;
+    std::shared_ptr<void> other;
+    ASSERT_EQ(pool.acquire_exclusive(second, other), 0);
+    fake.record_boundaries(*second);
+    EXPECT_NE(first, second);
+    EXPECT_EQ(fake.ids.attribute(2), Attribution::Mine);
+    lease.reset();
+    RunStreamPair *replacement = nullptr;
+    fake.fail_next_destroys(1);
+    ASSERT_EQ(pool.acquire_exclusive(replacement, lease), -13);
+    EXPECT_EQ(fake.ids.attribute(2), Attribution::Mine);
+    EXPECT_EQ(fake.ids.size(), 0u);
+
+    ASSERT_EQ(pool.acquire_exclusive(replacement, lease), 0);
+    ASSERT_EQ(first, replacement);
+    fake.record_boundaries(*replacement);
+    EXPECT_EQ(fake.ids.size(), 1u);
+    EXPECT_EQ(fake.ids.attribute(2), Attribution::Mine);
+    EXPECT_EQ(fake.ids.attribute(5), Attribution::Mine);
+    lease.reset();
+    other.reset();
+    pool.abandon();
+    fake.ids.retire_generation();
+    EXPECT_EQ(fake.ids.attribute(2), Attribution::NotMine);
+    EXPECT_EQ(fake.ids.attribute(5), Attribution::NotMine);
 }
 
 TEST(RunStreamPairPool, PhysicalRetirementDoesNotReleaseObserverStreams) {
@@ -711,6 +799,25 @@ TEST(RunStreamPairPool, PhysicalRetirementDoesNotReleaseObserverStreams) {
     EXPECT_EQ(fake.live_count(), 0u);
 }
 
+TEST(RunStreamPairPool, TwoOutstandingObserversReuseTwoPairs) {
+    FakeStreams fake;
+    auto pool = make_pool(fake);
+    std::vector<std::shared_ptr<void>> observers(2);
+    for (size_t run = 0; run < 12; ++run) {
+        auto &observer = observers[run % observers.size()];
+        observer.reset();
+        RunStreamPair *pair = nullptr;
+        ASSERT_EQ(pool.acquire_exclusive(pair, observer), 0);
+        ASSERT_EQ(pair->mark_submitted(&observer), 0);
+        ASSERT_EQ(pair->retire(CompletionStatus::Complete, &observer), 0);
+        EXPECT_EQ(pool.created_count(), run == 0 ? 1u : 2u);
+        EXPECT_EQ(fake.live_count(), run == 0 ? 2u : 4u);
+    }
+    observers.clear();
+    ASSERT_EQ(pool.destroy(), 0);
+    EXPECT_EQ(fake.live_count(), 0u);
+}
+
 TEST(RunStreamPairPool, CodePublicationDoesNotChangeHeldPair) {
     FakeStreams fake;
     auto pool = make_pool(fake);
@@ -730,6 +837,7 @@ TEST(RunStreamPairPool, CodePublicationDoesNotChangeHeldPair) {
     ASSERT_EQ(pool.acquire_exclusive(next, next_lease), 0);
     EXPECT_EQ(next, first);
     EXPECT_NE(next->aicore(), old_core);
+    EXPECT_EQ(pool.created_count(), 3u);
     second_lease.reset();
     next_lease.reset();
     EXPECT_EQ(pool.destroy(), 0);

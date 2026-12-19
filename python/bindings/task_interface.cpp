@@ -4879,11 +4879,9 @@ NB_MODULE(_task_interface, m) {
         )
         .def_prop_ro(
             "run_stream_set_create_count", &ChipWorker::run_stream_set_create_count,
-            "Number of AICore run streams the bound runner has created. One AICPU "
-            "+ AICore pair serves every run for the runner's lifetime. The AICPU "
-            "stream persists; the AICore stream is recreated when a new code upload "
-            "makes it stale, and destroyed when an unproven completion retires it. "
-            "Platforms using the persistent bootstrap pair report 0."
+            "Cumulative successful AICore stream creations in the runner's pool. "
+            "Each new pair or replacement of a stale or retired AICore stream adds one. "
+            "Reuse and bootstrap streams do not count. Simulation reports zero."
         )
         .def_prop_ro(
             "scheduler_runtime_mode", &ChipWorker::last_scheduler_runtime_mode,

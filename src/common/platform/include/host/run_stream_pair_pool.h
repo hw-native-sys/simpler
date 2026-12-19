@@ -34,7 +34,8 @@
  */
 class RunStreamPairPool {
 public:
-    RunStreamPairPool(RunStreamPair::CreateFn create, RunStreamPair::DestroyFn destroy) :
+    RunStreamPairPool(RunStreamIdentities &ids, RunStreamPair::CreateFn create, RunStreamPair::DestroyFn destroy) :
+        identities_(ids),
         create_(std::move(create)),
         destroy_(std::move(destroy)),
         shared_(create_, destroy_) {}
@@ -54,7 +55,8 @@ public:
         }
         if (selected == nullptr) {
             try {
-                exclusive_.push_back(std::make_unique<RunStreamPair>(create_, destroy_));
+                if (exclusive_.size() == exclusive_.capacity()) exclusive_.reserve(2 * exclusive_.size() + 1);
+                exclusive_.push_back(std::make_unique<RunStreamPair>(create_, destroy_, &identities_));
             } catch (const std::bad_alloc &) {
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
@@ -126,6 +128,7 @@ public:
     }
 
 private:
+    RunStreamIdentities &identities_;
     RunStreamPair::CreateFn create_;
     RunStreamPair::DestroyFn destroy_;
     RunStreamPair shared_;

@@ -29,7 +29,7 @@ CalendarFaultRecovery::Run watched(DeviceFaultMonitor &monitor, DeviceFaultNotic
     DeviceTaskFaultWatch watch;
     watch.start(monitor);
     watch.bind(notice);
-    return {identity, nullptr, watch};
+    return {identity, nullptr, nullptr, watch};
 }
 
 struct BlockingReadback {
@@ -223,6 +223,62 @@ TEST(CalendarFaultRecoveryTest, BlockingRetirementAndObservationSurviveOtherWatc
     EXPECT_FALSE(recovery.pending(watch, true));
 }
 
+TEST(CalendarFaultRecoveryTest, LateStreamErrorKeepsOtherPairListeningAfterNoticeDeadline) {
+    using Clock = std::chrono::steady_clock;
+    const auto observer = std::this_thread::get_id();
+    DeviceFaultMonitor monitor({});
+    std::promise<NativeRunIdentity> recovered;
+    auto result = recovered.get_future();
+    CalendarFaultRecovery recovery([&] {
+        // The recovery worker polls after the observer's entire notice budget.
+        return Clock::time_point{} + std::chrono::milliseconds(std::this_thread::get_id() == observer ? 0 : 251);
+    });
+    const NativeRunIdentity second{1, 2, 1};
+    auto recover = [&](const CalendarFaultRecovery::Run &run, int failure) {
+        EXPECT_EQ(failure, kSecond.error_code);
+        recovered.set_value(run.identity);
+        return Outcome::Aborted;
+    };
+    int cpu_a, core_a, cpu_b, core_b;
+    constexpr DeviceFaultNotice other_pair{2, 41, 6, 507018, 0};
+    auto a = watched(monitor, kFirst, {1, 1, 0});
+    auto b = watched(monitor, other_pair, second);
+    a.aicpu_stream = &cpu_a;
+    a.aicore_stream = &core_a;
+    b.aicpu_stream = &cpu_b;
+    b.aicore_stream = &core_b;
+    const auto first_watch = recovery.arm(a, monitor, recover);
+    const auto second_watch = recovery.arm(b, monitor, recover);
+    ASSERT_TRUE(recovery.retire(first_watch, true));
+    recovery.wait_after_stream_error(&cpu_a, &core_a, true);
+
+    monitor.report(other_pair);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(result.get(), second);
+    EXPECT_TRUE(recovery.retire(second_watch, true));
+}
+
+TEST(CalendarFaultRecoveryTest, ErrorObserverDoesNotWaitForReadbackOnAnotherPair) {
+    DeviceFaultMonitor monitor({});
+    BlockingReadback readback;
+    CalendarFaultRecovery recovery;
+    int cpu_a, core_a, cpu_b, core_b;
+    auto b = watched(monitor, kSecond, {1, 2, 1});
+    b.aicpu_stream = &cpu_b;
+    b.aicore_stream = &core_b;
+    const auto watch = recovery.arm(b, monitor, std::ref(readback));
+    monitor.report(kSecond);
+    readback.entered.get_future().wait();
+    auto observer = std::async(std::launch::async, [&] {
+        recovery.wait_after_stream_error(&cpu_a, &core_a, false);
+    });
+    EXPECT_EQ(observer.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_TRUE(recovery.pending(watch));
+    readback.release.set_value();
+    observer.get();
+    EXPECT_TRUE(recovery.retire(watch, true));
+}
+
 TEST(CalendarFaultRecoveryTest, StreamErrorWaitCoversOnlyLiveWatches) {
     DeviceFaultMonitor monitor({});
     const auto observer = std::this_thread::get_id();
@@ -234,8 +290,15 @@ TEST(CalendarFaultRecoveryTest, StreamErrorWaitCoversOnlyLiveWatches) {
     const NativeRunIdentity identity{1, 1, 0};
     const auto retired = recovery.arm(watched(monitor, kFirst, identity), monitor, {});
     EXPECT_TRUE(recovery.retire(retired, false));
-    const auto a = recovery.arm(watched(monitor, kFirst, identity), monitor, {});
-    const auto b = recovery.arm(watched(monitor, kSecond, identity), monitor, {});
+    int cpu, core;
+    const auto on_pair = [&](DeviceFaultNotice notice, NativeRunIdentity id) {
+        auto run = watched(monitor, notice, id);
+        run.aicpu_stream = &cpu;
+        run.aicore_stream = &core;
+        return recovery.arm(run, monitor, {});
+    };
+    const auto a = on_pair(kFirst, identity);
+    const auto b = on_pair(kSecond, {1, 2, 1});
     auto retire = std::async(std::launch::async, [&] {
         stream_error.get_future().wait();
         EXPECT_FALSE(recovery.pending(retired, true));
@@ -245,7 +308,7 @@ TEST(CalendarFaultRecoveryTest, StreamErrorWaitCoversOnlyLiveWatches) {
         EXPECT_TRUE(recovery.pending(b));
         EXPECT_TRUE(recovery.retire(b, false));
     });
-    recovery.wait_after_stream_error(true);
+    recovery.wait_after_stream_error(&cpu, &core, true);
     retire.get();
 }
 

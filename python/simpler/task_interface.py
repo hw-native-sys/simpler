@@ -2374,7 +2374,7 @@ class ChipWorker:
 
     @property
     def run_stream_set_create_count(self):
-        """Number of AICore run streams the bound runner has created."""
+        """Successful AICore stream creations in the runner's pool, including replacements."""
         return self._impl.run_stream_set_create_count
 
     @property

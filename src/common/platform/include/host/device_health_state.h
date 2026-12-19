@@ -13,6 +13,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 
 /**
  * What the device-fault notification channel says about one device.
@@ -193,27 +195,33 @@ inline bool device_admits_new_run(bool arch_quarantined, const DeviceHealthState
  * cursor past it for good. Keeping the ids a run actually submitted on is what
  * makes that notice still attributable.
  *
- * History can be incomplete two ways — capacity refuses a further id, or a query
- * never yielded one. Both are reported rather than hidden: an id that matches
- * nothing is `NotMine` only while the history is whole, and `Undecided`
- * otherwise, because a missing id is exactly what a stale notice would carry.
+ * Each exclusive pool entry has two live ids. A successful destroy moves its
+ * id to bounded history, alongside streams whose lifetime the pool does not
+ * own. An unknown id or a full history weakens only negative answers.
  *
- * **Threading: one writer, many readers, serialized retirement.** `note` and
- * `note_unidentified_stream` run on the launch path, which holds the execution
- * claim, so exactly one thread inserts at a time. `attribute` and the observers
- * run on whichever thread finalizes a run, concurrently with that writer.
- * `retire_generation` runs on the confirmed-reset path, which no launch overlaps.
- *
- * The atomics are what make a concurrent *reader* safe; they are **not** a
- * multi-writer insert algorithm. Two threads inserting distinct ids could read
- * the same count and claim the same slot. Nothing in the product does that, so
- * the hot path takes no lock — and a future caller that needs concurrent inserts
- * owes a real algorithm rather than an assumption that this already is one.
+ * The pool grows under the same mutex used by the fault reader. Slots remain
+ * stable for the runner lifetime. The launch path publishes an exclusive id
+ * without locking, before the corresponding stream can be destroyed.
  */
 class RunStreamIdentities {
 public:
-    /** Enough for many stream replacements in one generation; a reset clears it. */
     static constexpr size_t kCapacity = 32;
+
+    struct LivePair {
+        std::atomic<int32_t> aicpu{-1};
+        std::atomic<int32_t> aicore{-1};
+    };
+
+    LivePair &add_pair() {
+        std::lock_guard lock(mutex_);
+        return live_pairs_.emplace_back();
+    }
+
+    void retire_stream(std::atomic<int32_t> &slot) {
+        std::lock_guard lock(mutex_);
+        const int32_t id = slot.exchange(-1);
+        if (id >= 0) remember(id);
+    }
 
     enum class Attribution {
         /** The notice names a stream this device's runs submitted on. */
@@ -232,21 +240,17 @@ public:
      * incomplete, rather than dropping an id silently. A negative id is treated as
      * unidentified, since that is what a failed query yields.
      */
-    void note(int32_t id) {
+    void note(int32_t id, std::atomic<int32_t> *slot = nullptr) {
         if (id < 0) {
             note_unidentified_stream();
             return;
         }
-        const size_t live = count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < live; ++i) {
-            if (ids_[i].load(std::memory_order_acquire) == id) return;
-        }
-        if (live >= kCapacity) {
-            complete_.store(false, std::memory_order_release);
+        if (slot != nullptr) {
+            slot->store(id, std::memory_order_release);
             return;
         }
-        ids_[live].store(id, std::memory_order_release);
-        count_.store(live + 1, std::memory_order_release);
+        std::lock_guard lock(mutex_);
+        remember(id);
     }
 
     /**
@@ -261,10 +265,15 @@ public:
     void note_unidentified_stream() { complete_.store(false, std::memory_order_release); }
 
     Attribution attribute(uint32_t stream_id) const {
-        const size_t live = count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < live; ++i) {
-            const int32_t id = ids_[i].load(std::memory_order_acquire);
-            if (id >= 0 && static_cast<uint32_t>(id) == stream_id) return Attribution::Mine;
+        std::lock_guard lock(mutex_);
+        const auto matches = [stream_id](int32_t id) {
+            return id >= 0 && static_cast<uint32_t>(id) == stream_id;
+        };
+        for (const auto &pair : live_pairs_) {
+            if (matches(pair.aicpu.load()) || matches(pair.aicore.load())) return Attribution::Mine;
+        }
+        for (size_t i = 0; i < count_; ++i) {
+            if (matches(ids_[i])) return Attribution::Mine;
         }
         return complete_.load(std::memory_order_acquire) ? Attribution::NotMine : Attribution::Undecided;
     }
@@ -274,19 +283,48 @@ public:
      * longer exists, and the next generation's streams get new ones.
      */
     void retire_generation() {
-        count_.store(0, std::memory_order_release);
+        std::lock_guard lock(mutex_);
+        for (auto &pair : live_pairs_) {
+            pair.aicpu.store(-1);
+            pair.aicore.store(-1);
+        }
+        count_ = 0;
         complete_.store(true, std::memory_order_release);
     }
 
     /** Whether every id this generation used is still held. */
     bool complete() const { return complete_.load(std::memory_order_acquire); }
-    size_t size() const { return count_.load(std::memory_order_acquire); }
+    /** Number of retained history entries, excluding exclusive pool slots. */
+    size_t size() const {
+        std::lock_guard lock(mutex_);
+        return count_;
+    }
 
 private:
-    std::atomic<int32_t> ids_[kCapacity]{};
-    std::atomic<size_t> count_{0};
+    void remember(int32_t id) {
+        for (size_t i = 0; i < count_; ++i)
+            if (ids_[i] == id) return;
+        if (count_ < kCapacity) ids_[count_++] = id;
+        else complete_.store(false, std::memory_order_release);
+    }
+
+    mutable std::mutex mutex_;
+    std::deque<LivePair> live_pairs_;
+    int32_t ids_[kCapacity]{};
+    size_t count_{0};
     std::atomic<bool> complete_{true};
 };
+
+/** Only a notice naming both this device and one of its run streams stops admission. */
+inline RunStreamIdentities::Attribution record_device_fault_notice(
+    DeviceHealthState &health, const RunStreamIdentities &ids, bool my_device, uint32_t stream_id, uint32_t error_code
+) {
+    using Attribution = RunStreamIdentities::Attribution;
+    const auto attribution = my_device ? ids.attribute(stream_id) : Attribution::NotMine;
+    if (attribution == Attribution::Mine) health.note_own_device_fault(error_code);
+    else health.note_unattributed_fault();
+    return attribution;
+}
 
 /** What a confirmed device reset did to one runner's evidence. */
 struct DeviceGenerationRetirement {

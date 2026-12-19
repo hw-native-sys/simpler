@@ -366,10 +366,9 @@ public:
     /// `aicpu_dlopen_count` for the trb path; returns 0 on device-orch variants.
     size_t host_dlopen_count() const;
 
-    /// Number of AICore run streams the bound runner has created. A2/A3
-    /// Program runs can retain exclusive pairs through observation. The
-    /// pool grows when no pair is free and replaces stale or unproven
-    /// streams. Platforms using the persistent bootstrap pair report 0.
+    /// Cumulative successful AICore stream creations in the runner's pool.
+    /// Both new pairs and replacements count. Reuse and bootstrap streams
+    /// do not count. Simulation returns zero.
     size_t run_stream_set_create_count() const;
 
     /// Which device-side scheduler the most recent bind selected

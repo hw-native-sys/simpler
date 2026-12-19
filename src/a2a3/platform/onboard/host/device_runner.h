@@ -278,6 +278,7 @@ private:
     // Early Program enqueue has an exclusive stream lease through semantic
     // observation; the device event edge still orders each whole operator.
     RunStreamPairPool run_streams_{
+        run_stream_ids_,
         [this](void **out) {
             return create_run_stream(out);
         },

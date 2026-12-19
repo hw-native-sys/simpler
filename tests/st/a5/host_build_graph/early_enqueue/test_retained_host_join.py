@@ -74,7 +74,6 @@ class TestRetainedHostJoinHbg(SceneTestCase):
     def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
         config = self._build_config(case["config"])
         domains, gates, outputs, runs = [], [], [], []
-        scratch = worker.create_buffer(_NBYTES)
 
         def initialize(orch, *_):
             for slot, source in enumerate((AddressSpace.DEVICE, AddressSpace.HOST)):
@@ -107,15 +106,19 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                 args.add_scalar(0 if warmup else gates[index].address)
                 orch.submit_next_level(compiled_callables["peer_read"], args, config, worker=rank)
 
+        def check_outputs(slot):
+            for rank in _RANKS:
+                output = outputs[2 * slot + rank]
+                assert bytes(output.shm.buf[:_NBYTES]) == _payload(slot, 1 - rank), (slot, rank)
+
         try:
             for rank in _RANKS * 2:
                 gates.append(DeviceGate(worker, rank))
-                outputs.append(worker.device_memory(worker_id=rank).malloc(_NBYTES))
+                outputs.append(worker.create_buffer(_NBYTES))
             worker.run(initialize)
             worker.run(lambda orch, *_: submit(orch, 0, warmup=True))
-            scratch.shm.buf[:_NBYTES] = bytes(_NBYTES)
             for output in outputs:
-                worker.copy_to(output, scratch)
+                output.shm.buf[:_NBYTES] = bytes(_NBYTES)
             runs.append(worker.submit(lambda orch, *_: submit(orch, 0)))
             for gate in gates[:2]:
                 gate.wait_entered()
@@ -129,16 +132,21 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             for mapping in mappings:
                 with pytest.raises(BufferError, match="closing"):
                     _ = mapping.buf
-            for gate in gates:
-                gate.wait_entered()
+            for gate in gates[:2]:
                 gate.release()
-            for run in runs:
-                run.wait(30.0)
+            for gate in gates[2:]:
+                gate.wait_entered()
+            # Hold both successor kernels until the preceding D2H copies are visible.
+            runs[0].result(timeout=5.0)
+            check_outputs(0)
+            assert runs[0].finalized and not runs[1].done
+            assert not host.freed
+            assert all(gate.entry_count() == 1 for gate in gates[2:])
+            for gate in gates[2:]:
+                gate.release()
+            runs[1].result(timeout=30.0)
             assert host.freed and all(mapping.buf is None for mapping in mappings)
-            for index, output in enumerate(outputs):
-                slot, rank = divmod(index, 2)
-                worker.copy_from(scratch, output)
-                assert bytes(scratch.shm.buf[:_NBYTES]) == _payload(slot, 1 - rank), (slot, rank)
+            check_outputs(1)
         finally:
             for gate in gates:
                 with suppress(Exception):
@@ -150,11 +158,10 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                 for domain in domains:
                     if not domain.released:
                         domain.release()
-                for index, output in enumerate(outputs):
-                    worker.device_memory(worker_id=index % 2).free(output)
+                for output in outputs:
+                    output.close()
                 for gate in gates:
                     gate.close()
-            scratch.close()
 
 
 if __name__ == "__main__":

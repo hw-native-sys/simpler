@@ -1261,17 +1261,17 @@ public:
      * recovery either, and reclaims nothing.
      *
      * The match is membership, not provenance. It says a fault landed on a
-     * stream this runner's runs use — on a5 that stream also carries binary
-     * load, AICPU init and callable registration — not that a run caused it and
+     * stream this runner's runs use — the shared A5 stream can also carry
+     * binary load, AICPU init and registration — not that a run caused it and
      * not that a run was impaired. So a control-plane failure the host already
      * reported synchronously can still refuse later admission.
      *
      * Attribution is per stream, not merely per device: the notice's `device_id`
      * is logical (the same space this runner names its device in) and its
      * `stream_id` is a driver id compared against the ids this device's runs
-     * were recorded on at launch. A notice matching none of them is unattributed
-     * while that history is complete, and *undecided* once an id is missing —
-     * evicted by capacity, or never obtained because the query failed. Neither
+     * were recorded on at launch. Live exclusive stream ids are independent
+     * of the bounded history. An unmatched notice is unattributed while that
+     * history is complete and undecided on overflow or a failed id query. Neither
      * refuses anything, and neither does a lost or dropped notice; the ring is
      * process-wide, and this runner speaks for its own streams.
      */
@@ -1481,9 +1481,8 @@ public:
     }
 
     /**
-     * Number of run stream generations this runner has created. AICPU streams
-     * belong to pipeline slots, while an AICore stream is reused only for the
-     * same AICore image. Arches whose runs use the persistent pair report 0.
+     * Cumulative successful AICore stream creations in this runner's pool,
+     * including replacements. Reuse and bootstrap streams do not count.
      */
     virtual size_t run_stream_set_create_count() const { return 0; }
 
@@ -3426,8 +3425,8 @@ public:
 protected:
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's
-    // `finalize()`. A2A3 reserves these for bootstrap/control operations and
-    // submits runs on its own per-slot stream sets; A5 submits runs on these.
+    // `finalize()`. Both platforms use these for bootstrap and control.
+    // A5 also uses them for Program calls without an exclusive stream pair.
     // `nullptr` before init.
     rtStream_t stream_aicpu_{nullptr};
     rtStream_t stream_aicore_{nullptr};

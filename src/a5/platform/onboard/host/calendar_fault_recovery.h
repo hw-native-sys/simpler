@@ -33,6 +33,7 @@ class CalendarFaultWatch {
 public:
     struct Run {
         NativeRunIdentity identity;
+        void *aicpu_stream;
         void *aicore_stream;
         DeviceTaskFaultWatch notice;
         std::shared_ptr<OnboardRunResult> run_result{};
@@ -56,7 +57,7 @@ private:
     const std::optional<Clock::time_point> &deadline() const { return readback_until ? readback_until : notice_until; }
 };
 
-// One observer for the Program's owned stream pair. Only a matching readback
+// One observer for the Program's owned stream pairs. Only a matching readback
 // pins the execution's device backing. Ordinary polling never waits for it.
 class CalendarFaultRecovery {
     using Clock = std::chrono::steady_clock;
@@ -126,21 +127,24 @@ public:
         });
     }
 
-    // An explicit stream observer covers the whole pair. Give any affected
-    // successor time to handle its own exception before the observer falls
-    // back to a device-wide drain. The observer keeps the stream's SDK rc.
-    void wait_after_stream_error(bool aicpu_exception) {
+    // SDK observation covers all live watches on the observed pair, even
+    // across slot reuse. Other pairs keep their independent notice budgets.
+    void wait_after_stream_error(void *aicpu_stream, void *aicore_stream, bool aicpu_exception) {
         std::unique_lock<std::mutex> lock(mu_);
+        const auto affected = [&](const Watch &watch) {
+            return !watch->settled && watch->run.aicpu_stream == aicpu_stream &&
+                   watch->run.aicore_stream == aicore_stream;
+        };
         if (aicpu_exception) {
             const auto deadline = now_() + kNoticeWait;
             for (const auto &watch : watches_) {
-                if (!watch->deadline() && !watch->settled) watch->notice_until = deadline;
+                if (affected(watch) && !watch->deadline()) watch->notice_until = deadline;
             }
             changed_.notify_all();
         }
         changed_.wait(lock, [&] {
-            return std::none_of(watches_.begin(), watches_.end(), [](const Watch &watch) {
-                return watch->deadline().has_value() && !watch->settled;
+            return std::none_of(watches_.begin(), watches_.end(), [&](const Watch &watch) {
+                return affected(watch) && watch->deadline().has_value();
             });
         });
     }
