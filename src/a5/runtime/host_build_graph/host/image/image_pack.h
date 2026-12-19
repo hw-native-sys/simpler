@@ -13,6 +13,7 @@
 
 #include <cstring>
 
+#include "common/launch_entry_args.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/graph_execution.h"
 #include "task_image_layout.h"
@@ -41,7 +42,11 @@ inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, c
         used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
         used.scalar_elems <= limits.scalar_elems && used.fanin_elems <= limits.fanin_elems
     );
-    auto result = sm_layout::segment_offsets(sm_layout::image_extents(used));
+    // Calendar counters own device progress. Only the host mirror needs
+    // task states to classify tasks already completed during orchestration.
+    auto extents = sm_layout::image_extents(used);
+    extents.task_state_slots = 0;
+    auto result = sm_layout::segment_offsets(extents);
     const auto from = sm_layout::segment_offsets(capacity);
     const auto *storage = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
@@ -60,11 +65,12 @@ inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, c
             always_assert(payload.tensor_count <= MAX_TENSOR_ARGS && payload.scalar_count <= MAX_SCALAR_ARGS);
         }
     }
-    result.end =
-        result.scalar_pool +
-        CHIP_ALIGN_UP(
-            used.submitted_tasks * sizeof(DispatchPayload) + boundary_scalars * sizeof(uint64_t), CHIP_ALIGN_SIZE
-        );
+    // The private device snapshot requires the entire image to be a
+    // multiple of its header size, even when a pool ends on a half stride.
+    result.end = CHIP_ALIGN_UP(
+        result.scalar_pool + used.submitted_tasks * sizeof(DispatchPayload) + boundary_scalars * sizeof(uint64_t),
+        HBG_SNAPSHOT_HEADER_BYTES
+    );
     always_assert(result.end <= static_cast<uint64_t>(INT32_MAX));
     return result;
 }
@@ -81,7 +87,6 @@ inline uint64_t pack(
     auto &tasks = reinterpret_cast<SharedMemoryHeader *>(out)->tasks;
     tasks.task_storage = nullptr;
     tasks.task_states = nullptr;
-    copy(to.task_states, from.task_states, used.submitted_tasks * sizeof(std::atomic<ChipTaskState>));
     copy(to.fanin_pool, from.fanin_pool, used.fanin_elems * sizeof(int32_t));
     const auto *input = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);

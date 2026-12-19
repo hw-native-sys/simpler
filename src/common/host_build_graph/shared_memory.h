@@ -18,7 +18,7 @@
  *   | SharedMemoryHeader        |  (task count + segment pointers + scheduler error state)
  *   +---------------------------+
  *   | ChipTaskStorage[]         |  (descriptor + slot state + payload, per task)
- *   | std::atomic<ChipTaskState>[] |  (progress state, one byte per task)
+ *   | std::atomic<ChipTaskState>[] |  (progress state in mirrors and polling images)
  *   +---------------------------+
  *   | fanin / tensor / scalar   |  (the argument pools payloads name by delta)
  *   +---------------------------+
@@ -66,7 +66,7 @@ struct alignas(64) SharedMemoryTaskHeader {
     // holding that task's descriptor, slot state and payload — see ChipTaskStorage.
     ChipTaskStorage *task_storage;
 
-    // Polling-progress state (device-addressed array, one ChipTaskState byte per
+    // Polling-progress state (mirror and polling images, one ChipTaskState byte per
     // slot): PENDING -> PUBLISHED -> COMPLETED. Writers = the total-reaching
     // publisher at account_published_blocks (PUBLISHED) and the task's completer
     // at on_mixed_task_complete (COMPLETED); readers = consumer fanin polling
@@ -93,11 +93,8 @@ struct alignas(64) SharedMemoryTaskHeader {
     // claim resets the byte — which is what keeps the tail out of reach.
     std::atomic<ChipTaskState> *task_states;
 
-    // Tasks this run submitted, i.e. the slot count the two segments above are
-    // pitched to. Written once by the host after orchestration (run_host_orchestration)
-    // and read-only from then on, so it packs into the padding rather than taking a
-    // line of its own. Bounds every slot-indexed walk: no slot at or above it was
-    // claimed, and the bytes past task_states[total_tasks - 1] are not states.
+    // Written once after host orchestration. This bounds every slot-indexed
+    // walk, including polling on platforms that carry task_states.
     int32_t total_tasks;
 
     // An onboard launch relocates this pointer to its immutable task records.
@@ -309,7 +306,7 @@ inline SharedMemoryTaskHeader *task_header_addr(void *sm_dev_base) noexcept {
 }
 
 // Byte offsets (from the SM base) of the image's segments. The layout is: header, then
-// storage -> task_states -> the three argument pools, every segment
+// storage -> optional task_states -> the three argument pools, every segment
 // CHIP_ALIGN_UP-padded. ImageExtents dimensions them: the mirror for the worst case the
 // API allows, the image for what this bind holds, which is what makes the live prefixes
 // contiguous and the upload one copy.
@@ -323,16 +320,18 @@ inline SharedMemoryTaskHeader *task_header_addr(void *sm_dev_base) noexcept {
 // slot-pitched offsets are all the attach path computes.
 struct SegmentOffsets {
     uint64_t storage;
-    uint64_t task_states;  // polling-progress ChipTaskState array (1 byte/slot)
+    uint64_t task_states;  // Same offset as fanin_pool when the state array is absent.
     uint64_t fanin_pool;
     uint64_t tensor_pool;
     uint64_t scalar_pool;
     uint64_t end;  // offset just past the last segment (total image size)
 };
 
-// How many slots and how many pool elements a layout is dimensioned for.
+// Mirrors and images attached by polling schedulers need one state per
+// storage slot. Schedulers that own progress separately need no state array.
 struct ImageExtents {
     uint64_t slots;
+    uint64_t task_state_slots;
     uint64_t fanin_elems;
     uint64_t tensor_elems;
     uint64_t scalar_elems;
@@ -343,10 +342,7 @@ struct ImageExtents {
 // bound is what lets prepare_task advance a cursor with no capacity check.
 inline ImageExtents mirror_extents(uint64_t max_tasks) noexcept {
     return ImageExtents{
-        max_tasks,
-        max_tasks * CHIP_MAX_FANIN,
-        max_tasks * MAX_TENSOR_ARGS,
-        max_tasks * MAX_SCALAR_ARGS,
+        max_tasks, max_tasks, max_tasks * CHIP_MAX_FANIN, max_tasks * MAX_TENSOR_ARGS, max_tasks * MAX_SCALAR_ARGS,
     };
 }
 
@@ -361,7 +357,7 @@ inline SegmentOffsets segment_offsets(const ImageExtents &e) noexcept {
     o.storage = off;
     off += CHIP_ALIGN_UP(e.slots * sizeof(ChipTaskStorage), CHIP_ALIGN_SIZE);
     o.task_states = off;
-    off += CHIP_ALIGN_UP(e.slots * sizeof(std::atomic<ChipTaskState>), CHIP_ALIGN_SIZE);
+    off += CHIP_ALIGN_UP(e.task_state_slots * sizeof(std::atomic<ChipTaskState>), CHIP_ALIGN_SIZE);
     o.fanin_pool = off;
     off += CHIP_ALIGN_UP(e.fanin_elems * sizeof(int32_t), CHIP_ALIGN_SIZE);
     o.tensor_pool = off;
@@ -406,11 +402,9 @@ struct BindUsage {
 };
 
 inline ImageExtents image_extents(const BindUsage &used) noexcept {
+    const uint64_t pitch = live_slot_pitch(used.submitted_tasks);
     return ImageExtents{
-        live_slot_pitch(used.submitted_tasks),
-        used.fanin_elems,
-        used.tensor_elems,
-        used.scalar_elems,
+        pitch, pitch, used.fanin_elems, used.tensor_elems, used.scalar_elems,
     };
 }
 
