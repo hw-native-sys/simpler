@@ -44,12 +44,15 @@ and enforces explicit dependencies, error propagation and cancellation.
 For a hierarchical run, use `success_predecessor=h16` when run 17 may prepare
 early but must execute only after run 16 succeeds. Its graph callback can
 still run early. Do not overwrite shared inputs in that callback.
+If run 16 copies data back in its `completion_callback`, that copy must
+finish before an explicit success dependency is satisfied. An automatic
+successor can already be executing when the callback runs.
 
 `retain_after_run=True` preserves the allocation for reuse.
 `declare_comm_domains()` describes implicit accesses. Neither operation
-synchronizes application data. The current L3 scheduler can conservatively
-delay activation even for two read-only uses of one domain. Never depend
-on this delay for correctness.
+synchronizes application data. On A5, two adjacent local L3 runs can queue
+in device order even when both use the same domain without a declaration.
+Never rely on a scheduling delay to protect shared data.
 
 ### Allocating a domain
 
@@ -154,8 +157,9 @@ L3 creation and staging precede its first submission; a reuse hit performs no de
 A successful run preserves domains created with `retain_after_run=True`.
 An L3 run that only reuses an existing retained domain can prepare ahead of
 its predecessor. Per-run use records keep the backing alive through every
-accepted consumer's native fence. Whole-parent FIFO orders execution unless
-the run supplies the complete memory-access contract described below.
+accepted consumer's native fence. With a live domain, a successor normally
+waits for the whole parent to finish. The two exceptions are ordered A5
+activation and independently declared accesses, described below.
 Initial allocation, nonretained domains and explicit release retain their
 ordered cleanup, and Host staging/reset follows the existing direct-control
 ordering. Failed uses revoke new submissions before deferred physical release.
@@ -180,8 +184,24 @@ unconfirmed cleanup obligation remains tracked for `Worker.close()`.
 ### Declaring domains for early enqueue
 
 Follow the [two caller obligations](#caller-responsibilities-for-asynchronous-runs)
-regardless of the admission policy. To enable independent early activation
-with L3 Device or local Host domains without auxiliary workspaces, preallocate
+regardless of the admission policy.
+
+**Ordered activation on A5.** Adjacent local L3 runs with retained resources
+can queue early when they target the same set of chips and submit one
+independent call per chip. A single group submission to multiple chips
+does not qualify. Every participating chip must accept the predecessor
+and prepare the successor for native launch. A recorded predecessor
+error prevents early activation. No declaration is needed, even when
+both runs read the same Device or local Host window.
+
+Each chip executes the successor after its own preceding operation.
+A peer may still be reading the predecessor's data on another chip.
+If the successor also requires the predecessor to succeed, pass
+`success_predecessor=previous`. This holds execution through the
+predecessor's completion callback and cancels the successor on failure.
+
+**Independent activation.** To enable early activation with L3 Device or
+local Host domains without auxiliary workspaces, preallocate
 a separate retained domain for each independent in-flight request. Inside
 each request callback, call `orch.declare_comm_domains([domain, ...])` with all
 domains it may access. This is an explicit contract: all implicit communication
@@ -190,9 +210,6 @@ every other memory access is represented by the actual TaskArgs tensors and
 their access tags. Hidden global pointers outside that contract are unsupported.
 Declarations accumulate within the callback and are sealed when submission
 closes. Declaring a domain also retains it through this run's native fence.
-For a shared domain, `worker.submit(..., success_predecessor=previous)`
-requires the preceding run to succeed before the next run can execute.
-A supported backend may queue the next run behind this execution gate.
 The caller must still order CPU accesses to the Host windows.
 
 For independent early activation, L3 compares each candidate against every
@@ -200,8 +217,9 @@ unfinished predecessor. It treats a shared domain as a conflict even for
 read-only uses or different named buffers in that domain.
 Tensor resources use their canonical allocation identities and conservative
 byte ranges; shared reads are allowed, while overlapping writes retain ordering.
-Unknown or undeclared resources, MAP, CCU, remote and SubWorker tasks keep the
-conservative admission path. Host tensors are tracked over their whole backing.
+Undeclared accesses cannot establish independence. Unknown resources, MAP,
+CCU, remote and SubWorker tasks retain conservative ordering.
+Host tensors are tracked over their whole backing.
 The caller must keep their backing and contents consistent with the access tags
 until completion, including read-only Host control inputs.
 
@@ -1324,7 +1342,22 @@ while a multi-rank Host domain with only local mappings cannot.
 
 Each admitted run borrows the context and window extents of all eligible domains, including contexts passed as scalars. The successor must borrow the current resource-set generation; the predecessor retains the resources its launch borrowed. Allocation, release, or session changes invalidate older snapshots for new admission. Global domains, exported regions, ordinary Host mappings, transient or Direct MPI Host domains, legacy windows, auxiliary communication workspaces, and incomplete allocation records retain serial launch. CCU activation follows its separate protocol. Unknown spans remain ineligible for native concurrent admission.
 
-Joined submission queues a successor behind the predecessor's local whole-operator completion boundary; it does not permit concurrent kernel execution on that chip. Local completion is not a whole-parent fence: another rank may still read this chip's communication window. While a communication execution constraint is registered, early activation requires a sealed complete resource declaration for the successor and every earlier parent, with independent domain identities and no overlapping tensor interval involving a writer. Unknown or conflicting resources retain the whole-parent physical END fence. This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
+Joined submission queues a successor behind the predecessor's local
+whole-operator completion boundary. The kernels run in order on each chip.
+For [ordered A5 activation](#declaring-domains-for-early-enqueue), the
+predecessor must have closed submission, all dispatches must be accepted,
+and no error may be known. Both runs must retain their runtime resources.
+Each successor callable must be natively prepared before the group can
+activate. Local completion cannot fence a remote read. Follow the
+[two caller obligations](#caller-responsibilities-for-asynchronous-runs).
+
+A complete declaration can independently authorize activation before all
+chips are prepared. It must establish disjoint domains and no conflicting
+tensor accesses against every earlier parent. If neither condition for
+early activation holds, the communication constraint keeps the whole-parent
+physical END fence.
+
+This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. Result observation retains the SDK stream synchronization verdict; a device completion record alone does not replace it. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
 
 The query `comm_query_domain_allocation` takes a communication session and an allocation ID and returns the address ranges for that allocation's context and windows. The Worker uses those ranges to associate a task's device span with its allocation and holds a loan through the task's last use. A supported runtime that omits all six native domain-owner entry points uses the existing serial fallback for untracked domain spans. A runtime that exports any of the six must export all six plus `comm_query_domain_allocation`. Initialization rejects an incomplete set.
 

@@ -181,8 +181,12 @@ public:
     void set_comm_execution_fence(uint64_t allocation_id, bool enabled);
     // Caller promises every opaque communication access belongs to these whole
     // domains. Actual Tensor arguments are collected independently by submit.
-    // Seal once after scope_end and before close_run_submission.
-    void seal_run_resources(RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete = false);
+    // runtime_resources_retained only proves runtime lifetime safety; it does
+    // not prove cross-run data independence. Seal after scope_end and before close.
+    void seal_run_resources(
+        RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete = false,
+        bool runtime_resources_retained = false
+    );
 
     /**
      * Size the lease pool before admission using the endpoints' common grant.
@@ -450,7 +454,7 @@ private:
         const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &worker_ids,
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
     );
-    bool independent_resources_locked(const RunState &successor, size_t index) const;
+    bool comm_allows_early_launch_locked(const RunState &successor, size_t index) const;
     RunId held_enqueue_prefix_locked(std::vector<RunId> *grants) const;
     void activate_fifo_head();
     void retire_terminal_run(const std::shared_ptr<RunState> &run);
