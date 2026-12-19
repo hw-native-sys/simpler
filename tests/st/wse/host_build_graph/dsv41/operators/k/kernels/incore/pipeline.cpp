@@ -72,8 +72,17 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
             0,
             int(rows)
         };
+        const uint64_t delay_iters = static_cast<uint64_t>(args[17]);
+        if (delay_iters) {
+            for (uint64_t spin = 0; spin < delay_iters; ++spin)
+                pipe_sync();
+        }
         if (args[15] == 2) k_postprocess_roped(post, pe, block, address<uint8_t>(args[9]));
         else k_postprocess(post, pe, block, address<uint8_t>(args[9]));
+        if (delay_iters) {
+            for (uint64_t spin = 0; spin < delay_iters; ++spin)
+                pipe_sync();
+        }
         if (args[16]) block.sync();
     });
 }

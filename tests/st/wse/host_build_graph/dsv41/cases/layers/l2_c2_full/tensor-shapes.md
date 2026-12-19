@@ -53,9 +53,15 @@ at logical positions starting at `index_start // 2`. The writeback copies
 The default quantization uses adjacent RoPE then MXFP4 RNE. Any nonempty
 history must use the same `index_cache_basis`.
 
-Retrieval starts after every cache write has completed. The eight selection
-roots finish before 80 FA owners receive the 2052-byte headers and start
-attention. See [task completion](../../common/tensor-shapes.md#task-completion).
+The host waits for the K Run to complete before submitting Retrieval.
+The L2 `test_delayed_index_writer` regression delays the K writer, checks
+that the Run completed, then compares all four rows of `split_k` and
+`split_s` on each of eight cache Cores with the producer records before
+Scan. The [standalone writeback case](../../c2_cache_writeback/tensor-shapes.md)
+checks a separate, intra-Run dependency with a physically distinct writer.
+
+The eight selection roots finish before 80 FA owners receive the 2052-byte
+headers and start attention. See [task completion](../../common/tensor-shapes.md#task-completion).
 
 ## L14 `with_engram`
 

@@ -66,7 +66,7 @@ def _stage(path, expected, *, terminal=False):
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
-def check_compressor(path, entry, devices, placement, *, batches, collect):
+def check_compressor(path, entry, devices, placement, *, batches):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return
     expected = {(devices[child], core, pe) for child, core in placement for pe in range(4)}
@@ -79,7 +79,7 @@ def check_compressor(path, entry, devices, placement, *, batches, collect):
         runs[run].append(((run, slot), _bounds(group)))
     assert len(runs) == batches
     for phases in runs.values():
-        assert len(phases) == (4 if collect else 3)
+        assert len(phases) == 3
     _ordered([stage for phases in runs.values() for stage in phases])
 
 
@@ -128,23 +128,28 @@ def check_projection(path, devices, *, resident=False, with_k=False, li=False, s
     return _sequence(path, devices, phases)
 
 
-def _key(path, devices, compressed):
+def _key(path, devices, compressed, cores=range(8)):
     phases = [("latent delivery", _members(devices, range(30)))] if compressed else []
-    phases.append(("K pipeline", _members(devices[:1], range(8))))
+    phases.append(("K pipeline", _members(devices[:1], cores)))
     return _sequence(path, devices, phases)
 
 
-def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
+def check_cache_writeback(path, devices, batches, *, compressed, scan=False, delayed_writer=False):
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return
     stages = []
     if compressed:
         stages.append(_stage(path / "compressor", _members(devices, range(20))))
+    if delayed_writer:
+        assert scan and batches == 1
+        stages.append(check_projection(path / "scan", devices, scan=True))
     for batch in range(batches):
         root = path / f"batch_{batch}"
-        stages.append(_key(root / "prepare", devices, compressed))
+        stages.append(_key(root / "prepare", devices, compressed, range(8, 16) if delayed_writer else range(8)))
+        if delayed_writer:
+            stages.append(_stage(path / "retrieve", _members(devices, range(30))))
         stages.append(_stage(root / "read_latest", _members(devices, range(30))))
-    if scan:
+    if scan and not delayed_writer:
         stages.append(check_projection(path / "scan", devices, scan=True, retrieve=True))
     _ordered(stages)
 

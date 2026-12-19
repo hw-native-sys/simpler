@@ -39,7 +39,7 @@ def _packed(values, width, per_word, words):
     return result
 
 
-def _batch_binding(source, query=None):
+def _batch_binding(source):
     shards = ()
     completion = None
     if isinstance(source, dict):
@@ -64,7 +64,7 @@ def _batch_binding(source, query=None):
                 raise ValueError("invalid resident K64 shard")
     elif np.asarray(source).shape != (8, 5120):
         raise ValueError("activation requires [8,5120]")
-    return dict(source=source, query=query, shards=shards, completion=completion, transfer=None)
+    return dict(source=source, shards=shards, completion=completion, transfer=None)
 
 
 def _preflight_resident(worker, batches, memories, placement, devices, arena_offsets):
@@ -250,12 +250,9 @@ class Deployment:
         if binding["completion"] is not None:
             binding["completion"].wait()
         self.transfers = binding["transfer"]
-        x, q = binding["source"], binding["query"]
-        for rank, address in enumerate(self.addresses):
-            if q is not None:
-                shards = q[:, rank::80].transpose(1, 0, 2)
-                _upload(self.worker, address + L.Q_SOURCE, np.asarray(shards, "u1").tobytes())
-            if not binding["shards"]:
+        x = binding["source"]
+        if not binding["shards"]:
+            for rank, address in enumerate(self.addresses):
                 shard = np.asarray(x)[:, rank * 64 : (rank + 1) * 64]
                 _upload(self.worker, address + L.X, encode_bf16(shard))
         config = config or CallConfig()
@@ -266,7 +263,7 @@ class Deployment:
             previous = self.transfers.launch(orch, handles, config) if self.transfers else ()
             arena_index = batch if self.options["collect"] else 0
             opts = (self.options["collect"], self.options["main"], self.options["start"], arena_index)
-            for phase in range(4 if self.options["collect"] else 3):
+            for phase in range(3):
                 previous = (self._phase(orch, entry, config, phase, opts, previous),)
 
         completion = self.worker.submit(orchestration)
@@ -295,15 +292,15 @@ def prepare(
     build_dir=None,
     pto_isa_root=None,
 ):
+    if "following" in inputs:
+        raise ValueError("C1 compressor does not accept following inputs; use named batches")
     collect = "batches" in inputs
     members = list(inputs.get("members", range(80)))
     main = inputs.get("main_cache")
-    if main is not None and (collect or "following" in inputs):
+    if main is not None and collect:
         raise ValueError("main-cache requires explicit batch start/rotation")
-    batches = inputs["batches"] if collect else [(inputs["norm"] if "norm" in inputs else inputs["x"], None)]
-    if not collect and "following" in inputs:
-        batches.append((inputs["following"], None))
-    batch_bindings = tuple(_batch_binding(source, query) for source, query in batches)
+    batches = list(inputs["batches"]) if collect else [inputs["norm"] if "norm" in inputs else inputs["x"]]
+    batch_bindings = tuple(_batch_binding(source) for source in batches)
     resident_dependencies(
         {
             f"batch_{batch}": dict(
@@ -354,8 +351,7 @@ def prepare(
     outputs = (
         {
             "latent": [(r, L.PARTIAL + r * 2048, 2048) for r in range(8)],
-            "latent_out": [(r, L.LATENT, 8192) for r in range(80)],
-            "q_gather": [(r, L.Q_GATHER, 17408) for r in range(80)],
+            "latent_out": [(r, L.LATENT, 1024) for r in range(8)],
         }
         if collect
         else ({"normalized": [(r, L.NORMALIZED, 1024) for r in range(8)]} if main is not None else {})

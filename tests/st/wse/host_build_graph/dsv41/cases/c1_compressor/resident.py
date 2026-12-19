@@ -31,7 +31,7 @@ from .runner import _read, compare
 
 
 def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
-    if case not in ("norm", "norm_following"):
+    if case != "norm":
         raise ValueError("unknown original resident compressor mode")
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -55,19 +55,23 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        count = 1 if case == "norm" else 2
         sources, values, readbacks, records = hc_norm.produce(
-            worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
+            worker, producer_entry, work, 1, config, read=_read, device_ids=device_ids
         )
-        original = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
+        original = golden.make_inputs("fixed_batch")
         inputs = dict(wk=original["wk"], norm=sources[0])
-        if count == 2:
-            inputs["following"] = sources[1]
-        logical = dict(original, batches=[(values[batch], original["batches"][batch][1]) for batch in range(count)])
+        logical = dict(original, batches=[values[0]])
         expected = golden.reference(logical)
-        members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)] if count == 2 else list(range(80))
-        assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
+        members = list(range(80))
         inputs["members"] = members
+        with pytest.raises(ValueError, match="following"):
+            program.prepare(
+                worker,
+                dict(inputs, following=sources[0]),
+                build_dir=work / "build-transfer",
+                pto_isa_root=pin,
+                device_ids=device_ids,
+            )
         # Every source stays live until the compressor acknowledges consumption.
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
@@ -93,30 +97,27 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             np.testing.assert_array_equal(observed, readbacks[batch])
         # The same deterministic producer is live; prepare must fence it before control access.
         live_source, _binding, _operands = hc_norm.launch_source(
-            worker, producer_entry, count - 1, config, device_ids=device_ids
+            worker, producer_entry, 0, config, device_ids=device_ids
         )
         sources[-1].update(live_source)
         deployment = program.prepare(
             worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
         )
         for _ in range(2):
-            for batch in range(count):
-                completion = deployment.launch_batch(entry, batch, config=config)
-                completion.wait(timeout=600)
-                # The non-collect projection is private and reused after the batch fence.
-                actual = np.stack(
-                    [
-                        np.frombuffer(
-                            _read(worker, deployment.addresses[row] + L.PARTIAL + row * 2048, 2048), "<f4"
-                        ).reshape(1, 512)
-                        for row in range(8)
-                    ]
-                )
-                suffix = f"_{batch}" if count == 2 else ""
-                compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_compressor(work / "capture", entry, device_ids, deployment.placement, batches=2 * count, collect=False)
-        # Original non-collect batches reuse one projection arena after consumption.
-        assert len(deployment.metadata["batch_bindings"]) == count
+            completion = deployment.launch_batch(entry, 0, config=config)
+            completion.wait(timeout=600)
+            # The non-collect projection is private and reused after the batch fence.
+            actual = np.stack(
+                [
+                    np.frombuffer(
+                        _read(worker, deployment.addresses[row] + L.PARTIAL + row * 2048, 2048), "<f4"
+                    ).reshape(1, 512)
+                    for row in range(8)
+                ]
+            )
+            compare(actual, expected["latent"], atol=1e-5, rtol=1e-4, max_nrms=0.008)
+        check_compressor(work / "capture", entry, device_ids, deployment.placement, batches=2)
+        assert len(deployment.metadata["batch_bindings"]) == 1
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
                 [
@@ -140,7 +141,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         verdict.update(
             sync=sync,
             consumer_members=members,
-            resident_mixed_transport_required=count == 2,
+            resident_mixed_transport_required=False,
             rounds=2,
             producer_preserved=True,
             producer_waited_by_consumer_prepare=True,

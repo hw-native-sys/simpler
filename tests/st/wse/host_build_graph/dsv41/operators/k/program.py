@@ -74,7 +74,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
     )
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 10) else D.INOUT for i in range(11)] + [D.SCALAR] * 6,
+            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 10) else D.INOUT for i in range(11)] + [D.SCALAR] * 7,
             binary=compiler.compile_incore(
                 str(root / "incore/pipeline.cpp"),
                 core_type="",
@@ -97,7 +97,7 @@ def SIGNATURE(count):
         D.IN if i in ((0, 1, 2, 3, 4, 10) if count == 1 else (0, 1, 3, 4, 5, 6, 10)) else D.INOUT
         for _ in range(count)
         for i in range(11)
-    ] + [D.SCALAR] * (7 + CORE_LIST_WORDS)
+    ] + [D.SCALAR] * (8 + CORE_LIST_WORDS)
 
 
 __all__ = ["prepare", "build", "index_key_arguments"]

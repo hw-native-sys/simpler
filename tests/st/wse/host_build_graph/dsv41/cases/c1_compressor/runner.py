@@ -63,10 +63,8 @@ def _outputs(deployment):
         values = []
         for address, nbytes in views:
             payload = _read(deployment.worker, address, nbytes)
-            if name == "q_gather":
-                value = np.frombuffer(payload, "u1").reshape(8, 2176)
-            elif name in ("latent_out", "latent_k64", "weights"):
-                shape = {"latent_out": (8, 512), "latent_k64": (4, 64), "weights": (8, 32)}[name]
+            if name in ("latent_out", "latent_k64", "weights"):
+                shape = {"latent_out": (1, 512), "latent_k64": (4, 64), "weights": (8, 32)}[name]
                 value = (np.frombuffer(payload, "<u2").astype("<u4") << 16).view("<f4").reshape(shape)
             elif name == "c2_state":
                 value = np.frombuffer(payload, "<f4").reshape(2, 64)
@@ -135,17 +133,13 @@ def run_case(
                 suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
                 result.update({name + suffix: value for name, value in _outputs(deployment).items()})
             if expected_rows is not None:
-                check_launches(config, entry, expected_rows, [20] * (4 * len(plans)), group_devices=device_ids)
+                check_launches(config, entry, expected_rows, [20] * (3 * len(plans)), group_devices=device_ids)
             expected_placement = (
                 [(child, core) for child, row in enumerate(expected_rows) for core in row]
                 if expected_rows is not None
                 else [(owner % 4, owner // 4) for owner in inputs.get("members", range(80))]
             )
-            check_compressor(work / "capture", entry, device_ids, expected_placement, batches=len(plans), collect=True)
-            # Every source-declared collected copy is exact against its first replica.
-            for name, value in result.items():
-                if name.startswith(("latent_out", "q_gather")):
-                    np.testing.assert_array_equal(value, np.broadcast_to(value[0], value.shape))
+            check_compressor(work / "capture", entry, device_ids, expected_placement, batches=len(plans))
             return result
 
         groups = {}

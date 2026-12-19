@@ -76,10 +76,18 @@ def _planned_transfer(plan, records):
     return copies, nbytes, consumed
 
 
-def _check_placement(bindings, run, blocks, scope, devices):
+def _check_placement(bindings, run, blocks, scope, devices, *, k_members, k_owner, publish_delay_iters):
     key = run["index"]
-    assert key.members == scope[:8] and key.owner == scope[0]
-    assert [(e.child, e.core) for e in key.outputs["input_k64"]] == [(0, rank) for rank in range(8)]
+    assert key.members == k_members and key.owner == k_owner
+    assert key.publish_delay_iters == publish_delay_iters
+    if publish_delay_iters:
+        writer = key.outputs["records"]
+        for field in ("split_k", "split_s"):
+            replicas = {(record["device"], record["core"]) for record in key.traffic[field]}
+            assert (writer.device_id, writer.core) not in replicas
+        assert (writer.device_id, writer.core) == (devices[0], 11)
+    cores = range(8, 16) if publish_delay_iters else range(8)
+    assert [(e.child, e.core) for e in key.outputs["input_k64"]] == [(0, core) for core in cores]
     if key.delivery is not None:
         regions = key.delivery.region_binding.regions
         assert tuple(region.member for region in regions) == scope[:8]
@@ -150,17 +158,30 @@ def run_case(
                 device_ids=device_ids,
                 scope_owners=scope,
             )
+            publish_delay_iters = inputs.get("publish_delay_iters", 0)
             check_cache_writeback(
                 work / "capture",
                 device_ids,
                 len(inputs["batches"]),
                 compressed="latent" not in inputs,
                 scan=scan is not None,
+                delayed_writer=bool(publish_delay_iters),
             )
             blocks = tuple(range(8)) if scan else application.CACHE_OWNERS
             replicas = [scope[block] for block in blocks]
+            k_members = tuple(scope[b] for b in inputs.get("k_members", range(8)))
+            k_owner = scope[inputs["k_owner"]] if "k_owner" in inputs else k_members[0]
             for run in runs:
-                probe = _check_placement(bindings, run, blocks, scope, device_ids)
+                probe = _check_placement(
+                    bindings,
+                    run,
+                    blocks,
+                    scope,
+                    device_ids,
+                    k_members=k_members,
+                    k_owner=k_owner,
+                    publish_delay_iters=publish_delay_iters,
+                )
                 key = run["index"]
                 delivery = None
                 if key.delivery is not None:
