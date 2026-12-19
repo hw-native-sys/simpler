@@ -150,3 +150,45 @@ inline int validate_program_tensor_transfers(
     }
     return 0;
 }
+
+// TMR stages the current input bytes after a successful bind. An invalid
+// endpoint or a failed copy stops preparation before any work launches.
+template <class RuntimeT, class Api>
+int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
+    const auto &transfers = runtime.host_transfers();
+    if (transfers.inputs.none()) return 0;
+    const auto &args = *transfers.args;
+    const auto &bound = runtime.get_orch_args();
+    for (int i = 0; i < args.tensor_count(); ++i) {
+        if (!transfers.inputs[i]) continue;
+        const auto &host = args.tensor(i);
+        void *dst = bound.tensor(i).template data_as<void>();
+        if (!dst || !host.buffer.addr) return PTO_RUNTIME_ERR_INTERNAL;
+        const int rc = api.copy_to_device(dst, host.template data_as<void>(), host.nbytes());
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+// The slot may already be serving a successor. Read each output from the
+// original bound address, continuing after a failed copy to deliver the rest.
+template <class RuntimeT, class Api>
+int copy_back_host_outputs(const RuntimeT &runtime, const Api &api) {
+    const auto &transfers = runtime.host_transfers();
+    if (transfers.outputs.none()) return 0;
+    const auto &args = *transfers.args;
+    const auto &bound = runtime.get_orch_args();
+    int rc = 0;
+    for (int i = 0; i < args.tensor_count(); ++i) {
+        if (!transfers.outputs[i]) continue;
+        const auto &host = args.tensor(i);
+        const int status = api.copy_from_device(
+            host.template data_as<void>(), bound.tensor(i).template data_as<void>(), host.nbytes()
+        );
+        if (status != 0) {
+            LOG_ERROR("Failed to copy tensor %d from device: %d", i, status);
+            rc = status;
+        }
+    }
+    return rc;
+}

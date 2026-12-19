@@ -19,7 +19,7 @@
  * defined in tensor.h.
  *
  * This header is independent of orch_build_graph_runtime.h to allow inclusion from runtime.h
- * without type conflicts (Handshake, TensorLease, HostApi).
+ * without type conflicts (Handshake, HostApi).
  */
 
 #pragma once
@@ -1066,9 +1066,8 @@ private:
 // already-allocated inputs (capacity matches simpler::hbg::EntryArgsStorage).
 // aicpu_orchestration_entry/config receive a const ChipTaskArgs&.
 struct ChipTaskArgs : Arg<CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS> {
-    // Build from the runtime's entry-arg storage: each input becomes a TensorRef
-    // pointing into `src`, so `src` must outlive this (on the executor path src is
-    // runtime->orch_args_storage_, alive for the whole run).
+    // Each input is a TensorRef into the bound entry storage. The runtime
+    // keeps it alive through orchestration and passes it to the plan on wait.
     void create_from_entry_storage(const simpler::hbg::EntryArgsStorage &src) {
         reset();
         for (int32_t i = 0; i < src.tensor_count(); ++i) {

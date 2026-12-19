@@ -252,7 +252,17 @@ This boundary is a descriptor resolution and materialization step, not a
 memcpy from the mailbox tensor array into `ChipTensor[]`. Host-backed arguments
 may need a device copy-in and output copy-back; device-backed arguments must
 resolve to allocations owned by the target chip. The native `ChipWorker`
-consumes the resulting POD and invokes the runtime's execution lifecycle.
+takes a snapshot of those descriptors and scalars at submission. The lane and
+the native run share that snapshot through finalization, including cleanup by
+the Worker when a handle is dropped. This leaves the caller free to refill its
+argument container. Borrowed buffer storage must remain live until delivery.
+
+For staged tensors, the original tensor index identifies both the host view in
+the accepted snapshot and the device address in the bound entry arguments.
+The runtime freezes transfer directions at bind. Physical retirement detaches
+staging with pending outputs, so a successor can reuse the slot before the
+first run copies back. Device arguments and local host controls skip staging.
+
 The stream/pipeline boundary behind that lifecycle — what the CANN stream does
 and does not provide — is explained in [run-pipeline.md](run-pipeline.md).
 
@@ -378,13 +388,15 @@ retry policy; invalid requests, bookkeeping failures and a degraded ledger fail
 without waiting for a consumer.
 
 For host-built graphs, the slot owns the completed host plan while parked:
-its task-image sources, Graph image publication, tensor leases and captured
+its task-image sources, Graph image publication, bound entry arguments and captured
 dependency graph survive destruction of each preparation attempt. Full-arena
 runtimes also retain their host arena; A5 HBG retains the compact task image
 and resident scheduler plan without a common arena header. A retry references the
 retained inputs and commits that plan without copying HOST inputs or invoking
-the callback again. Pending publication and leases move to exactly one Runtime;
-a successful bind cannot be rebound before publication. A backend without plan
+the callback again. Pending publication and bound arguments move to one Runtime.
+The C API requires the same ordered arguments and backing addresses on retry.
+Only the successful attempt borrows the descriptor container through finalization.
+A successful bind cannot be rebound before publication. A backend without plan
 retention rejects a post-callback wait.
 
 On a resource wait the lane keeps the preparation entry alive even after the
@@ -576,9 +588,10 @@ lookup. Caller-owned device tensors pass through with their original addresses.
 
 For each pipeline slot the platform can retain a block across runs and
 grow it on demand. `RetainedTempBump` in `src/common/utils/retained_temp_bump.h`
-acquires the block and assigns aligned slices. A run records each borrowed
-slice and its copy directions in a `TensorLease`. Releasing the bindings
-clears the records. The platform keeps storage alive for outstanding users.
+acquires the block and assigns aligned slices. Their addresses are the bound
+entry tensor addresses. The runtime uses input and output masks indexed by
+the original tensor positions. The platform keeps storage alive for
+outstanding users.
 See the TMR `RUNTIME_LOGIC.md` §2.4 for the sizing rules.
 
 On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics

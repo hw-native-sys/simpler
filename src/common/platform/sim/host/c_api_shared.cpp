@@ -1456,14 +1456,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         emit_device_phase_markers(state->runner);
         state->clock_alignment_log_required =
             state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
-        const bool pending_outputs =
-            state->runtime != nullptr && std::any_of(
-                                             state->runtime->tensor_leases().begin(),
-                                             state->runtime->tensor_leases().end(), [](const TensorLease &lease) {
-                                                 return lease.dev_ptr != nullptr && lease.host_ptr != nullptr &&
-                                                        lease.size != 0 && lease.needs_copy_back;
-                                             }
-                                         );
+        const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
         if (pending_outputs) {
             size_t bytes = 0;
             state->runner->get_retained_temp_buffer(

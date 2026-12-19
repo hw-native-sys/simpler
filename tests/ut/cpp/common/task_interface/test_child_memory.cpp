@@ -102,13 +102,10 @@ TEST(ChildMemory, BlobRoundtripPreservesAddressSpace) {
 }
 
 // ---------------------------------------------------------------------------
-// Mixed: child_memory tensors should NOT be recorded as tensor pairs
-// (simulates what init_runtime_impl should do)
+// A submitted argument snapshot survives reuse of the caller's container.
 // ---------------------------------------------------------------------------
 
-TEST(ChildMemory, SkipLogicSimulation) {
-    // Simulate the init_runtime_impl loop: count how many tensors would be
-    // malloc'd vs passed-through.
+TEST(ChildMemory, MixedArgumentsKeepTheirAddressesAfterCallerReuse) {
     ChipStorageTaskArgs args;
 
     ChipTensor host_t{};
@@ -127,20 +124,15 @@ TEST(ChildMemory, SkipLogicSimulation) {
     dev_t.address_space = AddressSpace::DEVICE;
     args.add_tensor(dev_t);
 
-    int malloc_count = 0;
-    int passthrough_count = 0;
+    const ChipStorageTaskArgs accepted = args;
+    args.clear();
+    args.add_tensor(dev_t);
 
-    for (int i = 0; i < args.tensor_count(); i++) {
-        ChipTensor t = args.tensor(i);
-        if (t.is_device_memory()) {
-            passthrough_count++;
-        } else {
-            malloc_count++;
-        }
-    }
-
-    EXPECT_EQ(malloc_count, 1);
-    EXPECT_EQ(passthrough_count, 1);
+    ASSERT_EQ(accepted.tensor_count(), 2);
+    EXPECT_FALSE(accepted.tensor(0).is_device_memory());
+    EXPECT_EQ(accepted.tensor(0).buffer.addr, 0x1000u);
+    EXPECT_TRUE(accepted.tensor(1).is_device_memory());
+    EXPECT_EQ(accepted.tensor(1).buffer.addr, 0x2000u);
 }
 
 TEST(ChildMemory, TransferBelongsToEachArgumentAndSurvivesMailboxCopyAndMove) {

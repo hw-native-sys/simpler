@@ -31,9 +31,9 @@
 
 #include "common/host_api.h"
 
+#include "utils/host_tensor_transfers.h"
 #include "utils/retained_temp_bump.h"
 #include "utils/retained_temp_transfer.h"
-#include "utils/tensor_lease.h"
 
 namespace {
 
@@ -473,6 +473,34 @@ struct TransferFixture {
     HostApi api_without_staging() { return HostApi(this, 0, 0, &ops_without_staging()); }
 };
 
+template <typename OnCopyError = simpler::host_transfer::NoopCopyError>
+int copy_back_outputs(
+    const std::vector<simpler::host_transfer::StagedTempArg> &args, const HostApi *api, void *retained, size_t bytes,
+    int *last_failed_index = nullptr, OnCopyError on_error = {}
+) {
+    ChipStorageTaskArgs accepted;
+    std::vector<ArgDirection> signature;
+    for (const auto &arg : args) {
+        EXPECT_EQ(arg.arg_index, accepted.tensor_count());
+        const uint32_t shape[] = {static_cast<uint32_t>(arg.size)};
+        accepted.add_tensor(
+            make_tensor_external(arg.host_ptr, shape, 1, DataType::UINT8, AddressSpace::HOST, TensorTransfer::H2D)
+        );
+        ArgDirection direction = ArgDirection::INOUT;
+        if (!arg.needs_copy_back) direction = ArgDirection::IN;
+        if (!arg.needs_copy_in) direction = ArgDirection::OUT;
+        signature.push_back(direction);
+    }
+    HostTensorTransfers transfers;
+    transfers.bind(accepted, signature.data(), accepted.tensor_count());
+    auto device_address = [&](int i) {
+        return args.at(static_cast<size_t>(i)).dev_ptr;
+    };
+    return simpler::host_transfer::copy_back_retained_temp_outputs(
+        transfers, device_address, api, retained, bytes, last_failed_index, on_error
+    );
+}
+
 std::vector<uint8_t> make_pattern(size_t n, uint8_t seed) {
     std::vector<uint8_t> v(n);
     for (size_t i = 0; i < n; ++i)
@@ -546,19 +574,9 @@ TEST(RetainedTempTransferTest, CoalescesMultipleSmallInAndInoutIntoSingleH2dAndS
     std::memset(args[1].dev_ptr, 0xEE, in1.size());
     std::memset(args[4].dev_ptr, 0xEE, in4.size());
 
-    std::vector<TensorLease> leases;
-    for (const auto &a : args) {
-        leases.push_back({a.host_ptr, a.dev_ptr, a.size, a.needs_copy_in, a.needs_copy_back});
-    }
-
-    int failed_lease = -1;
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size, &failed_lease
-        ),
-        0
-    );
-    EXPECT_EQ(failed_lease, -1);
+    int failed_output = -1;
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size, &failed_output), 0);
+    EXPECT_EQ(failed_output, -1);
     // 4 D2H tensors (inout2, inout5, out0, out3) coalesced into 1 D2H call.
     ASSERT_EQ(fx.d2h_calls, 1);
     EXPECT_EQ(out0, out0_dev);
@@ -591,16 +609,7 @@ TEST(RetainedTempTransferTest, SingleH2dOrSingleD2hBypassesStagingAndCopiesDirec
 
     auto out1_dev = make_pattern(out1.size(), 0x77);
     std::memcpy(args[1].dev_ptr, out1_dev.data(), out1_dev.size());
-    std::vector<TensorLease> leases = {
-        {args[0].host_ptr, args[0].dev_ptr, args[0].size, true, false},
-        {args[1].host_ptr, args[1].dev_ptr, args[1].size, false, true},
-    };
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), 2, &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
     ASSERT_EQ(fx.d2h_calls, 1);
     EXPECT_EQ(fx.d2h_records[0].dst, out1.data());
     EXPECT_EQ(fx.d2h_records[0].src, args[1].dev_ptr);
@@ -649,16 +658,7 @@ TEST(RetainedTempTransferTest, OversizedTensorsStayDirectWhileSmallTensorsStillC
     static_cast<uint8_t *>(args[1].dev_ptr)[0] = 0x99;
     static_cast<uint8_t *>(args[1].dev_ptr)[big_bytes - 1] = 0x88;
 
-    std::vector<TensorLease> leases;
-    for (const auto &a : args) {
-        leases.push_back({a.host_ptr, a.dev_ptr, a.size, a.needs_copy_in, a.needs_copy_back});
-    }
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
     // 1 coalesced D2H for (out3, out4) + 1 direct D2H for big_inout.
     ASSERT_EQ(fx.d2h_calls, 2);
     EXPECT_EQ(out3, out3_dev);
@@ -667,7 +667,7 @@ TEST(RetainedTempTransferTest, OversizedTensorsStayDirectWhileSmallTensorsStillC
     EXPECT_EQ(big_inout.back(), 0x88u);
 }
 
-TEST(RetainedTempTransferTest, CopyBackPreservesOriginalLeaseOrderUnderHostAliasing) {
+TEST(RetainedTempTransferTest, CopyBackPreservesOriginalArgumentOrderUnderHostAliasing) {
     TransferFixture fx;
     HostApi api = fx.api();
 
@@ -683,30 +683,19 @@ TEST(RetainedTempTransferTest, CopyBackPreservesOriginalLeaseOrderUnderHostAlias
     ASSERT_EQ(bump.begin_status(&api, required), 0);
     ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
 
-    // Lease 0 writes 0x11, lease 2 writes 0x22 to the same host buffer;
-    // even though band order places lease 1 (INOUT) before leases 0 & 2 (OUT),
-    // replay must preserve index order 0 -> 1 -> 2 so shared_host ends with 0x22.
+    // Arguments 0 and 2 share a host buffer. Band order puts INOUT argument 1 first.
+    // Copy-back must preserve argument order so the final write to shared_host comes from argument 2.
     std::memset(args[0].dev_ptr, 0x11, 64);
     std::memset(args[1].dev_ptr, 0x33, 64);
     std::memset(args[2].dev_ptr, 0x22, 64);
 
-    std::vector<TensorLease> leases = {
-        {args[0].host_ptr, args[0].dev_ptr, 64, false, true},
-        {args[1].host_ptr, args[1].dev_ptr, 64, true, true},
-        {args[2].host_ptr, args[2].dev_ptr, 64, false, true},
-    };
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), 3, &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
     EXPECT_EQ(fx.d2h_calls, 1);
     EXPECT_EQ(shared_host, std::vector<uint8_t>(64, 0x22));
     EXPECT_EQ(other_host, std::vector<uint8_t>(64, 0x33));
 }
 
-TEST(RetainedTempTransferTest, CopyBackSkipsNullAndOutOfRangeLeasesSafely) {
+TEST(RetainedTempTransferTest, CopyBackSkipsNullPointersAndCopiesExternalOutputsDirectly) {
     TransferFixture fx;
     HostApi api = fx.api();
 
@@ -725,18 +714,15 @@ TEST(RetainedTempTransferTest, CopyBackSkipsNullAndOutOfRangeLeasesSafely) {
     std::memset(args[0].dev_ptr, 0x41, 64);
     std::memset(args[1].dev_ptr, 0x42, 64);
 
-    std::vector<TensorLease> leases = {
-        {out0.data(), args[0].dev_ptr, 64, false, true}, {nullptr, args[0].dev_ptr, 64, false, true},
-        {out0.data(), nullptr, 64, false, true},         {external_host.data(), external_dev.data(), 64, false, true},
-        {out1.data(), args[1].dev_ptr, 64, false, true},
+    const std::vector<simpler::host_transfer::StagedTempArg> outputs = {
+        {0, out0.data(), args[0].dev_ptr, 64, false, true},
+        {1, nullptr, args[0].dev_ptr, 64, false, true},
+        {2, out0.data(), nullptr, 64, false, true},
+        {3, external_host.data(), external_dev.data(), 64, false, true},
+        {4, out1.data(), args[1].dev_ptr, 64, false, true},
     };
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
-    // 1 coalesced D2H for (out0, out1) + 1 direct D2H for Free external lease.
+    ASSERT_EQ(copy_back_outputs(outputs, &api, fx.retained_addr, fx.retained_size), 0);
+    // The two retained outputs coalesce. The external device buffer uses direct D2H.
     EXPECT_EQ(fx.d2h_calls, 2);
     EXPECT_EQ(out0, std::vector<uint8_t>(64, 0x41));
     EXPECT_EQ(out1, std::vector<uint8_t>(64, 0x42));
@@ -774,26 +760,26 @@ TEST(RetainedTempTransferTest, ErrorPropagationOnH2dAndD2hFailureDoesNotCorruptH
     ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
 
     // 2. Recoverable per-source D2H error (src == args[0].dev_ptr fails with -17):
-    //    Coalesced span read fails, releases staging, and falls back to per-lease direct D2H in
-    //    exact lease order so lease 1 still delivers 22 and only lease 0 is reported failed.
+    //    Retry each output in argument order so argument 1 still delivers 22
+    //    and only argument 0 is reported failed.
     {
         uint8_t out0 = 0;
         uint8_t out1 = 0;
         static_cast<uint8_t *>(args[0].dev_ptr)[0] = 11;
         static_cast<uint8_t *>(args[1].dev_ptr)[0] = 22;
-        std::vector<TensorLease> leases = {
-            {&out0, args[0].dev_ptr, 1, false, true},
-            {&out1, args[1].dev_ptr, 1, false, true},
+        const std::vector<simpler::host_transfer::StagedTempArg> outputs = {
+            {0, &out0, args[0].dev_ptr, 1, false, true},
+            {1, &out1, args[1].dev_ptr, 1, false, true},
         };
         fx.d2h_calls = 0;
         fx.fail_d2h_on = 0;
         fx.fail_d2h_src = args[0].dev_ptr;
         fx.d2h_error_rc = -17;
-        int failed_lease = -1;
+        int failed_output = -1;
         std::vector<int> reported_failures;
         EXPECT_EQ(
-            simpler::host_transfer::copy_back_retained_temp_leases(
-                leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size, &failed_lease,
+            copy_back_outputs(
+                outputs, &api, fx.retained_addr, fx.retained_size, &failed_output,
                 [&](int idx, int copy_rc) {
                     EXPECT_EQ(copy_rc, -17);
                     reported_failures.push_back(idx);
@@ -801,40 +787,40 @@ TEST(RetainedTempTransferTest, ErrorPropagationOnH2dAndD2hFailureDoesNotCorruptH
             ),
             -17
         );
-        EXPECT_EQ(failed_lease, 0);
+        EXPECT_EQ(failed_output, 0);
         EXPECT_EQ(reported_failures, (std::vector<int>{0}));
         EXPECT_EQ(out0, 0);
         EXPECT_EQ(out1, 22);
-        EXPECT_EQ(fx.d2h_calls, 3);  // 1 failed coalesced span + 2 per-lease fallbacks
+        EXPECT_EQ(fx.d2h_calls, 3);  // 1 failed coalesced span + 2 per-output fallbacks
         EXPECT_FALSE(fx.staging_checked_out.load(std::memory_order_acquire));
         EXPECT_EQ(fx.staging_acquires.load(), fx.staging_releases.load());
         fx.fail_d2h_src = nullptr;
     }
 
     // 3. Transient span-only D2H error (only the coalesced span call fails with -17):
-    //    Per-lease direct fallback delivers both outputs cleanly and returns 0.
+    //    Per-output direct fallback delivers both outputs cleanly and returns 0.
     {
         uint8_t out0 = 0;
         uint8_t out1 = 0;
-        std::vector<TensorLease> leases = {
-            {&out0, args[0].dev_ptr, 1, false, true},
-            {&out1, args[1].dev_ptr, 1, false, true},
+        const std::vector<simpler::host_transfer::StagedTempArg> outputs = {
+            {0, &out0, args[0].dev_ptr, 1, false, true},
+            {1, &out1, args[1].dev_ptr, 1, false, true},
         };
         fx.d2h_calls = 0;
         fx.fail_d2h_on = 1;
         fx.d2h_error_rc = -17;
-        int failed_lease = -1;
+        int failed_output = -1;
         std::vector<int> reported_failures;
         EXPECT_EQ(
-            simpler::host_transfer::copy_back_retained_temp_leases(
-                leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size, &failed_lease,
+            copy_back_outputs(
+                outputs, &api, fx.retained_addr, fx.retained_size, &failed_output,
                 [&](int idx, int) {
                     reported_failures.push_back(idx);
                 }
             ),
             0
         );
-        EXPECT_EQ(failed_lease, -1);
+        EXPECT_EQ(failed_output, -1);
         EXPECT_TRUE(reported_failures.empty());
         EXPECT_EQ(out0, 11);
         EXPECT_EQ(out1, 22);
@@ -843,27 +829,23 @@ TEST(RetainedTempTransferTest, ErrorPropagationOnH2dAndD2hFailureDoesNotCorruptH
         EXPECT_EQ(fx.staging_acquires.load(), fx.staging_releases.load());
     }
 
-    // 4. Fatal device error (507018) on coalesced D2H: do not retry failed span leases
-    //    against a faulted context; keep span host buffers untouched while preserving
-    //    best-effort reporting.
+    // 4. A fatal span error leaves both host buffers untouched. Do not retry
+    //    either member of the failed transfer. The external copy remains independent.
     {
         const auto in0_before = in0;
         const auto in1_before = in1;
         std::vector<uint8_t> direct_dev(64, 0x55);
         std::vector<uint8_t> direct_host(64, 0x00);
-        std::vector<TensorLease> leases = {
-            {in0.data(), args[0].dev_ptr, 64, true, true},
-            {in1.data(), args[1].dev_ptr, 64, true, true},
-            {direct_host.data(), direct_dev.data(), 64, false, true},
-        };
+        auto outputs = args;
+        outputs.push_back({2, direct_host.data(), direct_dev.data(), 64, false, true});
         fx.d2h_calls = 0;
         fx.fail_d2h_on = 1;
         fx.d2h_error_rc = 507018;
-        int failed_lease = -1;
+        int failed_output = -1;
         std::vector<int> reported_failures;
         EXPECT_EQ(
-            simpler::host_transfer::copy_back_retained_temp_leases(
-                leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size, &failed_lease,
+            copy_back_outputs(
+                outputs, &api, fx.retained_addr, fx.retained_size, &failed_output,
                 [&](int idx, int copy_rc) {
                     EXPECT_EQ(copy_rc, 507018);
                     reported_failures.push_back(idx);
@@ -871,15 +853,48 @@ TEST(RetainedTempTransferTest, ErrorPropagationOnH2dAndD2hFailureDoesNotCorruptH
             ),
             507018
         );
-        EXPECT_EQ(failed_lease, 1);
+        EXPECT_EQ(failed_output, 1);
         EXPECT_EQ(reported_failures, (std::vector<int>{0, 1}));
-        EXPECT_EQ(fx.d2h_calls, 2);  // 1 fatal coalesced span (no per-lease retry) + 1 direct lease
+        EXPECT_EQ(fx.d2h_calls, 2);  // 1 fatal coalesced span (no per-output retry) + 1 direct output
         EXPECT_EQ(in0, in0_before);
         EXPECT_EQ(in1, in1_before);
         EXPECT_EQ(direct_host, direct_dev);
         EXPECT_FALSE(fx.staging_checked_out.load(std::memory_order_acquire));
         EXPECT_EQ(fx.staging_acquires.load(), fx.staging_releases.load());
     }
+}
+
+TEST(RetainedTempTransferTest, CoalescedErrorsUseOriginalArgumentIndices) {
+    TransferFixture fx;
+    HostApi api = fx.api();
+
+    // Input-only arguments separate the outputs, whose device order is reversed.
+    std::vector<uint8_t> host{1, 2, 3, 4};
+    std::vector<uint8_t> device(2 * kAlign, 0);
+    const std::vector<simpler::host_transfer::StagedTempArg> args = {
+        {0, &host[0], nullptr, 1, true, false},
+        {1, &host[1], device.data() + kAlign, 1, false, true},
+        {2, &host[2], nullptr, 1, true, false},
+        {3, &host[3], device.data(), 1, true, true},
+    };
+    fx.fail_d2h_on = 1;
+    fx.d2h_error_rc = 507018;
+    int failed_output = -1;
+    std::vector<int> failures;
+    EXPECT_EQ(
+        copy_back_outputs(
+            args, &api, device.data(), device.size(), &failed_output,
+            [&](int i, int rc) {
+                EXPECT_EQ(rc, fx.d2h_error_rc);
+                failures.push_back(i);
+            }
+        ),
+        fx.d2h_error_rc
+    );
+    EXPECT_EQ(fx.d2h_calls, 1);
+    EXPECT_EQ(failures, (std::vector<int>{1, 3}));
+    EXPECT_EQ(failed_output, 3);
+    EXPECT_EQ(host, (std::vector<uint8_t>{1, 2, 3, 4}));
 }
 
 TEST(RetainedTempTransferTest, SameSlotOverlappingTransfersSerializeCheckoutAndFallbackWithoutCorruption) {
@@ -897,9 +912,9 @@ TEST(RetainedTempTransferTest, SameSlotOverlappingTransfersSerializeCheckoutAndF
 
     std::vector<uint8_t> run1_out0(run1_out0_expected.size(), 0);
     std::vector<uint8_t> run1_out1(run1_out1_expected.size(), 0);
-    std::vector<TensorLease> run1_leases = {
-        {run1_out0.data(), run1_dev.data(), run1_out0.size(), false, true},
-        {run1_out1.data(), run1_dev.data() + kAlign, run1_out1.size(), false, true},
+    const std::vector<simpler::host_transfer::StagedTempArg> run1_args = {
+        {0, run1_out0.data(), run1_dev.data(), run1_out0.size(), false, true},
+        {1, run1_out1.data(), run1_dev.data() + kAlign, run1_out1.size(), false, true},
     };
 
     auto run2_in0 = make_pattern(512, 0x11);
@@ -941,12 +956,7 @@ TEST(RetainedTempTransferTest, SameSlotOverlappingTransfersSerializeCheckoutAndF
     // Thread B (current thread) runs Run 1's copy-back on the SAME slot while Thread A
     // holds the checkout: must observe busy, fall back cleanly to 2 direct D2H copies,
     // and never touch Thread A's checked-out staging buffer.
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            run1_leases.data(), static_cast<int>(run1_leases.size()), &api, run1_dev.data(), run1_dev.size()
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(run1_args, &api, run1_dev.data(), run1_dev.size()), 0);
     EXPECT_EQ(fx.staging_busy_rejections.load(), 1);
     EXPECT_EQ(fx.d2h_calls, 2);
     EXPECT_EQ(run1_out0, run1_out0_expected);
@@ -967,12 +977,7 @@ TEST(RetainedTempTransferTest, SameSlotOverlappingTransfersSerializeCheckoutAndF
     // Once released, the slot's pinned staging is available for coalesced D2H again.
     std::fill(run1_out0.begin(), run1_out0.end(), 0);
     std::fill(run1_out1.begin(), run1_out1.end(), 0);
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            run1_leases.data(), static_cast<int>(run1_leases.size()), &api, run1_dev.data(), run1_dev.size()
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(run1_args, &api, run1_dev.data(), run1_dev.size()), 0);
     EXPECT_EQ(fx.d2h_calls, 3);  // +1 coalesced D2H call
     EXPECT_EQ(fx.staging_acquires.load(), 2);
     EXPECT_EQ(fx.staging_releases.load(), 2);
@@ -1040,21 +1045,12 @@ TEST(RetainedTempTransferTest, SpanCapSplitsCoalescedBatchAndFallsBackDirectForO
     EXPECT_EQ(fx.h2d_records[1].src, bufs[4].data());
     EXPECT_EQ(fx.h2d_records[1].bytes, kChunk);
 
-    std::vector<TensorLease> leases;
     for (int i = 0; i < 5; ++i) {
         auto *dev = static_cast<uint8_t *>(args[static_cast<size_t>(i)].dev_ptr);
         dev[0] = static_cast<uint8_t>(0xC0 + i);
         dev[kChunk - 1] = static_cast<uint8_t>(0xD0 + i);
-        leases.push_back(
-            {args[static_cast<size_t>(i)].host_ptr, args[static_cast<size_t>(i)].dev_ptr, kChunk, true, true}
-        );
     }
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), 5, &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
     ASSERT_EQ(fx.d2h_calls, 2);
     for (int i = 0; i < 5; ++i) {
         EXPECT_EQ(bufs[static_cast<size_t>(i)].front(), static_cast<uint8_t>(0xC0 + i));
@@ -1088,16 +1084,11 @@ TEST(RetainedTempTransferTest, HandlesZeroSizeArgsNullHostPtrAndBumpMissCleanly)
     EXPECT_NE(zero_mixed[1].dev_ptr, nullptr);
     EXPECT_EQ(fx.h2d_calls, 1);
 
-    // Zero-size lease is skipped without calling copy_from_device.
-    std::vector<TensorLease> zero_leases = {
-        {valid.data(), zero_mixed[1].dev_ptr, 0, false, true},
+    // The zero-size output never reaches copy_from_device.
+    const std::vector<simpler::host_transfer::StagedTempArg> zero_output = {
+        {0, valid.data(), zero_mixed[1].dev_ptr, 0, false, true},
     };
-    EXPECT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            zero_leases.data(), 1, &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    EXPECT_EQ(copy_back_outputs(zero_output, &api, fx.retained_addr, fx.retained_size), 0);
     EXPECT_EQ(fx.d2h_calls, 0);
 
     // 2. Non-empty needs_copy_in with null host_ptr fails cleanly without calling copy_to_device.
@@ -1141,7 +1132,7 @@ TEST(RetainedTempTransferTest, CopyBackBoundsChecksOutOfRangeAndDisjointRuns) {
     HostApi api = fx.api();
 
     // Allocate an intentionally unaligned retained region inside a larger backing buffer
-    // so we can place leases strictly below, strictly above, and straddling the end.
+    // so we can place outputs strictly below, strictly above, and straddling the end.
     std::vector<uint8_t> backing(10 * kAlign, 0);
     uint8_t *raw_unaligned = backing.data() + kAlign + 37;
     const size_t raw_size = 5 * kAlign;
@@ -1156,7 +1147,7 @@ TEST(RetainedTempTransferTest, CopyBackBoundsChecksOutOfRangeAndDisjointRuns) {
     std::memset(above_dev, 0x33, 32);
 
     // Inside retained region: two disjoint runs separated by a gap >= kAlign (e.g. an intervening IN slice):
-    // Run A (1 lease at +64) and Run B (2 adjacent leases at +2*kAlign and +3*kAlign).
+    // Run A (1 output at +64) and Run B (2 adjacent outputs at +2*kAlign and +3*kAlign).
     uint8_t *in_a0 = raw_unaligned + 64;
     uint8_t *in_b0 = raw_unaligned + 2 * kAlign;
     uint8_t *in_b1 = raw_unaligned + 3 * kAlign;
@@ -1166,18 +1157,12 @@ TEST(RetainedTempTransferTest, CopyBackBoundsChecksOutOfRangeAndDisjointRuns) {
 
     std::vector<uint8_t> h_below(32, 0), h_straddle(32, 0), h_above(32, 0);
     std::vector<uint8_t> h_a0(64, 0), h_b0(64, 0), h_b1(64, 0);
-    std::vector<TensorLease> leases = {
-        {h_below.data(), below_dev, 32, false, true},       {h_a0.data(), in_a0, 64, false, true},
-        {h_straddle.data(), straddle_dev, 32, false, true}, {h_b0.data(), in_b0, 64, false, true},
-        {h_above.data(), above_dev, 32, false, true},       {h_b1.data(), in_b1, 64, false, true},
+    const std::vector<simpler::host_transfer::StagedTempArg> outputs = {
+        {0, h_below.data(), below_dev, 32, false, true},       {1, h_a0.data(), in_a0, 64, false, true},
+        {2, h_straddle.data(), straddle_dev, 32, false, true}, {3, h_b0.data(), in_b0, 64, false, true},
+        {4, h_above.data(), above_dev, 32, false, true},       {5, h_b1.data(), in_b1, 64, false, true},
     };
-
-    ASSERT_EQ(
-        simpler::host_transfer::copy_back_retained_temp_leases(
-            leases.data(), static_cast<int>(leases.size()), &api, fx.retained_addr, fx.retained_size
-        ),
-        0
-    );
+    ASSERT_EQ(copy_back_outputs(outputs, &api, fx.retained_addr, fx.retained_size), 0);
     // Only (in_b0, in_b1) coalesce into 1 D2H; the 4 others (below, in_a0, straddle, above) stay direct => 5 calls.
     EXPECT_EQ(fx.d2h_calls, 5);
     EXPECT_EQ(h_below, std::vector<uint8_t>(32, 0x11));
@@ -1216,17 +1201,7 @@ TEST(RetainedTempTransferTest, AbsentOrFailingPinnedStagingFallsBackDirectWithou
         auto out2_dev = make_pattern(out2.size(), 0x82);
         std::memcpy(args[1].dev_ptr, inout1_dev.data(), inout1_dev.size());
         std::memcpy(args[2].dev_ptr, out2_dev.data(), out2_dev.size());
-        std::vector<TensorLease> leases = {
-            {args[0].host_ptr, args[0].dev_ptr, args[0].size, true, false},
-            {args[1].host_ptr, args[1].dev_ptr, args[1].size, true, true},
-            {args[2].host_ptr, args[2].dev_ptr, args[2].size, false, true},
-        };
-        ASSERT_EQ(
-            simpler::host_transfer::copy_back_retained_temp_leases(
-                leases.data(), 3, &api, fx.retained_addr, fx.retained_size
-            ),
-            0
-        );
+        ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
         ASSERT_EQ(fx.d2h_calls, 2);
         EXPECT_EQ(fx.d2h_records[0].dst, inout1.data());
         EXPECT_EQ(fx.d2h_records[1].dst, out2.data());

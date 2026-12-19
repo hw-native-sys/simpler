@@ -1410,7 +1410,10 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovableDeviceArgumentStaysOnTheSerialPat
 }
 
 TEST(ChipRunLaneCallerBuffersTest, AllocationFailureBeforeBorrowLeavesSlotUsable) {
-    for (int fail_after : {0, 1}) {
+    // The run and its shared argument snapshot are allocated before admission.
+    // Only the FIFO insertion can fail after recording the generation.
+    constexpr int fifo_allocation = 2;
+    for (int fail_after : {0, 1, fifo_allocation}) {
         SCOPED_TRACE(fail_after);
         ChipWorker worker;
         prime_worker(worker);
@@ -1428,11 +1431,10 @@ TEST(ChipRunLaneCallerBuffersTest, AllocationFailureBeforeBorrowLeavesSlotUsable
             EXPECT_NE(dynamic_cast<const UnadmittedAllocationError *>(&error), nullptr);
         }
         EXPECT_TRUE(g_borrowed.empty());
-        if (fail_after == 1) {
-            // The slot generation was recorded before the FIFO insertion failed.
+        if (fail_after == fifo_allocation) {
             EXPECT_THROW(submit(lane, 101, 0, false, args), RunPreparationRefused);
         }
-        ChipRun retry = submit(lane, 103, 0, true, args);
+        ChipRun retry = submit(lane, fail_after == fifo_allocation ? 103 : 101, 0, true, args);
         EXPECT_TRUE(retry.launched());
         g_complete[0] = true;
         EXPECT_TRUE(retry.done());

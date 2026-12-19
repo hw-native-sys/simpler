@@ -15,13 +15,12 @@
  *
  * bind_callable_to_runtime_impl:
  *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer and records one lease each with its transfer directions.
- *     Moves no tensor bytes
+ *     temporary buffer. The original and bound arguments share indices.
  *   - Copies orchestration SO to device memory
  *   - Sets up runtime state for device orchestration
  *
  * copy_in_run_inputs_impl:
- *   - Copies IN/INOUT tensors H2D into the buffers their leases name (pure
+ *   - Copies IN/INOUT tensors H2D into the bound buffers (pure
  *     OUTPUT tensors are skipped), and rejects an input with no usable
  *     endpoint rather than passing over it
  *
@@ -31,7 +30,7 @@
  *     are skipped). Releases nothing
  *
  * release_run_bindings_impl:
- *   - Clears the run's transfer records. The platform owns the staging block.
+ *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
  */
 
 #include <stddef.h>
@@ -70,7 +69,6 @@
 #include "utils/retained_temp_bump.h"
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
-#include "utils/tensor_lease_copy_in.h"
 #include "prepare_callable_common.h"
 
 // This file returns both kinds of negative status — a latched device code
@@ -439,10 +437,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env
 // Device tensors pass through. Each nonempty host tensor borrows a slice
 // from the slot's retained buffer, including outputs that skip copy-in.
 // copy_in_run_inputs_impl transfers the input bytes after binding succeeds.
-static bool copy_in_device_args(
-    Runtime *runtime, const ChipStorageTaskArgs *orch_args, const ArgDirection *signature, int sig_count,
-    RetainedTempBump &bump, ChipStorageTaskArgs *out
-) {
+static bool bind_device_args(const ChipStorageTaskArgs *orch_args, RetainedTempBump &bump, ChipStorageTaskArgs *out) {
     int tensor_count = orch_args->tensor_count();
     int scalar_count = orch_args->scalar_count();
 
@@ -459,7 +454,6 @@ static bool copy_in_device_args(
 
         t.address_space = AddressSpace::DEVICE;
         t.transfer = TensorTransfer::NONE;
-        void *host_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr));
         size_t size = static_cast<size_t>(t.nbytes());
         if (size == 0) {
             t.buffer.addr = 0;
@@ -476,22 +470,6 @@ static bool copy_in_device_args(
             return false;
         }
 
-        // Pure write-only OUTPUT buffers are never read by the kernel and hold
-        // no meaningful host content, so they need no copy-in — the
-        // kernel defines what it writes and any unwritten bytes are undefined.
-        // IN / INOUT (read-before-write) are copied in H2D. The copy itself is
-        // its own step (copy_in_run_inputs_impl): this settles which buffer each
-        // tensor gets, not what is in it.
-        bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-        bool needs_copy_in = !is_pure_output;
-        // Read-only INPUT tensors are never written by the kernel, so there is
-        // no point copying them back D2H at the end. Index the signature
-        // by the orch tensor index `i` (device-space tensors are skipped above
-        // but do not consume a separate signature slot — scalars follow the
-        // tensor entries). Anything not provably IN keeps the safe default of
-        // copying back.
-        bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases_.push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
@@ -625,7 +603,7 @@ extern "C" int bind_callable_to_runtime_impl(
     int tensor_count = orch_args->tensor_count();
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, device orchestration mode", tensor_count, scalar_count);
-    runtime->tensor_leases_.clear();
+    runtime->clear_host_args();
 
     int64_t t_total_start = _now_ms();
 
@@ -642,11 +620,10 @@ extern "C" int bind_callable_to_runtime_impl(
 
     auto bind_cleanup = RAIIScopeGuard([&]() {
         runtime->scope_stats_capacity_ = {};
-        runtime->tensor_leases_.clear();
     });
 
     ChipStorageTaskArgs device_args;
-    if (!copy_in_device_args(runtime, orch_args, signature, sig_count, bump, &device_args)) {
+    if (!bind_device_args(orch_args, bump, &device_args)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
@@ -655,6 +632,7 @@ extern "C" int bind_callable_to_runtime_impl(
     int64_t t_prebuilt_start = _now_ms();
     if (const int rc = bind_runtime_arena(runtime, api, layout); rc != 0) return rc;
     runtime->set_orch_args(device_args);
+    if (required_temp_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
     int64_t t_prebuilt_end = _now_ms();
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -670,21 +648,13 @@ extern "C" int bind_callable_to_runtime_impl(
 // Instance construction completes before any execution can be submitted.
 extern "C" int publish_run_image_impl(Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
-/**
- * Stage one run's inputs into the device buffers its leases already name.
- *
- * Separate from the bind so that a run's input bytes are its own: the bind
- * settles which device buffer each caller tensor gets, and this settles what is
- * in it. An input-bearing lease with no usable endpoint fails here rather than
- * being passed over, which would launch the run against whatever its device
- * buffer already held.
- */
+// TMR stages the run's input bytes after binding their addresses.
 extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
         LOG_ERROR("copy_in_run_inputs_impl: null runtime or HostApi");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int rc = copy_in_tensor_leases(runtime->tensor_leases_, api);
+    const int rc = copy_in_host_inputs(*runtime, *api);
     if (rc != 0) {
         LOG_ERROR("Failed to stage this run's input tensors: %d", rc);
     }
@@ -702,7 +672,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("release_run_bindings_impl: null runtime or HostApi");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    runtime->tensor_leases_.clear();
+    runtime->clear_host_args();
     return 0;
 }
 
@@ -735,12 +705,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     int rc = 0;
 
     LOG_INFO("=== Copying Results Back to Host ===");
-
-    // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases_.data() : nullptr;
-    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases_.size()) : 0;
-
-    LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
 
     bool skip_tensor_copy_back = execution_rc != 0;
     int32_t runtime_status = 0;
@@ -802,36 +766,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     if (skip_tensor_copy_back) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
-        for (int i = 0; i < tensor_lease_count; i++) {
-            const TensorLease &lease = tensor_leases[i];
-
-            // Skip if device pointer is null
-            if (lease.dev_ptr == nullptr) {
-                LOG_WARN("ChipTensor %d has null device pointer, skipping", i);
-                continue;
-            }
-
-            // If host pointer is null, this is a device-only allocation (no copy-back)
-            if (lease.host_ptr == nullptr) {
-                LOG_DEBUG("ChipTensor %d: device-only allocation (no copy-back)", i);
-                continue;
-            }
-
-            // Read-only INPUT tensors were uploaded H2D but the kernel never
-            // wrote them — copying them back (potentially ~GB) is pure waste.
-            if (!lease.needs_copy_back) {
-                LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
-                continue;
-            }
-
-            int copy_rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
-            if (copy_rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d from device: %d", i, copy_rc);
-                rc = copy_rc;
-            } else {
-                LOG_DEBUG("ChipTensor %d: %zu bytes copied to host", i, lease.size);
-            }
-        }
+        rc = copy_back_host_outputs(*runtime, *api);
     }
 
     LOG_INFO("=== Result Copy-Back Complete ===");

@@ -20,8 +20,7 @@
  *
  * bind_callable_to_runtime_impl:
  *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer, copies every readable input H2D, and records one lease
- *     each with its transfer directions. The copy is here rather than in
+ *     temporary buffer and copies readable inputs H2D. The copy is here rather than in
  *     copy_in_run_inputs_impl because the orchestration entry below reads these
  *     tensors while it builds the graph
  *   - Runs the resolved orchestration entry to build the graph
@@ -30,7 +29,7 @@
  * copy_back_run_outputs_impl / release_run_bindings_impl:
  *   - Copies OUTPUT/INOUT tensors back from device to host (read-only inputs
  *     are skipped)
- *   - Clears the run's transfer records. The platform owns the staging block.
+ *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
  */
 
 #include "common/calendar_start_gate.h"
@@ -1425,11 +1424,19 @@ extern "C" int bind_callable_to_runtime_impl(
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, host orchestration mode", tensor_count, scalar_count);
 
+    // Only the successful attempt borrows the accepted descriptors. The graph
+    // keeps its bound addresses even if the caller relocates the argument container.
+    const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
+        const int rc = resume_host_plan(runtime, api, plan);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        return rc;
+    };
+
     if (auto saved = api->get_prepare_plan()) {
         const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
         if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
         host_phase_trace_begin(api);
-        const int rc = resume_host_plan(runtime, api, plan);
+        const int rc = commit(plan);
         if (rc != 0) host_phase_trace_end(api);
         return rc;
     }
@@ -1473,11 +1480,7 @@ extern "C" int bind_callable_to_runtime_impl(
         }
     }
 
-    // A lease recorded by an earlier bind names an offset this bind is about to
-    // re-slice, so carrying one over would copy this run's bytes back to that
-    // run's host pointer. Every exit path from here on leaves the ledger owned
-    // by the caller's Runtime, and this is where it starts empty.
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
 
     // No scheduler is selected until this bind selects one. Without this, a bind
     // that fails before it reaches a selection would leave the previous run's
@@ -1489,10 +1492,9 @@ extern "C" int bind_callable_to_runtime_impl(
     // The retained temporary buffer is always used on the hbg path — it is an
     // internal allocation optimization, not user-facing config. The buffer
     // lives on the runner across runs, one per pipeline slot; here we grow it
-    // to this run's packed size and bump-slice from it. A run holds its
-    // pipeline slot from bind through validate and a concurrent reservation is
-    // admitted only on a distinct slot, so no other run can re-slice this
-    // buffer while these slices are live.
+    // to this run's packed size and bump-slice from it. Retirement detaches
+    // staging with pending outputs so a successor can reuse the slot before
+    // the original run delivers its results.
     //
     // Inside the args span: growing the buffer is the only device allocation
     // this phase can make, so a steady-state workload reporting no allocation
@@ -1594,9 +1596,6 @@ extern "C" int bind_callable_to_runtime_impl(
         }
 
         const auto &staged = staged_args[static_cast<size_t>(slot)];
-        runtime->tensor_leases().push_back(
-            {staged.host_ptr, staged.dev_ptr, staged.size, staged.needs_copy_in, staged.needs_copy_back}
-        );
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, staged.size, staged.dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
@@ -1655,7 +1654,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);
-    const int commit_rc = resume_host_plan(runtime, api, plan);
+    const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -1753,7 +1752,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
     runtime->clear_retained_temp_bounds();
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
     release_scheduler_state(runtime);
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
     // before replaying the active callable's addresses. The chip-callable device
@@ -1798,12 +1797,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("=== Copying Results Back to Host ===");
 
-    // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases().data() : nullptr;
-    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases().size()) : 0;
-
-    LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
-
     bool skip_tensor_copy_back = execution_rc != 0;
     // The shared header may belong to a successor; status belongs to the
     // launch-owned terminal record observed for this run.
@@ -1818,9 +1811,13 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     if (skip_tensor_copy_back) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
-        rc = simpler::host_transfer::copy_back_retained_temp_leases(
-            tensor_leases, tensor_lease_count, api, runtime->retained_temp_base(), runtime->retained_temp_size(),
-            nullptr, [](int idx, int copy_rc) {
+        rc = simpler::host_transfer::copy_back_retained_temp_outputs(
+            runtime->host_transfers(),
+            [runtime](int i) {
+                return runtime->get_orch_args().tensor(i).data_as<void>();
+            },
+            api, runtime->retained_temp_base(), runtime->retained_temp_size(), nullptr,
+            [](int idx, int copy_rc) {
                 LOG_ERROR("Failed to copy tensor %d from device: %d", idx, copy_rc);
             }
         );

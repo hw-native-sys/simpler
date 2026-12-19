@@ -1054,8 +1054,10 @@ int simpler_register_callable_v2(
  * An unverified drain keeps the Run and its borrowed buffers live.
  *
  * @return 0 on success or an error code. On SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE,
- * keep the context, runtime storage, and borrowed buffers alive while retrying
- * simpler_finalize_run().
+ * keep the context, runtime storage, staged argument snapshot and borrowed
+ * buffers alive while retrying simpler_finalize_run(). On
+ * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT the retry contract of simpler_prepare_run()
+ * applies.
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1065,11 +1067,19 @@ int simpler_run(
 /**
  * Build and bind one run into caller-owned opaque storage without launching it.
  * A successful prepare must be paired with simpler_finalize_run(), even when
- * launch is abandoned or fails. The `args` container itself is consumed during
- * prepare and need not remain alive afterward. Tensor backing buffers
- * must remain valid through finalize, including Program output delivery. Caller-owned
- * preparation consumes read-only HOST/NONE controls. The caller keeps borrowed
- * device tensors and the execution environment alive until finalizing the original run.
+ * launch is abandoned or fails. For staged Program tensors the runtime borrows
+ * the caller's immutable ChipStorageTaskArgs snapshot at `args` through final
+ * release, including deferred output delivery and finalize retries.
+ *
+ * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT can park an already built graph. Retry
+ * with the same callable, directions, ordered tensor descriptors (including
+ * addresses) and scalars. The snapshot container may move between attempts.
+ * Keep tensor backing buffers alive across retries through finalization or
+ * cancellation of the parked plan.
+ *
+ * Caller-owned preparation consumes read-only HOST/NONE controls. The caller
+ * keeps borrowed device tensors and the execution environment alive until
+ * finalizing the original run.
  * See the storage size/alignment/lifetime contract at
  * the top of this header. `descriptor` is required and copied before this
  * function returns. A non-null acceptance sink in the descriptor must remain
@@ -1107,7 +1117,8 @@ int simpler_prepare_run(
  * Optional A5 HBG pre-START rendezvous for all explicitly declared ranks.
  * The caller initializes each mapped device window and the config/address
  * table described by CalendarStartGateConfig; storage stays live until run
- * retirement. Both Graph and ordinary runs use the same rendezvous.
+ * retirement. Both Graph and ordinary runs use the same rendezvous. The
+ * argument lifetime and retry rules of simpler_prepare_run() apply.
  */
 typedef struct CalendarStartGate {
     uint64_t local_address;

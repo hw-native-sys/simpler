@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 // WSE HBG prepares a Host graph, publishes its image, then launches homogeneous PEs.
-// Registration owns code; each bind owns arguments, leases and graph state.
+// Registration owns code. Each bind owns the bound arguments and graph state.
 // Result delivery and resource release are separate lifecycle operations.
 
 #include <dlfcn.h>
@@ -1423,11 +1423,19 @@ extern "C" int bind_callable_to_runtime_impl(
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, host orchestration mode", tensor_count, scalar_count);
 
+    // Only the successful attempt borrows the accepted descriptors. The graph
+    // keeps its bound addresses even if the caller relocates the argument container.
+    const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
+        const int rc = resume_host_plan(runtime, api, plan);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        return rc;
+    };
+
     if (auto saved = api->get_prepare_plan()) {
         const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
         if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
         host_phase_trace_begin(api);
-        const int rc = resume_host_plan(runtime, api, plan);
+        const int rc = commit(plan);
         if (rc != 0) host_phase_trace_end(api);
         return rc;
     }
@@ -1467,11 +1475,7 @@ extern "C" int bind_callable_to_runtime_impl(
         }
     }
 
-    // A lease recorded by an earlier bind names an offset this bind is about to
-    // re-slice, so carrying one over would copy this run's bytes back to that
-    // run's host pointer. Every exit path from here on leaves the ledger owned
-    // by the caller's Runtime, and this is where it starts empty.
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
 
     // Clear scheduler bootstrap before bind can fail or free a predecessor's allocation.
     runtime->publish_scheduler_bootstrap(0, 0);
@@ -1539,10 +1543,6 @@ extern "C" int bind_callable_to_runtime_impl(
             h2d_bytes += static_cast<uint64_t>(size);
             ++h2d_tensors;
         }
-        // Skip copy-back only for proven IN arguments. Signature indices remain the original
-        // tensor indices, including DEVICE tensors; scalars follow the tensor entries.
-        bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases().push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
@@ -1562,7 +1562,6 @@ extern "C" int bind_callable_to_runtime_impl(
 
     // The runner owns pooled heap and runtime arenas across binds; finalization releases them.
     // Orchestration measures their sizes before setup_static_arena commits them.
-    // These pools are not per-run tensor leases.
     uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
 
     const BindPhaseMark arena_build_phase = bind_phase_begin();
@@ -1637,7 +1636,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);
-    const int commit_rc = resume_host_plan(runtime, api, plan);
+    const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -1708,7 +1707,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
     runtime->publish_scheduler_bootstrap(0, 0);
     // Each bind clears and repopulates the dispatch table from retained callable entries.
     // Registration backing stays pooled until unregistration or finalization.
@@ -1731,45 +1730,10 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("=== Copying Results Back to Host ===");
 
-    // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases().data() : nullptr;
-    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases().size()) : 0;
-
-    LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
-
     if (launched == 0 || execution_rc != 0) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
-        for (int i = 0; i < tensor_lease_count; i++) {
-            const TensorLease &lease = tensor_leases[i];
-
-            // Skip if device pointer is null
-            if (lease.dev_ptr == nullptr) {
-                LOG_WARN("ChipTensor %d has null device pointer, skipping", i);
-                continue;
-            }
-
-            // If host pointer is null, this is a device-only allocation (no copy-back)
-            if (lease.host_ptr == nullptr) {
-                LOG_DEBUG("ChipTensor %d: device-only allocation (no copy-back)", i);
-                continue;
-            }
-
-            // Read-only INPUT tensors were uploaded H2D but the kernel never
-            // wrote them — copying them back (potentially ~GB) is pure waste.
-            if (!lease.needs_copy_back) {
-                LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
-                continue;
-            }
-
-            int copy_rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
-            if (copy_rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d from device: %d", i, copy_rc);
-                rc = copy_rc;
-            } else {
-                LOG_DEBUG("ChipTensor %d: %zu bytes copied to host", i, lease.size);
-            }
-        }
+        rc = copy_back_host_outputs(*runtime, *api);
     }
 
     LOG_INFO("=== Result Copy-Back Complete ===");

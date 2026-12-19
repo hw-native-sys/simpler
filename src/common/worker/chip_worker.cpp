@@ -1292,21 +1292,16 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= pipeline_contract_.pipeline_depth) {
         throw std::runtime_error("native-run pipeline lease is outside the runtime PipelineContract");
     }
+    if (args == nullptr) throw RunPreparationRefused("prepare_native_run requires task args");
+    std::shared_ptr<const ChipStorageTaskArgs> snapshot;
+    try {
+        snapshot = std::make_shared<const ChipStorageTaskArgs>(*args);
+    } catch (const std::bad_alloc &) {
+        throw RunPreparationRefused("native-run argument allocation failed before preparation");
+    }
     return prepare_native_run_on_slot(
-        callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        true, provenance, prepare_run_fn_
-    );
-}
-
-ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
-    int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
-    uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-    bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun &waiting_attempt
-) {
-    return prepare_native_run_on_slot(
-        callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        pipeline_leased, provenance, prepare, &waiting_attempt
+        callable_id, std::move(snapshot), config, lease, run_id, dispatch_id, accepted_state, accepted_value, true,
+        provenance, prepare_run_fn_
     );
 }
 
@@ -1408,8 +1403,8 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
-    int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
-    uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
+    int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
+    PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
     int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
     ChipWorkerNativeRun *waiting_attempt
 ) {
@@ -1429,9 +1424,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     } catch (const std::invalid_argument &e) {
         throw RunPreparationRefused(e.what());
     }
-    if (args == nullptr) {
-        throw RunPreparationRefused("prepare_native_run requires task args");
-    }
+    const uint32_t slot_id = lease.slot_id;
     ChipWorkerNativeRun run;
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
@@ -1447,14 +1440,14 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         }
         (void)count_unobserved_completed_locked();
         try {
-            run.entry_ = std::make_shared<NativeRunEntry>(*this, slot_id, generation, run_id, dispatch_id);
-            if (admit_pipeline_generation &&
-                !pipeline_generations_.is_admissible(PipelineSlotLease{slot_id, 0, generation})) {
+            run.entry_ = std::make_shared<NativeRunEntry>(*this, slot_id, lease.generation, run_id, dispatch_id);
+            if (admit_pipeline_generation && !pipeline_generations_.is_admissible(lease)) {
                 throw RunPreparationRefused(
                     "native-run pipeline lease generation is stale " + format_native_run_identity(run)
                 );
             }
             const auto &entry = run.entry_;
+            entry->args = std::move(args);
             auto &cache = runtime_bufs_[slot_id];
             entry->storage = cache.data() != nullptr ?
                                  std::move(cache) :
@@ -1518,7 +1511,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         slot_id,
         region_banks_for_slot(slot_id).image,
         run_id,
-        generation,
+        lease.generation,
         dispatch_id,
         accepted_state,
         accepted_value,
@@ -1530,7 +1523,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
-    const int rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
+    const int rc = prepare(device_ctx_, run_storage, callable_id, prepared->args.get(), &config, &descriptor);
     if (rc != 0) {
         const bool released = consume_released_preparation(run_storage, prepared->storage.size(), device_ctx_);
         if (rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE) {
@@ -1555,7 +1548,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
 
     {
         std::unique_lock<std::mutex> lk(native_run_mu_);
-        if (admit_pipeline_generation && !pipeline_generations_.admit(PipelineSlotLease{slot_id, 0, generation})) {
+        if (admit_pipeline_generation && !pipeline_generations_.admit(lease)) {
             lk.unlock();
             (void)finalize_run_fn_(device_ctx_, run_storage, 0);
             throw std::runtime_error(
@@ -1732,6 +1725,7 @@ void ChipWorker::retire_native_run_locked(const std::shared_ptr<NativeRunEntry> 
     // Copies of the handle may outlive this worker. Return or free the
     // carrier on the cleanup thread, leaving only immutable diagnostics.
     entry->phase = NativeRunPhase::RETIRED;
+    entry->args.reset();
     auto &cache = runtime_bufs_[entry->slot_id];
     if (cache.data() == nullptr) cache = std::move(entry->storage);
     else entry->storage = RuntimeStorage{};

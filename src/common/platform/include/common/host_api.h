@@ -216,7 +216,7 @@ struct HostApiOps {
     // memory / runtime arena. setup_static_arena must have already
     // committed the relevant region; the returned pointer is owned by the
     // DeviceRunner and freed in `DeviceRunner::finalize()` — do NOT pass it
-    // to device_free or record it as an owned tensor lease.
+    // to device_free.
     //
     // The runtime-arena region exists only when setup_static_arena was invoked
     // with runtime_arena_size > 0; otherwise acquire_pooled_runtime_arena

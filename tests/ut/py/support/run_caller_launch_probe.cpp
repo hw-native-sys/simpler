@@ -1182,8 +1182,12 @@ public:
         if (observation_probe) {
             (*out)->scheduler_runtime_mode = observation_mode;
             observation_record = reinterpret_cast<void *>((*out)->kernel_args.args.run_result_data_base);
-            for (const auto &lease : runtime.tensor_leases())
-                if (lease.needs_copy_back) observation_outputs.emplace_back(lease.dev_ptr, lease.size);
+            if (runtime.has_pending_outputs()) {
+                const auto &args = runtime.get_orch_args();
+                assert(args.tensor_count() == 1);
+                const auto &output = args.tensor(0);
+                observation_outputs.emplace_back(output.data_as<void>(), output.nbytes());
+            }
         }
         return rc == 0 ? prepare_test_packet((*out)->kernel_args, runtime, mem_alloc_, slot_persistent_args(slot)) : rc;
     }

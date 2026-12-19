@@ -34,8 +34,11 @@
 struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
 
+    explicit ChipRunState(const ChipStorageTaskArgs &submitted) :
+        args(std::make_shared<const ChipStorageTaskArgs>(submitted)) {}
+
     int32_t callable_id{0};
-    ChipStorageTaskArgs args{};
+    const std::shared_ptr<const ChipStorageTaskArgs> args;
     CallConfig config{};
     PipelineSlotLease lease{};
     uint64_t run_id{0};
@@ -376,11 +379,11 @@ struct ChipRunLaneState {
     }
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
-        run->native_run = worker->prepare_native_run_for_lane(
-            run->callable_id, &run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
+        run->native_run = worker->prepare_native_run_on_slot(
+            run->callable_id, run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
             run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
-            run->waiting_attempt
+            &run->waiting_attempt
         );
         run->waiting_attempt = {};
         run->phase = ChipRunState::Phase::PREPARED;
@@ -414,8 +417,8 @@ struct ChipRunLaneState {
      */
     void borrow_device_spans(const std::shared_ptr<ChipRunState> &run) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
-        for (int32_t i = 0; i < run->args.tensor_count(); ++i) {
-            const auto tensor = run->args.tensor(i);
+        for (int32_t i = 0; i < run->args->tensor_count(); ++i) {
+            const auto tensor = run->args->tensor(i);
             if (!tensor.is_device_memory()) continue;
             const uint64_t bytes = static_cast<uint64_t>(tensor.nbytes());
             if (bytes == 0) continue;
@@ -817,8 +820,8 @@ struct ChipRunLaneState {
      * allocations remain borrowed when coverage is incomplete.
      */
     static bool joinable_shape(const ChipRunState &run) {
-        for (int32_t i = 0; i < run.args.tensor_count(); ++i) {
-            if (!run.args.tensor(i).is_device_memory()) continue;
+        for (int32_t i = 0; i < run.args->tensor_count(); ++i) {
+            if (!run.args->tensor(i).is_device_memory()) continue;
             if (!run.device_spans_borrowed) return false;
         }
         return true;
@@ -1756,9 +1759,8 @@ ChipRun ChipRunLane::submit(
     }
     std::shared_ptr<ChipRunState> run;
     try {
-        run = std::make_shared<ChipRunState>();
+        run = std::make_shared<ChipRunState>(args);
         run->callable_id = callable_id;
-        run->args = args;
         run->config = config;
         run->lease = lease;
         run->run_id = run_id;
@@ -1872,9 +1874,8 @@ ChipRun ChipRunLane::submit(
     }
     ++state_->direct_generation;
 
-    auto run = std::make_shared<ChipRunState>();
+    auto run = std::make_shared<ChipRunState>(args);
     run->callable_id = callable_id;
-    run->args = args;
     run->config = config;
     run->lease = PipelineSlotLease{slot_id, 0, state_->direct_generation};
     run->accepted_state = accepted_state;

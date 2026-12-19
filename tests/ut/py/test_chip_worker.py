@@ -882,7 +882,8 @@ worker.init(sys.argv[2], os.devnull, os.devnull, "", 0)
 args, config = native.ChipStorageTaskArgs(), native.CallConfig()
 submit = worker._submit_chip_run_materialized
 try:
-    for fail_after in (0, 1):
+    # Run state, immutable argument snapshot, then FIFO insertion.
+    for fail_after in (0, 1, 2):
         arm(fail_after)
         try:
             submit(0, args, config, 0, 2, 17, 41, 0, 1, False)

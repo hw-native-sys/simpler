@@ -19,8 +19,7 @@
  *     which bind then invokes per run
  *
  * bind_callable_to_runtime_impl:
- *   - Stages HOST tensors and records each tensor's device address and transfer
- *     directions. On a call with execution input storage, read-only inputs
+ *   - Binds HOST tensors by argument index. With execution input storage, read-only inputs
  *     use that storage and tensors requiring readback use the retained buffer.
  *     Readable inputs are copied H2D before host orchestration builds the graph.
  *   - Runs the resolved orchestration entry to build the graph
@@ -28,7 +27,7 @@
  *
  * copy_back_run_outputs_impl / release_run_bindings_impl:
  *   - Copies tensors marked for readback to their host addresses, then releases
- *     the run's leases. The workspace can reuse a separate read-only input
+ *     the argument bindings. The workspace can reuse a separate read-only input
  *     block after device execution completes and its last reference ends.
  */
 
@@ -1308,11 +1307,19 @@ extern "C" int bind_callable_to_runtime_impl(
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, host orchestration mode", tensor_count, scalar_count);
 
+    // Only the successful attempt borrows the accepted descriptors. The graph
+    // keeps its bound addresses even if the caller relocates the argument container.
+    const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
+        const int rc = resume_host_plan(runtime, api, plan);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        return rc;
+    };
+
     if (auto saved = api->get_prepare_plan()) {
         const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
         if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
         host_phase_trace_begin(api);
-        const int rc = resume_host_plan(runtime, api, plan);
+        const int rc = commit(plan);
         if (rc != 0) host_phase_trace_end(api);
         return rc;
     }
@@ -1360,11 +1367,7 @@ extern "C" int bind_callable_to_runtime_impl(
     // lifetime checks; they do not grant a host view of the allocation.
     std::vector<CallerBufferSpan> written_spans;
 
-    // A lease recorded by an earlier bind names an offset this bind is about to
-    // re-slice, so carrying one over would copy this run's bytes back to that
-    // run's host pointer. Every exit path from here on leaves the ledger owned
-    // by the caller's Runtime, and this is where it starts empty.
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
 
     const BindPhaseMark args_phase = bind_phase_begin();
     RetainedTempBump bump;
@@ -1460,14 +1463,6 @@ extern "C" int bind_callable_to_runtime_impl(
             h2d_bytes += static_cast<uint64_t>(size);
             ++h2d_tensors;
         }
-        // Read-only INPUT tensors are never written by the kernel, so there is
-        // no point copying them back D2H at the end. Index the signature
-        // by the orch tensor index `i` (device-space tensors are skipped above
-        // but do not consume a separate signature slot — scalars follow the
-        // tensor entries). Anything not provably IN keeps the safe default of
-        // copying back.
-        bool needs_copy_back = !read_only;
-        runtime->tensor_leases().push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back});
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
@@ -1491,8 +1486,6 @@ extern "C" int bind_callable_to_runtime_impl(
     // submitted its tasks and reported the queue populations it can reach, and
     // the heap's only once orchestration has allocated its intermediate buffers.
     // Both are committed by the single setup_static_arena in commit_host_plan.
-    // Owned by DeviceRunner across runs — do NOT record in tensor_leases(); the
-    // free is deferred to DeviceRunner::finalize().
     uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
 
     auto plan = std::make_shared<HostPreparePlan>();
@@ -1600,7 +1593,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);
-    const int commit_rc = resume_host_plan(runtime, api, plan);
+    const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -1698,7 +1691,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
     // before replaying the active callable's addresses. The chip-callable device
     // buffer behind those addresses is pool-managed by DeviceRunner (keyed by
@@ -1737,12 +1730,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("=== Copying Results Back to Host ===");
 
-    // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases().data() : nullptr;
-    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases().size()) : 0;
-
-    LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
-
     bool skip_tensor_copy_back = execution_rc != 0;
     int32_t runtime_status = 0;
     SharedMemoryHeader host_header;
@@ -1772,36 +1759,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     if (skip_tensor_copy_back) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
-        for (int i = 0; i < tensor_lease_count; i++) {
-            const TensorLease &lease = tensor_leases[i];
-
-            // Skip if device pointer is null
-            if (lease.dev_ptr == nullptr) {
-                LOG_WARN("ChipTensor %d has null device pointer, skipping", i);
-                continue;
-            }
-
-            // If host pointer is null, this is a device-only allocation (no copy-back)
-            if (lease.host_ptr == nullptr) {
-                LOG_DEBUG("ChipTensor %d: device-only allocation (no copy-back)", i);
-                continue;
-            }
-
-            // Read-only INPUT tensors were uploaded H2D but the kernel never
-            // wrote them — copying them back (potentially ~GB) is pure waste.
-            if (!lease.needs_copy_back) {
-                LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
-                continue;
-            }
-
-            int copy_rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
-            if (copy_rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d from device: %d", i, copy_rc);
-                rc = copy_rc;
-            } else {
-                LOG_DEBUG("ChipTensor %d: %zu bytes copied to host", i, lease.size);
-            }
-        }
+        rc = copy_back_host_outputs(*runtime, *api);
     }
 
     LOG_INFO("=== Result Copy-Back Complete ===");

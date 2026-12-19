@@ -2804,14 +2804,7 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     if (execution_gate_cancelled(state) && state->completion_rc == 0)
         state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
     if (state->completion_rc == 0) collect_completion_feedback(state);
-    const bool pending_outputs =
-        state->runtime != nullptr && std::any_of(
-                                         state->runtime->tensor_leases().begin(), state->runtime->tensor_leases().end(),
-                                         [](const TensorLease &lease) {
-                                             return lease.dev_ptr != nullptr && lease.host_ptr != nullptr &&
-                                                    lease.size != 0 && lease.needs_copy_back;
-                                         }
-                                     );
+    const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
     if (!state->runner->retire_run_workspace(
             state->descriptor.pipeline_slot, state->workspace, pending_outputs, &state->retired_host_staging
         ))

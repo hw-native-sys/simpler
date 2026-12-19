@@ -16,7 +16,7 @@
  * only handles:
  * - Handshake buffers for AICPU-AICore communication
  * - Execution parameters (block_dim, aicpu_thread_num)
- * - simpler::tmr::Tensor pair management for host-device memory tracking
+ * - Host transfers between accepted and bound entry arguments
  * - Device orchestration state (gm_sm_ptr_, orch_args_)
  * - The reference to the active callable's registration-owned function tables
  *
@@ -51,7 +51,7 @@
 #include "aicore_teardown.h"
 #include "common/launch_entry_args.h"             // EntryArgsSource, LaunchEntryArgsPlan
 #include "tensormap_and_ringbuffer/entry_args.h"  // EntryArgsStorage
-#include "utils/tensor_lease.h"
+#include "utils/host_tensor_transfers.h"
 
 // =============================================================================
 // Configuration Macros
@@ -343,13 +343,13 @@ public:
     // Host-only state (not copied to device)
     // =========================================================================
 
-    // Host-side tensor ledger for the run's H2D and D2H transfers. Populated by
-    // runtime_maker.cpp from orch_args at bind time, iterated by
-    // copy_in_run_inputs_impl and copy_back_run_outputs_impl, and released by
-    // release_run_bindings_impl. Host-only (after `dev`): never uploaded.
-    std::vector<TensorLease> tensor_leases_;
-    std::vector<TensorLease> &tensor_leases() { return tensor_leases_; }
-    const std::vector<TensorLease> &tensor_leases() const { return tensor_leases_; }
+    HostTensorTransfers transfers_;
+    const HostTensorTransfers &host_transfers() const { return transfers_; }
+    bool has_pending_outputs() const { return transfers_.outputs.any(); }
+    void bind_host_args(const ChipStorageTaskArgs &args, const ArgDirection *signature, int count) {
+        transfers_.bind(args, signature, count);
+    }
+    void clear_host_args() { transfers_ = {}; }
 
     simpler::dfx::scope_stats_runs::CapacityMetadata scope_stats_capacity_;
     const simpler::dfx::scope_stats_runs::CapacityMetadata &scope_stats_capacity() const {

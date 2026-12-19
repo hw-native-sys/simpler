@@ -8,9 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// Host-side fake HostApi tests for TRB tensor leases: what the bind records,
-// what each half of the run's tensor IO then does with it.
-//
 // The fake platform implements slot acquisition and tracks allocations and
 // transfers while the runtime packs and slices each run's arguments.
 
@@ -75,6 +72,7 @@ struct FakeHostApi {
     int device_memset_count = 0;
     int setup_static_arena_count = 0;
     int fail_copy_to_on_call = 0;
+    int fail_copy_from_on_call = 0;
     int create_status = 0;
     int instances_created = 0;
     uint32_t instance_bank = 0;
@@ -147,6 +145,7 @@ int fake_copy_to_device(void * /*runner_ctx*/, void *dev_ptr, const void *host_p
 
 int fake_copy_from_device(void * /*runner_ctx*/, void *host_ptr, const void *dev_ptr, size_t size) {
     ++g_fake->copy_from_count;
+    if (g_fake->copy_from_count == g_fake->fail_copy_from_on_call) return -17;
     std::memcpy(host_ptr, dev_ptr, size);
     return 0;
 }
@@ -474,8 +473,8 @@ TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    std::memset(runtime.tensor_leases_[0].dev_ptr, 0x2a, output.size());
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x2a, output.size());
 
     // A private diagnostic record cannot turn SDK success into a failure.
     publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
@@ -508,8 +507,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_SCOPE_DEADLOCK, std::memory_order_relaxed);
 
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    std::memset(runtime.tensor_leases_[0].dev_ptr, 0x2a, output.size());
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x2a, output.size());
     testing::internal::CaptureStderr();
     const int rc = finish_run(runtime, -1);
     const std::string diagnostic = testing::internal::GetCapturedStderr();
@@ -520,7 +519,7 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
         diagnostic.find("orch_error_code=" + std::to_string(SIMPLER_ERROR_SCOPE_DEADLOCK) + " "), std::string::npos
     );
     EXPECT_EQ(fake_.copy_from_count, 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
         return value == 0x7b;
     }));
@@ -535,8 +534,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutio
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    std::memset(runtime.tensor_leases_[0].dev_ptr, 0x2a, output.size());
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x2a, output.size());
     // Published by whichever run occupies the arena next, which is exactly what
     // this run must not report as its own.
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
@@ -615,7 +614,7 @@ TEST_F(TrbRuntimeTempBufferTest, TemporaryBufferSlicesWithoutChangingCopies) {
     EXPECT_NE(fake_.retained_addr, nullptr);
 }
 
-TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsOnlyLeaseHostSlices) {
+TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsKeepTheirOriginalTransferIndices) {
     fake_.reset();
     Runtime runtime = make_runtime();
     std::vector<uint8_t> host_input(64, 7);
@@ -628,15 +627,21 @@ TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsOnlyLeaseHostSlices) {
     ArgDirection signature[3] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 3), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 2u);
-    EXPECT_EQ(runtime.tensor_leases_[0].host_ptr, host_input.data());
-    EXPECT_EQ(runtime.tensor_leases_[1].host_ptr, host_output.data());
+    const auto &bound = runtime.get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 3);
+    EXPECT_NE(bound.tensor(0).data_as<uint8_t>(), host_input.data());
+    EXPECT_EQ(bound.tensor(1).data_as<uint8_t>(), device_input.data());
+    EXPECT_NE(bound.tensor(2).data_as<uint8_t>(), host_output.data());
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) * 2 + kAlign - 1);
 
     ASSERT_EQ(stage_inputs(runtime), 0);
     EXPECT_EQ(fake_.copy_to_count, 1);
+    EXPECT_EQ(std::memcmp(bound.tensor(0).data_as<uint8_t>(), host_input.data(), host_input.size()), 0);
+    std::memset(bound.tensor(2).data_as<uint8_t>(), 0x42, host_output.size());
     ASSERT_EQ(finish_run(runtime, 0), 0);
+    EXPECT_EQ(host_output, std::vector<uint8_t>(64, 0x42));
+    EXPECT_EQ(device_input, std::vector<uint8_t>(64, 9));
     EXPECT_EQ(fake_.copy_from_count, 1);
     EXPECT_EQ(fake_.device_free_count, 0);
 }
@@ -733,19 +738,24 @@ TEST_F(TrbRuntimeTempBufferTest, BindNamesTheBufferAndStagingMovesTheBytes) {
     ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 2), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 2u);
-    EXPECT_TRUE(runtime.tensor_leases_[0].needs_copy_in);
-    EXPECT_FALSE(runtime.tensor_leases_[0].needs_copy_back);
-    EXPECT_FALSE(runtime.tensor_leases_[1].needs_copy_in);
-    EXPECT_TRUE(runtime.tensor_leases_[1].needs_copy_back);
+    const auto &bound = runtime.get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 2);
     EXPECT_EQ(fake_.copy_to_count, 0);
 
     // A sentinel the staging has to overwrite, so the assertion below cannot
     // pass on bytes that were already there.
-    std::memset(runtime.tensor_leases_[0].dev_ptr, 0xab, input.size());
+    auto *src = bound.tensor(0).data_as<uint8_t>();
+    auto *dst = bound.tensor(1).data_as<uint8_t>();
+    std::memset(src, 0xab, input.size());
+    std::memset(dst, 0x42, output.size());
     ASSERT_EQ(stage_inputs(runtime), 0);
     EXPECT_EQ(fake_.copy_to_count, 1);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases_[0].dev_ptr, input.data(), input.size()), 0);
+    EXPECT_EQ(std::memcmp(src, input.data(), input.size()), 0);
+    std::memset(src, 0xff, input.size());
+    ASSERT_EQ(finish_run(runtime, 0), 0);
+    EXPECT_EQ(fake_.copy_from_count, 1);
+    EXPECT_EQ(input, std::vector<uint8_t>(64, 7));
+    EXPECT_EQ(output, std::vector<uint8_t>(64, 0x42));
 }
 
 // Staging reads the caller's buffer at the point the run owns it, so a caller
@@ -759,15 +769,15 @@ TEST_F(TrbRuntimeTempBufferTest, StagingMovesWhateverTheCallerHoldsNow) {
     ArgDirection signature[1] = {ArgDirection::IN};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    void *slice = runtime.tensor_leases_[0].dev_ptr;
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    const auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     ASSERT_EQ(stage_inputs(runtime), 0);
-    EXPECT_EQ(static_cast<const uint8_t *>(slice)[0], 1);
+    EXPECT_EQ(slice[0], 1);
 
     std::fill(input.begin(), input.end(), 2);
     ASSERT_EQ(stage_inputs(runtime), 0);
-    EXPECT_EQ(static_cast<const uint8_t *>(slice)[0], 2);
-    EXPECT_EQ(slice, runtime.tensor_leases_[0].dev_ptr) << "staging must not re-place the buffer";
+    EXPECT_EQ(slice[0], 2);
+    EXPECT_EQ(slice, runtime.get_orch_args().tensor(0).data_as<uint8_t>()) << "staging must not re-place the buffer";
 }
 
 // An input the kernel will read, whose device buffer no host bytes can reach,
@@ -782,20 +792,16 @@ TEST_F(TrbRuntimeTempBufferTest, StagingRejectsAnInputWithNoHostSource) {
     ArgDirection signature[1] = {ArgDirection::IN};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    ASSERT_NE(runtime.tensor_leases_[0].dev_ptr, nullptr) << "the bind gave this input a real slice";
-    ASSERT_EQ(runtime.tensor_leases_[0].host_ptr, nullptr);
-    EXPECT_TRUE(runtime.tensor_leases_[0].needs_copy_in);
-    // A sentinel the staging would otherwise leave for the kernel to read.
-    std::memset(runtime.tensor_leases_[0].dev_ptr, 0xab, 64);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
+    ASSERT_NE(slice, nullptr);
+    std::memset(slice, 0xab, 64);
     const int copies_before = fake_.copy_to_count;
 
     EXPECT_NE(stage_inputs(runtime), 0) << "a null-source input was staged as a success";
     EXPECT_EQ(fake_.copy_to_count, copies_before) << "no H2D can have been attempted from a null source";
-    // The bindings stay the caller's to release, as after any staging failure.
-    EXPECT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(slice[0], 0xab);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
 }
 
 // A pure OUTPUT tensor carries no input, so the same missing address is not an
@@ -808,8 +814,8 @@ TEST_F(TrbRuntimeTempBufferTest, StagingIgnoresAnOutputWithNoHostSource) {
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    EXPECT_FALSE(runtime.tensor_leases_[0].needs_copy_in);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    EXPECT_FALSE(runtime.has_pending_outputs());
     const int copies_before = fake_.copy_to_count;
 
     EXPECT_EQ(stage_inputs(runtime), 0);
@@ -826,22 +832,56 @@ TEST_F(TrbRuntimeTempBufferTest, CopyBackLeavesTheBindingsForTheReleaseToEnd) {
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    ASSERT_TRUE(runtime.has_pending_outputs());
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     void *backing = fake_.retained_addr;
-    void *slice = runtime.tensor_leases_[0].dev_ptr;
+    void *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     ASSERT_NE(slice, nullptr);
     std::memset(slice, 0x5a, output.size());
 
     ASSERT_EQ(copy_back_run_outputs_impl(&runtime, &api_, 0, 1), 0);
     EXPECT_EQ(output, std::vector<uint8_t>(64, 0x5a));
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    EXPECT_EQ(runtime.tensor_leases_[0].dev_ptr, slice);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    EXPECT_EQ(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), slice);
 
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.device_free_count, 0);
     EXPECT_EQ(fake_.retained_addr, backing);
     EXPECT_EQ(fake_.live_mallocs.count(backing), 1u);
+}
+
+TEST_F(TrbRuntimeTempBufferTest, CopyBackFailureStillDeliversTheLastArgument) {
+    Runtime runtime = make_runtime();
+    std::vector<uint8_t> first(16, 0x11);
+    std::vector<uint8_t> device(16, 0x22);
+    std::vector<uint8_t> last(16, 0x33);
+    ChipStorageTaskArgs args;
+    args.add_tensor(make_tensor(first));
+    for (int i = 1; i < CHIP_MAX_TENSOR_ARGS - 1; ++i)
+        args.add_tensor(make_tensor(device, true));
+    args.add_tensor(make_tensor(last));
+    std::vector<ArgDirection> signature(CHIP_MAX_TENSOR_ARGS, ArgDirection::IN);
+    signature.front() = ArgDirection::OUT;
+    signature.back() = ArgDirection::INOUT;
+
+    ASSERT_EQ(bind_runtime(runtime, api_, args, signature.data(), CHIP_MAX_TENSOR_ARGS), 0);
+    // Callable registration can change before a retired run delivers its results.
+    std::fill(signature.begin(), signature.end(), ArgDirection::IN);
+    ASSERT_EQ(stage_inputs(runtime), 0);
+    ASSERT_EQ(fake_.copy_to_count, 1);
+    const auto &bound = runtime.get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), CHIP_MAX_TENSOR_ARGS);
+    auto *slice = bound.tensor(CHIP_MAX_TENSOR_ARGS - 1).data_as<uint8_t>();
+    ASSERT_NE(slice, nullptr);
+    EXPECT_EQ(std::memcmp(slice, last.data(), last.size()), 0);
+    std::memset(slice, 0x44, last.size());
+    fake_.fail_copy_from_on_call = 1;
+    EXPECT_EQ(finish_run(runtime, 0), -17);
+    EXPECT_EQ(fake_.copy_from_count, 2);
+    EXPECT_EQ(first, std::vector<uint8_t>(16, 0x11));
+    EXPECT_EQ(last, std::vector<uint8_t>(16, 0x44));
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
 // A run that never reached a stream has no device-side status, and the shared
@@ -864,7 +904,7 @@ TEST_F(TrbRuntimeTempBufferTest, AnUnlaunchedRunReadsNoDeviceStatus) {
     EXPECT_EQ(copy_back_run_outputs_impl(&runtime, &api_, PTO_RUNTIME_ERR_INTERNAL, /*launched=*/0), 0);
     EXPECT_EQ(fake_.copy_from_count, 0) << "an unlaunched run read device state";
     EXPECT_EQ(runtime.get_gm_sm_ptr(), gm_sm_before) << "binding survives a run that never launched";
-    EXPECT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(runtime.get_orch_args().tensor_count(), 1);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
@@ -880,18 +920,17 @@ TEST_F(TrbRuntimeTempBufferTest, FailedInputStagingKeepsTheRunsBindings) {
     ArgDirection signature[1] = {ArgDirection::IN};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    const auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     // The next H2D is this run's only input.
     fake_.fail_copy_to_on_call = fake_.copy_to_count + 1;
     EXPECT_EQ(stage_inputs(runtime), -7);
 
-    // The retained buffer lives on the slot and the lease is still the run's to
-    // release; the slice release is a no-op, so nothing is freed.
+    // The slot keeps the buffer across staging failures.
     EXPECT_NE(fake_.retained_addr, nullptr);
-    EXPECT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), slice);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     EXPECT_EQ(fake_.device_free_count, 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
 }
 
 TEST_F(TrbRuntimeTempBufferTest, GrowAllocationFailureFailsBindWithoutLeak) {
@@ -908,7 +947,7 @@ TEST_F(TrbRuntimeTempBufferTest, GrowAllocationFailureFailsBindWithoutLeak) {
     EXPECT_EQ(fake_.retained_addr, nullptr);
     EXPECT_EQ(fake_.retained_size, 0u);
     EXPECT_TRUE(fake_.live_mallocs.empty());
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
 TEST_F(TrbRuntimeTempBufferTest, FailedCreationDoesNotFreeRetainedBuffer) {
@@ -921,15 +960,12 @@ TEST_F(TrbRuntimeTempBufferTest, FailedCreationDoesNotFreeRetainedBuffer) {
     ArgDirection signature[1] = {ArgDirection::IN};
 
     EXPECT_EQ(bind_runtime(runtime, api_, args, signature, 1), -7);
-    // Retained buffer was allocated once for the grow and is NOT freed on the
-    // error path (it lives on the slot for the next run); the slice lease is a
-    // no-op, so no device_free happens here.
+    // Worker creation failure leaves the staging allocation on the slot.
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.device_free_count, 0);
     EXPECT_NE(fake_.retained_addr, nullptr);
-    // The lease the walk recorded before the failure is the caller's to release.
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 }
 
 TEST_F(TrbRuntimeTempBufferTest, ConcurrentPreparationUsesFixedWorkerCapacities) {
@@ -1177,19 +1213,18 @@ TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPr
     gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
     EXPECT_EQ(bind_runtime(runtime, api_, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.device_malloc_count, 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
 
     const uint32_t dense_strides[] = {1, 64};
     ChipStorageTaskArgs dense;
     dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
     ASSERT_EQ(bind_runtime(runtime, api_, dense, sig, 1), 0);
-    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
-    EXPECT_EQ(runtime.tensor_leases_[0].size, 64u);
     ASSERT_EQ(stage_inputs(runtime), 0);
-    ASSERT_NE(runtime.tensor_leases_[0].dev_ptr, nullptr);
-    EXPECT_EQ(std::memcmp(runtime.tensor_leases_[0].dev_ptr, storage.data(), 64), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto &bound = runtime.get_orch_args().tensor(0);
+    ASSERT_NE(bound.data_as<uint8_t>(), nullptr);
+    EXPECT_EQ(bound.nbytes(), 64u);
+    EXPECT_EQ(std::memcmp(bound.data_as<uint8_t>(), storage.data(), 64), 0);
     EXPECT_TRUE(bound.is_contiguous);
     EXPECT_EQ(bound.strides[0], 1u);
     EXPECT_EQ(bound.strides[1], 64u);
@@ -1240,7 +1275,7 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsStridedDeviceViewWithOffsetWithoutTensor
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, sig, 1), 0);
     EXPECT_EQ(fake_.retained_queries, 0);
-    EXPECT_TRUE(runtime.tensor_leases_.empty());
+    EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.device_malloc_count, 0);
     ASSERT_EQ(stage_inputs(runtime), 0);
     EXPECT_EQ(fake_.copy_to_count, 0);

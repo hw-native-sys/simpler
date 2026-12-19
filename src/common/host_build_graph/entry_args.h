@@ -27,9 +27,17 @@
 
 namespace simpler::hbg {
 
-// `Runtime::set_orch_args` adopts the boundary ChipStorageTaskArgs into this once,
-// on the host, before orchestration runs; from there inward nothing holds a bare
-// ChipTensor.
-using EntryArgsStorage = TaskArgsTpl<Tensor, uint64_t, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS>;
+// The host orchestrator and deferred output delivery read the same bound
+// tensors. Construct only the occupied entries of the fixed-capacity storage.
+struct EntryArgsStorage : TaskArgsTpl<Tensor, uint64_t, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS> {
+    explicit EntryArgsStorage(const ChipStorageTaskArgs &args) {
+        for (int32_t i = 0; i < args.tensor_count(); ++i) {
+            add_tensor(Tensor::from_boundary(args.tensor(i)));
+        }
+        for (int32_t i = 0; i < args.scalar_count(); ++i) {
+            add_scalar(args.scalar(i));
+        }
+    }
+};
 
 }  // namespace simpler::hbg

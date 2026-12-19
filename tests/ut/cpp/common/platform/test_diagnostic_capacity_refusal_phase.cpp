@@ -58,6 +58,7 @@
 #include "device_runner_base.h"
 #include "native_run_context.h"
 #include "native_run_execution.h"
+#include "utils/program_tensor_args.h"
 
 #include <algorithm>
 #include <atomic>
@@ -118,6 +119,17 @@ void *operator new(std::size_t bytes) {
     throw std::bad_alloc();
 }
 
+void *operator new(std::size_t bytes, const std::nothrow_t &) noexcept {
+    try {
+        return ::operator new(bytes);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+void operator delete(void *ptr) noexcept { std::free(ptr); }
+void operator delete(void *ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, const std::nothrow_t &) noexcept { std::free(ptr); }
+
 /* ===========================================================================
  * The runtime-maker half, which this target does not link.
  *
@@ -157,19 +169,14 @@ int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     ++finalize_prefix_test::copyback_calls;
     if (execution_rc == 0 && launched != 0 && runtime != nullptr) {
-        for (const auto &lease : runtime->tensor_leases()) {
-            if (lease.needs_copy_back) {
-                const int rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
-                if (rc != 0) return rc;
-            }
-        }
+        return copy_back_host_outputs(*runtime, *api);
     }
     return 0;
 }
 
 int release_run_bindings_impl(Runtime *runtime, const HostApi * /*api*/) {
     if (std::exchange(fail_binding_release, false)) return PTO_RUNTIME_ERR_INTERNAL;
-    if (runtime != nullptr) runtime->tensor_leases().clear();
+    if (runtime != nullptr) runtime->clear_host_args();
     return 0;
 }
 
@@ -357,6 +364,7 @@ CallConfig diagnostic_config() {
 struct PreparedRun {
     RetryRunner runner;
     RuntimeStorage storage;
+    ChipStorageTaskArgs host_args;
     /** The caller's acceptance sink, which only a matching receipt may write. */
     volatile int32_t accepted{kUnaccepted};
 
@@ -390,7 +398,13 @@ struct PreparedRun {
         if (!backing) return nullptr;
         std::memset(backing, 0x42, N);
         runner.set_retained_temp_buffer(0, backing, N);
-        state()->runtime->tensor_leases().push_back(TensorLease{output.data(), backing, N, false, true});
+        const uint32_t shape[] = {N};
+        static constexpr ArgDirection signature[] = {ArgDirection::OUT};
+        host_args.add_tensor(make_tensor_external(output.data(), shape, 1, DataType::UINT8, AddressSpace::HOST));
+        ChipStorageTaskArgs device_args;
+        device_args.add_tensor(make_tensor_external(backing, shape, 1, DataType::UINT8, AddressSpace::DEVICE));
+        state()->runtime->set_orch_args(device_args);
+        state()->runtime->bind_host_args(host_args, signature, 1);
         return backing;
     }
 
@@ -882,7 +896,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSucces
             std::memcpy(&dispatch, payload, sizeof(dispatch));
             EXPECT_EQ(dispatch, 2u);
         }
-        EXPECT_EQ(run.state()->runtime->tensor_leases().front().dev_ptr, backing);
+        ASSERT_TRUE(run.state()->runtime->has_pending_outputs());
+        EXPECT_EQ(run.state()->runtime->get_orch_args().tensor(0).data_as<void>(), backing);
         EXPECT_EQ(output.front(), 0x71);
         EXPECT_EQ(simpler_finalize_run(&run.runner, successor.handle()), -6543);
         EXPECT_TRUE(run.runner.native_runs_outstanding());
