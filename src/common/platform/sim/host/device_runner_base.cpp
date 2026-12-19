@@ -396,21 +396,14 @@ int SimDeviceRunnerBase::ensure_device_initialized() {
     return ensure_binaries_loaded();
 }
 
-int SimDeviceRunnerBase::ensure_dma_workspace_provisioned() {
+int SimDeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
     if (dma_workspace_handle_ != nullptr) {
         return 0;
     }
-    const uint32_t required_mask = dma_workspace_supported_mask();
-    if (required_mask == 0) {
-        return 0;
-    }
-    if ((required_mask & (required_mask - 1)) != 0) {
-        LOG_ERROR(
-            "dma workspace: mask=0x%x names %d engines; one handle owns one provider", required_mask,
-            __builtin_popcount(required_mask)
-        );
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    }
+    const uint32_t supported = dma_workspace_supported_mask();
+    if (sdma_cmo && !(supported & kSdmaCmoBit)) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    const uint32_t required_mask = sdma_cmo ? supported : (supported & ~kSdmaCmoBit);
+    if (required_mask == 0) return 0;
 
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
         dma_workspace_addr_[kind] = 0;

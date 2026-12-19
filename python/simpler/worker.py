@@ -6673,8 +6673,10 @@ class Worker:
     ``subworker_ids`` for explicit, parent-local IDs. Pair the latter with
     ``subworker_ips`` for Direct MPI placement. At L4 this requires ``deployment``.
 
-    Owned A2/A3 and A5 program Workers initialize one SDMA workspace per
+    Owned A2/A3 and A5 program Workers initialize one ISA SDMA workspace per
     device. Domains request peer access separately via ``workspace_engines=("sdma",)``.
+    On A5, ``init(runtime_env=RuntimeEnv(sdma_cmo=True))`` also provisions private
+    queues for local CCE prefetch.
 
     ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for

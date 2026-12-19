@@ -59,7 +59,7 @@ _CASE_CONFIG_KEYS = frozenset(
 )
 _TORCH_BACKEND_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
-_RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool"})
+_RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool", "sdma_cmo"})
 
 
 class _CoreSwimlaneOptions(TypedDict, total=False):
@@ -235,7 +235,7 @@ def clear_compile_cache() -> None:
 
 
 def _case_runtime_capacity(cls, case, platform):
-    """Canonical Worker capacities, including only the rings the target consumes."""
+    """Group Workers by the CMO request and the ring capacities the target consumes."""
     options = case.get("config", {}).get("runtime_env", {})
     if not options:
         return ()
@@ -247,6 +247,10 @@ def _case_runtime_capacity(cls, case, platform):
     env.validate()
     capacity = []
     for key in sorted(options):
+        if key == "sdma_cmo":
+            if env.sdma_cmo:
+                capacity.append((key, True))
+            continue
         values = tuple(getattr(env, key))
         if cls._st_runtime == "host_build_graph":
             if key == "ring_dep_pool" or (key == "ring_heap" and platform.startswith("wse")):

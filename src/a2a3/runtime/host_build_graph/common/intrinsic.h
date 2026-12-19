@@ -79,7 +79,9 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "common/dma_workspace.h"
 #include "aicore_completion_mailbox_types.h"
@@ -126,6 +128,8 @@ struct GlobalContext {
     // Per-engine device addresses, fixed after cold start; zero when unavailable.
     uint64_t dma_workspace[DMA_WORKSPACE_KIND_COUNT];
 };
+static_assert(std::is_trivially_copyable_v<GlobalContext> && std::is_standard_layout_v<GlobalContext>);
+static_assert(offsetof(GlobalContext, dma_workspace) == 16);
 
 struct AsyncCtx {
     volatile __gm__ uint32_t *completion_count;

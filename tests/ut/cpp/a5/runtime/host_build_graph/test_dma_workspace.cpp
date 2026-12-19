@@ -47,16 +47,23 @@ protected:
 TEST_F(HbgDmaWorkspace, ReadsPublishedSlotsWithoutDeferredCompletion) {
     uint8_t sdma = 0;
     uint8_t urma = 0;
+    uint8_t cmo = 0;
     set_dma_workspace_addr(DMA_WORKSPACE_SDMA, reinterpret_cast<uint64_t>(&sdma));
     publish_dma_workspaces(control);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), &sdma);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_URMA), nullptr);
 
+    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA_CMO), nullptr);
+    set_dma_workspace_addr(DMA_WORKSPACE_SDMA_CMO, reinterpret_cast<uint64_t>(&cmo));
+    publish_dma_workspaces(control);
+    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), &sdma);
+    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA_CMO), &cmo);
     set_dma_workspace_addr(DMA_WORKSPACE_SDMA, 0);
     set_dma_workspace_addr(DMA_WORKSPACE_URMA, reinterpret_cast<uint64_t>(&urma));
     publish_dma_workspaces(control);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), nullptr);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_URMA), &urma);
+    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA_CMO), &cmo);
     EXPECT_EQ(lane.async_touched, 0U);
 }
 

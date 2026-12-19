@@ -1146,7 +1146,7 @@ int simpler_init(
     // cached rtFuncHandle on LoadAicpuOp and the preinstall file both live until
     // ~DeviceRunner.
     try {
-        rc = runner->ensure_device_initialized();
+        rc = runner->ensure_device_initialized(env.sdma_cmo != 0);
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
             rc = runtime_initialize_worker(&api, &env);

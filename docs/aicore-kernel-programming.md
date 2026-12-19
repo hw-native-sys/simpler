@@ -213,7 +213,11 @@ exercise address injection with inert scratch. For peer SDMA, request
 [`workspace_engines=("sdma",)`](comm-domain.md#sdma-workspace-and-peer-access)
 on a supported domain and read `comm_workspace<CommWorkspaceKind::SDMA>(*ctx)`.
 
-Every event submitted through the workspace must be waited
+On A5, [full-width CCE prefetch](comm-domain.md#a5-local-l2-prefetch)
+uses a separate `DMA_WORKSPACE_SDMA_CMO` slot. The issuing AIV must wait
+explicitly. Deferred completion applies only to the ISA path.
+
+Every event submitted through the ISA workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
 mechanism.
 An invalid kind or unprovisioned slot returns `nullptr` and must not be used to

@@ -539,10 +539,11 @@ so the resulting hang shows up only under a loaded box.
 ### SDMA workspace and peer access
 
 On A2/A3 and A5, each L2 Worker that owns its onboard program context
-initializes one local SDMA workspace per device. Initialization allocates the
+initializes one shareable ISA SDMA workspace per device. Initialization allocates the
 device memory and binds the PTO-ISA manager and its streams. It needs no
 communication domain, peer addresses or inter-device connection. Borrowed
-contexts do not provision this workspace.
+contexts do not provision this workspace. A5 Workers can also request
+[private CMO queues](#a5-local-l2-prefetch) for local CCE prefetch.
 
 A5 binds the device with `aclrtSetDevice` before the Worker issues the
 ACLNN STARS query. A later communicator reuses that ACL context. Normal
@@ -599,6 +600,54 @@ during warmup fails Worker initialization. Both simulators use inert scratch
 for address injection and treat prefetch as a no-op. The [A5 HBG](../examples/a5/host_build_graph/prefetch_async_demo/)
 and [A5 TMR](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
 examples check that kernels receive a nonzero address.
+
+### A5 local L2 prefetch
+
+A5 HBG and TMR can use a dedicated CCE prefetch queue per physical AIV,
+including lanes above 47. Request the queues when initializing an owned
+Program Worker. No communication domain is required.
+
+```python
+from simpler import RuntimeEnv
+
+worker.init(runtime_env=RuntimeEnv(sdma_cmo=True))
+```
+
+The default Worker keeps the ISA workspace for `TPREFETCH_ASYNC` and peer
+SDMA. With `sdma_cmo=True`, the same owner also creates one private STARS
+stream per vector core. Initialization warms both sets of queues in one
+launch. For example, a 64-AIV device warms 48 ISA channels by default
+and 112 channels with CMO. Repeated runs reuse them. A domain always
+borrows the ISA view. The CMO slot is null unless requested. A2/A3, WSE
+and borrowed contexts reject the request.
+
+In an AIV kernel, include `comm/sdma_cmo_prefetch.h` and use the CMO slot.
+
+```cpp
+auto *ws = get_dma_workspace(args, DMA_WORKSPACE_SDMA_CMO);
+auto id = a5_sdma_cmo_prefetch_submit(ws, src, bytes, true);
+if (!id) return;
+// Overlap independent work with the transfer.
+if (!a5_sdma_cmo_prefetch_wait(ws, id)) return;
+```
+
+Each descriptor covers at most 64 MiB. A single request including its
+completion marker must fit below half the queue depth. A rejected request
+returns zero and leaves earlier requests outstanding. A successful
+unrecorded request returns `sdma_cmo::kUnrecorded`. End such a sequence
+with a valid recorded request and wait on the issuing AIV before returning
+or releasing any source. Only the device watchdog interrupts a stalled wait.
+Cube calls fail. Simulation produces synthetic events without moving data.
+
+The [full-width example](../examples/a5/host_build_graph/prefetch_cmo_cce_demo/)
+checks both slots, repeated launches and queue wraparound. Measure the
+whole kernel before enabling prefetch. A single small read may save less
+time than submission and waiting cost.
+
+Rebuild the Python bindings, Host, AICPU, AICore and user kernels together.
+The startup configuration includes a CMO request and the shared address
+table has three slots. On A2/A3 TMR the L2 cache offset field moves from
+byte 24 to 32 in the per-core context.
 
 ### A3 IN_DIE RDMA domains
 

@@ -21,18 +21,22 @@ TEST(TmrDmaWorkspace, UnavailableEnginesReturnNull) {
     args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
     EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_SDMA), nullptr);
     EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_URMA), nullptr);
+    EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_SDMA_CMO), nullptr);
 }
 
 TEST(TmrDmaWorkspace, EachEngineReturnsItsInjectedAddress) {
     std::array<uint8_t, 64> sdma{};
     std::array<uint8_t, 64> urma{};
+    std::array<uint8_t, 64> cmo{};
     GlobalContext context{};
     context.dma_workspace[DMA_WORKSPACE_SDMA] = reinterpret_cast<uint64_t>(sdma.data());
+    context.dma_workspace[DMA_WORKSPACE_SDMA_CMO] = reinterpret_cast<uint64_t>(cmo.data());
     context.dma_workspace[DMA_WORKSPACE_URMA] = reinterpret_cast<uint64_t>(urma.data());
     std::array<int64_t, SPMD_GLOBAL_CONTEXT_INDEX + 1> args{};
     args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
     EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_SDMA), sdma.data());
     EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_URMA), urma.data());
+    EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_SDMA_CMO), cmo.data());
 }
 TEST(TmrDmaWorkspace, InvalidKindsDoNotReadTheContext) {
     EXPECT_EQ(get_dma_workspace(nullptr, -1), nullptr);
@@ -46,4 +50,5 @@ TEST(TmrDmaWorkspace, AnUnprovisionedEngineDoesNotAliasAnotherEngine) {
     std::array<int64_t, SPMD_GLOBAL_CONTEXT_INDEX + 1> args{};
     args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
     EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_URMA), nullptr);
+    EXPECT_EQ(get_dma_workspace(args.data(), DMA_WORKSPACE_SDMA_CMO), nullptr);
 }
