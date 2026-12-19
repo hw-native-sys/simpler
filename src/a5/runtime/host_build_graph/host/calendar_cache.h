@@ -552,14 +552,14 @@ struct CalendarCache {
     }
 
     // Caller holds mutex.
-    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry entry) {
+    bool publish_graph(const GraphBucketKey &key, const GraphCalendarEntry &entry) {
         return graph_plans
             .try_emplace_with_evict(
                 key,
                 [this](const GraphBucketKey &, const GraphCalendarEntry &evicted) {
                     erase_cached_for_plan(evicted.plan.get());
                 },
-                std::move(entry)
+                entry
             )
             .second;
     }
@@ -904,7 +904,7 @@ struct GraphCalendarTraining {
         const bool keep_baseline = optimized.selected == baseline;
         const std::scoped_lock lock(cache->mutex);
         GraphCalendarEntry entry{std::move(optimized.selected), std::move(reference_structure)};
-        const bool inserted = cache->publish_graph(key, std::move(entry));
+        const bool inserted = cache->publish_graph(key, entry);
         if (inserted && keep_baseline) {
             published_baseline = true;
         } else if (baseline != nullptr) {
