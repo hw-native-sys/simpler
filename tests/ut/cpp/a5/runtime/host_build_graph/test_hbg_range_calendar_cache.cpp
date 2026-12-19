@@ -1075,8 +1075,10 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
         const uint64_t base = 0x10000 + run * 0x10000;
         for (size_t id = 0; id < layout.task_count; ++id) {
             auto &counter = reference_host.counters[id];
-            for (size_t role = 0; role < 3; ++role)
+            for (size_t role = 0; role < 3; ++role) {
                 counter.function_addresses[role] = base + 0x100 + 4 * id + role;
+                counter.kernel_ids[role] = 100 * run + 4 * id + role;
+            }
             counter.arguments_address = base + 0x1000 + 64 * id;
             counter.argument_replica_base = base + 0x4000 + 0x400 * id;
             counter.predicate_address = base + 0x8000 + 16 * id;
@@ -1092,7 +1094,6 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
         expect_same_image(reference, actual);
 
         bool checked_ordinary = false;
-        const uint8_t zero_pad[4]{};
         for (const auto &patch : actual.dispatches) {
             if (patch.graph_body) continue;
             checked_ordinary = true;
@@ -1100,13 +1101,7 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
             const auto base_record = actual.load<CalendarDispatch>(patch.offset);
             EXPECT_EQ(base_record.args_address, counter.arguments_address);
             EXPECT_EQ(base_record.prefetch_word, calendar_argument_prefetch_word(counter.prefetch));
-            EXPECT_EQ(
-                std::memcmp(
-                    actual.bytes.data() + patch.offset + offsetof(CalendarDispatch, profile_task_id) + sizeof(uint32_t),
-                    zero_pad, sizeof(zero_pad)
-                ),
-                0
-            );
+            EXPECT_EQ(base_record.kernel_id, counter.kernel_ids[patch.role]);
             auto expected_replica_prefetch = counter.prefetch;
             expected_replica_prefetch.tensor_distance = expected_replica_prefetch.tensor_bytes;
             const uint64_t expected_prefetch_word = calendar_argument_prefetch_word(expected_replica_prefetch);
@@ -1122,13 +1117,7 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
                     rep.args_address,
                     counter.argument_replica_base + counter.prefetch.tensor_bytes + (replica - 1) * copy_bytes
                 );
-                EXPECT_EQ(
-                    std::memcmp(
-                        actual.bytes.data() + offset + offsetof(CalendarDispatch, profile_task_id) + sizeof(uint32_t),
-                        zero_pad, sizeof(zero_pad)
-                    ),
-                    0
-                );
+                EXPECT_EQ(rep.kernel_id, base_record.kernel_id);
             }
         }
         EXPECT_TRUE(checked_ordinary);

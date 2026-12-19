@@ -51,6 +51,7 @@ struct PercounterInvocationContext {
     LocalContext local;
     GlobalContext global;
     uint32_t async_touched;  // Accessed by the kernel and scheduler on the same lane.
+    uint32_t kernel_error;   // Sticky until the next START. A failed lane cannot execute another row.
 };
 static_assert(sizeof(PercounterInvocationContext) == PERCOUNTER_CONTEXT_SSBUF_STRIDE);
 static_assert(

@@ -16,6 +16,7 @@
 #include <type_traits>
 
 #include "intrinsic.h"
+#include "kernel_error.h"
 
 namespace pto2::resident {
 
@@ -45,6 +46,8 @@ struct alignas(ASYNC_RECORD_ALIGNMENT) AsyncGroupData {
     uint32_t entries_bytes;
     uint32_t sdma_guard_count;
     uint16_t capacity;
+    // Only the failed lane writes this tail. Its scratch survives until AICPU shutdown.
+    KernelErrorDetail kernel_error_detail;
 };
 
 // SDK session creation and SQ/post-id updates share one writer per physical

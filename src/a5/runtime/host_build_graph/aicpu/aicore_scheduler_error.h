@@ -21,6 +21,8 @@
 
 inline int32_t aicore_scheduler_runtime_error_code(uint64_t scheduler_error) {
     if (scheduler_error == 0) return SIMPLER_ERROR_NONE;
+    if (scheduler_error <= INT32_MAX && is_kernel_error(static_cast<int32_t>(scheduler_error)))
+        return static_cast<int32_t>(scheduler_error);
     if (scheduler_error == static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT)) {
         return SIMPLER_ERROR_SCHEDULER_TIMEOUT;
     }

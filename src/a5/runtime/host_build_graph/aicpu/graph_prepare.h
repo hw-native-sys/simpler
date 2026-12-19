@@ -597,6 +597,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
             auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + at);
             cache_invalidate_range(dispatch, sizeof(*dispatch));
             dispatch->kernel_entry = entries[kernel];
+            dispatch->kernel_id = static_cast<uint32_t>(kernel);
             dispatch->args_address = reinterpret_cast<uint64_t>(args);
             if (replica && patch.argument_replica_base != 0) {
                 dispatch->args_address = patch.argument_replica_base + (replica - 1) * copy_bytes + tensor_bytes;

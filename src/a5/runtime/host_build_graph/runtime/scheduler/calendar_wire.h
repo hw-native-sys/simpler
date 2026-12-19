@@ -353,6 +353,7 @@ struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
     uint32_t extra_offset;
     uint64_t prefetch_word{0};
     uint32_t profile_task_id{0};  // Keep the L2 task identity on the binding cache line.
+    uint32_t kernel_id{0};
     CalendarWait inline_wait{};
 };
 

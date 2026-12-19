@@ -130,6 +130,7 @@ bool bind_range_calendar_to_buffer(
         store_at(base_offset + offsetof(CalendarDispatch, done_add_cmd), done_add_cmd);
         if (!patch.graph_body) {
             store_at(base_offset + offsetof(CalendarDispatch, kernel_entry), counter.function_addresses[patch.role]);
+            store_at(base_offset + offsetof(CalendarDispatch, kernel_id), uint32_t{counter.kernel_ids[patch.role]});
             store_at(base_offset + offsetof(CalendarDispatch, args_address), counter.arguments_address);
             store_at(
                 base_offset + offsetof(CalendarDispatch, prefetch_word),
