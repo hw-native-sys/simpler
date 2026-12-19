@@ -41,7 +41,32 @@ struct CalendarPhase {
     // Each TaskInput points into its row. Moving the phase transfers ownership
     // without relocating these buffers.
     std::vector<std::vector<int32_t>> fanins;
+    simpler::hbg::CalendarContract contract;
 };
+
+// Resource declarations refer to roots of the ordinary task table. Folding may
+// change fanins, but must never turn an endpoint into an unobserved completion.
+inline bool bind_calendar_contract(std::vector<TaskInput> &tasks, const simpler::hbg::CalendarContract &contract) {
+    const auto ordinary = [&](int32_t id) {
+        return id >= 0 && static_cast<size_t>(id) < tasks.size() && !tasks[id].inline_completed &&
+               tasks[id].graph_invocation < 0;
+    };
+    for (const auto &row : contract.resources) {
+        if (!ordinary(row.task) || row.predecessors.empty() || row.predecessors.size() > INT32_MAX) return false;
+        for (const int32_t producer : row.predecessors) {
+            if (!ordinary(producer) || producer >= row.task) return false;
+            tasks[producer].protects_resources = true;
+        }
+        tasks[row.task].resource_count = static_cast<int32_t>(row.predecessors.size());
+        tasks[row.task].resource_ids = row.predecessors.data();
+    }
+    for (const auto &row : contract.communication) {
+        if (!ordinary(row.task) || row.ports.empty() || row.ports.size() > UINT32_MAX) return false;
+        tasks[row.task].port_count = static_cast<uint32_t>(row.ports.size());
+        tasks[row.task].ports = row.ports.data();
+    }
+    return true;
+}
 
 namespace calendar_phase_detail {
 
@@ -71,6 +96,16 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
         const auto &task = outer[id];
         if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr) || task.graph_invocation < -1)
             return false;
+        if (task.resource_count < 0 || (task.resource_count && !task.resource_ids) ||
+            (task.port_count && !task.ports) ||
+            ((task.resource_count || task.port_count) && (task.inline_completed || task.graph_invocation >= 0)))
+            return false;
+        for (int32_t i = 0; i < task.resource_count; ++i) {
+            const int32_t dep = task.resource_ids[i];
+            if (dep < 0 || static_cast<size_t>(dep) >= id || outer[dep].inline_completed ||
+                outer[dep].graph_invocation >= 0)
+                return false;
+        }
         if (task.graph_invocation >= 0) {
             if (task.inline_completed || task.sync_start || task.has_predicate ||
                 static_cast<size_t>(task.graph_invocation) >= graph.invocation_count ||
@@ -170,11 +205,30 @@ filter_local_fanins(const TaskInput &task, const std::vector<int32_t> &local_ids
     }
 }
 
-inline void append_ordinary_phase(
+// A single all-active phase keeps the outer IDs. Folded and split phases
+// translate both resource endpoints to the phase's local task table.
+inline bool
+append_ordinary_contract(CalendarPhase &phase, const TaskInput &task, int32_t recipient, const int32_t *local_ids) {
+    if (task.resource_count) {
+        auto &deps = phase.contract.resources.emplace_back();
+        deps.task = recipient;
+        for (int32_t e = 0; e < task.resource_count; ++e) {
+            const int32_t source = task.resource_ids[e];
+            const int32_t local = local_ids ? local_ids[source] : source;
+            if (local < 0) return false;
+            deps.predecessors.push_back(local);
+        }
+    }
+    if (task.port_count)
+        phase.contract.communication.push_back({recipient, {task.ports, task.ports + task.port_count}});
+    return true;
+}
+
+inline bool append_ordinary_phase(
     const std::vector<TaskInput> &outer, std::vector<uint32_t> ids, std::vector<int32_t> &local_ids,
     std::vector<CalendarPhase> &phases, bool phase_exit_sync
 ) {
-    if (ids.empty()) return;
+    if (ids.empty()) return true;
     auto &phase = phases.emplace_back();
     phase.phase_exit_sync = phase_exit_sync;
     phase.task_ids = std::move(ids);
@@ -184,12 +238,15 @@ inline void append_ordinary_phase(
         const auto &task = outer[id];
         auto &row = phase.fanins.emplace_back();
         filter_local_fanins(task, local_ids, row);
-        local_ids[id] = static_cast<int32_t>(phase.tasks.size());
+        const auto recipient = static_cast<int32_t>(phase.tasks.size());
+        if (!append_ordinary_contract(phase, task, recipient, local_ids.data())) return false;
+        local_ids[id] = recipient;
         phase.tasks.push_back(task);
     }
     for (uint32_t id : phase.task_ids)
         local_ids[id] = -1;
     bind_fanins(phase);
+    return bind_calendar_contract(phase.tasks, phase.contract);
 }
 
 }  // namespace calendar_phase_detail
@@ -220,6 +277,7 @@ inline bool plan_calendar_phases(
             for (size_t id = 0; id < active_count; ++id) {
                 phase.task_ids[id] = static_cast<uint32_t>(id);
                 const auto &task = outer[id];
+                if (!append_ordinary_contract(phase, task, static_cast<int32_t>(id), nullptr)) return false;
                 if (task.fanin_count > 0) {
                     phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
                 }
@@ -234,12 +292,15 @@ inline bool plan_calendar_phases(
                 if (task.inline_completed) continue;
                 auto &row = phase.fanins.emplace_back();
                 filter_local_fanins(task, local_ids, row);
-                local_ids[id] = static_cast<int32_t>(phase.tasks.size());
+                const auto recipient = static_cast<int32_t>(phase.tasks.size());
+                if (!append_ordinary_contract(phase, task, recipient, local_ids.data())) return false;
+                local_ids[id] = recipient;
                 phase.task_ids.push_back(static_cast<uint32_t>(id));
                 phase.tasks.push_back(task);
             }
         }
         bind_fanins(phase);
+        if (!bind_calendar_contract(phase.tasks, phase.contract)) return false;
         *out = std::move(phases);
         return true;
     }
@@ -279,7 +340,7 @@ inline bool plan_calendar_phases(
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);
         std::sort(ancestors.begin(), ancestors.end());
-        append_ordinary_phase(outer, std::move(ancestors), local_ids, phases, true);
+        if (!append_ordinary_phase(outer, std::move(ancestors), local_ids, phases, true)) return false;
 
         const auto &invocation = graph.invocations[shell.graph_invocation];
         if (!build_graph_phase(graph.templates[invocation.template_index], shell.graph_invocation, phases))
@@ -291,7 +352,7 @@ inline bool plan_calendar_phases(
     for (uint32_t id = 0; id < outer.size(); ++id) {
         if (!scheduled[id]) tail.push_back(id);
     }
-    append_ordinary_phase(outer, std::move(tail), local_ids, phases, graph.invocation_count != 0);
+    if (!append_ordinary_phase(outer, std::move(tail), local_ids, phases, graph.invocation_count != 0)) return false;
     *out = std::move(phases);
     return true;
 }

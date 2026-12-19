@@ -42,6 +42,7 @@
 #include <string>
 #include <thread>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -72,8 +73,10 @@
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/wire_types.h"
 #include "calendar_cache.h"
+#include "calendar_group_plan.h"
 #include "calendar_image.h"
 #include "host_log.h"
+#include "hierarchical/calendar_group.h"
 
 namespace {
 const simpler::percounter::PercounterControl *calendar_control(const Runtime &runtime) {
@@ -2363,6 +2366,62 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingA
     EXPECT_NE(cache->range_images.front(), first);
 }
 
+TEST_F(HbgCalendarStorageTest, OuterFeedbackCanReplanResourceEdgesAfterPrepareIsReleased) {
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels vector{};
+            vector.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const TaskId producer = orch.submit_task(vector, args).task_id();
+            const TaskId consumer = orch.submit_task_with_resource_deps(vector, args, &producer, 1).task_id();
+            ASSERT_TRUE(consumer.is_valid());
+            ASSERT_EQ(orch.calendar.resources.size(), 1U);
+
+            GraphTaskArgs boundary;
+            const TaskId dependencies[]{producer, consumer};
+            boundary.set_dependencies(dependencies, 2);
+            const auto graph = orch.graph_begin(0x701, boundary, simpler::hbg::GraphCalendarHint{1, 77, 1});
+            ASSERT_TRUE(graph.recording);
+            ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+            ASSERT_TRUE(orch.submit_task(vector, args).task_id().is_valid());
+            ASSERT_TRUE(orch.graph_end());
+            orch.graph_commit();
+
+            MixedKernels cube{};
+            cube.aic_kernel_id = 0;
+            ASSERT_TRUE(orch.submit_task(cube, args).task_id().is_valid());
+        },
+        capture_orch_bind,
+    };
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    api_ = HostApi(
+        &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
+        CalendarPgoMode::Default, uint64_t{7}
+    );
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    auto feedback = runtime.pending_publication().on_execution_complete;
+    ASSERT_TRUE(feedback);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_GT(complete_calendar_sample(runtime, 50000, 40000), 0U);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    feedback(api_);
+
+    // The independent cube task fits alongside the two resource-linked vector tasks.
+    const auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    const auto &plan = cache->outer_calendars.at(7).plan;
+    ASSERT_NE(plan, nullptr);
+    EXPECT_EQ(plan->initial_phase_count, 3U);
+    EXPECT_EQ(plan->placed_phase_count, 2U);
+    EXPECT_EQ(plan->positions, (std::vector<uint32_t>{0, 0, UINT32_MAX, 0}));
+}
+
 TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignature) {
     CalendarProbe probe;
     auto ops = calendar_ops();
@@ -3911,6 +3970,10 @@ void calendar_dfx_validation_orch_entry(const ChipTaskArgs &args) {
     const auto pre_out = orch.submit_task(aiv0, prologue);
     ASSERT_TRUE(pre_out.task_id().is_valid());
     const TaskId pre_id = pre_out.task_id();
+    if (orch.calendar_size) {
+        const CalendarPort port{1, CalendarPortRole::Publish, 0, 1, 1, 1, 3, 2};
+        orch.register_communication(pre_id, &port, 1);
+    }
 
     if (mutation == DfxMutationKind::OuterGraphPosition) {
         CoreTaskArgs extra_before_graph;
@@ -3962,8 +4025,8 @@ void calendar_dfx_validation_orch_entry(const ChipTaskArgs &args) {
     // Folded dependency-only task between prologue/Graph and epilogue so mutating
     // its fanin exercises pre-fold/post-fold dummy dependency DFX verification.
     CoreTaskArgs dummy_dep;
+    const TaskId both_deps[2]{pre_id, graph_id};
     if (mutation == DfxMutationKind::OuterFoldedDummyDep) {
-        const TaskId both_deps[2]{pre_id, graph_id};
         dummy_dep.set_dependencies(both_deps, 2);
     } else {
         dummy_dep.set_dependencies(&graph_id, 1);
@@ -3999,6 +4062,12 @@ protected:
     Runtime runtime;
     std::optional<std::string> saved;
     DfxSyncTask sync_task{DfxSyncTask::None};
+    CalendarStoragePool pool;
+    simpler::percounter::CalendarCache remote_cache;
+    CalendarPhaseGroup *controlled{};
+    CalendarFeedbackMode feedback_mode{CalendarFeedbackMode::Synchronous};
+    uint32_t sampled_ranges{0};
+    uint64_t port_bytes{0};
 
     void SetUp() override {
         HbgCalendarStorageTest::SetUp();
@@ -4029,17 +4098,18 @@ protected:
         args.add_scalar(static_cast<uint64_t>(sync_task));
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode, outer_hash
+            defer_feedback ? CalendarFeedbackMode::Background : feedback_mode, pgo_mode, outer_hash
         );
+        api_.set_calendar_phase_group(controlled);
         const int rc = bind(runtime, args, nullptr, 0);
+        api_.set_calendar_phase_group(nullptr);
         if (rc != 0) return rc;
         const auto *control = calendar_control(runtime);
         if (control == nullptr) return -1;
         auto feedback = runtime.pending_publication().on_execution_complete;
         if (publish_run_image_impl(&runtime, &api_) != 0) return -1;
-        if (feedback) {
-            EXPECT_GT(complete_calendar_sample(runtime), 0U);
-        }
+        sampled_ranges = complete_calendar_sample(runtime);
+        EXPECT_EQ(sampled_ranges != 0, bool(feedback));
         if (release_run_bindings_impl(&runtime, &api_) != 0) return -1;
         if (defer_feedback) *defer_feedback = std::move(feedback);
         else if (feedback) feedback(api_);
@@ -4072,6 +4142,63 @@ protected:
         EXPECT_NE(graph_line.find(std::string("A5 calendar: ") + graph + " plan="), std::string::npos) << messages;
     }
 
+    int controlled_bind(
+        uint64_t outer, uint64_t bucket, CalendarPgoMode mode = CalendarPgoMode::Default,
+        Mutation change = Mutation::None
+    ) {
+        using namespace simpler::percounter;
+        CalendarAttempt attempt({1, {0, 1}, 880, 1, {{1, 7, 1, 0, true, 1}}, true, 1}, pool);
+        if (!attempt.reserve()) return -1;
+        auto remote = attempt.member(1);
+        auto peer = std::async(std::launch::async, [&] {
+            CalendarExchange channel(remote);
+            CalendarPreparedPlan result{};
+            auto group = channel.descriptor(result);
+            std::vector<CalendarPhase> phases(1);
+            auto &phase = phases.front();
+            phase.task_ids = {0};
+            phase.tasks.resize(1);
+            phase.tasks[0].active_mask = 2;
+            phase.tasks[0].core_type_index = 1;
+            phase.fanins.resize(1);
+            phase.contract.communication.push_back({0, {{1, CalendarPortRole::Receive, 0, 1, 1, 1, 3, 1}}});
+            if (!bind_calendar_contract(phase.tasks, phase.contract)) return false;
+            std::vector<RangeCalendarInput> inputs;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            if (!calendar_group::prepare(
+                    group, remote_cache, calendar_group::snapshot(remote_cache, {1}), CalendarPgoMode::Disabled, false,
+                    1, phases, inputs, training
+                ))
+                return false;
+            remote.bind_template(result.version, result.identity);
+            attempt.prepared(1, remote);
+            return true;
+        });
+        auto local = attempt.member(0);
+        CalendarExchange channel(local);
+        CalendarPreparedPlan result{};
+        auto group = channel.descriptor(result);
+        controlled = &group;
+        const int rc = run_bind(outer, bucket, local.attempt, mode, change);
+        controlled = nullptr;
+        if (rc != 0) attempt.cancel();
+        const bool prepared = peer.get();
+        if (rc != 0) {
+            attempt.retire(true);
+            return rc;
+        }
+        if (!prepared) return -1;
+        channel.report(local);
+        port_bytes = local.gather_bytes;
+        local.bind_template(result.version, result.identity);
+        local.samples = result.samples;
+        local.flags = result.flags;
+        attempt.prepared(0, local);
+        if (!attempt.committed()) return -1;
+        attempt.retire(true);
+        return 0;
+    }
+
     template <class Bind>
     void expect_rejection(Bind attempt, const char *scope, const char *reason) {
         auto &log = HostLogger::get_instance();
@@ -4088,6 +4215,99 @@ protected:
         EXPECT_EQ(message.find("has no registered callable"), std::string::npos) << message;
     }
 };
+
+TEST_F(CalendarDfxTest, ControlledOuterAndGraphBucketsSampleIndependently) {
+    unsetenv(kDfx);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    const auto both = sampled_ranges;
+    EXPECT_GT(both, 1u);
+    EXPECT_GT(port_bytes, 0u);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    EXPECT_EQ(port_bytes, 0u);
+    ASSERT_EQ(controlled_bind(7, 9), 0);
+    EXPECT_EQ(sampled_ranges, 1u);
+    EXPECT_GT(port_bytes, 0u);
+    ASSERT_EQ(controlled_bind(8, 9, CalendarPgoMode::Default, Mutation::OuterKernelId), 0);
+    EXPECT_GT(sampled_ranges, 0u);
+    EXPECT_EQ(sampled_ranges, both - 1);
+    EXPECT_GT(port_bytes, 0u);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    EXPECT_EQ(port_bytes, 0u);
+    ASSERT_EQ(controlled_bind(0, 11, CalendarPgoMode::GraphOnly), 0);
+    EXPECT_EQ(sampled_ranges, 1u);
+    ASSERT_EQ(controlled_bind(0, 11, CalendarPgoMode::GraphOnly, Mutation::OuterBlockNum), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    EXPECT_GT(port_bytes, 0u);
+}
+
+TEST_F(CalendarDfxTest, ControlledBucketsShareStaticPlansAndPendingSeedsAcrossModes) {
+    unsetenv(kDfx);
+    ASSERT_EQ(controlled_bind(7, 2, CalendarPgoMode::Disabled), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    ASSERT_EQ(controlled_bind(8, 9, CalendarPgoMode::GraphOnly), 0);
+    EXPECT_EQ(sampled_ranges, 1u);
+    ASSERT_EQ(controlled_bind(8, 9, CalendarPgoMode::Disabled), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    ASSERT_EQ(controlled_bind(8, 9), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    ASSERT_EQ(controlled_bind(8, 11), 0);
+    EXPECT_EQ(sampled_ranges, 1u);
+}
+
+TEST_F(CalendarDfxTest, ControlledDfxRecordsStaticPlansWhenFeedbackIsDisabled) {
+    setenv(kDfx, "1", 1);
+    feedback_mode = CalendarFeedbackMode::Disabled;
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    EXPECT_EQ(port_bytes, 0u);
+    expect_rejection(
+        [&] {
+            return controlled_bind(7, 2, CalendarPgoMode::Default, Mutation::OuterKernelId);
+        },
+        "scope=outer", "field=kernel_id"
+    );
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+}
+
+TEST_F(CalendarDfxTest, ControlledDfxRejectsUnrecordedAndChangedBucketsWithoutReplacingReferences) {
+    unsetenv(kDfx);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    ASSERT_EQ(controlled_bind(7, 2), 0);
+    setenv(kDfx, "1", 1);
+    expect_rejection(
+        [&] {
+            return controlled_bind(7, 2);
+        },
+        "scope=outer", "without DFX reference"
+    );
+    expect_rejection(
+        [&] {
+            return controlled_bind(0, 2, CalendarPgoMode::GraphOnly);
+        },
+        "scope=graph", "without DFX reference"
+    );
+    ASSERT_EQ(controlled_bind(8, 9), 0);
+    ASSERT_EQ(controlled_bind(8, 9), 0);
+    expect_rejection(
+        [&] {
+            return controlled_bind(8, 9, CalendarPgoMode::Default, Mutation::OuterKernelId);
+        },
+        "scope=outer", "field=kernel_id"
+    );
+    expect_rejection(
+        [&] {
+            return controlled_bind(8, 9, CalendarPgoMode::Default, Mutation::GraphKernelId);
+        },
+        "scope=graph", "field=kernel_id"
+    );
+    ASSERT_EQ(controlled_bind(8, 9), 0);
+    EXPECT_EQ(sampled_ranges, 0u);
+}
 
 TEST_F(CalendarDfxTest, CalendarDfxEnvGatesOuterAndGraphReferenceValidationAndRejectsCrossModeHits) {
     unsetenv(kDfx);
@@ -4335,12 +4555,12 @@ TEST_F(CalendarDfxTest, DisabledPgoReusesPendingTrainingWithoutReplacingIt) {
 }
 
 #if defined(__linux__)
-struct CalendarPublication {
+struct DeferredCalendarPublication {
     pthread_mutex_t *mutex;
     HostApi api;
     std::function<void(const HostApi &)> feedback;
 };
-thread_local CalendarPublication *on_calendar_unlock = nullptr;
+thread_local DeferredCalendarPublication *on_calendar_unlock = nullptr;
 
 extern "C" int __real_pthread_mutex_unlock(pthread_mutex_t *);
 extern "C" int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
@@ -4371,7 +4591,7 @@ TEST_F(CalendarDfxTest, OuterLookupPinsTrainingSeedsAcrossPublication) {
         ASSERT_EQ(cache->outer_training.count(0x42), 1u);
         ASSERT_TRUE(cache->outer_calendars.empty());
 
-        CalendarPublication publication{cache->mutex.native_handle(), api_, std::move(pending)};
+        DeferredCalendarPublication publication{cache->mutex.native_handle(), api_, std::move(pending)};
         on_calendar_unlock = &publication;
         auto reset = RAIIScopeGuard([] {
             on_calendar_unlock = nullptr;
@@ -5500,3 +5720,986 @@ TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurre
     bind_registered_input_cache_proofs(runtime, second);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
 }
+
+TEST_F(HbgBindLedgerTest, CalendarResourceEdgesAreCopiedAndNeverBecomeDeviceWaits) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP();
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const TaskId first = orch.submit_task(kernels, args).task_id();
+            const TaskId second = orch.submit_task(kernels, args).task_id();
+            ASSERT_TRUE(second.is_valid());
+            TaskId deps[]{first, second, first};
+            args.set_dependencies(&second, 1);
+            const auto id =
+                g_orch_runtime->ops->submit_task_with_resource_deps(g_orch_runtime, kernels, args, deps, 3).task_id();
+            ASSERT_TRUE(id.is_valid());
+            deps[0] = TaskId::invalid();
+            ASSERT_EQ(orch.calendar.resources.size(), 1u);
+            EXPECT_EQ(orch.calendar.resources.front().task, id.local_id());
+            EXPECT_EQ(orch.calendar.resources.front().predecessors, std::vector<int32_t>{first.local_id()});
+            auto &payload = orch.sm_header->tasks.get_slot_state_by_task_id(id.local_id()).to_payload();
+            ASSERT_EQ(payload.fanin_count, 1);
+            EXPECT_EQ(payload.fanin_data()[0], second.local_id());
+
+            CoreTaskArgs empty;
+            std::vector<TaskId> many;
+            std::vector<int32_t> expected;
+            for (int i = 0; i < 65; ++i) {
+                auto next = orch.submit_task(kernels, empty).task_id();
+                ASSERT_TRUE(next.is_valid());
+                many.push_back(next);
+                expected.push_back(next.local_id());
+            }
+            std::reverse(many.begin(), many.end());
+            many.push_back(many.front());
+            many.push_back(second);
+            ASSERT_TRUE(
+                orch.submit_task_with_resource_deps(kernels, args, many.data(), many.size()).task_id().is_valid()
+            );
+            ASSERT_EQ(orch.calendar.resources.size(), 2u);
+            EXPECT_EQ(orch.calendar.resources.back().predecessors, expected);
+        },
+        capture_orch_bind
+    };
+
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+    // The one-entry function tables a registration would own for this callable:
+    // the object view addresses the CoreCallable, the entry view carries the
+    // address the a5 AICore scheduler dispatches through.
+    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
+    const uint64_t entry_table[] = {0x1000};
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
+    );
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0, /*task_window=*/128), 0);
+}
+
+TEST_F(HbgBindLedgerTest, InvalidCalendarEndpointLeavesNoPartialTask) {
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const TaskId foreign = TaskId::make_sub_task(0, 0);
+            ASSERT_TRUE(orch.submit_task(kernels, args).task_id().is_valid());
+            EXPECT_FALSE(orch.submit_task_with_resource_deps(kernels, args, &foreign, 1).task_id().is_valid());
+            EXPECT_TRUE(orch.is_fatal());
+            EXPECT_EQ(orch.task_allocator.active_count(), 1);
+            EXPECT_TRUE(orch.calendar.resources.empty());
+        },
+        capture_orch_bind
+    };
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    ChipStorageTaskArgs args;
+    EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+}
+
+#if __has_include("scheduler/wire_types.h")
+TEST_F(HbgCalendarStorageTest, ControlledCounterWaitResumesColdTrainingAndCacheHitOnce) {
+    using namespace simpler::percounter;
+    fake_.retain_plan = true;
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            ++g_fake->orchestration_count;
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const auto task = orch.submit_task(kernels, args).task_id();
+            const CalendarPort port{1, CalendarPortRole::Publish, 0, 1, 1, 1, 3, 2};
+            orch.register_communication(task, &port, 1);
+        },
+        capture_orch_bind
+    };
+    auto ops = fake_ops();
+    struct Probe {
+        std::shared_ptr<void> cache;
+        bool sample_denied{false};
+    } probe;
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind, HostCallableStateFactory factory) {
+        auto &state = static_cast<Probe *>(ctx)->cache;
+        if (!state) state = factory();
+        return state;
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
+                                             void **host, std::shared_ptr<void> *owner) {
+        auto &p = *static_cast<Probe *>(ctx);
+        if (!p.sample_denied) {
+            p.sample_denied = true;
+            return -1;
+        }
+        *owner = p.cache;
+        return fake_acquire_scheduler_state_storage(
+            ctx, 1, bytes, alignment, dev, host, SchedulerStorageKind::Execution
+        );
+    };
+    api_ = HostApi(
+        &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Default, 0
+    );
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33568, 9, {{1, 7, 1, 0, true, 1}}, true, 1};
+    CalendarCache remote_cache;
+    ChipStorageTaskArgs args;
+    std::shared_ptr<const RangeCalendarImage> warm_image;
+    std::vector<std::byte> unbound_bytes;
+    for (unsigned step = 1; step <= 3; ++step) {
+        const unsigned expected_version = step == 1 ? 1u : 2u;
+        CalendarAttempt attempt(spec, pool);
+        ASSERT_TRUE(attempt.reserve());
+        auto local = attempt.member(0);
+        auto remote = attempt.member(1);
+        ASSERT_EQ(local.train, step == 2);
+        auto peer = std::async(std::launch::async, [&] {
+            CalendarExchange channel(remote);
+            CalendarPreparedPlan result{};
+            auto group = channel.descriptor(result);
+            std::vector<CalendarPhase> phases(1);
+            auto &p = phases.front();
+            p.task_ids = {0};
+            p.tasks.resize(1);
+            p.tasks[0].active_mask = 2;
+            p.tasks[0].core_type_index = 1;
+            p.fanins.resize(1);
+            p.contract.communication.push_back({0, {{1, CalendarPortRole::Receive, 0, 1, 1, 1, 3, 1}}});
+            ASSERT_TRUE(bind_calendar_contract(p.tasks, p.contract));
+            std::vector<RangeCalendarInput> ranges;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            ASSERT_TRUE(
+                calendar_group::prepare(
+                    group, remote_cache, calendar_group::snapshot(remote_cache, {7}), CalendarPgoMode::Default, true, 1,
+                    phases, ranges, training
+                )
+            );
+            remote.bind_template(result.version, result.identity);
+            remote.samples = result.samples;
+            remote.flags = result.flags;
+            attempt.prepared(1, remote);
+        });
+        CalendarExchange channel(local);
+        fake_.prepare_plan.reset();
+        fake_.calendar_counter_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+        {
+            CalendarPreparedPlan first{};
+            auto group = channel.descriptor(first);
+            api_.set_calendar_phase_group(&group);
+            Runtime initial;
+            init_runtime(initial);
+            install_callable_tables(initial);
+            const auto status = bind(initial, args, nullptr, 0);
+            if (status != SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) attempt.cancel();
+            ASSERT_EQ(status, SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+            EXPECT_EQ(first.version, expected_version);
+            EXPECT_TRUE(probe.sample_denied);
+        }
+        peer.get();
+        ASSERT_FALSE(attempt.committed());
+        const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+        ASSERT_NE(cache, nullptr);
+        if (step == 1) {
+            EXPECT_TRUE(cache->range_images.empty());
+        } else {
+            ASSERT_EQ(cache->range_images.size(), 1u);
+            if (step == 2) {
+                warm_image = cache->range_images.front()->image;
+                ASSERT_NE(warm_image, nullptr);
+                unbound_bytes = warm_image->bytes;
+            }
+            EXPECT_EQ(cache->range_images.front()->image, warm_image);
+        }
+        CalendarPreparedPlan result{};
+        auto retry = channel.descriptor(result);
+        api_.set_calendar_phase_group(&retry);
+        fake_.calendar_counter_status = 0;
+        Runtime resumed;
+        init_runtime(resumed);
+        auto cleanup = cleanup_runtime(resumed);
+        install_callable_tables(resumed);
+        ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
+        EXPECT_EQ(fake_.orchestration_count, step);
+        EXPECT_EQ(result.version, expected_version);
+        EXPECT_EQ(result.flags, step == 1 ? CALENDAR_PLAN_TRAIN_NEXT : 0u);
+        channel.report(local);
+        EXPECT_EQ(local.gather_bytes, step == 1 ? sizeof(calendar_group::ProgressPort) : 0u);
+        local.bind_template(result.version, result.identity);
+        local.samples = result.samples;
+        local.flags = result.flags;
+        attempt.prepared(0, local);
+        ASSERT_TRUE(attempt.committed());
+        ASSERT_TRUE(attempt.authorize(0, local));
+        ASSERT_TRUE(attempt.authorize(1, remote));
+        EXPECT_TRUE(local.consume());
+        EXPECT_TRUE(remote.consume());
+        EXPECT_FALSE(local.consume());
+        EXPECT_FALSE(remote.consume());
+        auto feedback = resumed.pending_publication().on_execution_complete;
+        ASSERT_EQ(publish_run_image_impl(&resumed, &api_), 0);
+        if (step == 1) {
+            ASSERT_TRUE(feedback);
+            auto *control = reinterpret_cast<PercounterControl *>(resumed.dev.scheduler_bootstrap.worker_context_base);
+            ASSERT_EQ(control->calendar_sample_armed, 1u);
+            control->calendar_sample_complete = 1;
+            ops.copy_from_device = [](void *ctx, void *dst, const void *src, size_t bytes) {
+                if (bytes != sizeof(CalendarTiming)) return fake_copy_from_device(ctx, dst, src, bytes);
+                CalendarTiming timing{};
+                timing.start = 100;
+                timing.end = 140;
+                std::memcpy(dst, &timing, sizeof(timing));
+                return 0;
+            };
+            feedback(api_);
+            const auto *bucket = cache->controlled_outer.find_if([](const auto &key, const auto &) {
+                return key.hash == 0;
+            });
+            ASSERT_NE(bucket, nullptr);
+            const auto &observation = (*bucket)->phases.front()->attempts.at(local.attempt);
+            ASSERT_EQ(observation.costs.size(), 1u);
+            EXPECT_EQ(observation.costs.front().occupancy_cycles, 40u);
+        }
+        if (step != 1) {
+            EXPECT_FALSE(feedback);
+            EXPECT_EQ(local.allgather_bytes, 1u);
+            ASSERT_EQ(cache->range_images.size(), 1u);
+            EXPECT_EQ(cache->range_images.front()->image, warm_image);
+            EXPECT_EQ(warm_image->bytes, unbound_bytes);
+        }
+        api_.set_calendar_phase_group(nullptr);
+        attempt.retire(true);
+    }
+}
+
+TEST(CalendarGroupBind, PacketLimitCountsProjectedPorts) {
+    using namespace simpler::percounter;
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33567, 9, {{1, 7, 1, 0, true, 1}}, true, 0};
+    CalendarAttempt attempt(spec, pool);
+    ASSERT_TRUE(attempt.reserve());
+    auto run = [&](uint32_t rank) {
+        CalendarExchange channel(attempt.member(rank));
+        CalendarPreparedPlan result{};
+        auto group = channel.descriptor(result);
+        std::vector<CalendarPhase> phases(1);
+        auto &ports = phases[0].contract.communication.emplace_back().ports;
+        constexpr auto limit = calendar_group::max_packet / sizeof(calendar_group::ProgressPort);
+        for (uint32_t i = 0; i <= limit; ++i)
+            ports.push_back(
+                {1, rank ? CalendarPortRole::Receive : CalendarPortRole::Publish, 0, 1, i + 1, 1, 3, rank ? 1u : 2u}
+            );
+        EXPECT_FALSE(calendar_group::validate_contract(group, 0, phases));
+        ports.pop_back();
+        EXPECT_TRUE(calendar_group::validate_contract(group, 0, phases));
+    };
+    auto peer = std::async(std::launch::async, run, 1);
+    run(0);
+    peer.get();
+}
+
+TEST(CalendarGroupBind, AnyPrivateMissRevalidatesAllRanksBeforeGrantingPermits) {
+    using namespace simpler::percounter;
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33567, 9, {{1, 7, 1, 0, true, 1}}, true, 0};
+    std::array<CalendarCache, 2> caches;
+    std::array<std::shared_ptr<const CalendarPlan>, 2> previous;
+    for (unsigned step = 0; step < 7; ++step) {
+        SCOPED_TRACE(step);
+        CalendarAttempt attempt(spec, pool);
+        ASSERT_TRUE(attempt.reserve());
+        const bool valid = step != 6;
+        const bool hit = step == 1 || step == 5;
+        if (step == 4) caches[1].group_versions.clear();
+        auto run = [&](uint32_t rank) {
+            auto member = attempt.member(rank);
+            CalendarExchange channel(member);
+            CalendarPreparedPlan prepared{};
+            auto group = channel.descriptor(prepared);
+            std::vector<CalendarPhase> phases(1);
+            auto &phase = phases.front();
+            phase.task_ids = {0};
+            phase.tasks.resize(1);
+            phase.tasks[0].active_mask = 2;
+            phase.tasks[0].core_type_index = 1;
+            phase.fanins.resize(1);
+            CalendarPort port{
+                1, rank ? CalendarPortRole::Receive : CalendarPortRole::Publish, 0, 1, 1, 1, 3, rank ? 1u : 2u
+            };
+            if (!valid && rank == 1) port.contribution++;
+            phase.contract.communication.push_back({0, {port}});
+            ASSERT_TRUE(bind_calendar_contract(phase.tasks, phase.contract));
+            std::vector<RangeCalendarInput> inputs;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            const auto mode = step < 3 ? CalendarPgoMode::Default : CalendarPgoMode::Disabled;
+            const uint64_t scalar = step < 2 ? 7 : 8;
+            CalendarKey key{scalar, port.contribution};
+            ASSERT_EQ(
+                calendar_group::prepare(
+                    group, caches[rank], calendar_group::snapshot(caches[rank], key), mode, true, 1, phases, inputs,
+                    training
+                ),
+                valid
+            );
+            if (!valid) return;
+            EXPECT_EQ(prepared.identity, hit ? member.expected_identity : member.attempt);
+            EXPECT_EQ(prepared.version, 1u);
+            channel.report(member);
+            EXPECT_EQ(member.gather_bytes, hit ? 0u : sizeof(calendar_group::ProgressPort));
+            if (hit && mode == CalendarPgoMode::Default) EXPECT_EQ(inputs.front().plan, previous[rank]);
+            previous[rank] = inputs.front().plan;
+            member.bind_template(prepared.version, prepared.identity);
+            attempt.prepared(rank, member);
+        };
+        auto peer = std::async(std::launch::async, run, 1);
+        run(0);
+        peer.get();
+        EXPECT_EQ(attempt.committed(), valid);
+        if (!valid) attempt.cancel();
+        attempt.retire(true);
+    }
+}
+
+TEST(CalendarGroupBind, ReusesTrainedGroupsWhenOnlyOneRanksResourceEdgeAlternates) {
+    using namespace simpler::percounter;
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33567, 9, {{1, 7, 1, 0, true, 1}}, true, 1};
+    std::array<CalendarCache, 2> caches;
+    std::array<uint64_t, 2> identities{};
+    std::shared_ptr<const CalendarPlan> trained[2][2];
+    for (unsigned step = 0; step < 6; ++step) {
+        SCOPED_TRACE(step);
+        const auto variant = step % 2;
+        CalendarAttempt attempt(spec, pool);
+        ASSERT_TRUE(attempt.reserve());
+        if (step < 2) identities[variant] = attempt.member(0).attempt;
+        auto run = [&](uint32_t rank) {
+            auto member = attempt.member(rank);
+            CalendarExchange channel(member);
+            CalendarPreparedPlan prepared{};
+            auto group = channel.descriptor(prepared);
+            std::vector<TaskInput> tasks(2);
+            for (auto &task : tasks) {
+                task.active_mask = 2;
+                task.core_type_index = 1;
+            }
+            simpler::hbg::CalendarContract contract;
+            if (rank && variant) contract.resources.push_back({1, {0}});
+            CalendarPort port{
+                1, rank ? CalendarPortRole::Receive : CalendarPortRole::Publish, 0, 1, 1, 1, 3, rank ? 1u : 2u
+            };
+            contract.communication.push_back({0, {port}});
+            ASSERT_TRUE(bind_calendar_contract(tasks, contract));
+            Runtime runtime;
+            auto key = make_calendar_key(runtime, tasks, std::vector<SchedulerTaskMetadata>(2));
+            std::vector<CalendarPhase> phases;
+            ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+            std::vector<RangeCalendarInput> inputs;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            ASSERT_TRUE(
+                calendar_group::prepare(
+                    group, caches[rank], calendar_group::snapshot(caches[rank], std::move(key)),
+                    CalendarPgoMode::Default, true, 1, phases, inputs, training
+                )
+            );
+            channel.report(member);
+            EXPECT_EQ(prepared.identity, identities[variant]);
+            EXPECT_EQ(prepared.version, step < 2 ? 1u : 2u);
+            ASSERT_EQ(inputs.size(), 1u);
+            if (step == 0 || (step == 1 && rank == 1)) {
+                ASSERT_TRUE(training[0]);
+                training[0]->record_group_observation({{40}, {60}}, {});
+            } else if (step == 1) {
+                EXPECT_FALSE(training[0]);
+                EXPECT_GT(member.gather_bytes, 0u);
+            } else {
+                EXPECT_EQ(member.gather_bytes, 0u);
+                EXPECT_EQ(member.allgather_bytes, 1u);
+                EXPECT_FALSE(training[0]);
+                if (step < 4) trained[variant][rank] = inputs[0].plan;
+                else EXPECT_EQ(inputs[0].plan, trained[variant][rank]);
+            }
+            member.bind_template(prepared.version, prepared.identity);
+            member.samples = prepared.samples;
+            member.flags = prepared.flags;
+            attempt.prepared(rank, member);
+        };
+        auto peer = std::async(std::launch::async, run, 1);
+        run(0);
+        peer.get();
+        ASSERT_TRUE(attempt.committed());
+        attempt.retire(true);
+    }
+}
+
+TEST(CalendarGroupBind, ContractKeyTracksRoutesAndIgnoresCostHints) {
+    using namespace simpler::percounter;
+    std::vector<TaskInput> tasks(1);
+    std::vector<SchedulerTaskMetadata> metadata(1);
+    Runtime runtime;
+    CalendarPort port{1, CalendarPortRole::Receive, 0, 1, 1, 1, 3, 2};
+    tasks[0].ports = &port;
+    tasks[0].port_count = 1;
+    const auto key = make_calendar_key(runtime, tasks, metadata);
+    port.model = port.prefix = port.tail = port.transit = port.margin = 1;
+    EXPECT_EQ(key, make_calendar_key(runtime, tasks, metadata));
+    ++port.contribution;
+    EXPECT_NE(key, make_calendar_key(runtime, tasks, metadata));
+}
+
+TEST(CalendarGroupBind, ReportsRankAndRoundForConflictingPredecessors) {
+    using namespace simpler::percounter::calendar_group;
+    const ProgressPort ports[]{
+        {3, 2, 2, CalendarPortRole::Publish, 1, 1, 0, 1}, {3, 1, 2, CalendarPortRole::Receive, 1, 1, 1, 1}
+    };
+    std::vector<PacketHeader> headers(2);
+    for (auto &header : headers) {
+        header.attempt = 17;
+        header.bytes = sizeof(ProgressPort);
+    }
+    std::vector<uint8_t> payload(sizeof(ports));
+    std::memcpy(payload.data(), ports, sizeof(ports));
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(match_ports(headers, payload, sizeof(ProgressPort)));
+    const auto log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("attempt=17 rank=1 round=2"), std::string::npos) << log;
+    EXPECT_NE(log.find("predecessor=1 expected_predecessor=0"), std::string::npos) << log;
+}
+
+TEST(CalendarGroupBind, LaterPhaseCannotPublishAnEarlierWaitedRound) {
+    using namespace simpler::percounter;
+    std::vector<CalendarPhase> phases(2);
+    phases[0].contract.communication.push_back({0, {{2, CalendarPortRole::Receive, 0, 1, 1, 1, 3, 2}}});
+    phases[1].contract.communication.push_back({1, {{1, CalendarPortRole::Publish, 0, 1, 1, 1, 3, 2}}});
+    CalendarPhaseGroup group{};
+    group.size = 2;
+    group.allgather = [](void *, const void *, size_t, void *, size_t) {
+        ADD_FAILURE() << "Cross-phase inversion must fail before port exchange";
+        return -1;
+    };
+    group.gather = group.allgather;
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(calendar_group::validate_contract(group, 1, phases));
+    const auto log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("phase=1 round=1 previous_wait=2"), std::string::npos) << log;
+}
+
+TEST(CalendarGroupBind, CopiesResourceEndpointsAndRekeysByEdgeType) {
+    using namespace simpler::percounter;
+    std::vector<TaskInput> tasks(2);
+    for (auto &input : tasks) {
+        input.active_mask = 2;
+        input.core_type_index = 1;
+    }
+    std::vector<SchedulerTaskMetadata> metadata(2);
+    Runtime runtime;
+    const auto none = make_calendar_key(runtime, tasks, metadata);
+    simpler::hbg::CalendarContract contract;
+    contract.resources.push_back({1, {0}});
+    ASSERT_TRUE(bind_calendar_contract(tasks, contract));
+    const auto resource = make_calendar_key(runtime, tasks, metadata);
+    EXPECT_NE(none, resource);
+    GraphCalendarTraining training;
+    {
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1u);
+        training.copy_phase(phases.front());
+        EXPECT_NE(training.phase.tasks[1].resource_ids, phases[0].tasks[1].resource_ids);
+    }
+    EXPECT_EQ(training.phase.tasks[1].resource_ids[0], 0);
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = tasks[1].resource_ids;
+    tasks[1].resource_count = 0;
+    const auto completion = make_calendar_key(runtime, tasks, metadata);
+    EXPECT_NE(none, completion);
+    EXPECT_NE(resource, completion);
+}
+#endif
+
+#if __has_include("scheduler/wire_types.h")
+// The two ranks exchange notifications twice. Moving task 1 ahead of independent
+// task 0 permits the first exchange to overlap with task 0 on the same rank.
+void make_fused_exchange(simpler::percounter::CalendarPhase &phase, uint32_t rank) {
+    using namespace simpler::percounter;
+    phase.task_ids = {0, 1, 2, 3};
+    phase.tasks.resize(4);
+    phase.fanins = {{}, {}, {1}, {2}};
+    calendar_phase_detail::bind_fanins(phase);
+    phase.tasks[0].active_mask = phase.tasks[1].active_mask = 1;
+    for (int id : {2, 3}) {
+        phase.tasks[id].active_mask = 2;
+        phase.tasks[id].core_type_index = 1;
+        const auto round = static_cast<uint32_t>(id - 1);
+        const auto peers = rank ? 1u : 2u;
+        phase.contract.communication.push_back(
+            {id,
+             {{round, CalendarPortRole::FusedPublish, 0, 1, 1, round, 3, peers, round - 1},
+              {round, CalendarPortRole::Receive, 0, 1, 1, round, 3, peers, round - 1}}}
+        );
+    }
+    ASSERT_TRUE(bind_calendar_contract(phase.tasks, phase.contract));
+}
+
+TEST(CalendarGroupBind, IndependentTrainingCanMixHotAndColdWithFreshPermits) {
+    using namespace simpler::percounter;
+    for (auto [samples, missing_peer_sample] : {std::pair{1u, false}, {1u, true}, {3u, false}, {3u, true}}) {
+        SCOPED_TRACE(samples);
+        SCOPED_TRACE(missing_peer_sample);
+        CalendarStoragePool pool;
+        CalendarGroupSpec spec{1, {0, 1}, 33570, 1, {{1, 7, 1, 0, true, 1}}, true, samples};
+        std::array<CalendarCache, 2> caches;
+        std::array<std::shared_ptr<const CalendarPlan>, 2> pinned;
+        const HostApi api(nullptr, 0, 0, &fake_ops());
+        for (uint32_t step = 1; step <= 110; ++step) {
+            SCOPED_TRACE(step);
+            spec.storage.front().epoch = step;
+            CalendarAttempt attempt(spec, pool);
+            ASSERT_TRUE(attempt.reserve());
+            const bool train = step == samples + 1;
+            std::array<CalendarPermit, 2> permits{attempt.member(0), attempt.member(1)};
+            std::array<std::shared_ptr<GraphCalendarTraining>, 2> callbacks;
+            auto prepare = [&](uint32_t rank) {
+                auto &member = permits[rank];
+                ASSERT_EQ(bool(member.train), train);
+                CalendarExchange channel(member);
+                CalendarPreparedPlan result{};
+                auto group = channel.descriptor(result);
+                std::vector<CalendarPhase> phases(1);
+                ASSERT_NO_FATAL_FAILURE(make_fused_exchange(phases[0], rank));
+                std::vector<RangeCalendarInput> inputs;
+                std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+                ASSERT_TRUE(
+                    calendar_group::prepare(
+                        group, caches[rank], calendar_group::snapshot(caches[rank], {17}), CalendarPgoMode::Default,
+                        true, 1, phases, inputs, training
+                    )
+                );
+                if (step == 1 || train) {
+                    calendar_group::Binding parked;
+                    auto original = inputs[0].plan;
+                    auto callback = training[0];
+                    parked.park(group, std::move(inputs), std::move(training));
+                    CalendarPreparedPlan resumed{};
+                    auto retry = channel.descriptor(resumed);
+                    ASSERT_TRUE(parked.resume(retry, phases, inputs, training));
+                    ASSERT_EQ(inputs[0].phase, &phases[0]);
+                    EXPECT_EQ(inputs[0].plan, original);
+                    EXPECT_EQ(training[0], callback);
+                    EXPECT_EQ(resumed.identity, result.identity);
+                    EXPECT_EQ(resumed.version, result.version);
+                    EXPECT_EQ(resumed.flags, result.flags);
+                }
+                member.bind_template(result.version, result.identity);
+                member.samples = result.samples;
+                member.flags = result.flags;
+                channel.report(member);
+                EXPECT_EQ(result.version, step <= samples ? 1u : 2u);
+                EXPECT_EQ(result.flags, step == samples ? CALENDAR_PLAN_TRAIN_NEXT : 0u);
+                EXPECT_EQ(inputs[0].sample, step <= samples);
+                EXPECT_EQ(bool(training[0]), step <= samples);
+                callbacks[rank] = training[0];
+                if (step == 1) {
+                    EXPECT_GT(member.allgather_bytes, 0u);
+                    EXPECT_EQ(member.gather_bytes, 4 * sizeof(calendar_group::ProgressPort));
+                } else {
+                    EXPECT_EQ(member.allgather_bytes, 1u);
+                    EXPECT_EQ(member.gather_bytes, 0u);
+                    const bool expect_change = train && !(rank && missing_peer_sample);
+                    EXPECT_EQ(calendar_plan_id(*inputs[0].plan) != calendar_plan_id(*pinned[rank]), expect_change);
+                    if (!expect_change) EXPECT_EQ(inputs[0].plan, pinned[rank]);
+                }
+                pinned[rank] = inputs[0].plan;
+            };
+            auto peer = std::async(std::launch::async, prepare, 1);
+            prepare(0);
+            peer.get();
+            ASSERT_FALSE(HasFatalFailure());
+            attempt.prepared(1, permits[1]);
+            EXPECT_FALSE(attempt.committed());
+            EXPECT_FALSE(permits[1].consume());
+            attempt.prepared(0, permits[0]);
+            ASSERT_TRUE(attempt.committed());
+            for (uint32_t rank = 0; rank < 2; ++rank) {
+                ASSERT_TRUE(attempt.authorize(rank, permits[rank]));
+                ASSERT_TRUE(permits[rank].consume());
+                EXPECT_FALSE(permits[rank].consume());
+                if (!callbacks[rank]) continue;
+                if (missing_peer_sample && rank == 1 && step == 1) continue;
+                const uint32_t tail = 10;
+                const uint64_t clock = step * 1000000 + rank * 90000000;
+                const uint32_t ticks[]{0, 50000, 120000 + rank * 1000, 221000, 221000 + tail};
+                std::array<CalendarTiming, 4> records{};
+                for (size_t i = 0; i < records.size(); ++i) {
+                    const auto logical = pinned[rank]->logical_row_by_packed[i];
+                    records[i].start = clock + ticks[logical];
+                    records[i].end = clock + ticks[logical + 1];
+                }
+                callbacks[rank]->finish(api, records.data());
+            }
+            attempt.retire(true);
+        }
+    }
+}
+
+TEST(CalendarGroupBind, FusedBlocksRetainWorkBeforeLastEntryForSingleAndThreeSamples) {
+    using namespace simpler::percounter;
+    const HostApi api(nullptr, 0, 0, &fake_ops());
+    CalendarPhase phase;
+    phase.task_ids = {0, 1};
+    phase.tasks.resize(2);
+    phase.fanins.resize(2);
+    phase.tasks[0].active_mask = phase.tasks[1].active_mask = 1;
+    phase.tasks[0].block_num = 2;
+    phase.tasks[0].sync_start = true;
+    phase.contract.communication.push_back(
+        {0, {{1, CalendarPortRole::FusedPublish, 0, 2, 1, 1, 3, 2}, {1, CalendarPortRole::Receive, 0, 2, 1, 1, 3, 2}}}
+    );
+    ASSERT_TRUE(bind_calendar_contract(phase.tasks, phase.contract));
+    GraphCalendarTraining sample;
+    sample.copy_phase(phase);
+    sample.cluster_count = 2;
+    ASSERT_TRUE(calendar_group::prepare_cold(phase, 2, sample.baseline));
+    std::vector<std::vector<CalendarRowCost>> observations;
+    sample.record_group_observation = [&](auto costs, auto) {
+        observations.push_back(std::move(costs));
+    };
+    for (uint64_t delay : {0u, 5u, 10u}) {
+        std::array<CalendarTiming, 3> records{};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = sample.baseline->logical_row_by_packed[i];
+            const uint64_t starts[]{100, 200, 230};
+            const uint64_t ends[]{220, 240, 250};
+            records[i].start = starts[row];
+            records[i].end = ends[row] + delay;
+        }
+        sample.finish(api, records.data());
+    }
+    ASSERT_EQ(observations.size(), 3u);
+    EXPECT_EQ(observations[0][0].occupancy_cycles, 120u);
+    EXPECT_EQ(observations[0][1].occupancy_cycles, 40u);
+    calendar_detail::Shape shape;
+    ASSERT_TRUE(calendar_detail::describe(phase.tasks, 2, {}, &shape));
+    auto costs = calendar_cohort_costs(phase.tasks, shape, observations);
+    EXPECT_EQ(costs[0].occupancy_cycles, 120u);
+    EXPECT_EQ(costs[1].occupancy_cycles, 40u);
+    uint64_t full = 0, clipped = 0;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, 2, *sample.baseline, costs, calendar_event_costs, &full, true));
+    costs[0].occupancy_cycles = 20;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, 2, *sample.baseline, costs, calendar_event_costs, &clipped, true));
+    EXPECT_GT(full, clipped);
+}
+
+TEST(CalendarGroupBind, EachRankGuardsItsOwnCompleteSamples) {
+    using namespace simpler::percounter;
+    std::vector<CalendarPhase> phases(1);
+    auto &phase = phases.front();
+    ASSERT_NO_FATAL_FAILURE(make_fused_exchange(phase, 0));
+    phase.tasks.emplace_back().active_mask = 2;
+    phase.tasks.back().core_type_index = 1;
+    phase.task_ids.push_back(4);
+    phase.fanins.push_back({0});
+    calendar_phase_detail::bind_fanins(phase);
+    std::shared_ptr<const CalendarPlan> cold;
+    ASSERT_TRUE(calendar_group::prepare_cold(phase, 1, cold));
+
+    // Both Cube tasks feed a Vector branch. An early start for task 1
+    // helps the first sample but delays the long branch of task 0 in the last.
+    const std::vector<CalendarRowCost> first{{50000}, {70000}, {100000}, {10000}, {1000}};
+    const std::vector<CalendarRowCost> last{{50000}, {70000}, {1000}, {1000}, {150000}};
+    CalendarSearch search{phase, 1, cold, true};
+    const auto faster = search.select(first, {}, {});
+    ASSERT_TRUE(faster && faster != cold);
+    uint64_t before = 0, after = 0;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, 1, *cold, last, calendar_event_costs, &before, true));
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, 1, *faster, last, calendar_event_costs, &after, true));
+    ASSERT_GT(after, before);
+
+    for (bool veto : {false, true}) {
+        CalendarPhaseGroup group{};
+        group.samples = 3;
+        group.attempt = 4;
+        std::map<uint64_t, CalendarGroupObservation> batch;
+        for (uint64_t i = 1; i <= 3; ++i)
+            batch[i].record(veto && i == 3 ? last : first, {});
+        auto chosen = calendar_group::train_local(group, phase, 0, 1, cold, std::move(batch));
+        ASSERT_TRUE(chosen);
+        EXPECT_EQ(calendar_plan_id(*chosen), calendar_plan_id(veto ? *cold : *faster));
+    }
+}
+
+TEST(CalendarGroupBind, DuplicateReportIsIdempotentAndConflictsInvalidateTheObservation) {
+    using namespace simpler::percounter;
+    CalendarGroupObservation sample;
+    CalendarTiming original{};
+    original.start = 1;
+    original.end = 101;
+    sample.record({{100}}, {original});
+    sample.record({{100}}, {original});
+    EXPECT_FALSE(sample.conflict);
+    auto other = original;
+    ++other.start;
+    sample.record({{100}}, {other});
+    EXPECT_TRUE(sample.conflict);
+    sample.record({{100}}, {original});
+    EXPECT_TRUE(sample.conflict);
+}
+
+TEST(CalendarGroupBind, GraphIdentityRequiresInternedConfigAndPreservesOrderAndBucketZero) {
+    using namespace simpler::percounter;
+    const std::vector<GraphInvocationInput> calls{{9, 1}, {2, 0}, {8, 1}};
+    std::map<int32_t, simpler::hbg::GraphCalendarHint> hints{{9, {4, 0, 13}}, {2, {4, 0, 14}}, {8, {4, 7, 13}}};
+    calendar_group::PlanInputs buckets;
+    ASSERT_TRUE(buckets.bind_graphs(calls, hints));
+    EXPECT_EQ(buckets.graphs, (std::vector<GraphBucketKey>{{13, 0}, {14, 0}, {13, 7}}));
+    hints.at(2).config_id = 0;
+    EXPECT_FALSE(calendar_group::PlanInputs{}.bind_graphs(calls, hints));
+    hints.erase(2);
+    EXPECT_FALSE(calendar_group::PlanInputs{}.bind_graphs(calls, hints));
+}
+
+// Each rank has a port followed by three invocation phases A/B/A. Include
+// unannounced private eviction, so a local hit cannot skip a peer's recheck.
+TEST(CalendarGroupBind, RevalidatesCompositionButSamplesOnlyLastMissingInvocation) {
+    using namespace simpler::percounter;
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33575, 1, {{1, 7, 1, 0, true, 1}}, true, 1};
+    std::array<CalendarCache, 2> caches;
+    std::array<std::map<GraphBucketKey, std::shared_ptr<const CalendarPlan>>, 2> retained;
+    for (unsigned step = 0; step < 7; ++step) {
+        SCOPED_TRACE(step);
+        if (step == 6) ASSERT_TRUE(caches[1].controlled_graphs.erase({2, 2}));
+        CalendarAttempt attempt(spec, pool);
+        ASSERT_TRUE(attempt.reserve());
+        auto run = [&](uint32_t rank) {
+            auto member = attempt.member(rank);
+            CalendarExchange channel(member);
+            CalendarPreparedPlan prepared{};
+            auto group = channel.descriptor(prepared);
+            std::vector<CalendarPhase> phases(4);
+            for (size_t i = 0; i < phases.size(); ++i) {
+                auto &p = phases[i];
+                p.invocation = static_cast<int32_t>(i) - 1;
+                p.phase_exit_sync = true;
+                p.task_ids = {0};
+                p.tasks.resize(1);
+                p.tasks[0].active_mask = 2;
+                p.tasks[0].core_type_index = 1;
+                p.fanins.resize(1);
+            }
+            phases[0].contract.communication.push_back(
+                {0, {{1, rank ? CalendarPortRole::Receive : CalendarPortRole::Publish, 0, 1, 1, 1, 3, rank ? 1u : 2u}}}
+            );
+            ASSERT_TRUE(bind_calendar_contract(phases[0].tasks, phases[0].contract));
+            calendar_group::PlanInputs buckets;
+            buckets.outer_hash = step == 4 ? 8 : 7;
+            const uint64_t b = rank && step >= 2 && step <= 4 ? 9 : 2;
+            buckets.graphs = {{1, 1}, {2, b}, {1, 1}};
+            std::vector<RangeCalendarInput> inputs;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            Runtime runtime;
+            const auto key = calendar_group::snapshot(
+                caches[rank], runtime, phases.front().tasks, std::vector<SchedulerTaskMetadata>(1)
+            );
+            if (step) EXPECT_EQ(key, caches[rank].recent_structure.lock());
+            ASSERT_TRUE(
+                calendar_group::prepare(
+                    group, caches[rank], key, CalendarPgoMode::Default, true, 1, phases, inputs, training, buckets
+                )
+            );
+            channel.report(member);
+            EXPECT_EQ(member.gather_bytes != 0, step == 0 || step == 2 || step == 4 || step == 6);
+            ASSERT_EQ(inputs.size(), 4U);
+            EXPECT_EQ(inputs[1].plan, inputs[3].plan);
+            EXPECT_STREQ(inputs[1].status, "REUSE");
+            const bool sample[] = {
+                step == 0 || step == 4, false, step == 0 || (rank && (step == 2 || step == 6)), step == 0
+            };
+            for (size_t i = 0; i < 4; ++i) {
+                EXPECT_EQ(inputs[i].sample, sample[i]) << i;
+                EXPECT_EQ(bool(training[i]), sample[i]) << i;
+                if (training[i]) training[i]->record_group_observation({{200}}, {});
+                if (i == 1) continue;
+                const auto id = i ? buckets.graphs[i - 1] : GraphBucketKey{0, buckets.outer_hash};
+                auto &previous = retained[rank][id];
+                if (sample[i]) {
+                    EXPECT_STREQ(inputs[i].status, "BUILD");
+                    if (previous) EXPECT_NE(previous, inputs[i].plan);
+                } else if (std::strcmp(inputs[i].status, "TRAIN") != 0) {
+                    EXPECT_STREQ(inputs[i].status, "HIT");
+                    EXPECT_EQ(previous, inputs[i].plan);
+                }
+                previous = inputs[i].plan;
+            }
+            member.bind_template(prepared.version, prepared.identity);
+            member.samples = prepared.samples;
+            member.flags = prepared.flags;
+            attempt.prepared(rank, member);
+        };
+        auto peer = std::async(std::launch::async, run, 1);
+        run(0);
+        peer.get();
+        ASSERT_TRUE(attempt.committed());
+        attempt.retire(true);
+    }
+}
+
+TEST(CalendarGroupBind, BoundsPartialThreeSampleBatchesAndReleasesEvictedBuckets) {
+    using namespace simpler::percounter;
+    CalendarStoragePool pool;
+    CalendarGroupSpec spec{1, {0, 1}, 33576, 1, {{1, 7, 1, 0, true, 1}}, true, 3};
+    std::array<CalendarCache, 2> caches;
+    // The peer has no room even for one plan. It must still execute the
+    // certified cold table and participate in the next proof exchange.
+    caches[0].budget = std::make_shared<CalendarBudget>(32768);
+    caches[1].budget = std::make_shared<CalendarBudget>(1);
+    std::shared_ptr<const CalendarPlan> pinned;
+    for (uint64_t step = 0; step < 100; ++step) {
+        CalendarAttempt attempt(spec, pool);
+        ASSERT_TRUE(attempt.reserve());
+        auto run = [&](uint32_t rank) {
+            auto member = attempt.member(rank);
+            CalendarExchange channel(member);
+            CalendarPreparedPlan prepared{};
+            auto group = channel.descriptor(prepared);
+            std::vector<CalendarPhase> phases(1);
+            ASSERT_NO_FATAL_FAILURE(make_fused_exchange(phases[0], rank));
+            calendar_group::PlanInputs buckets;
+            buckets.outer_hash = step;
+            std::vector<RangeCalendarInput> inputs;
+            std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+            auto &cache = caches[rank];
+            ASSERT_TRUE(
+                calendar_group::prepare(
+                    group, cache, calendar_group::snapshot(cache, {17}), CalendarPgoMode::Default, true, 1, phases,
+                    inputs, training, buckets
+                )
+            );
+            ASSERT_TRUE(inputs[0].plan);
+            if (rank) {
+                EXPECT_FALSE(inputs[0].cacheable);
+                EXPECT_FALSE(training[0]);
+                EXPECT_STREQ(inputs[0].status, "BUDGET");
+                EXPECT_TRUE(cache.controlled_outer.empty());
+            } else {
+                if (!step) pinned = inputs[0].plan;
+                if (training[0])
+                    training[0]->record_group_observation({{20}, {20}, {30}, {50}}, std::vector<CalendarTiming>(4));
+                EXPECT_LE(cache.budget->used.load(), cache.budget->limit);
+            }
+            member.bind_template(prepared.version, prepared.identity);
+            member.samples = prepared.samples;
+            member.flags = prepared.flags;
+            attempt.prepared(rank, member);
+        };
+        auto peer = std::async(std::launch::async, run, 1);
+        run(0);
+        peer.get();
+        ASSERT_TRUE(attempt.committed());
+        attempt.retire(true);
+    }
+    auto &cache = caches[0];
+    ASSERT_GT(cache.controlled_outer.size(), 1U);
+    EXPECT_LT(cache.controlled_outer.size(), 100U);
+    EXPECT_LE(cache.budget->peak.load(), cache.budget->limit);
+    const auto occupied = cache.budget->used.load();
+    cache.controlled_outer.clear();
+    cache.group_versions.clear();
+    EXPECT_LT(cache.budget->used.load(), occupied);
+    EXPECT_GT(cache.budget->used.load(), 0U);
+    EXPECT_EQ(pinned->rows.size(), 4U);
+    pinned.reset();
+    EXPECT_EQ(cache.budget->used.load(), 0U);
+}
+
+TEST(CalendarGroupBind, TrainingAndHitsPreserveCertifiedPhaseBoundaries) {
+    using namespace simpler::percounter;
+    for (auto mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly}) {
+        const bool graph_only = mode == CalendarPgoMode::GraphOnly;
+        CalendarPermit request{};
+        request.domain = 33567;
+        request.generation = 10;
+        request.coordinator = getpid();
+        request.size = 2;
+        request.requested_samples = 1;
+        request.storage_identity = 17;
+        std::array<CalendarCache, 2> caches;
+        std::array<std::vector<std::shared_ptr<const CalendarPlan>>, 2> winners;
+        for (uint64_t attempt : {1u, 2u, 3u}) {
+            request.attempt = attempt;
+            request.mapping_id = attempt;
+            request.previous_plan = attempt - 1;
+            request.expected_identity = attempt == 1 ? 0 : 1;
+            request.train = attempt == 2;
+            CalendarExchange owner(request, true);
+            auto run = [&](uint32_t rank) {
+                CalendarPermit member = request;
+                member.rank = rank;
+                CalendarExchange channel(member);
+                CalendarPreparedPlan prepared{};
+                auto group = channel.descriptor(prepared);
+                if (attempt > 1) group.gather = nullptr;
+                std::vector<TaskInput> outer(3);
+                outer[0].active_mask = 2;
+                outer[0].core_type_index = 1;
+                outer[1].active_mask = outer[2].active_mask = 1;
+                CalendarPort port{1, rank ? CalendarPortRole::Receive : CalendarPortRole::Publish,
+                                  0, 1,
+                                  1, 1,
+                                  3, rank ? 1u : 2u,
+                                  0, 1,
+                                  0, rank ? 100000u : 0u};
+                outer[0].ports = &port;
+                outer[0].port_count = 1;
+                std::vector<CalendarPhase> phases;
+                std::vector<int32_t> locals(outer.size(), -1);
+                ASSERT_TRUE(calendar_phase_detail::append_ordinary_phase(outer, {0}, locals, phases, true));
+                ASSERT_TRUE(calendar_phase_detail::append_ordinary_phase(outer, {1, 2}, locals, phases, true));
+                calendar_group::PlanInputs buckets;
+                if (graph_only) {
+                    phases[1].invocation = 0;
+                    buckets.graphs.push_back({1, 13});
+                }
+                std::vector<RangeCalendarInput> entries;
+                std::vector<std::shared_ptr<GraphCalendarTraining>> training;
+                ASSERT_TRUE(
+                    calendar_group::prepare(
+                        group, caches[rank], calendar_group::snapshot(caches[rank], {13}), mode, true, 1, phases,
+                        entries, training, buckets
+                    )
+                );
+                ASSERT_EQ(entries.size(), 2u);
+                if (attempt == 1) {
+                    ASSERT_EQ(bool(training[0]), !graph_only);
+                    EXPECT_EQ(entries[0].sample, !graph_only);
+                    ASSERT_TRUE(training[1]);
+                    if (training[0]) training[0]->record_group_observation({{100000}}, {});
+                    training[1]->record_group_observation({{90000}, {80000}}, {});
+                    EXPECT_EQ(prepared.flags, CALENDAR_PLAN_TRAIN_NEXT);
+                } else {
+                    EXPECT_EQ(prepared.version, 2u);
+                    EXPECT_EQ(prepared.flags, 0u);
+                    EXPECT_EQ(phases.front().task_ids, (std::vector<uint32_t>{0}));
+                    EXPECT_EQ(phases.back().task_ids, (std::vector<uint32_t>{1, 2}));
+                    if (attempt == 2) winners[rank] = {entries[0].plan, entries[1].plan};
+                    else {
+                        EXPECT_EQ(entries[0].plan, winners[rank][0]);
+                        EXPECT_EQ(entries[1].plan, winners[rank][1]);
+                    }
+                }
+            };
+            auto peer = std::async(std::launch::async, run, 1);
+            run(0);
+            peer.get();
+        }
+    }
+}
+#endif

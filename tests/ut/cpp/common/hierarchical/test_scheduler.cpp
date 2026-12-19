@@ -2558,6 +2558,142 @@ TEST(WorkerManagerTest, AFailureAmongLiveRunsIsNotItsSuccessorsOutcome) {
     allocator.shutdown();
 }
 
+TEST(WorkerManagerTest, CalendarRetirementDistinguishesPrecommitCancelFromLostPeerAfterLaunch) {
+    for (bool launch : {false, true}) {
+        SCOPED_TRACE(launch);
+        CalendarStoragePool pool;
+        CalendarGroupSpec spec{1, {0, 1}, 12, 23, {{4, 8, 1, 0, true, 1}}, true};
+        Ring ring;
+        ring.init(0);
+        const auto slot = make_progress_slot(ring, 42, 0, 1);
+        auto &state = *ring.slot_state(slot);
+        state.state.store(TaskState::RUNNING);
+        state.is_group_ = true;
+        state.task_args_list.resize(2);
+        state.remote_sidecars.resize(2);
+        state.target_worker_ids = spec.workers;
+        state.group_member_states.assign(2, GroupMemberState::RUNNING);
+        state.group_member_outcomes.assign(2, EndpointOutcome::SKIPPED);
+        state.calendar = std::make_shared<CalendarAttempt>(spec, pool);
+        ASSERT_TRUE(state.calendar->reserve());
+        auto wake = std::make_shared<SchedulerWake>();
+        CalendarAttempt waiting(spec, pool);
+        ASSERT_FALSE(waiting.reserve(CalendarExchange::Clock::now(), wake));
+
+        alignas(8) std::array<char, MAILBOX_SIZE> local{};
+        void *remote = mmap(nullptr, MAILBOX_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(remote, MAP_FAILED);
+        const auto unmap = [](void *addr) {
+            munmap(addr, MAILBOX_SIZE);
+        };
+        std::unique_ptr<void, decltype(unmap)> mapping(remote, unmap);
+        int events[2];
+        ASSERT_EQ(pipe(events), 0);
+        const pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            close(events[1]);
+            const auto read_event = [&] {
+                char event;
+                ssize_t received;
+                do {
+                    received = read(events[0], &event, 1);
+                } while (received < 0 && errno == EINTR);
+                if (received != 1) _exit(93);
+                return event;
+            };
+            if (read_event() != 'P' || !test_child_consume_and_return_frame(remote, 0, mailbox_run_entry_count(1)))
+                _exit(90);
+            auto *peer = mailbox_run_entry(remote, 0);
+            peer->calendar.bind_template(1, peer->calendar.attempt);
+            set_test_entry_disposition(peer, MailboxPreparationDisposition::NATIVE_PREPARED);
+            set_test_entry_state(peer, MailboxState::FRAME_STAGED);
+            const auto event = read_event();
+            if (test_entry_state(peer) != MailboxState::ACTIVATE) _exit(91);
+            if (event == 'L' && peer->calendar.permit == peer->calendar.attempt) _exit(17);
+            if (event != 'C' || peer->calendar.permit || !peer->peer_cancel_requested) _exit(92);
+            set_test_entry_state(peer, MailboxState::TASK_FAILED);
+            _exit(0);
+        }
+        ScopedChildProcess guard(child);
+        close(events[0]);
+        LocalMailboxEndpoint left(0, local.data(), local.size(), -1, 1, true);
+        LocalMailboxEndpoint right(1, remote, MAILBOX_SIZE, child, 1, true);
+        left.submit_progress(&ring, {slot, 0, 101, false, true});
+        right.submit_progress(&ring, {slot, 1, 102, false, true});
+        auto *entry = test_entry(local, 0);
+        entry->calendar.bind_template(1, entry->calendar.attempt);
+        test_child_consume_frame(local, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+        WorkerEndpointProgress progress;
+        ASSERT_TRUE(left.poll_progress(progress));
+        ASSERT_EQ(progress.kind, WorkerProgressKind::FRAME_STAGED);
+        if (!launch) right.request_peer_cancel(state.run_id);
+        ASSERT_EQ(write(events[1], "P", 1), 1);
+        ASSERT_TRUE(poll_until(right, progress));
+        ASSERT_EQ(progress.kind, WorkerProgressKind::FRAME_STAGED);
+        left.poll_progress(progress);
+        ASSERT_EQ(test_entry_state(entry), MailboxState::ACTIVATE);
+        ASSERT_EQ(state.calendar->committed(), launch);
+        ASSERT_EQ(entry->calendar.consume(), launch);
+        ASSERT_EQ(write(events[1], launch ? "L" : "C", 1), 1);
+        close(events[1]);
+        siginfo_t status{};
+        int waited;
+        do {
+            waited = waitid(P_PID, child, &status, WEXITED | WNOWAIT);
+        } while (waited < 0 && errno == EINTR);
+        ASSERT_EQ(waited, 0);
+        ASSERT_EQ(status.si_status, launch ? 17 : 0);
+        ASSERT_TRUE(poll_until(right, progress));
+        ASSERT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+        auto failure = launch ? EndpointOutcome::ENDPOINT_FAILURE : EndpointOutcome::TASK_FAILURE;
+        ASSERT_EQ(progress.completion.outcome, failure);
+
+        WorkerManager manager;
+        ReadyQueue sub;
+        NextLevelReadyQueues next;
+        Scheduler scheduler;
+        Scheduler::Config config{};
+        config.ring = &ring;
+        config.manager = &manager;
+        config.ready_sub_queue = &sub;
+        config.ready_next_level_queues = &next;
+        config.enqueue_ready_cb = [](TaskSlot) {};
+        scheduler.start(config);
+        scheduler.worker_done(progress.completion);
+        EXPECT_EQ(state.group_terminal_count.load(), 1);
+        EXPECT_EQ(wake->generation, 0u);
+        EXPECT_FALSE(waiting.reserve());
+        left.poll_progress(progress);
+        EXPECT_EQ(entry->peer_cancel_requested, 1);
+        // The survivor's late reset and success cannot establish the lost peer's reset.
+        set_test_entry_state(entry, launch ? MailboxState::TASK_DONE : MailboxState::TASK_FAILED);
+        EXPECT_TRUE(left.poll_progress(progress));
+        EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+        scheduler.worker_done(progress.completion);
+        scheduler.stop();
+        EXPECT_EQ(state.group_terminal_count.load(), 2);
+        EXPECT_EQ(state.group_member_outcomes[0], launch ? EndpointOutcome::SUCCESS : EndpointOutcome::TASK_FAILURE);
+        EXPECT_EQ(state.group_member_outcomes[1], failure);
+        EXPECT_EQ(state.group_first_failure_index, 1);
+        EXPECT_EQ(state.state.load(), TaskState::FAILED);
+        EXPECT_EQ(wake->generation, 1u);
+        state.calendar->retire(true);
+        if (launch) {
+            EXPECT_THROW(waiting.reserve(), std::runtime_error);
+            ++spec.domain;
+            ++spec.generation;
+            ++spec.storage.front().generation;
+            CalendarAttempt alias(spec, pool);
+            EXPECT_THROW(alias.reserve(), std::runtime_error);
+        } else {
+            EXPECT_TRUE(waiting.reserve());
+            waiting.retire(true);
+        }
+        ring.shutdown();
+    }
+}
+
 class MailboxChildExitTest : public ::testing::TestWithParam<std::pair<int, bool>> {};
 
 TEST_P(MailboxChildExitTest, PreservesOnlyMatchingTerminalResults) {

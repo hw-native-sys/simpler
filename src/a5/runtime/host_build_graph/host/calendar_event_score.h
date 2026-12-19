@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <map>
+
 #include "calendar_plan.h"
 
 namespace simpler::percounter {
@@ -90,6 +92,13 @@ public:
         ++events_[to].pending;
     }
 
+    // Proof edges contribute to the topological count only. Even a zero-cost
+    // timing edge would incorrectly carry a predecessor's finish time.
+    void require(size_t from, size_t to) {
+        link(from, to);
+        edges_.back().successor |= proof_bit;
+    }
+
     void add_helper(const FaninHelper &helper, size_t summary) {
         const size_t index = add_event();
         events_[index].helper = helpers_.size();
@@ -126,10 +135,13 @@ public:
             last = std::max(last, event.cycles);
             for (size_t index = event.first; index != no_edge; index = edges_[index].next) {
                 const auto &edge = edges_[index];
-                if (edge.lag > UINT64_MAX - event.cycles) return false;
-                auto &next = events_[edge.successor];
-                next.cycles = std::max(next.cycles, event.cycles + edge.lag);
-                if (--next.pending == 0) ready.push_back(edge.successor);
+                const auto successor = edge.successor & ~proof_bit;
+                auto &next = events_[successor];
+                if (!(edge.successor & proof_bit)) {
+                    if (edge.lag > UINT64_MAX - event.cycles) return false;
+                    next.cycles = std::max(next.cycles, event.cycles + edge.lag);
+                }
+                if (--next.pending == 0) ready.push_back(successor);
             }
         }
         if (ready.size() != events_.size()) return false;
@@ -138,6 +150,7 @@ public:
     }
 
 private:
+    static constexpr size_t proof_bit = SIZE_MAX / 2 + 1;
     static constexpr size_t no_event = SIZE_MAX;
     static constexpr size_t no_edge = SIZE_MAX;
     struct CalendarEventEdge {
@@ -210,6 +223,9 @@ struct CalendarTaskEvents {
     uint64_t direct_observe_cycles{0};
     std::vector<bool> assigned{};
     size_t helper_count{0};
+    size_t finish{SIZE_MAX};
+    size_t gate{SIZE_MAX};
+    size_t admit{SIZE_MAX};
 };
 
 struct CalendarMixEvents {
@@ -274,6 +290,96 @@ inline bool wire_calendar_helper(
 }
 
 // Replays a validated placement through its last task DONE or lane retirement.
+// One level per declared logical round. A fixed common order is a sufficient
+// certificate. Rejecting a candidate does not imply the device would hang.
+class CalendarProgress {
+public:
+    struct Endpoint {
+        size_t level;
+        CalendarPortRole role;
+        size_t next;
+    };
+    std::vector<size_t> first;
+    std::vector<Endpoint> endpoints;
+    size_t protected_prefix{SIZE_MAX};
+
+    bool wire(
+        const std::vector<TaskInput> &tasks, const Shape &shape, CalendarEventGraph &graph,
+        std::vector<CalendarTaskEvents> &events
+    ) {
+        std::map<uint32_t, size_t> levels;
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
+            auto &current = events[id];
+            if ((task.has_predicate || task.may_defer) && protected_prefix == SIZE_MAX)
+                protected_prefix = graph.add_event();
+            if (task.sync_start) current.admit = graph.add_event();
+            if (task.resource_count < 0 || (task.resource_count && (!task.resource_ids || task.inline_completed)))
+                return false;
+            if (task.resource_count) current.gate = graph.add_event();
+            for (int32_t e = 0; e < task.resource_count; ++e) {
+                const auto dep = static_cast<uint32_t>(task.resource_ids[e]);
+                if (dep >= id || tasks[dep].inline_completed) return false;
+                auto &producer = events[dep];
+                if (producer.finish == SIZE_MAX) {
+                    producer.finish = graph.add_event();
+                    graph.require(producer.done, producer.finish);
+                }
+                graph.require(producer.finish, current.gate);
+            }
+            if (!task.port_count) continue;
+            if (!task.ports || task.inline_completed || task.has_predicate || task.may_defer || task.is_mix)
+                return false;
+            if (first.empty()) first.resize(shape.row_count, SIZE_MAX);
+            for (uint32_t i = 0; i < task.port_count; ++i) {
+                const auto &port = task.ports[i];
+                const auto blocks = static_cast<uint32_t>(task.block_num);
+                if (!port.round || port.predecessor >= port.round || !port.block_count || port.first_block >= blocks ||
+                    port.block_count > blocks - port.first_block || port.role < CalendarPortRole::Publish ||
+                    port.role > CalendarPortRole::Receive ||
+                    (port.role == CalendarPortRole::FusedPublish && blocks > 1 && !task.sync_start))
+                    return false;
+                auto [level, created] = levels.try_emplace(port.round, 0);
+                if (created) level->second = graph.add_event();
+                for (uint32_t block = port.first_block; block < port.first_block + port.block_count; ++block) {
+                    auto &head = first[shape.tasks[id].first_row + block];
+                    endpoints.push_back({level->second, port.role, head});
+                    head = endpoints.size() - 1;
+                }
+            }
+        }
+        size_t previous = SIZE_MAX;
+        for (auto [round, level] : levels) {
+            if (previous != SIZE_MAX) graph.require(previous, level);
+            previous = level;
+        }
+        return true;
+    }
+
+    void
+    row(CalendarEventGraph &graph, const TaskInput &task, const CalendarTaskEvents &events, uint32_t logical,
+        size_t entry, size_t exit, size_t retire) const {
+        // A path from an uncertain entry to a protected retirement closes a cycle through this proof-only cut.
+        if (protected_prefix != SIZE_MAX) {
+            if (task.may_defer || task.has_predicate) graph.require(protected_prefix, entry);
+            if (task.port_count || task.resource_count || task.protects_resources || events.finish != SIZE_MAX)
+                graph.require(retire, protected_prefix);
+        }
+        if (events.admit != SIZE_MAX) {
+            graph.require(entry, events.admit);
+            graph.require(events.admit, exit);
+        }
+        if (events.finish != SIZE_MAX) graph.require(retire, events.finish);
+        if (events.gate != SIZE_MAX) graph.require(events.gate, exit);
+        if (first.empty()) return;
+        for (size_t e = first[logical]; e != SIZE_MAX; e = endpoints[e].next) {
+            const auto &endpoint = endpoints[e];
+            if (endpoint.role == CalendarPortRole::Receive) graph.require(endpoint.level, exit);
+            else graph.require(endpoint.role == CalendarPortRole::FusedPublish ? entry : exit, endpoint.level);
+        }
+    }
+};
+
 inline bool replay_calendar_events(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
     const std::vector<CalendarRowCost> &row_costs, const Shape &shape, const CalendarEventCosts &costs,
@@ -299,6 +405,9 @@ inline bool replay_calendar_events(
              physical ? graph.add_event() : initial}
         );
     }
+    CalendarProgress progress;
+    const bool check_progress = shape.has_resources || shape.protected_phase;
+    if (check_progress && !progress.wire(tasks, shape, graph, task_events)) return false;
     for (size_t id = 0; id < tasks.size(); ++id) {
         if (!wire_calendar_task(
                 tasks[id], waits.task_fanins[id], tasks, task_events, waits.summarized_fanins[id],
@@ -340,6 +449,8 @@ inline bool replay_calendar_events(
             const size_t retire = graph.add_event();
             graph.link(previous_retire, arrival, costs.row_prepare_cycles);
             const auto row_duration = row_cost(row_costs, plan.logical_row_by_packed[i]);
+            if (check_progress)
+                progress.row(graph, task, events, plan.logical_row_by_packed[i], entry, occupancy_end, retire);
             graph.link(ready, entry, costs.entry_cycles);
             graph.link(entry, occupancy_end, row_duration.occupancy_cycles);
             graph.link(occupancy_end, retire, costs.retire_after_occupancy_cycles);
@@ -450,7 +561,7 @@ inline bool replay_calendar_events(
                 graph.link(events.wait_gate, inputs_ready);
             }
             size_t start_permission = inputs_ready;
-            if (task.sync_start) {
+            if (task.sync_start && !task.port_count) {
                 graph.link(inputs_ready, events.cohort_start);
                 start_permission = events.cohort_start;
             }

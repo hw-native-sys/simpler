@@ -18,6 +18,12 @@
  * does.
  */
 #include "host_build_graph/common.h"
+#include "host_build_graph/host/orch_ops.h"
+
+extern "C" __attribute__((visibility("default"))) bool
+framework_check_orch_abi(uint32_t version, uint32_t bytes, uint32_t capabilities) {
+    return version == ORCH_ABI_VERSION && bytes == sizeof(OrchOps) && (capabilities & ~ORCH_CALENDAR_CAPABILITIES) == 0;
+}
 
 namespace {
 // Plain global (not thread_local) to avoid glibc TLSDESC stale-resolution

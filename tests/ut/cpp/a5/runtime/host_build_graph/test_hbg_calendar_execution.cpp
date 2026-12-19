@@ -27,8 +27,10 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -2297,4 +2299,56 @@ TEST(PercounterScalarStorage, RejectsPartialExtendedRowsAndOverflowingAbsoluteTi
     const uint64_t duration = UINT64_C(1) << 32;
     cursor = 0;
     EXPECT_FALSE(percounter_decode_scalar_storage(&duration, 1, cursor, UINT64_MAX, record));
+}
+
+TEST(CalendarProgress, ResourceGateCoversFirstReturnAndDoesNotCarryTime) {
+    std::vector<TaskInput> tasks{task(1), task(1)};
+    const std::vector<CalendarRowCost> costs{{100}, {3}};
+    const int32_t protected_id = 0;
+    tasks[1].resource_ids = &protected_id;
+    tasks[1].resource_count = 1;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, costs, &plan));
+    uint64_t cycles = 0;
+    ASSERT_TRUE(evaluate_calendar_events(tasks, 2, plan, costs, {}, &cycles));
+    EXPECT_EQ(cycles, 100u);
+    ASSERT_TRUE(build_static_calendar(tasks, 1, costs, &plan));
+    ASSERT_TRUE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+    std::swap(plan.rows[0], plan.rows[1]);
+    std::swap(plan.logical_row_by_packed[0], plan.logical_row_by_packed[1]);
+    EXPECT_FALSE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+    tasks[1].resource_count = 0;
+    EXPECT_TRUE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+}
+
+TEST(CalendarProgress, CommunicationLevelsRejectLatePublishWithoutResourceEdges) {
+    std::vector<TaskInput> tasks{task(1), task(1)};
+    const std::vector<CalendarRowCost> costs{{5}, {3}};
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 1, costs, &plan));
+    CalendarPort receive{2, CalendarPortRole::Receive, 0, 1, 1, 1, 3, 2, 1};
+    CalendarPort publish{1, CalendarPortRole::Publish, 0, 1, 1, 1, 3, 2, 0};
+    tasks[0].port_count = tasks[1].port_count = 1;
+    tasks[0].ports = &receive;
+    tasks[1].ports = &publish;
+    uint64_t cycles = 0;
+    EXPECT_FALSE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+    std::swap(tasks[0].ports, tasks[1].ports);
+    EXPECT_TRUE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+}
+
+TEST(CalendarProgress, FusedPrefixCanPublishBeforeOtherBlocksReturn) {
+    std::vector<TaskInput> tasks{task(2, 2, true)};
+    const std::vector<CalendarRowCost> costs{{5}, {3}};
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 1, costs, &plan));
+    CalendarPort ports[]{
+        {1, CalendarPortRole::FusedPublish, 0, 1, 1, 1, 3, 2}, {1, CalendarPortRole::Receive, 0, 2, 1, 1, 3, 2}
+    };
+    tasks[0].port_count = 2;
+    tasks[0].ports = ports;
+    uint64_t cycles = 0;
+    EXPECT_TRUE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
+    ports[0].role = CalendarPortRole::Publish;
+    EXPECT_FALSE(evaluate_calendar_events(tasks, 1, plan, costs, {}, &cycles));
 }

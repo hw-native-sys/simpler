@@ -170,6 +170,32 @@ static inline TaskOutputTensors rt_submit_task(const MixedKernels &mixed_kernels
     return ctx->ops->submit_task(ctx, mixed_kernels, args);
 }
 
+// Resource predecessors protect admission only. The runtime copies this array
+// before returning and never adds a device wait for a resource relationship.
+static inline TaskOutputTensors rt_submit_task_with_resource_deps(
+    const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
+) {
+    if (count == 0) return rt_submit_task(kernels, args);
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return ctx->ops->submit_task_with_resource_deps(ctx, kernels, args, deps, count);
+}
+
+static inline void rt_register_communication(TaskId task, const CalendarPort *ports, uint32_t count) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) ctx->ops->register_communication(ctx, task, ports, count);
+}
+
+static inline uint32_t rt_calendar_rank() {
+    auto *ctx = current_orch_context();
+    return ctx->ops->calendar_rank(ctx);
+}
+
+static inline uint32_t rt_calendar_size() {
+    auto *ctx = current_orch_context();
+    return ctx->ops->calendar_size(ctx);
+}
+
 /**
  * Convenience wrapper: submit an AIC-only task.
  */

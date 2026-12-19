@@ -47,6 +47,7 @@
 #include "../task_interface/call_config.h"
 #include "../worker/device_memory_info.h"
 #include "../worker/runtime_c_api.h"
+#include "calendar_group.h"
 #include "remote_wire.h"
 #include "types.h"
 
@@ -104,7 +105,7 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 11;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 13;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -191,6 +192,7 @@ struct MailboxRunEntry {
        (0 -> 1). The child acknowledges successful device submission (1 -> 2).
        Both nonzero values preserve the grant until the entry is retired. */
     int32_t enqueue_before_success;
+    CalendarPermit calendar;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
@@ -210,7 +212,7 @@ static constexpr size_t MAILBOX_RUN_ENTRY_TABLE_OFFSET = MAILBOX_FRAME_SIZE * (1
  *
  * One control frame, `MAILBOX_REQUEST_FRAMES` request frames, and one run-state
  * entry per run the endpoint may hold plus the hand-offs in flight. Only the
- * entry table grows with the grant, so a deeper context costs 384 B per run
+ * entry table grows with the grant, so a deeper context costs one aligned entry per run
  * rather than 64 KiB. The Python facade that creates the shared-memory region
  * reads this through the same binding, so both ends derive the size from one
  * place.
@@ -816,6 +818,8 @@ private:
      */
     struct EntryRecord {
         bool occupied{false};
+        std::shared_ptr<CalendarAttempt> calendar;
+        int64_t calendar_ready_ns{0};
         bool staged_reported{false};
         bool accepted_reported{false};
         bool ended_reported{false};

@@ -1021,6 +1021,7 @@ void Orchestrator::cancel_unstarted_run(const std::shared_ptr<RunState> &run, co
     cancelled.reserve(slots.size());
     for (TaskSlot slot : slots) {
         TaskSlotState &state = slot_state(slot);
+        if (state.calendar) state.calendar->cancel();
         std::optional<TaskState> claimed = claim_task_failure(state, message);
         if (claimed.has_value() && *claimed != TaskState::BUILDING) {
             // Cancellation is the sole propagation owner for a READY/PENDING
@@ -1398,10 +1399,33 @@ SubmitResult Orchestrator::submit_next_level(
 SubmitResult Orchestrator::submit_next_level_group(
     const CallableIdentity &callable, const std::vector<TaskArgs> &args_list, const CallConfig &config,
     const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
+    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, const std::optional<CalendarGroupSpec> &calendar,
+    std::vector<CallableIdentity> members
 ) {
+    CalendarSubmission submission;
+    if (!members.empty() && (!calendar || members.size() != worker_ids.size()))
+        throw std::invalid_argument("per-member callables require a matching Calendar group");
+    if (calendar) {
+        calendar->validate(worker_ids);
+        std::vector<decltype(callable.digest)> entries;
+        for (size_t rank = 0; rank < worker_ids.size(); ++rank) {
+            auto *worker = manager_ ? manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_ids[rank]) : nullptr;
+            const auto &member = members.empty() ? callable : members[rank];
+            entries.push_back(member.digest);
+            if (!worker || worker->caps().kind != WorkerEndpointKind::LOCAL_MAILBOX ||
+                !worker->caps().supports_cohort_prepare || member.kind != CallableKind::CHIP_CALLABLE ||
+                member.target_namespace != TargetNamespace::LOCAL_CHIP)
+                throw std::invalid_argument(
+                    "Calendar group requires local chip workers with native cohort preparation"
+                );
+        }
+        submission.attempt =
+            std::make_shared<CalendarAttempt>(*calendar, CalendarStoragePool::shared(), std::move(entries));
+        submission.callables = std::move(members);
+    }
     return submit_impl(
-        WorkerType::NEXT_LEVEL, callable, config, args_list, worker_ids, eligible_worker_ids, remote_sidecars
+        WorkerType::NEXT_LEVEL, callable, config, args_list, worker_ids, eligible_worker_ids, remote_sidecars, {},
+        std::move(submission)
     );
 }
 
@@ -1427,7 +1451,8 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
+    CalendarSubmission calendar
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
@@ -1447,7 +1472,7 @@ SubmitResult Orchestrator::submit_impl(
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion
+            std::move(remote_sidecars), completion, std::move(calendar)
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -1463,7 +1488,8 @@ SubmitResult Orchestrator::submit_impl(
 SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+    CalendarSubmission calendar
 ) {
     if (completion) request_run_observation(run);
 
@@ -1532,6 +1558,8 @@ SubmitResult Orchestrator::build_task_slot(
 
     s.worker_type = worker_type;
     s.callable = callable;
+    s.calendar = std::move(calendar.attempt);
+    s.member_callables = std::move(calendar.callables);
     s.config = config;
     // --- Step 2: Walk tags → tensormap.lookup (deps) + tensormap.insert
     // (outputs). Must happen before we move args_list into the slot because

@@ -432,6 +432,8 @@ private:
 // write_blob; the child decodes with read_blob. There is no separate
 // dispatch carrier struct — the slot itself is the dispatch state.
 
+class CalendarAttempt;
+
 struct TaskSlotState {
     std::atomic<TaskState> state{TaskState::FREE};
     RunId run_id{INVALID_RUN_ID};
@@ -490,6 +492,11 @@ struct TaskSlotState {
     // Stable callable identity submitted by the parent. Child-local integer
     // execution slots stay private to the target process.
     CallableIdentity callable{};
+    std::shared_ptr<CalendarAttempt> calendar;
+    std::vector<CallableIdentity> member_callables;
+    const CallableIdentity &member_callable(size_t rank) const {
+        return member_callables.empty() ? callable : member_callables.at(rank);
+    }
     CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
 
     // Unified task-args storage: `task_args` is the single-task builder;

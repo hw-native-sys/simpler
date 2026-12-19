@@ -45,6 +45,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "scheduler_wake.h"
 #include "types.h"
 
 class WorkerManager;  // forward decl
@@ -156,7 +157,7 @@ public:
     void worker_done(WorkerCompletion completion);
 
     // Called by Orchestrator after it pushes a newly-ready root task. ReadyQueue
-    // has its own condition variable, but the Scheduler waits on completion_cv_.
+    // has its own condition variable, but the Scheduler waits on wake_->cv.
     void notify_ready();
 
     // Mutex held by run() across each loop iteration's slot-touching body
@@ -171,9 +172,7 @@ private:
 
     // Endpoint completion queue owned and drained by the Scheduler thread.
     std::queue<WorkerCompletion> completion_queue_;
-    std::mutex completion_mu_;
-    std::condition_variable completion_cv_;
-    uint64_t wake_generation_{0};
+    std::shared_ptr<SchedulerWake> wake_{std::make_shared<SchedulerWake>()};
 
     std::thread sched_thread_;
     enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
@@ -204,11 +203,12 @@ private:
     bool stage_budget_busy(size_t bytes) const;
     bool stage_budget_exhausted(size_t bytes) const;
     // sched_thread_ owns this: update_reservation_stall() writes it under
-    // loop_mu_ and reservation_stall_deadline() reads it under completion_mu_,
+    // loop_mu_ and reservation_stall_deadline() reads it under wake_->mutex,
     // which is only race-free because both run on that one thread. start()
     // resets it before the thread exists. Any reader added off sched_thread_
     // needs a lock the two paths do not currently share.
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
+    std::optional<std::chrono::steady_clock::time_point> storage_deadline_;
 
     void run();
     void on_task_complete(const WorkerCompletion &completion);

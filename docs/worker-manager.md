@@ -199,7 +199,7 @@ small *run-state entries*:
 | ------ | ----: | -------: | -------------- |
 | control frame | 1 | 64 KiB | startup and control commands |
 | request frames `F` | `MAILBOX_REQUEST_FRAMES` (2) | 64 KiB | concurrent **hand-off** |
-| run-state entries `E` | `M = granted + K` | 384 B stride | concurrent **in-flight runs** |
+| run-state entries `E` | `M = granted + K` | 512 B stride | concurrent **in-flight runs** |
 
 A request frame carries one submission's bytes — callable digest, config, lease,
 args blob — and nothing about the run's life. The child copies the blob out,
@@ -317,6 +317,95 @@ releasing leases. When child exit triggers the failure, the parent preserves
 terminal results whose entry identity still matches. It reports an endpoint
 failure for the remaining entries.
 
+#### Controlled Calendar groups
+
+A local A5 `host_build_graph` L3 submission can supply `calendar_group` to
+`submit_next_level_group`. One DAG node binds 2 to 64 ordered workers and
+either one registered chip callable or a matching list of callables.
+Default PGO also requires `CallConfig.outer_calendar_hash`. Zero is valid.
+
+| Field | Contract |
+| ----- | -------- |
+| `version` | 1 |
+| `workers` | Exact worker IDs in rank order |
+| `domain`, `generation` | Positive communicator identity and incarnation |
+| `storage` | 1 to 8192 tuples `(owner, allocation, generation, slot, write, epoch)` |
+| `completion_covers_reset` | Must be true. Completion covers peer transfers, final reads and visible reset |
+| `samples` | 0, 1 or 3. Defaults to 1. Disabling PGO or feedback suppresses sampling |
+
+All aliases must name the same physical owner, allocation and canonical slot,
+including aliases through other domains. Use a single slot for an allocation
+without a proven partition. Readers may share a slot. The parent sorts uses
+by physical slot and merges duplicate declarations before identifying the
+layout. Any write makes the merged use exclusive. The parent reserves the
+entire set before handing any member to a child. Changing the logical epoch
+cannot release a previous lease. The group terminal releases leases after
+confirmed retirement. A blocked scheduler subscribes under the reservation
+lock. Release or quarantine wakes subscribers, with a 60-second failure deadline.
+Uncertain retirement quarantines the physical key for the parent process
+lifetime. Rebuilding a Worker or changing the generation does not clear it.
+The allocator must use a distinct allocation ID for genuinely fresh storage.
+The process registry retains up to 1,048,576 physical keys, including tombstones.
+
+Each attempt has an independent decision under the task slot. The parent
+sends the attempt, prior version, expected identity, sampling policy, rank,
+coordinator, mapping ID and storage layout ID in each run-state entry.
+Both sides check the same immutable request and the prepared binding.
+An older report cannot grant a permit for a newer attempt.
+
+The parent keeps one idle shared region and each child lane retains its
+last mapping. An exchange reserves 512 KiB of virtual payload capacity per
+rank plus a header and one control slot per rank. A successful group can
+return the region to the pool after all members release their exchange
+handles. The parent closes admission before resetting a region and
+publishes a fresh attempt. Overlap, a different group size or a retained
+reader may require another mapping. Each child checks the attempt on
+attachment, including when its local mapping is still present.
+
+Each rank publishes a byte identifying which of the last eight group
+proofs match its local inputs and version. The status stays immutable for
+the attempt. A member can proceed as soon as it sees every publication.
+No read acknowledgement is needed for this probe. All ranks resume the
+most recent common proof. Without one, the group validates ports and
+phase order before reusing any local layout or launching.
+
+Cold preparation sends port declarations to rank zero. These payload
+slots require acknowledgements before reuse. Each sender claims a round
+before copying. A duplicate sender, a different collective or a cancellation
+aborts the exchange and wakes waiting members. On Linux, readers arm a
+shared word and wait on process-shared futexes. The exchange deadline is
+60 seconds.
+
+A counter wait retains the binding, sample callbacks and plan result across
+native prepare retries. When a controlled group at the front of the lane
+is waiting for resources, the child can deliver the oldest physically
+ended HOST output even if its caller is waiting only for the group.
+This releases the retained resources while activation remains gated.
+For each member, the host
+`node.activate` span measures elapsed time from staging to authorization.
+Its attributes include the attempt, proof identity, plan version, commit
+state, control record size, bytes sent through each collective and exchange
+time in ns. The child span `chip.calendar_permit` records whether the launch
+consumed, retained or rejected a permit. It also reports new mappings
+(`mappings`, with any parent mapping charged to rank zero), publication
+and acknowledgement barriers (`sync_points`) and shared-word wait calls
+(`waits`). A stable proof hit takes one publication barrier and no new
+mapping. At INFO level the runtime logs the physical plan fingerprint of
+each phase, including cache hits.
+
+Each child selects its physical plan locally. It reports the shared contract
+identity and version before `NATIVE_PREPARED`. The parent checks that all
+members prepared the same version before committing. The physical plans
+can differ. An early activation request remains pending.
+On abort the parent wakes staged members with peer cancellation set and
+no launch permission. On commit it issues one permission per member.
+The ordinary and joined native launch paths consume the corresponding
+member's permission. A declined joined submission keeps that permission
+with its original run for a later launch.
+
+The [A5 Calendar guide](a5-calendar-progress.md) describes the submission,
+physical progress checks and PGO plan selection.
+
 ### 3.3 Launch acceptance
 
 Launch acceptance is a sticky word in the run-state entry, separate from
@@ -359,7 +448,8 @@ frame tail:                       fixed-size NUL-terminated error message
 In the run-state entry, four 32-bit status words precede the 64-bit entry
 generation and frame consumption acknowledgement. The eight identity words
 start at byte 32, followed by the error text at byte 96 and the capacity,
-observation and peer cancellation words.
+observation and peer cancellation words. Protocol 11 places the Calendar
+group record at byte 368. An all-zero record leaves ordinary dispatch unchanged.
 
 The C++ `MAILBOX_FRAME_SIZE`, `MAILBOX_RUN_ENTRY_STRIDE` and
 `MAILBOX_RUN_ENTRY_TABLE_OFFSET` constants and the `mailbox_size(granted_sets)`

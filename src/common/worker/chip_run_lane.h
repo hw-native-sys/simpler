@@ -24,6 +24,7 @@
 #include "../task_interface/task_args.h"
 #include "run_resource_arena.h"
 
+struct CalendarPermit;
 class ChipWorker;
 struct ChipRunLaneState;
 struct ChipRunState;
@@ -81,6 +82,8 @@ public:
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    // Only the oldest retained result can unblock a parked Calendar front.
+    bool calendar_reclaim_required() const;
     /// Snapshot of this submission's native storage, or zero when unavailable.
     uint64_t runtime_buffer_addr() const;
 
@@ -125,7 +128,7 @@ public:
     ChipRun submit(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0,
-        bool activated = true, NativeRunProvenance provenance = {}
+        bool activated = true, NativeRunProvenance provenance = {}, CalendarPermit *calendar = nullptr
     );
     // A non-null caller stream requires actual enqueue before a successful
     // return. Stream work appended after that return is ordered after both kernels.

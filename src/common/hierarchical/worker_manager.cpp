@@ -87,12 +87,12 @@ RunId trace_run_id(Ring *ring, TaskSlot task_slot) {
     return state == nullptr ? INVALID_RUN_ID : state->run_id;
 }
 
-uint64_t trace_callable_hash(Ring *ring, TaskSlot task_slot) {
+uint64_t trace_callable_hash(Ring *ring, TaskSlot task_slot, size_t rank) {
     if (ring == nullptr) return 0;
     TaskSlotState *state = ring->slot_state(task_slot);
     if (state == nullptr) return 0;
     uint64_t hash = 0;
-    std::memcpy(&hash, state->callable.digest.data(), sizeof(hash));
+    std::memcpy(&hash, state->member_callable(rank).digest.data(), sizeof(hash));
     return hash;
 }
 
@@ -611,7 +611,8 @@ void WorkerThread::dispatch_active_prepared(WorkerDispatch d) {
             active = {};
             active.occupied = true;
             active.run_id = slot->run_id;
-            active.awaiting_cohort_activation = true;
+            // Strict groups use their own per-slot decision, independent of run-wide force release.
+            active.awaiting_cohort_activation = !slot->calendar;
         }
     }
     if (lane_occupied) {
@@ -731,7 +732,7 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
     std::string trace_lease;
     if (trace_enabled) {
         trace_run = trace_run_id(ring_, d.task_slot);
-        trace_hash = trace_callable_hash(ring_, d.task_slot);
+        trace_hash = trace_callable_hash(ring_, d.task_slot, d.group_index);
         trace_lease = trace_lease_attrs(ring_, d.task_slot);
     }
 #endif
@@ -1137,7 +1138,7 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
     std::string complete_attrs;
     if (trace_enabled) {
         trace_run = trace_run_id(ring_, dispatch.task_slot);
-        trace_hash = trace_callable_hash(ring_, dispatch.task_slot);
+        trace_hash = trace_callable_hash(ring_, dispatch.task_slot, dispatch.group_index);
         complete_attrs = trace_dispatch_attrs(trace_run, dispatch, endpoint_->caps(), "worker");
     }
 #endif
@@ -1224,6 +1225,10 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     TaskSlotState *slot_state = ring->slot_state(dispatch.task_slot);
     if (slot_state == nullptr) throw std::out_of_range("LocalMailboxEndpoint::submit_progress: invalid task slot");
     TaskSlotState &state = *slot_state;
+    if (state.calendar && (!dispatch.active_prepare || dispatch.prepare_only || !caps_.supports_cohort_prepare ||
+                           state.target_worker_id(dispatch.group_index) != caps_.worker_id))
+        throw std::invalid_argument("Calendar group member requires active preparation on its assigned worker");
+    const auto &member = state.member_callable(dispatch.group_index);
     const TaskArgs &a = state.args(dispatch.group_index);
     if (!state.remote_sidecar_for(dispatch.group_index).empty()) {
         throw std::runtime_error("remote task sidecar is not supported by local mailbox");
@@ -1245,7 +1250,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     if (simpler::host_trace::enabled()) {
         frame_submit_trace.emplace(
             simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::FrameSubmit), state.run_id,
-            trace_callable_hash(ring, dispatch.task_slot), 0,
+            trace_callable_hash(ring, dispatch.task_slot, dispatch.group_index), 0,
             trace_dispatch_attrs(state.run_id, dispatch, caps_, "worker")
         );
     }
@@ -1313,6 +1318,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->error = 0;
     entry->observation_requested = 0;
     entry->peer_cancel_requested = 0;
+    entry->calendar = state.calendar ? state.calendar->member(dispatch.group_index) : CalendarPermit{};
     // Cancellation or validation failure can return without a capacity report.
     entry->admissible_run_resource_sets = 0;
     entry->prepare_ordered = 0;
@@ -1340,8 +1346,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     std::memcpy(frame + MAILBOX_OFF_CONFIG, &state.config, sizeof(CallConfig));
     std::memcpy(frame + MAILBOX_OFF_PIPELINE_LEASE, &state.pipeline_lease, sizeof(PipelineSlotLease));
     std::memcpy(
-        frame + MAILBOX_OFF_TASK_CALLABLE_HASH, state.callable.digest.data(),
-        static_cast<size_t>(CALLABLE_HASH_DIGEST_SIZE)
+        frame + MAILBOX_OFF_TASK_CALLABLE_HASH, member.digest.data(), static_cast<size_t>(CALLABLE_HASH_DIGEST_SIZE)
     );
 
     // The versioned, length-prefixed Tensor blob (the L3->L2 wire; the child
@@ -1357,6 +1362,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
 
     record = EntryRecord{};
     record.occupied = true;
+    record.calendar = state.calendar;
+    record.activation_requested = static_cast<bool>(record.calendar);
     record.dispatch = dispatch;
     record.run_id = state.run_id;
     record.slot_id = slot_id;
@@ -1396,6 +1403,43 @@ bool LocalMailboxEndpoint::try_publish_activation(EntryRecord &record, MailboxRu
     if (!entry_identity_matches(record, entry)) {
         poison_progress("stale staged run-state entry identity before activation");
         return false;
+    }
+    if (record.calendar) {
+        if (load_entry_i32(&entry->state) != static_cast<int32_t>(MailboxState::FRAME_STAGED)) return false;
+        const auto rank = static_cast<size_t>(record.dispatch.group_index);
+#if SIMPLER_HOST_STRACE
+        if (!record.calendar_ready_ns && simpler::host_trace::enabled())
+            record.calendar_ready_ns = simpler::host_trace::now_ns();
+#endif
+        const bool native = load_entry_i32(&entry->preparation_disposition) ==
+                            static_cast<int32_t>(MailboxPreparationDisposition::NATIVE_PREPARED);
+        if (native) record.calendar->prepared(rank, entry->calendar);
+        if (record.calendar->failed()) {
+            // ACTIVATE wakes a cancelled child only to abandon its reservation.
+            store_entry_i32(&entry->peer_cancel_requested, 1);
+        } else if (!record.calendar->authorize(rank, entry->calendar)) {
+            return false;
+        } else {
+            // Group completion is the declared transfer and reset fence.
+            store_entry_i32(&entry->observation_requested, 1);
+        }
+#if SIMPLER_HOST_STRACE
+        if (record.calendar_ready_ns && simpler::host_trace::enabled()) {
+            const auto &group = entry->calendar;
+            std::ostringstream attrs;
+            attrs << "dispatch_id=" << record.dispatch.dispatch_id << " group_index=" << rank
+                  << " attempt=" << group.attempt << " identity=" << (native ? group.template_id : 0)
+                  << " plan=" << (native ? group.plan : 0) << " committed=" << record.calendar->committed()
+                  << " control_bytes=" << sizeof(CalendarPermit)
+                  << " allgather_bytes=" << (native ? group.allgather_bytes : 0)
+                  << " gather_bytes=" << (native ? group.gather_bytes : 0)
+                  << " exchange_ns=" << (native ? group.exchange_ns : 0);
+            simpler::host_trace::emit(
+                simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Activate), record.run_id, 0, 0,
+                record.calendar_ready_ns, simpler::host_trace::now_ns() - record.calendar_ready_ns, attrs.str().c_str()
+            );
+        }
+#endif
     }
     // The progress lock serializes ACTIVATE with CANCEL_STAGED. A failed
     // exchange leaves any later state published by the child intact.
@@ -1450,7 +1494,11 @@ WorkerCompletion LocalMailboxEndpoint::terminal_completion(
     // same reason, as the two fields above.
     completion.worker_id = caps_.worker_id;
     completion.admissible_run_resource_sets = entry->admissible_run_resource_sets;
-    if (state == MailboxState::TASK_FAILED || error_code != 0) {
+    if (state == MailboxState::TASK_DONE && record.calendar &&
+        (!record.activation_published || !record.calendar->committed() || load_entry_u64(&entry->calendar.permit))) {
+        completion.outcome = EndpointOutcome::ENDPOINT_FAILURE;
+        completion.error_message = "Calendar terminal without consuming this member's launch permission";
+    } else if (state == MailboxState::TASK_FAILED || error_code != 0) {
         const size_t text_len = ::strnlen(entry->error_text, MAILBOX_ERROR_MSG_SIZE);
         completion.outcome = EndpointOutcome::TASK_FAILURE;
         completion.error_message = "LocalMailboxEndpoint child failed (worker_id=" + std::to_string(caps_.worker_id) +
@@ -1608,6 +1656,14 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
         MailboxRunEntry *entry = run_entry(index);
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
 
+        if (record.calendar && record.calendar->failed(now) && state != MailboxState::TASK_DONE &&
+            state != MailboxState::TASK_FAILED) {
+            if (!entry_identity_matches(record, entry)) {
+                poison_progress("stale Calendar run-state entry at cancellation");
+                break;
+            }
+            store_entry_i32(&entry->peer_cancel_requested, 1);
+        }
         if (!record.accepted_reported && load_entry_i32(&entry->accepted) == MAILBOX_TASK_ACCEPTED) {
             if (!entry_identity_matches(record, entry)) {
                 poison_progress("stale run-state entry identity at launch acceptance");
@@ -2024,6 +2080,7 @@ void LocalMailboxEndpoint::request_peer_cancel(RunId run_id) {
     for (size_t index = 0; index < entries_.size(); ++index) {
         EntryRecord &record = entries_[index];
         if (!record.occupied || record.run_id != run_id) continue;
+        if (record.calendar) record.calendar->cancel();
         auto *entry = run_entry(index);
         if (!entry_identity_matches(record, entry)) continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));

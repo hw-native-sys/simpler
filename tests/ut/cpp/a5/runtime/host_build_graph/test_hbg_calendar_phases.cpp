@@ -27,6 +27,7 @@
 #include "aicpu/graph_prepare.h"
 #include "host/calendar_cache.h"
 #include "host/calendar_event_score.h"
+#include "host/calendar_group_contract.h"
 #include "host/calendar_image.h"
 #include "host/calendar_phase_placement.h"
 #include "host/calendar_protocol_score.h"
@@ -48,6 +49,317 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
         tasks[i].fanin_ids = fanins[i].data();
     }
     return tasks;
+}
+
+TEST(CalendarResourcePlacement, InvalidEndpointsCannotReachTheReadyQueue) {
+    const std::vector<std::vector<int32_t>> fanins(3);
+    auto tasks = cube_tasks(fanins);
+    CalendarPlan plan;
+    tasks[1].resource_count = -1;
+    EXPECT_FALSE(build_static_calendar(tasks, 2, {}, &plan));
+    tasks[1].resource_count = 1;
+    EXPECT_FALSE(build_static_calendar(tasks, 2, {}, &plan));
+    int32_t source = 0;
+    tasks[1].resource_ids = &source;
+    for (const auto invalid : {-1, 1, 2, 3}) {
+        source = invalid;
+        EXPECT_FALSE(build_static_calendar(tasks, 2, {}, &plan));
+    }
+    source = 0;
+    tasks[0].inline_completed = true;
+    EXPECT_FALSE(build_static_calendar(tasks, 2, {}, &plan));
+}
+
+TEST(CalendarResourcePlacement, ProtectsEveryRemainingBlockOnTheLastCompatibleLane) {
+    const std::vector<std::vector<int32_t>> fanins(2);
+    auto tasks = cube_tasks(fanins);
+    const int32_t source = 0;
+    tasks[0].block_num = 3;
+    tasks[1].resource_count = 1;
+    tasks[1].resource_ids = &source;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {{1}, {1}, {1}, {100}}, &plan));
+    ASSERT_EQ(plan.rows.size(), 4U);
+    for (uint32_t i = 0; i < plan.rows.size(); ++i)
+        EXPECT_EQ(percounter_order_task_id(plan.rows[i].entry), i == 3 ? 1U : 0U);
+}
+
+TEST(CalendarResourcePlacement, MeshKeepsSixtyAivsWhenGatherHasHigherPriority) {
+    const std::vector<std::vector<int32_t>> fanins(2);
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks) {
+        task.core_type_index = 1;
+        task.active_mask = 2;
+    }
+    const int32_t mesh = 0;
+    tasks[0].block_num = 60;
+    tasks[0].sync_start = true;
+    tasks[1].resource_count = 1;
+    tasks[1].resource_ids = &mesh;
+    tasks[1].block_num = 8;
+    std::vector<CalendarRowCost> costs(60, {1});
+    costs.resize(68, {100});
+    for (const bool sync : {false, true}) {
+        tasks[1].sync_start = sync;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 32, costs, &plan));
+        uint32_t mesh_lanes = 0;
+        uint32_t gather_lanes = 0;
+        for (uint32_t lane = 32; lane < 96; ++lane) {
+            const auto first = plan.indices[lane];
+            if (first == plan.indices[lane + 1]) continue;
+            if (percounter_order_task_id(plan.rows[first].entry) == 0) ++mesh_lanes;
+            else ++gather_lanes;
+        }
+        EXPECT_EQ(mesh_lanes, 60U);
+        EXPECT_EQ(gather_lanes, 4U);
+    }
+}
+
+TEST(CalendarResourcePlacement, SharedPredecessorKeepsACommonLane) {
+    const std::vector<std::vector<int32_t>> fanins(3);
+    auto tasks = cube_tasks(fanins);
+    const int32_t parent = 0;
+    for (auto child : {1, 2}) {
+        tasks[child].resource_count = 1;
+        tasks[child].resource_ids = &parent;
+    }
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {{1}, {100}, {50}}, &plan));
+    ASSERT_EQ(plan.rows.size(), 3U);
+    ASSERT_EQ(plan.indices[1], 1U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[0].entry), 1U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 0U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[2].entry), 2U);
+}
+
+TEST(CalendarResourcePlacement, ProtectsCompleteMixClustersThroughAPlacedVectorParent) {
+    const std::vector<std::vector<int32_t>> fanins(3);
+    auto tasks = cube_tasks(fanins);
+    tasks[0].active_mask = 3;
+    tasks[0].subtask_count = 2;
+    tasks[0].is_mix = true;
+    tasks[0].block_num = 2;
+    tasks[0].sync_start = true;
+    const int32_t ids[] = {0, 1};
+    for (auto child : {1, 2}) {
+        tasks[child].active_mask = 2;
+        tasks[child].core_type_index = 1;
+        tasks[child].resource_count = 1;
+        tasks[child].resource_ids = &ids[child - 1];
+    }
+    tasks[2].block_num = 2;
+    CalendarResourceIndex index;
+    ASSERT_TRUE(calendar_resource_index(tasks, &index));
+    CalendarPlan plan;
+    ASSERT_TRUE(
+        build_static_calendar(tasks, 3, {{1}, {1}, {1}, {1}, {100}, {50}, {50}}, &plan, {.resource_index = &index})
+    );
+    // B and C get the two vectors on cluster 0. Both of the remaining
+    // clusters have to be intact for A, including the unused MIX role.
+    ASSERT_EQ(plan.indices[1], 0U);
+    ASSERT_EQ(plan.indices[3], 2U);
+    ASSERT_EQ(plan.indices[5], 4U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[3]].entry), 1U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[4]].entry), 2U);
+    for (const auto lane : {5, 7}) {
+        ASSERT_LT(plan.indices[lane], plan.indices[lane + 1]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[lane]].entry), 0U);
+    }
+}
+
+TEST(CalendarResourcePlacement, BackfillCannotTakeTheOnlyProcessorOfAProtectedTask) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].active_mask = 2;
+    tasks[0].core_type_index = 1;
+    const int32_t parent = 1;
+    tasks[2].resource_count = 1;
+    tasks[2].resource_ids = &parent;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(
+        tasks, 1, {{100}, {1}, {10}, {1000}}, &plan, {.priority_window_cycles = 200, .fill_wait_gaps = true}
+    ));
+    ASSERT_EQ(plan.indices[1], 3U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[0].entry), 1U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 3U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[2].entry), 2U);
+}
+
+TEST(CalendarResourcePlacement, ColdBatchesTrackSplitCallsAndWholeCohorts) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {1}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].block_num = 3;
+    const int32_t source = 0;
+    tasks[1].resource_count = 1;
+    tasks[1].resource_ids = &source;
+    tasks[1].sync_start = true;
+    tasks[1].block_num = 2;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+    EXPECT_EQ(plan.batches.get(0, 0), 1U);
+    EXPECT_EQ(plan.batches.get(0, 1), 2U);
+    EXPECT_EQ(plan.batches.get(0, 2), 3U);
+    EXPECT_EQ(plan.batches.get(1, 0), 4U);
+    EXPECT_EQ(plan.batches.get(1, 1), 4U);
+    EXPECT_EQ(plan.batches.get(2, 0), 5U);
+    tasks[1].resource_count = 0;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+    EXPECT_EQ(plan.batches.get(0, 0), 0U);
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan, {.record_batches = true}));
+    EXPECT_NE(plan.batches.get(1, 0), 0U);
+    EXPECT_EQ(plan.batches.get(1, 0), plan.batches.get(1, 1));
+}
+
+TEST(CalendarResourcePlacement, VectorTailHeuristicCannotInvertResourceOrder) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {}, {2}, {1, 3}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks)
+        task.barrier_resources_available = true;
+    tasks[1].active_mask = 2;
+    tasks[1].core_type_index = 1;
+    for (auto mix : {2, 3}) {
+        tasks[mix].is_mix = true;
+        tasks[mix].active_mask = 7;
+        tasks[mix].subtask_count = 3;
+    }
+    tasks[2].block_num = 2;
+    const int32_t tail = 1;
+    tasks[2].resource_count = 1;
+    tasks[2].resource_ids = &tail;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+    EXPECT_LT(plan.batches.get(1, 0), plan.batches.get(2, 0));
+    EXPECT_EQ(plan.batches.get(2, 0), plan.batches.get(2, 1));
+}
+
+TEST(CalendarResourcePlacement, LongChainDoesNotNeedRecursivePredecessorWalks) {
+    constexpr int32_t count = 4096;
+    const std::vector<std::vector<int32_t>> fanins(count);
+    auto tasks = cube_tasks(fanins);
+    std::vector<int32_t> parents(count);
+    std::vector<CalendarRowCost> costs(count);
+    for (int32_t id = 1; id < count; ++id) {
+        parents[id] = id - 1;
+        tasks[id].resource_count = 1;
+        tasks[id].resource_ids = &parents[id];
+        costs[id].occupancy_cycles = id + 1;
+    }
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 1, costs, &plan));
+    ASSERT_EQ(plan.rows.size(), tasks.size());
+    for (uint32_t id = 0; id < tasks.size(); ++id)
+        EXPECT_EQ(percounter_order_task_id(plan.rows[id].entry), id);
+}
+
+TEST(CalendarResourcePlacement, OrdinaryOversizedWavesReuseLanesButCohortsCannot) {
+    for (const auto mask : {1U, 2U, 7U}) {
+        for (const int blocks : mask == 2 ? std::vector<int>{64, 65, 128} : std::vector<int>{33}) {
+            const std::vector<std::vector<int32_t>> fanins(2);
+            auto tasks = cube_tasks(fanins);
+            for (auto &task : tasks) {
+                task.active_mask = mask;
+                task.core_type_index = mask == 2;
+                task.is_mix = mask == 7;
+                task.subtask_count = __builtin_popcount(mask);
+            }
+            const int32_t source = 0;
+            tasks[0].block_num = blocks;
+            tasks[1].resource_count = 1;
+            tasks[1].resource_ids = &source;
+            tasks[1].block_num = 8;
+            CalendarPlan plan;
+            ASSERT_TRUE(build_static_calendar(tasks, 32, {}, &plan));
+            EXPECT_LT(plan.batches.get(0, blocks - 1), plan.batches.get(1, 0));
+            EXPECT_EQ(plan.rows.size(), (blocks + 8) * tasks[0].subtask_count);
+            tasks[0].sync_start = true;
+            EXPECT_EQ(build_static_calendar(tasks, 32, {}, &plan), blocks == 64);
+        }
+    }
+}
+
+TEST(CalendarResourcePlacement, SharedDiamondLeavesSeventyOneDistinctAivs) {
+    const std::vector<std::vector<int32_t>> fanins(4);
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks) {
+        task.active_mask = 2;
+        task.core_type_index = 1;
+    }
+    tasks[0].block_num = 71;
+    tasks[0].sync_start = true;
+    const int32_t source = 0;
+    for (auto child : {1, 2}) {
+        tasks[child].resource_count = 1;
+        tasks[child].resource_ids = &source;
+    }
+    const int32_t shared[] = {1, 2};
+    tasks[3].resource_count = 2;
+    tasks[3].resource_ids = shared;
+    std::vector<CalendarRowCost> costs(74, {1});
+    costs.back().occupancy_cycles = 500;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 36, costs, &plan));
+    EXPECT_EQ(percounter_order_task_id(plan.rows.front().entry), 3U);
+    for (uint32_t lane = 37; lane < 108; ++lane) {
+        ASSERT_LT(plan.indices[lane], plan.indices[lane + 1]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[lane]].entry), 0U);
+    }
+}
+
+TEST(CalendarColdProof, RejectsReorderedRowsEvenWhenTheirLogicalMappingIsAdjusted) {
+    CalendarPhase phase;
+    phase.fanins.resize(2);
+    phase.tasks = cube_tasks(phase.fanins);
+    const int32_t parent = 0;
+    phase.tasks[1].resource_ids = &parent;
+    phase.tasks[1].resource_count = 1;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 1, prepared));
+    std::swap(plan.rows[0], plan.rows[1]);
+    std::swap(plan.logical_row_by_packed[0], plan.logical_row_by_packed[1]);
+    range_calendar_detail::PreparedRangeTemplate range;
+    EXPECT_FALSE(prepare_range_template(phase, plan, 1, range));
+}
+
+TEST(CalendarColdProof, ChecksPublicationPrefixesEvenWithoutResourceEdges) {
+    CalendarPhase phase;
+    phase.fanins.resize(2);
+    phase.tasks = cube_tasks(phase.fanins);
+    CalendarPort receive{.round = 9, .role = CalendarPortRole::Receive, .block_count = 1};
+    CalendarPort publish{.round = 10, .role = CalendarPortRole::Publish, .block_count = 1};
+    phase.tasks[0].ports = &receive;
+    phase.tasks[1].ports = &publish;
+    phase.tasks[0].port_count = phase.tasks[1].port_count = 1;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 1, prepared));
+    publish.round = 7;
+    range_calendar_detail::PreparedRangeTemplate range;
+    EXPECT_FALSE(prepare_range_template(phase, plan, 1, range));
+}
+
+TEST(CalendarColdProof, EqualBatchRequiresPublicationBeforeBlocking) {
+    CalendarPhase phase;
+    phase.fanins.resize(1);
+    phase.tasks = cube_tasks(phase.fanins);
+    CalendarPort ports[] = {
+        {.round = 1, .role = CalendarPortRole::FusedPublish, .block_count = 2},
+        {.round = 1, .role = CalendarPortRole::Receive, .block_count = 2}
+    };
+    auto &task = phase.tasks[0];
+    task.ports = ports;
+    task.port_count = 2;
+    task.block_num = 2;
+    task.sync_start = true;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 2, {}, &plan));
+    range_calendar_detail::PreparedRangeTemplate range;
+    ASSERT_TRUE(prepare_range_template(phase, plan, 2, range));
+    ports[0].role = CalendarPortRole::Publish;
+    EXPECT_FALSE(prepare_range_template(phase, plan, 2, range));
 }
 
 TEST(CalendarPhases, TimingTagsDoNotSelectCounterWaits) {
@@ -647,6 +959,51 @@ bool prepare_waves(
     return evaluate_calendar_protocol(phase, clusters, plan, {}, {}, &cycles, true, &prepared) && cycles != 0;
 }
 
+TEST(CalendarColdProof, MatchesVectorAndCubeExitRelaySlots) {
+    for (bool cube : {false, true}) {
+        auto phase = cube ? wave_phase({cube_wave(2), vector_wave(2, {0}), cube_wave(2, {1})}) :
+                            wave_phase({vector_wave(4), cube_wave(1, {0}), vector_wave(4, {1})});
+        phase.tasks[1].barrier_resources_available = false;
+        PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_waves(phase, 2, prepared, {.record_batches = true}));
+        const auto &partial = prepared.layout.partial;
+        EXPECT_TRUE(std::any_of(partial.begin(), partial.end(), [](const auto &row) {
+            return row.relay_token;
+        }));
+    }
+}
+
+TEST(CalendarColdProof, CollectAllowsCubesToObserveTheOriginalRelease) {
+    auto phase = wave_phase(
+        {mix_wave(3, {}, true), vector_wave(5, {0}), vector_wave(2, {1}), cube_wave(2, {2}), vector_wave(1, {3}),
+         cube_wave(1, {1}), vector_wave(1, {2, 5}), mix_wave(3, {2, 4, 6})}
+    );
+    PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_waves(phase, 3, prepared, {.stable_mix_blocks = true, .record_batches = true}));
+    ASSERT_EQ(prepared.layout.collect_mask.size(), phase.tasks.size());
+    EXPECT_NE(prepared.layout.collect_mask[3], 0U);
+}
+
+TEST(CalendarColdProof, RejectsUnsettledProtectedPrefixesOnly) {
+    for (bool predicate : {false, true}) {
+        auto phase = wave_phase({vector_wave(1), cube_wave(1), cube_wave(1)});
+        const int32_t source = 1;
+        phase.tasks[2].resource_count = 1;
+        phase.tasks[2].resource_ids = &source;
+        phase.tasks[0].has_predicate = predicate;
+        phase.tasks[0].may_defer = !predicate;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+        PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 1, prepared));
+        phase.tasks[1].has_predicate = predicate;
+        phase.tasks[1].may_defer = !predicate;
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+        PreparedOrdinaryCalendar invalid;
+        EXPECT_FALSE(prepare_ordinary_calendar(phase, plan, 1, invalid));
+    }
+}
+
 // Place consecutive blocks starting at the given cluster (Cube/MIX) or Vector index.
 // These tests need a specific lane order independent of planner heuristics.
 bool prepare_fixed_waves(
@@ -674,6 +1031,21 @@ bool prepare_fixed_waves(
     return calendar_detail::pack(state, phase.tasks, shape.row_count, &plan) &&
            prepare_ordinary_calendar(phase, plan, clusters, prepared) &&
            evaluate_calendar_protocol(phase, clusters, plan, {}, {}, &cycles, true, &prepared) && cycles != 0;
+}
+
+TEST(CalendarProgress, HotCandidateCannotPutAnUnsettledConsumerBeforeAPublisher) {
+    for (bool predicate : {false, true}) {
+        auto phase = wave_phase({cube_wave(1), vector_wave(1, {0}), vector_wave(1)});
+        phase.tasks[0].may_defer = !predicate;
+        phase.tasks[0].has_predicate = predicate;
+        phase.contract.communication.push_back({2, {{1, CalendarPortRole::Publish, 0, 1, 1, 1, 3, 2}}});
+        ASSERT_TRUE(bind_calendar_contract(phase.tasks, phase.contract));
+        // A different lane leaves the publisher independent of the consumer's wait.
+        PreparedOrdinaryCalendar separate;
+        EXPECT_TRUE(prepare_fixed_waves(phase, 1, {0, 0, 1}, separate));
+        PreparedOrdinaryCalendar blocked;
+        EXPECT_FALSE(prepare_fixed_waves(phase, 1, {0, 0, 0}, blocked));
+    }
 }
 
 TEST(CalendarPhases, LocalJoinOrdinalsRelocateOnlyWhenStoredInTheTable) {
@@ -2430,6 +2802,37 @@ TEST(CalendarPhases, MovesBothParallelTasksWhenOnlyTheirJointMoveShortensThePhas
     EXPECT_EQ(phases[3].invocation, 1);
 }
 
+inline bool valid_group_membership(
+    const std::vector<TaskInput> &outer, const std::vector<uint32_t> &initial,
+    const std::vector<uint32_t> &dependency_phases, const std::vector<uint32_t> &slots,
+    const std::vector<uint32_t> &candidate
+) {
+    if (candidate.size() != outer.size()) return false;
+    for (size_t id = 0; id < outer.size(); ++id) {
+        const auto pos = candidate[id];
+        if (initial[id] == UINT32_MAX) {
+            if (pos != UINT32_MAX) return false;
+        } else if (!std::binary_search(slots.begin(), slots.end(), pos) ||
+                   (!outer[id].can_move_between_phases() && pos != initial[id])) {
+            return false;
+        }
+    }
+    const auto phase = [&](size_t id) {
+        return candidate[id] == UINT32_MAX ? dependency_phases[id] : candidate[id];
+    };
+    for (size_t id = 0; id < outer.size(); ++id) {
+        for (int32_t e = 0; e < outer[id].resource_count; ++e)
+            if (phase(outer[id].resource_ids[e]) != phase(id)) return false;
+        for (int32_t e = 0; e < outer[id].fanin_count; ++e) {
+            const auto producer = outer[id].fanin_ids[e];
+            if (producer < 0 || static_cast<size_t>(producer) >= id ||
+                (phase(producer) > phase(id) && !outer[id].inline_completed))
+                return false;
+        }
+    }
+    return true;
+}
+
 TEST(CalendarPhases, ExternalOrderingAnchorsKeepTheirSubmittedGraphPhase) {
     using namespace calendar_phase_detail;
     HostGraphTemplate body;
@@ -2988,7 +3391,7 @@ TEST(CalendarPhases, OuterCalendarTrainingPublishesCompletePhaseSkeletonWith129O
     training.cache = cache;
     training.outer_hash = 0x1234ULL;
     training.cluster_count = 1;
-    training.copy_outer_graph(outer, graph_plan, phases);
+    ASSERT_TRUE(training.copy_outer_graph(outer, {}, graph_plan, phases));
     std::vector<std::vector<CalendarTiming>> timings(ordinary_count, std::vector<CalendarTiming>(1));
     std::vector<const void *> timing_ptrs;
     for (size_t s = 0; s < ordinary_count; ++s) {
@@ -4775,6 +5178,68 @@ TEST(CalendarPhases, BoundedScratchPoolReusesSlotsAndDropsOverflowWithoutThrowin
             if (slot) ++post_occupied;
         EXPECT_LE(post_occupied, 4U);
         EXPECT_GT(post_occupied, 0U);
+    }
+}
+
+TEST(CalendarPhases, GroupChecksEveryMemberBeyondSixteenRanks) {
+    using calendar_group::PacketHeader;
+    constexpr uint32_t kRanks = 20;
+    bool corrupt_last = false;
+    CalendarPhaseGroup group{};
+    group.group_id = 77;
+    group.size = kRanks;
+    group.context = &corrupt_last;
+    group.allgather = [](void *context, const void *local, size_t bytes, void *peers, size_t peer_bytes) {
+        if (bytes != sizeof(PacketHeader) || peer_bytes != kRanks * bytes) return -1;
+        auto *headers = static_cast<PacketHeader *>(peers);
+        for (uint32_t r = 0; r < kRanks; ++r) {
+            headers[r] = *static_cast<const PacketHeader *>(local);
+            headers[r].rank = r;
+        }
+        if (*static_cast<bool *>(context)) ++headers[kRanks - 1].version;
+        return 0;
+    };
+    group.gather = [](void *, const void *local, size_t bytes, void *peers, size_t peer_bytes) {
+        if (bytes != 1 || peer_bytes != kRanks) return -1;
+        std::memset(peers, *static_cast<const uint8_t *>(local), peer_bytes);
+        return 0;
+    };
+    std::vector<PacketHeader> headers;
+    std::vector<uint8_t> payload;
+    size_t stride = 0;
+    ASSERT_TRUE(calendar_group::gather_packet(group, 1, {42}, headers, payload, stride));
+    EXPECT_EQ(payload, std::vector<uint8_t>(kRanks, 42));
+    corrupt_last = true;
+    EXPECT_FALSE(calendar_group::gather_packet(group, 1, {42}, headers, payload, stride));
+}
+
+TEST(CalendarPhases, ZeroGraphOwnsPortsAndRemapsResourcePredecessors) {
+    for (bool folded : {false, true}) {
+        const std::vector<std::vector<int32_t>> fanins(3);
+        auto tasks = cube_tasks(fanins);
+        tasks[0].inline_completed = folded;
+        int32_t producer = 1;
+        tasks[2].resource_count = 1;
+        tasks[2].resource_ids = &producer;
+        CalendarPort port{.round = 9, .role = CalendarPortRole::Publish, .block_count = 1};
+        tasks[1].ports = &port;
+        tasks[1].port_count = 1;
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        const auto &phase = phases.front();
+        const int32_t local = folded ? 0 : 1;
+        ASSERT_EQ(phase.contract.resources.size(), 1U);
+        ASSERT_EQ(phase.contract.communication.size(), 1U);
+        EXPECT_TRUE(phase.tasks[local].protects_resources);
+        ASSERT_EQ(phase.tasks[local].port_count, 1U);
+        EXPECT_EQ(phase.tasks[local].ports, phase.contract.communication.front().ports.data());
+        EXPECT_EQ(phase.tasks[local].ports[0].round, 9U);
+        const auto &consumer = phase.tasks[local + 1];
+        ASSERT_EQ(consumer.resource_count, 1);
+        EXPECT_EQ(consumer.resource_ids, phase.contract.resources.front().predecessors.data());
+        EXPECT_EQ(consumer.resource_ids[0], local);
     }
 }
 

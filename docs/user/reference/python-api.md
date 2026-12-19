@@ -434,7 +434,7 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | Method | Notes |
 | ------ | ----- |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
-| `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int]) -> TaskHandle` | Submits one group DAG node and returns its opaque handle |
+| `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int], ccu_bindings=None, calendar_group=None) -> TaskHandle` | For [controlled A5 groups](../../worker-manager.md#controlled-calendar-groups), pass one handle or a list in `workers` order. |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |

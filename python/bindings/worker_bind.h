@@ -135,6 +135,25 @@ make_callable_identity(nb::bytes digest, const std::string &kind, const std::str
     return out;
 }
 
+inline std::optional<CalendarGroupSpec> parse_calendar_group(nb::object value) {
+    if (value.is_none()) return std::nullopt;
+    auto fields = nb::cast<nb::dict>(value);
+    const bool has_samples = fields.contains("samples");
+    if (nb::len(fields) != (has_samples ? 7u : 6u)) throw std::invalid_argument("invalid Calendar group fields");
+    CalendarGroupSpec spec{};
+    if (has_samples) spec.samples = nb::cast<uint32_t>(fields["samples"]);
+    spec.version = nb::cast<uint32_t>(fields["version"]);
+    spec.workers = nb::cast<std::vector<int32_t>>(fields["workers"]);
+    spec.domain = nb::cast<uint64_t>(fields["domain"]);
+    spec.generation = nb::cast<uint64_t>(fields["generation"]);
+    spec.completion_covers_reset = nb::cast<bool>(fields["completion_covers_reset"]);
+    using Use = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, bool, uint64_t>;
+    for (auto [owner, allocation, generation, slot, write, epoch] : nb::cast<std::vector<Use>>(fields["storage"])) {
+        spec.storage.push_back({owner, allocation, generation, slot, write, epoch});
+    }
+    return spec;
+}
+
 inline std::string bytes_from_digest_arg(nb::object digest) {
     std::string out = buffer_to_string(digest, "callable digest");
     if (out.size() != CALLABLE_HASH_DIGEST_SIZE) {
@@ -469,15 +488,21 @@ inline void bind_worker(nb::module_ &m) {
             "submit_next_level_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const std::vector<TaskArgs> &args_list, const CallConfig &config, const std::vector<int32_t> &worker_ids,
-               const std::vector<std::vector<int32_t>> &eligible_worker_ids, nb::object remote_sidecars) -> TaskHandle {
+               const std::vector<std::vector<int32_t>> &eligible_worker_ids, nb::object remote_sidecars,
+               nb::object calendar_group, const std::vector<nb::bytes> &member_digests) -> TaskHandle {
+                std::vector<CallableIdentity> members;
+                for (const auto &entry : member_digests)
+                    members.push_back(make_callable_identity(entry, kind, target_namespace));
                 return self.submit_next_level_group(
                     make_callable_identity(digest, kind, target_namespace), args_list, config, worker_ids,
-                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars)
+                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars),
+                    parse_calendar_group(calendar_group), std::move(members)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args_list"), nb::arg("config"),
             nb::arg("workers"), nb::arg("eligible_worker_ids") = std::vector<std::vector<int32_t>>{},
-            nb::arg("remote_sidecars") = nb::none(),
+            nb::arg("remote_sidecars") = nb::none(), nb::arg("calendar_group") = nb::none(),
+            nb::arg("member_digests") = std::vector<nb::bytes>{},
             "Submit a group of NEXT_LEVEL tasks by registered callable digest. "
             "workers= selects one exact stable NEXT_LEVEL worker id per member."
         )
@@ -1218,6 +1243,8 @@ inline void bind_worker(nb::module_ &m) {
     entry_offsets["admissible_run_resource_sets"] =
         static_cast<uint64_t>(offsetof(MailboxRunEntry, admissible_run_resource_sets));
     entry_offsets["observation_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, observation_requested));
+    entry_offsets["calendar"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, calendar));
+    entry_offsets["calendar_bytes"] = static_cast<uint64_t>(sizeof(CalendarPermit));
     entry_offsets["peer_cancel_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, peer_cancel_requested));
     entry_offsets["prepare_ordered"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, prepare_ordered));
     entry_offsets["enqueue_before_success"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, enqueue_before_success));

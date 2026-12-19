@@ -120,6 +120,7 @@ nav:
       - HBG host data access: hbg-host-data-access.md
       - Orchestrator: orchestrator.md
       - Scheduler: scheduler.md
+      - A5 HBG Calendar progress: a5-calendar-progress.md
       - Historical A5 HBG Resident Walkthrough:
           - Execution flow: zh-cn/a5-hbg-aicore-walkthrough/README.md
           - Structure scopes: zh-cn/a5-hbg-aicore-walkthrough/00-data-structure-scopes.md

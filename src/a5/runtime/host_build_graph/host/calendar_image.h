@@ -37,6 +37,8 @@ struct RangeCalendarInput {
     // may read existing live templates for this bind, but must not write back
     // into phase_templates or admit full range_images.
     bool cacheable{true};
+    const char *status{"HIT"};
+    bool controlled{false};
 };
 
 struct RangeCalendarImage {

@@ -835,6 +835,8 @@ def test_a_worker_above_l3_can_never_carry_device_ids():
 
 
 class _FakeChipRun:
+    _calendar_reclaim_required = False
+
     def __init__(self, lane, submission) -> None:
         self._lane = lane
         self.submission = submission
@@ -1928,6 +1930,88 @@ def test_two_frame_hbg_prepares_already_staged_successor_after_active_claim():
         harness.wait_state(1, worker_mod._TASK_DONE)
     finally:
         harness.close()
+
+
+def test_two_frame_calendar_wait_reclaims_ended_output_before_group_activation(monkeypatch):
+    local, peer = (_TwoFrameLoopHarness(chip_runtime="host_build_graph") for _ in range(2))
+    lane = local.cw
+    ended = threading.Event()
+    parked = threading.Event()
+    output = bytearray(4)
+    prepare, progress, finish = lane._prepare, lane._progress, _FakeChipRun._raise_if_failed
+
+    def prepare_with_one_counter(run):
+        if run.submission.slot_id == 1 and not lane.finalized[0].is_set():
+            parked.set()
+            return
+        prepare(run)
+
+    def retire_execution(run):
+        if run.submission.slot_id != 0:
+            return progress(run)
+        if not lane.completed[0].is_set():
+            return False
+        if not ended.is_set():
+            lane._runs.remove(run)
+            ended.set()
+        return True
+
+    def deliver(run):
+        if run._lane is lane and run.submission.slot_id == 0:
+            output[:] = b"done"
+            lane._finish(run)  # The only operation that returns the counter.
+        finish(run)
+
+    def predecessor(run):
+        return run._lane is lane and run.submission.slot_id == 0 and ended.is_set()
+
+    promoted = threading.Event()
+    publish = worker_mod._publish_native_promotion
+
+    def promote(entry_addr, *args):
+        published = publish(entry_addr, *args)
+        if published and entry_addr == local.mailbox_addr + local._entry_offset(1):
+            promoted.set()
+        return published
+
+    monkeypatch.setattr(worker_mod, "_publish_native_promotion", promote)
+    monkeypatch.setattr(lane, "_prepare", prepare_with_one_counter)
+    monkeypatch.setattr(lane, "_progress", retire_execution)
+    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(predecessor))
+    monkeypatch.setattr(
+        _FakeChipRun, "_calendar_reclaim_required", property(lambda run: predecessor(run) and parked.is_set())
+    )
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", deliver)
+    try:
+        local.publish(0, 1)
+        local.start()
+        peer.start()
+        assert lane.launched[0].wait(5)
+        local.publish(1, 2, state=worker_mod._ACTIVE_PREPARE_READY)
+        local.wait_state(1, worker_mod._FRAME_STAGED)
+        assert local.preparation_disposition(1) == worker_mod._VALIDATED_ONLY
+        lane.completed[0].set()
+        assert parked.wait(5)
+        # No observation request for A. Wait only for B's native preparation.
+        assert promoted.wait(3)
+        assert output == b"done"
+        peer.publish(1, 2, state=worker_mod._ACTIVE_PREPARE_READY)
+        peer.wait_state(1, worker_mod._FRAME_STAGED)
+        for member in (local, peer):
+            assert member.preparation_disposition(1) == worker_mod._NATIVE_PREPARED
+            assert not member.cw.launched[1].is_set()
+        for member in (local, peer):
+            _mailbox_store_i32(member.state_addr(1), worker_mod._ACTIVATE)
+        for member in (local, peer):
+            assert member.cw.launched[1].wait(5)
+            member.cw.completed[1].set()
+            member.wait_state(1, worker_mod._TASK_DONE)
+            assert member.cw.events.count(("launch", 1)) == 1
+    finally:
+        for member in (peer, local):
+            member.cw.completed[0].set()
+            member.cw.completed[1].set()
+            member.close()
 
 
 def test_two_frame_observation_does_not_preempt_a_published_successor(monkeypatch):

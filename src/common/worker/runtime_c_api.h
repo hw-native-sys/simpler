@@ -70,6 +70,7 @@
 
 #include "device_memory_info.h"
 #include "../runtime_status/error_codes.h"
+#include "../platform/include/common/calendar_phase_exchange.h"
 #include "../platform/include/common/calendar_start_gate.h"
 
 // Worker capacities and per-run options are defined in task_interface/call_config.h.
@@ -1122,6 +1123,14 @@ typedef struct CalendarStartGate {
 int simpler_prepare_run_with_calendar_start_gate(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor, const CalendarStartGate *gate
+);
+
+/** Prepare a controlled Calendar member without authorizing its launch.
+ *  The group is borrowed until this synchronous prepare returns.
+ */
+int simpler_prepare_run_with_calendar_group(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls

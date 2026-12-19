@@ -2118,6 +2118,14 @@ public:
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         return scheduler_state_storage_[slot].execution.host;
     }
+    size_t sample_bytes() const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return calendar_sample_bytes_;
+    }
+    size_t sample_peak() const {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return calendar_sample_peak_;
+    }
     size_t retired_pinned_count() const {
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         return retired_pinned_host_storage_.size();
@@ -2436,6 +2444,89 @@ TEST_F(NativeAdmissionTest, PinnedSchedulerHostAllocAndFreeDoubleFaultRetainsFor
         EXPECT_EQ(runner.retired_pinned_count(), 0U);
         EXPECT_EQ(control().live_host_allocations, 0U);
     }
+}
+
+TEST_F(NativeAdmissionTest, CalendarSampleBudgetIncludesPaddingAndOutstandingOwners) {
+    PinnedSchedulerRunner runner;
+    void *device = nullptr, *host = nullptr;
+    auto acquire = [&](size_t bytes, std::shared_ptr<void> *sample) {
+        return runner.acquire_scheduler_state_storage(
+            0, bytes, 128, &device, &host, SchedulerStorageKind::Execution, sample
+        );
+    };
+    ASSERT_EQ(acquire(4096, nullptr), 0);
+    void *baseline = device;
+    auto *image = static_cast<unsigned char *>(host);
+    image[0] = 123;
+    EXPECT_EQ(runner.sample_bytes(), 0u);
+    std::shared_ptr<void> first, second, denied;
+    ASSERT_EQ(acquire(256, &first), 0);
+    ASSERT_NE(first, nullptr);
+    const auto block = control().allocated_device_blocks.back();
+    ASSERT_EQ(block.second, 256u + 127);
+    EXPECT_EQ(runner.sample_bytes(), block.second);
+    ASSERT_EQ(acquire(512, &second), 0);
+    ASSERT_NE(second, nullptr);
+    const size_t total = block.second + 512 + 127;
+    EXPECT_EQ(runner.sample_bytes(), total);
+    EXPECT_EQ(runner.sample_peak(), total);
+
+    // One extra byte of alignment slack would put this runner over budget.
+    const auto allocations = control().allocations;
+    const auto host_allocations = control().host_allocations;
+    EXPECT_EQ(acquire(128 * 1024 * 1024 - total - 126, &denied), -1);
+    EXPECT_EQ(device, nullptr);
+    EXPECT_EQ(host, nullptr);
+    EXPECT_EQ(denied, nullptr);
+    EXPECT_EQ(control().allocations, allocations);
+    EXPECT_EQ(control().host_allocations, host_allocations);
+    ASSERT_EQ(acquire(4096, nullptr), 0);
+    EXPECT_EQ(device, baseline);
+    ASSERT_EQ(host, image);
+    EXPECT_EQ(image[0], 123);
+    ASSERT_EQ(runner.reclaim_prepared(), 0);
+    EXPECT_EQ(runner.sample_bytes(), total);
+
+    first.reset();
+    control().selected_free = block.first;
+    control().selected_free_rc = -4412;
+    EXPECT_EQ(runner.reclaim_prepared(), -4412);
+    EXPECT_EQ(runner.sample_bytes(), total);
+    control().selected_free_rc = 0;
+    EXPECT_EQ(runner.reclaim_prepared(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2u);
+    EXPECT_EQ(runner.sample_bytes(), total - block.second);
+    EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.sample_bytes(), total - block.second);
+    second.reset();
+    ASSERT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(runner.sample_bytes(), 0u);
+    EXPECT_EQ(runner.sample_peak(), total);
+}
+
+TEST_F(NativeAdmissionTest, FailedCalendarSampleAllocationWithStorageStaysChargedUntilFree) {
+    PinnedSchedulerRunner runner;
+    void *device = nullptr, *host = nullptr;
+    std::shared_ptr<void> sample;
+    control().fail_allocation = control().allocations + 1;
+    control().allocation_failure_with_storage = true;
+    ASSERT_NE(
+        runner.acquire_scheduler_state_storage(0, 256, 128, &device, &host, SchedulerStorageKind::Execution, &sample), 0
+    );
+    EXPECT_EQ(sample, nullptr);
+    EXPECT_EQ(device, nullptr);
+    EXPECT_EQ(host, nullptr);
+    EXPECT_EQ(runner.sample_bytes(), 256u + 127);
+    ASSERT_FALSE(control().allocated_device_blocks.empty());
+    control().selected_free = control().allocated_device_blocks.back().first;
+    control().selected_free_rc = -4413;
+    EXPECT_EQ(runner.reclaim_prepared(), -4413);
+    EXPECT_EQ(runner.sample_bytes(), 256u + 127);
+    control().selected_free_rc = 0;
+    EXPECT_EQ(runner.reclaim_prepared(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2u);
+    EXPECT_EQ(runner.sample_bytes(), 0u);
+    EXPECT_EQ(runner.finalize(), 0);
 }
 
 TEST_F(NativeAdmissionTest, PinnedUpgradeRollbackPreservesUnpinnedHostOnSampleDeviceFailure) {

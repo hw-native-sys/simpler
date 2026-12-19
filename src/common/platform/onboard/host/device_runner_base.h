@@ -3012,6 +3012,8 @@ protected:
         bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
         std::shared_ptr<void> graph_config_structures;
+        // Exact group registration survives opt-out. It cannot supply PGO plans.
+        std::shared_ptr<void> calendar_group;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -3312,6 +3314,16 @@ protected:
     mutable std::mutex prepared_storage_mutex_;
     std::vector<PreparedRunResources::RetiredRegion> retired_prepared_regions_;
     std::vector<std::shared_ptr<RetainedSchedulerStorage>> retired_prepared_schedulers_;
+    // Optional Calendar feedback owns a private execution image. Account for
+    // its raw allocation until successful release or a confirmed device reset.
+    struct CalendarSampleStorage {
+        std::shared_ptr<RetainedSchedulerStorage> storage;
+        size_t bytes;
+    };
+    static constexpr size_t calendar_sample_limit = 128 * 1024 * 1024;
+    std::vector<CalendarSampleStorage> calendar_samples_;
+    size_t calendar_sample_bytes_{0};
+    size_t calendar_sample_peak_{0};
     std::vector<std::shared_ptr<AlignedImageStorage>> retired_pinned_host_storage_;
     // Unsettled uses retain their backing even if the execution owner disappears.
     std::vector<std::shared_ptr<PreparedRunUse>> prepared_uses_;

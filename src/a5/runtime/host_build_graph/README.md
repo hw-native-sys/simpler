@@ -87,9 +87,19 @@ After sampling, the Host can move ordinary tasks within their legal
 dependency windows when the calendar predicts a shorter combined duration.
 Each local search pass budgets actual phase recomputations, including the
 origin and destination, and bounds paired-candidate checks independently.
-The Host caches independent placements by outer DAG
-signature and collective placements by signature and participant group ID.
-Collective choices never replace the independent placement.
+The Host caches placements by outer DAG signature. A non-null `phase_group`
+preserves phase boundaries. Otherwise, even multi-rank calls may move
+ordinary tasks across phases. Each rank chooses its own layout per phase.
+Only controlled groups exchange declarations and verify the common
+[communication progress contract](../../../../docs/a5-calendar-progress.md).
+The contract uses one scoped `CalendarPortRole` per port. A new composition
+or private proof miss triggers a group route check. Each rank retains its
+own fixed-boundary outer plans and Graph buckets independently. For a
+repeated cold Graph, all occurrences share one plan and only the last
+occurrence collects a sample. Changing a Graph bucket leaves other
+buckets warm. With caching enabled, all PGO modes reuse existing
+phase plans. A miss in `graph_only` mode stores a static ordinary plan. A proof hit still needs new storage leases and launch permits.
+The DFX reference rules below also apply to controlled buckets.
 Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
 for a remote signal, including tasks recorded inside a Graph. Mark both ends
 when the local DAG cannot express their ordering. In a phase with an anchor,
@@ -438,6 +448,10 @@ same buckets. Both scopes reuse the static plans without sampling or training
 as long as the entries remain cached. To train a fresh plan, use a new bucket
 for that scope.
 
+Controlled groups also check resource edges, communication ports and Graph
+buckets before reuse. If no publication matches on every rank, the group
+validates the communication contract again.
+
 The first run of a cold bucket executes a calendar generated from the submitted
 DAG and execution shapes. When training is enabled, sampled rows record
 kernel start, output barrier completion, defer registration, and defer
@@ -512,6 +526,11 @@ and patches argument replica addresses there. `bind_range_calendar_to_buffer`
 binds the current notification leases, waits and dispatch addresses directly
 in that buffer. The cached bytes and patch tables remain unchanged.
 
+Controlled groups use zero, one (default) or three samples. With three,
+each rank selects the observation with the lowest maximum latency for
+each synchronous cohort, breaking ties by total latency. A candidate
+must also match or beat the initial plan on every complete sample.
+
 A repeated Graph bucket in the same submission samples its last matching
 invocation.
 
@@ -547,6 +566,14 @@ in logs. `REUSE` denotes an in-flight initial plan. `STORE` records publication
 of a trained plan or a `"default"` pure-Graph outer skeleton. A static
 miss in a scope with training disabled publishes immediately, so the next
 lookup can log `HIT` without an intervening `STORE`.
+
+For controlled groups, distinguish the proof result from each phase's
+`status` and `sample`. `BUILD`, `REUSE`, `TRAIN` and `HIT` describe the
+phase plan. `BYPASS` indicates a policy rebuild and `BUDGET` indicates
+memory pressure. The probe line reports why the proof missed. Controlled
+payload storage is limited to 256 MiB per worker process and private
+sample HBM to 128 MiB per runner. A declined sample leaves the certified
+table in place. See the [admission and memory accounting rules](../../../../docs/a5-calendar-progress.md#retained-memory).
 
 Chip Swimlane is a separate diagnostic stream. It can display actual kernel runs
 and scheduler events for all invocations, including the rows for which online

@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include "host_build_graph/host/calendar_contract.h"
+
 #include <stdint.h>
 
 #include <optional>
@@ -47,6 +49,12 @@
 // host/orchestrator.h. Both agree on the first field, which is what makes
 // the partial definition well-defined.
 struct OrchContext;
+
+constexpr uint32_t ORCH_ABI_VERSION = 2;
+constexpr uint32_t ORCH_CALENDAR_RESOURCES = 1;
+constexpr uint32_t ORCH_CALENDAR_PORTS = 2;
+constexpr uint32_t ORCH_CALENDAR_CAPABILITIES = ORCH_CALENDAR_RESOURCES | ORCH_CALENDAR_PORTS;
+using OrchCheckAbi = bool (*)(uint32_t version, uint32_t bytes, uint32_t capabilities);
 
 struct OrchOps {
     TaskOutputTensors (*submit_task)(OrchContext *ctx, const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
@@ -105,4 +113,10 @@ struct OrchOps {
     void (*graph_record_wait)(OrchContext *ctx);
     // Set for schedulers that validate Graph structure across binds.
     bool (*retain_graph_config_id)(OrchContext *ctx){nullptr};
+    TaskOutputTensors (*submit_task_with_resource_deps)(
+        OrchContext *, const MixedKernels &, const CoreTaskArgs &, const TaskId *, uint32_t
+    ){nullptr};
+    void (*register_communication)(OrchContext *, TaskId, const CalendarPort *, uint32_t){nullptr};
+    uint32_t (*calendar_rank)(OrchContext *){nullptr};
+    uint32_t (*calendar_size)(OrchContext *){nullptr};
 };

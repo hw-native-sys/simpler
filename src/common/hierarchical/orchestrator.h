@@ -58,6 +58,11 @@
 
 class WorkerManager;
 
+struct CalendarSubmission {
+    std::shared_ptr<CalendarAttempt> attempt;
+    std::vector<CallableIdentity> callables;
+};
+
 // ---------------------------------------------------------------------------
 // TaskHandle — run-scoped producer handle
 // ---------------------------------------------------------------------------
@@ -153,7 +158,8 @@ public:
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, const std::vector<TaskArgs> &args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
-        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}
+        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {},
+        const std::optional<CalendarGroupSpec> &calendar = {}, std::vector<CallableIdentity> members = {}
     );
 
     // Submit a SUB task by registered callable identity.
@@ -476,12 +482,14 @@ private:
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
+        CalendarSubmission calendar = {}
     );
     SubmitResult build_task_slot(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
         const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+        CalendarSubmission calendar
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.

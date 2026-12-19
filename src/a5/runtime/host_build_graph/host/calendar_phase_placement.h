@@ -24,26 +24,48 @@ namespace simpler::percounter::calendar_phase_detail {
 
 inline constexpr uint64_t INVALID_PHASE_SCORE = UINT64_MAX / 4;
 
-inline void apply_ordinary_placement(
+inline bool apply_ordinary_placement(
     const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions, std::vector<CalendarPhase> &phases
 ) {
-    if (positions.empty()) return;
+    if (positions.empty()) return true;
+    if (positions.size() != outer.size()) return false;
     std::vector<std::vector<uint32_t>> ids(phases.size());
-    for (uint32_t task = 0; task < positions.size(); ++task)
-        if (positions[task] != UINT32_MAX) ids[positions[task]].push_back(task);
+    for (uint32_t task = 0; task < positions.size(); ++task) {
+        const uint32_t slot = positions[task];
+        if (slot == UINT32_MAX) {
+            if (outer[task].graph_invocation < 0 && !outer[task].inline_completed) return false;
+            continue;
+        }
+        if (slot >= phases.size() || phases[slot].invocation >= 0 || outer[task].graph_invocation >= 0 ||
+            outer[task].inline_completed)
+            return false;
+        ids[slot].push_back(task);
+    }
     std::vector<int32_t> local_ids(outer.size(), -1);
     std::vector<CalendarPhase> replanned;
     replanned.reserve(phases.size());
     for (size_t phase = 0; phase < phases.size(); ++phase) {
         if (phases[phase].invocation >= 0) {
-            replanned.push_back(std::move(phases[phase]));
+            // Delay moving graph buffers until every resource edge has been remapped.
+            replanned.emplace_back().invocation = phases[phase].invocation;
         } else if (!ids[phase].empty()) {
             const bool handoffs = phases[phase].allow_cross_group_handoffs;
-            append_ordinary_phase(outer, std::move(ids[phase]), local_ids, replanned, phases[phase].phase_exit_sync);
+            if (!append_ordinary_phase(
+                    outer, std::move(ids[phase]), local_ids, replanned, phases[phase].phase_exit_sync
+                ))
+                return false;
             replanned.back().allow_cross_group_handoffs = handoffs;
         }
     }
+    size_t next = 0;
+    for (auto &phase : replanned) {
+        if (phase.invocation < 0) continue;
+        while (phases[next].invocation < 0)
+            ++next;
+        phase = std::move(phases[next++]);
+    }
     phases = std::move(replanned);
+    return true;
 }
 
 inline uint64_t score_ordinary_phase(
@@ -60,12 +82,17 @@ inline uint64_t score_ordinary_phase(
             best = std::min(best, score);
     };
     if (trained != nullptr) consider(*trained);
+    CalendarResourceIndex resource_index;
+    if (!calendar_resource_index(phase.tasks, &resource_index)) return invalid_score;
     CalendarPlan submission;
-    if (build_static_calendar(phase.tasks, clusters, costs, &submission, {.stable_mix_blocks = true}))
+    if (build_static_calendar(
+            phase.tasks, clusters, costs, &submission, {.stable_mix_blocks = true, .resource_index = &resource_index}
+        ))
         consider(submission);
     std::vector<CalendarRowCost> weights;
     if (calendar_placement_costs(phase.tasks, clusters, costs, calendar_priority_costs, &weights)) {
-        for (const auto options : {ranked_calendar_options(), ranked_calendar_options(20000, true, 4)}) {
+        for (auto options : {ranked_calendar_options(), ranked_calendar_options(20000, true, 4)}) {
+            options.resource_index = &resource_index;
             CalendarPlan candidate;
             if (build_static_calendar(phase.tasks, clusters, weights, &candidate, options)) consider(candidate);
         }
@@ -343,7 +370,7 @@ inline std::vector<CalendarPhase> proposed_ordinary_phases(
         proposed[p].phase_exit_sync = phases[p].phase_exit_sync;
         proposed[p].allow_cross_group_handoffs = phases[p].allow_cross_group_handoffs;
     }
-    apply_ordinary_placement(outer, positions, proposed);
+    if (!apply_ordinary_placement(outer, positions, proposed)) return {};
     return proposed;
 }
 
@@ -462,7 +489,8 @@ inline void search_ordinary_placement(
         }
         if (ids.empty()) return uint64_t{0};
         std::vector<CalendarPhase> phase;
-        append_ordinary_phase(outer, std::move(ids), local_ids, phase, phases[slot].phase_exit_sync);
+        if (!append_ordinary_phase(outer, std::move(ids), local_ids, phase, phases[slot].phase_exit_sync))
+            return UINT64_MAX;
         phase.front().allow_cross_group_handoffs = phases[slot].allow_cross_group_handoffs;
         return score_ordinary_phase(phase.front(), clusters, costs);
     };
@@ -576,10 +604,10 @@ inline void OuterCalendarTraining::finish(
             placed_phases =
                 calendar_phase_detail::proposed_ordinary_phases(outer_tasks, single_rank_positions, initial_phases);
             calendar_phase_detail::OrdinaryPlacementResult candidate;
-            if (calendar_phase_detail::build_trained_ordinary_plans_for_placed_phases(
-                    initial_phases, ordinary_phase_indices, initial_plans, placed_phases, cluster_count, task_costs,
-                    outer_hash, training_start, candidate
-                )) {
+            if (!placed_phases.empty() && calendar_phase_detail::build_trained_ordinary_plans_for_placed_phases(
+                                              initial_phases, ordinary_phase_indices, initial_plans, placed_phases,
+                                              cluster_count, task_costs, outer_hash, training_start, candidate
+                                          )) {
                 placed_plans = std::move(candidate.plans);
                 total_selected_cycles = candidate.cycles;
                 any_changed = 1;

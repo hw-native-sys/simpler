@@ -484,6 +484,7 @@ class Orchestrator:
         *,
         workers: list,
         ccu_bindings=None,
+        calendar_group: dict | None = None,
     ) -> TaskHandle:
         """Submit a group of NEXT_LEVEL tasks (N TaskArgs → N worker selections, 1 DAG node).
 
@@ -496,6 +497,14 @@ class Orchestrator:
         ``ccu_bindings`` is either a common sequence of domain registration handles or
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
+        For A5 host_build_graph, ``calendar_group`` declares a version 1 controlled
+        launch. Its ``workers`` must match the ordered targets. Use positive
+        ``domain`` and ``generation`` identifiers and a ``storage`` list of
+        (physical owner, allocation, allocation generation, canonical slot,
+        writes, epoch) tuples. Use slot 0 for a whole allocation. The caller
+        must guarantee ``completion_covers_reset=True``, including peer transfers,
+        final consumers and reset visibility. Optional ``samples`` is 0, 1 or 3.
+        Pass one callable or a list in the same rank order.
         Returns one opaque ``TaskHandle`` for the group DAG node.
 
         Device-side push/notify peers belong in the same Run and should be
@@ -526,6 +535,21 @@ class Orchestrator:
                         "submit_next_level_group: workers mixes MPI group members with other workers at the "
                         "group's world size; target exactly the full MPI group or a smaller directed subset"
                     )
+        calendar_options = {}
+        member_handles = None
+        if isinstance(callable_handle, (list, tuple)):
+            if calendar_group is None or not callable_handle or len(callable_handle) != len(worker_ids):
+                raise ValueError("per-member handles require a matching calendar_group")
+            member_handles = callable_handle
+            callable_handle = member_handles[0]
+        if calendar_group is not None:
+            if list(calendar_group["workers"]) != worker_ids or len(worker_ids) < 2:
+                raise ValueError("calendar_group must match the ordered worker list")
+            if self._worker is not None:
+                runtime = self._worker._config
+                if runtime["platform"] not in ("a5", "a5sim") or runtime["runtime"] != "host_build_graph":
+                    raise ValueError("calendar_group requires A5 host_build_graph")
+            calendar_options["calendar_group"] = calendar_group
         expected_namespace = (
             None
             if isinstance(callable_handle, CallableHandle)
@@ -546,8 +570,26 @@ class Orchestrator:
             for worker_id in worker_ids:
                 self._worker._require_local_next_level_target(worker_id, api="submit_next_level_group")
         remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
+        if calendar_group is not None and (target_namespace != "LOCAL_CHIP" or any(remote_chips)):
+            raise ValueError("calendar_group requires local CHIP submissions")
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
+        member_eligibility = []
+        if member_handles is not None:
+            digests = [digest]
+            member_eligibility.append(list(eligible_worker_ids) if eligible_worker_ids else [worker_ids[0]])
+            for member, worker_id in zip(member_handles[1:], worker_ids[1:]):
+                member_digest, _, _, eligible = _require_handle(
+                    member,
+                    kind="orch.submit_next_level_group",
+                    worker=self._worker,
+                    expected_namespace="LOCAL_CHIP",
+                    config=cfg,
+                    ccu_bindings=ccu_bindings,
+                )
+                digests.append(member_digest)
+                member_eligibility.append(list(eligible) if eligible else [worker_id])
+            calendar_options["member_digests"] = digests
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
@@ -576,7 +618,7 @@ class Orchestrator:
             for c_args, remote_sidecar in zip(c_args_list, remote_sidecars):
                 if remote_sidecar.tensors or remote_sidecar.inline_payload:
                     _validate_remote_sidecar_access(c_args, remote_sidecar)
-        worker_id_sets = (
+        worker_id_sets = member_eligibility or (
             [
                 _remote_data_eligible_worker_ids(
                     remote_sidecar,
@@ -643,7 +685,15 @@ class Orchestrator:
                     worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
             return self._o.submit_next_level_group(
-                digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
+                digest,
+                kind,
+                target_namespace,
+                c_args_list,
+                cfg,
+                worker_ids,
+                worker_id_sets,
+                remote_sidecars,
+                **calendar_options,
             )
 
     def submit_sub(

@@ -39,6 +39,8 @@ void TaskSlotState::reset() {
     completion.reset();
     worker_type = WorkerType::NEXT_LEVEL;
     callable = CallableIdentity{};
+    calendar.reset();
+    member_callables.clear();
     config = CallConfig{};
     task_args.clear();
     task_args_list.clear();

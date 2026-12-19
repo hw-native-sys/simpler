@@ -30,6 +30,7 @@
 #include "common/device_phase.h"
 #include "dispatch_payload.h"
 #include "host/scheduler_notification_address.h"
+#include "host_build_graph/host/calendar_contract.h"
 #include "host_build_graph/host/control_folding.h"
 #include "host_build_graph/runtime_types.h"
 #include "scheduler/wire_types.h"
@@ -290,8 +291,17 @@ struct TaskInput {
     bool barrier_resources_available{false};
     bool may_defer{false};
     bool phase_anchor{false};
+    int32_t resource_count{0};
+    const int32_t *resource_ids{nullptr};
 
-    bool can_move_between_phases() const { return !may_defer && !phase_anchor; }
+    bool protects_resources{false};
+    uint32_t port_count{0};
+    const CalendarPort *ports{nullptr};
+
+    // The independent phase mover cannot move a resource component atomically.
+    bool can_move_between_phases() const {
+        return !may_defer && !phase_anchor && !protects_resources && resource_count == 0 && port_count == 0;
+    }
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.

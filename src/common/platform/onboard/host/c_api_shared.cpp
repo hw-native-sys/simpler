@@ -177,6 +177,7 @@ int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
     __attribute__((weak));
+int runtime_calendar_group_supported_impl(void) __attribute__((weak));
 int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
 /**
  * End the tensor bindings the bind recorded, releasing each the way its
@@ -1883,7 +1884,7 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
 static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor, bool independent_preparation,
-    const CalendarStartGate *calendar_gate = nullptr
+    const CalendarStartGate *calendar_gate = nullptr, const CalendarPhaseGroup *phase_group = nullptr
 ) {
     // One prepare owns this module's thread-local workspace and diagnostic
     // transaction until its cleanup returns, including across host callbacks.
@@ -2011,6 +2012,7 @@ static int prepare_native_run(
             runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks,
             retained_staging_bytes != nullptr ? acquire_split_staging : nullptr, feedback_mode
         );
+        state->host_api.set_calendar_phase_group(phase_group);
         state->caller_prepared = independent_preparation;
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
                                              !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
@@ -2196,6 +2198,7 @@ static int prepare_native_run(
         } else if (state->descriptor.ccu_workspace_addr != 0) {
             return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_ARGUMENT, thread_attached);
         }
+        state->host_api.set_calendar_phase_group(nullptr);
         if (calendar_gate != nullptr) {
             rc = set_run_calendar_start_gate_impl(
                 state->runtime.get(), calendar_gate->local_address, calendar_gate->config_address, calendar_gate->epoch
@@ -2286,6 +2289,18 @@ int simpler_prepare_run_with_calendar_start_gate(
     if (gate == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (set_run_calendar_start_gate_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
     return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false, gate);
+}
+
+int simpler_prepare_run_with_calendar_group(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group
+) {
+    if (group == nullptr || group->group_id == 0 || group->size < 2 || group->rank >= group->size ||
+        group->allgather == nullptr)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (runtime_calendar_group_supported_impl == nullptr || runtime_calendar_group_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false, nullptr, group);
 }
 
 int simpler_prepare_caller_run(

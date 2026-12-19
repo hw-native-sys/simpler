@@ -721,6 +721,21 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &, const Cor
     return {};
 }
 
+TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
+    const MixedKernels &, const CoreTaskArgs &, const TaskId *, uint32_t
+) {
+    if (!is_fatal())
+        report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "WSE does not support A5 Calendar resource dependencies"
+        );
+    return {};
+}
+
+void OrchestratorState::register_communication(TaskId, const CalendarPort *, uint32_t) {
+    if (!is_fatal())
+        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "WSE does not support A5 Calendar communication ports");
+}
+
 TaskOutputTensors wse::submit_placed_task(
     OrchestratorState *orch, int32_t kernel, const CoreTaskArgs &args, const DepInputs &dependencies
 ) {
