@@ -23,8 +23,9 @@ Detection / isolation procedures referenced below live in
    `-m "not sdma and not sdma_fault"`, a later step runs
    `-m "sdma and not sdma_fault"`, and a one-device step runs `-m sdma_fault`.
    `st-onboard-a5` uses `--exclude-level 4` and
-   does not exclude `sdma`. Both runtimes have a2a3 SDMA demos. Only
-   `tensormap_and_ringbuffer` has the fault-injection cases.
+   does not exclude `sdma`. On a2a3, [prepare the SDMA scenes](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
+   with `--runtime $ARGUMENTS` before requesting devices. Only
+   `tensormap_and_ringbuffer` also needs the `sdma_fault` preparation and run.
 7. **Run through `task-submit`** (§E). On a5, the underlying command excludes
    only level-4 tests, so SDMA remains in the sweep:
 
@@ -43,14 +44,19 @@ Detection / isolation procedures referenced below live in
      --pto-session-timeout <timeout> -v
    ```
 
-   On a2a3, run the SDMA demos and fault injection in separate allocations
-   after the sweep. Do not overlap these passes on the same devices.
-   [Precompile the fault and prefetch kernels](../testing/SKILL.md) before
-   reserving the device. Run the second command only for `tensormap_and_ringbuffer`.
+   After the a2a3 sweep, run the SDMA tests for the selected runtime. Use
+   `--device-num 1` for the `host_build_graph` prefetch scene or
+   `--device-num 2` for the `tensormap_and_ringbuffer` SDMA tests.
 
    ```bash
    pytest examples tests/st -m "sdma and not sdma_fault" --exclude-level 4 --platform a2a3 --runtime $ARGUMENTS \
-     --device <2 devs or $TASK_DEVICE> --pto-session-timeout <timeout> -v
+     --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
+   ```
+
+   For `tensormap_and_ringbuffer` on a2a3 only, run the fault cases next
+   in a separate allocation with `--device-num 1`.
+
+   ```bash
    pytest examples tests/st -m sdma_fault --platform a2a3 --runtime $ARGUMENTS \
      --device "$TASK_DEVICE" --pto-session-timeout <timeout> -v
    ```
