@@ -9,12 +9,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Single-card TPREFETCH_ASYNC smoke test.
 
-Exercises the runtime-injected SDMA workspace: a Worker created with
-``enable_sdma=True`` provisions the workspace once at init and injects its
-address into every kernel's GlobalContext, so the kernel obtains it via
-``get_dma_workspace(args, DMA_WORKSPACE_SDMA)`` -- no workspace is threaded as a
-user arg. A Worker without ``enable_sdma`` creates no SDMA streams and its
-kernels read a zero workspace address.
+The runtime provisions the SDMA workspace at init and publishes its address
+in GlobalContext for ``get_dma_workspace(args, DMA_WORKSPACE_SDMA)``.
 The kernel prefetches ``in`` into L2, waits on the returned event, then copies
 ``in`` to ``out``.
 
@@ -54,9 +50,7 @@ class TestPrefetchAsyncDemo(SceneTestCase):
         "orchestration": {
             "source": "kernels/orchestration/prefetch_async_orch.cpp",
             "function_name": "prefetch_async_orchestration",
-            # in (IN), out (OUT) — the SDMA workspace is injected into every
-            # kernel's GlobalContext by the enable_sdma Worker, not threaded
-            # through as a user arg.
+            # The kernel reads its workspace from GlobalContext.
             "signature": [D.IN, D.OUT],
         },
         "incores": [

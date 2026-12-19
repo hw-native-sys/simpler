@@ -27,8 +27,8 @@ API with MTE and SDMA. [A2/A3 Host-source windows](comm-domain.md#a2a3-host-sour
 MTE mappings use `aclrtHostRegisterV2(..., ACL_HOST_REG_MAPPED)` followed by
 `aclrtHostGetDevicePointer` in the requesting rank's process. Each address belongs
 to the requesting Device; a source rank's Device address cannot be reused by a
-peer. With `workspace_engines=()`, no URMA or SDMA workspace or capability query
-is involved in this path.
+peer. With `workspace_engines=()`, the domain publishes no asynchronous workspace
+descriptors and performs no URMA or SDMA capability query.
 Peer Host writes and `MAPPED | PINNED` registration are outside this contract.
 
 Host-source URMA has passed on Ascend950DT_9581 (UB Host–Device link), including

@@ -292,7 +292,7 @@ _initialize_host_log(level, defer_writer=is_hierarchical)
 # Hierarchical workers perform all local forks here.
 _start_host_log_writer()
 self._impl.init(host_path, aicpu_path, aicore_path, dispatcher_path,
-                device_id, runtime_env, enable_sdma, sim_context_path)
+                device_id, runtime_env, sim_context_path=sim_context_path)
 # At the first submit carrying an output prefix:
 _bind_host_log_session_directory()
 ```

@@ -81,7 +81,6 @@
 #include "common/host_log_state.h"
 #include "common/host_span.h"
 #include "common/log_level.h"
-#include "utils/tensor_lease_release.h"
 
 namespace finalize_prefix_test {
 struct AllocationFault {
@@ -168,9 +167,9 @@ int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int e
     return 0;
 }
 
-int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
+int release_run_bindings_impl(Runtime *runtime, const HostApi * /*api*/) {
     if (std::exchange(fail_binding_release, false)) return PTO_RUNTIME_ERR_INTERNAL;
-    if (runtime != nullptr) release_tensor_leases(runtime->tensor_leases(), api);
+    if (runtime != nullptr) runtime->tensor_leases().clear();
     return 0;
 }
 
@@ -391,9 +390,7 @@ struct PreparedRun {
         if (!backing) return nullptr;
         std::memset(backing, 0x42, N);
         runner.set_retained_temp_buffer(0, backing, N);
-        state()->runtime->tensor_leases().push_back(
-            TensorLease{output.data(), backing, N, false, true, TensorReleaseKind::BufferNoop}
-        );
+        state()->runtime->tensor_leases().push_back(TensorLease{output.data(), backing, N, false, true});
         return backing;
     }
 

@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     const auto executor = read_binary(argv[2]);
     auto ctx = create_device_context();
     assert(ctx);
-    assert(simpler_init(ctx, 0, nullptr, 0, executor.data(), executor.size(), nullptr, 0, nullptr, 0, nullptr, 0) == 0);
+    assert(simpler_init(ctx, 0, nullptr, 0, executor.data(), executor.size(), nullptr, 0, nullptr, nullptr, 0) == 0);
     assert(simpler_register_callable(ctx, 1, callable.data()) == 0);
 
     ChipStorageTaskArgs args{};

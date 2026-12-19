@@ -368,14 +368,7 @@ int WseHostRunner::ensure_dma_workspace_provisioned() {
     if (dma_workspace_handle_ != nullptr) {
         return 0;
     }
-    const uint32_t supported = dma_workspace_supported_mask();
-    constexpr uint32_t kSdmaBit = uint32_t{1} << DMA_WORKSPACE_SDMA;
-    if (sdma_requested_ && (supported & kSdmaBit) == 0) {
-        LOG_ERROR("dma workspace: SDMA requested where unsupported (supported=0x%x)", supported);
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    }
-
-    const uint32_t required_mask = sdma_requested_ ? supported : (supported & ~kSdmaBit);
+    const uint32_t required_mask = dma_workspace_supported_mask();
     if (required_mask == 0) {
         return 0;
     }

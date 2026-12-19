@@ -129,8 +129,8 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
 
     assert _NEWLY_REQUIRED_PIPELINE_SYMBOLS <= symbols, sorted(_NEWLY_REQUIRED_PIPELINE_SYMBOLS - symbols)
     assert _KERNEL_MODE_SYMBOLS <= symbols, sorted(_KERNEL_MODE_SYMBOLS - symbols)
+    assert ("bind_worker_comm_ctx" in symbols) == (variant == "onboard")
     domain_binding_symbols = {
-        "bind_urma_comm_ctx",
         "acquire_hbg_urma_run",
         "comm_defer_domain_release_vote",
         "comm_defer_destroy_vote",

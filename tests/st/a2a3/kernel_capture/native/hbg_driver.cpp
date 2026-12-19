@@ -69,7 +69,7 @@ static void check_program_packet(
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            nullptr, 0, nullptr, 0
+            nullptr, nullptr, 0
         ),
         "program-init"
     );

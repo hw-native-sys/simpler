@@ -873,12 +873,12 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *      dlog_setlevel(-1, level, 0), unless ASCEND_GLOBAL_LOG_LEVEL was
  *      externally configured, in which case CANN keeps the user's choice.
  *      This must run before step 2 because CANN snapshots the device-side
- *      log session's level at context-open time (rtSetDevice); a later
+ *      log session's level when binding the device; a later
  *      dlog_setlevel would not re-level the already-opened device session.
  *      The threshold is read from the state bound by ChipWorker immediately
  *      after dlopen.
  *
- *   2. Attach the calling thread to `device_id` (rtSetDevice on onboard,
+ *   2. Attach the calling thread to `device_id` (rtSetDevice on A2/A3, aclrtSetDevice on A5,
  *      pto_cpu_sim_bind_device + pto_cpu_sim_acquire_device on sim) and
  *      record the device id on the DeviceRunner so subsequent device-ops
  *      can re-attach their own caller threads idempotently.
@@ -893,12 +893,8 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *      or the A5 HBG control block. get_dma_workspace(args, kind) returns
  *      nullptr for an unprovisioned slot.
  *
- *      Worker-level SDMA requires a non-zero `enable_sdma` flag. Both A2/A3 onboard
- *      runtimes create 48 STARS streams when enabled. A Worker holding these
- *      streams gets one device-reset attempt after an AICore fault instead
- *      of three. The A2/A3 and A5 simulators provide inert scratch without
- *      creating streams. A5 onboard rejects
- *      Worker-level SDMA and provisions it only through communication domains.
+ *      SDMA communication domains on A2/A3 and A5 borrow the address and
+ *      size in CommContext. Simulators supply inert scratch without streams.
  *
  *      `sdma_warmup_binary` / `sdma_warmup_size` carry the vector-only ELF that
  *      walks the SDMA control path once per channel against the workspace just
@@ -919,7 +915,7 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const RuntimeEnv *runtime_env, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 );
 
 /**

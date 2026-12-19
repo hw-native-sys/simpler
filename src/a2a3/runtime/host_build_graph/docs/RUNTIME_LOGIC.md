@@ -102,18 +102,15 @@ An orchestration fatal stops this sequence before the upload. The orchestrator
 runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
-Step 1 stages each caller tensor in a device buffer rather than a per-run
-`device_malloc` / `device_free` pair: bind packs the staged HOST/H2D tensors to
-a 1024-aligned required size and bump-slices each tensor from the chosen
-buffer, so a steady-state workload performs no temporary device allocation. The
-slices are recorded as `BufferNoop` leases — validate copies the written ones
-back and releases none.
+Step 1 packs nonempty `HOST/H2D` tensors into 1024-byte-aligned slices.
+Each lease records a borrowed slice and its transfer directions. Validation
+copies written outputs back. Release clears the records and the platform
+manages the storage lifetime.
 
-The retained temporary buffer is per pipeline slot and lives across runs (freed
-once at Worker finalize). Bind grows it only when a run's staged tensors need
-more than is currently retained. A run holds its slot from bind through
-validate and a concurrent reservation is admitted only on a distinct slot, so
-no other run can re-slice a buffer whose slices are still live.
+A bind with only device arguments skips the retained slot lookup. For a
+nonempty retained block the prepare plan saves the original allocation
+address returned by the platform. A retry verifies the address and capacity
+before reusing a graph with embedded device pointers.
 
 On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
 disabled, read-only `IN` H2D tensors take slices of a separate workspace

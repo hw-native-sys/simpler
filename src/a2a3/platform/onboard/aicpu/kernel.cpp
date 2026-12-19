@@ -226,11 +226,9 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
 /**
  * AICPU per-device init entry point.
  *
- * Launched at worker init (before any register_callable / exec), this latches
- * the per-device invariants into the resident AICPU SO globals. It is launched
- * again only when first-use provisioning adds an async-DMA workspace. Because
- * the inner SO stays dlopen'd across launches, the latest values survive every
- * subsequent per-task launch.
+ * Worker init publishes the device configuration and SDMA address before
+ * registering or executing any callable. The resident AICPU SO retains these
+ * values across task launches.
  *
  * @param arg Pointer to an InitArgs payload
  * @return 0 on success, non-zero on error

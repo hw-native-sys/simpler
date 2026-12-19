@@ -10,8 +10,7 @@
 """Public surface of cross-run diagnostic collection.
 
 These assert the parts that hold without a device: the admission rules of
-`Worker.flush_diagnostics`, and that the enable flag is a Worker-level option
-travelling the same path `enable_sdma` already takes. What a retained run
+`Worker.flush_diagnostics`, and that the enable flag is a Worker-level option. What a retained run
 actually collects is covered by the C++ retained-run cases, which drive the
 collector, its threads and the device-side producer directly.
 """
@@ -32,10 +31,9 @@ def _session_worker():
 def _make_worker(level: int):
     from simpler.worker import Worker
 
-    common = {"platform": "a2a3sim", "runtime": "host_build_graph"}
     if level == 2:
-        return Worker(level, device_id=0, **common)
-    return Worker(level, device_ids=[0], num_sub_workers=0, **common)
+        return Worker(level, device_id=0, platform="a2a3sim", runtime="host_build_graph")
+    return Worker(level, device_ids=[0], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph")
 
 
 def test_flush_diagnostics_requires_a_ready_worker():
@@ -70,8 +68,7 @@ def test_dfx_session_is_a_worker_option_and_defaults_off():
 
 
 def test_chip_worker_init_accepts_the_session_flag():
-    """The flag reaches the native init through the same keyword path
-    `enable_sdma` uses, so runs can be retained before the first one starts.
+    """Native init receives the flag before the first run starts.
     The name it shipped under stays accepted beside the canonical one, and
     neither has a boolean default: `None` is what lets the two be told apart
     from each other and from not being given at all."""
@@ -85,6 +82,21 @@ def test_chip_worker_init_accepts_the_session_flag():
     assert "dfx_session" in signature.parameters, "the name this option shipped under stopped being accepted"
     assert signature.parameters["dfx_session"].default is None
     assert hasattr(ChipWorker, "flush_diagnostics")
+
+
+def test_chip_worker_rejects_positional_diagnostic_options():
+    from simpler.task_interface import ChipWorker
+
+    with pytest.raises(TypeError, match="positional"):
+        ChipWorker().init(0, object(), None, None, True)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_worker_rejects_removed_sdma_option_before_init(value):
+    from simpler.worker import Worker
+
+    with pytest.raises(TypeError, match="enable_sdma"):
+        Worker(2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer", enable_sdma=value)
 
 
 def test_close_flush_shares_one_budget_across_chips(monkeypatch):

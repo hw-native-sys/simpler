@@ -444,7 +444,7 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.POINTER(RuntimeEnv), ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64,
+        ctypes.POINTER(RuntimeEnv), ctypes.c_void_p, ctypes.c_uint64,
     ]  # fmt: skip
     lib.simpler_init.restype = ctypes.c_int
     return lib
@@ -880,7 +880,6 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
                 dispatcher,
                 len(dispatcher),
                 ctypes.byref(env),
-                0,
                 None,
                 0,
             )  # fmt: skip
@@ -962,7 +961,7 @@ def test_auto_registration_rejects_failed_program_init(arch):
         env = RuntimeEnv()
         env.ring_task_window[0] = 3
         assert (
-            lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(env), 0, None, 0)
+            lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(env), None, 0)
             == PTO_RUNTIME_ERR_INVALID_ARGUMENT
         )
         committed = lib.committed_device_memory_ctx(ctx)
@@ -978,7 +977,7 @@ def test_auto_registration_rejects_failed_program_init(arch):
         base = _PROJECT_ROOT / "build" / "lib" / arch / "sim" / runtime
         aicpu = (base / "libaicpu_kernel.so").read_bytes()
         aicore = (base / "libaicore_kernel.so").read_bytes()
-        init_args = (ctx, 0, aicpu, len(aicpu), aicore, len(aicore), None, 0, None, 0, None, 0)
+        init_args = (ctx, 0, aicpu, len(aicpu), aicore, len(aicore), None, 0, None, None, 0)
         image = _prepared_callable_image(arch + "sim", runtime)
         for _ in range(2):
             assert lib.simpler_init(*init_args) == 0
@@ -1253,7 +1252,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
         )
 
         def init_program():
-            return lib.simpler_init(*common, 0, None, 0)
+            return lib.simpler_init(*common, None, 0)
 
         def init_kernel():
             return lib.simpler_kernel_mode_init(*common, 77)
@@ -1474,7 +1473,6 @@ def _run_program_callable_release(arch, runtime, device):
         dispatcher,
         len(dispatcher),
         ctypes.byref(env),
-        0,
         None,
         0,
     )
@@ -1607,7 +1605,6 @@ def _run_program_loader_unload(arch, runtime, device):
         dispatcher,
         len(dispatcher),
         ctypes.byref(env),
-        0,
         None,
         0,
     )
@@ -1662,7 +1659,6 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
         dispatcher,
         len(dispatcher),
         ctypes.byref(env),
-        0,
         None,
         0,
     )
@@ -1670,7 +1666,7 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
     try:
         assert lib.simpler_init(*init_args) == 0
         if use_acl:
-            # Exercise the ACL reset path as well as A5's separately owned RTS reference.
+            # A5 must reuse its Program reference when a communicator requests ACL.
             assert lib.ensure_acl_ready_ctx(ctx, device) == 0
         faults.arm_unload_failures(1)
         faults.arm_reset_failures(1)
@@ -1684,7 +1680,7 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
         assert faults.reset_call_count() == 1
         assert lib.simpler_init(*init_args) == PTO_RUNTIME_ERR_INVALID_STATE
         # The third close releases only the outstanding device references.
-        expected_resets = 3 if arch == "a5" and use_acl else 2
+        expected_resets = 2  # One failed reset and one successful retry.
         assert lib.finalize_device(ctx) == 0
         assert faults.unload_call_count() == 2
         assert faults.reset_call_count() == expected_resets
@@ -1790,7 +1786,7 @@ def test_program_callable_release_failure_leaves_no_stale_record(arch, runtime, 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("reset_arm", ["rt", "acl"])
+@pytest.mark.parametrize("reset_arm", ["program", "acl"])
 @pytest.mark.parametrize(("arch", "runtime"), _ONBOARD_CASES)
 def test_program_loader_and_reset_failures_remain_retryable(arch, runtime, reset_arm, kernel_close_faults, request):
     """Each failed close stage stays retryable without repeating completed stages."""

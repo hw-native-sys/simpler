@@ -58,16 +58,16 @@ for the A5 fallback and GET/PUT boundary.
 
 ## Requirements
 
-The a5 host runtime includes the async-SDMA workspace by default:
+The A5 Worker prepares a local SDMA workspace on each device at initialization.
 
 | Gate | Effect |
 | ---- | ------ |
 | `CASES[*]["platforms"] = ["a5"]` | deselected on any other `--platform` |
 | `CASES[*]["config"]["device_count"] = 2` | needs two dies |
 
-The demo explicitly requests `workspace_engines=("sdma",)` and reads
-`comm_workspace<CommWorkspaceKind::SDMA>(*ctx).addr`. It also runs in builds containing URMA or
-RDMA; those providers do not replace its workspace.
+The demo requests `workspace_engines=("sdma",)` when allocating its domain.
+Each member maps the peer window and publishes its local Worker workspace in
+`CommContext`. The kernel reads `comm_workspace<CommWorkspaceKind::SDMA>(*ctx).addr`.
 
 ```bash
 pytest examples/a5/tensormap_and_ringbuffer/sdma_async_completion_demo \
