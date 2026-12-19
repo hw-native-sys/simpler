@@ -29,6 +29,7 @@ from .comm_endpoints import (
 )
 from .comm_provider import RegionPartKind, validate_independent_local_views
 from .comm_region import (
+    DirectRegionPlan,
     MaterializationContext,
     MaterializationRefusal,
     NotifyOp,
@@ -329,6 +330,8 @@ class _RegionTemplatePlacementRequest:
     members: tuple[EndpointSelector, ...]
     topology: SingleOwner
     slot_bindings: tuple[_TemplateSlotBindingRequest, ...]
+    remote_payload: str | None = None
+    remote_counter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -542,7 +545,7 @@ class _RegionTemplateCoordinator:
             backend_plan = worker._plan_current_region(registry, resolved_region, plan.region_layout)
             if isinstance(backend_plan, UnsupportedRegionPlan):
                 raise MaterializationRefusal(RefusalReason.UNSUPPORTED_PLAN, backend_plan.message)
-            if not isinstance(backend_plan, BackendPlan):
+            if not isinstance(backend_plan, (BackendPlan, DirectRegionPlan)):
                 raise MaterializationRefusal(
                     RefusalReason.UNSUPPORTED_PLAN,
                     "materialized region requires a BackendPlan",
@@ -553,6 +556,8 @@ class _RegionTemplateCoordinator:
                     registry=registry,
                     plan=backend_plan,
                     layout=plan.region_layout,
+                    remote_payload=placement.remote_payload,
+                    remote_counter=placement.remote_counter,
                 )
             )
             bound = plan._bind(instance, slots)

@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, Protocol
 
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     AccessMode,
@@ -243,6 +243,15 @@ class PayloadPart:
         self._span.validate_range(offset, nbytes, "region payload")
 
 
+class CounterAccess(Protocol):
+    """Counter operations on a local mapping or a Direct L2 connection."""
+
+    def counter(self, offset: int) -> RegionCounter: ...
+    def notify(self, offset: int, value: int, op: NotifyOp, /) -> None: ...
+    def test(self, offset: int, value: int, cmp: WaitCmp, /) -> SignalTestResult: ...
+    def wait(self, offset: int, value: int, cmp: WaitCmp, timeout: float, /) -> int: ...
+
+
 class CounterPart:
     def __init__(self, span: RegionPartSpan, access: Any, handle: Any | None = None) -> None:
         self._span = span
@@ -297,7 +306,7 @@ class CounterPart:
 
 
 class RegionCounter:
-    def __init__(self, part: CounterPart, offset: int) -> None:
+    def __init__(self, part: CounterAccess, offset: int) -> None:
         self._part = part
         self._offset = int(offset)
 
@@ -345,11 +354,24 @@ class MaterializationRefusal(MaterializationError):
 
 
 @dataclass(frozen=True)
+class DirectRegionPlan:
+    """A live L3 to one direct L2, with all device storage kept on the L2."""
+
+    provider: EndpointRecord
+    consumer: EndpointRecord
+    worker_id: int
+    host: str
+    platform: str
+
+
+@dataclass(frozen=True)
 class MaterializationContext:
     worker: Any
     registry: EndpointRegistry
-    plan: BackendPlan | UnsupportedRegionPlan
+    plan: BackendPlan | DirectRegionPlan | UnsupportedRegionPlan
     layout: RegionLayoutSpec
+    remote_payload: str | None = None
+    remote_counter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -538,6 +560,9 @@ class RegionInstanceRegistry:
 
 
 class RegionInstance:
+    payload_transport = "local"
+    counter_transport = "local"
+
     def __init__(self, ctx: MaterializationContext, shape: SingleOwnerRegionShape) -> None:
         self.plan = ctx.plan
         self.layout = ctx.layout
@@ -555,7 +580,7 @@ class RegionInstance:
         self._payload_attachment: _RegionPartAttachment | None = None
         self._counter_attachment: _RegionPartAttachment | None = None
         self._payload_part: PayloadPart | None = None
-        self._counter_part: CounterPart | None = None
+        self._counter_part: CounterAccess | None = None
         self._payload_local_view: RegionPartLocalView | None = None
         self._counter_local_view: RegionPartLocalView | None = None
         self._provider_resource_id = 0
@@ -1024,6 +1049,12 @@ def _delegated_allocate_request(
 
 
 def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance:  # noqa: PLR0912
+    if isinstance(ctx.plan, DirectRegionPlan):
+        from .remote_region import materialize_direct_region  # noqa: PLC0415
+
+        return materialize_direct_region(ctx)
+    if ctx.remote_payload is not None or ctx.remote_counter is not None:
+        raise ValueError("remote_payload or remote_counter requires a direct L2 worker")
     shape = validate_single_owner_region_shape(ctx)
     spec = project_region_allocation_spec(ctx.plan, ctx.layout)
     instance = RegionInstance.planned(ctx, shape)

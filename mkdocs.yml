@@ -205,6 +205,7 @@ nav:
           - 设计与接口: zh-cn/design/rdma-a3-simpler.md
       - A5 Host-source Domains: a5-host-comm-domain.md
       - L3-L2 Orchestrator Comm: l3-l2-orch-comm.md
+      - Direct L2 Region Routing: direct-l2-region.md
       - L3-L2 Message Queue: l3-l2-message-queue.md
       - Directed NEXT_LEVEL Scheduling: directed-next-level-scheduling.md
       - Remote L3 Worker Design:

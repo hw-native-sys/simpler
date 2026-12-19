@@ -242,6 +242,7 @@ from .comm_provider_control import (
     publish_reply,
 )
 from .comm_region import (
+    DirectRegionPlan,
     MaterializationContext,
     MaterializationError,
     MaterializationRefusal,
@@ -327,6 +328,7 @@ from .orchestrator import (
     _check_domain_initializer_context,
     direct_control,
 )
+from .region_route import RegionRoute
 from .remote_l3_protocol import HOST_TCP_TRANSPORT_PROFILE, MAX_INLINE_PAYLOAD_BYTES
 from .startup_artifacts import StartupArtifactSpec
 from .startup_preparation import NodeStartupHook, normalize_startup_artifacts, normalize_startup_hooks
@@ -6686,6 +6688,7 @@ class Worker:
         self,
         level: int,
         *,
+        region_routes: Mapping[int, RegionRoute] | None = None,
         device_ips: Sequence[str | None] | None = None,
         subworker_ids: Sequence[int] | None = None,
         subworker_ips: Sequence[str | None] | None = None,
@@ -6702,6 +6705,15 @@ class Worker:
         ):
             raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
         _reject_unsupported_worker_options(config)
+        self._region_routes = dict(region_routes or {})
+        if self._region_routes and (
+            level != 3
+            or any(
+                not isinstance(i, int) or isinstance(i, bool) or i < 0 or not isinstance(route, RegionRoute)
+                for i, route in self._region_routes.items()
+            )
+        ):
+            raise ValueError("region_routes requires an L3 mapping from worker IDs to RegionRoute")
         self._disable_pgo = disable_pgo
         if (subworker_ids is not None or subworker_ips is not None) and level not in (3, 4):
             raise ValueError("subworker_ids require an L3 or L4 Worker")
@@ -9352,7 +9364,7 @@ class Worker:
             session = self._mpi_direct_session
             root_path = _format_worker_path(int(self.level))
             specs = {spec.worker_id: spec for spec in self._mpi_direct_worker_specs}
-            rank_paths = {f"{root_path}/L3[{worker_id}]" for worker_id in specs}
+            rank_paths = {f"{root_path}/L{spec.level}[{spec.worker_id}]" for spec in specs.values()}
             for member in members:
                 view = registry.mpi_session_for_endpoint(member)
                 rank_path = "/".join(member.path.split("/", 2)[:2])
@@ -9377,8 +9389,21 @@ class Worker:
 
     def _plan_current_region(
         self, registry: EndpointRegistry, resolved: ResolvedRegionSpec, layout: RegionLayoutSpec
-    ) -> BackendPlan | UnsupportedRegionPlan:
+    ) -> BackendPlan | DirectRegionPlan | UnsupportedRegionPlan:
         self._validate_endpoint_registry(registry, resolved.members)
+        if self.level == 3 and self._mpi_direct_worker_ids and len(resolved.members) == 2:
+            for provider in resolved.members:
+                view = registry.mpi_session_for_endpoint(provider)
+                if view is None or provider.deployment is not DEVICE_AICPU:
+                    continue
+                consumer = next(member for member in resolved.members if member != provider)
+                if (
+                    resolved.topology.provider_endpoint == provider.identity
+                    and consumer.path == "L3"
+                    and consumer.deployment is HOST_CPU
+                ):
+                    spec = next(s for s in self._mpi_direct_worker_specs if s.worker_id == view.worker_id)
+                    return DirectRegionPlan(provider, consumer, spec.worker_id, spec.host, spec.platform)
         plan = BackendResolver(registry, self._get_region_access_service(), self._supports_host_counter_map).plan(
             resolved, layout
         )
@@ -9408,7 +9433,7 @@ class Worker:
 
     def _plan_region(
         self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec
-    ) -> BackendPlan | UnsupportedRegionPlan:
+    ) -> BackendPlan | DirectRegionPlan | UnsupportedRegionPlan:
         self._require_ready_for_region_planning("_plan_region")
         with self._operation_lease("_plan_region"):
             registry = self._get_endpoint_registry()
@@ -9416,7 +9441,13 @@ class Worker:
             return self._plan_current_region(registry, resolved, layout_summary)
 
     def _materialize_region_instance(
-        self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec
+        self,
+        members,
+        topology: SingleOwner,
+        layout_summary: RegionLayoutSpec,
+        *,
+        remote_payload=None,
+        remote_counter=None,
     ) -> RegionInstance:
         self._require_ready_for_region_planning("_materialize_region_instance")
         with (
@@ -9427,7 +9458,14 @@ class Worker:
             resolved = registry.resolve_region_spec(members, topology)
             plan = self._plan_current_region(registry, resolved, layout_summary)
             return materialize_region_instance(
-                MaterializationContext(worker=self, registry=registry, plan=plan, layout=layout_summary)
+                MaterializationContext(
+                    worker=self,
+                    registry=registry,
+                    plan=plan,
+                    layout=layout_summary,
+                    remote_payload=remote_payload,
+                    remote_counter=remote_counter,
+                )
             )
 
     def _admitted_worker_chip_region_context(
@@ -10771,6 +10809,8 @@ class Worker:
                 raise RuntimeError("Worker.init(): a Worker attached as a child is initialized by its parent")
             if self._use_default_l3_mpi and self._mpi_direct_session is None and _startup_deadline is None:
                 self._configure_owned_mpi_locked()
+            if self._region_routes.keys() - set(self._mpi_direct_worker_ids):
+                raise ValueError("region_routes keys must name Direct L2 workers")
             # Reject an initial callable that can never run before any startup
             # resource is spent: a childless worker that accepted a callable
             # would otherwise come up READY yet inert. Held under the lifecycle
@@ -11802,7 +11842,11 @@ class Worker:
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires Worker.init()")
         device_ids = self._config.get("device_ids", [])
+        if self._is_remote_chip(worker_id):
+            return
         if worker_id < 0 or worker_id >= len(device_ids):
+            if self.level == 3 and self._mpi_direct_worker_ids:
+                raise ValueError(f"create_worker_chip_region: worker_id {worker_id} is not a Direct L2 target")
             raise ValueError(f"create_worker_chip_region: worker_id {worker_id} outside [0, {len(device_ids)})")
 
     def _poison_spsc_queue_from_endpoint_error(
@@ -12033,7 +12077,9 @@ class Worker:
             map_counter=map_counter,
         )
 
-    def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def _create_worker_chip_region(
+        self, worker_id: int, payload_bytes: int, counter_bytes: int, *, remote_payload=None, remote_counter=None
+    ):
         if payload_bytes <= 0:
             raise ValueError("create_worker_chip_region: payload_bytes must be positive")
         if counter_bytes <= 0 or counter_bytes % 4 != 0:
@@ -12050,7 +12096,9 @@ class Worker:
             layout = RegionLayoutSpec(payload_bytes=int(payload_bytes), counter_bytes=int(counter_bytes))
             members = (at(root_path, HOST_CPU), provider)
             topology = SingleOwner(provider=provider)
-            instance = self._materialize_region_instance(members, topology, layout)
+            instance = self._materialize_region_instance(
+                members, topology, layout, remote_payload=remote_payload, remote_counter=remote_counter
+            )
             payload_view = instance.local_view(RegionPartKind.PAYLOAD)
             counter_view = instance.local_view(RegionPartKind.COUNTER)
             if payload_view is None or counter_view is None:

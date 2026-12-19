@@ -5,6 +5,7 @@ L3→L2 scene tests for the bound SPSC queue.
 | Test | Topologies | Platforms |
 | ---- | ---------- | --------- |
 | [`test_l3_single_hop.py`](test_l3_single_hop.py) | L3 → L2 | `a2a3sim`, `a2a3`, `a5sim`, `a5` |
+| [`test_direct_l2_queue`](test_l3_single_hop.py) | Direct L3 → L2 with TCP Region and MPI launcher | `a2a3sim`, `a2a3` |
 | [`test_failure.py`](test_failure.py) | L3 → L2 construction and poison | `a2a3sim`, `a5sim` |
 
 Each success case uses `Orchestrator.create_worker_chip_queue`. The factory

@@ -15,6 +15,7 @@ import struct
 from typing import Any
 
 from simpler.comm_region_template import SpscQueueEndpointBinding, _BoundSpscQueue
+from simpler.region_route import RegionRoute
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker, attach_exception_note
@@ -103,10 +104,11 @@ def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:
         raise first_cleanup
 
 
-def make_l3_worker(platform: str, device_id: int) -> tuple[Worker, Any]:
+def make_l3_worker(platform: str, device_id: int, *, transport: str = "mailbox") -> tuple[Worker, Any]:
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=transport,
+        region_routes={0: RegionRoute(payload="tcp", counter="tcp")} if transport == "mpi" else None,
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,

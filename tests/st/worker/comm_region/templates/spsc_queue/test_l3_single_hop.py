@@ -40,12 +40,27 @@ from ._helpers import (
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.manual(["a2a3"])
 def test_l3_single_hop(st_platform, st_device_ids):
-    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
+    _exercise_queue(st_platform, int(st_device_ids[0]), "mailbox")
+
+
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.direct_mpi
+@pytest.mark.device_count(1)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_direct_l2_queue(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _exercise_queue(st_platform, int(st_device_ids[0]), "mpi")
+
+
+def _exercise_queue(platform, device_id, transport):
+    worker, chip_handle = make_l3_worker(platform, device_id, transport=transport)
     primary = None
     try:
 
         def orch(orch_handle, _args, cfg):
             queue = create_queue(orch_handle)
+            assert queue.region.payload_transport == ("tcp" if transport == "mpi" else "local")
             layout = queue.layout
 
             for _ in range(_QUEUE_DEPTH):

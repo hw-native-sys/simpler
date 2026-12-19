@@ -130,7 +130,16 @@ enum class ControlName : uint32_t {
     IMPORT_HOST_FD = 48,
     RELEASE_HOST_FD = 49,
     ALLOC_SHARED_L2_DEVICE_BUFFER = 50,
+    OPEN_L2_REGION = 51,
+    CLOSE_L2_REGION = 52,
 };
+
+constexpr bool is_l2_memory_control(ControlName name) {
+    return name == ControlName::ALLOC_L2_DEVICE_BUFFER || name == ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER ||
+           name == ControlName::LEASE_L2_DEVICE_BUFFER || name == ControlName::OPEN_L2_REGION ||
+           name == ControlName::CLOSE_L2_REGION || name == ControlName::FREE_REMOTE_BUFFER ||
+           name == ControlName::COPY_TO_REMOTE || name == ControlName::COPY_FROM_REMOTE;
+}
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;
 

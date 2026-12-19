@@ -140,46 +140,41 @@ bool valid_frame_type(uint32_t v) {
 }
 
 bool valid_control_name(uint32_t v) {
-    switch (static_cast<ControlName>(v)) {
-    case ControlName::UNREGISTER_CALLABLE:
-    case ControlName::PREPARE_REGISTER_CALLABLE:
-    case ControlName::COMMIT_REGISTER_CALLABLE:
-    case ControlName::ABORT_REGISTER_CALLABLE:
-    case ControlName::PREPARE_CALLABLE:
-    case ControlName::ALLOC_REMOTE_BUFFER:
-    case ControlName::FREE_REMOTE_BUFFER:
-    case ControlName::COPY_TO_REMOTE:
-    case ControlName::COPY_FROM_REMOTE:
-    case ControlName::EXPORT_BUFFER:
-    case ControlName::IMPORT_BUFFER:
-    case ControlName::RELEASE_IMPORT:
-    case ControlName::COMM_INIT:
-    case ControlName::INIT_CHIP_COMM:
-    case ControlName::ALLOC_CHIP_DOMAIN:
-    case ControlName::RELEASE_CHIP_DOMAIN:
-    case ControlName::ALLOC_DOMAIN:
-    case ControlName::RELEASE_DOMAIN:
-    case ControlName::UNMAP_DOMAIN:
-    case ControlName::DEVICE_MEMORY_INFO:
-    case ControlName::MPI_SUB_CONTROL:
-    case ControlName::FLUSH_DIAGNOSTICS:
-    case ControlName::ALLOC_L2_DEVICE_BUFFER:
-    case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
-    case ControlName::LEASE_L2_DEVICE_BUFFER:
-    case ControlName::CONNECT_HOST_FD:
-    case ControlName::IMPORT_HOST_FD:
-    case ControlName::RELEASE_HOST_FD:
-    case ControlName::OPEN_HOST_STAGE:
-    case ControlName::WRITE_HOST_STAGE:
-    case ControlName::READ_HOST_STAGE:
-    case ControlName::CLOSE_HOST_STAGE:
-    case ControlName::RETIRE_L3_DEVICE_EXPORT:
-    case ControlName::COMMITTED_DEVICE_MEMORY:
-    case ControlName::COPY_TO_DOMAIN:
-    case ControlName::COPY_FROM_DOMAIN:
-        return true;
-    }
-    return false;
+    static constexpr std::array other_controls{
+        ControlName::UNREGISTER_CALLABLE,
+        ControlName::PREPARE_REGISTER_CALLABLE,
+        ControlName::COMMIT_REGISTER_CALLABLE,
+        ControlName::ABORT_REGISTER_CALLABLE,
+        ControlName::PREPARE_CALLABLE,
+        ControlName::ALLOC_REMOTE_BUFFER,
+        ControlName::EXPORT_BUFFER,
+        ControlName::IMPORT_BUFFER,
+        ControlName::RELEASE_IMPORT,
+        ControlName::COMM_INIT,
+        ControlName::INIT_CHIP_COMM,
+        ControlName::ALLOC_CHIP_DOMAIN,
+        ControlName::RELEASE_CHIP_DOMAIN,
+        ControlName::ALLOC_DOMAIN,
+        ControlName::RELEASE_DOMAIN,
+        ControlName::UNMAP_DOMAIN,
+        ControlName::DEVICE_MEMORY_INFO,
+        ControlName::MPI_SUB_CONTROL,
+        ControlName::FLUSH_DIAGNOSTICS,
+        ControlName::CONNECT_HOST_FD,
+        ControlName::IMPORT_HOST_FD,
+        ControlName::RELEASE_HOST_FD,
+        ControlName::OPEN_HOST_STAGE,
+        ControlName::WRITE_HOST_STAGE,
+        ControlName::READ_HOST_STAGE,
+        ControlName::CLOSE_HOST_STAGE,
+        ControlName::RETIRE_L3_DEVICE_EXPORT,
+        ControlName::COMMITTED_DEVICE_MEMORY,
+        ControlName::COPY_TO_DOMAIN,
+        ControlName::COPY_FROM_DOMAIN,
+    };
+    const auto name = static_cast<ControlName>(v);
+    return is_l2_memory_control(name) ||
+           std::find(other_controls.begin(), other_controls.end(), name) != other_controls.end();
 }
 
 bool valid_ready_state(uint32_t v) {

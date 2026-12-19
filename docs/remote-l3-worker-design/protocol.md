@@ -731,6 +731,26 @@ been removed from eligibility and marked failed. If register rollback cleanup
 cannot be confirmed, that worker/hashid pair enters a cleanup-uncertain state
 and is unusable for the current session.
 
+### Direct L2 Region controls
+
+These two version 1 controls are scoped to the authenticated job's L3 to
+Direct L2 session. The Region bodies use network byte order. A transaction
+identity consists of 8 opaque session bytes and a monotonically increasing
+`uint64` transaction. The executor rejects stale OPENs and unknown CLOSEs.
+
+- `OPEN_L2_REGION` (51) carries the identity, payload and counter lengths
+  (two `uint64` fields) and UTF-8 JSON encoding the validated `RegionRoute`.
+  The reply gives the two L2-local base addresses as `uint64` values. For
+  each distinct requested mode in payload then counter order, it appends
+  a TCP port (`uint16`), a 32-byte single-use secret, and a PEM certificate
+  with a `uint16` byte length prefix. Both ranks must trust the MPI channel.
+- `CLOSE_L2_REGION` (52) carries the identity alone. The executor joins the
+  services before freeing the device allocations. Success has an empty body.
+  Outstanding allocations prevent a clean shutdown.
+
+The [Region data plane](../direct-l2-region.md) has separate progress and
+never sends payload or counter operations through the MPI command loop.
+
 ### Remote Buffer Export and Import Controls
 
 Direct MPI can share an L2 device allocation with a trusted consumer:
