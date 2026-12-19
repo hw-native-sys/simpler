@@ -28,9 +28,7 @@ template <typename T>
 inline constexpr bool is_supported_scalar_arg_v = std::is_arithmetic_v<std::remove_cv_t<std::remove_reference_t<T>>> ||
                                                   std::is_enum_v<std::remove_cv_t<std::remove_reference_t<T>>>;
 
-// Maximum tensor rank a view can describe. Both the L3+ `Tensor` of buffer.h and the device
-// `ChipTensor` of tensor.h size their shapes[] / strides[] by it, so it is shared here rather than
-// owned by either.
+// Maximum rank of a materialized ChipTensor and its device-side views.
 constexpr int MAX_TENSOR_DIMS = 5;
 
 // Memory space of a backing. Orthogonal to location (local/remote, derived) and to visibility.

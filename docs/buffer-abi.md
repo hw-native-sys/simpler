@@ -91,7 +91,7 @@ Both types have a member called `buffer`, and they are not the same thing: on th
 wire it is the `BufferDescriptor` that says how to find the backing, on the device
 it is the resolved `addr` + `size`. That is the whole of what materialization does.
 
-| `Tensor` (144 B, wire) | rel | `ChipTensor` (72 B, L2 argument) |
+| `Tensor` (168 B, wire) | rel | `ChipTensor` (72 B, L2 argument) |
 | ---------------------- | --- | -------------------------------- |
 | `buffer.magic` | ⟂ | — |
 | `buffer.identity` (32 B) | ⟂ | — |
@@ -102,7 +102,7 @@ it is the resolved `addr` + `size`. That is the whole of what materialization do
 | `buffer.owner_worker_path_id` | ⟂ | — |
 | — | ⟂ | `buffer.addr` |
 | `byte_offset` (bytes) | ≈ | `start_offset` (elements) |
-| `shapes[5]` / `strides[5]` / `ndims` / `dtype` | = | `shapes[5]` / `strides[5]` / `ndims` / `dtype` |
+| `shapes[8]` / `strides[8]` / `ndims` / `dtype` | ≈ | `shapes[5]` / `strides[5]` / `ndims` / `dtype` |
 | `buffer.address_space` | = | `address_space` |
 | `TaskArgs.transfer(i)` (per-call metadata) | = | `ChipStorageTaskArgs.tensor(i).transfer` (internal ABI carrier) |
 
@@ -147,8 +147,8 @@ native NONE and H2D entries keep their own address and transfer. Canonical Buffe
 identity remains common for grants, aliasing and dependency tracking. Overlapping
 H2D/MAP arguments with a callable writer are rejected before preparation.
 
-Tensor remains 144 bytes and BufferDescriptor 88 bytes. Byte 141 is the per-call
-transfer carrier; bytes 142–143 remain padding. No mapping reference is stored in
+A `Tensor` occupies 168 bytes, including the 88-byte `BufferDescriptor`.
+Byte 165 carries the invocation transfer and bytes 166–167 are padding. No mapping reference is stored in
 a Tensor or transmitted on the wire. Mapping ownership stays in the consumer's
 registry. For a local A3 or A5 TMR L3 Worker, each consuming child establishes or reuses
 its mapping while preparing its MAP arguments, alongside native H2D handling.
@@ -200,8 +200,8 @@ changes `view`. Omitted transfer in `TaskArgs.add_tensor` or the transitional L2
 `child_memory` remains a compatibility spelling and cannot be combined with
 `address_space`. Both spellings use the same add-time defaults.
 
-Mailbox slots preserve each request in byte 141, formerly reserved view padding;
-standalone Tensor values do not carry it. Re-export preserves the request alongside
+Mailbox slots preserve each request in byte 165. Standalone Tensor values
+do not carry it. Re-export preserves the request alongside
 the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
 Chip binders accept HOST/H2D and DEVICE/NONE.
 For read-only HOST/H2D inputs, HBG and TMR copy the tensor bytes into device
@@ -248,8 +248,7 @@ completion; argument registration does not transfer its ownership.
 Remote protocol v10 represents location defaults and carries transfer metadata
 for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
-Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
-byte 70 for the request. Local endpoints must use the same build, as for every
+The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,
 not a second public transfer-policy model.
 
@@ -396,6 +395,11 @@ both fields from the manifest. Its replay generator uses the TMR descriptor
 layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39.
 The HBG tests cover the exported metadata and payload, and the TMR tests also
 check the generated replay descriptor arguments.
+
+A HOST `Tensor` can describe one to eight axes (`MAX_WIRE_TENSOR_DIMS`).
+A `ChipTensor` accepts one to five (`MAX_TENSOR_DIMS`). Slice higher-rank
+inputs before chip dispatch. For example, `x[1, 0, 0, 0]` selects a
+`(1, 32)` view of a `(2, 1, 1, 1, 1, 32)` tensor.
 
 Index a Tensor with integers, positive-step slices or one ellipsis to get
 another descriptor over the same Buffer. For example, `x[r]` drops the leading

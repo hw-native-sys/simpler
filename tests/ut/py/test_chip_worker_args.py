@@ -270,6 +270,22 @@ def args_for(buffer, *, scalar=True):
     return args
 
 
+def test_chip_materialization_requires_a_view_within_chip_rank(chip, backing):
+    worker, handle = chip
+    x = backing.tensor((2, 1, 1, 1, 1, 4), DataType.FLOAT32)
+    args = TaskArgs()
+    args.add_tensor(x, TensorArgType.INOUT)
+    with pytest.raises(ValueError, match="ChipTensor supports at most 5 dimensions, got 6"):
+        worker.run(handle, args)
+    assert not worker._impl.runs
+
+    args.clear()
+    args.add_tensor(x[1], TensorArgType.INOUT)
+    worker.run(handle, args)
+    assert worker._impl.runs[0].tensor(0).shapes == (1, 1, 1, 1, 4)
+    assert ctypes.c_float.from_address(backing.base + 16).value == 5.0
+
+
 def test_h2d_preserves_singleton_stride(chip, backing):
     worker, handle = chip
     args = TaskArgs()

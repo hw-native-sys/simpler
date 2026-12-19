@@ -246,7 +246,7 @@ public:
 
 // The mailbox argument slot reserves one byte of the view padding for the invocation request.
 inline constexpr size_t TASK_ARG_TRANSFER_OFFSET = offsetof(Tensor, _pad);
-static_assert(TASK_ARG_TRANSFER_OFFSET == 141, "mailbox transfer offset is wire ABI");
+static_assert(TASK_ARG_TRANSFER_OFFSET == 165, "mailbox transfer offset is wire ABI");
 
 // ============================================================================
 // TaskArgsView — zero-copy view over a wire blob
@@ -310,9 +310,9 @@ struct TaskArgsView {
 // Byte layout (tags stripped):
 //   offset 0:                 int32 tensor_count = T
 //   offset 4:                 int32 scalar_count = S
-//   offset 8:                 argument slots[T]             (144 B each; view + transfer at byte 141)
-//   offset 8 + 144T:          uint64_t scalars[S]           (8 B each)
-// total bytes used:           8 + 144T + 8S
+//   offset 8:                 argument slots[T]             (168 B each; view + transfer at byte 165)
+//   offset 8 + 168T:          uint64_t scalars[S]           (8 B each)
+// total bytes used:           8 + 168T + 8S
 //
 // Each slot carries the self-describing `Tensor` view and its invocation transfer, so a
 // consumer resolves it with no prior handshake. A chip child materializes each one to a

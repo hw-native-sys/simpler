@@ -98,7 +98,7 @@ The remote codec in `src/common/hierarchical/remote_wire.*` writes the nine
 `int32` fields and `outer_calendar_hash` (`uint64`) followed by a
 length-prefixed `output_prefix`. Workers receive capacity settings at initialization.
 
-The local fork/shm mailbox (task protocol v11) copies all 1,072 bytes of
+The local fork/shm mailbox (task protocol v12) copies all 1,072 bytes of
 `CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
 a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
 40. Writers must zero all four reserved bytes. C++ admission and the Python
@@ -247,7 +247,8 @@ length. To bind a single zero scalar, the same tail decodes as follows.
 embedded `BufferDescriptor` (identity nonce, `buffer_id`, `generation`,
 `address_space`, `access`, `backend_kind`, `nbytes`, `owner_worker_path_id`, a
 length-delimited backend body) followed by the view (`byte_offset`, `ndims`,
-`ndims`-many `shapes` and `strides`, `dtype`). Shapes and strides travel as
+`ndims`-many `shapes` and `strides`, `dtype`). The wire rank ranges from one
+to eight. Chip arguments must have at most five axes. Shapes and strides travel as
 `ndims`-many entries, so the slots past `ndims` that `validate_tensor` requires
 zero are never on the wire.
 

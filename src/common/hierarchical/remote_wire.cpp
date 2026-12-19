@@ -544,7 +544,7 @@ std::vector<uint8_t> encode_tensor(const Tensor &tensor) {
         "remote_wire: a remote TASK tensor must carry no local backing"
     );
     ensure(
-        tensor.ndims > 0 && tensor.ndims <= static_cast<uint32_t>(MAX_TENSOR_DIMS),
+        tensor.ndims > 0 && tensor.ndims <= static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS),
         "remote_wire: tensor ndims out of range"
     );
     ensure(desc.body_len <= DESC_MAX_BYTES, "remote_wire: buffer descriptor body exceeds maximum");
@@ -596,7 +596,7 @@ Tensor decode_tensor(const uint8_t *data, size_t size, size_t &offset) {
 
     tensor.byte_offset = get_u64(data, size, offset);
     uint32_t ndims = get_u32(data, size, offset);
-    ensure(ndims > 0 && ndims <= static_cast<uint32_t>(MAX_TENSOR_DIMS), "remote_wire: tensor ndims out of range");
+    ensure(ndims > 0 && ndims <= static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS), "remote_wire: tensor ndims out of range");
     tensor.ndims = ndims;
     for (uint32_t i = 0; i < ndims; ++i)
         tensor.shapes[i] = get_u32(data, size, offset);
