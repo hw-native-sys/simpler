@@ -32,9 +32,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <new>
 #include <string>
 #include <thread>
@@ -372,6 +374,97 @@ TEST(ChipRunLaneCreditBlockTest, TheDeadlineIsFixedOnceAndNotRenewedByPolling) {
     lane.close();
     finalize_worker(worker);
 }
+
+#if defined(__linux__)
+namespace {
+
+// Only the successor's clock advances on the first contended relock after credit returns.
+enum class CreditWaitPhase { Idle, Waiting, Relocking, Expired };
+thread_local CreditWaitPhase credit_phase = CreditWaitPhase::Idle;
+thread_local ChipRun::Deadline credit_now;
+constexpr auto kCallerBudget = std::chrono::milliseconds(100);
+
+}  // namespace
+
+extern "C" int __real_pthread_mutex_trylock(pthread_mutex_t *);
+extern "C" int __wrap_pthread_mutex_trylock(pthread_mutex_t *mutex) {
+    const int rc = __real_pthread_mutex_trylock(mutex);
+    if (rc == EBUSY && credit_phase == CreditWaitPhase::Relocking) {
+        credit_phase = CreditWaitPhase::Expired;
+        credit_now += kCallerBudget;
+    }
+    return rc;
+}
+
+#if defined(__GLIBCXX__)
+extern "C" ChipRun::Deadline __real__ZNSt6chrono3_V212steady_clock3nowEv() noexcept;
+extern "C" ChipRun::Deadline __wrap__ZNSt6chrono3_V212steady_clock3nowEv() noexcept {
+    if (credit_phase == CreditWaitPhase::Idle) return __real__ZNSt6chrono3_V212steady_clock3nowEv();
+    return credit_now;
+}
+
+TEST(ChipRunLaneCreditBlockTest, CallerDeadlineBoundsRelockAfterCreditWait) {
+    ChipWorker worker;
+    prime_worker(worker);
+    struct Gates {
+        std::promise<void> credit_entered;
+        std::promise<void> native_entered;
+        std::promise<void> return_credit;
+        std::promise<void> release_native;
+    } gates;
+    static thread_local Gates *active;
+    worker.credit_wait_fn_ = [](void *, uint64_t, int32_t ms) {
+        EXPECT_EQ(ms, kCallerBudget.count());
+        active->credit_entered.set_value();
+        active->return_credit.get_future().wait();
+        credit_phase = CreditWaitPhase::Relocking;
+        return 1;
+    };
+    worker.wait_run_fn_ = [](void *ctx, void *runtime) {
+        if (active && slot_of(runtime) == 0) {
+            active->native_entered.set_value();
+            active->release_native.get_future().wait();
+        }
+        return wait_run(ctx, runtime);
+    };
+    ChipRunLane lane(worker);
+    g_launch_rc[1] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    ChipRun first = submit(lane, 304, 0, true, diagnostic_config());
+    ChipRun second = submit(lane, 305, 1, true, diagnostic_config());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    const auto admission_deadline = second.credit_deadline_for_test();
+    ASSERT_NE(admission_deadline, ChipRun::Deadline{});
+    auto bounded = std::async(std::launch::async, [&] {
+        active = &gates;
+        credit_now = admission_deadline - 2 * kCallerBudget;
+        credit_phase = CreditWaitPhase::Waiting;
+        const bool done = second.wait_until(credit_now + kCallerBudget);
+        EXPECT_EQ(credit_phase, CreditWaitPhase::Expired);
+        return done;
+    });
+    constexpr auto watchdog = std::chrono::seconds(5);
+    EXPECT_EQ(gates.credit_entered.get_future().wait_for(watchdog), std::future_status::ready);
+    auto observer = std::async(std::launch::async, [&] {
+        active = &gates;
+        return first.wait_until(ChipRun::Deadline::max());
+    });
+    EXPECT_EQ(gates.native_entered.get_future().wait_for(watchdog), std::future_status::ready);
+    gates.return_credit.set_value();
+    EXPECT_EQ(bounded.wait_for(watchdog), std::future_status::ready);
+    gates.release_native.set_value();
+    EXPECT_FALSE(bounded.get());
+    EXPECT_TRUE(observer.get());
+    EXPECT_EQ(second.credit_deadline_for_test(), admission_deadline);
+    EXPECT_FALSE(second.launched());
+    g_launch_rc[1] = 0;
+    g_generation.fetch_add(1);
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    finalize_worker(worker);
+}
+#endif  // __GLIBCXX__
+#endif  // __linux__
 
 TEST(ChipRunLaneCreditBlockTest, AnExpiredDeadlineFailsOnlyThatRun) {
     ChipWorker worker;

@@ -84,6 +84,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
@@ -6302,17 +6303,16 @@ class PreparedSubmission(RunHandle):
         return self._framework_progress(wait_for_own_completion=wait_for_own_completion)
 
     def _wait_framework(self, timeout: float | None = None) -> None:
-        self._framework_progress(explicit_wait=True, timeout=timeout)
+        self._framework_progress(explicit_wait=True, deadline=self._deadline(timeout))
 
     def _framework_progress(
-        self, *, wait_for_own_completion: bool = False, explicit_wait: bool = False, timeout: float | None = None
+        self, *, wait_for_own_completion: bool = False, explicit_wait: bool = False, deadline: float | None = None
     ) -> bool:
         if not self._framework_claimed:
             raise RuntimeError("submission has no framework observation owner")
         if self._framework_source_release_unknown:
             assert self._error is not None
             raise self._error
-        deadline = self._deadline(timeout)
         election = object()
         try:
             with self._cv:
@@ -6321,6 +6321,8 @@ class PreparedSubmission(RunHandle):
                         return False
                     remaining = _RUN_HANDLE_WAIT_RECHECK_S if deadline is None else deadline - _monotonic()
                     if remaining <= 0:
+                        if wait_for_own_completion:
+                            return False
                         raise TimeoutError("framework submission wait timed out")
                     self._cv.wait(min(remaining, _RUN_HANDLE_WAIT_RECHECK_S))
                 if self._terminal:
@@ -6362,26 +6364,30 @@ class PreparedSubmission(RunHandle):
                 if self._error is None:
                     self._error = exc
                 raise self._error
+        if safe is None and wait_for_own_completion:
+            # Close needs the expired slice even when a prior transfer error is cached.
+            return False
         if self._error is not None:
             raise self._error
         if error is not None:
             raise error
+        if safe is None:
+            raise TimeoutError("framework submission wait timed out")
         return safe
 
-    def _drain_framework_for_close(self, deadline: float) -> None:
-        """Try checked retirement again within the same close budget after a run error."""
+    def _drain_framework_for_close(self, deadline: float) -> bool:
+        """Return False on slice expiry, leaving any cached run error for close to report."""
         try:
-            self._framework_progress(wait_for_own_completion=True, timeout=max(0.0, deadline - _monotonic()))
+            return self._framework_progress(wait_for_own_completion=True, deadline=deadline)
         except RuntimeError as primary:
-            remaining = deadline - _monotonic()
             if (
                 self._error is primary
                 and not self.safe_to_release
                 and not self._framework_source_release_unknown
-                and remaining > 0
+                and _monotonic() < deadline
             ):
                 try:
-                    self._framework_progress(wait_for_own_completion=True, timeout=remaining)
+                    return self._framework_progress(wait_for_own_completion=True, deadline=deadline)
                 except Exception as retry_error:
                     if retry_error is not primary:
                         raise primary from retry_error
@@ -6389,15 +6395,17 @@ class PreparedSubmission(RunHandle):
 
     def _progress_framework_native(
         self, wait_for_own_completion: bool, explicit_wait: bool, deadline: float | None
-    ) -> bool:
+    ) -> bool | None:
+        """Return release safety, or None if a wait expired without a native verdict."""
         remaining = -1.0 if deadline is None else max(0.0, deadline - _monotonic())
         if explicit_wait:
             if not self._native_submission._wait_framework(remaining):
-                raise TimeoutError("framework submission wait timed out")
+                # A timeout supplies no release proof for this wait.
+                return None
             return not self._native_submission._owner_recovery_required
         safe = self._native_submission._retire_framework(wait_for_own_completion, remaining)
         if not safe and wait_for_own_completion and deadline is not None:
-            raise TimeoutError("framework own-completion wait timed out")
+            return None
         return safe
 
     @property
@@ -19467,20 +19475,50 @@ class Worker:
                 # drained, so this is the complete accepted set. Wait outside
                 # the lifecycle CV: handle retirement acquires the same lock.
                 assert drain_deadline is not None
-                for handle in handles_to_drain:
-                    remaining = drain_deadline - _monotonic()
+                # An unordered L2 snapshot can put a successor ahead of its
+                # predecessor. A finite successor wait cannot finish a failed
+                # predecessor's deferred native cleanup. Give each direct run
+                # a turn, keeping the original deadline for the entire drain.
+                terminal_timeout = None
+                pending = deque(handles_to_drain)
+                quantum = None
+                if self.level == 2 and len(pending) > 1:
+                    quantum = (drain_deadline - _monotonic()) / (len(pending) + 1)
+                while pending:
+                    handle = pending.popleft()
+                    now = _monotonic()
+                    remaining = drain_deadline - now
                     if remaining <= 0:
                         drain_deadline_expired = True
                         break
+                    rotate = quantum is not None and bool(pending)
+                    if quantum is not None and pending:
+                        remaining = min(remaining, quantum)
                     try:
                         if isinstance(handle, PreparedSubmission) and handle._framework_claimed:
                             # One close operation observes stream debt only at
                             # the final Worker-owned observer, never once per
                             # claimed ticket before that pass.
-                            handle._drain_framework_for_close(drain_deadline)
+                            deadline = min(drain_deadline, now + remaining) if rotate else drain_deadline
+                            if not handle._drain_framework_for_close(deadline):
+                                primary = handle._error
+                                if rotate:
+                                    pending.append(handle)
+                                    if primary is None:
+                                        continue
+                                if primary is not None:
+                                    raise primary
+                                raise TimeoutError("framework own-completion wait timed out")
                         else:
                             handle.wait(remaining)
                     except BaseException as exc:  # noqa: BLE001
+                        if rotate and isinstance(exc, TimeoutError):
+                            # Only retry an expired slice. A terminal TimeoutError
+                            # is cached on the handle and must reach the caller.
+                            with handle._cv:
+                                if handle._error is not exc:
+                                    pending.append(handle)
+                                    continue
                         if isinstance(exc, CommTeardownDeferred):
                             if deferred_run_error is None:
                                 deferred_run_error = exc
@@ -19489,6 +19527,10 @@ class Worker:
                                 deferred_run_interrupt = exc
                         elif result is None:
                             result = exc
+                            if isinstance(exc, TimeoutError) and self.level == 2:
+                                with handle._cv:
+                                    if handle._error is exc:
+                                        terminal_timeout = exc
                         if (
                             isinstance(handle, PreparedSubmission)
                             and handle._framework_claimed
@@ -19508,7 +19550,10 @@ class Worker:
                         # one fence undrained. Keep teardown retryable and the
                         # tree intact.
                         drain_complete = False
-                        if drain_deadline_expired and (result is None or isinstance(result, TimeoutError)):
+                        if drain_deadline_expired and terminal_timeout is not None:
+                            if hasattr(terminal_timeout, "add_note"):
+                                terminal_timeout.add_note("Worker.close(): cleanup budget exhausted; teardown deferred")
+                        elif drain_deadline_expired and (result is None or isinstance(result, TimeoutError)):
                             result = TimeoutError(
                                 "Worker.close(): run fence(s) still in flight after the cleanup budget "
                                 f"({_ROLLBACK_GRACEFUL_TIMEOUT_S}s); teardown deferred (worker stays CLOSED)"

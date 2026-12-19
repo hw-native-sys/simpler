@@ -112,6 +112,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # libstdc++ condition_variable::wait(unique_lock<mutex>&), called by the predicate overload.
     target_link_options(test_three_run_capacity PRIVATE
         "LINKER:--wrap=_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE")
+    target_link_options(test_chip_run_lane_credit_block PRIVATE
+        "LINKER:--wrap=_ZNSt6chrono3_V212steady_clock3nowEv"
+        "LINKER:--wrap=pthread_mutex_trylock")
     target_link_options(test_chip_run_lane PRIVATE
         "LINKER:--wrap=pthread_cond_wait"
         "LINKER:--wrap=pthread_cond_timedwait"

@@ -67,6 +67,8 @@ public:
     bool progress_observation();
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
+    // A finite successor wait cannot perform a predecessor's blocking observation
+    // or failure cleanup. Its owner or an unbounded waiter must drive that step.
     bool wait_until(Deadline deadline);
     void prepare_front();
     // Submit behind a device gate without granting execution. Only activation can release it.
