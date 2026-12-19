@@ -88,6 +88,8 @@ inline constexpr bool calendar_barrier_participant(CalendarBarrierKind kind, boo
 
 // The lane table describes the executable image. The range table describes
 // assembly sources and is only read by Host and AICPU.
+inline constexpr uint32_t CALENDAR_NOTIFY_PHASE_PARTITION = 1U << 0U;
+
 struct CalendarRangeHeader {
     uint32_t worker_count;
     uint32_t worker_index_offset;
@@ -110,6 +112,8 @@ struct CalendarRangeHeader {
     uint32_t initial_graph_invocation{0};  // 1-based Graph invocation at Phase 0, or 0 when Phase 0 is ordinary.
     uint32_t bootstrap_lane_cut{0};        // Initial lane cut embedded within [0, source_bytes), or 0.
     uint64_t progress_notify{0};
+    uint32_t head_notify_slots_count{0};  // Completion/fanin slots cleared in HEAD when phased reset is active.
+    uint32_t notify_reset_flags{0};       // CALENDAR_NOTIFY_PHASE_PARTITION when slots are partitioned by phase.
 };
 
 struct CalendarRange {
@@ -450,7 +454,7 @@ struct CalendarDispatchPatch {
     uint32_t dispatch_replica_stride;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 88);
+static_assert(sizeof(CalendarRangeHeader) == 96);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
 static_assert(sizeof(CalendarLane) == 32);

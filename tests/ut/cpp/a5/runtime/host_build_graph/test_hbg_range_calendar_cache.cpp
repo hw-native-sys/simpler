@@ -49,6 +49,11 @@ void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarIm
     EXPECT_EQ(expected.barrier_count, actual.barrier_count);
     EXPECT_EQ(expected.sync_widths, actual.sync_widths);
     EXPECT_EQ(expected.fanin_slot_count, actual.fanin_slot_count);
+    EXPECT_EQ(expected.completion_slot_remap, actual.completion_slot_remap);
+    EXPECT_EQ(expected.fanin_slot_remap, actual.fanin_slot_remap);
+    expect_same_records(expected.invocation_notify_resets, actual.invocation_notify_resets, [](const auto &range) {
+        return std::tie(range.begin, range.end);
+    });
     EXPECT_EQ(expected.uses_cluster_input_share, actual.uses_cluster_input_share);
     EXPECT_EQ(expected.has_task_timing, actual.has_task_timing);
     EXPECT_EQ(expected.range_worker_end, actual.range_worker_end);
@@ -183,6 +188,7 @@ protected:
 struct BindTables {
     PercounterControl control{};
     std::array<PercounterCounter, 20> counters{};
+    std::array<PercounterGraphInvocation, 4> graph_invocations{};
 };
 
 void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint32_t run) {
@@ -193,6 +199,11 @@ void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint3
     ASSERT_LE(first + layout.task_count, reference_host.counters.size());
     layout.control_offset = offsetof(BindTables, control);
     layout.counters_offset = offsetof(BindTables, counters) + first * sizeof(PercounterCounter);
+    if (!reference.invocation_notify_resets.empty()) {
+        ASSERT_LE(reference.invocation_notify_resets.size(), reference_host.graph_invocations.size());
+        layout.graph_invocation_count = reference.invocation_notify_resets.size();
+        layout.graph_invocations_offset = offsetof(BindTables, graph_invocations);
+    }
     const uint64_t base = 0x1000 + run * 0x1000;
     reference_host.control.args_dump_offset = first * 0x80;
     for (size_t id = 0; id < layout.task_count; ++id) {
@@ -219,6 +230,12 @@ void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint3
         EXPECT_EQ(a.completion_notify_address, b.completion_notify_address);
         EXPECT_EQ(a.completion_notify_target, b.completion_notify_target);
         EXPECT_EQ(a.calendar_defer_bit, b.calendar_defer_bit);
+    }
+    for (size_t rank = 0; rank < layout.graph_invocation_count; ++rank) {
+        const auto &a = reference_host.graph_invocations[rank];
+        const auto &b = cached_host.graph_invocations[rank];
+        EXPECT_EQ(a.notify_reset_begin, b.notify_reset_begin);
+        EXPECT_EQ(a.notify_reset_end, b.notify_reset_end);
     }
 }
 
@@ -646,6 +663,11 @@ TEST_F(RangeCalendarCacheTest, ZeroCopySharedBindMatchesInPlaceBind) {
             ASSERT_LE(first + layout.task_count, reference_host.counters.size());
             layout.control_offset = offsetof(BindTables, control);
             layout.counters_offset = offsetof(BindTables, counters) + first * sizeof(PercounterCounter);
+            if (!reference.invocation_notify_resets.empty()) {
+                ASSERT_LE(reference.invocation_notify_resets.size(), reference_host.graph_invocations.size());
+                layout.graph_invocation_count = reference.invocation_notify_resets.size();
+                layout.graph_invocations_offset = offsetof(BindTables, graph_invocations);
+            }
             const uint64_t base = 0x1000 + run * 0x1000;
             reference_host.control.args_dump_offset = first * 0x80;
             for (size_t id = 0; id < layout.task_count; ++id) {
@@ -676,6 +698,16 @@ TEST_F(RangeCalendarCacheTest, ZeroCopySharedBindMatchesInPlaceBind) {
                 EXPECT_EQ(a.completion_notify_address, b.completion_notify_address);
                 EXPECT_EQ(a.completion_notify_target, b.completion_notify_target);
                 EXPECT_EQ(a.calendar_defer_bit, b.calendar_defer_bit);
+            }
+            for (size_t rank = 0; rank < layout.graph_invocation_count; ++rank) {
+                EXPECT_EQ(
+                    reference_host.graph_invocations[rank].notify_reset_begin,
+                    direct_host.graph_invocations[rank].notify_reset_begin
+                );
+                EXPECT_EQ(
+                    reference_host.graph_invocations[rank].notify_reset_end,
+                    direct_host.graph_invocations[rank].notify_reset_end
+                );
             }
         }
         EXPECT_EQ(local_cache.range_images.size(), 1U);
@@ -1072,6 +1104,10 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
         ASSERT_LE(layout.task_count, reference_host.counters.size());
         layout.control_offset = offsetof(BindTables, control);
         layout.counters_offset = offsetof(BindTables, counters);
+        ASSERT_EQ(reference.invocation_notify_resets.size(), invocations.size());
+        ASSERT_LE(invocations.size(), reference_host.graph_invocations.size());
+        layout.graph_invocation_count = invocations.size();
+        layout.graph_invocations_offset = offsetof(BindTables, graph_invocations);
         const uint64_t base = 0x10000 + run * 0x10000;
         for (size_t id = 0; id < layout.task_count; ++id) {
             auto &counter = reference_host.counters[id];
@@ -1848,6 +1884,226 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsPhaseTemplateWriteback
     }
     EXPECT_TRUE(shared_cache->phase_templates.empty());
     EXPECT_TRUE(plan_p_weak.expired());
+}
+
+TEST_F(RangeCalendarCacheTest, CachePreservesLazyNotifyResetPartitionAndBindAcrossHit) {
+    // Use clusters = 4 with 1-block producers -> 2-block consumer -> trailing consumer so each Graph introduces a
+    // deferred FUSED_FANIN slot, plus a trailing 5-producer ordinary tail so FANIN summary remapping is exercised too.
+    constexpr uint32_t kClusters = 4;
+    const BodyTaskShape single_aic{1, false, false, 1, 1};
+    const BodyTaskShape pair_aic{1, false, false, 2, 2};
+    const BodyTaskShape body_shapes[]{single_aic, single_aic, pair_aic, single_aic};
+    const int32_t body_offsets[]{0, 0, 0, 2, 3};
+    const int32_t body_fanins[]{0, 1, 2};
+    HostGraphTemplate fanin_body;
+    ASSERT_EQ(
+        build_graph_template(body_shapes, 4, body_offsets, body_fanins, 3, kClusters * 3, &fanin_body).status,
+        TemplateStatus::OK
+    );
+    const std::array<HostGraphTemplate, 2> local_bodies{fanin_body, fanin_body};
+    const std::array<GraphInvocationInput, 2> local_invs{{{4, 0}, {6, 1}}};
+    const GraphPlanInput local_graphs{local_bodies.data(), local_bodies.size(), local_invs.data(), local_invs.size()};
+    const std::vector<std::vector<int32_t>> local_fanins{{},  {},  {0, 1}, {2}, {3}, {3}, {4, 5},
+                                                         {6}, {6}, {6},    {6}, {6}, {6}, {8, 9, 10, 11, 12}};
+    std::vector<TaskInput> local_outer(local_fanins.size());
+    for (size_t i = 0; i < local_outer.size(); ++i) {
+        local_outer[i].active_mask = 1;
+        local_outer[i].fanin_count = static_cast<int32_t>(local_fanins[i].size());
+        local_outer[i].fanin_ids = local_fanins[i].data();
+    }
+    local_outer[0].barrier_resources_available = true;
+    local_outer[2].block_num = 2;
+    local_outer[3].phase_anchor = true;
+    local_outer[5].inline_completed = true;
+    local_outer[7].has_predicate = true;
+    for (size_t i = 8; i <= 12; ++i)
+        local_outer[i].may_defer = true;
+    local_outer[13].block_num = 2;
+    local_outer[4].graph_invocation = 0;
+    local_outer[6].graph_invocation = 1;
+    std::vector<CalendarPhase> local_phases;
+    ASSERT_TRUE(plan_calendar_phases(local_outer, local_graphs, &local_phases));
+    ASSERT_EQ(local_phases.size(), 4U);
+    std::vector<std::shared_ptr<CalendarPlan>> local_plans(local_phases.size());
+    std::vector<RangeCalendarInput> local_inputs;
+    for (size_t i = 0; i < local_phases.size(); ++i) {
+        local_plans[i] = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(local_phases[i].tasks, kClusters, {}, local_plans[i].get()));
+        local_inputs.push_back({&local_phases[i], local_plans[i], false});
+    }
+
+    CalendarCache local_cache;
+    RangeCalendarImage reference, miss_image, hit_image;
+    ASSERT_TRUE(build_range_calendar(local_inputs, local_graphs, local_outer.size(), kClusters, &reference, nullptr));
+    ASSERT_TRUE(build_cached_range_calendar(
+        local_inputs, local_graphs, local_outer.size(), kClusters, &miss_image, nullptr, &local_cache
+    ));
+    expect_same_image(reference, miss_image);
+    const auto header = miss_image.load<CalendarRangeHeader>(0);
+    EXPECT_GT(header.head_notify_slots_count, 0U);
+    EXPECT_LT(header.head_notify_slots_count, header.notify_slots_count - 1U);
+    ASSERT_EQ(miss_image.invocation_notify_resets.size(), local_invs.size());
+    EXPECT_GE(miss_image.invocation_notify_resets[0].begin, header.head_notify_slots_count);
+    EXPECT_LT(miss_image.invocation_notify_resets[0].begin, miss_image.invocation_notify_resets[0].end);
+    EXPECT_EQ(miss_image.invocation_notify_resets[0].end, miss_image.invocation_notify_resets[1].begin);
+    EXPECT_LT(miss_image.invocation_notify_resets[1].begin, miss_image.invocation_notify_resets[1].end);
+    EXPECT_LE(miss_image.invocation_notify_resets[1].end, header.notify_slots_count - 1U);
+
+    // Cache hit returns the exact same remap metadata and per-invocation ranges.
+    ASSERT_TRUE(build_cached_range_calendar(
+        local_inputs, local_graphs, local_outer.size(), kClusters, &hit_image, nullptr, &local_cache
+    ));
+    EXPECT_EQ(local_cache.range_images.size(), 1U);
+    expect_same_image(miss_image, hit_image);
+
+    struct FullBindTables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 32> counters{};
+        std::array<PercounterGraphInvocation, 4> graph_invocations{};
+    };
+    const auto slot_index_for = [](const std::vector<uint64_t> &notifications, uint64_t addr) -> uint32_t {
+        for (size_t i = 0; i < notifications.size(); ++i) {
+            if (notifications[i] == addr) return static_cast<uint32_t>(i);
+        }
+        return UINT32_MAX;
+    };
+    const auto bind_with_graphs = [&](RangeCalendarImage &img, FullBindTables &host, uint64_t slot_base) {
+        PercounterLayout layout{};
+        layout.task_count = img.completion.tasks.size();
+        layout.control_offset = offsetof(FullBindTables, control);
+        layout.counters_offset = offsetof(FullBindTables, counters);
+        layout.graph_invocation_count = local_invs.size();
+        layout.graph_invocations_offset = offsetof(FullBindTables, graph_invocations);
+        for (size_t id = 0; id < layout.task_count; ++id) {
+            host.counters[id].arguments_address = 0x4000 + id * 8;
+            host.counters[id].function_addresses[0] = 0x5000 + id * 4;
+        }
+        std::vector<uint64_t> notifications(header.notify_slots_count);
+        for (size_t i = 0; i < notifications.size(); ++i)
+            notifications[i] = slot_base + i * 32;
+        ASSERT_TRUE(bind_range_calendar(img, layout, &host, notifications));
+        EXPECT_EQ(img.load<CalendarRangeHeader>(0).progress_notify, notifications.back());
+        ASSERT_EQ(img.completion_slot_remap.size(), img.completion.slot_count);
+        ASSERT_EQ(img.fanin_slot_remap.size(), img.fanin_slot_count);
+        bool saw_fanin = false;
+        bool saw_fused_head = false;
+        bool saw_fused_g0 = false;
+        bool saw_fused_g1 = false;
+        bool saw_completion = false;
+        bool saw_fused_producer = false;
+        for (const auto &wait : img.waits) {
+            const uint64_t wait_addr = img.load<CalendarWait>(wait.offset).read_cmd & ~CALENDAR_WAIT_TAG_MASK;
+            const uint32_t idx = slot_index_for(notifications, wait_addr);
+            if (wait.kind == RangeCalendarImage::WaitKind::FANIN) {
+                ASSERT_LT(wait.index, img.fanin_slot_remap.size());
+                EXPECT_EQ(wait_addr, notifications[img.fanin_slot_remap[wait.index]]);
+                EXPECT_LT(idx, header.head_notify_slots_count);
+                for (uint32_t p = 1; p <= wait.target; ++p) {
+                    const uint32_t prod_off = wait.offset + static_cast<uint32_t>(p * sizeof(CalendarWait));
+                    const auto it = std::find_if(img.waits.begin(), img.waits.end(), [&](const auto &w) {
+                        return w.offset == prod_off && w.kind == RangeCalendarImage::WaitKind::COMPLETION;
+                    });
+                    ASSERT_NE(it, img.waits.end());
+                    const uint64_t prod_addr = img.load<CalendarWait>(it->offset).read_cmd & ~CALENDAR_WAIT_TAG_MASK;
+                    ASSERT_LT(it->index, img.completion.tasks.size());
+                    const uint32_t raw_slot = img.completion.tasks[it->index].slot;
+                    ASSERT_LT(raw_slot, img.completion_slot_remap.size());
+                    EXPECT_EQ(slot_index_for(notifications, prod_addr), img.completion_slot_remap[raw_slot]);
+                    EXPECT_EQ(prod_addr, host.counters[it->index].completion_notify_address);
+                    EXPECT_NE(prod_addr, wait_addr);
+                }
+                saw_fanin = true;
+            } else if (wait.kind == RangeCalendarImage::WaitKind::FUSED_FANIN) {
+                ASSERT_LT(wait.index, img.fused_fanins.size());
+                const auto &group = img.fused_fanins[wait.index];
+                ASSERT_LT(group.slot, img.fanin_slot_remap.size());
+                EXPECT_EQ(wait_addr, notifications[img.fanin_slot_remap[group.slot]]);
+                ASSERT_GT(group.producer_count, 0U);
+                for (uint32_t p = 0; p < group.producer_count; ++p)
+                    EXPECT_EQ(wait_addr, host.counters[group.producers[p]].completion_notify_address);
+                if (group.producers[0] < local_outer.size()) {
+                    EXPECT_LT(idx, header.head_notify_slots_count);
+                    saw_fused_head = true;
+                } else if (group.producers[0] < local_outer.size() + 4U) {
+                    EXPECT_GE(idx, host.graph_invocations[0].notify_reset_begin);
+                    EXPECT_LT(idx, host.graph_invocations[0].notify_reset_end);
+                    saw_fused_g0 = true;
+                } else {
+                    EXPECT_GE(idx, host.graph_invocations[1].notify_reset_begin);
+                    EXPECT_LT(idx, host.graph_invocations[1].notify_reset_end);
+                    saw_fused_g1 = true;
+                }
+            } else if (wait.kind == RangeCalendarImage::WaitKind::COMPLETION) {
+                EXPECT_EQ(wait_addr, host.counters[wait.index].completion_notify_address);
+                EXPECT_LT(idx, header.notify_slots_count - 1U);
+                saw_completion = true;
+            } else if (wait.kind == RangeCalendarImage::WaitKind::FUSED_PRODUCER) {
+                EXPECT_EQ(wait_addr, host.counters[wait.index].completion_notify_address);
+                EXPECT_LT(idx, header.notify_slots_count - 1U);
+                saw_fused_producer = true;
+            }
+        }
+        EXPECT_TRUE(saw_fanin);
+        EXPECT_TRUE(saw_fused_head);
+        EXPECT_TRUE(saw_fused_g0);
+        EXPECT_TRUE(saw_fused_g1);
+        EXPECT_TRUE(saw_completion);
+        EXPECT_TRUE(saw_fused_producer);
+    };
+
+    FullBindTables miss_host{}, hit_host{};
+    ASSERT_NO_FATAL_FAILURE(bind_with_graphs(miss_image, miss_host, 0x10000));
+    ASSERT_NO_FATAL_FAILURE(bind_with_graphs(hit_image, hit_host, 0x90000));
+    for (size_t g = 0; g < local_invs.size(); ++g) {
+        EXPECT_EQ(miss_host.graph_invocations[g].notify_reset_begin, miss_image.invocation_notify_resets[g].begin);
+        EXPECT_EQ(miss_host.graph_invocations[g].notify_reset_end, miss_image.invocation_notify_resets[g].end);
+        EXPECT_EQ(hit_host.graph_invocations[g].notify_reset_begin, miss_host.graph_invocations[g].notify_reset_begin);
+        EXPECT_EQ(hit_host.graph_invocations[g].notify_reset_end, miss_host.graph_invocations[g].notify_reset_end);
+    }
+
+    // Exercise zero-copy production path (build_cached_range_calendar_shared + bind_range_calendar_to_buffer) on cache
+    // hit.
+    std::shared_ptr<const RangeCalendarImage> shared_hit;
+    RangeCalendarImage owned_unused;
+    ASSERT_TRUE(build_cached_range_calendar_shared(
+        local_inputs, local_graphs, local_outer.size(), kClusters, &shared_hit, &owned_unused, nullptr, &local_cache
+    ));
+    ASSERT_NE(shared_hit, nullptr);
+    EXPECT_TRUE(owned_unused.bytes.empty());
+
+    FullBindTables direct_host{};
+    PercounterLayout direct_layout{};
+    direct_layout.task_count = shared_hit->completion.tasks.size();
+    direct_layout.control_offset = offsetof(FullBindTables, control);
+    direct_layout.counters_offset = offsetof(FullBindTables, counters);
+    direct_layout.graph_invocation_count = local_invs.size();
+    direct_layout.graph_invocations_offset = offsetof(FullBindTables, graph_invocations);
+    for (size_t id = 0; id < direct_layout.task_count; ++id) {
+        direct_host.counters[id].arguments_address = 0x4000 + id * 8;
+        direct_host.counters[id].function_addresses[0] = 0x5000 + id * 4;
+    }
+    std::vector<uint64_t> direct_notifications(header.notify_slots_count);
+    for (size_t i = 0; i < direct_notifications.size(); ++i)
+        direct_notifications[i] = 0x90000 + i * 32;
+    std::vector<std::byte> direct_buffer = shared_hit->bytes;
+    ASSERT_TRUE(bind_range_calendar_to_buffer(
+        *shared_hit, direct_layout, &direct_host, direct_buffer.data(), direct_buffer.size(), direct_notifications
+    ));
+    ASSERT_EQ(direct_buffer.size(), hit_image.bytes.size());
+    EXPECT_EQ(std::memcmp(direct_buffer.data(), hit_image.bytes.data(), direct_buffer.size()), 0);
+    for (size_t id = 0; id < direct_layout.task_count; ++id) {
+        EXPECT_EQ(direct_host.counters[id].completion_notify_address, hit_host.counters[id].completion_notify_address);
+        EXPECT_EQ(direct_host.counters[id].completion_notify_target, hit_host.counters[id].completion_notify_target);
+        EXPECT_EQ(direct_host.counters[id].calendar_defer_bit, hit_host.counters[id].calendar_defer_bit);
+    }
+    for (size_t g = 0; g < local_invs.size(); ++g) {
+        EXPECT_EQ(
+            direct_host.graph_invocations[g].notify_reset_begin, hit_host.graph_invocations[g].notify_reset_begin
+        );
+        EXPECT_EQ(direct_host.graph_invocations[g].notify_reset_end, hit_host.graph_invocations[g].notify_reset_end);
+    }
+    // Immutable cached image must remain untouched (progress_notify == 0).
+    EXPECT_EQ(shared_hit->load<CalendarRangeHeader>(0).progress_notify, 0ULL);
 }
 
 }  // namespace

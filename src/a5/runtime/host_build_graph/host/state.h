@@ -1091,18 +1091,20 @@ inline int publish_calendar_state(
             }
         }
         LOG_TIMING(
-            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u", calendar.barrier_count,
-            calendar_header.has_deferred_tasks
+            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u counters=%u head_counters=%u notify_flags=0x%x",
+            calendar.barrier_count, calendar_header.has_deferred_tasks, calendar_header.notify_slots_count,
+            calendar_header.head_notify_slots_count, calendar_header.notify_reset_flags
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)
             ++fusion_counts[group.producer_count];
         LOG_INFO(
-            "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u boundaries=%u fanin_slots=%u "
-            "fused_fanins=%zu fused_2=%zu fused_3=%zu fused_4=%zu",
+            "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u head_counters=%u notify_flags=0x%x "
+            "boundaries=%u fanin_slots=%u fused_fanins=%zu fused_2=%zu fused_3=%zu fused_4=%zu",
             calendar_header.range_count, phases.size(), graph.invocations.size(), calendar_header.notify_slots_count,
-            calendar_header.boundary_count, calendar.fanin_slot_count, calendar.fused_fanins.size(), fusion_counts[2],
-            fusion_counts[3], fusion_counts[4]
+            calendar_header.head_notify_slots_count, calendar_header.notify_reset_flags, calendar_header.boundary_count,
+            calendar.fanin_slot_count, calendar.fused_fanins.size(), fusion_counts[2], fusion_counts[3],
+            fusion_counts[4]
         );
         if (collect_sample) {
             always_assert(!cached_calendar);

@@ -310,10 +310,19 @@ bool assemble_range_calendar(
         if (shared_bindings == 0) return false;
         shared_replica_stride = static_cast<uint32_t>(total_binding_lines * sizeof(CalendarDispatchLine));
     }
+    struct PhaseNotifySpan {
+        int32_t invocation{-1};
+        uint32_t comp_begin{0};
+        uint32_t comp_end{0};
+        uint32_t fanin_begin{0};
+        uint32_t fanin_end{0};
+    };
     uint64_t shared_line_cursor = 0;
     std::vector<CalendarBarrierKind> barrier_schedule;
     uint32_t sequence_base = 0;
     bool has_deferred_tasks = false;
+    std::vector<PhaseNotifySpan> phase_notify;
+    if (has_graph) phase_notify.reserve(inputs.size());
     for (uint32_t p = 0; p < inputs.size(); ++p) {
         const auto &input = inputs[p];
         if (input.phase == nullptr || input.plan == nullptr) return false;
@@ -363,6 +372,8 @@ bool assemble_range_calendar(
         const auto &tmpl = *layout;
         const auto &waits = tmpl.barrier_waits;
 
+        const uint32_t comp_begin = image.completion.slot_count;
+        const uint32_t fanin_begin = image.fanin_slot_count;
         std::vector<uint32_t> fused_consumers;
         std::vector<bool> no_counter;
         materialize_fused_fanins(phase, waits, body_base, image, fused_consumers, no_counter);
@@ -559,6 +570,47 @@ bool assemble_range_calendar(
         }
         if (longest == 0 || longest > UINT32_MAX - sequence_base) return false;
         sequence_base += longest;
+        if (has_graph) {
+            phase_notify.push_back(
+                {phase.invocation, comp_begin, image.completion.slot_count, fanin_begin, image.fanin_slot_count}
+            );
+        }
+    }
+
+    const uint64_t slots = uint64_t{image.completion.slot_count} + image.fanin_slot_count + has_graph;
+    if (slots > UINT32_MAX) return false;
+    uint32_t head_notify_slots_count = 0;
+    if (has_graph) {
+        image.completion_slot_remap.resize(image.completion.slot_count);
+        image.fanin_slot_remap.resize(image.fanin_slot_count);
+        image.invocation_notify_resets.assign(graphs.invocation_count, {});
+        uint32_t next_slot = 0;
+        const auto is_head_phase = [&](size_t phase_index) {
+            return phase_notify[phase_index].invocation < 0 || (phase_index == 0 && initial_graph_invocation != 0);
+        };
+        const auto assign_phase_slots = [&](const PhaseNotifySpan &span) {
+            for (uint32_t c = span.comp_begin; c < span.comp_end; ++c)
+                image.completion_slot_remap[c] = next_slot++;
+            for (uint32_t f = span.fanin_begin; f < span.fanin_end; ++f)
+                image.fanin_slot_remap[f] = next_slot++;
+        };
+        for (size_t phase_index = 0; phase_index < phase_notify.size(); ++phase_index) {
+            if (is_head_phase(phase_index)) assign_phase_slots(phase_notify[phase_index]);
+        }
+        head_notify_slots_count = next_slot;
+        for (size_t phase_index = 0; phase_index < phase_notify.size(); ++phase_index) {
+            if (is_head_phase(phase_index)) continue;
+            const uint32_t begin = next_slot;
+            assign_phase_slots(phase_notify[phase_index]);
+            image.invocation_notify_resets[static_cast<size_t>(phase_notify[phase_index].invocation)] = {
+                begin, next_slot
+            };
+        }
+        if (initial_graph_invocation != 0) {
+            image.invocation_notify_resets[initial_graph_invocation - 1] = {
+                head_notify_slots_count, head_notify_slots_count
+            };
+        }
     }
 
     if (!barrier_schedule.empty()) {
@@ -635,8 +687,6 @@ bool assemble_range_calendar(
         embed_bootstrap ? lane_table + static_cast<uint32_t>(workers * sizeof(CalendarLane)) : 0;
     const uint32_t ranges_offset = image.allocate<CalendarRange>(std::max(1U, total_ranges));
     const uint32_t worker_offset = image.allocate<uint32_t>(workers + 1);
-    const uint64_t slots = uint64_t{image.completion.slot_count} + image.fanin_slot_count + has_graph;
-    if (slots > UINT32_MAX) return false;
     const uint32_t notify_slots = image.allocate<uint64_t>(slots);
     const uint32_t arrivals = image.allocate<uint64_t>(boundary_count);
     const uint32_t boundary_graphs_offset = boundary_count != 0 ? image.append_table(boundary_graphs) : 0;
@@ -664,6 +714,8 @@ bool assemble_range_calendar(
     header.boundary_graphs_offset = boundary_graphs_offset;
     header.graph_order_offset = graph_order_offset;
     header.initial_graph_invocation = initial_graph_invocation;
+    header.head_notify_slots_count = head_notify_slots_count;
+    header.notify_reset_flags = has_graph ? CALENDAR_NOTIFY_PHASE_PARTITION : 0U;
 
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {

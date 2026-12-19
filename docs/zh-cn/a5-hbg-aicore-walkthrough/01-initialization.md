@@ -12,7 +12,7 @@ Host 在启动前绑定日历镜像、Call 参数、完成计数和本轮生命�
 
 ## 放行与首个 kernel
 
-AICPU 接收各分区的报告，检查拓扑和寄存器归属。所有报告、依赖计数和诊断配置就绪后，leader 向同一个 SoC SRAM CntNotify SET 地址写入下一偶数代 START。观察到新 START 的核重新读取控制区，将本核 COND 置为空闲，再执行自己的日历行。首个业务 kernel 仍需满足该行的输入依赖和会合条件。
+AICPU 接收各分区的报告，检查拓扑和寄存器归属。所有报告、启动阶段依赖计数（`0-Graph` 为全部计数；分阶段 Graph 日历为 `HEAD` 与 `progress_notify`，其余延迟 Graph 计数在发布 `MATERIALIZED` 前清零并排空）和诊断配置就绪后，leader 向同一个 SoC SRAM CntNotify SET 地址写入下一偶数代 START。观察到新 START 的核重新读取控制区，将本核 COND 置为空闲，再执行自己的日历行。首个业务 kernel 仍需满足该行的输入依赖和会合条件。
 
 ## EXIT 与清退
 
