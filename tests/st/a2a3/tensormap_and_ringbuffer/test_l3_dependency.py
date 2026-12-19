@@ -10,7 +10,7 @@
 """L3 ChipTask → SubTask dependency via TensorMap.
 
 Worker(level=3) submits a ChipTask then a SubTask that depends on it.
-Verifies: TensorMap dependency inference, cross-fork data visibility,
+Verifies: TensorMap dependency inference, cross-process data visibility,
 SubWorker reads result produced by ChipWorker.
 """
 
@@ -42,7 +42,7 @@ def run_dag(orch, callables, task_args, config):
     orch.submit_sub(callables.verify, sub_args)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestL3Dependency(SceneTestCase):
     """L3: ChipTask produces output, SubTask depends on it via TensorMap."""
 

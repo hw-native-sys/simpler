@@ -15,11 +15,13 @@ from pathlib import Path
 import pytest
 import torch
 from _task_interface import _host_log_directory  # pyright: ignore[reportMissingImports]
+from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import AddressSpace, CommBufferSpec, CommDomainRef, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.worker import RemoteCallable, Worker
 
 from examples.a2a3.tensormap_and_ringbuffer.sdma_async_completion_demo import test_sdma_async_completion_demo as scene
 from simpler_setup import SceneTestLevel, scene_level
+from tests.st.worker.comm_domain.fabric import A2_FABRIC_SKIP, require_a3_fabric
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _BUFFERS = ("input", "out", "result")
@@ -63,25 +65,66 @@ def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
         _run_peer_fetch(worker, nodes, forwards, cleanup)
 
 
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.sdma
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.usefixtures("drain_host_log")
+@pytest.mark.coverage_skip(platforms=["a2a3"], reason=A2_FABRIC_SKIP)
+def test_sdma_between_mpi_l3_workers(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    require_a3_fabric(st_device_ids[0])
+    chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
+    deployment = {
+        "children": [
+            {
+                "platform": st_platform,
+                "runtime": _RUNTIME,
+                "device_ids": [int(device)],
+                "global_device_ranks": [rank],
+                "enable_sdma": True,
+            }
+            for rank, device in enumerate(st_device_ids)
+        ]
+    }
+    with ExitStack() as cleanup:
+        worker = Worker(level=4, deployment=deployment)
+        cleanup.callback(worker.close)
+        handle = worker.register(chip)
+        nodes = list(range(scene.NRANKS))
+        forward = worker.register(RemoteCallable(f"{__name__}:_forward_mpi_peer_fetch"), workers=nodes)
+        worker.init()
+        _run_peer_fetch(worker, nodes, [forward] * scene.NRANKS, cleanup, digest=bytes(handle.digest))
+
+
+def _forward_mpi_peer_fetch(orch, args, cfg):
+    digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4, 8))
+    _submit_peer_fetch(orch, args, cfg, get_inner_handle(digest.hex()), int(args.scalar(3)))
+
+
 def _forward_peer_fetch(chip, rank):
     def forward(orch, args, cfg):
-        ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
-        domain = orch.get_domain(ref)
-        context = domain.local_context(rank)
-        assert domain.borrowed
-        assert context.domain_rank == rank and context.domain_size == scene.NRANKS
-        assert context.device_ctx != 0
-        chip_args = TaskArgs()
-        for index in range(len(_BUFFERS)):
-            direction = TensorArgType.INPUT if index == 0 else TensorArgType.OUTPUT_EXISTING
-            chip_args.add_tensor(args.tensor(index), direction)
-        chip_args.add_scalar(context.device_ctx)
-        orch.submit_next_level(chip, chip_args, cfg, worker=0)
+        _submit_peer_fetch(orch, args, cfg, chip, rank)
 
     return forward
 
 
-def _run_peer_fetch(worker, nodes, forwards, cleanup):
+def _submit_peer_fetch(orch, args, cfg, chip, rank):
+    ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
+    domain = orch.get_domain(ref)
+    assert domain.borrowed
+    assert domain.member(rank).domain_rank == rank and len(domain.members) == scene.NRANKS
+    chip_args = TaskArgs()
+    for index in range(len(_BUFFERS)):
+        direction = TensorArgType.INPUT if index == 0 else TensorArgType.OUTPUT_EXISTING
+        chip_args.add_tensor(args.tensor(index), direction)
+    chip_args.add_domain_context(domain, rank)
+    orch.submit_next_level(chip, chip_args, cfg, worker=0)
+
+
+def _run_peer_fetch(worker, nodes, forwards, cleanup, *, digest=None):
     nbytes = scene.N * scene.DTYPE_NBYTES
     inputs = [torch.arange(scene.N, dtype=torch.float32) + rank * 100000 for rank in range(scene.NRANKS)]
     sentinel = torch.full((scene.N,), -77.0, dtype=torch.float32).numpy().tobytes()
@@ -115,6 +158,10 @@ def _run_peer_fetch(worker, nodes, forwards, cleanup):
                 domain.ref.generation,
             ):
                 args.add_scalar(value)
+            if digest is not None:
+                args.add_scalar(rank)
+                for offset in range(0, len(digest), 8):
+                    args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
             orch.submit_next_level(forwards[rank], args, cfg, worker=node)
 
     def verify(orch, _args, _cfg):

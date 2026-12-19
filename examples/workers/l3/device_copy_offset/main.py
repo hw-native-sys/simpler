@@ -11,13 +11,12 @@
 
 A sub-range of a device allocation is named by **the allocation plus an offset**, never by a handle
 rebuilt at an interior address: an interior handle carries a canonical identity that names no
-allocation at all, and is refused. This example drives the offset form across the fork boundary and
+allocation at all, and is refused. This example drives the offset form across the L3/L2 process boundary and
 checks the bytes landed where they were addressed.
 
 Why L3 rather than L2 (``examples/workers/l2/worker_malloc``, which covers the whole-buffer form on
-one process): at L3 the chip runs in a **forked child**, so neither end of a copy travels as an
-address. The parent sends two ``BufferDescriptor``s plus the span, and the child resolves each
-descriptor through its own ``ImportRegistry`` and adds the offset to *the base it resolved itself*.
+one process): at L3 the chip runs in a separate process. Direct MPI is the default on Linux A2/A3.
+The L2 resolves the allocation locally and applies the requested offset.
 That last step has no other coverage — a parent-side unit test can only prove the descriptor still
 names the allocation's own base and that the span went out intact. Applying an offset twice, on the
 wrong side, or in the wrong process all produce a valid-looking copy that lands at the wrong address,
@@ -161,12 +160,12 @@ def _check_bounds_are_enforced(worker: Worker, dev_h, host_src) -> None:
     print(f"[device_copy_offset]   {len(cases)} out-of-range spans refused")
 
 
-def run(platform: str, device_id: int) -> int:
+def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[device_copy_offset] platform={platform} device={device_id}")
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],
@@ -175,8 +174,7 @@ def run(platform: str, device_id: int) -> int:
     worker.init()
     host_src = host_dst = None
     try:
-        # The host end of an L3 copy is a Buffer, never a raw address: the chip child maps it by name
-        # in its own process, where a parent address means nothing.
+        # The Host Buffer and registered device allocation carry the identities for the copy.
         host_src = worker.create_buffer(NBYTES)
         host_dst = worker.create_buffer(NBYTES)
         memory = worker.device_memory(worker_id=0)

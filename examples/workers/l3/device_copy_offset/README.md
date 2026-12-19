@@ -1,6 +1,6 @@
 # L3 partial copy — `copy_to` / `copy_from` with offsets
 
-Drives the offset form of the two control-plane copies across the fork boundary and checks the
+Drives the offset form of the two control-plane copies across the L3/L2 process boundary and checks the
 bytes landed where they were addressed. No kernels, no `worker.run()`.
 
 ```bash
@@ -30,10 +30,8 @@ legal-looking length past the end.
 ## Why this is an L3 example
 
 [`../../l2/worker_malloc`](../../l2/worker_malloc) already covers the whole-buffer form, but its
-chip runs in the calling process. At L3 the chip is a **forked child**, so neither end of a copy
-travels as an address: the parent sends two `BufferDescriptor`s plus the span, and the child
-resolves each descriptor through its own `ImportRegistry` and adds the offset to *the base it
-resolved itself*.
+chip runs in the calling process. At L3 the chip runs in a separate process. Direct MPI is the default on Linux A2/A3;
+the L2 resolves the device allocation and applies the offset to its local address.
 
 That last step is what this example exists for. A parent-side unit test can only prove the
 descriptor still names the allocation's own base and that the span went out intact — applying an

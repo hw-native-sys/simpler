@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 from collections import deque
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from simpler.worker import Worker
 
 from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable
 from simpler_setup.scene_test import compile_chip_callable_spec
+from tests.st.worker.comm_domain import fabric
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _SDMA_DIAGNOSTIC = re.compile(
@@ -71,10 +73,10 @@ def _print_sdma_diagnostics(log_dir):
         print("No SDMA timeout or device fault records captured", file=sys.stderr)
 
 
-def _assert_host_sdma_rejected(worker, request, device_ids, capabilities):
+def _assert_host_sdma_rejected(worker, request, device_ids, capabilities, *, mpi):
     directory = _host_log_directory()
-    assert directory
-    paths = [Path(directory) / f"host.{pid}.log" for pid in worker._chip_pids]
+    assert directory or mpi
+    paths = [] if mpi else [Path(directory) / f"host.{pid}.log" for pid in worker._chip_pids]
     offsets = [path.stat().st_size if path.exists() else 0 for path in paths]
 
     def prepare(orch, _args, _cfg):
@@ -86,6 +88,8 @@ def _assert_host_sdma_rejected(worker, request, device_ids, capabilities):
     assert not worker.live_domains
     worker.close()
     assert worker._cleanup_journal.empty
+    if mpi:
+        return
     assert len(device_ids) == len(capabilities) == len(paths) == len(offsets)
     for device, capability, path, offset in zip(device_ids, capabilities, paths, offsets):
         text = path.read_bytes()[offset:].decode()
@@ -126,16 +130,42 @@ def _build_sdma_callable(platform):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize(
-    ("sdma", "depth"),
+    ("sdma", "depth", "transport"),
     [
-        pytest.param(False, 1, id="local-mte"),
-        pytest.param(True, 1, id="sdma-serial", marks=pytest.mark.sdma),
-        pytest.param(True, 2, id="sdma-depth2", marks=pytest.mark.sdma),
+        pytest.param(False, 1, None, id="local-mte-mpi", marks=pytest.mark.direct_mpi),
+        pytest.param(
+            True,
+            1,
+            None,
+            id="sdma-serial-mpi",
+            marks=[
+                pytest.mark.sdma,
+                pytest.mark.direct_mpi,
+                pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"]),
+            ],
+        ),
+        pytest.param(
+            True,
+            2,
+            None,
+            id="sdma-depth2-mpi",
+            marks=[
+                pytest.mark.sdma,
+                pytest.mark.direct_mpi,
+                pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"]),
+            ],
+        ),
+        pytest.param(True, 2, "mailbox", id="sdma-depth2-mailbox", marks=pytest.mark.sdma),
     ],
 )
-def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejected domain lifecycles
-    st_platform, st_device_ids, sdma, depth, tmp_path, monkeypatch, drain_host_log, capsys
+def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported and rejected domain lifecycles
+    st_platform, st_device_ids, sdma, depth, transport, tmp_path, monkeypatch, drain_host_log, capsys, require_mpi
 ):
+    mpi = transport is None
+    if mpi:
+        require_mpi(native=True, default_mpich=True)
+        if sdma:
+            fabric.require_a3_fabric(st_device_ids[0])
     if sdma:
         log_dir = tmp_path / "ascend"
         log_dir.mkdir()
@@ -157,7 +187,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     engines = ("sdma",) if sdma else ()
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=transport,
         platform=st_platform,
         runtime=_RUNTIME,
         device_ids=list(st_device_ids[:2]),
@@ -183,11 +213,11 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     try:
         worker.init()
         if sdma and 0 in capabilities:
-            _assert_host_sdma_rejected(worker, request, st_device_ids[:2], capabilities)
+            _assert_host_sdma_rejected(worker, request, st_device_ids[:2], capabilities, mpi=mpi)
             with capsys.disabled():
                 print(f"Host SDMA unsupported ({capabilities}); rejection verified, no numeric transfer", flush=True)
             return
-        scratch = worker.create_buffer(nbytes) if sdma else None
+        scratch = worker.create_buffer(nbytes) if sdma and not mpi else None
 
         def fill_tables(domain, value):
             offset, size = domain.buffer_range("table")
@@ -201,25 +231,27 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
             initializer_calls += 1
             fill_tables(domain, 1.0)
 
+        def allocate_outputs(orch, _args, _cfg):
+            state["device"] = orch.get_or_allocate_domain(
+                name="device",
+                members=[1, 0],
+                window_size=2 * depth * nbytes,
+                buffers=[CommBufferSpec(name, "float32", depth * count, depth * nbytes) for name in ("out", "result")],
+                retain_after_run=True,
+            )
+
+        def initialize_outputs(orch, _args, _cfg):
+            for rank in range(2):
+                for name in ("out", "result"):
+                    orch.copy_to_domain(device, rank, bytes(depth * nbytes), buffer=name)
+
+        if sdma:
+            worker.run(allocate_outputs)
+        device = state.get("device")
+
         def run_gather(orch, _args, cfg, *, slot=0):
             host = orch.get_or_allocate_domain(**request, initializer=initialize_host)
             assert state.setdefault("host", host) is host
-            device = state.get("device")
-            if sdma and device is None:
-                device = orch.get_or_allocate_domain(
-                    name="device",
-                    members=[1, 0],
-                    window_size=2 * depth * nbytes,
-                    buffers=[
-                        CommBufferSpec(name, "float32", depth * count, depth * nbytes) for name in ("out", "result")
-                    ],
-                    retain_after_run=True,
-                )
-                for rank in range(2):
-                    for name in ("out", "result"):
-                        orch.copy_to_domain(device, rank, bytes(depth * nbytes), buffer=name)
-                state["device"] = device
-
             byte_offset = slot * nbytes
             for rank in range(2 if sdma else 1):
                 member = host.member(rank)
@@ -237,35 +269,50 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
                     )
                 else:
                     args.add_scalar(1)
-                args.add_scalar(host.device_context(member.local_worker_id, workspace_engines=engines))
+                args.add_domain_context(host, rank)
                 orch.submit_next_level(chip, args, cfg, worker=member.local_worker_id)
 
-        for value in (1.0, 5.0):
-            if "host" in state:
-                fill_tables(state["host"], value)
-            pending = worker.submit(run_gather)
-            following = worker.submit(partial(run_gather, slot=1)) if depth == 2 else None
-            pending.wait()
-            if following is not None:
-                following.wait()
-            assert initializer_calls == 1
-            host, device = state["host"], state.get("device")
-            windows = [host.member(rank).buffers["table"].shm for rank in range(2)]
-            assert all(bytes(window.buf[:prefix]) == bytes(prefix) for window in windows)
-            if device is not None:
+        def read_device(rank, name, slot=0):
+            if not mpi:
                 assert scratch is not None
-                for rank, data in enumerate((value + 1.0, value)):
-                    for name, expected in (("out", data), ("result", data + 1.0)):
-                        for slot in range(depth):
-                            worker.copy_from(scratch, device.member(rank).buffers[name], src_offset=slot * nbytes)
-                            assert struct.unpack_from(f"<{count}f", scratch.shm.buf) == (expected,) * count, (
-                                rank,
-                                name,
-                                slot,
-                            )
-            else:
-                offset, _ = host.buffer_range("out")
-                assert struct.unpack_from(f"<{count}f", windows[0].buf, offset) == (value,) * count
+                worker.copy_from(scratch, device.member(rank).buffers[name], src_offset=slot * nbytes)
+                return struct.unpack_from(f"<{count}f", scratch.shm.buf)
+
+            values = []
+
+            def read(orch, _args, _cfg):
+                values.append(orch.copy_from_domain(device, rank, nbytes, buffer=name, offset=slot * nbytes))
+
+            worker.run(read)
+            return struct.unpack(f"<{count}f", values[0])
+
+        with device.request() if mpi and device is not None else nullcontext():
+            if device is not None:
+                worker.run(initialize_outputs)
+            for value in (1.0, 5.0):
+                if "host" in state:
+                    fill_tables(state["host"], value)
+                pending = worker.submit(run_gather)
+                following = worker.submit(partial(run_gather, slot=1)) if depth == 2 else None
+                pending.wait()
+                if following is not None:
+                    following.wait()
+                assert initializer_calls == 1
+                host, device = state["host"], state.get("device")
+                windows = [host.member(rank).buffers["table"].shm for rank in range(2)]
+                assert all(bytes(window.buf[:prefix]) == bytes(prefix) for window in windows)
+                if device is not None:
+                    for rank, data in enumerate((value + 1.0, value)):
+                        for name, expected in (("out", data), ("result", data + 1.0)):
+                            for slot in range(depth):
+                                assert read_device(rank, name, slot) == (expected,) * count, (
+                                    rank,
+                                    name,
+                                    slot,
+                                )
+                else:
+                    offset, _ = host.buffer_range("out")
+                    assert struct.unpack_from(f"<{count}f", windows[0].buf, offset) == (value,) * count
         with pytest.raises(RuntimeError, match="belongs to L2"):
             windows[0].unlink()
         with windows[0].buf[prefix : prefix + nbytes] as exported:
@@ -276,9 +323,8 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
         host.release()
         assert host.freed and all(window.buf is None for window in windows)
         if device is not None:
-            assert scratch is not None
-            worker.copy_from(scratch, device.member(1).buffers["out"])
-            assert struct.unpack_from(f"<{count}f", scratch.shm.buf) == (5.0,) * count
+            with device.request() if mpi else nullcontext():
+                assert read_device(1, "out") == (5.0,) * count
             device.release()
     except BaseException:
         try:

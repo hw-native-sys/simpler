@@ -11,6 +11,9 @@
 
 import atexit
 import ctypes
+import json
+import os
+import struct
 import tempfile
 import time
 import uuid
@@ -31,6 +34,7 @@ from simpler.worker import (
     _FRAME_STAGED,
     _OFF_ENTRY_ACCEPTED,
     _OFF_ENTRY_STATE,
+    Worker,
     _mailbox_load_i32,
 )
 
@@ -269,3 +273,122 @@ class TestWorkerAsyncEndpoint(SceneTestCase):
 
 if __name__ == "__main__":
     SceneTestCase.run_module(__name__)
+
+
+def _wait_for_gate(predicate, message: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            pytest.fail(message)
+        time.sleep(0.001)
+
+
+def _read_mpi_events(path: Path) -> list[list[str]]:
+    if not path.exists():
+        return []
+    return [line.split() for line in path.read_text(encoding="utf-8").splitlines(keepends=True) if line.endswith("\n")]
+
+
+@pytest.mark.platforms(["a2a3", "a2a3sim"])
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(1)
+@pytest.mark.direct_mpi
+@pytest.mark.manual(["a2a3"])
+def test_direct_mpi_prepares_successors_and_executes_in_order(
+    st_platform, st_device_ids, require_mpi, monkeypatch, capfd, tmp_path
+):
+    require_mpi(native=True, default_mpich=True)
+    # The rank imports this test-only hook before MPI startup. Hold the first
+    # warmed L2 Run at its completion fence, leaving command polling alive.
+    (tmp_path / "sitecustomize.py").write_text(
+        Path(__file__).with_name("mpi_successor_gate.py").read_text(encoding="utf-8")
+        + f"\ninstall({str(tmp_path)!r})\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))))
+    scene = TestWorkerAsyncEndpoint()
+    callables = scene.build_callable(st_platform)
+    values = struct.Struct(f"<{_SIZE}f")
+    outputs = []
+    tasks = []
+    with Worker(
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, l2_transport="mpi"
+    ) as worker:
+        handle = worker.register(callables["long_vector"])
+        worker.init()
+        for index in range(2):
+            buffers = [worker.create_buffer(values.size) for _ in range(3)]
+            for buffer, value in zip(buffers, (2.0, float(index), -1.0)):
+                with buffer.host_view() as view:
+                    view[:] = struct.pack("<f", value) * _SIZE
+            tasks.append(_chip_args(buffers, callables["long_vector_sig"]))
+            outputs.append(buffers[-1])
+
+        def graph(orch, args, cfg):
+            orch.submit_next_level(handle, args, cfg, worker=0)
+
+        # Warm the Host FD imports before staging a successor.
+        for args, output in zip(tasks, outputs):
+            worker.run(graph, args=args)
+            with output.host_view() as view:
+                view[:] = struct.pack("<f", -1.0) * _SIZE
+        capfd.readouterr()
+        armed, entered, release = (tmp_path / name for name in ("armed", "entered", "release"))
+        events_path = tmp_path / "events"
+        armed.touch()
+        first = second = None
+        try:
+            first = worker.submit(graph, args=tasks[0])
+            _wait_for_gate(entered.exists, "first L2 run was not launched and held")
+            assert not first.done
+            second = worker.submit(graph, args=tasks[1])
+
+            def has_ack():
+                return any(event[0] == "ack" for event in _read_mpi_events(events_path))
+
+            _wait_for_gate(has_ack, "successor did not acknowledge staging while the first Run was held")
+            acknowledgements = [event for event in _read_mpi_events(events_path) if event[0] == "ack"]
+            assert len(acknowledgements) == 1, acknowledgements
+            _, token, disposition = acknowledgements[0]
+            assert disposition in ("VALIDATED", "PREPARED"), acknowledgements
+            if st_platform == "a2a3" and disposition != "PREPARED":
+                _wait_for_gate(
+                    lambda: ["prepared", token] in _read_mpi_events(events_path),
+                    "A3 successor never reported native preparation while the first Run was held",
+                )
+            # HBG simulation can validate the descriptor without supporting
+            # native preparation. The controlled executor UT covers PREPARED.
+            assert not first.done and not second.done
+            assert not any(event[0] == "complete" for event in _read_mpi_events(events_path))
+        finally:
+            release.touch()
+
+        assert first is not None and second is not None
+        first.wait(30.0)
+        second.wait(30.0)
+        for index, output in enumerate(outputs):
+            with output.host_view() as view:
+                assert values.unpack(view) == (2.0 + index + _CHAIN_LENGTH,) * _SIZE
+        # The parent can receive a completion before the child records the
+        # successful send. Wait explicitly for both protocol records.
+        _wait_for_gate(
+            lambda: sum(event[0] == "complete" for event in _read_mpi_events(events_path)) == 2,
+            "missing L2 completion records",
+        )
+        events = _read_mpi_events(events_path)
+        commands = [event for event in events if event[0] == "task"]
+        activations = [event for event in events if event[0] == "activate"]
+        assert len(commands) == len(activations) == 1, events
+        assert activations[0][2] == token, events
+        completions = [event for event in events if event[0] == "complete"]
+        assert completions == [["complete", commands[0][1]], ["complete", activations[0][1]]], events
+        assert events.index(completions[0]) < events.index(activations[0]), events
+
+    output = capfd.readouterr().out
+    reports = [
+        json.loads(line)["mpi_direct_cleanup"]
+        for line in output.splitlines()
+        if line.startswith('{"mpi_direct_cleanup":')
+    ]
+    assert {report["role"] for report in reports} == {"L3", "L2"}, output
+    assert all(report["cleanup"] == "succeeded" for report in reports), output

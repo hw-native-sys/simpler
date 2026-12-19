@@ -7,25 +7,14 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""L3 post-fork zero-copy host buffers (issue #1027 #1).
+"""L3 Host buffers allocated after child startup (issue #1027 #1).
 
-A host tensor created *after* the chip children are forked (lazily on the
-first ``Worker.run()``) is not visible to those children: the orch fn runs in
-the parent and carries a raw parent VA that is unmapped (or stale) in the child.
-``Worker.create_buffer`` allocates a POSIX-shm backing and hands back a
-``Buffer``; naming it in a task arg with ``handle.tensor(...)`` carries a
-self-describing descriptor that the forked chip child materializes lazily on
-first receipt (map-once), so a tensor built over ``handle.shm.buf`` round-trips
-with **no per-run copy** — the child reads and writes the same physical pages the
-parent sees.
-
-Covers the mechanism end-to-end (allocate a post-fork buffer, fill it in place,
-run, read the result back).
-
-a2a3sim: ``create_buffer`` is pure host-side (POSIX shm; the descriptor rides in
-the mailbox, no eager broadcast) with no platform branching, so the sim backend
-exercises the full mechanism without needing a device. The vector_example
-orchestration kernels exist only for a2a3.
+A raw parent virtual address cannot be dereferenced by an independent chip
+process. Worker.create_buffer allocates a shared backing and Tensor arguments
+carry descriptors that consumers resolve in their own address space.
+The Linux Direct MPI path shares an FD with the chip rank; the mailbox
+compatibility path uses POSIX shared memory. Both exercise the same in-place
+Host input/output contract.
 """
 
 import torch
@@ -57,7 +46,7 @@ def _one_task_orch(chip_handle, ba, bb, bout):
     return orch_fn
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestPostForkHostBufferZeroCopy(SceneTestCase):
     """Post-fork zero-copy host buffers on a single L3 worker (issue #1027 #1)."""
 
@@ -99,12 +88,11 @@ class TestPostForkHostBufferZeroCopy(SceneTestCase):
     ]
 
     def test_run(self, st_worker):
-        """Zero-copy: buffers allocated AFTER the fork via ``create_buffer``,
-        filled in place, run, and read back — all without a per-run copy.
+        """Same-host Host Buffers allocated after startup via ``create_buffer``.
 
-        ``Worker.init()`` is eager, so the chip child is already forked when the
-        buffers are created; a post-init ``create_buffer`` reaches that child by
-        naming the handle as a ``Tensor`` the child materializes lazily.
+        Fill the Buffers in place, run and read back without a per-run copy.
+        The chip child is already started when the Buffers are created; naming
+        each handle as a ``Tensor`` lets the child materialize its Host mapping.
         """
         worker = st_worker
         chip_handle = type(self)._st_chip_handles["vector"]

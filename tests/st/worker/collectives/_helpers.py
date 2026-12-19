@@ -145,15 +145,15 @@ def allreduce_orch_fn(orch, callables, task_args, config):
     ) as handle:
         args_list = []
         for i in range(nranks):
-            domain = handle[i]
+            domain = handle.member(i)
             chip_args = TaskArgs()
             chip_args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, f"in_{i}")), TensorArgType.INPUT)
             chip_args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"out_{i}")), TensorArgType.OUTPUT_EXISTING
             )
             chip_args.add_tensor(domain.buffers["scratch"].tensor((float_elems,), _F32), TensorArgType.INOUT)
-            chip_args.add_scalar(domain.domain_size)
-            chip_args.add_scalar(domain.device_ctx)
+            chip_args.add_scalar(nranks)
+            chip_args.add_domain_context(handle, i)
             chip_args.add_scalar(reduce_op_val)
             args_list.append(chip_args)
         orch.submit_next_level_group(chip, args_list, config, workers=list(range(nranks)))
@@ -228,17 +228,17 @@ def generic_collective_orch_fn(
     ) as handle:
         args_list = []
         for i in range(nranks):
-            domain = handle[i]
+            domain = handle.member(i)
             chip_args = TaskArgs()
             chip_args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, f"in_{i}")), TensorArgType.INPUT)
             chip_args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"out_{i}")), TensorArgType.OUTPUT_EXISTING
             )
             chip_args.add_tensor(domain.buffers["scratch"].tensor((float_elems,), _F32), TensorArgType.INOUT)
-            chip_args.add_scalar(domain.domain_size)
+            chip_args.add_scalar(nranks)
             for s in extras:
                 chip_args.add_scalar(s)
-            chip_args.add_scalar(domain.device_ctx)
+            chip_args.add_domain_context(handle, i)
             for s in post_scalars or []:
                 chip_args.add_scalar(s)
             args_list.append(chip_args)

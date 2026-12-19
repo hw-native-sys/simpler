@@ -633,7 +633,7 @@ def test_standalone_runtime_and_level_filter_without_marking_a_child(monkeypatch
         "_dispatch_test_phases_standalone",
         lambda *_args: dispatched.append(True) or True,
     )
-    monkeypatch.setattr(scene_test_module, "_standalone_worker_groups", lambda _selected: {})
+    monkeypatch.setattr(scene_test_module, "_standalone_worker_groups", lambda _selected, _platform: {})
     argv = ["test_scene.py", "-p", "a2a3sim", "-d", "0-1", "--runtime", "host_build_graph", "--level", "2"]
     if child:
         argv.append("--resource-child")

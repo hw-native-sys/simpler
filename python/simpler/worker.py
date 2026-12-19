@@ -6659,9 +6659,11 @@ class Worker:
 
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
-             Standalone A2/A3 device workers default to Direct MPI for both
+             On Linux, standalone A2/A3 device workers default to Direct MPI for both
              tensor-ring and host-built graph runtimes. Use l2_transport="mailbox"
-             for local mailbox execution. CPU-only L3 workers can opt in to MPI.
+             for local mailbox execution. On Linux, CPU-only L3 workers default
+             to Direct MPI when the A2/A3 platform is explicitly selected and
+             subworker_ids or a positive num_sub_workers is provided.
              A5 tensor-ring workers default to mailbox and can opt in with
              l2_transport="mpi", device_ips or subworker_ips.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
@@ -7050,8 +7052,12 @@ class Worker:
         self._owned_mpi_launch: _WorkerMpiLaunch | None = None
         self._use_default_l3_mpi = (
             level == 3
+            and sys.platform == "linux"
             and l2_transport is None
-            and bool(self._config.get("device_ids"))
+            and bool(
+                self._config.get("device_ids")
+                or (self._config.get("platform") and (self._subworker_placement or self._config.get("num_sub_workers")))
+            )
             and self._config.get("platform", "a2a3") in ("a2a3", "a2a3sim")
             and self._config.get("runtime", "tensormap_and_ringbuffer")
             in ("tensormap_and_ringbuffer", "host_build_graph")
@@ -10066,7 +10072,9 @@ class Worker:
                 self._post_init_register_mixed_chip(target, digest, register_local=False, registry="INNER_L3_WORKER")
             return
         if self.level == 3 and self._remote_like_worker_ids():
-            self._post_init_register_mixed_chip(target, digest)
+            self._post_init_register_mixed_chip(
+                target, digest, register_local=self._mpi_direct_session is None or bool(self._chip_shms)
+            )
             return
         try:
             results = self._worker.broadcast_register_all(int(target.buffer_ptr()), int(target.buffer_size()), digest)
@@ -10484,7 +10492,11 @@ class Worker:
             remote_chip_ids = [spec.worker_id for spec in self._mpi_chip_targets()]
             registry = "INNER_L3_WORKER"
         else:
-            errors = self._worker.broadcast_unregister_all(digest)
+            errors = (
+                []
+                if self.level == 3 and self._mpi_direct_session is not None and not self._chip_shms
+                else self._worker.broadcast_unregister_all(digest)
+            )
             remote_chip_ids = self._remote_like_worker_ids() if self.level == 3 else ()
             registry = "REMOTE_CHIP_WORKER"
         if remote_chip_ids:
@@ -10514,9 +10526,11 @@ class Worker:
         if self._worker is None:
             return
         worker_types = [WorkerType.NEXT_LEVEL, WorkerType.SUB]
-        if self._mpi_direct_worker_ids and (self.level == 3 or not self._next_level_shms):
+        if self._mpi_direct_session is not None and (self.level == 3 or not self._next_level_shms):
             # Direct MPI retires shared FDs separately. Only forked SubWorkers use this broadcast.
             worker_types = [WorkerType.SUB] if self._sub_shms else []
+        if not worker_types:
+            return
         errors = self._broadcast_py_control(
             worker_types,
             _CTRL_IMPORT_RELEASE,
@@ -11040,9 +11054,13 @@ class Worker:
         #    for the two numbers: the region is sized to the count the children
         #    are asked for, which is what keeps "a grant can never exceed the
         #    request" true.
-        self._mailbox_granted_sets = self._chip_directory_size()
-        mailbox_bytes = mailbox_size(self._mailbox_granted_sets)
-        for i in range(0 if self._mpi_subworker_specs else n_sub):
+        local_sub_count = 0 if self._mpi_subworker_specs else n_sub
+        if local_sub_count or device_ids or self._next_level_workers:
+            self._mailbox_granted_sets = self._chip_directory_size()
+            mailbox_bytes = mailbox_size(self._mailbox_granted_sets)
+        else:
+            mailbox_bytes = 0
+        for i in range(local_sub_count):
             shm = SharedMemory(create=True, size=mailbox_bytes, name=_shm_name(self._shm_token, f"sub-{i}"))
             assert shm.buf is not None
             _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
@@ -17546,7 +17564,10 @@ class Worker:
             if tag != TensorArgType.INPUT and (tag != TensorArgType.NO_DEP or tensor.buffer.access != AccessMode.READ):
                 writeback_size += extent
         if max(sum(backing_sizes.values()), writeback_size) > MAX_INLINE_PAYLOAD_BYTES:
-            raise ValueError("Direct MPI SubWorker Host arguments exceed the 1 MiB per-task staging or writeback limit")
+            raise ValueError(
+                "Direct MPI SubWorker Host arguments exceed the 1 MiB per-task staging or writeback limit. "
+                'For a standalone local L3 pool, use l2_transport="mailbox" for larger Host arguments.'
+            )
         return self._bind_mpi_host_buffers(args)
 
     def _reexport(self, source: BufferDescriptor) -> Buffer:

@@ -47,7 +47,7 @@ run 3   affine group over [0, 1]  +  affine group over [1, 2]
 Each run is its own DAG. A domain allocated inside a run stays live for that
 whole run: `release()` on `with` exit is a non-blocking mark, and the backend
 release happens after the run's completion wait, so tasks already submitted
-with that `device_ctx` still see live memory.
+with that domain context still see live memory.
 
 The allreduce is one `submit_next_level_group` per domain because its Phase-2
 device barrier makes every rank wait for its peers — a rank dispatched
@@ -107,3 +107,6 @@ dual_domain_overlap/
 `domain_allreduce_sum.cpp` and `domain_allreduce_orch.cpp` are also compiled by
 `../domain_rank_map/`, which reaches into this directory rather than keeping a
 copy.
+
+On Linux, A3 and A3 simulation default to Direct MPI. Device-domain
+execution on A2 requires the CLI option --l2-transport mailbox.

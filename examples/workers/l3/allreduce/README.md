@@ -6,7 +6,7 @@ Walks through the full flow:
 1. **`Worker(level=3)`** — create a host-level worker on the target platform
 2. **`worker.register(chip_callable)`** — register a compiled `ChipCallable`
    (onephase allreduce kernel + orchestration shim)
-3. **`worker.init()`** — fork chip children; lazy base-communication init
+3. **`worker.init()`** — start the selected chip workers; lazy base-communication init
 4. **`orch.allocate_domain(...)`** — allocate a communication domain with a
    `CommBufferSpec` scratch window
 5. **`orch.submit_next_level_group(chip_handle, args_list, cfg, workers=...)`** —
@@ -40,3 +40,6 @@ allreduce/
 ├── main.py
 └── README.md
 ```
+
+On Linux, A3 and A3 simulation default to Direct MPI. Device-domain
+execution on A2 requires the CLI option --l2-transport mailbox.

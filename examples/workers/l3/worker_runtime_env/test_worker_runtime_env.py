@@ -8,15 +8,23 @@
 # -----------------------------------------------------------------------------------------------------------
 """Hardware ST for examples/workers/l3/worker_runtime_env."""
 
+import sys
+
 import pytest
 
 from .main import run
 
 
+@pytest.mark.parametrize(
+    "transport",
+    [pytest.param(None, marks=pytest.mark.direct_mpi)] if sys.platform == "linux" else ["mailbox"],
+)
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.manual(["a2a3"])
-def test_worker_runtime_env(st_platform, st_device_ids):
-    rc = run(st_platform, int(st_device_ids[0]))
+def test_worker_runtime_env(st_platform, st_device_ids, require_mpi, transport):
+    if transport is None:
+        require_mpi(native=True, default_mpich=True)
+    rc = run(st_platform, int(st_device_ids[0]), l2_transport=transport)
     assert rc == 0

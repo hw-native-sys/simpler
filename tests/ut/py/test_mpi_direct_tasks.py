@@ -218,7 +218,11 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
     def record_pid(args):
         (tmp_path / str(args.scalar(0))).write_text(str(os.getpid()))
 
-    with Worker(level=level, subworker_ids=[15, 0, 8]) as worker:
+    with Worker(
+        level=level,
+        subworker_ids=[15, 0, 8],
+        l2_transport="mailbox" if level == 3 else None,
+    ) as worker:
         with pytest.raises(ValueError, match="direct Subworker IDs"):
             worker.register(record_pid, workers=[1])
         selected = worker.register(record_pid, workers=[15])

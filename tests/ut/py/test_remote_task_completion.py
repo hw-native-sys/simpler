@@ -19,7 +19,7 @@ import pytest
 from _task_interface import _ChipRunCancelledBeforeLaunch
 from simpler import mpi_direct_runtime, remote_l3_session
 from simpler.callable_identity import CallableHandle
-from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, decode_frame, encode_frame
+from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
 
@@ -211,6 +211,12 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
         run = submit(target, args, config)
         if sequence == 1:
             stage_command(Frame(FrameHeader(FrameType.TASK_STAGE, 1, 3, 9), b"next"))
+            receipt = replies[-1]
+            assert receipt.header.frame_type == FrameType.TASK_STAGE_ACK
+            assert receipt.header.sequence == 9
+            assert StageAck(receipt.payload[0]) == (StageAck.PREPARED if native_prepare else StageAck.VALIDATED)
+            assert "finish-first" not in events
+            assert not any(frame.header.frame_type == FrameType.COMPLETION for frame in replies)
             if early_launch:
                 stage_command(Frame(FrameHeader(FrameType.TASK_LAUNCH, 1, 3, 9), b""))
             run.wait()
