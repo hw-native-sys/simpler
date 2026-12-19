@@ -228,7 +228,7 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(
     tmp_path, platform_name, actual_platform, caller
 ):
     inputs = _yaml(_ROOT / f".github/workflows/{caller}.yml")["jobs"][f"st-framework-{platform_name}"]["with"]
-    client, device = ("9900", "9000") if caller == "daily" else ("2100", "1200")
+    queue, device = ("10800", "9000") if caller == "daily" else ("7200", "1200")
     workflow = _yaml(_WORKFLOW)
     steps = workflow["jobs"]["run"]["steps"]
     setup = next(step for step in steps if "uses" in step and step["uses"].endswith("setup-framework"))
@@ -247,9 +247,9 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(
         binary / "task-submit",
         f"#!{sys.executable}\nimport os,subprocess,sys\n"
         "args=sys.argv[1:]\n"
-        "if args==['--list']: sys.exit(0)\n"
+        "if args in (['--list'], ['--version']): sys.exit(0)\n"
         "assert args[args.index('--device-num')+1]=='4'\n"
-        f"assert args[args.index('--timeout')+1] == {client!r}\n"
+        f"assert args[args.index('--timeout')+1] == {queue!r}\n"
         f"assert args[args.index('--max-time')+1] == {device!r}\n"
         "assert ['--env','PLATFORM']==args[4:6]\n"
         "assert ['--env','PYTEST_ADDOPTS']==args[6:8]\n"
@@ -278,7 +278,9 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(
             "PLATFORM": platform_name,
             "MANUAL_MODE": "exclude",
             "ACTUAL_PLATFORM": actual_platform,
-            "CLIENT_TIMEOUT_S": inputs.get("client_timeout_seconds", ""),
+            "QUEUE_TIMEOUT_S": inputs.get(
+                "queue_timeout_seconds", workflow["on"]["workflow_call"]["inputs"]["queue_timeout_seconds"]["default"]
+            ),
             "DEVICE_TIMEOUT_S": inputs.get("device_timeout_seconds", ""),
             "SESSION_TIMEOUT_S": inputs.get("session_timeout_seconds", ""),
             "COMMAND_LOG": str(log),
@@ -404,9 +406,6 @@ def test_each_caller_routes_both_platforms_to_the_same_reusable_workflow(caller)
             if platform_name == "a5":
                 assert job["with"]["ref"] == "${{ needs.detect-changes.outputs.checkout_sha }}"
     workflow = _yaml(_WORKFLOW)
-    assert workflow["jobs"]["run"]["timeout-minutes"] == (
-        "${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}"
-    )
     assert workflow["jobs"]["run"]["steps"][-1]["with"]["name"] == (
         "framework-${{ inputs.platform }}-${{ github.run_id }}-${{ github.run_attempt }}"
     )

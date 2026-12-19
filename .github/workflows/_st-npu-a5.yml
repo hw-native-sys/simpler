@@ -32,30 +32,22 @@ on:
         required: false
         default: 1200
         type: number
-      job_timeout_minutes:
-        description: >-
-          Job timeout in minutes. Has to leave room for the whole queue wait
-          below, plus setup and the kernel compile that precede it.
-        required: false
-        default: 75
-        type: number
       device_timeout_seconds:
         description: Execution limit for the main device task.
         required: false
         type: number
-      client_timeout_seconds:
-        description: Client wait limit including device queueing and execution.
-        required: false
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
         type: number
 
 jobs:
   run:
     name: st-onboard-a5
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
-      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
@@ -63,6 +55,7 @@ jobs:
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -70,6 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate manual mode
+        timeout-minutes: 10
         run: |
           case "$MANUAL_MODE" in
             exclude|include|only) ;;
@@ -80,6 +74,7 @@ jobs:
           esac
 
       - name: Set up environment
+        timeout-minutes: 15
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
@@ -90,6 +85,7 @@ jobs:
           source-cann: "true"
 
       - name: Compile scene-test kernels (a5)
+        timeout-minutes: 30
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
@@ -99,6 +95,7 @@ jobs:
             --manual "$MANUAL_MODE"
 
       - name: Compile standalone L3 vector add (a5)
+        timeout-minutes: 30
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -107,6 +104,7 @@ jobs:
             "from examples.workers.l3.multi_chip_dispatch.main import build_chip_callable; build_chip_callable('a5')"
 
       - name: Prepare native capture probes (a5)
+        timeout-minutes: 20
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -116,6 +114,7 @@ jobs:
           echo "SIMPLER_CAPTURE_PROBES=$probe_dir/inputs.json" >> "$GITHUB_ENV"
 
       - name: Compile Qwen standalone kernels (a5)
+        timeout-minutes: 30
         if: inputs.manual_mode != 'exclude'
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
@@ -139,7 +138,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
-          QUEUE_TIMEOUT_S=${CLIENT_TIMEOUT_S:-$((MAX_TIME_S + 1500))}
+          task-submit --version || echo "::warning::Could not determine task-submit version"
           task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
             --env SIMPLER_CAPTURE_PROBES \
             --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition all --junitxml outputs/default-ci/main.xml"
@@ -149,15 +148,17 @@ jobs:
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a5
-          client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
+          queue-timeout-seconds: ${{ inputs.queue_timeout_seconds }}
 
       - name: Verify default environment coverage (a5)
+        timeout-minutes: 10
         if: always()
         run: |
           .venv/bin/python -m simpler_setup.tools.feature_coverage_report \
             --root outputs/default-ci --environment default --platform a5 --manual "$MANUAL_MODE"
 
       - name: Checkout diagnostic upload action
+        timeout-minutes: 10
         id: diagnostics
         if: always()
         continue-on-error: true
@@ -171,6 +172,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
+        timeout-minutes: 10
         if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         continue-on-error: true
         uses: ./.ci-support/.github/actions/upload-diagnostics

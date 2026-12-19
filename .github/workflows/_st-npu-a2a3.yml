@@ -28,33 +28,29 @@ on:
         description: Pytest timeout for the main scene sweep.
         default: 1200
         type: number
-      job_timeout_minutes:
-        description: Room for runner setup, device queueing, the main sweep and follow-up steps.
-        default: 60
-        type: number
       device_timeout_seconds:
         description: Execution limit for the main device task.
         required: false
         type: number
-      client_timeout_seconds:
-        description: Client wait limit including device queueing and execution.
-        required: false
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
         type: number
 
 jobs:
   run:
     name: st-onboard-a2a3
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
-      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -62,6 +58,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate manual mode
+        timeout-minutes: 10
         run: |
           case "$MANUAL_MODE" in
             exclude|include|only) ;;
@@ -72,6 +69,7 @@ jobs:
           esac
 
       - name: Set up environment
+        timeout-minutes: 15
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
@@ -82,6 +80,7 @@ jobs:
           source-cann: "true"
 
       - name: Run graphviz availability check (a2a3)
+        timeout-minutes: 10
         if: inputs.include_dfx_smokes
         run: |
           if ! command -v dot >/dev/null 2>&1; then
@@ -89,6 +88,7 @@ jobs:
           fi
 
       - name: Compile scene-test kernels (a2a3)
+        timeout-minutes: 30
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
@@ -97,6 +97,7 @@ jobs:
             --manual "$MANUAL_MODE"
 
       - name: Compile Qwen standalone kernels (a2a3)
+        timeout-minutes: 30
         if: inputs.manual_mode != 'exclude'
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
@@ -128,7 +129,8 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
-          task-submit --timeout "${CLIENT_TIMEOUT_S:-$MAX_TIME_S}" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
             --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
@@ -136,14 +138,14 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault' --exclude-level 4"
-          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 2 \
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 2 \
             --run ".venv/bin/python -m pytest $SDMA_TESTS --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma --junitxml outputs/default-ci/sdma.xml"
 
       - name: Run SDMA fault-recovery tests (a2a3)
         if: inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 1 \
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 1 \
             --run ".venv/bin/python -m pytest examples tests/st -m sdma_fault --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma_fault --junitxml outputs/default-ci/sdma_fault.xml"
 
       - name: Run DFX smokes (a2a3)
@@ -151,15 +153,17 @@ jobs:
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a2a3
-          client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
+          queue-timeout-seconds: ${{ inputs.queue_timeout_seconds }}
 
       - name: Verify default environment coverage (a2a3)
+        timeout-minutes: 10
         if: always()
         run: |
           .venv/bin/python -m simpler_setup.tools.feature_coverage_report \
             --root outputs/default-ci --environment default --platform a2a3 --manual "$MANUAL_MODE"
 
       - name: Checkout diagnostic upload action
+        timeout-minutes: 10
         id: diagnostics
         if: always()
         continue-on-error: true
@@ -173,6 +177,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
+        timeout-minutes: 10
         if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         # Artifact service failures do not change the scene-test verdict.
         continue-on-error: true

@@ -15,18 +15,23 @@ on:
       runs_on:
         required: true
         type: string
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
+        type: number
 
 jobs:
   run:
     name: st-model-onboard-a2a3
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 40
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "10000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "45000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "50000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -34,6 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up environment
+        timeout-minutes: 15
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
@@ -43,6 +49,7 @@ jobs:
           source-cann: "true"
 
       - name: Compile DeepSeek kernels (a2a3)
+        timeout-minutes: 30
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           # discover_runtimes is the one definition of what a runtime is — a
@@ -60,6 +67,7 @@ jobs:
           done
 
       - name: Compile Qwen standalone kernels (a2a3)
+        timeout-minutes: 30
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -88,6 +96,7 @@ jobs:
             examples/a2a3/host_build_graph/deepseek_v4_flash_decode
             examples/a2a3/tensormap_and_ringbuffer/deepseek_v4_flash_decode
           )
+          task-submit --version || echo "::warning::Could not determine task-submit version"
           task-submit --env OMP_NUM_THREADS=16 --env MKL_NUM_THREADS=16 \
-            --timeout 1800 --max-time 1800 --device auto --device-num 4 \
+            --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 4 \
             --run ".venv/bin/python -m pytest ${MODEL_TESTS[*]} -m 'not sdma' --platform a2a3 --exclude-level 4 --manual only --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 1200"

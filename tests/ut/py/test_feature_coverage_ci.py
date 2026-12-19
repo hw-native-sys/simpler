@@ -308,13 +308,44 @@ def test_environment_callers_keep_trigger_and_device_contracts():
         assert all("capture" not in key for key in callers)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["_ut-npu-a2a3", "_ut-npu-a5", "_st-npu-a2a3", "_st-npu-a5", "_st-framework", "_st-model-a2a3", "_st-model-a5"],
+)
+def test_onboard_queue_wait_does_not_consume_host_or_device_timeouts(name):
+    workflow = yaml.load((ROOT / f".github/workflows/{name}.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["run"]
+    assert "timeout-minutes" not in job
+    assert workflow["on"]["workflow_call"]["inputs"]["queue_timeout_seconds"]["default"] == "7200"
+    assert job["env"]["QUEUE_TIMEOUT_S"] == "${{ inputs.queue_timeout_seconds }}"
+    assert any("task-submit --version" in step.get("run", "") for step in job["steps"])
+    for step in job["steps"]:
+        command = step.get("run", "")
+        if "task-submit" in command:
+            assert "timeout-minutes" not in step, step["name"]
+            assert '--timeout "$QUEUE_TIMEOUT_S"' in command
+            assert "--max-time" in command
+        elif step.get("uses") == "./.github/actions/run-onboard-dfx-smokes":
+            assert "timeout-minutes" not in step
+            assert step["with"]["queue-timeout-seconds"] == "${{ inputs.queue_timeout_seconds }}"
+        else:
+            assert int(step["timeout-minutes"]) > 0, step["name"]
+
+
+def test_pr_onboard_jobs_use_the_shared_queue_timeout():
+    jobs = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    for platform in ("a2a3", "a5"):
+        for suite in ("ut", "st-onboard", "st-framework", "st-model-onboard"):
+            name = f"{suite}-{platform}"
+            assert "queue_timeout_seconds" not in jobs[name]["with"], name
+
+
 def test_daily_onboard_timeouts():
     jobs = yaml.load((ROOT / ".github/workflows/daily.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
     main_limits = {
         "session_timeout_seconds": "7200",
         "device_timeout_seconds": "9000",
-        "client_timeout_seconds": "9900",
-        "job_timeout_minutes": "180",
+        "queue_timeout_seconds": "10800",
     }
     for name in ("st-onboard-a2a3", "st-onboard-a5", "st-framework-a2a3", "st-framework-a5", "st-model-onboard-a5"):
         assert main_limits.items() <= jobs[name]["with"].items(), name
@@ -457,6 +488,7 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     task = binary / "task-submit"
     task.write_text(
         f"#!{sys.executable}\nimport json,os,subprocess,sys\n"
+        "if sys.argv[1:] == ['--version']: sys.exit(0)\n"
         "with open(os.environ['TASK_LOG'], 'w') as out: json.dump(sys.argv[1:], out)\n"
         "subprocess.run(['bash','-e','-c',sys.argv[sys.argv.index('--run')+1]], "
         "env={**os.environ,'TASK_DEVICE':'3,5'},check=True)\n"
@@ -475,7 +507,9 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
             "MANUAL_MODE": manual,
             "DEVICE_NUM": "2",
             "SESSION_TIMEOUT_S": inputs.get("session_timeout_seconds", "1200"),
-            "CLIENT_TIMEOUT_S": inputs.get("client_timeout_seconds", ""),
+            "QUEUE_TIMEOUT_S": inputs.get(
+                "queue_timeout_seconds", workflow["on"]["workflow_call"]["inputs"]["queue_timeout_seconds"]["default"]
+            ),
             "DEVICE_TIMEOUT_S": inputs.get("device_timeout_seconds", ""),
             "TASK_LOG": str(tmp_path / "task.json"),
             "COMMAND_LOG": str(log),
@@ -484,8 +518,7 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     assert result.returncode == 0, result.stdout + result.stderr
     args = json.loads(log.read_text())
     task_args = json.loads((tmp_path / "task.json").read_text())
-    per_pr_wait = "3300" if platform == "a5" and filename == "main" else "1800"
-    assert task_args[task_args.index("--timeout") + 1] == ("9900" if caller == "daily" else per_pr_wait)
+    assert task_args[task_args.index("--timeout") + 1] == ("10800" if caller == "daily" else "7200")
     device_limit = task_args[task_args.index("--max-time") + 1]
     session_limit = args[args.index("--pto-session-timeout") + 1]
     assert args[:4] == ["-m", "pytest", "examples", "tests/st"]

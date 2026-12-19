@@ -27,18 +27,23 @@ on:
         description: Build and smoke-test the A5 CANN examples.
         type: boolean
         default: false
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
+        type: number
 
 jobs:
   run:
     name: ut-a5
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 60
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -46,6 +51,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up environment
+        timeout-minutes: 15
         id: setup
         uses: ./.github/actions/setup-venv
         with:
@@ -56,6 +62,7 @@ jobs:
           source-cann: "true"
 
       - name: Run SDK Python unit tests on the host (a5)
+        timeout-minutes: 20
         id: sdk_py
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk }}
         run: |
@@ -63,6 +70,7 @@ jobs:
           .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a5 -v
 
       - name: Build and run SDK C++ unit tests on the host (a5)
+        timeout-minutes: 30
         id: sdk_cpp
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk && hashFiles('tests/ut/cpp/a5/toolkit/**/test_*.cpp') != '' }}
         run: |
@@ -73,6 +81,7 @@ jobs:
             --output-on-failure --timeout 300 --no-tests=error
 
       - name: Build hardware C++ unit tests (a5)
+        timeout-minutes: 30
         id: hardware_cpp
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && hashFiles('tests/ut/cpp/a5/hardware/**/test_*.cpp') != '' }}
         run: |
@@ -81,6 +90,7 @@ jobs:
           bash tools/ci/build_npu_ut.sh a5 hardware
 
       - name: Build hardware UT fixtures on the host (a5)
+        timeout-minutes: 20
         id: prepare
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware }}
         env:
@@ -94,6 +104,7 @@ jobs:
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
 
       - name: Run SDK-backed runtime probes on the host (a5)
+        timeout-minutes: 20
         id: host_probes
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware }}
         env:
@@ -117,11 +128,13 @@ jobs:
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
           export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-          task-submit --timeout 3600 --max-time 1800 --device auto --device-num 4 \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 4 \
             --env PYTHONPATH --env SIMPLER_UT_FIXTURE_DIR --env SIMPLER_REQUIRE_CACHED_CALLABLES \
             --run "bash .claude/skills/onboard-arch-precheck/check.sh a5 && bash tools/run_hardware_ut.sh a5 $RUN_CPP --skip-host-probes"
 
       - name: Build CANN examples on the host (a5)
+        timeout-minutes: 30
         id: smoke_build
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.include_cann_examples }}
         run: |
@@ -137,5 +150,6 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          task-submit --timeout 3600 --max-time 1800 --device auto --device-num 4 --env SMOKE_INVENTORY \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time 1800 --device auto --device-num 4 --env SMOKE_INVENTORY \
             --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && tools/build_cann_examples.sh dav-c310-cube --run-only "$TASK_DEVICE" "$SMOKE_INVENTORY"'
