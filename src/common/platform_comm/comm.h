@@ -169,10 +169,10 @@ uint32_t dma_workspace_channel_count(void);
  * address for every requested bit.
  *
  * Called once at Worker init when the Worker was created with SDMA enabled.
- * The provisioned addresses are stable for the Worker's life; the host copies
- * them onto every run's KernelArgs, and AICPU injects them into GlobalContext
- * (get_dma_workspace) — they are never threaded as user args. On success
- * *handle_out owns the provider resources and must be released with
+ * The addresses are stable for the Worker's life. Onboard, the host passes
+ * them in InitArgs. Simulators call the resident AICPU setter directly.
+ * The scheduler publishes the slots for get_dma_workspace().
+ * On success *handle_out owns the provider resources and must be released with
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *

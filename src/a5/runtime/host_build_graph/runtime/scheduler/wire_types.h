@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include "async_completion_types.h"
+#include "common/dma_workspace.h"
 #include "common/lane_mask.h"
 #include "scheduler/ssbuf.h"
 #include "invocation_context.h"
@@ -249,14 +250,11 @@ struct alignas(128) PercounterControl {
     uint64_t calendar_offset;
     uint64_t args_dump_offset;
     uint64_t image_bytes;
-    // One deferred-completion registration scratch per physical lane. The condition
-    // cap is one record's, and the epoch is what tells a record of this run
-    // from one the retained storage still held.
+    // One registration scratch per physical lane. The device binds it to the current START.
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
     // One shared GM submission guard per SDMA channel group.
     uint64_t sdma_guards_offset;
-    uint64_t async_run_epoch;
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
     uint64_t profiling_level;
@@ -268,6 +266,7 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
     UrmaRunBindings urma;
+    uint64_t urma_report_address;  // Owned by the queue lease, outside the replayable image.
 
     // The host requests a cold PGO sample. Only successful completion validates it.
     // This cache line occupies padding before the shared AICore counters.
@@ -283,12 +282,12 @@ struct alignas(128) PercounterControl {
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
-    alignas(128) UrmaDrainReport urma_drain;
     // Published by AICPU before START; untouched by AICore Scalar DCache before START
     // so cached post-START reads observe topology and timeout without extra DCCI or bypass loads.
     alignas(128) uint64_t cluster_count;
     uint64_t aiv_per_cluster;
     uint64_t scheduler_timeout_cycles;
+    uint64_t dma_workspace[DMA_WORKSPACE_KIND_COUNT];
     uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
 };
 static_assert(
@@ -300,10 +299,13 @@ static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
-static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
-static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
-static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
 static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
+static_assert(offsetof(PercounterControl, dma_workspace) == PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);
+static_assert(
+    offsetof(PercounterControl, dma_workspace) + sizeof(PercounterControl::dma_workspace) <=
+    offsetof(PercounterControl, cluster_count) + 64
+);
+static_assert(sizeof(PercounterControl) == 1152);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

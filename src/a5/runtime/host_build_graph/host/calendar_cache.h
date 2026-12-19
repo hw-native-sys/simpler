@@ -158,7 +158,7 @@ struct GraphTrainingSeed {
     CalendarDfxReference reference_structure;
 };
 
-struct SampledCalendar {
+struct GraphCalendarEntry {
     std::shared_ptr<const CalendarPlan> plan;
     CalendarDfxReference reference_structure;
 };
@@ -320,7 +320,7 @@ extract_outer_graph_slots(const std::vector<CalendarPhase> &phases, const GraphP
 
 // Top-level outer calendar plan owned by one CallConfig.outer_calendar_hash bucket.
 // Captures the complete outer phase skeleton (including fixed Graph invocation slots
-// and cross-phase ordinary task membership) plus trained CalendarPlans for every
+// and cross-phase ordinary task membership) plus immutable CalendarPlans for every
 // surviving ordinary phase.
 struct OuterCalendarPlan {
     uint64_t plan_uid{next_calendar_plan_uid()};
@@ -484,7 +484,7 @@ struct CalendarCache {
     std::unordered_map<uint64_t, OuterTrainingSeed> outer_training;
 
     // Level 2: Sub-Graph scope keyed by (config_id, calendar_hash).
-    BoundedLruMap<GraphBucketKey, SampledCalendar, GraphBucketKeyHash> graph_plans{DEFAULT_MAX_GRAPH_BUCKET};
+    BoundedLruMap<GraphBucketKey, GraphCalendarEntry, GraphBucketKeyHash> graph_plans{DEFAULT_MAX_GRAPH_BUCKET};
     std::map<GraphBucketKey, GraphTrainingSeed> graph_training;
 
     // Caller holds mutex. A null pointer means a cold bucket. An empty
@@ -549,6 +549,19 @@ struct CalendarCache {
     // Caller holds mutex.
     void erase_cached_for_plan(const CalendarPlan *plan) {
         if (plan != nullptr) erase_cached_for_plan(plan->plan_uid);
+    }
+
+    // Caller holds mutex.
+    bool publish_graph(const GraphBucketKey &key, GraphCalendarEntry entry) {
+        return graph_plans
+            .try_emplace_with_evict(
+                key,
+                [this](const GraphBucketKey &, const GraphCalendarEntry &evicted) {
+                    erase_cached_for_plan(evicted.plan.get());
+                },
+                std::move(entry)
+            )
+            .second;
     }
 
     // Caller holds mutex.
@@ -890,16 +903,8 @@ struct GraphCalendarTraining {
         const auto rows = static_cast<uint32_t>(optimized.selected->logical_row_by_packed.size());
         const bool keep_baseline = optimized.selected == baseline;
         const std::scoped_lock lock(cache->mutex);
-        SampledCalendar entry{std::move(optimized.selected), std::move(reference_structure)};
-        const bool inserted = cache->graph_plans
-                                  .try_emplace_with_evict(
-                                      key,
-                                      [&](const GraphBucketKey &, const SampledCalendar &evicted) {
-                                          if (evicted.plan != nullptr) cache->erase_cached_for_plan(evicted.plan.get());
-                                      },
-                                      std::move(entry)
-                                  )
-                                  .second;
+        GraphCalendarEntry entry{std::move(optimized.selected), std::move(reference_structure)};
+        const bool inserted = cache->publish_graph(key, std::move(entry));
         if (inserted && keep_baseline) {
             published_baseline = true;
         } else if (baseline != nullptr) {

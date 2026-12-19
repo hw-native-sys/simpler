@@ -845,14 +845,14 @@ TEST(RemoteEndpoint, HbgAllowsAnInputSnapshotBeforeAnOverlappingHostWrite) {
             view, reverse ? TensorArgType::INPUT : TensorArgType::OUTPUT_EXISTING,
             reverse ? TensorTransfer::H2D : TensorTransfer::NONE
         );
-        ASSERT_NO_THROW(validate_submit_args({args}));
+        ASSERT_NO_THROW(validate_write_overlaps({args}));
         RemoteTaskArgsSidecar sidecar;
         sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
         if (reverse) std::swap(sidecar.host_directions[0], sidecar.host_directions[1]);
         EXPECT_EQ(remote_l3::plan_host_staging(args, sidecar, false, true, true).size(), 2u);
         EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true), std::invalid_argument);
         args.tag(input) = TensorArgType::OUTPUT_EXISTING;
-        EXPECT_THROW(validate_submit_args({args}), std::invalid_argument);
+        EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
         sidecar.host_directions = {ArgDirection::OUT, ArgDirection::OUT};
         EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, true, true), std::invalid_argument);
     }

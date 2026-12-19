@@ -446,20 +446,12 @@ extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env
     return 0;
 }
 
-// per-run: the only signature-aware step. Copy the orch args, replacing each
-// host tensor pointer with one sliced from the retained temporary buffer, and
-// record the host/device pair plus its transfer directions. When `bump` is
-// non-null, ordinary non-child tensors are sliced from the runner's retained
-// temporary buffer (released as a no-op — the buffer is reused across runs);
-// otherwise each is device_malloc'd and freed when the run's bindings are
-// released. On failure the partially sliced device_args / tensor_leases_ stay
-// owned by the caller's Runtime.
-//
-// No tensor bytes move here: copy_in_run_inputs_impl copies them, which the
-// current adapter calls after this bind returns.
+// Device tensors pass through. Each nonempty host tensor borrows a slice
+// from the slot's retained buffer, including outputs that skip copy-in.
+// copy_in_run_inputs_impl transfers the input bytes after binding succeeds.
 static bool copy_in_device_args(
-    Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, const ArgDirection *signature,
-    int sig_count, RetainedTempBump *bump, ChipStorageTaskArgs *out
+    Runtime *runtime, const ChipStorageTaskArgs *orch_args, const ArgDirection *signature, int sig_count,
+    RetainedTempBump &bump, ChipStorageTaskArgs *out
 ) {
     int tensor_count = orch_args->tensor_count();
     int scalar_count = orch_args->scalar_count();
@@ -485,23 +477,12 @@ static bool copy_in_device_args(
             continue;
         }
 
-        void *dev_ptr = nullptr;
-        TensorReleaseKind release_kind = TensorReleaseKind::Free;
-        if (bump != nullptr) {
-            dev_ptr = bump->acquire(size);
-            release_kind = TensorReleaseKind::BufferNoop;
-            if (dev_ptr == nullptr) {
-                LOG_ERROR(
-                    "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
-                    bump->next_offset(), bump->capacity()
-                );
-                return false;
-            }
-        } else {
-            dev_ptr = api->device_malloc(size);
-        }
+        void *dev_ptr = bump.acquire(size);
         if (dev_ptr == nullptr) {
-            LOG_ERROR("Failed to allocate device memory for tensor %d", i);
+            LOG_ERROR(
+                "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
+                bump.next_offset(), bump.capacity()
+            );
             return false;
         }
 
@@ -520,7 +501,9 @@ static bool copy_in_device_args(
         // tensor entries). Anything not provably IN keeps the safe default of
         // copying back.
         bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases_.push_back({host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, release_kind});
+        runtime->tensor_leases_.push_back(
+            {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
+        );
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
@@ -663,11 +646,6 @@ extern "C" int bind_callable_to_runtime_impl(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // The retained temporary buffer is always used on the trb path — it is an
-    // internal allocation optimization, not user-facing config. Every host
-    // runtime provides the uniform HostApiOps table. The buffer itself lives on
-    // the runner across runs; here we grow it to this run's packed size and
-    // bump-slice from it.
     RetainedTempBump bump;
     const size_t required_temp_bytes = packed_temp_bytes(orch_args);
     if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
@@ -680,7 +658,7 @@ extern "C" int bind_callable_to_runtime_impl(
     });
 
     ChipStorageTaskArgs device_args;
-    if (!copy_in_device_args(runtime, api, orch_args, signature, sig_count, &bump, &device_args)) {
+    if (!copy_in_device_args(runtime, orch_args, signature, sig_count, bump, &device_args)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 

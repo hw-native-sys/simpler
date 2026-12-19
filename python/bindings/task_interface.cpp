@@ -2476,6 +2476,7 @@ NB_MODULE(_task_interface, m) {
     // working tree so a binding built from other sources cannot be used
     // silently — struct layouts differ and fields read as garbage.
     m.attr("__build_commit__") = SIMPLER_BUILD_COMMIT;
+    m.attr("_debug_submit_checks") = TaskArgs::kFullValidation;
 
     nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
@@ -3299,7 +3300,8 @@ NB_MODULE(_task_interface, m) {
         .def(
             "add_tensor",
             [](TaskArgs &self, const Tensor &t, TensorArgType tag, nb::object transfer) {
-                validate_tensor(t);
+                // Python Tensor construction and mailbox decoding validate the read-only view.
+                if constexpr (TaskArgs::kFullValidation) validate_tensor(t);
                 check_access_subset(t.buffer.access, tag);
                 const auto request = transfer.is_none() ?
                                          legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)) :
@@ -3427,14 +3429,27 @@ NB_MODULE(_task_interface, m) {
         .def(
             "has_device_backed_tensor",
             [](const TaskArgs &self) {
-                const int32_t n = self.tensor_count();
-                for (int32_t i = 0; i < n; ++i) {
-                    const auto backend = static_cast<BackendKind>(self.tensor(i).buffer.backend_kind);
-                    if (backend == BackendKind::DEVICE_MALLOC || backend == BackendKind::VMM_WINDOW) return true;
-                }
-                return false;
+                return self.tensor_usage().device_allocation;
             },
             "Whether any arg names memory behind a chip boundary, which a dispatch must authorize."
+        )
+        .def(
+            "_has_device_reference",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().device_reference;
+            }
+        )
+        .def(
+            "_has_map",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().map;
+            }
+        )
+        .def(
+            "_has_host_control",
+            [](const TaskArgs &self) {
+                return self.tensor_usage().host_control;
+            }
         )
 
         .def("clear", &TaskArgs::clear)
@@ -3467,7 +3482,8 @@ NB_MODULE(_task_interface, m) {
         "_snapshot_local_task_args",
         [](const TaskArgs &args) {
             std::vector<TaskArgs> snapshot{args};
-            validate_submit_args(snapshot);
+            validate_submit_access(snapshot);
+            validate_write_overlaps(snapshot);
             return std::move(snapshot.front());
         },
         nb::arg("args"),
@@ -4090,7 +4106,8 @@ NB_MODULE(_task_interface, m) {
                 CallConfig::validate_calendar_pgo_mode(mode);
                 c.calendar_pgo_mode = mode;
             },
-            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
+            "A5 HBG training on calendar cache misses: 0/'default' trains both scopes, "
+            "1/'graph_only' trains Graphs, 2/'disabled' caches static plans. All modes reuse cached plans."
         )
         .def_prop_rw(
             "outer_calendar_hash",
@@ -5084,7 +5101,9 @@ NB_MODULE(_task_interface, m) {
             TaskArgsView view = read_blob(reinterpret_cast<const uint8_t *>(blob_ptr), capacity);
             TaskArgs args;
             for (int32_t i = 0; i < view.tensor_count; i++) {
-                args.add_tensor(view.tensors(i), TensorArgType::INPUT, view.transfer(i));
+                TensorTransfer request;
+                const Tensor tensor = view.tensors(i, &request);
+                args.add_tensor(tensor, TensorArgType::INPUT, request);
             }
             for (int32_t i = 0; i < view.scalar_count; i++) {
                 args.add_scalar(view.scalars[i]);

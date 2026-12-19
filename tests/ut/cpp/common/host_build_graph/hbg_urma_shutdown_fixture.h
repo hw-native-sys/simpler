@@ -24,6 +24,7 @@ struct HbgUrmaShutdownQueueFixture {
         simpler::percounter::PercounterControl control{};
         UrmaRunBinding binding{};
     } image{};
+    alignas(128) UrmaDrainReport report{};
     struct Workspace {
         simpler::comm::async::urma::DrainWorkspace info{};
         std::array<simpler::comm::async::urma::DrainSq, 2> sq{};
@@ -39,10 +40,11 @@ struct HbgUrmaShutdownQueueFixture {
 
     static uint64_t address(const void *ptr) { return reinterpret_cast<uint64_t>(ptr); }
 
-    void init(uint64_t epoch) {
+    void init() {
         image.control.urma = {offsetof(Image, binding), 1, 0};
         image.control.image_bytes = sizeof(image);
-        image.control.async_run_epoch = epoch;
+        report = {};
+        image.control.urma_report_address = address(&report);
         image.binding = {address(&workspace), sizeof(workspace), address(owners.data()), 0, 1, 2, 1};
         workspace.info.rows_per_peer = 1;
         workspace.info.rank_count = 2;

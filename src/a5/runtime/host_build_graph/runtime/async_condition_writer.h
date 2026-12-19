@@ -17,12 +17,12 @@
 
 namespace pto2::resident {
 
-// Local kernel view; only integer offsets and indices are stored in the image.
+// Local kernel view. Its generation is scoped to the device lifecycle lease.
 // Copies share all mutable state, including the first error and reservation.
 struct AsyncWriter {
     __gm__ uint8_t *image{nullptr};
     uint64_t image_bytes{0};
-    uint64_t run_epoch{0};
+    uint64_t generation{0};
     uint64_t group_offset{0};
     uint32_t group_index{ASYNC_INVALID_INDEX};
 };
@@ -36,11 +36,11 @@ inline __aicore__ bool span_valid(const AsyncWriter &writer, uint64_t offset, ui
 }
 
 inline __aicore__ __gm__ AsyncGroupData *group(const AsyncWriter &writer) {
-    if (writer.run_epoch == 0 || writer.group_index == ASYNC_INVALID_INDEX ||
+    if (writer.generation == 0 || writer.group_index == ASYNC_INVALID_INDEX ||
         !span_valid(writer, writer.group_offset, sizeof(AsyncGroupData), ASYNC_RECORD_ALIGNMENT))
         return nullptr;
     auto *data = reinterpret_cast<__gm__ AsyncGroupData *>(writer.image + writer.group_offset);
-    if (data->run_epoch != writer.run_epoch || data->group_index != writer.group_index) return nullptr;
+    if (data->generation != writer.generation || data->group_index != writer.group_index) return nullptr;
     return data;
 }
 
@@ -108,7 +108,7 @@ inline __aicore__ bool token_valid(const CompletionToken &token) {
 
 inline __aicore__ bool reservation_valid(const AsyncWriter &writer, const AsyncReservation &reservation) {
     auto *data = group(writer);
-    if (reservation.run_epoch != writer.run_epoch || reservation.group_index != writer.group_index ||
+    if (reservation.generation != writer.generation || reservation.group_index != writer.group_index ||
         reservation.serial == 0 || reservation.serial != data->reservation_serial || reservation.capacity == 0 ||
         reservation.capacity != data->reservation_limit || data->reservation_begin > data->capacity ||
         data->reservation_limit > data->capacity - data->reservation_begin ||
@@ -134,7 +134,7 @@ reserve_open_conditions(const AsyncWriter &writer, __gm__ AsyncGroupData *data, 
     data->reservation_written = 0;
     data->reservation_limit = upper_bound;
     data->reservation_serial = data->reservation_serial + 1;
-    reservation.run_epoch = writer.run_epoch;
+    reservation.generation = writer.generation;
     reservation.group_index = writer.group_index;
     reservation.serial = data->reservation_serial;
     reservation.capacity = upper_bound;

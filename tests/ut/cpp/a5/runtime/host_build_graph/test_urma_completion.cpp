@@ -44,7 +44,7 @@ struct Invocation {
     pto2::resident::AsyncWriter writer{reinterpret_cast<uint8_t *>(this), sizeof(*this), 1, 0, 0};
 
     Invocation() {
-        group.run_epoch = writer.run_epoch;
+        group.generation = writer.generation;
         group.capacity = 4;
         group.entries_offset = offsetof(Invocation, entries);
         group.entries_bytes = pto2::resident::async_group_entry_bytes(group.capacity);

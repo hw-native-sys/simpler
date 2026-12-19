@@ -357,7 +357,7 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   — the identity the `[STRACE]` tree groups by — and one record per operation.
   This is the channel to read for a distribution or a per-event timeline; the
   summed lines cannot express either. Every record carries its producer Linux
-  tid. `strace_timing.py --swimlane --host-phase-records <path>` draws each record
+  tid. `host_trace.py --host-phase-records <path>` draws each record
   inside the matching `chip.run.bind`; `record_sub_task` and `build_graph_image`
   appear on the `graph record worker` lane, while outer `graph_submit` events
   appear on the `graph submit main` lane.

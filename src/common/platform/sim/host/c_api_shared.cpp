@@ -1172,11 +1172,11 @@ int simpler_prepare_run(
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (config->missing_default_calendar_hash() && simpler_callable_calendar_pgo_opt_out_supported() &&
+    if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
         !runner->is_calendar_pgo_disabled(callable_id)) {
         LOG_ERROR(
             "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar "
-            "PGO is enabled (callable_id=%d)",
+            "caching is enabled (callable_id=%d)",
             callable_id
         );
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

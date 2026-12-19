@@ -1864,7 +1864,8 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
     auto &urma = state.host_api.urma;
     if (urma.domains.empty()) return 0;
     if (caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    if (urma.report_address == 0 || urma.report_epoch == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const auto address = urma.report_address();
+    if (address == 0 || address % alignof(UrmaDrainReport) != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     void *host = nullptr;
     const int rc = rtMallocHost(&host, sizeof(UrmaDrainReport), 0);
@@ -1874,7 +1875,7 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
     urma.host_report = std::shared_ptr<void>(host, [](void *p) {
         (void)rtFreeHost(p);
     });
-    state.prepared_execution->urma_report_source = urma.report_address;
+    state.prepared_execution->urma_report_source = address;
     state.prepared_execution->urma_report_target = host;
     return 0;
 }
@@ -1950,11 +1951,11 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (config->missing_default_calendar_hash() && simpler_callable_calendar_pgo_opt_out_supported() &&
+    if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
         !runner->is_calendar_pgo_disabled(callable_id)) {
         LOG_ERROR(
             "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar "
-            "PGO is enabled (callable_id=%d)",
+            "caching is enabled (callable_id=%d)",
             callable_id
         );
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -2718,17 +2719,18 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
 
     UrmaDrainReport report{};
     int rc = PTO_RUNTIME_ERR_INVALID_STATE;
-    if (!state.caller_owns_submission && urma.report_address != 0 && urma.report_epoch != 0 && urma.host_report) {
+    const auto address = urma.report_address();
+    if (!state.caller_owns_submission && address != 0 && urma.host_report) {
         std::atomic_thread_fence(std::memory_order_acquire);
         std::memcpy(&report, urma.host_report.get(), sizeof(report));
         rc = 0;
-        if (!allow_sync_fallback && report.completed_epoch == 0 && report.state == UrmaDrainState::UNPROVEN &&
+        if (!allow_sync_fallback && report.published == 0 && report.state == UrmaDrainState::UNPROVEN &&
             report.reason == UrmaDrainReason::NONE) {
             return SIMPLER_NATIVE_RUN_POLL_ERROR;
         }
-        if (allow_sync_fallback && report.completed_epoch == 0) {
+        if (allow_sync_fallback && report.published == 0) {
             const int copy_rc = rtMemcpy(
-                &report, sizeof(report), reinterpret_cast<const void *>(urma.report_address), sizeof(report),
+                &report, sizeof(report), reinterpret_cast<const void *>(address), sizeof(report),
                 RT_MEMCPY_DEVICE_TO_HOST
             );
             if (copy_rc != 0) {
@@ -2737,7 +2739,7 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
             }
         }
     }
-    if (rc == 0 && report.completed_epoch == urma.report_epoch && report.state == UrmaDrainState::READY) {
+    if (rc == 0 && report.published == 1 && report.state == UrmaDrainState::READY) {
         urma.retire_queues();
         return 0;
     }
@@ -2750,12 +2752,12 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
     static_assert(sizeof(reasons) / sizeof(*reasons) == static_cast<unsigned>(UrmaDrainReason::BUDGET) + 1);
     const auto reason = static_cast<unsigned>(report.reason);
     LOG_ERROR(
-        "URMA drain proof unavailable: copy_rc=%d epoch=%llu expected=%llu state=%u reason=%s "
+        "URMA drain proof unavailable: copy_rc=%d published=%llu state=%u reason=%s "
         "domain=%u row=%u sq_head=%u sq_tail=%u cq_tail=%u sq_depth=%u cq_depth=%u cqe_error=%d (%s)",
-        rc, static_cast<unsigned long long>(report.completed_epoch), static_cast<unsigned long long>(urma.report_epoch),
-        static_cast<unsigned>(report.state), reason < sizeof(reasons) / sizeof(*reasons) ? reasons[reason] : "unknown",
-        report.domain_index, report.row, report.sq_head, report.sq_tail, report.cq_tail, report.sq_depth,
-        report.cq_depth, report.cqe_error, state.trace_attrs
+        rc, static_cast<unsigned long long>(report.published), static_cast<unsigned>(report.state),
+        reason < sizeof(reasons) / sizeof(*reasons) ? reasons[reason] : "unknown", report.domain_index, report.row,
+        report.sq_head, report.sq_tail, report.cq_tail, report.sq_depth, report.cq_depth, report.cqe_error,
+        state.trace_attrs
     );
     return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
 }

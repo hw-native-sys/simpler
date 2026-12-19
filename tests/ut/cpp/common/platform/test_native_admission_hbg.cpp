@@ -699,9 +699,8 @@ struct UrmaReportFixture {
         owner = domain;
         queue = claim;
         lease.domains.push_back({{}, std::move(domain), std::move(claim)});
-        lease.report_address = reinterpret_cast<uint64_t>(report.get());
-        lease.report_epoch = 27;
-        report->completed_epoch = 27;
+        lease.domains.front().report_address = reinterpret_cast<uint64_t>(report.get());
+        report->published = 1;
         report->state = UrmaDrainState::READY;
         lease.host_report = report;
     }
@@ -784,14 +783,15 @@ TEST_F(NativeAdmissionTest, UrmaReportRetiresQueuesOnlyAfterPhysicalProof) {
 TEST_F(NativeAdmissionTest, InvalidUrmaProofKeepsTheRunAndFirstError) {
     struct Case {
         UrmaDrainState state;
-        uint64_t epoch;
+        uint64_t published;
         int error;
     };
     for (const auto scenario : {
-             Case{UrmaDrainState::READY, 26, 0},
-             Case{UrmaDrainState::UNPROVEN, 27, 0},
-             Case{UrmaDrainState::FAILED, 27, -4371},
-             Case{UrmaDrainState::CORES_NOT_RETIRED, 27, 0},
+             Case{UrmaDrainState::READY, 0, 0},
+             Case{UrmaDrainState::READY, 2, 0},
+             Case{UrmaDrainState::UNPROVEN, 1, 0},
+             Case{UrmaDrainState::FAILED, 1, -4371},
+             Case{UrmaDrainState::CORES_NOT_RETIRED, 1, 0},
          }) {
         SCOPED_TRACE(static_cast<unsigned>(scenario.state));
         // The absence of proof deliberately makes normal destruction illegal.
@@ -803,7 +803,7 @@ TEST_F(NativeAdmissionTest, InvalidUrmaProofKeepsTheRunAndFirstError) {
                 UrmaReportFixture receipt;
                 receipt.install(run);
                 receipt.report->state = scenario.state;
-                receipt.report->completed_epoch = scenario.epoch;
+                receipt.report->published = scenario.published;
                 runner.chip_stopped = true;
                 runner.stream_error = scenario.error;
                 const auto reads = control().d2h_calls;
@@ -821,7 +821,7 @@ TEST_F(NativeAdmissionTest, InvalidUrmaProofKeepsTheRunAndFirstError) {
                 EXPECT_FALSE(receipt.owner.expired());
 
                 receipt.report->state = UrmaDrainState::READY;
-                receipt.report->completed_epoch = 27;
+                receipt.report->published = 1;
                 EXPECT_EQ(simpler_finalize_run(&runner, run.storage), expected);
                 EXPECT_FALSE(receipt.queue.expired());
                 std::_Exit(::testing::Test::HasFailure() ? 3 : 0);
@@ -914,11 +914,11 @@ TEST_F(NativeAdmissionTest, WaitRecoversUrmaReportViaSyncFallbackWhenAicpuStream
     UrmaReportFixture receipt;
     receipt.install(run);
     UrmaDrainReport device_report{};
-    device_report.completed_epoch = 27;
+    device_report.published = 1;
     device_report.state = UrmaDrainState::READY;
     *receipt.report = UrmaDrainReport{};
     auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
-    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+    lease.domains.front().report_address = reinterpret_cast<uint64_t>(&device_report);
     runner.stream_error = -4381;
     const auto reads = control().d2h_calls;
 
@@ -943,11 +943,11 @@ TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
     UrmaReportFixture receipt;
     receipt.install(run);
     UrmaDrainReport device_report{};
-    device_report.completed_epoch = 27;
+    device_report.published = 1;
     device_report.state = UrmaDrainState::READY;
     *receipt.report = UrmaDrainReport{};
     auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
-    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+    lease.domains.front().report_address = reinterpret_cast<uint64_t>(&device_report);
     runner.stream_error = -4381;
     runner.chip_stopped = true;
     runner.bind_calls = 0;
@@ -1082,12 +1082,12 @@ TEST_F(NativeAdmissionTest, RepeatWaitWithUnprovenUrmaBindsAndRecovers) {
     UrmaReportFixture receipt;
     receipt.install(run);
     UrmaDrainReport device_report{};
-    device_report.completed_epoch = 27;
+    device_report.published = 1;
     device_report.state = UrmaDrainState::READY;
     *receipt.report = UrmaDrainReport{};
     auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
     auto &lease = carrier.host_api.urma;
-    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+    lease.domains.front().report_address = reinterpret_cast<uint64_t>(&device_report);
 
     const auto reads = control().d2h_calls;
     runner.drain_result = DrainOutcome::device_error(-4381, false);

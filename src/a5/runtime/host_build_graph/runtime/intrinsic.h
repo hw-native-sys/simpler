@@ -12,6 +12,7 @@
 #pragma once
 
 #include "invocation_context.h"
+#include "common/dma_workspace.h"
 #include "host_build_graph/completion_types.h"
 #include "host_build_graph/task_id.h"
 
@@ -91,12 +92,21 @@ static __aicore__ inline int32_t get_sub_block_id(__gm__ int64_t *) {
     return simpler::percounter::percounter_current_context()->global.sub_block_id;
 }
 
+// START publishes the workspace slots even when the kernel never registers a deferred completion.
+static __aicore__ inline __gm__ uint8_t *get_dma_workspace(__gm__ int64_t *, int kind) {
+    if (kind < 0 || kind >= DMA_WORKSPACE_KIND_COUNT) return nullptr;
+    const uint64_t image = simpler::percounter::percounter_current_context()->global.async_image_address;
+    const auto *slots =
+        reinterpret_cast<const __gm__ uint64_t *>(image + simpler::percounter::PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);
+    return reinterpret_cast<__gm__ uint8_t *>(slots[kind]);
+}
+
 static __aicore__ inline GlobalContext load_global_context(__gm__ int64_t *) {
     const auto *context = simpler::percounter::percounter_current_context();
     return {
         context->global.sub_block_id,        context->global.async_present,
         context->global.async_image_address, context->global.async_image_bytes,
-        context->global.async_run_epoch,     context->global.async_group_offset,
+        context->global.async_generation,    context->global.async_group_offset,
         context->global.async_group_index,   context->global.async_output_capture_refused,
     };
 }

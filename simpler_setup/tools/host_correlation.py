@@ -8,12 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Associate Serving steps with native runs using recorded submit identities."""
 
-import argparse
 import copy
-import json
 import re
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 from .strace_timing import _PIPELINE_IDENTITY_FIELDS
@@ -155,24 +152,3 @@ def correlate_host_steps(source, records) -> dict[str, Any]:
         timestamp_matching=False,
     )
     return trace
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("--records", type=Path, action="append", required=True)
-    parser.add_argument("-o", "--output", type=Path, required=True)
-    args = parser.parse_args()
-    records = [json.loads(line) for path in args.records for line in path.read_text().splitlines() if line.strip()]
-    result = correlate_host_steps(json.loads(args.input.read_text()), records)
-    stream = args.output.open("x")
-    try:
-        with stream:
-            json.dump(result, stream, separators=(",", ":"))
-    except BaseException:
-        args.output.unlink(missing_ok=True)
-        raise
-
-
-if __name__ == "__main__":
-    main()

@@ -18,6 +18,11 @@ endmacro()
 target_sources(test_a5_hbg_native_admission PRIVATE test_hbg_capture_metadata.cpp)
 simpler_ut_exclude_case(test_hbg_capture_metadata.cpp)
 
+a5_hbg_case(test_dma_workspace.cpp NO_OBJS TIMEOUT 20
+    INCLUDES ${A5_HBG_DIR}/aicpu
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+    DEFINES __CPU_SIM)
+
 a5_hbg_case(test_hbg_args_dump_service.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES

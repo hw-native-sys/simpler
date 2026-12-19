@@ -139,6 +139,8 @@ from .comm_endpoints import DEVICE_AICPU
 
 def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -> None:
     """Check callable-side host access before descriptors become address-only PODs."""
+    if not args._has_host_control():
+        return
     for i in range(args.tensor_count()):
         buffer = args.tensor(i).buffer
         if buffer.address_space != AddressSpace.HOST or args.transfer(i) not in (
@@ -939,9 +941,10 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
 def _task_args_add_tensor(
     self: TaskArgs, tensor, tag: TensorArgType = TensorArgType.INPUT, *, transfer: TensorTransfer | None = None
 ) -> None:
-    """Add a task arg. ``tensor`` is a ``simpler.buffer.Tensor`` (packable) or its packed
-    bytes. A RemoteTensorRef (arg destined for a remote worker) is rewritten to a REMOTE_SIDECAR
-    ``Tensor`` (no local backing) with its remote descriptor tracked in the sidecar."""
+    """Append a ``Tensor`` or a ``RemoteTensorRef``.
+
+    A remote reference adds a placeholder Tensor and stores the remote descriptor in the sidecar.
+    """
     if isinstance(tensor, RemoteTensorRef):
         from .buffer import AddressSpace, remote_sidecar_tensor
 
@@ -1021,6 +1024,8 @@ def _empty_remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar:
 
 
 def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
+    if not _REMOTE_TASK_ARGS_STORAGE:
+        return None
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:

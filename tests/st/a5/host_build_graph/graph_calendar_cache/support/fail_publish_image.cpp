@@ -26,7 +26,7 @@ std::atomic<bool> fail_next_publish{false};
 extern "C" void arm_calendar_publish_fault() { fail_next_publish.store(true); }
 
 extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
-    // A5sim has already bound the graph and reserved its Calendar sample when it publishes the image.
+    // At image publication, static plans are cached and any training samples are still pending.
     if (fail_next_publish.exchange(false)) return PTO_RUNTIME_ERR_INTERNAL;
 
     void *host_runtime = dlopen("libhost_runtime.so", RTLD_NOW | RTLD_NOLOAD);

@@ -37,6 +37,8 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <stdexcept>
@@ -2310,6 +2312,51 @@ uint32_t complete_calendar_sample(const Runtime &runtime, uint64_t stride = 50, 
 }
 }  // namespace
 
+TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingAndEvictsItsImage) {
+    using namespace simpler::percounter;
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
+    auto cache = std::make_shared<CalendarCache>();
+    cache->outer_calendars.set_max_entries(1);
+    probe.cache = cache;
+    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    const auto run_bind = [&](uint64_t outer_hash, CalendarFeedbackMode feedback) {
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, feedback,
+            CalendarPgoMode::Disabled, outer_hash
+        );
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->calendar_sample_armed, 0u);
+        EXPECT_EQ(probe.sample_requests, 0u);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        EXPECT_TRUE(cache->outer_training.empty());
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->outer_calendars.size(), 1u);
+        ASSERT_EQ(cache->range_images.size(), 1u);
+        EXPECT_EQ(
+            cache->range_images.front()->key.outer_plan_uid, cache->outer_calendars.at(outer_hash).plan->plan_uid
+        );
+    };
+
+    ASSERT_NO_FATAL_FAILURE(run_bind(0, CalendarFeedbackMode::Background));
+    const auto first = cache->range_images.front();
+    ASSERT_NO_FATAL_FAILURE(run_bind(0, CalendarFeedbackMode::Synchronous));
+    EXPECT_EQ(cache->range_images.front(), first);
+    ASSERT_NO_FATAL_FAILURE(run_bind(UINT64_MAX, CalendarFeedbackMode::Disabled));
+    EXPECT_NE(cache->range_images.front(), first);
+    ASSERT_NO_FATAL_FAILURE(run_bind(0, CalendarFeedbackMode::Background));
+    EXPECT_NE(cache->range_images.front(), first);
+}
+
 TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignature) {
     CalendarProbe probe;
     auto ops = calendar_ops();
@@ -2523,7 +2570,7 @@ const uint8_t *calendar_image_bytes(const Runtime &runtime, const simpler::perco
     return nullptr;
 }
 
-TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuterCacheGrowth) {
+TEST_F(HbgCalendarStorageTest, GraphOnlyPgoCachesOuterPlansAndSamplesOnlyGraphMisses) {
     CalendarProbe probe;
     auto ops = calendar_ops();
     ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
@@ -2537,7 +2584,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     };
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::GraphOnly
+        CalendarPgoMode::GraphOnly, uint64_t{0}
     );
     Runtime runtime;
     init_runtime(runtime, 4);
@@ -2545,7 +2592,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     install_callable_tables(runtime);
     eps_ = {prefill_graph_and_changing_ordinary_orch_entry, capture_orch_bind};
 
-    // Round 1: Graph bucket is cold, so it samples and trains; ordinary phase stays unsampled and uncached.
+    // Round 1: Graph bucket is cold, so it samples and trains; the outer plan is cached immediately.
     {
         ChipStorageTaskArgs args;
         args.add_scalar(0);
@@ -2564,7 +2611,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
 
         // Simulate device completion of the sampled Graph rows and finish PGO training.
-        EXPECT_GT(complete_calendar_sample(runtime), 0U);
+        EXPECT_EQ(complete_calendar_sample(runtime), 1U);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         feedback(api_);
     }
@@ -2572,13 +2619,13 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(cache->graph_plans.size(), 1u);
-    EXPECT_EQ(cache->outer_calendars.size(), 0u);
+    EXPECT_EQ(cache->outer_calendars.size(), 1u);
 
-    // Rounds 2..20: outer ordinary tasks and scalars vary every round, while the Graph stays HIT.
+    // Three outer topologies share one trained Graph bucket.
     for (uint64_t round = 1; round <= 20; ++round) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly
+            CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly, round % 3
         );
         ChipStorageTaskArgs args;
         args.add_scalar(round);
@@ -2608,9 +2655,9 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     }
 
     EXPECT_EQ(cache->graph_plans.size(), 1u);
-    EXPECT_EQ(cache->outer_calendars.size(), 0u);
-    EXPECT_TRUE(cache->range_images.empty());
-    EXPECT_EQ(cache->phase_templates.size(), 1u);
+    EXPECT_EQ(cache->outer_calendars.size(), 3u);
+    EXPECT_EQ(cache->range_images.size(), 3u);
+    EXPECT_EQ(cache->phase_templates.size(), 4u);
 }
 
 TEST_F(HbgCalendarStorageTest, EmptyInvocationBypassesFullRangeImageCache) {
@@ -2634,7 +2681,7 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationBypassesFullRangeImageCache) {
     install_callable_tables(runtime);
     eps_ = {empty_orch_entry, empty_orch_bind};
 
-    for (CalendarPgoMode mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly}) {
+    for (CalendarPgoMode mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly, CalendarPgoMode::Disabled}) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
             CalendarFeedbackMode::Background, mode, uint64_t{1}
@@ -3005,46 +3052,52 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCachedImageRebindsDeviceBaseAnd
     EXPECT_FALSE(snapshots[0].inline_wait_offsets.empty());
 }
 
-TEST_F(HbgCalendarStorageTest, DisabledPgoSkipsAllCachingAndFeedback) {
+TEST_F(HbgCalendarStorageTest, DisabledPgoPublishesBothPlansForDefaultWithoutSampling) {
     CalendarProbe probe;
     auto ops = calendar_ops();
-    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
-                                             void **host, std::shared_ptr<void> *owner) {
-        ++static_cast<CalendarProbe *>(ctx)->sample_requests;
-        *owner = static_cast<CalendarProbe *>(ctx)->cache;
-        return fake_acquire_scheduler_state_storage(
-            ctx, 1, bytes, alignment, dev, host, SchedulerStorageKind::Execution
-        );
-    };
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
     install_callable_tables(runtime);
     eps_ = {prefill_graph_and_changing_ordinary_orch_entry, capture_orch_bind};
 
-    api_ = HostApi(
-        &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Disabled
-    );
-    ChipStorageTaskArgs args;
-    args.add_scalar(0);
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
-    EXPECT_EQ(probe.sample_requests, 0);
-    const auto *control = calendar_control(runtime);
-    ASSERT_NE(control, nullptr);
-    EXPECT_EQ(control->calendar_sample_armed, 0u);
-    EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
-    const uint8_t *image = calendar_image_bytes(runtime, control);
-    ASSERT_NE(image, nullptr);
-    simpler::percounter::CalendarRangeHeader header{};
-    std::memcpy(&header, image, sizeof(header));
-    EXPECT_EQ(header.sample_index_offset, 0u);
-    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
-    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    const auto run = [&](CalendarPgoMode mode) {
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            CalendarFeedbackMode::Background, mode, uint64_t{0}
+        );
+        ChipStorageTaskArgs args;
+        args.add_scalar(0);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        EXPECT_EQ(probe.sample_requests, 0u);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->calendar_sample_armed, 0u);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        const uint8_t *image = calendar_image_bytes(runtime, control);
+        ASSERT_NE(image, nullptr);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, image, sizeof(header));
+        EXPECT_EQ(header.sample_index_offset, 0u);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    };
 
-    EXPECT_EQ(probe.structures, nullptr);
-    EXPECT_EQ(probe.cache_acquires, 0);
-    EXPECT_EQ(probe.cache, nullptr);
+    ASSERT_NO_FATAL_FAILURE(run(CalendarPgoMode::Disabled));
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_TRUE(cache);
+    const auto outer = cache->outer_calendars.at(0).plan;
+    const auto graph = cache->graph_plans.at({1, 42}).plan;
+    ASSERT_EQ(cache->range_images.size(), 1u);
+    const auto image = cache->range_images.front();
+    for (auto mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly, CalendarPgoMode::Disabled}) {
+        ASSERT_NO_FATAL_FAILURE(run(mode));
+        EXPECT_EQ(cache->outer_calendars.at(0).plan, outer);
+        EXPECT_EQ(cache->graph_plans.at({1, 42}).plan, graph);
+        ASSERT_EQ(cache->range_images.size(), 1u);
+        EXPECT_EQ(cache->range_images.front(), image);
+    }
 }
 
 void single_graph_range_cache_orch_entry(const ChipTaskArgs &) {
@@ -3970,8 +4023,7 @@ protected:
         args.add_scalar(static_cast<uint64_t>(sync_task));
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode,
-            pgo_mode == CalendarPgoMode::Default ? std::optional<uint64_t>{outer_hash} : std::nullopt
+            defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode, outer_hash
         );
         const int rc = bind(runtime, args, nullptr, 0);
         if (rc != 0) return rc;
@@ -3986,6 +4038,32 @@ protected:
         if (defer_feedback) *defer_feedback = std::move(feedback);
         else if (feedback) feedback(api_);
         return 0;
+    }
+
+    void expect_warm_bind(uint64_t dynamic_seed, CalendarPgoMode mode, const char *outer, const char *graph) {
+        auto &log = HostLogger::get_instance();
+        const auto saved_level = static_cast<simpler::log::LogLevel>(log.level());
+        auto restore = RAIIScopeGuard([&] {
+            log.set_level(saved_level, true);
+        });
+        log.set_level(simpler::log::LogLevel::INFO, true);
+        ASSERT_TRUE(log.flush());
+        testing::internal::CaptureStderr();
+        std::function<void(const HostApi &)> feedback;
+        const int status = run_bind(0x42, 0x10, dynamic_seed, mode, Mutation::None, &feedback);
+        EXPECT_TRUE(log.flush());
+        const auto messages = testing::internal::GetCapturedStderr();
+        ASSERT_EQ(status, 0) << messages;
+        EXPECT_FALSE(feedback);
+        EXPECT_EQ(messages.find("A5 calendar: MISS "), std::string::npos) << messages;
+        std::istringstream lines(messages);
+        std::string outer_line, graph_line;
+        for (std::string line; std::getline(lines, line);) {
+            if (line.find(" kind=outer ") != std::string::npos) outer_line = line;
+            if (line.find(" kind=graph_bucket ") != std::string::npos) graph_line = line;
+        }
+        EXPECT_NE(outer_line.find(std::string("A5 calendar: ") + outer + " plan="), std::string::npos) << messages;
+        EXPECT_NE(graph_line.find(std::string("A5 calendar: ") + graph + " plan="), std::string::npos) << messages;
     }
 
     template <class Bind>
@@ -4014,6 +4092,7 @@ TEST_F(CalendarDfxTest, CalendarDfxEnvGatesOuterAndGraphReferenceValidationAndRe
     // Both replacement kernels must reach the scheduler with DFX off.
     for (const auto change : {Mutation::OuterKernelId, Mutation::GraphKernelId}) {
         ASSERT_EQ(run_bind(0, 0x10, 100, CalendarPgoMode::Disabled, change), 0);
+        probe.cache.reset();
     }
     ASSERT_EQ(run_bind(0xC0, 0x10, 101), 0);
     ASSERT_EQ(run_bind(0xC0, 0x10, 202), 0);
@@ -4225,6 +4304,85 @@ TEST_F(CalendarDfxTest, RejectsChangedGraphRowsBeforeReusingTheImageWithDfxOff) 
     EXPECT_EQ(cache->range_images.front()->image, image);
 }
 
+TEST_F(CalendarDfxTest, DisabledPgoReusesPendingTrainingWithoutReplacingIt) {
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
+    setenv(kDfx, "1", 1);
+    std::function<void(const HostApi &)> pending;
+    ASSERT_EQ(run_bind(0x42, 0x10, 100, CalendarPgoMode::Default, Mutation::None, &pending), 0);
+    ASSERT_TRUE(pending);
+    auto cache = std::static_pointer_cast<Cache>(probe.cache);
+    ASSERT_TRUE(cache);
+
+    ASSERT_NO_FATAL_FAILURE(expect_warm_bind(101, CalendarPgoMode::Disabled, "REUSE", "REUSE"));
+    EXPECT_EQ(probe.sample_requests, 1u);
+    EXPECT_TRUE(cache->outer_calendars.empty());
+    EXPECT_TRUE(cache->graph_plans.empty());
+    EXPECT_EQ(cache->outer_training.size(), 1u);
+    EXPECT_EQ(cache->graph_training.size(), 1u);
+    pending(api_);
+    pending = {};
+    const auto outer = cache->outer_calendars.at(0x42).plan;
+    const auto graph = cache->graph_plans.at({1, 0x10}).plan;
+    ASSERT_NO_FATAL_FAILURE(expect_warm_bind(102, CalendarPgoMode::Disabled, "HIT", "HIT"));
+    EXPECT_EQ(cache->outer_calendars.at(0x42).plan, outer);
+    EXPECT_EQ(cache->graph_plans.at({1, 0x10}).plan, graph);
+}
+
+#if defined(__linux__)
+struct CalendarPublication {
+    pthread_mutex_t *mutex;
+    HostApi api;
+    std::function<void(const HostApi &)> feedback;
+};
+thread_local CalendarPublication *on_calendar_unlock = nullptr;
+
+extern "C" int __real_pthread_mutex_unlock(pthread_mutex_t *);
+extern "C" int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+    const int rc = __real_pthread_mutex_unlock(mutex);
+    auto *publication = on_calendar_unlock;
+    if (rc == 0 && publication && mutex == publication->mutex) {
+        on_calendar_unlock = nullptr;
+        publication->feedback(publication->api);
+        publication->feedback = {};
+    }
+    return rc;
+}
+
+TEST_F(CalendarDfxTest, OuterLookupPinsTrainingSeedsAcrossPublication) {
+    // With DFX off, the first cache unlock ends the outer lookup. Complete
+    // training there, before the same bind can look up another cache entry.
+    unsetenv(kDfx);
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
+    for (auto mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly, CalendarPgoMode::Disabled}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        probe.cache.reset();
+        probe.sample_requests = 0;
+        std::function<void(const HostApi &)> pending;
+        ASSERT_EQ(run_bind(0x42, 0x10, 100, CalendarPgoMode::Default, Mutation::None, &pending), 0);
+        ASSERT_TRUE(pending);
+        auto cache = std::static_pointer_cast<Cache>(probe.cache);
+        ASSERT_TRUE(cache);
+        ASSERT_EQ(cache->outer_training.count(0x42), 1u);
+        ASSERT_TRUE(cache->outer_calendars.empty());
+
+        CalendarPublication publication{cache->mutex.native_handle(), api_, std::move(pending)};
+        on_calendar_unlock = &publication;
+        auto reset = RAIIScopeGuard([] {
+            on_calendar_unlock = nullptr;
+        });
+        ASSERT_NO_FATAL_FAILURE(expect_warm_bind(101, mode, "REUSE", "HIT"));
+        ASSERT_FALSE(publication.feedback);
+        EXPECT_TRUE(cache->outer_training.empty());
+        ASSERT_EQ(cache->outer_calendars.count(0x42), 1u);
+        const auto published = cache->outer_calendars.at(0x42).plan;
+        ASSERT_NO_FATAL_FAILURE(expect_warm_bind(102, mode, "HIT", "HIT"));
+        EXPECT_EQ(probe.sample_requests, 1u);
+        ASSERT_EQ(cache->range_images.size(), 1u);
+        EXPECT_EQ(cache->range_images.front()->key.outer_plan_uid, published->plan_uid);
+    }
+}
+#endif
+
 TEST_F(CalendarDfxTest, VerifiesPendingTrainingBeforeAndAfterPublication) {
     ops.acquire_calendar_sample_storage = allocate_calendar_sample;
     const simpler::percounter::GraphBucketKey key{1, 0x10};
@@ -4255,7 +4413,9 @@ TEST_F(CalendarDfxTest, VerifiesPendingTrainingBeforeAndAfterPublication) {
             const auto reject = [&] {
                 expect_rejection(
                     [&] {
-                        return run_bind(0x42, 0x10, 101, mode, start_enabled ? change : Mutation::None);
+                        // Keep the outer bucket cold when testing a Graph without a DFX reference.
+                        const auto hash = !outer && !start_enabled ? 0x43 : 0x42;
+                        return run_bind(hash, 0x10, 101, mode, start_enabled ? change : Mutation::None);
                     },
                     scope, start_enabled ? "field=kernel_id expected=0 actual=1" : "without DFX reference structure"
                 );
@@ -5134,13 +5294,12 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
             EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
             EXPECT_TRUE(pending.image_references.empty());
 #if __has_include("scheduler/wire_types.h")
-            // The calendar and epoch are staged as scheduler prerequisites,
-            // independently of the execution image.
+            // The calendar is staged independently of the execution image.
             using namespace simpler::percounter;
             const auto *control = calendar_control(runtime);
             ASSERT_NE(control, nullptr);
             const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
-            EXPECT_NE(control->async_run_epoch, 0u);
+            EXPECT_EQ(control->urma_report_address, 0u);
             const auto &calendar_region = pending.prerequisites.front();
             EXPECT_EQ(reinterpret_cast<uint64_t>(calendar_region.device_target), base + control->calendar_offset);
             CalendarRangeHeader header{};

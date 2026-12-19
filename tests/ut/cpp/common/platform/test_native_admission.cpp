@@ -3687,7 +3687,7 @@ TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusa
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, OuterCalendarHashOmissionEnforcedOnlyWhenA5HbgOuterPgoIsEnabled) {
+TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsEnabled) {
     Runner runner;
     const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
     const bool a5_hbg =
@@ -3704,12 +3704,16 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashOmissionEnforcedOnlyWhenA5HbgOuterP
         );
         EXPECT_TRUE(omitted.empty());
 
-        Attempt graph_only(runner, 0, 11);
-        graph_only.config.clear_outer_calendar_hash();
-        graph_only.config.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
-        EXPECT_EQ(
-            simpler_run(&runner, graph_only.storage, 1, &graph_only.args, &graph_only.config, &graph_only.descriptor), 0
-        );
+        for (int32_t mode : {CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
+            omitted.config.calendar_pgo_mode = mode;
+            EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            EXPECT_TRUE(omitted.empty());
+            EXPECT_EQ(
+                simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
+                PTO_RUNTIME_ERR_INVALID_ARGUMENT
+            );
+            EXPECT_TRUE(omitted.empty());
+        }
 
         Attempt explicit_zero(runner, 0, 12);
         explicit_zero.config.set_outer_calendar_hash(0u);

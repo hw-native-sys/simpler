@@ -10,7 +10,7 @@
  */
 /**
  * Status-buffer layout shared by the SDMA control-path warmup kernel
- * (src/a2a3/platform/onboard/aicore/sdma_warmup_kernel.cpp) and its host
+ * (src/{a2a3,a5}/platform/onboard/aicore/sdma_warmup_kernel.cpp) and its host
  * launcher (DeviceRunnerBase::launch_sdma_warmup_kernel).
  */
 

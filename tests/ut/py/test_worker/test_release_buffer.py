@@ -61,11 +61,38 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
         return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,))
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake_require_handle)
-    monkeypatch.setattr(Worker, "_prepare_ccu_submission", lambda _self, _handle, _workers, args, **_kwargs: args)
     return Orchestrator(MagicMock(), w)
 
 
 class TestTouchedIdentityTracking:
+    def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
+        w = _l3()
+        o = _fake_orchestrator(w, monkeypatch)
+        first = create_host_shared_buffer(64, _OID, buffer_id=1)
+        second = create_host_shared_buffer(64, _OID, buffer_id=2)
+        try:
+            args = _buffer_args(first)
+
+            def submit(values):
+                w._building_run_resources = _RunResources()
+                o.submit_next_level(object(), values, worker=0)
+                return w._building_run_resources.touched_identities
+
+            previous = submit(args)
+            assert submit(args) == {first.identity}
+            replacement = second.tensor((16,), DataType.FLOAT32)
+            assert submit(args._with_tensor_views({0: replacement})) == {second.identity}
+            args.add_tensor(replacement)
+            assert submit(args) == {first.identity, second.identity}
+            args.clear()
+            args.add_tensor(replacement)
+            args.add_tensor(replacement)
+            assert submit(args) == {second.identity}
+            assert previous == {first.identity}
+        finally:
+            first.close()
+            second.close()
+
     def test_submit_next_level_records_touched_identity(self, monkeypatch):
         w = _l3()
         o = _fake_orchestrator(w, monkeypatch)
@@ -284,6 +311,47 @@ class TestDirectMPIHostLifetime:
 
 
 class TestReleaseBuffer:
+    @pytest.mark.parametrize("grouped", [False, True], ids=["separate-runs", "group"])
+    def test_equal_task_args_retain_their_own_buffers(self, monkeypatch, grouped):
+        class BatchArgs(TaskArgs):
+            def __hash__(self):
+                return 7
+
+            def __eq__(self, other):
+                return isinstance(other, BatchArgs)
+
+        w, first = _l3_with_registered_buffer()
+        w._chip_shms.append(MagicMock())
+        second = w._create_buffer_locked(64)
+        o = _fake_orchestrator(w, monkeypatch)
+        handle = RunHandle(w, run_id=2, keepalive=())
+        try:
+            a, b = BatchArgs(), BatchArgs()
+            a.add_tensor(first.tensor((16,), DataType.FLOAT32))
+            b.add_tensor(second.tensor((16,), DataType.FLOAT32))
+            assert a is not b and a == b
+            if not grouped:
+                w._building_run_resources = _RunResources()
+                o.submit_next_level(object(), a, worker=0)
+                assert w._building_run_resources.touched_identities == {first.identity}
+
+            handle._resources = _RunResources()
+            w._building_run_resources = handle._resources
+            if grouped:
+                o.submit_next_level_group(object(), [a, b], workers=[0, 1])
+            else:
+                o.submit_next_level(object(), b, worker=0)
+            w._building_run_resources = None
+            w._accepted_run_handles.add(handle)
+            with pytest.raises(RuntimeError, match="in-flight run"):
+                w.release_buffer(second)
+            expected = {first.identity, second.identity} if grouped else {second.identity}
+            assert handle._resources.touched_identities == expected
+        finally:
+            w._accepted_run_handles.discard(handle)
+            first.close()
+            second.close()
+
     def test_rejects_a_buffer_a_submitted_sub_task_still_names(self, monkeypatch):
         # End to end over the pair, rather than each half alone: submit_sub records into the open
         # run's resources, and release_buffer reads them off the accepted handle. The recording has

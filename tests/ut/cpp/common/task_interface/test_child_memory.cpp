@@ -177,7 +177,7 @@ TEST(ChildMemory, InvalidTransferDoesNotAppendAnArgumentAndLocationMutationIsRej
     EXPECT_EQ(args.tensor_count(), 0);
     args.add_tensor(make_wire_tensor(2, AddressSpace::HOST));
     args.tensor(0) = device;
-    EXPECT_THROW(validate_submit_args({args}), std::invalid_argument);
+    EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
 }
 
 TEST(ChildMemory, ReusingAnOwnedViewAcrossGrowthPreservesEachRequest) {
@@ -190,6 +190,123 @@ TEST(ChildMemory, ReusingAnOwnedViewAcrossGrowthPreservesEachRequest) {
         EXPECT_EQ(args.tensor(i).buffer, args.tensor(0).buffer);
         EXPECT_EQ(args.transfer(i), i % 2 ? TensorTransfer::NONE : TensorTransfer::H2D);
     }
+}
+
+TEST(ChildMemory, TensorUsageTracksCopiesReplacementsAndEscapedMutableViews) {
+    auto host = make_wire_tensor(1, AddressSpace::HOST);
+    auto device = make_wire_tensor(2, AddressSpace::DEVICE);
+    TaskArgs args;
+    args.add_tensor(host, TensorArgType::INPUT, TensorTransfer::NONE);
+    EXPECT_TRUE(args.tensor_usage().host_control);
+    EXPECT_FALSE(args.tensor_usage().map);
+    args.set_tensor(0, device);
+    EXPECT_FALSE(args.tensor_usage().host_control);
+    EXPECT_TRUE(args.tensor_usage().device_allocation);
+
+    auto &ref = args.tensor(0);
+    ref = host;
+    EXPECT_TRUE(args.tensor_usage().host_control);
+    ref = device;
+    EXPECT_FALSE(args.tensor_usage().host_control);
+    args.add_tensor(host, TensorArgType::INPUT, TensorTransfer::MAP);
+    TaskArgs snapshot = args;
+    args.clear();
+    EXPECT_FALSE(args.tensor_usage().map);
+    EXPECT_FALSE(args.tensor_usage().device_allocation);
+    EXPECT_TRUE(snapshot.tensor_usage().map);
+    EXPECT_TRUE(snapshot.tensor_usage().device_allocation);
+}
+
+TEST(ChildMemory, BuildSelectsValidationForUnchangedArguments) {
+    TaskArgs args;
+    args.add_tensor(make_wire_tensor(1, AddressSpace::HOST));
+    args.add_tensor(make_wire_tensor(2, AddressSpace::DEVICE), TensorArgType::OUTPUT_EXISTING);
+    args.add_tensor(make_wire_tensor(3, AddressSpace::HOST), TensorArgType::INOUT);
+#ifdef NDEBUG
+    EXPECT_FALSE(args.needs_submit_checks());
+#else
+    EXPECT_TRUE(args.needs_submit_checks());
+#endif
+    args.tag(0) = TensorArgType::INOUT;
+    EXPECT_TRUE(args.needs_submit_checks());
+}
+
+TEST(ChildMemory, SubmissionRejectsInvalidatedArguments) {
+    auto host = make_wire_tensor(1, AddressSpace::HOST);
+    host.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    TaskArgs args;
+    args.add_tensor(host);
+    EXPECT_NO_THROW(validate_submit_access({args}));
+    auto &tag = args.tag(0);
+    tag = TensorArgType::OUTPUT_EXISTING;
+    EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
+    args.clear();
+    args.add_tensor(host, TensorArgType::INOUT);
+    EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
+    args.clear();
+    host.buffer.access = static_cast<uint8_t>(AccessMode::READWRITE);
+    args.add_tensor(host, TensorArgType::INPUT);
+    args.add_tensor(host, TensorArgType::OUTPUT_EXISTING);
+    EXPECT_NO_THROW(validate_write_overlaps({args}));
+    args.tag(0) = TensorArgType::INOUT;
+    EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
+    args.clear();
+    args.add_tensor(host, TensorArgType::OUTPUT_EXISTING);
+    host.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    args.set_tensor(0, host);
+    EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
+}
+
+TEST(ChildMemory, AWriteIsCheckedAgainstEveryFollowingView) {
+    auto view = make_wire_tensor(1, AddressSpace::HOST);
+    for (auto tag : {TensorArgType::INPUT, TensorArgType::NO_DEP, TensorArgType::OUTPUT}) {
+        TaskArgs args;
+        args.add_tensor(view, TensorArgType::OUTPUT_EXISTING);
+        args.add_tensor(view, tag);
+        EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
+    }
+}
+
+TEST(ChildMemory, StagedInputCanShareTheHostControlOutput) {
+    const auto view = make_wire_tensor(1, AddressSpace::HOST);
+    TaskArgs args;
+    args.add_tensor(view, TensorArgType::OUTPUT_EXISTING, TensorTransfer::NONE);
+    args.add_tensor(view, TensorArgType::INPUT, TensorTransfer::H2D);
+    EXPECT_NO_THROW(validate_write_overlaps({args}));
+    args.add_tensor(view, TensorArgType::INPUT, TensorTransfer::NONE);
+    EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
+}
+
+TEST(ChildMemory, DisjointWriteRangesWorkInBothDirections) {
+    auto view = make_wire_tensor(1, AddressSpace::HOST);
+    for (bool descending : {false, true}) {
+        TaskArgs args;
+        for (uint64_t offset : {0, 16, 32}) {
+            view.byte_offset = descending ? 32 - offset : offset;
+            args.add_tensor(view, TensorArgType::OUTPUT_EXISTING);
+        }
+        EXPECT_NO_THROW(validate_write_overlaps({args}));
+        view.byte_offset = 8;
+        args.add_tensor(view, TensorArgType::INPUT);
+        EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
+    }
+}
+
+TEST(ChildMemory, InterleavedColumnsRequireExactOverlapCheck) {
+    auto view = make_wire_tensor(1, AddressSpace::HOST);
+    view.ndims = 2;
+    view.shapes[0] = view.shapes[1] = 2;
+    view.strides[0] = 4;
+    view.strides[1] = 1;
+    TaskArgs args;
+    view.byte_offset = 8;
+    args.add_tensor(view, TensorArgType::OUTPUT);
+    view.byte_offset = 0;
+    args.add_tensor(view, TensorArgType::INOUT);
+    EXPECT_NO_THROW(validate_write_overlaps({args}));
+    view.byte_offset = 4;
+    args.add_tensor(view, TensorArgType::OUTPUT);
+    EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
 }
 
 TEST(ChildMemory, MapAndNativeTransfersSurviveMailboxWithoutChangingIdentity) {

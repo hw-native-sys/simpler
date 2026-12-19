@@ -337,7 +337,21 @@ TEST_F(OrchestratorFixture, StorageReferenceRejectsAnOutOfRangeBacking) {
     EXPECT_THROW(args.set_storage_reference(1, identity_for(0xCAFE), 0, 0, 64), std::out_of_range);
 }
 
-TEST_F(OrchestratorFixture, OverlappingWritableAliasesAreRejectedBeforePublication) {
+TEST_F(OrchestratorFixture, WriteOverlapWithinOneTaskIsADebugDiagnostic) {
+    auto args = single_tensor_args(0xBEEF, TensorArgType::OUTPUT_EXISTING);
+    args.add_tensor(args.tensor(0), TensorArgType::OUTPUT_EXISTING);
+#ifdef NDEBUG
+    auto writer = orch.submit_next_level(C(42), args, cfg, 0);
+    auto reader = orch.submit_next_level(C(43), single_tensor_args(0xBEEF, TensorArgType::INPUT), cfg, 0);
+    ASSERT_EQ(S(reader.task_slot).fanin_producers.size(), 1u);
+    EXPECT_EQ(S(reader.task_slot).fanin_producers[0], writer.task_slot);
+#else
+    EXPECT_THROW(orch.submit_next_level(C(42), args, cfg, 0), std::invalid_argument);
+    EXPECT_EQ(tm.size(), 0);
+#endif
+}
+
+TEST_F(OrchestratorFixture, WritableAliasDiagnosticsFollowTheBuildMode) {
     auto first = device_row_args(0x101, 3, 8, TensorArgType::OUTPUT_EXISTING);
     auto second = device_row_args(0x202, 1, 4, TensorArgType::INPUT);
     TaskArgs args;
@@ -345,8 +359,12 @@ TEST_F(OrchestratorFixture, OverlappingWritableAliasesAreRejectedBeforePublicati
     args.add_tensor(second.tensor(0), TensorArgType::INPUT);
     args.set_storage_reference(0, identity_for(0xCAFE), 0, 16, 64);
     args.set_storage_reference(1, identity_for(0xCAFE), 0, 18, 64);
+#ifdef NDEBUG
+    EXPECT_NO_THROW(orch.submit_next_level(C(42), args, cfg, 0));
+#else
     EXPECT_THROW(orch.submit_next_level(C(42), args, cfg, 0), std::invalid_argument);
     EXPECT_EQ(tm.size(), 0);
+#endif
     args.set_storage_reference(1, identity_for(0xCAFE), 0, 24, 64);
     EXPECT_NO_THROW(orch.submit_next_level(C(42), args, cfg, 0));
 }
@@ -712,6 +730,39 @@ TEST_F(OrchestratorFixture, RemoteOutputSidecarRegistersRemoteKey) {
 
     TensorKey key = TensorKey::remote_buffer(TensorAddressKind::REMOTE_BUFFER, 3, 9, 2, 0);
     EXPECT_EQ(map_producer(tm, run_id, key), res.task_slot);
+}
+
+TEST_F(OrchestratorFixture, NoDepRejectsConflictingStorageOrigins) {
+    auto local = device_row_args(0x101, 0, 1, TensorArgType::OUTPUT_EXISTING);
+    local.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
+    orch.submit_next_level(C(40), local, cfg, 3);
+    local.tag(0) = TensorArgType::NO_DEP;
+    auto local_task = orch.submit_next_level(C(42), local, cfg, 3);
+    EXPECT_TRUE(S(local_task.task_slot).fanin_producers.empty());
+
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.tensors.resize(1);
+    auto &entry = sidecar.tensors.front();
+    entry.present = true;
+    entry.desc.address_space = RemoteAddressSpace::REMOTE_DEVICE;
+    entry.desc.owner_worker_id = 3;
+    entry.desc.buffer_id = 9;
+    entry.desc.generation = 2;
+    entry.desc.nbytes = 1;
+    auto remote = remote_placeholder_args(TensorArgType::OUTPUT);
+    orch.submit_next_level(C(41), remote, cfg, 3, {3}, sidecar);
+    remote.tag(0) = TensorArgType::NO_DEP;
+    auto remote_task = orch.submit_next_level(C(43), remote, cfg, 3, {3}, sidecar);
+    EXPECT_TRUE(S(remote_task.task_slot).fanin_producers.empty());
+    EXPECT_EQ(tm.size(), 2);
+
+    remote.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
+    const auto active = allocator.active_count();
+    for (auto tag : {TensorArgType::NO_DEP, TensorArgType::INPUT}) {
+        remote.tag(0) = tag;
+        EXPECT_THROW(orch.submit_next_level(C(44), remote, cfg, 3, {3}, sidecar), std::invalid_argument);
+        EXPECT_EQ(allocator.active_count(), active);
+    }
 }
 
 TEST_F(OrchestratorFixture, RemoteBarePayloadFailsBeforeSlotCommit) {

@@ -42,7 +42,7 @@ The recognized placement and configuration keys are:
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
+| `enable_sdma` | `a2a3`, `a2a3sim`, `a5sim` | Defaults to `False`. A2/A3 onboard provisions the Worker SDMA workspace. Simulators supply inert scratch for address lookup. A5 onboard rejects this option when enabled and supplies SDMA through [communication domains](../../comm-domain.md#a5-communication-domain-workspaces). |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
@@ -699,24 +699,29 @@ AICPU thread count from the device topology and workload.
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
-| `calendar_pgo_mode` | `0` | A5 HBG Calendar PGO scope: `0` (`"default"`, outer + sub-Graph), `1` (`"graph_only"`, sub-Graph only), `2` (`"disabled"`) |
-| `outer_calendar_hash` | `None` | Top-level outer Calendar bucket (`0..2**64 - 1`, or `None` to clear). **Required on A5 `host_build_graph` `ChipCallable` submissions whenever outer Calendar PGO is enabled** (`disable_pgo=False` on Worker and Callable, and `calendar_pgo_mode == 0`) |
+| `calendar_pgo_mode` | `0` | A5 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
+| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5 and a5sim `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
 on without `output_prefix`.
-Target-bound A5 `host_build_graph` submissions additionally reject
-`outer_calendar_hash is None` whenever outer Calendar PGO is active.
-Set the value on each chip submission, including those made by an L3 orchestrator.
+
+All three modes check the same outer and sub-Graph caches. On a miss in a
+scope with training disabled, the runtime caches the static plan immediately.
+For example, switching from `"disabled"` to `"default"` with the same buckets
+reuses those plans without training while they remain cached. Worker or
+Callable `disable_pgo=True` bypasses both caches.
+
+Set `outer_calendar_hash` on each chip submission, including those made by
+an L3 orchestrator, whenever caching is enabled.
 A bucket may reuse the same task order, dependency edges, launch widths,
 Graph positions and synchronization constraints across changing addresses and
 scalar values. For example, if an orchestration emits one task per active row,
 set `config.outer_calendar_hash = active_rows` before each submission when all
 other scheduling decisions are fixed. Use separate buckets for incompatible
 layouts. Set `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` before the first call to
-diagnose a structure mismatch. Outer validation runs only with outer PGO
-enabled. Graph Config checks remain active under DFX even when PGO is
-disabled. Enable DFX before collecting the first training sample. A bucket
+diagnose a structure mismatch. DFX checks both scopes in all three modes.
+Graph Config checks remain active even when caching is disabled. A bucket
 with samples or a plan created without DFX lacks the reference required to
 validate a subsequent call.
 

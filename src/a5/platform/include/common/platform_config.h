@@ -498,6 +498,13 @@ constexpr uint32_t AICORE_EXIT_SIGNAL = 0x7FFFFFF0;
 constexpr uint32_t AICORE_LIFECYCLE_EXIT_BIT = 1U;
 constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = 0x7ffffffeU;
 
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint32_t aicore_lifecycle_next_start(uint32_t previous) {
+    return (previous + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
+}
+
 // Physical core ID mask for get_coreid()
 constexpr uint32_t AICORE_COREID_MASK = 0x0FFF;
 

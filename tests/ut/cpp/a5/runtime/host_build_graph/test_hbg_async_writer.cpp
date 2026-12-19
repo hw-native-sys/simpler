@@ -27,7 +27,7 @@ struct WriterImage {
 
     explicit WriterImage(uint16_t capacity = 4) {
         auto &data = group();
-        data.run_epoch = writer.run_epoch;
+        data.generation = writer.generation;
         data.task_ref = 11;
         data.group_index = writer.group_index;
         data.block_index = 9;
@@ -223,7 +223,7 @@ TEST(HbgAsyncWriter, StaleOrAbsentContextCannotModifyAnotherRunOrGroup) {
     WriterImage fixture;
     for (uint32_t mutation = 0; mutation < 5; ++mutation) {
         auto writer = fixture.writer;
-        if (mutation == 0) ++writer.run_epoch;
+        if (mutation == 0) ++writer.generation;
         if (mutation == 1) ++writer.group_index;
         if (mutation == 2) writer.image_bytes = 128;
         if (mutation == 3) writer.group_offset = UINT64_MAX - 127;
@@ -231,6 +231,10 @@ TEST(HbgAsyncWriter, StaleOrAbsentContextCannotModifyAnotherRunOrGroup) {
         EXPECT_EQ(reserve_conditions(writer, 1).serial, 0u);
         EXPECT_FALSE(seal_conditions(writer));
     }
+    fixture.group().generation = 0;
+    fixture.writer.generation = 0;
+    EXPECT_EQ(reserve_conditions(fixture.writer, 1).serial, 0U);
+    EXPECT_FALSE(seal_conditions(fixture.writer));
     EXPECT_EQ(fixture.group().error_code, 0);
     EXPECT_EQ(static_cast<AsyncPublicationState>(fixture.group().state), AsyncPublicationState::OPEN);
 }

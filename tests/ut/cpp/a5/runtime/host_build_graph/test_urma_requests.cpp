@@ -88,7 +88,7 @@ protected:
     void SetUp() override {
         ctx.resident_enabled = 1;
         ctx.resident = {reinterpret_cast<uint8_t *>(&image), sizeof(image), 1, offsetof(RunImage, group), 0};
-        image.group.run_epoch = ctx.resident.run_epoch;
+        image.group.generation = ctx.resident.generation;
         image.group.capacity = MAX_COMPLETIONS_PER_TASK;
         image.group.entries_offset = offsetof(RunImage, entries);
         image.group.entries_bytes = pto2::resident::async_group_entry_bytes(image.group.capacity);
