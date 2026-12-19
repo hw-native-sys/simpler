@@ -2149,6 +2149,24 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     assert "release failed" in reporter.finish.call_args.args[0][0]
 
 
+def test_executor_reports_unconfirmed_provider_cleanup_without_finalizing_device(monkeypatch):
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    worker, reporter, channel = Mock(), Mock(), Mock()
+    error = RuntimeError("MPI job is closing")
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
+
+    def loop(*_args, cleanup_errors, **_kwargs):
+        cleanup_errors.append(remote_l3_session.ProviderRegionDrainUnconfirmed("Host unmap not acknowledged"))
+        raise error
+
+    monkeypatch.setattr(remote_l3_session, "_run_command_loop", loop)
+    with pytest.raises(RuntimeError, match="MPI job is closing"):
+        runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
+    worker.close.assert_not_called()
+    assert "Host unmap not acknowledged" in reporter.finish.call_args.args[0][0]
+    channel.close.assert_called_once()
+
+
 @pytest.mark.parametrize("external_controller", [False, True])
 def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monkeypatch, external_controller):
     topology = MpiDirectTopology.from_dict(_topology_dict())

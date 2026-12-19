@@ -46,6 +46,7 @@ from .buffer import (
     AddressSpace,
     BackendKind,
     Buffer,
+    LocalEndpointBufferIdentityAllocator,
     buffer_reference,
     create_host_shared_buffer,
     intern_worker_path,
@@ -69,6 +70,21 @@ from .callable_identity import (
     hashid_to_digest,
     parse_python_import_target,
     validate_hashid,
+)
+from .comm_provider import (
+    DeviceAllocationTarget,
+    ProviderRegionDrainUnconfirmed,
+    ProviderRegionStore,
+    RegionAllocationContext,
+    RegionEnvironmentKind,
+)
+from .comm_provider_control import (
+    DelegatedRegionOperation,
+    ProviderTransactionTable,
+    handle_terminal_delegated_region,
+    mpi_region_owner_id,
+    parse_request,
+    supports_mpi_delegated_region,
 )
 from .global_comm_domain import (
     GLOBAL_DOMAIN_PROFILE_SIM,
@@ -100,6 +116,7 @@ from .remote_l3_protocol import (
     HOST_INLINE_WRITEBACK,
     HOST_STAGED,
     HOST_TCP_TRANSPORT_PROFILE,
+    L2_DRAINING_MARKER,
     MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
     MAX_STAGE_BYTES,
@@ -111,6 +128,7 @@ from .remote_l3_protocol import (
     CallableKind,
     ChipCallableBlobLocation,
     ControlName,
+    ControlPayload,
     ExportBufferResult,
     Frame,
     FrameHeader,
@@ -154,7 +172,14 @@ from .task_interface import (
     TensorTransfer,
     get_element_size,
 )
-from .worker import RunHandle, Worker, _level_capture_prefix, _NoBufferConsumerError
+from .worker import (
+    RunHandle,
+    Worker,
+    _forward_delegated_region,
+    _level_capture_prefix,
+    _NoBufferConsumerError,
+    _provider_sweep_debt_errors,
+)
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
 
@@ -1182,6 +1207,89 @@ class _PreparedTask:
     phase: _StagePhase = _StagePhase.VALIDATED
 
 
+class _DelegatedRegions:
+    """Keep the provider and its release replay state local to one MPI session."""
+
+    def __init__(self) -> None:
+        self.store: ProviderRegionStore | None = None
+        self.transactions = ProviderTransactionTable(retry_release=True)
+
+    @property
+    def holds_resources(self) -> bool:
+        return self.store is not None and self.store.holds_resources
+
+    def dispatch(
+        self,
+        inner_worker: Worker,
+        manifest: dict[str, Any],
+        control: ControlPayload,
+        flags: int,
+        task_admission_closed: bool,
+    ) -> bytes:
+        if control.control_version != 1 or flags:
+            raise ValueError("delegated region requires a single-target v1 control")
+        mpi_path = manifest.get("mpi_worker_path")
+        if not isinstance(mpi_path, str):
+            raise ValueError("delegated region control requires a Direct MPI rank")
+        with memoryview(bytearray(control.command_bytes)) as region_frame:
+            request = parse_request(region_frame)
+            if task_admission_closed and request.operation is not DelegatedRegionOperation.DELEGATED_RELEASE:
+                raise RuntimeError("L2 is draining and only delegated region release is allowed")
+            if inner_worker.level == 2:
+                if not supports_mpi_delegated_region(str(manifest["platform"]), str(manifest["runtime"])):
+                    raise ValueError("delegated region control requires an A2/A3 TMR provider")
+                local_path = f"L3/L2[{int(manifest['worker_id'])}]"
+                if request.provider_path not in (mpi_path.encode("ascii"), local_path.encode("ascii")):
+                    raise ValueError("delegated region provider does not match the destination rank")
+                if self.store is None:
+                    environment = (
+                        RegionEnvironmentKind.SIM
+                        if str(manifest["platform"]).endswith("sim")
+                        else RegionEnvironmentKind.ONBOARD
+                    )
+                    self.store = ProviderRegionStore(
+                        RegionAllocationContext(
+                            environment_kind=environment,
+                            target=DeviceAllocationTarget(int(manifest["device_ids"][0])),
+                        ),
+                        identity_allocator=LocalEndpointBufferIdentityAllocator(
+                            mpi_region_owner_id(int(manifest["session_id"]), int(manifest["rank"]))
+                        ),
+                        retry_release=True,
+                        mpi_rank=int(manifest["rank"]),
+                    )
+                handle_terminal_delegated_region(region_frame, self.transactions, self.store)
+            else:
+                _forward_delegated_region(inner_worker, mpi_path, region_frame)
+            return bytes(region_frame)
+
+    def sweep(self, manifest: dict[str, Any], cleanup_errors: list[BaseException] | None) -> None:
+        if self.store is None:
+            return
+        try:
+            # SHUTDOWN can come from a forwarding rank without Host unmap
+            # confirmation. Sweep only unpublished allocations and releases
+            # already authorized by the Host.
+            try:
+                debts = _provider_sweep_debt_errors(self.store.sweep(release_active=False))
+            except BaseException as exc:
+                raise ProviderRegionDrainUnconfirmed("delegated region sweep did not complete") from exc
+            if debts:
+                first_debt = debts[0]
+                raise ProviderRegionDrainUnconfirmed(
+                    f"delegated region cleanup incomplete: {first_debt}"
+                ) from first_debt
+            if self.store.holds_resources:
+                raise ProviderRegionDrainUnconfirmed(
+                    f"rank {manifest.get('rank')} device {manifest.get('device_ids')}: "
+                    "delegated region cleanup is unconfirmed; no complete provider release was observed"
+                )
+        except BaseException as exc:
+            if cleanup_errors is None:
+                raise
+            cleanup_errors.append(exc)
+
+
 def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     conn: socket.socket,
     manifest: dict[str, Any],
@@ -1219,6 +1327,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     # (the inner Worker mints its own for the ones it owns).
     session_owner_instance_id = mint_owner_instance_id()
     global_comm_inits: dict[str, Any] = {}
+    regions = _DelegatedRegions()
 
     def revoke_domain_buffers(domain_id: int, generation: int) -> None:
         for key, entry in list(buffers.items()):
@@ -1524,6 +1633,23 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             trace_task("prepare_returned", token, native=int(disposition == StageAck.PREPARED))
         reply_stage(token, disposition)
 
+    def encode_task_failure(
+        frame: Frame, task_token: int | None, prepared: _PreparedTask | Exception | None, exc: BaseException
+    ) -> bytes:
+        header = frame.header
+        context = f"remote worker_id={worker_id} sequence={header.sequence}"
+        if task_token is not None:
+            context += f" token={task_token}"
+        if isinstance(prepared, _PreparedTask):
+            context += f" hashid={prepared.wire.callable_digest.hex()}"
+        elif header.frame_type == FrameType.TASK and len(frame.payload) >= 32:
+            context += f" hashid={frame.payload[:32].hex()}"
+        if inner_worker.level == 2 and task_admission_closed and regions.holds_resources:
+            # Keep admission state and the native diagnostic ahead of
+            # potentially long tracebacks in a bounded completion.
+            context += f" {L2_DRAINING_MARKER} {exc}"
+        return encode_completion(header.sequence, 1, _format_remote_error(context, exc))
+
     if poll_staging:
         feature_flags |= HELLO_FEATURE_TASK_STAGING | (staging_grant << HELLO_PIPELINE_DEPTH_SHIFT)
     hello = HelloPayload(
@@ -1569,6 +1695,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
                         ControlName.RELEASE_CHIP_DOMAIN,
+                        ControlName.DELEGATED_REGION,
                         ControlName.LEASE_L2_DEVICE_BUFFER,
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
@@ -1705,6 +1832,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise KeyError("PREPARE_CALLABLE digest is not committed in dispatcher registry")
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name == ControlName.DELEGATED_REGION:
+                        result = regions.dispatch(inner_worker, manifest, control, header.flags, task_admission_closed)
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name in (
                         ControlName.ALLOC_L2_DEVICE_BUFFER,
@@ -2332,6 +2464,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             inner_worker._global_node_domains  # noqa: SLF001
                             or inner_worker._mpi_native_contexts  # noqa: SLF001
                             or inner_worker._buffer_exports  # noqa: SLF001
+                            or regions.holds_resources
                             or any(entry.export_leases for entry in buffers.values())
                         ):
                             # Keep the release path open until the caller drops its mappings.
@@ -2368,17 +2501,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 # rank failure drain. A rejected descriptor leaves the L2 live.
                 if terminate_endpoint:
                     raise
-                context = f"remote worker_id={worker_id} sequence={header.sequence}"
-                if task_token is not None:
-                    context += f" token={task_token}"
-                if isinstance(prepared, _PreparedTask):
-                    context += f" hashid={prepared.wire.callable_digest.hex()}"
-                elif header.frame_type == FrameType.TASK and len(frame.payload) >= 32:
-                    context += f" hashid={frame.payload[:32].hex()}"
-                payload = encode_completion(header.sequence, 1, _format_remote_error(context, exc))
+                payload = encode_task_failure(frame, task_token, prepared, exc)
             send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
         drain_staged()
+        regions.sweep(manifest, cleanup_errors)
         if stage.fd.link is not None:
             stage.fd.link.close()
         # Imported buffers remain registered on the inner Worker through its native drain.

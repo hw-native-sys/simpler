@@ -32,6 +32,7 @@ from typing import Any, Callable, TypedDict, cast
 from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
 from .buffer_export import _ExternalExportsActive
+from .comm_provider import ProviderRegionDrainUnconfirmed
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -1238,6 +1239,10 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
     if isinstance(fatal_error, _UnconfirmedExecutorDrain):
         failures.append(cleanup_failure(f"L{spec.level} Worker.close", fatal_error))
+    elif any(isinstance(exc, ProviderRegionDrainUnconfirmed) for exc in cleanup_errors):
+        # Resetting the device here could reclaim provider memory whose Host mappings
+        # are still live. Let the supervisor handle the failed rank after its report.
+        fatal_error = fatal_error or _UnconfirmedExecutorDrain("provider Region device cleanup is unconfirmed")
     else:
         try:
             _close_executor_resources(worker, hook_state)

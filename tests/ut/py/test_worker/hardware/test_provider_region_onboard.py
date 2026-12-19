@@ -60,13 +60,8 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
         events.append(("close", int(handle)))
         return original_close(handle)
 
-    def spy_release(self, *, session_instance_id, transaction_id, provider_path):
-        result = original_release(
-            self,
-            session_instance_id=session_instance_id,
-            transaction_id=transaction_id,
-            provider_path=provider_path,
-        )
+    def spy_release(self, **kwargs):
+        result = original_release(self, **kwargs)
         events.append(("release", int(result.provider_resource_id)))
         return result
 
@@ -136,6 +131,7 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
             region.payload_write(0, host, nbytes=_PAYLOAD_BYTES)
             region.counter(0).notify(1, NotifyOp.Set)
             assert region.counter(0).test(1, WaitCmp.EQ).matched
+            assert region.counter(0).wait(1, WaitCmp.EQ, timeout=1.0) == 1
             for i in range(_PAYLOAD_BYTES):
                 buf[i] = 0
             region.payload_read(0, host, nbytes=_PAYLOAD_BYTES)

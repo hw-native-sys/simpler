@@ -575,13 +575,18 @@ TEST(RegionTemplateTest, ConstructionRejectsNullClockWithoutSharedAccess) {
     FakeRegionView view(layout.payload_bytes);
     auto state = view.state;
     auto binding = make_binding(view, layout);
+    binding.transaction_id = UINT64_MAX;
     Queue1 queue(binding, std::move(view), spsc_queue::MonotonicClock{nullptr});
     EXPECT_FALSE(queue.live());
     EXPECT_EQ(queue.error().kind, spsc_queue::SpscQueueErrorKind::BAD_ARGUMENT);
     EXPECT_TRUE(has_session_marker(queue.error().message));
     EXPECT_TRUE(has_sixteen_hex_session(queue.error().message));
     EXPECT_EQ(queue.error().session_instance_id_bits, kSessionBits);
-    EXPECT_EQ(queue.error().transaction_id, kTransactionId);
+    EXPECT_EQ(queue.error().transaction_id, UINT64_MAX);
+    const std::string prefix = std::string(queue.error().message).substr(0, 95);
+    EXPECT_EQ(
+        prefix.find("SPSC queue endpoint error [session=0x0123456789abcdef transaction=18446744073709551615]"), 0u
+    );
     EXPECT_TRUE(state->log.empty());
 }
 

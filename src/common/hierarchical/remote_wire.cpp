@@ -177,6 +177,7 @@ bool valid_control_name(uint32_t v) {
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
+    case ControlName::DELEGATED_REGION:
         return true;
     }
     return false;

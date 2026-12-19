@@ -166,9 +166,12 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<int32_t> sched_stall_core;            // S1: stuck core id (-1 if N/A)
     std::atomic<int32_t> sched_stall_cnt_async_wait;  // tasks whose FINs handed completion to the async consumer
     kernel_validation::Failure kernel_failure;
+    // First explicit fatal only. The terminal snapshot, not a later read of
+    // this reusable header, carries its endpoint identity back to the caller.
+    char orch_error_detail[96];
 };
 
-static_assert(sizeof(SharedMemoryHeader) == 896, "SharedMemoryHeader layout drift");
+static_assert(sizeof(SharedMemoryHeader) == 1024, "SharedMemoryHeader layout drift");
 static_assert(offsetof(SharedMemoryHeader, total_size) == 776, "SharedMemoryHeader total_size layout drift");
 static_assert(offsetof(SharedMemoryHeader, orch_error_code) == 784, "SharedMemoryHeader orch_error_code layout drift");
 static_assert(
@@ -184,14 +187,14 @@ static_assert(
     "SharedMemoryHeader::sched_stall_task_id must be lock-free on both sides of the boundary"
 );
 
-// The error-reporting tail as one contiguous range: `orch_error_code` through
-// the end of the header. A run publishes exactly this range into its own result
-// region, and the host overlays it back at the same offset of a zeroed header,
-// so neither side enumerates the fields and adding one needs no change on
-// either. The static_assert is the guard that keeps the tail last.
+// Each run publishes the fields from orch_error_code through the last
+// diagnostic, excluding alignment padding. The host overlays this range
+// at the same offset of a zeroed header.
 constexpr size_t SHARED_MEMORY_ERROR_TAIL_OFFSET = offsetof(SharedMemoryHeader, orch_error_code);
-constexpr size_t SHARED_MEMORY_ERROR_TAIL_BYTES = sizeof(SharedMemoryHeader) - SHARED_MEMORY_ERROR_TAIL_OFFSET;
-static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES == 112, "SharedMemoryHeader error tail is no longer the header's end");
+constexpr size_t SHARED_MEMORY_ERROR_TAIL_BYTES = offsetof(SharedMemoryHeader, orch_error_detail) +
+                                                  sizeof(SharedMemoryHeader::orch_error_detail) -
+                                                  SHARED_MEMORY_ERROR_TAIL_OFFSET;
+static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES == 208, "SharedMemoryHeader error tail layout drift");
 
 // =============================================================================
 // Shared Memory Handle

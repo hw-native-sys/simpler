@@ -700,6 +700,14 @@ def test_ids_are_monotonic_nonzero_and_never_reused_after_burned_create_failure(
     assert id_exc.value.kind is RegionControlErrorKind.INVALID_FIELD_VALUE
 
 
+def test_mpi_release_replay_is_scoped_to_the_issuing_provider():
+    store = ProviderRegionStore(_sim_context(), _identity_allocator(), mpi_rank=2, _shell_factory=FakeShellFactory())
+    local = store.allocate_and_export(_allocation_spec()).provider_resource_id
+    assert store.release((1 << 32) + 1).status is ProviderReleaseStatus.UNKNOWN_RESOURCE
+    assert store.release(local).status is ProviderReleaseStatus.RELEASED
+    assert store.release(local).status is ProviderReleaseStatus.ALREADY_GONE
+
+
 def test_allocate_after_successful_release_uses_a_new_id_and_cleans_once():
     store, factory = _open_store()
     first = store.allocate_and_export(_allocation_spec())
@@ -990,6 +998,132 @@ def test_sim_posix_store_creates_two_distinct_named_objects_and_zeros_only_count
     finally:
         released = store.release(result.provider_resource_id)
         assert released.status is ProviderReleaseStatus.RELEASED
+
+
+@pytest.mark.parametrize(
+    ("fault", "retry_steps"),
+    [
+        ("before_cleanup", ["close", "unlink"]),
+        ("borrowed_view", ["close"]),
+        ("before_unlink", ["unlink"]),
+        ("after_unlink", []),
+    ],
+)
+def test_mpi_sim_store_retries_only_unfinished_cleanup(monkeypatch, fault, retry_steps):
+    import _posixshmem
+
+    store = ProviderRegionStore(_sim_context(), _identity_allocator(), retry_release=True)
+    result = store.allocate_and_export(_allocation_spec())
+    resource_id = result.provider_resource_id
+    payload_name = comm_provider_module._posix_shm_create_name(
+        comm_provider_module._posix_token_from_descriptor(result.export_descriptor.payload)
+    )
+    close = SharedMemory.close
+    unlink = _posixshmem.shm_unlink
+    release = SimPosixShmAllocation.release_with_retry
+    calls = []
+
+    def release_part(part, *, retrying):
+        if fault == "before_cleanup" and not retrying and part.candidate_name.lstrip("/") == payload_name:
+            raise KeyboardInterrupt("injected interruption before cleanup")
+        return release(part, retrying=retrying)
+
+    def close_shm(shm):
+        if shm.buf is not None:
+            call = ("close", shm.name)
+            calls.append(call)
+            if fault == "borrowed_view" and shm.name == payload_name and calls.count(call) == 1:
+                raise BufferError("injected outstanding view")
+        close(shm)
+
+    def unlink_shm(token):
+        name = token.lstrip("/")
+        call = ("unlink", name)
+        calls.append(call)
+        if fault in ("before_unlink", "after_unlink") and name == payload_name and calls.count(call) == 1:
+            if fault == "after_unlink":
+                unlink(token)
+                from multiprocessing import resource_tracker
+
+                resource_tracker.unregister(token, "shared_memory")
+                raise KeyboardInterrupt("injected interruption after unlink")
+            raise PermissionError("injected unlink failure before operation")
+        unlink(token)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(SimPosixShmAllocation, "release_with_retry", release_part)
+            patch.setattr(SharedMemory, "close", close_shm)
+            patch.setattr(_posixshmem, "shm_unlink", unlink_shm)
+            first = store.release(resource_id)
+            assert first.status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+            before = len(calls)
+            second = store.release(resource_id)
+            assert calls[before:] == [(step, payload_name) for step in retry_steps]
+            if fault == "after_unlink":
+                assert first.has_unconfirmed_release and second == first
+            else:
+                assert second.status is ProviderReleaseStatus.RELEASED
+                assert not store.holds_resources
+                with pytest.raises(FileNotFoundError):
+                    SharedMemory(name=payload_name)
+    finally:
+        try:
+            remaining = SharedMemory(name=payload_name)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                remaining.unlink()
+            finally:
+                remaining.close()
+
+
+def test_region_size_probe_does_not_register_the_consumer_as_owner(monkeypatch):
+    from multiprocessing import resource_tracker
+
+    shm = SharedMemory(create=True, size=64)
+    try:
+        registrations = []
+        monkeypatch.setattr(resource_tracker, "register", lambda *args: registrations.append(args))
+        assert comm_provider_module._posix_object_size(shm.name) == 64
+        assert not registrations
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+def test_mpi_sim_release_does_not_unlink_a_replacement_after_tracker_failure(monkeypatch, caplog):
+    from multiprocessing import resource_tracker
+
+    store = ProviderRegionStore(_sim_context(), _identity_allocator(), retry_release=True)
+    result = store.allocate_and_export(_allocation_spec())
+    name = comm_provider_module._posix_shm_create_name(
+        comm_provider_module._posix_token_from_descriptor(result.export_descriptor.payload)
+    )
+    unregister = resource_tracker.unregister
+
+    def fail_after_unlink(token, kind):
+        unregister(token, kind)
+        if token == f"/{name}":
+            raise BrokenPipeError("tracker unavailable after unlink")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resource_tracker, "unregister", fail_after_unlink)
+        first = store.release(result.provider_resource_id)
+    replacement = SharedMemory(name=name, create=True, size=8)
+    try:
+        replay = store.release(result.provider_resource_id)
+        SharedMemory(name=name).close()
+        assert first.status is ProviderReleaseStatus.RELEASED
+        assert replay.status is ProviderReleaseStatus.ALREADY_GONE
+        assert "resource-tracker unregister failed" in caplog.text
+    finally:
+        replacement.close()
+        try:
+            replacement.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def test_sim_posix_collision_does_not_open_or_unlink_the_existing_object():
@@ -1732,6 +1866,97 @@ def test_onboard_store_creates_two_independent_vmm_handles_and_zeros_only_counte
     assert released.status is ProviderReleaseStatus.RELEASED
     assert _region_vmm_inspect(payload_handle).present is False
     assert _region_vmm_inspect(counter_handle).present is False
+
+
+def test_mpi_store_retries_only_unfinished_vmm_stages(fake_vmm):
+    from _task_interface import (  # pyright: ignore[reportMissingImports]
+        _region_vmm_inspect,
+        _region_vmm_test_fail_stage,
+        _region_vmm_test_issued_ops,
+        _region_vmm_test_reset_hooks,
+    )
+
+    store = ProviderRegionStore(_onboard_context(5), _identity_allocator(), retry_release=True)
+    resource_id = store.allocate_and_export(_allocation_spec()).provider_resource_id
+    _region_vmm_test_reset_hooks()
+    _region_vmm_test_fail_stage("physical_free", "before")
+    assert store.release(resource_id).status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+    assert store.holds_resources
+    assert _region_vmm_test_issued_ops().count("unmap") == 2
+    payload = store._resources[resource_id].parts[RegionPartKind.PAYLOAD].allocation
+    assert isinstance(payload, VmmAllocation)
+    _region_vmm_test_fail_stage("physical_free", "before")
+    assert store.release(resource_id).status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+    assert payload._handle is not None
+    assert len(_region_vmm_inspect(payload._handle).local_cleanup_details) == 1
+    assert len(payload.local_cleanup_details) == 1
+    _region_vmm_test_reset_hooks()
+    assert store.release(resource_id).status is ProviderReleaseStatus.RELEASED
+    assert not payload.local_cleanup_details
+    assert _region_vmm_test_issued_ops() == ["bind_device", "physical_free"]
+    assert not store.holds_resources
+
+
+@pytest.mark.parametrize("stage", ["va_release", "physical_free"])
+def test_mpi_store_reports_unknown_vmm_release_without_reissuing_it(fake_vmm, stage):
+    from _task_interface import (  # pyright: ignore[reportMissingImports]
+        _region_vmm_release,
+        _region_vmm_test_fail_stage,
+        _region_vmm_test_issued_ops,
+        _region_vmm_test_live_handles,
+        _region_vmm_test_reset_hooks,
+    )
+
+    before = set(_region_vmm_test_live_handles())
+    store = ProviderRegionStore(_onboard_context(5), _identity_allocator(), retry_release=True)
+    resource_id = store.allocate_and_export(_allocation_spec()).provider_resource_id
+    try:
+        _region_vmm_test_fail_stage(stage, "driver")
+        first = store.release(resource_id)
+        assert first.status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+        assert first.has_unconfirmed_release and store.holds_resources
+        _region_vmm_test_reset_hooks()
+        assert store.release(resource_id).has_unconfirmed_release
+        assert stage not in _region_vmm_test_issued_ops()
+        assert store.holds_resources
+    finally:
+        # The fake driver deliberately failed without changing ownership.
+        for handle in set(_region_vmm_test_live_handles()) - before:
+            _region_vmm_release(handle)
+
+
+def test_mpi_ordered_sweep_retries_vmm_rollback_without_a_release_request(fake_vmm):
+    from _task_interface import (  # pyright: ignore[reportMissingImports]
+        _region_vmm_test_fail_stage,
+        _region_vmm_test_issued_ops,
+        _region_vmm_test_reset_hooks,
+    )
+
+    store = ProviderRegionStore(_onboard_context(5), _identity_allocator(), retry_release=True)
+    _region_vmm_test_fail_stage("export", "before")
+    _region_vmm_test_fail_stage("unmap", "before")
+    with pytest.raises(RegionAllocationError) as error:
+        store.allocate_and_export(_allocation_spec())
+    assert error.value.cleanup_debt_remaining
+
+    # A second store still owns a published allocation. Its shutdown sweep
+    # must leave the allocation alone until the Host authorizes release.
+    active_store = ProviderRegionStore(_onboard_context(5), _identity_allocator(), retry_release=True)
+    active_id = active_store.allocate_and_export(_allocation_spec()).provider_resource_id
+    _region_vmm_test_reset_hooks()
+    assert active_store.sweep(release_active=False) == ()
+    assert active_store.holds_resources and _region_vmm_test_issued_ops() == []
+    assert active_store.release(active_id).status is ProviderReleaseStatus.RELEASED
+
+    _region_vmm_test_reset_hooks()
+    _region_vmm_test_fail_stage("unmap", "before")
+    assert [result.status for result in store.sweep(release_active=False)] == [ProviderReleaseStatus.CLEANUP_INCOMPLETE]
+    assert store.holds_resources
+
+    _region_vmm_test_reset_hooks()
+    assert [result.status for result in store.sweep(release_active=False)] == [ProviderReleaseStatus.RELEASED]
+    assert _region_vmm_test_issued_ops() == ["bind_device", "unmap", "va_release", "physical_free"]
+    assert not store.holds_resources
 
 
 def test_closed_dispatcher_routes_onboard_vmm_window_to_vmm_allocation():

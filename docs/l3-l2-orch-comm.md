@@ -135,13 +135,17 @@ checks determine descriptor validity.
 
 ## 3. Control Path
 
-The lifecycle control path carries one delegated-region control command over the
-existing worker mailbox. The operation — allocate or release — is a field of the
-envelope rather than a separate command number, and request and reply share a
-single staging buffer, so the reply overwrites the request in place and its
-commit tag is written last. Create returns the unchanged six-scalar L2 descriptor
-plus L3 Host-private transport metadata. Release is deferred until submitted L2
-work has drained.
+The lifecycle control path carries a delegated-region command over the worker
+mailbox or the ordered Direct MPI control lane. An A2/A3 TMR Direct MPI tree
+routes the command to the provider's L2 rank, including through an intermediate
+L3. Allocation and release use the same envelope. Each hop stages the request
+and publishes the reply with its commit tag written last. Create returns the
+six-scalar L2 descriptor and Host-private mapping metadata. Release follows
+the L2 task drain and closure of the Host mappings.
+
+The Host consumer and L2 provider must be on the same node. In a multi-node MPI
+job, a nested L3 can create a region for an L2 on that L3's node. The Host can
+access the imported Region while the L2 task is running.
 
 The initiator is any Worker that owns a registry root, so one path serves both an
 L3 providing its own chips and an L4 reaching an L2 through an L3. It plans once
@@ -155,15 +159,17 @@ provider agent keeps a transaction table and calls its region store.
 
 A request is identified by `(session_instance_id, transaction_id)`: the session
 nonce is the initiator Worker's registry identity, and transaction ids are issued
-in increasing order and never reused. An identical repeat replays the provider's
-cached reply instead of allocating again, and a repeat that disagrees on any
-field is refused. Each provider agent also keeps the highest transaction id it
-has admitted per session and refuses anything at or below it without allocating,
-so a request that outlives the eviction of its own record cannot produce a second
-allocation. A transport or identity failure on this path is not confined to one
-region: the initiator latches it as a session-level fatal, admits no further
-delegated work, and tears the Worker down at its next safe boundary. Region
-poison (§8) stays the narrower, per-region outcome for data-plane failures.
+in increasing order and never reused. An identical allocation request replays
+its cached success in `ACTIVE` or its cached error in `TERMINAL_FAILURE`. In
+`CLEANUP_PENDING`, the provider returns `STORE_LIFECYCLE`. A repeat that
+disagrees on any field is refused. Each provider agent keeps the highest
+transaction id admitted per session and refuses anything at or below it without
+allocating, so a request that outlives the eviction of its own record cannot
+produce a second allocation. A transport or identity failure on this path is
+not confined to one region: the initiator latches it as a session-level fatal,
+admits no further delegated work, and tears the Worker down at its next safe
+boundary. Region poison (§8) stays the narrower, per-region outcome for
+data-plane failures.
 
 Steady-state `payload_write`, `payload_read`, `SIGNAL_NOTIFY`, `SIGNAL_TEST`,
 and `SIGNAL_WAIT` run in the L3 Host against parent-private import
@@ -190,18 +196,31 @@ mapping for the complete GIL-released access. Closing first rejects new leases,
 then waits for all active leases and the physical unmap to finish before it
 returns; concurrent duplicate closes join that same completion. The Worker can
 therefore release the child allocation only after no parent operation can still
-touch it. After a successful unmap, the Host attempts to free the imported
-physical handle and release the virtual address even if the first release
-fails. Cleanup reports both errors if necessary and retries only failed releases.
+touch it. If unmapping fails during close or construction rollback, the Host
+retains the unfinished mapping and provider transaction. `Worker.close()`
+retries the pending cleanup before shutting down the L2 transport.
 
-If an unadopted native owner reports a cleanup failure while an import unwinds,
-the owner records the diagnostic under its Worker's stable owner token. The
-owning Worker consumes that diagnostic at its next admission, create rollback,
-or close boundary and poisons itself. Transfer is two-phase: native storage is
-read non-destructively and acknowledged only after the Python poison is
-published, so an interruption at that boundary cannot lose the diagnostic.
-Another Worker cannot consume or be poisoned by that error, even when both
-Workers run on the same thread.
+After a successful unmap, the Host attempts to free the imported physical
+handle and release the virtual address independently. Cleanup reports both
+errors if necessary and retries only failed releases.
+
+Each import is registered under an identity scoped to the Worker, transaction,
+and region part. If the import is interrupted before Python receives its native
+handle, rollback closes the mapping by that identity. The rollback retains
+the identity if the native close fails, so a later cleanup can retry the same
+mapping without affecting other regions.
+
+For Direct MPI, the Host retains the provider transaction until a matching
+release reply confirms cleanup. Its next release to the same provider can
+acknowledge that exact transaction in an optional eight-byte field before the
+provider path. The provider keeps unacknowledged release replies available for
+replay until it receives that confirmation or the rank exits. It can also
+retry unfinished VMM stages that are safe to repeat. If the provider route
+becomes terminal after Host unmap, the Host records provider cleanup as
+unconfirmed and drains the MPI job without sending ordered shutdown.
+If the command loop fails with provider resources still owned, the executor reports
+unconfirmed cleanup and leaves the remaining region out of implicit provider
+sweep and device finalization.
 
 ## 4. Signal Counters
 
@@ -411,6 +430,12 @@ current L3 Host poisoning path does not receive structured cross-level fatal
 metadata; it depends on the wrapper's canonical fatal text format:
 `L3-L2 endpoint error ... region=<id>`. When multiple live regions exist, the
 L3 Host poisons only the region parsed from that text.
+
+A2/A3 TMR carries the first explicit fatal prefix in the run's terminal
+snapshot. Direct MPI providers use the high 32 bits of the opaque region ID
+for the provider rank and the low 32 bits for its allocation sequence.
+If a provider enters release-only drain without a published region ID, the
+Host stops admitting work and retains the release path for all mappings.
 
 ## 9. Platform Support
 

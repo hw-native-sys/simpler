@@ -398,6 +398,8 @@ void ChipWorker::init(
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
         progress_run_observation_fn_ =
             module->required<decltype(progress_run_observation_fn_)>("simpler_progress_run_observation");
+        finalize_with_error_fn_ =
+            module->optional<decltype(finalize_with_error_fn_)>("simpler_finalize_run_with_error");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
         // A backend without stream observation cannot accept this private owner
         // transfer. It never falls back to ordinary strong finalization.
@@ -1071,6 +1073,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
     progress_run_observation_fn_ = nullptr;
+    finalize_with_error_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
     observe_framework_submissions_fn_ = nullptr;
@@ -2169,7 +2172,8 @@ void ChipWorker::finalize_native_run_impl(
             throw CoreSwimlaneCaptureFailed(message + format_native_run_identity(run));
         }
         throw std::runtime_error(
-            "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " + format_native_run_identity(run)
+            "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " +
+            format_native_run_identity(run) + (outcome.detail[0] ? std::string(" ") + outcome.detail : "")
         );
     }
 }
@@ -2265,11 +2269,15 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
         entered_finalize = true;
         const auto before = read_run_storage_tag(storage);
         try {
-            finalize_rc = transfer ?
-                              transfer_completed_run_fn_(device_ctx_, storage) :
-                              finalize_run_fn_(
-                                  device_ctx_, storage, deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0
-                              );
+            const int deliver = deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0;
+            if (transfer) {
+                finalize_rc = transfer_completed_run_fn_(device_ctx_, storage);
+            } else if (finalize_with_error_fn_ != nullptr) {
+                finalize_rc =
+                    finalize_with_error_fn_(device_ctx_, storage, deliver, outcome.detail, sizeof(outcome.detail));
+            } else {
+                finalize_rc = finalize_run_fn_(device_ctx_, storage, deliver);
+            }
             // A release marker already present at entry is noncanonical for a live run.
             if (before != RunStorageTag::Noncanonical) {
                 outcome.no_submission_released =

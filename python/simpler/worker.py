@@ -225,21 +225,26 @@ from .comm_provider import (
     _vmm_shareable_facts,
 )
 from .comm_provider_control import (
+    RELEASE_ACK_BYTES,
     RELEASE_REPLY_BYTES,
     REQUEST_HEADER_BYTES,
     DelegatedAllocateReply,
     DelegatedAllocateReplyTag,
+    DelegatedRegionOperation,
     DelegatedReleaseReply,
     DelegatedReleaseReplyTag,
     DelegatedReleaseRequest,
     ProviderTransactionTable,
     _hop_staging_copy,
     _inspect_delegated_route,
+    encode_reply,
     encode_request,
     handle_terminal_delegated_region,
+    mpi_region_owner_id,
     parse_reply,
     parse_request,
     publish_reply,
+    supports_mpi_delegated_region,
 )
 from .comm_region import (
     MaterializationContext,
@@ -327,7 +332,7 @@ from .orchestrator import (
     _check_domain_initializer_context,
     direct_control,
 )
-from .remote_l3_protocol import HOST_TCP_TRANSPORT_PROFILE, MAX_INLINE_PAYLOAD_BYTES
+from .remote_l3_protocol import HOST_TCP_TRANSPORT_PROFILE, L2_DRAINING_MARKER, MAX_INLINE_PAYLOAD_BYTES
 from .startup_artifacts import StartupArtifactSpec
 from .startup_preparation import NodeStartupHook, normalize_startup_artifacts, normalize_startup_hooks
 from .task_interface import (
@@ -412,6 +417,10 @@ _PY_CONTROL_TIMEOUT_S = 30.0
 # text emitted by the orchestration wrapper; keep this pattern in sync with the
 # wrapper's ``L3-L2 endpoint error ... region=<id>`` format.
 _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE = re.compile(r"\bL3-L2 endpoint error\b[^\n]*\bregion=(\d+)\b")
+_SPSC_QUEUE_IDENTITY_RE = re.compile(
+    r"SPSC queue endpoint error \[session=0x([0-9A-Fa-f]{16}) transaction=(\d{1,20})\]"
+)
+# Legacy wrappers put the operation before the identity.
 _SPSC_QUEUE_ENDPOINT_ERROR_RE = re.compile(
     r"SPSC queue endpoint error op=\S+ kind=\d+ session=0x([0-9A-Fa-f]{16}) transaction=(\d+) msg="
 )
@@ -3120,6 +3129,9 @@ def _ccu_control_requires_idle(buf: memoryview) -> bool:
 def _delegated_next_child_id(current_path: str, provider_path: bytes, worker: Worker) -> int:
     hop = _inspect_delegated_route(current_path, provider_path)
     child_id = int(hop.child_id)
+    for spec in getattr(worker, "_mpi_direct_worker_specs", ()):
+        if spec.worker_id == child_id and spec.level == hop.child_level:
+            return child_id
     if int(hop.child_level) == 2:
         device_ids = list(worker._config.get("device_ids", []))
         if child_id < 0 or child_id >= len(device_ids):
@@ -3140,15 +3152,42 @@ def _forward_delegated_region(worker: Worker, current_path: str, staged: memoryv
     if native is None:
         raise RuntimeError("delegated region control requires an initialized Worker")
     hop = _hop_staging_copy(envelope)
-    reply = bytes(
-        native.control_payload(
-            WorkerType.NEXT_LEVEL,
-            int(child_id),
-            _CTRL_DELEGATED_REGION,
-            hop,
-            getattr(worker, "_py_control_timeout_s", _PY_CONTROL_TIMEOUT_S),
+    if child_id in getattr(worker, "_mpi_direct_worker_ids", ()):
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        try:
+            reply = bytes(native.remote_domain_control(child_id, int(ControlName.DELEGATED_REGION), bytes(hop)))
+        except Exception:
+            # A live upstream must learn when a nested L3 has lost the route to
+            # its provider. Otherwise it treats the forwarded failure as retryable.
+            if (
+                current_path == worker._delegated_control_path
+                or envelope.operation is not DelegatedRegionOperation.DELEGATED_RELEASE
+                or worker._mpi_delegated_route_failure(envelope.provider_path, current_path=current_path) is None
+            ):
+                raise
+            publish_reply(
+                staged,
+                encode_reply(
+                    DelegatedReleaseReply(
+                        tag=DelegatedReleaseReplyTag.ERROR,
+                        session_instance_id=envelope.session_instance_id,
+                        transaction_id=envelope.transaction_id,
+                        error_kind=RegionControlErrorKind.STORE_LIFECYCLE,
+                    )
+                ),
+            )
+            return
+    else:
+        reply = bytes(
+            native.control_payload(
+                WorkerType.NEXT_LEVEL,
+                child_id,
+                _CTRL_DELEGATED_REGION,
+                hop,
+                getattr(worker, "_py_control_timeout_s", _PY_CONTROL_TIMEOUT_S),
+            )
         )
-    )
     reply_envelope = parse_reply(reply)
     if (
         reply_envelope.operation is not envelope.operation
@@ -9162,7 +9201,13 @@ class Worker:
         root_level = int(self.level)
         root_path = _format_worker_path(root_level)
         entries: list[_EndpointTopologyEntry] = []
-        self._append_endpoint_topology(entries, self, root_path, "local", include_self=True)
+        session = self._mpi_direct_session
+        node_identity = (
+            "local"
+            if session is None
+            else _normalize_node_identity(session.topology.deployment_host(session.parent_rank))
+        )
+        self._append_endpoint_topology(entries, self, root_path, node_identity, include_self=True)
         entries.sort(key=lambda entry: self._endpoint_topology_sort_key(entry, root_level))
         return _EndpointTopologySnapshot(
             root_level=root_level,
@@ -9228,18 +9273,28 @@ class Worker:
                 and not session.failure
                 and spec.worker_id not in session.unavailable_workers,
             )
-            mpi_node_identity = _normalize_node_identity(spec.host)
+            mpi_node_identity = _normalize_node_identity(session.topology.deployment_host(spec.rank))
             mpi_path = _format_worker_path(spec.level, parent_path=path, index=int(spec.worker_id))
-            if spec.level == 2:
-                entries.append(_EndpointTopologyEntry(mpi_path, DEVICE_AICORE, mpi_node_identity, mpi_session=view))
-                entries.append(_EndpointTopologyEntry(mpi_path, DEVICE_AICPU, mpi_node_identity, mpi_session=view))
-                continue
-            entries.append(_EndpointTopologyEntry(mpi_path, HOST_CPU, mpi_node_identity, mpi_session=view))
-            for index, (_, host, _) in enumerate(session.topology.device_members(spec)):
-                child_path = _format_worker_path(2, parent_path=mpi_path, index=index)
-                node_identity = _normalize_node_identity(host)
-                entries.append(_EndpointTopologyEntry(child_path, DEVICE_AICORE, node_identity, mpi_session=view))
-                entries.append(_EndpointTopologyEntry(child_path, DEVICE_AICPU, node_identity, mpi_session=view))
+            if spec.level == 3:
+                entries.append(_EndpointTopologyEntry(mpi_path, HOST_CPU, mpi_node_identity, mpi_session=view))
+            chips = (
+                (spec,)
+                if spec.level == 2
+                else tuple(child for child in session.topology.children_of(spec.rank) if child.level == 2)
+            )
+            if not chips:
+                self._append_device_endpoint_topology(
+                    entries, mpi_path, spec.device_ids, mpi_node_identity, mpi_session=view
+                )
+            for chip in chips:
+                chip_path = (
+                    mpi_path if chip is spec else _format_worker_path(2, parent_path=mpi_path, index=chip.worker_id)
+                )
+                chip_node = _normalize_node_identity(session.topology.deployment_host(chip.rank))
+                supports_region = supports_mpi_delegated_region(chip.platform, chip.runtime)
+                owner = mpi_region_owner_id(session.session_id, chip.rank) if supports_region else None
+                entries.append(_EndpointTopologyEntry(chip_path, DEVICE_AICORE, chip_node, mpi_session=view))
+                entries.append(_EndpointTopologyEntry(chip_path, DEVICE_AICPU, chip_node, owner, supports_region, view))
 
     def _append_device_endpoint_topology(
         self,
@@ -9352,7 +9407,9 @@ class Worker:
             session = self._mpi_direct_session
             root_path = _format_worker_path(int(self.level))
             specs = {spec.worker_id: spec for spec in self._mpi_direct_worker_specs}
-            rank_paths = {f"{root_path}/L3[{worker_id}]" for worker_id in specs}
+            rank_paths = {
+                _format_worker_path(spec.level, parent_path=root_path, index=spec.worker_id) for spec in specs.values()
+            }
             for member in members:
                 view = registry.mpi_session_for_endpoint(member)
                 rank_path = "/".join(member.path.split("/", 2)[:2])
@@ -11801,6 +11858,8 @@ class Worker:
             raise RuntimeError("create_worker_chip_region requires a hierarchical Worker")
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires Worker.init()")
+        if self._is_remote_chip(worker_id):
+            return
         device_ids = self._config.get("device_ids", [])
         if worker_id < 0 or worker_id >= len(device_ids):
             raise ValueError(f"create_worker_chip_region: worker_id {worker_id} outside [0, {len(device_ids)})")
@@ -11811,7 +11870,7 @@ class Worker:
         text = str(exc)
         if "SPSC queue endpoint error" not in text:
             return False
-        match = _SPSC_QUEUE_ENDPOINT_ERROR_RE.search(text)
+        match = _SPSC_QUEUE_IDENTITY_RE.search(text) or _SPSC_QUEUE_ENDPOINT_ERROR_RE.search(text)
         if match is None:
             self._record_unreclaimable(
                 "spsc queue: endpoint error marker is malformed; no further work is admitted",
@@ -11845,12 +11904,16 @@ class Worker:
     def _poison_worker_chip_region_from_endpoint_error(
         self, exc: BaseException, resources: _RunResources | None = None
     ) -> bool:
-        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(str(exc))
-        if match is None:
-            return False
-        region_id = int(match.group(1))
+        text = str(exc)
+        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(text)
+        region_id = int(match.group(1)) if match else 0
         if region_id == 0:
-            return False
+            # A driver failure may leave no per-run endpoint record. Fence
+            # admission without guessing which region failed.
+            if L2_DRAINING_MARKER not in text:
+                return False
+            self._record_unreclaimable("L2 is draining; no further work is admitted", exc)
+            return True
         try:
             self._region_instance_registry.record_data_plane_failure(resources, region_id, exc)
         except MaterializationError as routing:
@@ -11963,8 +12026,11 @@ class Worker:
         worker_id: int = 0,
         expected_device_id: int | None = None,
         map_counter: bool = False,
+        expected_backend_kind: BackendKind | None = None,
+        import_owner: str | None = None,
     ):
-        expected = self._provider_import_backend_kind()
+        native_owner = self._owner_id if import_owner is None else import_owner
+        expected = self._provider_import_backend_kind() if expected_backend_kind is None else expected_backend_kind
         if descriptor.backend_kind is not expected:
             raise RuntimeError("create_worker_chip_region: unsupported import backend")
         selected = None if part is None else RegionPartKind(part)
@@ -11975,7 +12041,7 @@ class Worker:
                 raise RuntimeError("POSIX shm object is shorter than the descriptor logical bytes")
             if selected is RegionPartKind.COUNTER and mapping_bytes < _align_up(int(descriptor.nbytes), 64):
                 raise RuntimeError("COUNTER POSIX shm object is shorter than the 64-byte padded span")
-            return _worker_host_mapped_region_import_sim(token, int(mapping_bytes), self._owner_id)
+            return _worker_host_mapped_region_import_sim(token, int(mapping_bytes), native_owner)
         if expected is BackendKind.VMM_SHAREABLE:
             device_id, shareable_handle, mapping_bytes = _vmm_shareable_facts(descriptor)
             namespace_id = (
@@ -11997,14 +12063,15 @@ class Worker:
                 int(device_id),
                 int(shareable_handle),
                 int(mapping_bytes),
-                self._owner_id,
+                native_owner,
                 selected is RegionPartKind.COUNTER and map_counter,
                 selected is RegionPartKind.COUNTER and not map_counter,
             )
         raise RuntimeError("create_worker_chip_region: unsupported import backend")
 
-    def _provider_import_backend_kind(self) -> BackendKind:
-        platform = str(self._config.get("platform", ""))
+    def _provider_import_backend_kind(self, platform: str | None = None) -> BackendKind:
+        if platform is None:
+            platform = str(self._config.get("platform", ""))
         return BackendKind.POSIX_SHM if platform.endswith("sim") else BackendKind.VMM_SHAREABLE
 
     def _provider_import_device_id(self, worker_id: int) -> int:
@@ -12023,6 +12090,8 @@ class Worker:
         part: RegionPartKind | None = None,
         expected_device_id: int | None = None,
         map_counter: bool = False,
+        expected_backend_kind: BackendKind | None = None,
+        import_owner: str | None = None,
     ):
         del resource_id
         return self._import_provider_part(
@@ -12031,6 +12100,8 @@ class Worker:
             worker_id=int(worker_id),
             expected_device_id=expected_device_id,
             map_counter=map_counter,
+            expected_backend_kind=expected_backend_kind,
+            import_owner=import_owner,
         )
 
     def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
@@ -12157,29 +12228,52 @@ class Worker:
             self._teardown_delegated_fatal_if_safe()
         return view.tobytes()
 
-    def _dispatch_delegated_release(self, *, session_instance_id, transaction_id, provider_path):
+    def _mpi_delegated_route_failure(self, provider_path: bytes, *, current_path: str | None = None) -> str | None:
+        session = self._mpi_direct_session
+        if session is None:
+            return None
+        child_id = _delegated_next_child_id(current_path or self._delegated_control_path, provider_path, self)
+        if child_id not in self._mpi_direct_worker_ids:
+            return None
+        closed, failure, unavailable = session.hub.session_snapshot()
+        if failure:
+            return str(failure)
+        # Retirement closes planning admission while the transport still serves cleanup.
+        if closed:
+            return "Direct MPI control hub is closed"
+        if child_id in unavailable:
+            return f"Direct MPI route to worker {child_id} is unavailable"
+        return None
+
+    def _dispatch_delegated_release(
+        self, *, session_instance_id, transaction_id, provider_path, acknowledged_transaction_id: int | None = None
+    ):
         request = DelegatedReleaseRequest(
             session_instance_id=bytes(session_instance_id),
             transaction_id=int(transaction_id),
             provider_path=bytes(provider_path),
+            acknowledged_transaction_id=acknowledged_transaction_id,
         )
-        staged = encode_request(
-            request,
-            staged_capacity=max(REQUEST_HEADER_BYTES + len(request.provider_path), RELEASE_REPLY_BYTES),
-        )
+        request_bytes = REQUEST_HEADER_BYTES + len(request.provider_path)
+        if acknowledged_transaction_id is not None:
+            request_bytes += RELEASE_ACK_BYTES
+        staged = encode_request(request, staged_capacity=max(request_bytes, RELEASE_REPLY_BYTES))
         view = memoryview(staged)
+        mpi_release = _delegated_next_child_id(self._delegated_control_path, request.provider_path, self) in getattr(
+            self, "_mpi_direct_worker_ids", ()
+        )
         try:
             self._exchange_delegated_region(view)
             outcome = parse_reply(view).decode_outcome()
         except BaseException as exc:
             self._latch_delegated_session_fatal(exc)
-            self._teardown_delegated_fatal_if_safe()
+            if not mpi_release:
+                self._teardown_delegated_fatal_if_safe()
             raise
         if isinstance(outcome, DelegatedReleaseReply) and _delegated_release_outcome_is_fatal(outcome.tag):
-            self._latch_delegated_session_fatal(
-                RuntimeError("delegated release returned a terminal session-fatal outcome")
-            )
-            self._teardown_delegated_fatal_if_safe()
+            self._latch_delegated_session_fatal(RuntimeError("delegated release returned a session-fatal outcome"))
+            if not mpi_release:
+                self._teardown_delegated_fatal_if_safe()
         result = getattr(outcome, "result", None)
         return result if result is not None else outcome
 
@@ -18113,8 +18207,8 @@ class Worker:
         raise RuntimeError(f"Worker.{api}: RegionInstance access requires an active orchestration/control context")
 
     def _require_region_control_before_submit(self, api: str) -> None:
-        # close/release travels the mailbox; a ready-queue task already in the
-        # same run has no defined order against that command.
+        # A ready-queue task in the same run has no defined order against
+        # a Region control command on either transport.
         self._require_region_control_context(api)
         frame = _callback_frame_for(self)
         if frame is not None and frame.has_submitted_task:
@@ -19559,6 +19653,11 @@ class Worker:
                         retained_error = self._drain_abandoned_run_keepalives()
                         if result is None and retained_error is not None:
                             result = retained_error
+                    terminal_region_error = self._region_instance_registry.terminal_release_error
+                    if result is None:
+                        result = terminal_region_error
+                    elif terminal_region_error is not None and result is not terminal_region_error:
+                        attach_exception_note(result, str(terminal_region_error))
                     had_live = self._has_live_resources()
                     journal_pending = not self._cleanup_journal.empty
                     if (
@@ -19686,6 +19785,7 @@ class Worker:
                 self._chip_import_registry is not None,
                 getattr(self, "_device_group_directory", None) is not None,
                 self._worker_host_mapped_cleanup_error is not None,
+                self._region_instance_registry.terminal_release_error is not None,
             )
         ):
             return False
@@ -20216,6 +20316,12 @@ class Worker:
             if journal_err is not None:
                 errors.append(journal_err)
         else:
+            terminal_region_error = self._region_instance_registry._terminal_mpi_release_error
+            session = self._mpi_direct_session
+            if terminal_region_error is not None and session is not None:
+                # Fence ordered SHUTDOWN before native teardown. A provider with
+                # outstanding regions must enter its unconfirmed failure path.
+                session.hub.fail(str(terminal_region_error))
 
             def _close_worker() -> None:
                 if self._worker:

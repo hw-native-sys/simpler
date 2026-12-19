@@ -1078,8 +1078,9 @@ inline void bind_worker(nb::module_ &m) {
                 return nb::bytes(reinterpret_cast<const char *>(result.data()), result.size());
             },
             nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"), nb::arg("group_target") = false,
-            "Send one Global CommDomain control to a remote L3 endpoint. With group_target, a "
-            "group-capable transport delivers the control to every rank of the worker's group."
+            "Send a Global CommDomain or delegated Region control to a remote endpoint. For Global CommDomain "
+            "controls, group_target delivers to every rank on a group-capable transport. Delegated Region controls "
+            "require group_target=False."
         )
         .def(
             "local_host_control",
