@@ -19,17 +19,17 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import cache_gamma, cache_inputs, deploy, launch, prepare_resident
 
-__all__ = ["build", "register", "deploy", "launch", "prepare_resident", "cache_gamma", "cache_inputs"]
+__all__ = ["build", "build_core", "register", "deploy", "launch", "prepare_resident", "cache_gamma", "cache_inputs"]
 
 CACHE_TENSORS = [D.IN, D.IN, D.IN, D.INOUT]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
-    core = CoreCallable.build(
+    return CoreCallable.build(
         signature=CACHE_TENSORS + [D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
@@ -39,6 +39,12 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             pto_isa_root=pto_isa_root,
         ),
     )
+
+
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    compiler = KernelCompiler(platform)
+    root = Path(__file__).parent / "kernels"
+    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )

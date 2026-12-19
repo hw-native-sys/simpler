@@ -33,6 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
+from ...common.task_barrier import check_layer, check_native_graph
 from . import application, golden
 
 
@@ -121,6 +122,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             pto_isa_root=None,
             device_ids=device_ids,
         )
+        check_layer(binding, 3)
         specs = fields(binding, expected)
         actual = collect(worker, binding, expected, specs=specs)
         checks = golden.check(actual, expected)
@@ -131,7 +133,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
-            source_schedule="native whole-run stage fences; not source single-graph equivalence",
+            graph=check_native_graph(binding, expected_fences=19),
+            source_schedule="one grouped layer dispatch with native task dependencies",
             capture_requested=bool(config.enable_chip_swimlane),
             chip_swimlane_level=int(config.enable_chip_swimlane),
         )

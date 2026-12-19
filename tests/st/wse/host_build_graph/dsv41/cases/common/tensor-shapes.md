@@ -6,12 +6,21 @@ The source deployment uses 4 reticles × 30 Cores, with 4 PEs per Core. Each ent
 
 Kernel-lib `7ac79f42060231d9b320d50587ae83337497b235` uses
 `dsv41_task_barrier` (139) to join PE0 across the source scope after each
-Core has joined its producer PEs. In native HBG, all four Devices submit
-one grouped producer. Within a Run, each reader uses `TaskArgs.add_dep`
-on that group's completion. Across Runs, `RunHandle.wait()` finishes the
-producer and its cleanup before the consumer binds storage. Device-local
-Group IDs remain independent. Source 139 has no device payload or native
-child registration. Native Gate child 139 is unrelated.
+Core has joined its producer PEs.
+
+Indexer Q, K, weights, Gate, FFN, LM Head and WO input each issue one
+`submit_next_level_group` per invocation. The group covers the participating
+Devices. K can run on a single Device. The host binds resident endpoints
+before submission. Producers outside the operator and the separate FFN
+Combine operator retain their own completion handles.
+
+Inside the grouped submission, native tasks use the preceding local TaskId
+as a dependency. At cross-Device boundaries, one PE per participating
+Device joins Group 7 after its local producers finish. The next task depends
+on that fence. Local collectives use Groups 0–3. WO input uses Groups 0–7
+locally and has no domain fence. Consumers in the same Run depend on the
+operator's group completion via `TaskArgs.add_dep`. Across Runs,
+`RunHandle.wait()` finishes the producer and cleanup before rebinding.
 
 With synchronization recording enabled, [task_barrier.py](task_barrier.py)
 checks physical participants and paired kernel end and begin events across

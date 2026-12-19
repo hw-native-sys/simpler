@@ -18,7 +18,12 @@ Up and Down load each M8×K128 activation panel and its four MX scales per
 row once per Core. A shared Tile supplies the PEs computing different output
 columns. Gate and Up reuse the same panel.
 
-The 108 Up producers gather their resident Gate inputs. Ranks 0–79 compute
+The 108 Up producers read co-located Gate codes and scales in place.
+When placements differ, one gather delivers the displaced rows together
+with counts and optional origins. Down reads the original Gate root counts
+published before dispatch. After the Up publication fence, each Down task
+waits for its local hidden gathers. Its outputs occupy separate storage
+from Up shards that peers may still be reading. Ranks 0–79 compute
 the three routed Down experts and ranks 80–119 compute the shared expert.
 Each Down Core gathers only the counts for its own experts. The four
 `gather_rows` groups retain 80/80/84/44 members in Up column order,

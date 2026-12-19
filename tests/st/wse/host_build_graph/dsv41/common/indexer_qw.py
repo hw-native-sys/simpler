@@ -10,7 +10,9 @@
 """Compose independent Indexer projections and supply local scan inputs."""
 
 import hashlib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 
 import numpy as np
 from simpler.task_interface import CallConfig, TaskHandle
@@ -298,33 +300,20 @@ def _task_dependencies(values, name):
 
 @dataclass
 class Registrations:
+    owner: object
     worker: object
-    q: dict
-    gathers: dict
+    q: object
     weights: object
-    weight_transfers: object
-    k: dict
-    k_delivery: dict
-    k_writeback: dict
+    k: object
     owned: list = field(default_factory=list)
     retired: bool = False
 
     @property
     def ledger(self):
-        roles = dict(
-            q=self.q,
-            gathers=self.gathers,
-            weights=self.weights,
-            weight_transfers=self.weight_transfers,
-            k=self.k,
-            k_delivery=self.k_delivery,
-            k_writeback=self.k_writeback,
-        )
         return tuple(
-            dict(role=role, count=count, handle=repr(handle))
-            for role, value in roles.items()
+            dict(role=role, count=None, handle=repr(value.handle))
+            for role, value in (("q", self.q), ("weights", self.weights), ("k", self.k))
             if value is not None
-            for count, handle in (value.items() if isinstance(value, dict) else ((None, value),))
         )
 
     def retire(self, completion):
@@ -333,9 +322,15 @@ class Registrations:
             raise RuntimeError("LI registration lease is already retired")
         if not isinstance(completion, RunHandle):
             raise TypeError("LI retirement requires the real Worker RunHandle")
+        if completion._worker is not self.worker:
+            raise ValueError("LI retirement requires a RunHandle from the same Worker")
         completion.wait()
-        for handle in reversed(self.owned):
-            self.worker.unregister(handle)
+        for submission in (self.q, self.weights, self.k):
+            if submission is not None:
+                submission.retired = True
+        while self.owned:
+            self.worker.unregister(self.owned[-1])
+            self.owned.pop()
         self.retired = True
 
 
@@ -365,37 +360,21 @@ class Binding:
         )
 
     def register(self, built, *, build_dir, pto_isa_root=None):
-        owned = []
+        # Keep rolling back earlier handles even if one unregister raises.
+        with ExitStack() as rollback:
+            owned = []
 
-        def keep(value):
-            owned.extend(value.values() if isinstance(value, dict) else (value,))
-            return value
+            def keep(value):
+                rollback.callback(self.worker.unregister, value.handle)
+                owned.append(value.handle)
+                return value
 
-        try:
-            q_handles = keep(built.q.register(self.worker, self.q_binding.counts, kernel_id=self.kernel_ids["q"]))
-            counts = set().union(*(plan.counts for plan in self.q_binding.gathers))
-            gathers = keep(built.exchange.register(self.worker, counts, kernel_id=self.kernel_ids["gather"]))
-            weight_handle = keep(built.weights.register(self.worker, kernel_id=self.kernel_ids["weights"]))
-            weight_transfers = self.weight_binding.register_transport()
-            if weight_transfers is not None:
-                keep(weight_transfers)
-            k_handles, delivery, writeback = {}, {}, {}
-            if self.k_binding is not None:
-                k_handles = keep(
-                    built.k.register(self.worker, (len(self.k_binding.members),), kernel_id=self.kernel_ids["k"])
-                )
-                delivery, writeback = self.k_binding.register_transport(
-                    self.worker, build_dir=build_dir, pto_isa_root=pto_isa_root
-                )
-                keep(delivery)
-                keep(writeback)
-        except BaseException:
-            for handle in reversed(owned):
-                self.worker.unregister(handle)
-            raise
-        return Registrations(
-            self.worker, q_handles, gathers, weight_handle, weight_transfers, k_handles, delivery, writeback, owned
-        )
+            q = keep(self.q_binding.register(self.worker, built.q))
+            weights = keep(self.weight_binding.register(self.worker, built.weights))
+            k = keep(self.k_binding.register(self.worker, built.k)) if self.k_binding is not None else None
+            lease = Registrations(self, self.worker, q, weights, k, owned)
+            rollback.pop_all()
+            return lease
 
     def launch_into(
         self,
@@ -409,8 +388,13 @@ class Binding:
         k_dependencies=(),
     ):
         """Append Q, Weights and K with their own real producer dependencies."""
-        if registration.worker is not self.worker or registration.retired:
-            raise ValueError("LI needs a live registration lease owned by the same Worker")
+        if registration.owner is not self or registration.worker is not self.worker or registration.retired:
+            raise ValueError("LI needs a live registration lease owned by the same Binding and Worker")
+        # Check every child before Q can touch SRAM, including mixed leases.
+        registration.q.validate(self.q_binding, orch)
+        registration.weights.validate(self.weight_binding, orch)
+        if self.k_binding is not None:
+            registration.k.validate(self.k_binding, orch)
         config = config or CallConfig()
         dependencies = _task_dependencies(dependencies, "dependencies")
         qr_dependencies = _task_dependencies(qr_dependencies, "qr_dependencies")
@@ -422,16 +406,13 @@ class Binding:
             raise ValueError("diagnostic weights stage requires actual norm producer TaskHandles")
         if self.k_binding is not None and self.k_binding.deferred_input and not k_dependencies:
             raise ValueError("diagnostic K stage requires actual latent producer TaskHandles")
-        ready = self.q_binding.launch(
-            orch, registration.q, registration.gathers, config, dependencies=(*dependencies, *qr_dependencies)
-        )
+        ready = self.q_binding.launch(orch, registration.q, config, dependencies=(*dependencies, *qr_dependencies))
         ready = self.weight_binding.launch_into(
             orch,
             registration.weights,
             config,
             dependencies=ready,
             producer_dependencies=weight_dependencies,
-            transfer_handles=registration.weight_transfers,
         )
         if self.k_binding is None:
             return ready
@@ -440,8 +421,6 @@ class Binding:
             registration.k,
             config,
             dependencies=(*ready, *k_dependencies),
-            delivery_handles=registration.k_delivery,
-            writeback_handles=registration.k_writeback,
         )
 
 
@@ -467,8 +446,8 @@ def prepare(  # noqa: PLR0912, PLR0913
     ids = roles | inputs.get("kernel_ids", {})
     if (
         set(ids) != set(roles)
-        or len(set(ids.values())) != len(roles)
         or any(type(v) is not int or not 0 <= v <= 0xFFFFFFFF for v in ids.values())
+        or len(set(ids.values())) != len(roles)
     ):
         raise ValueError("Indexer kernel role IDs must be distinct nonnegative integers")
     q_inputs = q_arguments(inputs, ids)
@@ -704,7 +683,6 @@ def prepare_scan(
 
 def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=None):
     """Deliver scan inputs after the actual projected outputs are ready."""
-    binding.completion.wait()
     memories = require_die(binding.worker, binding.device_ids)
     scan, plan = prepare_scan(
         binding.worker,
@@ -715,12 +693,11 @@ def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=N
         scan_offset=binding.offset("scan", 39 * 1024**2),
         q_receivers=q_receivers,
     )
-    handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
-    config = binding.config_for(name)
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
-        registrations=tuple(handles.values()),
-    )
+    if binding.graph is not None:
+        binding.graph.exchange(name, plan)
+    else:
+        handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
+        binding.enqueue(name, partial(plan.launch, handles=handles), tuple(handles.values()))
     binding.stages[name] = plan
     binding.next_global_offset = plan.next_global_offset
     return scan

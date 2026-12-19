@@ -72,6 +72,23 @@ class Binding:
     def output_endpoints(self):
         return self.outputs
 
+    def add_phase(self, plan, phase):
+        offset = FIELDS["fn"][0]
+        epsilon = np.asarray(self.rms_epsilon, dtype="<f4").view("<u4").item()
+        for child, chip in enumerate(plan.chips):
+            blocks = []
+            for local, core in enumerate(self.cores[child]):
+                rank = 4 * local + child
+                tensors = (
+                    (self.arenas[rank] + offset).tensor(shapes=(ARENA_BYTES - offset,), dtype=DataType.UINT8),
+                    self.peers.endpoints[child],
+                    self.peers.transport[child],
+                    self.inputs["x"][rank].tensor(),
+                    self.inputs["pre_mix"][rank].tensor(),
+                )
+                blocks.append((core, tensors, (rank, phase, self.device_ids[child], epsilon)))
+            chip.add(1, blocks, writes=(0, 2), groups=4)
+
     def _launch(self, orch, handle, config, phase, dependencies):
         arguments = []
         for child in range(4):
@@ -161,6 +178,7 @@ def deploy_hc_qa(
     workspace_offset=0,
     global_offset=64 * 1024 * 1024,
     built_transfers=None,
+    composed=False,
     rms_epsilon=1e-6,
     cores=None,
 ):
@@ -199,7 +217,7 @@ def deploy_hc_qa(
         for name, (offset, size) in FIELDS.items():
             exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
     edges = _bind_shards(exposed, sources)
-    if edges and built_transfers is None:
+    if edges and built_transfers is None and not composed:
         raise ValueError("cross-Core HC inputs require an independently built common transfer program")
     host_binding.validate(
         memories,
@@ -266,7 +284,8 @@ def deploy_hc_qa(
             device_ids=device_ids,
             global_offset=peers.next_global_offset,
         )
-        transfer_handles = built_transfers.register(worker, resident_transfer.counts)
+        if not composed:
+            transfer_handles = built_transfers.register(worker, resident_transfer.counts)
     return Binding(
         tuple(device_ids),
         cores,

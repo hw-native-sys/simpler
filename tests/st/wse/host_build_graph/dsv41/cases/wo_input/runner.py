@@ -69,7 +69,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs):
@@ -83,6 +82,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
+            entry = deployment.register(worker, compiled)
             deployment.launch(entry, config=config).wait(timeout=600)
             return _outputs(deployment)
 

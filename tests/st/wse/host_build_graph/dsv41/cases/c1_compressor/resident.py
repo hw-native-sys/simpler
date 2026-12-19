@@ -49,7 +49,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
     )
     try:
         compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
-        entry = compiled.register(worker)
         producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
@@ -99,6 +98,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         deployment = program.prepare(
             worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
         )
+        entry = deployment.register(worker, compiled)
         for _ in range(2):
             for batch in range(count):
                 completion = deployment.launch_batch(entry, batch, config=config)

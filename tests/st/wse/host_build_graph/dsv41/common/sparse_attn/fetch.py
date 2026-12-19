@@ -10,11 +10,12 @@
 """Build and launch KV Fetch and sparse attention with an optional selection gather."""
 
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs, Tensor, TensorArgType
+from simpler.task_interface import CoreCallable, DataType, TaskArgs, Tensor, TensorArgType, get_element_size
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -24,31 +25,61 @@ from ...operators.sparse_attn.kernels.orchestration.deploy import (
     upload,
     validate_fetch_inputs,
 )
+from ...operators.sparse_attn.kernels.orchestration.layout import FIELDS as ATTENTION_FIELDS
 from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
-from ...operators.sparse_attn.program import build_program as build_attention
+from ...operators.sparse_attn.program import build_core as build_attention
 from .. import host_binding
-from ..deployment import CORE_LIST_WORDS, pack_core_list, require_die
+from ..deployment import require_die
 from ..exchange import native as exchange
 from ..index_scan_inputs import SELECTION, bind_id_rows, query_groups
+from ..operator_tasks import Pipeline
 from ..peer_binding import Region
 from ..tensor_transfer import Endpoint
 from ..topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
+
+
+def _operands(task, index, fields):
+    # The native kernels address contiguous payloads in bytes. Share exact views
+    # across stages, including the count and record slots written by Fetch.
+    start = index * len(fields)
+    tensors = []
+    for position in range(start, start + len(fields)):
+        tensor = task.tensor(position)
+        size = prod(tensor.shapes) * int(get_element_size(tensor.dtype))
+        tensors.append(Tensor(tensor.buffer, tensor.byte_offset, (size,), (1,), DataType.UINT8))
+    return tensors
 
 
 @dataclass
 class Program:
     fetch: object
     attention: object
-    exchange: object = None
+    gather: bool
+    pto_isa_root: object
+    platform: str = "wsesim"
 
     def register(self, worker, deployment):
-        handles = dict(
-            fetch=worker.register(self.fetch),
-            attention=worker.register(self.attention),
-        )
-        if self.exchange is not None:
-            handles["exchange"] = self.exchange.register(worker, deployment.selection.counts)
-        return handles
+        plan, kernels = self.native_tasks(deployment)
+        return plan.register(deployment, worker, kernels)
+
+    def native_tasks(self, deployment):
+        plan = Pipeline(deployment.device_ids, self)
+        if deployment.selection is not None:
+            if not self.gather:
+                raise ValueError("selection requires a gather-enabled Fetch program")
+            plan.gather(deployment.selection)
+        for child, chip in enumerate(plan.chips):
+            fetch = deployment.fetch_args[child]
+            attention = deployment.attention.task_args_by_device[child]
+            sizes = fetch.scalar(0), fetch.scalar(1)
+            reads, consumers = [], []
+            for index, core in enumerate(deployment.cores[child]):
+                group, lane = divmod(index, 5)
+                reads.append((core, _operands(fetch, index, FIELDS), sizes))
+                consumers.append((core, _operands(attention, index, ATTENTION_FIELDS), (lane, group)))
+            chip.add(56, reads, writes=(2, 3))
+            chip.add(134, consumers, writes=(0,), groups=4, group_width=5)
+        return plan, {56: self.fetch, 134: self.attention}
 
 
 def build_program(work_dir, *, pto_isa_root=None, gather=False):
@@ -66,22 +97,8 @@ def build_program(work_dir, *, pto_isa_root=None, gather=False):
             build_dir=str(work_dir),
         ),
     )
-    fetch = ChipCallable.build(
-        signature=([D.IN] * 2 + [D.INOUT] * 2 + [D.IN] * 2) * 20 + [D.SCALAR] * (2 + CORE_LIST_WORDS),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=compiler.compile_orchestration(
-            "host_build_graph", str(here / "fetch_orchestration.cpp"), build_dir=str(work_dir)
-        ),
-        children=[(56, core)],
-    )
     attention = build_attention(work_dir / "attention", pto_isa_root=pto_isa_root)
-    selection = None
-    if gather:
-        selection = exchange.build(
-            build_dir=str(work_dir / "exchange"), pto_isa_root=str(pto_isa_root) if pto_isa_root else None
-        )
-    return Program(fetch, attention, selection)
+    return Program(core, attention, gather, pto_isa_root)
 
 
 HEADER_BYTES = SELECTION * 4
@@ -90,7 +107,9 @@ FIELDS = ("role", "selection", "records", "count", "pages", "pool")
 
 @dataclass
 class Deployment:
+    worker: object
     fetch_args: tuple
+    cores: list
     attention: object
     device_ids: tuple
     endpoints: dict
@@ -106,11 +125,7 @@ class Deployment:
         return self.attention.output_endpoints
 
     def launch(self, orch, handles, config, *, dependencies=()):
-        if self.selection is not None:
-            dependencies = self.selection.launch(orch, handles["exchange"], config, dependencies=dependencies)
-        tasks = [host_binding.invocation_args(blueprint, dependencies) for blueprint in self.fetch_args]
-        fetched = orch.submit_next_level_group(handles["fetch"], tasks, config, workers=list(range(4)))
-        return self.attention.launch(orch, handles["attention"], config, dependencies=(fetched,))
+        return handles.launch(self, orch, config, dependencies)[0]
 
 
 def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
@@ -431,13 +446,11 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
         upload(worker, pool_address, data)
     for address, payload in uploads:
         upload(worker, address, payload)
-    for task, placement_ids in zip(tasks, cores):
+    for task in tasks:
         task.add_scalar(page_count)
         task.add_scalar(slots)
-        for word in pack_core_list(placement_ids):
-            task.add_scalar(word)
     attention = bind_chained(worker, bindings, workspaces=workspaces, device_ids=devices, scope_owners=physical)
-    fetch = Deployment(tuple(tasks), attention, devices, endpoints, next_offset)
+    fetch = Deployment(worker, tuple(tasks), cores, attention, devices, endpoints, next_offset)
     if gather:
         _gather_selection(worker, fetch, selection_sources, headers, memories, physical, workspace_offset)
     return fetch

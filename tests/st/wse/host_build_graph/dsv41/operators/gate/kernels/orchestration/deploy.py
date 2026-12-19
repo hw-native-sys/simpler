@@ -13,12 +13,12 @@ import struct
 from dataclasses import dataclass
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import tensor_transfer
-from .....common.deployment import EXPERT_UP, balanced_expert_placement, pack_core_list, require_die
+from .....common.deployment import EXPERT_UP, balanced_expert_placement, require_die
 from .....common.exchange import native
 from .....common.host_binding import encode_bf16
+from .....common.operator_tasks import Pipeline
 from .....common.tensor_transfer import Edge, Endpoint
 
 FIELDS = (
@@ -97,6 +97,7 @@ def layout(capacity, external_rows):
 
 @dataclass
 class Binding:
+    worker: object
     capacity: int
     device_ids: tuple
     arenas: tuple
@@ -114,48 +115,29 @@ class Binding:
         return self.metadata[0].address.base + self.metadata[0].nbytes + 256 - self.arenas[0].address.base
 
     def register(self, worker, program):
-        return dict(
-            core=program.register(worker, range(1, 31)),
-            exchange=program.exchange.register(
-                worker, self.publication.counts | self.to_roots.counts | self.dispatch.counts
-            ),
-            transfer=program.transfer.register(worker, set() if self.relocation is None else self.relocation.counts),
-        )
+        plan, kernels = self.native_tasks(program)
+        return plan.register(self, worker, kernels)
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        ready = tuple(dependencies)
-        if self.relocation is not None:
-            ready = self.relocation.launch(orch, handles["transfer"], config, dependencies=ready)
-        partial = _launch(self, orch, handles["core"], 38, range(SCORE_MEMBERS), config, ready)
-        published = self.publication.launch(orch, handles["exchange"], config, dependencies=partial)
-        reduced = _launch(
-            self,
-            orch,
-            handles["core"],
-            39,
-            range(SCORE_MEMBERS),
-            config,
-            published,
-            barriers=True,
-            peers=self.peers,
-        )
-        gathered = _launch(
-            self,
-            orch,
-            handles["core"],
-            139,
-            range(SCORE_MEMBERS),
-            config,
-            reduced,
-            barriers=True,
-            peers=self.peers,
-        )
-        selected = _launch(self, orch, handles["core"], 40, range(8), config, gathered)
-        roots = self.to_roots.launch(orch, handles["exchange"], config, dependencies=selected)
-        routed = _launch(self, orch, handles["core"], 41, range(120), config, roots)
-        packed = _launch(self, orch, handles["core"], 42, range(120), config, routed)
-        delivered = self.dispatch.launch(orch, handles["exchange"], config, dependencies=packed)
-        return _launch(self, orch, handles["core"], 43, range(120), config, delivered)
+    def native_tasks(self, program):
+        plan = Pipeline(self.device_ids, program)
+
+        plan.transfer(self.relocation)
+        plan.expert(self, 38, range(SCORE_MEMBERS), writes=(0, 3))
+        for entry in (39, 139):
+            plan.fence()
+            plan.expert(self, entry, range(SCORE_MEMBERS), peers=self.peers, writes=(0, 3))
+        plan.expert(self, 40, range(8), writes=(0, 3))
+        plan.fence()
+        plan.gather(self.to_roots)
+        plan.expert(self, 41, range(120), writes=(0, 3))
+        plan.expert(self, 42, range(120), writes=(0, 3))
+        plan.fence()
+        plan.gather(self.dispatch)
+        plan.expert(self, 43, range(120), writes=(0, 3))
+        return plan, {entry: program.core for entry in program.entries}
+
+    def launch(self, orch, submission, config, *, dependencies=()):
+        return submission.launch(self, orch, config, dependencies)
 
     def resident_outputs(self):
         return dict(
@@ -291,6 +273,7 @@ def prepare(  # noqa: PLR0912
         local_barriers=True,
     )
     return Binding(
+        worker,
         cap,
         tuple(device_ids),
         tuple(arenas),
@@ -309,63 +292,3 @@ def _upload(worker, endpoint, payload):
     if len(payload) > endpoint.nbytes:
         raise ValueError("payload exceeds its source-declared resident allocation")
     native.upload(worker, endpoint.address, payload)
-
-
-def _launch(  # noqa: PLR0913 -- the native launch has four concrete Tensor bindings.
-    binding,
-    orch,
-    handles,
-    entry,
-    members,
-    config,
-    dependencies,
-    *,
-    slot=0,
-    barriers=False,
-    peers=None,
-):
-    grouped = {}
-    for logical in members:
-        endpoint = binding.arenas[logical]
-        grouped.setdefault(endpoint.child, []).append(logical)
-    by_width = {}
-    for child, logicals in grouped.items():
-        by_width.setdefault(len(logicals), {})[child] = logicals
-    complete = []
-    for count, children in by_width.items():
-        arguments = []
-        for child, logicals in children.items():
-            args = TaskArgs()
-            packed = pack_core_list(binding.arenas[logical].core for logical in logicals)
-            for logical in logicals:
-                arena, metadata = binding.arenas[logical], binding.metadata[logical]
-                endpoints = (
-                    (metadata.address + metadata.nbytes).tensor(shapes=(32,), dtype=DataType.UINT8)
-                    if peers is None
-                    else peers.endpoints[child]
-                )
-                # A reducing owner writes only its own common-allocated publication.
-                # Binding the complete shared transport once per Core would repeat
-                # overlapping INOUT ranges in the enclosing Chip TaskArgs.
-                publication = None if peers is None else peers.publications[logical]
-                transport = (
-                    (metadata.address + metadata.nbytes + 64).tensor(shapes=(32,), dtype=DataType.UINT8)
-                    if publication is None
-                    else publication[child].tensor(
-                        shapes=(binding.fields["scores"][logical].nbytes,), dtype=DataType.UINT8
-                    )
-                )
-                for tensor, direction in (
-                    (arena.tensor(), TensorArgType.INOUT),
-                    (metadata.tensor(), TensorArgType.INPUT),
-                    (endpoints, TensorArgType.INPUT),
-                    (transport, TensorArgType.INOUT),
-                ):
-                    args.add_tensor(tensor, direction)
-            for scalar in (count, entry, slot, binding.capacity, int(barriers), *packed):
-                args.add_scalar(scalar)
-            for dependency in dependencies:
-                args.add_dep(dependency)
-            arguments.append(args)
-        complete.append(orch.submit_next_level_group(handles[count], arguments, config, workers=list(children)))
-    return tuple(complete)

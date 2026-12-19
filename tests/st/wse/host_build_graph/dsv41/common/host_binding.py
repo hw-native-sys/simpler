@@ -150,6 +150,19 @@ def invocation_args(blueprint, dependencies):
     return args
 
 
+class LayerStage:
+    """Prepared producer. Native handles exist only during graph construction."""
+
+    def __init__(self, index):
+        self.index = index
+        self.tasks = ()
+
+    def resolve(self):
+        if not self.tasks:
+            raise RuntimeError("resident producer is outside its layer run")
+        return self.tasks
+
+
 def resident_dependencies(inputs):
     """Wait submitted producers and retain genuine native task dependencies.
 
@@ -167,14 +180,14 @@ def resident_dependencies(inputs):
         if not isinstance(value, dict) or "endpoints" not in value:
             continue
         completion = value["completion"]
-        if not isinstance(completion, (RunHandle, TaskHandle)):
+        if not isinstance(completion, (RunHandle, TaskHandle, LayerStage)):
             raise TypeError(f"{name}: resident completion must be RunHandle or native TaskHandle")
         if not any(completion is previous for previous in completions):
             completions.append(completion)
     for completion in completions:
         if isinstance(completion, RunHandle):
             completion.wait()
-    return tuple(completion for completion in completions if isinstance(completion, TaskHandle))
+    return tuple(completion for completion in completions if isinstance(completion, (TaskHandle, LayerStage)))
 
 
 # Native input binding for independent Tensor ABIs.

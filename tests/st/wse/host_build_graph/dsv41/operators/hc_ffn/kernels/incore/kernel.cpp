@@ -400,12 +400,14 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *endpoints =
         reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
     const auto *x = reinterpret_cast<const Tensor *>(args[3]);
-    const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
+    const auto *attn = reinterpret_cast<const Tensor *>(args[4]);
+    const auto *mix = reinterpret_cast<const Tensor *>(args[5]);
+    const unsigned phase = args[6], rank = args[7], device = args[8], pe = get_pe_id();
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(arena + layout::STATISTICS, 1024, rank, 80, endpoints, device, &barrier);
     auto *residual = reinterpret_cast<BF *>(x->buffer.addr + x->start_offset);
-    auto *attention = reinterpret_cast<BF *>(arena + layout::ATTENTION);
-    auto *coeff = reinterpret_cast<float *>(arena + layout::COEFF);
+    auto *attention = reinterpret_cast<BF *>(attn->buffer.addr + attn->start_offset);
+    auto *coeff = reinterpret_cast<float *>(mix->buffer.addr + mix->start_offset);
     auto *fn = reinterpret_cast<float *>(arena + layout::FN);
     auto *scale = reinterpret_cast<float *>(arena + layout::SCALE);
     auto *bias = reinterpret_cast<float *>(arena + layout::BIAS);

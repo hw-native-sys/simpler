@@ -71,3 +71,15 @@ def test_k_remapped(request, tmp_path, st_device_ids):
         source_mode="latent",
         placement=((17, 3, 25, 8, 1, 29, 12, 6), (), (), ()),
     )
+
+
+def test_k_shared_kernel_id(request, tmp_path, st_device_ids):
+    """Compute, latent gather, copy and fence share one child table."""
+    run_case(
+        "pipeline",
+        tmp_path,
+        profile=os.environ["DSV41_PROFILE"],
+        device_ids=st_device_ids,
+        chip_level=requested_chip_level(request),
+        source_mode="external_cache",
+    )

@@ -31,6 +31,7 @@ from .....common.index_scan_inputs import (
     scan_page_slice,
 )
 from .....common.index_traffic import track_transfers
+from .....common.operator_tasks import Pipeline
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import CORES_PER_DEVICE, scope_placement
 from .layout import (
@@ -66,6 +67,7 @@ def upload(worker, address, data):
 @dataclass
 class Deployment:
     task_args: tuple
+    core_rows: tuple
     publications: tuple
     peer_bindings: tuple
     outputs: dict
@@ -77,6 +79,23 @@ class Deployment:
     @property
     def counts(self):
         return set().union(*(plan.counts for plan in self.publications))
+
+    def native_tasks(self, program):
+        if self.counts:
+            raise ValueError("native retrieval requires directly visible peer SRAM")
+        plan = Pipeline(self.device_ids, program)
+        plan.retain.extend(self.peer_bindings)
+        for child, chip in enumerate(plan.chips):
+            args = self.task_args[child]
+            tables = [args.tensor(i) for i in range(150, 154)]
+            blocks = []
+            # Both tokens execute the same summary and selection collectives.
+            # Keep their source tables separate and share the four PE barriers.
+            for i, core in enumerate(self.core_rows[child]):
+                fields = [args.tensor(5 * i + j) for j in range(5)]
+                blocks.append((core, fields + tables, (0,)))
+            chip.add(138, blocks, writes=(0,), groups=4)
+        return plan, {138: program.core}
 
     def launch(self, orch, handles, config, *, dependencies=()):
         ready = tuple(
@@ -471,6 +490,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
         publications.append(plan)
         global_offset = plan.next_global_offset
     task_args = []
+    core_rows = []
     addresses = {
         name: {}
         for name in (
@@ -580,6 +600,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
             task.add_tensor(value, TensorArgType.INPUT)
         for word in host_binding.pack_cores(cores):
             task.add_scalar(word)
+        core_rows.append(tuple(cores))
         task_args.append(task)
     for name, binding in addresses.items():
         if binding and (name != "scan_scores" or inputs.get("observe_scores")):
@@ -597,6 +618,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
         )
     return Deployment(
         tuple(task_args),
+        tuple(core_rows),
         tuple(publications),
         tuple(peer_bindings),
         outputs,

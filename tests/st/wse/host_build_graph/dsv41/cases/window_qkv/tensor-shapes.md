@@ -59,7 +59,7 @@ and KV Group members use that same list. MLA takes the first 16 QA/HC blocks
 for Q and the first eight KV blocks for cache preparation. The lists preserve
 logical shard order when physical placement changes.
 
-MLA submits QA Norm and the local KV projection in one native graph after HC completes. Each reticle schedules 20 QA Norm Cores and 10 KV projection Cores at the same calendar tick. The parallel entry checks that the actual Core sets are disjoint on each Device. QR collection and KV reduction begin after the grouped run completes.
+MLA Prolog uses a single grouped submission. The binding checks that QA and KV occupy disjoint Core sets on each Device. After HC completes, each reticle schedules 20 QA Norm Cores and 10 KV projection Cores at the same calendar tick. A Device Group barrier makes both results visible across the die. QR code and scale gathers feed Q projection while KV reduction runs on its own Cores. Another barrier protects the reduced stripes before the KV gather. Cache preparation finishes before the final barrier and replica exchange.
 
 Q and KV bind disjoint SRAM views. KV synchronizes its four PEs after local
 quantization and again after projection. Each PE then publishes its own

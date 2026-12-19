@@ -13,13 +13,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import pack_core_list, place_blocks, require_die
+from .....common.deployment import place_blocks, require_die
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
 from .....common.host_binding import resident_dependencies
+from .....common.operator_tasks import Pipeline
 from .....common.peer_binding import prepare_peers as bind_peers
 from . import layout as L
 
@@ -35,41 +36,42 @@ class Deployment:
     transport: tuple
     bindings: tuple
     outputs: dict
-    residual: tuple[tensor_transfer.Endpoint, ...]
+    inputs: tuple
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
-    transfer_program: object = None
-    dependencies: tuple = ()
+    input_dependencies: tuple = ()
+    deferred_input: bool = False
 
-    def _phase(self, orch, entry, config, phase, dependencies=()):
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            ranks = [rank for rank, place in enumerate(self.placement) if place[0] == child]
-            for rank in ranks:
-                args.add_tensor(
-                    tensor_transfer.Endpoint(
-                        self.addresses[rank] + L.ATTENTION,
-                        L.ARENA - L.ATTENTION,
-                        child,
-                        self.placement[rank][1],
-                        self.device_ids[child],
-                    ).tensor(),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(self.tables[rank], TensorArgType.INPUT)
-                args.add_tensor(self.residual[rank].tensor(), TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_scalar(phase)
-            for rank in ranks:
-                args.add_scalar(rank)
-            for word in pack_core_list(self.placement[rank][1] for rank in ranks):
-                args.add_scalar(word)
-            for dep in dependencies:
-                args.add_dep(dep)
-            arguments.append(args)
-        return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
+    def register(self, worker, program):
+        plan, kernels = self.native_tasks(program)
+        return plan.register(self, worker, kernels)
+
+    def native_tasks(self, program):
+        plan = Pipeline(self.device_ids, program)
+        plan.transfer(self.transfers)
+        plan.retain.extend(self.bindings)
+        phases = (34, 35, 135, 36)
+        for phase in phases:
+            if phase in (35, 135):
+                plan.fence()
+            for child, chip in enumerate(plan.chips):
+                blocks = []
+                for rank, (owner, core) in enumerate(self.placement):
+                    if owner != child:
+                        continue
+                    arena = (self.addresses[rank] + L.ATTENTION).tensor(
+                        shapes=(L.ARENA - L.ATTENTION,), dtype=DataType.UINT8
+                    )
+                    tensors = (
+                        arena,
+                        self.tables[rank],
+                        self.transport[child],
+                        *(source.tensor() for source in self.inputs[rank]),
+                    )
+                    blocks.append((core, tensors, (phase, rank, self.device_ids[child])))
+                chip.add(phase, blocks, writes=(0, 2), groups=4)
+        return plan, dict.fromkeys(phases, program.core)
 
     def output_bindings(self):
         return {
@@ -95,20 +97,13 @@ class Deployment:
             for name, records in self.outputs.items()
         }
 
-    def launch(self, entry, *, config=None):
-        config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
+    def launch_into(self, orch, submission, config, dependencies=()):
+        return submission.launch(self, orch, config, dependencies)
 
-        def orchestration(orch, _args, _config):
-            previous = self.dependencies
-            if self.transfers:
-                previous = self.transfers.launch(orch, handles, config, dependencies=previous)
-            previous = (self._phase(orch, entry, config, 34, previous),)
-            previous = (self._phase(orch, entry, config, 35, previous),)
-            previous = (self._phase(orch, entry, config, 135, previous),)
-            previous = (self._phase(orch, entry, config, 36, previous),)
-
-        return self.worker.submit(orchestration)
+    def launch(self, submission, *, config=None):
+        return self.worker.submit(
+            lambda orch, _args, _config: self.launch_into(orch, submission, config or CallConfig())
+        )
 
 
 def prepare(
@@ -146,8 +141,8 @@ def prepare(
             bias=np.fromfile(root / "ffn-hc-950/base.bin", "<f4"),
             gamma=np.fromfile(root / "norm-a3-D105/gamma.bin", "<u2"),
         )
-    residual = [endpoint(rank, L.RESIDUAL, 4096) for rank in range(80)]
-    live, writes, uploads, edges = _prepare_inputs(inputs, endpoint, residual)
+    direct = {"residual": [], "attention": [], "coeff": []}
+    live, writes, uploads, edges = _prepare_inputs(inputs, endpoint, direct)
     for rank in range(80):
         for name, offset, size in [
             ("z", L.Z, 4096),
@@ -186,20 +181,19 @@ def prepare(
         tuple(transport),
         tuple(bindings),
         outputs,
-        tuple(residual),
+        tuple(zip(direct["residual"], direct["attention"], direct["coeff"])),
         cursor,
         tuple(device_ids),
-        dependencies=tuple(dependencies),
+        input_dependencies=tuple(dependencies),
     )
     if edges:
         result.transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)
         result.next_global_offset = result.transfers.next_global_offset
-        result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
     return result
 
 
-def _prepare_inputs(inputs, endpoint, residual):
+def _prepare_inputs(inputs, endpoint, direct):
     live, writes, uploads, edges = [], [], [], []
     # Prepare all input bytes and bindings before writing to the SRAM arena.
     for name, offset, size, shape in (
@@ -226,13 +220,15 @@ def _prepare_inputs(inputs, endpoint, residual):
                 raise ValueError(f"{name}: expected shape {shape}, got {value.shape}")
         for rank in range(80):
             target = endpoint(rank, offset, size)
+            if name in direct:
+                direct[name].append(target)
             if is_resident:
                 source = value[rank]
                 if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
                     raise ValueError(f"{name}: resident field extent differs from the source deployment")
                 live.append((f"{name}[{rank}]", source))
-                if name == "residual" and (source.child, source.core) == (target.child, target.core):
-                    residual[rank] = source
+                if name in direct and (source.child, source.core) == (target.child, target.core):
+                    direct[name][rank] = source
                     continue
                 if host_binding.same_span(source, target):
                     continue

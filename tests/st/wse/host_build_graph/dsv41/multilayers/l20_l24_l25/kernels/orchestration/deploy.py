@@ -173,7 +173,7 @@ def deploy(
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
     if values[20]["attention"]["pool"].shape != (256, 320) or values[20]["attention"]["table"].shape != (2,):
         raise ValueError("the original resident cache must retain its 256 rows and two main pages")
-    stage_offsets, ledger, _ = allocate()
+    stage_offsets, ledger, _ = allocate(values)
     _preflight(worker, tuple(device_ids), ledger)
     binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
     config = config or CallConfig()

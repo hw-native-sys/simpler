@@ -12,6 +12,7 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from simpler import Worker
@@ -25,7 +26,6 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
-from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
@@ -96,13 +96,6 @@ def run_case(
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        shared = [D.IN, D.INOUT, D.INOUT]
-        check_registration(
-            compiled.chip,
-            chip_args=[D.INOUT] * 20 + shared + [D.SCALAR] * (9 + CORE_LIST_WORDS),
-            core_args=[D.INOUT] + shared + [D.SCALAR] * 7,
-        )
-        entry = compiled.register(worker)
         worker.init()
 
         result = {}
@@ -117,6 +110,16 @@ def run_case(
                 pto_isa_root=None,
                 device_ids=device_ids,
             )
+            with patch.object(worker, "register", wraps=worker.register) as register:
+                entry = deployment.register(worker, compiled)
+            assert register.call_count == len(inputs["batches"])
+            for call in register.call_args_list:
+                check_registration(
+                    call.args[0],
+                    child_count=2,
+                    chip_args=[D.IN] + [D.INOUT] * 22 + [D.SCALAR] * 5,
+                    core_args=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 7,
+                )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
@@ -135,7 +138,10 @@ def run_case(
                 suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
                 result.update({name + suffix: value for name, value in _outputs(deployment).items()})
             if expected_rows is not None:
-                check_launches(config, entry, expected_rows, [20] * (4 * len(plans)), group_devices=device_ids)
+                for submission in entry:
+                    check_launches(
+                        config, submission.handle, expected_rows, [20] * 4, group_devices=device_ids, fences=3
+                    )
             expected_placement = (
                 [(child, core) for child, row in enumerate(expected_rows) for core in row]
                 if expected_rows is not None

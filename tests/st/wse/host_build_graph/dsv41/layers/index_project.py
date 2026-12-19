@@ -10,15 +10,20 @@
 """Resident Indexer launches shared by the source layers."""
 
 from ..common import indexer_qw
+from ..common.host_binding import LayerStage
 from ..operators.mla_prolog.kernels.orchestration.deploy import norm_source, qr_source
 
 MIB = 1024 * 1024
 
 
 def projection_inputs(front, completion):
+    weights = norm_source(front.outputs["norm"], completion)
+    if isinstance(completion, LayerStage):
+        weights.pop("completion")
+        weights["producer_stage"] = completion.index
     return dict(
         qr_source=qr_source(front.qa.output_endpoints["qr_codes"], front.qa.output_endpoints["qr_scales"], completion),
-        weight_source=norm_source(front.outputs["norm"], completion),
+        weight_source=weights,
     )
 
 
@@ -41,15 +46,31 @@ def project(binding, operands):
         build_dir=binding.build_dir / "index_project",
         pto_isa_root=binding.pto_isa_root,
     )
+    if binding.graph is not None:
+        graph = binding.graph
+        graph.append("q", *index.q_binding.native_tasks(built.q))
+        graph.append("weights", *index.weight_binding.native_tasks(built.weights))
+        graph.append("k", *index.k_binding.native_tasks(built.k))
+        binding.stages["index_project"] = index
+        binding.next_global_offset = index.next_global_offset
+        return index
     registration = index.register(
         built,
         build_dir=binding.build_dir / "index_transport",
         pto_isa_root=binding.pto_isa_root,
     )
-    config = binding.config_for("index_project")
-    run = binding.worker.submit(lambda orch, _args, _config: index.launch_into(orch, registration, config))
-    binding.complete(run)
-    registration.retire(run)
+
+    def launch(orch, config, *, dependencies):
+        return index.launch_into(
+            orch,
+            registration,
+            config,
+            qr_dependencies=dependencies,
+            weight_dependencies=dependencies,
+            k_dependencies=dependencies,
+        )
+
+    binding.enqueue("index_project", launch, registration.owned)
     binding.stages["index_project"] = index
     binding.next_global_offset = index.next_global_offset
     return index

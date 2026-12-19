@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import prepare
 
 __all__ = ["Program", "build", "prepare"]
@@ -26,20 +25,8 @@ __all__ = ["Program", "build", "prepare"]
 @dataclass
 class Program:
     core: object
-    orchestration: bytes
-
-    def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[v for _ in range(20) for v in (D.INOUT, D.IN)]
-                + [D.INOUT]
-                + [D.SCALAR] * (2 + CORE_LIST_WORDS),
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(i, self.core) for i in [101, 1101]],
-            )
-        )
+    platform: str
+    pto_isa_root: object
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -48,7 +35,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.IN, D.INOUT] + [D.IN, D.IN] + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -57,9 +44,4 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-    )
+    return Program(core, platform, pto_isa_root)

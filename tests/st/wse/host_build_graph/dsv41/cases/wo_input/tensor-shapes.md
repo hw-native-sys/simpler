@@ -19,6 +19,10 @@ RoPE and MX32 pass each group of 32 channels in the same M32 column layout, with
 
 `fixed_batch` alternates adjacent channel pairs of token 0 between quarter-turn and identity angles. Column 447 of head 0 and the two MX32 groups beginning at columns 448 and 480 check the rotation start, even/odd direction, grouped scales and rounding boundaries. The remaining tokens use D96 angles; the sample also covers zeros, NaN and Inf. Codes and scales from all 64 owners are compared byte for byte with the CPU reference.
 
+The two eight-head cohorts on a Device share four per-PE barriers.
+Each cohort keeps its own packet table and executes the same number of
+collective rounds. This leaves Group 7 available for layer-wide fences.
+
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
 
 | Final-state tensor | Observed shape per owner | dtype | Physical owner |

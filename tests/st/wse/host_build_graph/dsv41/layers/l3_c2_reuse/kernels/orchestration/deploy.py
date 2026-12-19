@@ -50,6 +50,7 @@ def deploy(
         if not np.array_equal(native["table"], incoming["table"]):
             raise ValueError("L3 resident pool page table differs from the golden-bound predecessor")
         native["completion"].wait(timeout=1200)
+        global_offset = max(global_offset, native["storage"].next_global_offset)
         if native["selection_run_id"] != native["pool_run_id"]:
             raise ValueError("L3 selection and main cache originate from different L2 runs")
     elif not incoming.get("provenance"):
@@ -64,6 +65,13 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
     )
+    with binding.single_run(native=True):
+        _prepare_layer(binding, inputs, native, incoming)
+    return binding
+
+
+def _prepare_layer(binding, inputs, native, incoming):
+    worker, built, device_ids = binding.worker, binding.built, binding.device_ids
     front = input_window(binding, inputs)
     linked = {}
     for token in range(8):
@@ -94,14 +102,8 @@ def deploy(
     )
     binding.stages["reuse"] = attention
     binding.next_global_offset = attention.next_global_offset
-    handles = built["reuse"].register(worker, attention)
-    config = binding.config_for("reuse")
-    binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
-    )
+    binding.graph.append("reuse", *built["reuse"].native_tasks(attention))
     endpoints = attention.output_endpoints
     output_ffn(binding, dict(inputs, front=front, attention=endpoints))
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
     binding.predecessor = native if native is not None else tuple(incoming["provenance"])
-    return binding

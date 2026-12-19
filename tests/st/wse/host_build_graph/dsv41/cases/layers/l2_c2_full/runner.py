@@ -71,7 +71,7 @@ def fields(binding, expected):
     return specs
 
 
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), on_accepted=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -153,7 +153,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             raise AssertionError(json.dumps(failures, indent=2))
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
-        export_layer(
+        manifest = export_layer(
             binding,
             export_root,
             layer=inputs.options["layer"],
@@ -165,6 +165,8 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             target=target_fingerprint(checkout),
             provenance=inputs.incoming.get("provenance", ()),
         )
+        if on_accepted is not None:
+            on_accepted(program.resident_outputs(binding, acceptance=manifest))
         return evidence
     finally:
         worker.close()

@@ -366,18 +366,11 @@ template <bool Compensated>
 void ffn_entry(int64_t *args) {
     auto *arena = pointer<uint8_t>(args[0]);
     const auto *offset = pointer<uint64_t>(args[1]);
-    const auto *endpoints = pointer<peer::Endpoint>(args[2]);
     const unsigned entry = args[4], device = args[5], selected = args[6], capacity = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
-        if (entry == 144) {
-            auto barrier = wse::init_group(args, pe);
-            barrier.sync();
-            return;
-        }
         if (entry == 44) {
             up::project_activate_quantize<Compensated>(
-                reinterpret_cast<expert120::F8 *>(arena + offset[0]),
-                reinterpret_cast<expert120::E8 *>(arena + offset[1]), arena + offset[2],
+                pointer<expert120::F8>(args[2]), pointer<expert120::E8>(args[3]), arena + offset[2],
                 reinterpret_cast<expert120::E8 *>(arena + offset[3]), arena + offset[4],
                 reinterpret_cast<expert120::E8 *>(arena + offset[5]),
                 reinterpret_cast<expert120::F8 *>(arena + offset[6]),
@@ -420,6 +413,7 @@ void ffn_entry(int64_t *args) {
                 entry == 46 ? offset[7] + 3 * capacity - offset[6] : uint64_t(capacity) * (selected == 3 ? 256 : 128);
             const unsigned rank = offset[(entry == 46 ? 51 : 55) + selected],
                            members = offset[(entry == 46 ? 63 : 67) + selected];
+            const auto *endpoints = pointer<peer::Endpoint>(args[2]);
             auto lane = peer::mixed_group(reference, extent, rank, members, endpoints, device, &barrier);
             if (entry == 46) {
                 experts[selected].gather_group = &lane;

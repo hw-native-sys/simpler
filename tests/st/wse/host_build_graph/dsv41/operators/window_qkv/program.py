@@ -19,10 +19,10 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import capture_projection_inputs, deploy, launch, prepare_resident
 
-__all__ = ["build", "register", "deploy", "launch", "prepare_resident", "capture_projection_inputs"]
+__all__ = ["build", "build_cores", "register", "deploy", "launch", "prepare_resident", "capture_projection_inputs"]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_cores(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
@@ -43,13 +43,20 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compensated_core = build_core("compensated.cpp", [D.INOUT])
     query_core = build_core("standard.cpp", [D.INOUT])
     kv_core = build_core("kernel.cpp", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3)
+    return {17: query_core, 18: kv_core, 137: compensated_core}
+
+
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    compiler = KernelCompiler(platform)
+    root = Path(__file__).parent / "kernels"
+    cores = build_cores(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     modes = (
-        (17, query_core, [D.INOUT] * 16),
-        (18, kv_core, [D.INOUT] * 10 + [D.IN, D.INOUT]),
-        (137, compensated_core, [D.INOUT] * 16),
+        (17, cores[17], [D.INOUT] * 16),
+        (18, cores[18], [D.INOUT] * 10 + [D.IN, D.INOUT]),
+        (137, cores[137], [D.INOUT] * 16),
     )
     return {
         mode: ChipCallable.build(

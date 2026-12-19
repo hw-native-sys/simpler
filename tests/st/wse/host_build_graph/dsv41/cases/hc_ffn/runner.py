@@ -68,7 +68,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs, owners):
@@ -83,7 +82,9 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
+            entry = deployment.register(worker, compiled)
             deployment.launch(entry, config=config).wait(timeout=600)
+            worker.unregister(entry.handle)
             replicas = [_read(worker, address + L.STATISTICS, 1024) for address in deployment.addresses]
             assert all(value == replicas[0] for value in replicas)
             assert deployment.placement == tuple((owner % 4, owner // 4) for owner in owners)

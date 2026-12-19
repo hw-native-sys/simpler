@@ -112,6 +112,20 @@ class Binding:
     def next_global_offset(self):
         return self.peers.next_global_offset
 
+    def add_kv(self, plan, phase):
+        for child, chip in enumerate(plan.chips):
+            blocks = []
+            for local, core in enumerate(self.kv_cores[child]):
+                rank = 4 * local + child
+                tensors = (self.kv_arenas[rank].tensor(), self.peers.endpoints[child], self.peers.transport[child])
+                blocks.append((core, tensors, (rank, phase, self.device_ids[child])))
+            chip.add(18, blocks, writes=(0, 2), groups=4 if phase else 0)
+
+    def add_query(self, plan, mode):
+        for child, chip in enumerate(plan.chips):
+            blocks = [(arena.core, (arena.tensor(),), ()) for arena in self.query_arenas[child::4]]
+            chip.add(mode, blocks, writes=(0,))
+
     def add_core_tensors(self, args, child, *, kv):
         arenas = self.kv_arenas if kv else self.query_arenas
         for arena in arenas[child::4]:

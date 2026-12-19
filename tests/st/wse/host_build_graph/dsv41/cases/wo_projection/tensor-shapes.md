@@ -2,7 +2,13 @@
 
 ## Source 120-Core deployment
 
-8 groups × 8 Cores. Each Core projects 128 columns for WO-A, with 32 columns per PE, producing [8,128]; each PE quantizes its MX32 group in registers. For WO-B, each Core generates an FP32 [8,5120] partial sum along the same K128 shard, partitioned into blocks of 32 columns. PE p handles the 40 blocks whose block number modulo 4 is p. The left operand is K128 [8,128], assembled from the four PEs' quantized results: each PE publishes its group with TMOV into a shared tile register and reads the four groups back, assembling the codes in registers. For scales, PE p places the bit patterns of 8 scales in column p of [8,4] and zeros the other columns; the four PEs relay those shards through shared tile registers and merge them with bitwise OR. Codes and scales are reused across WO-B output blocks. The first phase computes FP32 partial sums on logical owners 0–63 and retains them in producer SRAM. After that submission completes, all 80 owners reduce their own [8,64] shards in producer order using direct same-domain SRAM reads, then store the BF16 input for FFN.
+8 groups × 8 Cores. Each Core projects 128 columns for WO-A, with 32 columns per PE, producing [8,128]; each PE quantizes its MX32 group in registers. For WO-B, each Core generates an FP32 [8,5120] partial sum along the same K128 shard, partitioned into blocks of 32 columns. PE p handles the 40 blocks whose block number modulo 4 is p. The left operand is K128 [8,128], assembled from the four PEs' quantized results: each PE publishes its group with TMOV into a shared tile register and reads the four groups back, assembling the codes in registers. For scales, PE p places the bit patterns of 8 scales in column p of [8,4] and zeros the other columns; the four PEs relay those shards through shared tile registers and merge them with bitwise OR. Codes and scales are reused across WO-B output blocks. The first phase computes FP32 partial sums on logical owners 0–63 and retains them in producer SRAM. After the four Devices join Group 7, all 80 owners reduce their own [8,64] shards in producer order using direct same-domain SRAM reads, then store the BF16 input for FFN.
+
+If all 64 WO Input owners match the first 64 physical projection slots,
+phase 101 executes on those producers and reads codes and scales in place.
+The weight shards and peer table follow logical projection rank. Phase
+1101 keeps the requested output placement and ascending FP32 sum order.
+For different Core sets, copy only the fields that need relocation.
 
 ## Inputs, shards and delivery
 
@@ -13,7 +19,7 @@
 | WO-B | Wb FP8[5120,8192] and E8M0[5120,256]; local K starts at 1024g+128j | Each Core has a weight shard [5120,128] and scales [5120,4]; PE p computes columns [32b,32b+32), b mod 4 = p | Each Core's partial sum FP32[8,5120] remains in local SRAM |
 | Directed reduction | Partial sums FP32[8,5120] from 64 producer Cores | Owner o corresponds to hidden channels [64o,64o+64), namely blocks 2o and 2o+1; when o is even, PEs 0 and 1 each read one block; when o is odd, PEs 2 and 3 read them. Each block is accumulated in producer-Core order 0–63 | BF16[8,64] on owner o's local Core, o = 0–79; read sources with [8,5120] row stride and write destinations with [8,64] row stride |
 
-Both row strides are specified in tile descriptors, so owners 0–63 no longer need to copy their own 64 columns from the full-width partial sum into a compact buffer. The reduction submission depends on completion of the producer phase. FFN consumes the result after reduction completes. Accumulation order matches the preceding in-place allreduce.
+Both row strides are specified in tile descriptors, so owners 0–63 no longer need to copy their own 64 columns from the full-width partial sum into a compact buffer. One grouped submission includes input transfers, projection, the Group 7 fence and reduction. Each Device orders these tasks by TaskId. FFN consumes the result after reduction completes. Accumulation order matches the preceding in-place allreduce.
 
 The standalone cases run twice. Before the second submission, the test overwrites the partial sums, published copies and output shards with NaNs, then checks the refreshed values against the ordered reduction and the CPU reference.
 

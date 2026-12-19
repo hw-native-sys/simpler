@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,129 @@ import pytest
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+
+
+@pytest.fixture(autouse=True)
+def check_layer_dispatch(request, monkeypatch):
+    """Count the real layer invocation independently of predecessor generation."""
+    layer = Path(request.node.path).parent.name
+    if layer not in {"l20_c1_full", "l3_c2_reuse"}:
+        return
+    from simpler.orchestrator import Orchestrator  # noqa: PLC0415
+    from simpler.worker import RunHandle, Worker  # noqa: PLC0415
+
+    program = importlib.import_module(f"tests.st.wse.host_build_graph.dsv41.layers.{layer}.program")
+    deploy = program.deploy
+
+    @functools.wraps(deploy)
+    def measured(*args, **kwargs):
+        counts = {}
+
+        def observe(cls, name):
+            original = getattr(cls, name)
+            counts[name] = 0
+
+            @functools.wraps(original)
+            def counted(*args, **kwargs):
+                counts[name] += 1
+                if name == "submit_next_level_group":
+                    assert tuple(kwargs["workers"]) == (0, 1, 2, 3)
+                return original(*args, **kwargs)
+
+            patch.setattr(cls, name, counted)
+
+        with monkeypatch.context() as patch:
+            observe(Worker, "submit")
+            observe(Orchestrator, "submit_next_level")
+            observe(Orchestrator, "submit_next_level_group")
+            observe(RunHandle, "wait")
+            result = deploy(*args, **kwargs)
+        assert counts == dict(submit=1, submit_next_level=0, submit_next_level_group=1, wait=1)
+        return result
+
+    monkeypatch.setattr(program, "deploy", measured)
+
+
+def _expected_fences(operator, binding):
+    # In the layer-capable operators the initial gather feeds local work.
+    # Only a subsequent peer read needs a domain round.
+    if operator == "k":
+        return int(bool(binding.writeback and binding.writeback.counts))
+    if operator == "q":
+        return len(binding.gathers) - 1
+    if operator == "ffn":
+        return 1 + int(not binding.keep_down_shards)
+    return {"gate": 4, "weights": 2, "lm_head": 0, "wo_input": 0}.get(operator)
+
+
+@pytest.fixture(autouse=True)
+def check_operator_dispatch(request, monkeypatch):
+    """Count actual NEXT_LEVEL calls inside one operator, excluding standalone fixture producers."""
+    operator = Path(request.node.path).parent.name
+    fetch = operator in {"c1_reindex_fa", "c1_reuse_fa", "c2_reuse_fa"}
+    if not fetch and operator not in {
+        "q",
+        "k",
+        "weights",
+        "ffn",
+        "gate",
+        "lm_head",
+        "wo_input",
+        "c1_compressor",
+        "wo_projection",
+        "hc_ffn",
+        "mla_prolog",
+    }:
+        yield
+        return
+    module = importlib.import_module(
+        "tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch"
+        if fetch
+        else f"tests.st.wse.host_build_graph.dsv41.operators.{operator}.kernels.orchestration.deploy"
+    )
+    if fetch:
+        binding, method = module.Deployment, "launch"
+    elif operator == "c1_compressor":
+        binding, method = module.Deployment, "_submit_batch"
+    elif operator in {"weights", "wo_input", "wo_projection", "hc_ffn"}:
+        binding, method = module.Deployment, "launch_into"
+    else:
+        binding, method = module.Binding, "launch"
+    original = getattr(binding, method)
+    captures = Counter()
+
+    @functools.wraps(original)
+    def checked(self, orch, *args, **kwargs):
+        calls = []
+
+        class Counted:
+            def __getattr__(self, name):
+                target = getattr(orch, name)
+                if name not in {"submit_next_level", "submit_next_level_group"}:
+                    return target
+
+                def record(*args, **kwargs):
+                    calls.append(name)
+                    return target(*args, **kwargs)
+
+                return record
+
+        result = original(self, Counted(), *args, **kwargs)
+        assert calls == ["submit_next_level_group"], (operator, calls)
+        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
+            expected = _expected_fences(operator, self)
+            if expected is not None:
+                submission, config = args[:2]
+                captures[Path(config.output_prefix), submission.handle.digest.hex(), expected] += 1
+        return result
+
+    monkeypatch.setattr(binding, method, checked)
+    yield
+    if captures:
+        from .common.task_barrier import check_operator_trace  # noqa: PLC0415
+
+        for (path, digest, expected), count in captures.items():
+            check_operator_trace(path, digest, expected, count)
 
 
 @pytest.fixture

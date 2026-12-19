@@ -9,6 +9,7 @@
 
 """Native reusable compilation/registration interface; Worker ownership stays with the caller."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,25 +41,36 @@ class Compiler(KernelCompiler):
 @dataclass
 class Program:
     core: object
+    platform: str
+    pto_isa_root: object
+    entries: tuple = (44, 46, 47, 48)
+
+
+@dataclass
+class CombineProgram:
+    core: object
     orchestration: bytes
     exchange: object
     entries: tuple
 
     def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
-                    + [D.IN]
-                    + [D.SCALAR] * (5 + CORE_LIST_WORDS),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(entry, self.core) for entry in self.entries],
+        handles = {}
+        with ExitStack() as rollback:
+            for count in sorted(set(counts)):
+                handles[count] = worker.register(
+                    ChipCallable.build(
+                        signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
+                        + [D.IN]
+                        + [D.SCALAR] * (5 + CORE_LIST_WORDS),
+                        func_name="aicpu_orchestration_entry",
+                        config_name="aicpu_orchestration_config",
+                        binary=self.orchestration,
+                        children=[(entry, self.core) for entry in self.entries],
+                    )
                 )
-            )
-            for count in sorted(set(counts))
-        }
+                rollback.callback(worker.unregister, handles[count])
+            rollback.pop_all()
+        return handles
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False):
@@ -75,14 +87,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (44, 46, 47, 48, 144),
-    )
+    return Program(core, platform, pto_isa_root)
 
 
 def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -100,7 +105,7 @@ def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
+    return CombineProgram(
         core,
         compiler.compile_orchestration(
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
