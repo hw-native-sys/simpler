@@ -480,14 +480,16 @@ public:
     );
     /// Allocate a fresh per-rank window for a subset identified by `rank_ids`.
     /// Only participating ranks call this with the same `allocation_id`.
-    /// A nonempty `host_shm_name` selects Host backing. Returns
-    /// (device_ctx, local_window_base, actual_window_size).
+    /// A nonempty `host_shm_name` selects Host backing. Only retained Host domains
+    /// with all rank windows mapped and no auxiliary workspaces can join runs.
+    /// Returns (device_ctx, local_window_base, actual_window_size).
     /// ownership_flag records cleanup responsibility, including an unpublished allocation
     /// retained after failure; a set flag does not imply a usable device context.
     std::tuple<uint64_t, uint64_t, size_t> comm_alloc_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
         size_t window_size, uint32_t workspace_mask = 0, uint64_t *ownership_flag = nullptr,
-        const std::string &host_shm_name = {}, const CommWorkspaceConfig *workspace_config = nullptr
+        const std::string &host_shm_name = {}, const CommWorkspaceConfig *workspace_config = nullptr,
+        bool retain_after_run = false
     );
     bool communication_cleanup_confirmed() const noexcept {
         return !comm_cleanup_unconfirmed_ && !ccu_cleanup_unconfirmed_ && unconfirmed_ccu_run_count_ == 0;

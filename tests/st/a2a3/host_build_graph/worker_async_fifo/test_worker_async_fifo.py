@@ -35,6 +35,7 @@ import torch
 from simpler.task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
+    AddressSpace,
     CommBufferSpec,
     DataType,
     TaskArgs,
@@ -1198,11 +1199,12 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
     CALLABLE = {"callables": [copy.deepcopy(TestWorkerAsyncIndependentDomainsHbg.CALLABLE["callables"][0])]}
     CASES = [
         {
-            "name": f"same_domain_held_{decision}_tmr",
+            "name": f"same_domain_held_{'host_' if host_operand else ''}{decision}_tmr",
             "platforms": ["a2a3"],
             "config": {"device_count": 2, "num_sub_workers": 0},
-            "params": {"cancel": decision == "cancel"},
+            "params": {"cancel": decision == "cancel", "host_operand": host_operand},
         }
+        for host_operand in (False, True)
         for decision in ("go", "cancel")
     ]
 
@@ -1212,6 +1214,7 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
 
     def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
         cancel = case["params"]["cancel"]
+        host_operand = case["params"]["host_operand"]
         ranks = (0, 1)
         nbytes = _SIZE * 4
         config = self._build_config(case["config"])
@@ -1220,28 +1223,43 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
         sentinel = self._payload(0.0)
 
         def initialize(orch, _args, _cfg):
+            names = ("a", "x") if host_operand else ("a", "b", "x")
             domain = orch.allocate_domain(
                 name="held",
                 members=ranks,
-                window_size=3 * nbytes,
-                buffers=[CommBufferSpec(name, "float32", _SIZE, nbytes) for name in ("a", "b", "x")],
+                window_size=len(names) * nbytes,
+                buffers=[CommBufferSpec(name, "float32", _SIZE, nbytes) for name in names],
                 retain_after_run=True,
             )
             domains.append(domain)
             for rank in ranks:
-                for name, value in (("a", 2.0 + rank), ("b", 3.0)):
-                    orch.copy_to_domain(domain, rank, self._payload(value), buffer=name)
+                orch.copy_to_domain(domain, rank, self._payload(2.0 + rank), buffer="a")
+                if not host_operand:
+                    orch.copy_to_domain(domain, rank, self._payload(3.0), buffer="b")
+                    continue
+                # A2/A3 MTE maps only the local Host window. Give each rank its own operand.
+                operand = orch.allocate_domain(
+                    name=f"host_{rank}",
+                    members=(rank,),
+                    window_size=nbytes,
+                    buffers=[CommBufferSpec("b", "float32", _SIZE, nbytes)],
+                    memory_source=AddressSpace.HOST,
+                    retain_after_run=True,
+                )
+                domains.append(operand)
+                operand.member(0).buffers["b"].shm.buf[:nbytes] = self._payload(3.0)
 
         def submit(orch, successor):
             domain = orch.get_domain("held")
             assert domain is domains[0]
-            orch.declare_comm_domains([domain])
+            orch.declare_comm_domains(domains)
             for rank in ranks:
                 gate = gates[2 * int(successor) + rank]
                 buffers = domain.local_context(rank).buffers
                 args = TaskArgs()
-                for name in ("x", "b") if successor else ("a", "b"):
-                    args.add_tensor(buffers[name].tensor((_SIZE,), DataType.FLOAT32), TensorArgType.INPUT)
+                b = domains[1 + rank].member(0).buffers["b"] if host_operand else buffers["b"]
+                for source in (buffers["x" if successor else "a"], b):
+                    args.add_tensor(source.tensor((_SIZE,), DataType.FLOAT32), TensorArgType.INPUT)
                 out = outputs[rank] if successor else buffers["x"]
                 args.add_tensor(out.tensor((_SIZE,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
                 args.add_tensor(gate.device.tensor((32,), DataType.INT64), TensorArgType.INOUT)
@@ -1254,6 +1272,11 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
             worker._worker.copy_from(rank, host.to_descriptor(), outputs[rank].to_descriptor(), nbytes, 0, 0)
             expected = self._payload(8.0 + rank) if executions else sentinel
             assert bytes(host.shm.buf[:nbytes]) == expected, rank
+
+        def release_host_operands():
+            for operand in domains[1:]:
+                operand.release()
+                assert operand.released and not operand.freed
 
         def complete(error):
             assert error is None
@@ -1280,7 +1303,9 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
                 entries.append(_wait_for_chip_run_entry(worker, rank, second._run_id, _FRAME_STAGED, held=True))
                 check_output(rank, 0)
             assert not first.done
+            release_host_operands()
             for gate in gates[:2]:
+                gate.wait_entered()
                 gate.release()
             if cancel:
                 with pytest.raises(RuntimeError, match="injected completion failure"):
@@ -1294,7 +1319,7 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
                 _wait_for_chip_run_retirement(entries[rank])
                 check_output(rank, 0 if cancel else 1)
             domains[0].release()
-            assert domains[0].freed
+            assert all(domain.freed for domain in domains)
         finally:
             for gate in gates[:2]:
                 with suppress(Exception):

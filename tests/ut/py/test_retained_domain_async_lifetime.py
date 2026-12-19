@@ -18,7 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
-from simpler.comm_domain import HostBufferMapping
+from simpler.comm_domain import DomainConfig, HostBufferMapping
 from simpler.task_interface import CommDomainHandle
 from simpler.worker import Worker
 
@@ -486,7 +486,7 @@ def test_domain_release_control_round_precedes_successor_allocation(monkeypatch,
             try:
                 assert all(event.wait(10) for event in entered)
                 allocate = pool.submit(
-                    worker._allocate_domain, name="new", workers=(0, 1), window_size=4096, buffers=[]
+                    worker._allocate_domain, name="new", config=DomainConfig.capture((0, 1), 4096, (), False, ())
                 )
                 assert attempted.wait(10)
                 assert not allocated
@@ -674,11 +674,11 @@ def test_multirank_execution_fence_tracks_backend_ownership(monkeypatch, outcome
     try:
         if outcome in ("rejected", "partial", "unknown"):
             with pytest.raises(RuntimeError, match="allocation failed"):
-                worker._allocate_domain(name="peer", workers=(0, 1), window_size=4096, buffers=[])
+                worker._allocate_domain(name="peer", config=DomainConfig.capture((0, 1), 4096, (), False, ()))
             assert bool(enabled) is (outcome != "rejected")
             assert [value for _, value in changes] == ([True, False] if outcome == "rejected" else [True])
         else:
-            domain = worker._allocate_domain(name="peer", workers=(0, 1), window_size=4096, buffers=[])
+            domain = worker._allocate_domain(name="peer", config=DomainConfig.capture((0, 1), 4096, (), False, ()))
             assert enabled == {domain.allocation_id}
             domain._released = True
             assert enabled, "logical release does not retire the physical execution fence"

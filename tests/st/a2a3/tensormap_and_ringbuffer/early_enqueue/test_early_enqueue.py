@@ -65,8 +65,8 @@ What is checked, for exactly the runs each case submitted:
   closed     a run is left outstanding and the fixture's own ``close()`` is what drains it.
   control    conflicting chip swimlane settings keep the two launches serial.
 
-Ordered launch requires both runs to retain the same complete domain snapshot. A Host-source
-domain keeps launch serial, as exercised by the A5 TMR suite.
+Ordered launch requires both runs to retain the same complete domain snapshot. A temporary
+Host-source domain keeps launch serial, as exercised by the A5 TMR suite.
 
 **No device stream waits on the markers.** Recording an event is not a wait, so they add no
 ordering to the streams they sit in and cannot make a missing production wait look satisfied.

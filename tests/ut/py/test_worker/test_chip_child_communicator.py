@@ -252,6 +252,30 @@ def test_bootstrap_handle_is_forwarded_without_mutating_runtime(monkeypatch):
     cold.comm_release_domain_windows.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("mailbox", "host_name", "workspace_mask", "retention"),
+    [(False, b"host", 0, 1), (True, b"", 0, 1), (True, b"host", 1, 1), (True, b"host", 0, 2)],
+    ids=["direct-mpi", "device", "workspace", "invalid-flag"],
+)
+def test_child_rejects_invalid_host_retention_before_allocation(mailbox, host_name, workspace_mask, retention):
+    chip = MagicMock()
+    header = worker_mod._DOMAIN_REQ_HEADER
+    request = SharedMemory(create=True, size=header.size + 4 + worker_mod._CTRL_SHM_NAME_BYTES)
+    try:
+        buf = request.buf
+        assert buf is not None
+        header.pack_into(buf, 0, 7, 1, 0, 64, 0)
+        struct.pack_into("<I", buf, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET, workspace_mask)
+        struct.pack_into("<I", buf, worker_mod._DOMAIN_RETAIN_HOST_OFFSET, retention)
+        struct.pack_into("<I32s", buf, header.size, 0, host_name)
+        with pytest.raises(ValueError, match="Host domain retention"):
+            worker_mod._allocate_native_windows(chip, request.name, "unused", 1, mailbox=mailbox)
+        chip.comm_alloc_domain_windows.assert_not_called()
+    finally:
+        request.close()
+        request.unlink()
+
+
 @pytest.mark.parametrize("workspace_mask", [1, 2, 3, 4])
 def test_async_workspace_mask_reaches_native_unmodified(monkeypatch, workspace_mask):
     cw, responses, _ = _run_controls(

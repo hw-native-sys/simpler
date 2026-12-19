@@ -19,7 +19,9 @@ from simpler.worker import Worker, _RunResources
 
 @pytest.fixture
 def declaration():
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1])
+    worker = Worker(
+        level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], l2_transport="mailbox"
+    )
     resources = _RunResources()
     worker._building_run_resources = resources
     domain = CommDomainHandle(
@@ -61,11 +63,37 @@ def test_declaration_rejects_foreign_domain_without_claiming_it(declaration):
     assert not foreign._run_uses
 
 
-@pytest.mark.parametrize("unsupported", ["host", "workspace", "nonretained", "released"])
+def test_declaration_keeps_both_host_and_device_contexts_live(declaration):
+    worker, orch, resources, device = declaration
+    host = CommDomainHandle(
+        name="host",
+        workers=(0, 1),
+        allocation_id=1,
+        retain_after_run=True,
+        _release_fn=lambda _h: None,
+        memory_source=AddressSpace.HOST,
+    )
+    host._config = DomainConfig.capture((0, 1), 64, (), True, (), memory_source=AddressSpace.HOST)
+    worker._live_domains[host.name] = host
+    with _callback_run(1, worker):
+        orch.declare_comm_domains([host, device])
+    assert resources.declared_comm_domains == {0: device, 1: host}
+    assert resources.retained_domain_uses == {0: device, 1: host}
+    for domain in (device, host):
+        assert domain._run_uses[id(resources)] is resources
+        assert resources.live_domains[domain.name] is domain
+
+
+@pytest.mark.parametrize("unsupported", ["mpi-host", "host-workspace", "workspace", "nonretained", "released"])
 def test_declaration_rejects_unsupported_domain(declaration, unsupported):
     worker, orch, resources, domain = declaration
-    if unsupported == "host":
+    if unsupported == "mpi-host":
+        worker._mpi_direct_worker_ids = [1]
         domain._config = DomainConfig.capture((0, 1), 64, (), True, (), memory_source=AddressSpace.HOST)
+    elif unsupported == "host-workspace":
+        domain._config = DomainConfig.capture(
+            (0, 1), 64, (), True, (), workspace_engines=("urma",), memory_source=AddressSpace.HOST
+        )
     elif unsupported == "workspace":
         domain._config = DomainConfig.capture((0, 1), 64, (), True, (), workspace_engines=("sdma",))
     elif unsupported == "nonretained":
