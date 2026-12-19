@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -102,7 +103,7 @@ private:
     void cancel_route(int32_t worker_id, const std::string &message);
     bool enqueue(
         int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s,
-        double staging_timeout_s = 0.0
+        double staging_timeout_s = 0.0, const std::function<void()> &send_fd = {}
     );
     std::optional<std::vector<uint8_t>> receive(
         int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s,
@@ -150,6 +151,7 @@ public:
     uint32_t task_pipeline_depth() const override { return task_pipeline_depth_; }
     bool reports_task_capacity() const override { return reports_task_capacity_; }
     bool try_submit_staging_frame(const std::vector<uint8_t> &frame) override;
+    bool try_submit_staging_import(const std::vector<uint8_t> &frame, const std::function<void()> &send_fd) override;
     int32_t poll_staging_reply(uint64_t token) override;
     bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool try_submit_peer_cancel(const std::vector<uint8_t> &frame) override;
@@ -165,6 +167,7 @@ private:
     bool deferred_progress_{false};
     uint32_t task_pipeline_depth_{1};
     bool reports_task_capacity_{false};
+    bool stage_fd_{false};
     std::chrono::steady_clock::time_point progress_deadline_{};
     std::optional<std::chrono::steady_clock::time_point> credit_deadline_;
     std::vector<uint8_t> deferred_cancel_;

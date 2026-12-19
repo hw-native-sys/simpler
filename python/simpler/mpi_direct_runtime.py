@@ -779,6 +779,7 @@ class _ExecutorFrameSocket:
                     FrameType.TASK_CANCEL,
                     FrameType.TASK_LAUNCH,
                     FrameType.TASK_PREPARE,
+                    FrameType.TASK_IMPORT_FD,
                 ):
                     raise RuntimeError("unexpected MPI command while an L2 task is running")
                 if before_submit:

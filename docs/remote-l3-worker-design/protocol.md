@@ -21,7 +21,7 @@ FrameHeader:
   version = 10
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
-    TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
+    TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
   session_id
   worker_id
   sequence
@@ -405,9 +405,10 @@ Progress reports use the active command sequence on the reply tag.
 | Frame | Value | Payload and ordering |
 | ----- | ----- | -------------------- |
 | `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
-| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, and 4 means queued for promotion. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, 4 means queued for promotion, 5 confirms an FD import and 6 rejects it. |
 | `TASK_PROGRESS` | 16 | Empty for actual native launch of the active task. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
 | `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
+| `TASK_IMPORT_FD` | 17 | One to eight 29-byte `IMPORT_HOST_FD` records. Pair each record with one socket packet in order. A rejected batch rolls back new mappings. |
 | `TASK_LAUNCH` | 14 | Empty. Authorize early submission of the natively prepared head in device order. No separate reply. |
 | `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
 | `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
@@ -433,9 +434,15 @@ launch. A deferred launch consumes its authorization, so a second
 LAUNCH for the same token is invalid. The executor consumes commands
 and acknowledges retirement in order.
 
-A successor can use `TASK_STAGE` with inline arguments or already imported
-Host FDs. A first-use FD needs an ordered import acknowledgement before
-dispatch. Chunked Host transfers reserve their staging budget and open
+A same-host L2 advertising `HELLO_FEATURE_STAGE_FD` (bit 4) can import
+first-use Host FDs while its predecessor runs. The scheduler reserves send
+credit before passing each descriptor. It consumes one import receipt at a
+time before reusing the token for another import or `TASK_STAGE`. Cancellation
+also waits for an outstanding receipt so accepted mappings can be retired.
+The ordered import path handles remaining descriptors at activation and
+peers without this feature.
+
+Chunked Host transfers reserve their staging budget and open
 the per-endpoint stage when their run reaches the head of the FIFO.
 A budget or preparation stall keeps the task at the head of its Worker
 queue. Independent Workers can still advance.

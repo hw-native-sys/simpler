@@ -1782,6 +1782,13 @@ void send_host_fd(int socket, int fd, const std::string &key) {
 }
 }  // namespace
 
+std::vector<uint8_t> RemoteL3Endpoint::HostImport::metadata() const {
+    std::vector<uint8_t> bytes(key.begin(), key.end());
+    put_u64(bytes, size);
+    bytes.push_back(access);
+    return bytes;
+}
+
 bool RemoteL3Endpoint::advance_stage() {
     using Name = remote_l3::ControlName;
     auto &p = pending_task_;
@@ -1793,9 +1800,7 @@ bool RemoteL3Endpoint::advance_stage() {
             auto &v = s.imports.back();
             if (!host_imports_.count(v.key)) {
                 if (!p.sequence) {
-                    bytes.assign(v.key.begin(), v.key.end());
-                    put_u64(bytes, v.size);
-                    bytes.push_back(v.access);
+                    bytes = v.metadata();
                     send_host_fd(v.socket, v.fd, v.key);
                 }
                 if (!stage_command(Name::IMPORT_HOST_FD, std::move(bytes), result)) return false;
@@ -1977,7 +1982,8 @@ size_t RemoteL3Endpoint::available_staging_transport() {
 bool RemoteL3Endpoint::activate_progress(RunId run_id) {
     std::lock_guard<std::mutex> lock(command_mu_);
     if (progress_stop_requested_) return false;
-    if (staged_tasks_.empty() || staged_tasks_.front().run_id != run_id || control_active_ || pending_lease_reply_)
+    if (staged_tasks_.empty() || staged_tasks_.front().run_id != run_id || control_active_ || pending_lease_reply_ ||
+        staged_tasks_.front().phase == StagedTask::Phase::IMPORTING)
         return false;
     auto &front = staged_tasks_.front();
     using Phase = StagedTask::Phase;
@@ -2021,6 +2027,37 @@ bool RemoteL3Endpoint::activate_progress(RunId run_id) {
     return true;
 }
 
+void RemoteL3Endpoint::try_stage_imports(StagedTask &staged) {
+    // Bound socket traffic and executor work per scheduler turn. Each batch
+    // owns one receipt. Repeated views use the first accepted mapping.
+    constexpr size_t max_batch = 8;
+    std::vector<uint8_t> payload;
+    const auto end = staged.imports.end();
+    auto first = end;
+    while (first != staged.imports.begin() && static_cast<size_t>(end - first) < max_batch) {
+        const auto &v = *(first - 1);
+        if (host_imports_.count(v.key) || std::any_of(first, end, [&](const HostImport &other) {
+                return v.key == other.key;
+            }))
+            break;
+        --first;
+        const auto bytes = v.metadata();
+        payload.insert(payload.end(), bytes.begin(), bytes.end());
+    }
+    const remote_l3::FrameHeader header{
+        remote_l3::FrameType::TASK_IMPORT_FD, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
+    };
+    if (transport_->try_submit_staging_import(remote_l3::encode_frame(header, payload), [&] {
+            for (auto it = end; it != first;) {
+                const auto &v = *--it;
+                send_host_fd(v.socket, v.fd, v.key);
+            }
+        })) {
+        staged.importing = end - first;
+        staged.phase = StagedTask::Phase::IMPORTING;
+    }
+}
+
 bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
     using Phase = StagedTask::Phase;
     using Ack = remote_l3::StageAck;
@@ -2029,6 +2066,23 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
         auto &staged = *it;
         std::string error;
         try {
+            // Even if the predecessor finished or the successor was cancelled, settle
+            // the FD receipt before reusing the token, promoting, or releasing its pins.
+            if (!progress_stop_requested_ && staged.phase == Phase::IMPORTING) {
+                const auto ack = transport_->poll_staging_reply(staged.dispatch.dispatch_id);
+                if (!ack) break;
+                if (static_cast<Ack>(ack) == Ack::IMPORTED) {
+                    for (size_t i = 0; i < staged.importing; ++i) {
+                        host_imports_.insert(staged.imports.back().key);
+                        staged.imports.pop_back();
+                    }
+                } else if (static_cast<Ack>(ack) == Ack::IMPORT_REJECTED) {
+                    error = "MPI staged Host FD import rejected";
+                } else {
+                    throw std::runtime_error("invalid MPI Host FD import receipt");
+                }
+                staged.phase = Phase::LOCAL;
+            }
             const bool awaiting_ack = staged.phase == Phase::AWAITING_ACK;
             if (!progress_stop_requested_ && awaiting_ack) {
                 const auto disposition = transport_->poll_staging_reply(staged.dispatch.dispatch_id);
@@ -2092,15 +2146,21 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                                                        MailboxPreparationDisposition::NATIVE_PREPARED :
                                                        MailboxPreparationDisposition::VALIDATED_ONLY;
                 return true;
-            } else if (staged.phase == Phase::LOCAL && !awaiting_retirement && !control_active_ &&
+            } else if (error.empty() && staged.phase == Phase::LOCAL && !awaiting_retirement && !control_active_ &&
                        !pending_lease_reply_ && (!pending_task_.occupied || pending_task_.posted())) {
-                // TASK_STAGE cannot open a second Host stage or race an ordered FD import.
-                // Keep the first cold successor local until activation, without bypassing it.
-                if (pending_task_.stage.token || pending_task_.stage.phase != StagePhase::TASK ||
-                    std::any_of(staged.imports.begin(), staged.imports.end(), [&](const HostImport &v) {
-                        return !host_imports_.count(v.key);
-                    }))
+                if (pending_task_.stage.token || pending_task_.stage.phase != StagePhase::TASK) break;
+                auto &imports = staged.imports;
+                const auto cold = std::find_if(imports.rbegin(), imports.rend(), [&](const HostImport &v) {
+                    return !host_imports_.count(v.key);
+                });
+                if (cold != imports.rend()) {
+                    // Only the head can borrow its staging receipt for an import. Once the
+                    // ordered lane is free, activation can import remaining FDs as usual.
+                    if (it != staged_tasks_.begin() || !pending_task_.occupied) break;
+                    imports.erase(cold.base(), imports.end());
+                    try_stage_imports(staged);
                     break;
+                }
                 const remote_l3::FrameHeader header{
                     remote_l3::FrameType::TASK_STAGE, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
                 };

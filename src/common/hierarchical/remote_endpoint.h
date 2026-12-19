@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <atomic>
@@ -50,6 +51,9 @@ public:
     virtual uint32_t task_pipeline_depth() const { return 1; }
     virtual bool reports_task_capacity() const { return false; }
     virtual bool try_submit_staging_frame(const std::vector<uint8_t> &) { return false; }
+    virtual bool try_submit_staging_import(const std::vector<uint8_t> &, const std::function<void()> &) {
+        return false;
+    }
     virtual int32_t poll_staging_reply(uint64_t) { return 0; }
     virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
         submit_progress_frame(frame);
@@ -341,6 +345,8 @@ private:
         std::string key;
         uint64_t size;
         uint8_t access;
+
+        std::vector<uint8_t> metadata() const;
     };
     std::unordered_set<std::string> host_imports_;  // guarded by command_mu_, scoped to this child
     enum class StagePhase { IMPORT, OPEN, UPLOAD, TASK, DOWNLOAD, RELEASE, FINISHED };
@@ -396,9 +402,10 @@ private:
         std::vector<uint8_t> payload;
         std::vector<HostWriteback> host_writebacks;
         std::vector<HostImport> imports;
-        enum class Phase { LOCAL, AWAITING_ACK, QUEUED, VALIDATED, PREPARED, LAUNCH_SENT, CANCEL_SENT };
+        enum class Phase { LOCAL, IMPORTING, AWAITING_ACK, QUEUED, VALIDATED, PREPARED, LAUNCH_SENT, CANCEL_SENT };
         Phase phase{Phase::LOCAL};
         bool cancelled{false};
+        size_t importing{0};
     };
     std::deque<StagedTask> staged_tasks_;
     bool control_active_{false};
@@ -417,6 +424,7 @@ private:
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
     bool try_post_pending_task();
+    void try_stage_imports(StagedTask &staged);
     bool progress_staged_task(WorkerEndpointProgress &progress);
     remote_l3::ControlReplyPayload run_control(
         remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false,
